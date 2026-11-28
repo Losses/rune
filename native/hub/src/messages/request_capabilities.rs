@@ -195,6 +195,8 @@ pub struct RequestCapabilities {
     pub prepare_handoff_request: RequestCapability,
     pub cancel_handoff_request: RequestCapability,
     pub empty_library_cleanup_request: RequestCapability,
+    pub relayed_load_resolved_items_request: RequestCapability,
+    pub relayed_playlist_revision_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -202,8 +204,8 @@ impl RequestCapabilities {
     /// out: those appended since protocol 2.0, the two artist page requests of 2.1, the request
     /// that pauses and reports what it stopped, the three service library requests and the one
     /// that allows a service library to look lyrics up online, the two local handoff controls,
-    /// and the local empty-folder cleanup request.
-    const APPENDED_SINCE_2_0: usize = 10;
+    /// the local empty-folder cleanup request, and the two relayed control requests.
+    const APPENDED_SINCE_2_0: usize = 12;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -312,6 +314,8 @@ mod tests {
             current.prepare_handoff_request,
             current.cancel_handoff_request,
             current.empty_library_cleanup_request,
+            current.relayed_load_resolved_items_request,
+            current.relayed_playlist_revision_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -328,6 +332,8 @@ mod tests {
                 prepare_handoff_request: TOO_OLD,
                 cancel_handoff_request: TOO_OLD,
                 empty_library_cleanup_request: TOO_OLD,
+                relayed_load_resolved_items_request: TOO_OLD,
+                relayed_playlist_revision_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -353,6 +359,8 @@ mod tests {
             current.prepare_handoff_request,
             current.cancel_handoff_request,
             current.empty_library_cleanup_request,
+            current.relayed_load_resolved_items_request,
+            current.relayed_playlist_revision_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -366,6 +374,8 @@ mod tests {
                 prepare_handoff_request: TOO_OLD,
                 cancel_handoff_request: TOO_OLD,
                 empty_library_cleanup_request: TOO_OLD,
+                relayed_load_resolved_items_request: TOO_OLD,
+                relayed_playlist_revision_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -419,6 +429,14 @@ mod tests {
             },
             RequestCapabilities {
                 empty_library_cleanup_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                relayed_load_resolved_items_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                relayed_playlist_revision_request: refused,
                 ..current.clone()
             },
         ];

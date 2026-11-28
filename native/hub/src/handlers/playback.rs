@@ -33,7 +33,7 @@ use crate::macros::RequestSlots;
 use crate::node::{HandoffPause, HandoffPlaybackEvent, HandoffPlaybackReport, HandoffRun};
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{Implementation, refuse_libraries_kept_here};
-use crate::rpc::NamedLibraries;
+use crate::rpc::{NamedLibraries, TargetRequest};
 use crate::server::libraries::{cast_library_state, cast_library_states, parse_library_ids};
 use crate::service::{ServiceBinding, unbound_item_slots};
 use crate::{
@@ -1278,6 +1278,32 @@ impl Signal for LoadResolvedItemsRequest {
     }
 }
 
+/// A relayed load checks the controller it names before touching the player, then runs
+/// exactly as the plain load does. It is separate from the plain load so a target that
+/// does not know it cannot serve a relayed control at all.
+impl ParamsExtractor for RelayedLoadResolvedItemsRequest {
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        (all_params.library.clone(), all_params.node.clone())
+    }
+}
+
+impl Signal for RelayedLoadResolvedItemsRequest {
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
+    type Response = LoadResolvedItemsResponse;
+
+    async fn handle(
+        &self,
+        params: Self::Params,
+        session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        check_relayed_controller(&params.1, self.controlling_device.as_ref()).await?;
+        request.load.handle(params, session, &request.load).await
+    }
+}
+
 impl ParamsExtractor for CastResolvedItemsRequest {
     type Params = Arc<NodeContext>;
 
@@ -1293,14 +1319,25 @@ impl Signal for CastResolvedItemsRequest {
     async fn handle(
         &self,
         node: Self::Params,
-        _session: Option<Session>,
+        session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
         refuse_libraries_kept_here(&node, true, |visit| request.load.visit_libraries(visit))?;
         let (link, _) = node
             .connect_renderer(&request.fingerprint, RendererLinkUse::Cast)
             .await?;
-        let result = link.call(&request.load).await;
+        let version_check = refuse_too_old_for_relayed(&node, &link);
+        let result = match version_check {
+            Ok(()) => {
+                link.call(&RelayedLoadResolvedItemsRequest {
+                    controlling_device: relayed_controlling_device(session.as_ref()),
+                    load: request.load.clone(),
+                    call_id: None,
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
         link.close();
         let response = result?;
         Ok(Some(CastResolvedItemsResponse {
@@ -1342,6 +1379,47 @@ impl Signal for CastPreflightRequest {
             libraries,
         }))
     }
+}
+
+/// The controller a relay names when it forwards a control request: the device it
+/// authenticated for this call, or no one when this device itself made it. The target checks
+/// the named device for Control, so control cannot pass through the relay.
+fn relayed_controlling_device(session: Option<&Session>) -> Option<ControllingDevice> {
+    session.map(|session| ControllingDevice {
+        fingerprint: session.fingerprint.clone(),
+        public_key: session.public_key.clone(),
+    })
+}
+
+/// A relayed request fails before any player state changes or answers when the controller it
+/// names is not itself allowed to control this device.
+async fn check_relayed_controller(
+    node: &NodeContext,
+    controlling_device: Option<&ControllingDevice>,
+) -> Result<()> {
+    if let Some(controlling_device) = controlling_device {
+        node.authorize_relayed_controller(controlling_device)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A relay must not send a target older than the relayed request types the plain load or
+/// revision request in their place: the target would serve them without ever seeing the
+/// controlling device, which is exactly the intermediary control this protocol minor closes.
+/// So a target whose protocol predates them is refused instead, and its caller is told the
+/// target needs an update.
+fn refuse_too_old_for_relayed(node: &NodeContext, link: &RendererLink) -> Result<()> {
+    if link.peer_version().minor >= RelayedLoadResolvedItemsRequest::INTRODUCED_MINOR {
+        return Ok(());
+    }
+    Err(ExpectedRequestError::PeerNeedsUpdate {
+        update_side: crate::messages::ProtocolUpdateSide::Peer,
+        peer_alias: Some(link.alias().to_owned()),
+        local_version: node.protocol_version(),
+        peer_version: Some(link.peer_version()),
+    }
+    .into())
 }
 
 async fn apply_cast_load(
@@ -1817,6 +1895,32 @@ impl Signal for PlaylistRevisionRequest {
     }
 }
 
+/// A relayed playlist revision read checks the controller it names before answering, then
+/// reads the revision exactly as the plain request does.
+impl ParamsExtractor for RelayedPlaylistRevisionRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
+        params.node.clone()
+    }
+}
+
+impl Signal for RelayedPlaylistRevisionRequest {
+    type Params = Arc<NodeContext>;
+    type Response = PlaylistRevisionResponse;
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        session: Option<Session>,
+        _request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        check_relayed_controller(&node, self.controlling_device.as_ref()).await?;
+        let plain = PlaylistRevisionRequest { call_id: None };
+        plain.handle(node, session, &plain).await
+    }
+}
+
 impl ParamsExtractor for RemotePlaylistRevisionRequest {
     type Params = Arc<NodeContext>;
 
@@ -1832,14 +1936,23 @@ impl Signal for RemotePlaylistRevisionRequest {
     async fn handle(
         &self,
         node: Self::Params,
-        _session: Option<Session>,
+        session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
         let (link, _) = node
             .connect_renderer(&request.fingerprint, RendererLinkUse::Cast)
             .await?;
-        let forwarded = PlaylistRevisionRequest { call_id: None };
-        let result = link.call(&forwarded).await;
+        let version_check = refuse_too_old_for_relayed(&node, &link);
+        let result = match version_check {
+            Ok(()) => {
+                link.call(&RelayedPlaylistRevisionRequest {
+                    controlling_device: relayed_controlling_device(session.as_ref()),
+                    call_id: None,
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
         link.close();
         Ok(Some(RemotePlaylistRevisionResponse {
             call_id: None,
