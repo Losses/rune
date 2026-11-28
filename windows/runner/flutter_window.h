@@ -42,6 +42,10 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       scene_channel_;
 
+  // Reports the GPU used to render Rune.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      gpu_info_channel_;
+
   // Scene file paths received before Dart called takePending.
   std::vector<std::string> pending_scene_files_;
   bool dart_listening_ = false;

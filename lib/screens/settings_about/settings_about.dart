@@ -6,6 +6,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_symbols_icons/material_symbols_icons.dart';
 
 import '../../utils/l10n.dart';
+import '../../utils/gpu_info.dart';
 import '../../utils/settings_manager.dart';
 import '../../utils/settings_page_padding.dart';
 import '../../utils/api/system_info.dart';
@@ -60,53 +61,69 @@ Future<void> showMysteriousDialog(BuildContext context) {
   );
 }
 
-class SettingsAboutPage extends StatelessWidget {
+class SettingsAboutPage extends StatefulWidget {
   const SettingsAboutPage({super.key});
+
+  @override
+  State<SettingsAboutPage> createState() => _SettingsAboutPageState();
+}
+
+class _SettingsAboutPageState extends State<SettingsAboutPage> {
+  late final Future<SystemInfoResponse> _systemInfoFuture = systemInfo();
+  late final Future<String?> _gpuNameFuture = GpuInfo.getRendererGpu();
 
   @override
   Widget build(BuildContext context) {
     return PageContentFrame(
-      child: SmallerOrEqualTo(
-        deviceType: DeviceType.tablet,
-        builder: (context, isMini) {
-          if (isMini) {
-            return SingleChildScrollView(
-              padding: getScrollContainerPadding(context),
-              child: SettingsPagePadding(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Column(
+      child: FutureBuilder<SystemInfoResponse>(
+        future: _systemInfoFuture,
+        builder: (context, systemSnapshot) {
+          return FutureBuilder<String?>(
+            future: _gpuNameFuture,
+            builder: (context, gpuSnapshot) {
+              return SmallerOrEqualTo(
+                deviceType: DeviceType.tablet,
+                builder: (context, isMini) {
+                  if (isMini) {
+                    return SingleChildScrollView(
+                      padding: getScrollContainerPadding(context),
+                      child: SettingsPagePadding(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _LogoSection(),
+                              _InfoSection(
+                                data: systemSnapshot.data,
+                                gpuName: gpuSnapshot.data,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }
+
+                  return Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.max,
                     children: [
-                      _LogoSection(),
-                      FutureBuilder<SystemInfoResponse>(
-                        future: systemInfo(),
-                        builder: (context, snapshot) =>
-                            _InfoSection(data: snapshot.data),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(48, 0, 24, 0),
+                        child: _LogoSection(),
+                      ),
+                      Expanded(
+                        child: _InfoSection(
+                          data: systemSnapshot.data,
+                          gpuName: gpuSnapshot.data,
+                        ),
                       ),
                     ],
-                  ),
-                ),
-              ),
-            );
-          }
-
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.max,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(48, 0, 24, 0),
-                child: _LogoSection(),
-              ),
-              Expanded(
-                child: FutureBuilder<SystemInfoResponse>(
-                  future: systemInfo(),
-                  builder: (context, snapshot) =>
-                      _InfoSection(data: snapshot.data),
-                ),
-              ),
-            ],
+                  );
+                },
+              );
+            },
           );
         },
       ),
@@ -197,8 +214,9 @@ class _LogoSectionState extends State<_LogoSection> {
 
 class _InfoSection extends StatelessWidget {
   final SystemInfoResponse? data;
+  final String? gpuName;
 
-  const _InfoSection({this.data});
+  const _InfoSection({this.data, this.gpuName});
 
   @override
   Widget build(BuildContext context) {
@@ -212,7 +230,7 @@ class _InfoSection extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _BuildInfo(data: data),
-                  SystemInfo(data: data),
+                  SystemInfo(data: data, gpuName: gpuName),
                   _ActivationInfo(),
                   _CopyrightInfo(),
                 ],
@@ -229,7 +247,7 @@ class _InfoSection extends StatelessWidget {
                   runSpacing: 24,
                   children: [
                     _BuildInfo(data: data),
-                    SystemInfo(data: data),
+                    SystemInfo(data: data, gpuName: gpuName),
                     _ActivationInfo(),
                     _CopyrightInfo(),
                   ],
@@ -247,9 +265,11 @@ class SystemInfo extends StatelessWidget {
   const SystemInfo({
     super.key,
     required this.data,
+    this.gpuName,
   });
 
   final SystemInfoResponse? data;
+  final String? gpuName;
 
   @override
   Widget build(BuildContext context) {
@@ -260,6 +280,7 @@ class SystemInfo extends StatelessWidget {
         [S.of(context).systemVersion, data?.systemOsVersion ?? ""],
         [S.of(context).kernelVersion, data?.systemKernelVersion ?? ""],
         [S.of(context).hostName, data?.systemHostName ?? ""],
+        [S.of(context).gpu, gpuName ?? ""],
       ],
     );
   }

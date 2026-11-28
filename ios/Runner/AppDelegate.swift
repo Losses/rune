@@ -1,4 +1,5 @@
 @preconcurrency import Flutter
+import Metal
 import UIKit
 
 /// Hands scene files (`.runescene`) the system asked Rune to open over to Dart.
@@ -130,6 +131,17 @@ class SceneDelegate: FlutterSceneDelegate {
     // Rune's volume control moves the system volume while a platform host plays.
     SystemVolume.shared.attach(messenger: engineBridge.applicationRegistrar.messenger())
     SystemVolume.shared.registerView(with: engineBridge.applicationRegistrar)
+
+    let gpuInfoChannel = FlutterMethodChannel(
+      name: "ci.not.rune/gpu_info",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger())
+    gpuInfoChannel.setMethodCallHandler { (call, result) in
+      if call.method == "getRendererGpu" {
+        result(MTLCreateSystemDefaultDevice()?.name)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
 
     // The Rust hub registers the visualizer's texture with the engine itself. Its symbols live in
     // rinf.framework, which is loaded in-process; resolving at run time avoids a link-time

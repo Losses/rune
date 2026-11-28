@@ -1,6 +1,7 @@
 import AppKit
 import Cocoa
 @preconcurrency import FlutterMacOS
+import Metal
 import bitsdojo_window_macos
 
 class MainFlutterWindow: BitsdojoWindow {
@@ -50,6 +51,25 @@ class MainFlutterWindow: BitsdojoWindow {
     AppleMusicHost.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
     // Rune's volume control moves the system volume while a platform host plays.
     SystemVolume.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
+
+    let gpuInfoChannel = FlutterMethodChannel(
+      name: "ci.not.rune/gpu_info",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    gpuInfoChannel.setMethodCallHandler { [weak self] (call, result) in
+      guard call.method == "getRendererGpu" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      MainActor.assumeIsolated {
+        if let screen = self?.screen ?? NSScreen.main,
+           let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+           let device = CGDirectDisplayCopyCurrentMetalDevice(displayID) {
+          result(device.name)
+        } else {
+          result(MTLCreateSystemDefaultDevice()?.name)
+        }
+      }
+    }
 
     // The Rust hub registers the visualizer's texture with the engine itself. Its symbols live in
     // rinf.framework, which is loaded in-process; resolving at run time avoids a link-time
