@@ -22,21 +22,44 @@ def focused_package():
     return None
 
 
+def bounds(node):
+    return tuple(map(int, re.findall(r"\d+", node.attrib["bounds"])))
+
+
 def tap(node):
-    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+    x1, y1, x2, y2 = bounds(node)
     subprocess.run(
         ["adb", "shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2)],
         check=True,
     )
 
 
-def open_provider_root(nodes, name):
+def open_provider_root(nodes, name, previous_viewport, scroll_forward):
     drawer = next((n for n in nodes if n.get("resource-id", "").endswith("/roots_list")), None)
     if drawer is not None:
         root = next((n for n in drawer.iter("node") if n.get("text") == name), None)
         if root is not None:
             tap(root)
-        return
+            return None, True
+        viewport = tuple(
+            (n.get("text"), n.get("bounds")) for n in drawer.iter("node") if n.get("text")
+        )
+        if not viewport:
+            return previous_viewport, scroll_forward
+        if viewport == previous_viewport:
+            # The picker can remember a scroll position halfway down the roots list.
+            if not scroll_forward:
+                raise RuntimeError(f"Provider root {name!r} is missing from the picker")
+            scroll_forward = False
+        x1, y1, x2, y2 = bounds(drawer)
+        x = (x1 + x2) // 2
+        inset = (y2 - y1) // 4
+        start, end = (y2 - inset, y1 + inset) if scroll_forward else (y1 + inset, y2 - inset)
+        subprocess.run(
+            ["adb", "shell", "input", "swipe", str(x), str(start), str(x), str(end), "350"],
+            check=True,
+        )
+        return viewport, scroll_forward
     toolbar = next((n for n in nodes if n.get("resource-id", "").endswith("/toolbar")), None)
     if toolbar is not None:
         toggle = next((n for n in toolbar.iter("node")
@@ -44,11 +67,14 @@ def open_provider_root(nodes, name):
                        and n.get("clickable") == "true"), None)
         if toggle is not None:
             tap(toggle)
+    return None, True
 
 
 def confirm_folder(folder, app_package, provider_root=False):
     selected = False
     confirmed = False
+    previous_viewport = None
+    scroll_forward = True
     while True:
         # The host stops this helper when flutter test exits, including on a
         # build failure. A device may return to Rune without a second prompt.
@@ -76,7 +102,9 @@ def confirm_folder(folder, app_package, provider_root=False):
             ready = any(n.get("text") == folder
                         and n.get("resource-id", "").endswith("/breadcrumb_text") for n in nodes)
             if not ready:
-                open_provider_root(nodes, folder)
+                previous_viewport, scroll_forward = open_provider_root(
+                    nodes, folder, previous_viewport, scroll_forward,
+                )
         else:
             ready = any(n.get("text") == folder for n in nodes)
         if ready:

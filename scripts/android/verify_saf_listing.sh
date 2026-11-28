@@ -53,12 +53,13 @@ cleanup() {
         kill "$picker" 2>/dev/null || true
         wait "$picker" 2>/dev/null || true
     fi
-    for package in "$pkg" "$provider"; do
-        if package_installed "$package"; then
-            adb shell pm uninstall --user "$user_id" "$package" || status=1
-        fi
-    done
+    # Another run can win the fixture mkdir after both pass preflight.
     if $fixture_created; then
+        for package in "$pkg" "$provider"; do
+            if package_installed "$package"; then
+                adb shell pm uninstall --user "$user_id" "$package" || status=1
+            fi
+        done
         adb shell rm -rf "$fixture" || status=1
     fi
     exit "$status"
