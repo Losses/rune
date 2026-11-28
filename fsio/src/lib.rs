@@ -234,6 +234,11 @@ pub trait FileIo: Send + Sync {
     /// A name for logs and messages, not for deciding anything.
     fn name(&self) -> &'static str;
     fn storage(&self) -> StorageLocation;
+    /// The path to prepend to a catalog file in this library. A document
+    /// provider already addresses files relative to its granted tree.
+    fn library_path_prefix<'a>(&self, root: &'a Path) -> Option<&'a Path> {
+        Some(root)
+    }
     fn open(&self, path: &Path, open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError>;
     async fn open_async(
         &self,
@@ -310,6 +315,11 @@ pub trait FileIo: Send + Sync {
         Ok(modification_time_token(modified, now))
     }
     async fn ensure_file(&self, path: &Path) -> Result<FsNode, FileIoError>;
+    /// Create the file if needed and return its native path for SQLite, which
+    /// opens its own descriptors and creates a rollback journal beside the file.
+    async fn ensure_sqlite_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
+        Ok(self.ensure_file(path).await?.path)
+    }
     async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError>;
 
     /// The content URI the platform's document provider knows the item by,

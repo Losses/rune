@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::Read,
-    os::unix::prelude::AsRawFd,
+    os::unix::{fs::MetadataExt, io::AsRawFd},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -486,19 +486,22 @@ impl AndroidFsIo {
     /// tokio runtime and block_on-ing here would panic when the caller is
     /// already on a runtime thread; everything below is synchronous JNI.
     fn open_sync(&self, path: &Path, open_mode: OpenMode) -> Result<fs::File, FileIoError> {
-        let uri = match self.get_uri(path) {
-            Ok(uri) => uri,
+        let create_if_missing = |result| match result {
             Err(FileIoError::PathNotFound(_)) if open_mode.creates() => {
-                self.create_file_for_write(path)?
+                self.create_file_for_write(path)
             }
-            Err(e) => return Err(e),
+            result => result,
         };
+        let uri = create_if_missing(self.get_uri(path))?;
         match open_document(&uri, open_mode.as_str()) {
             Err(FileIoError::Saf(_)) => {
-                self.evict_cache(path, &uri)?;
-                // Bypass the cache for this one retry. Only a complete live
-                // enumeration of the parent can establish that the file is gone.
-                let uri = self.resolve_uri(path)?;
+                // The cache database lives inside the tree. If the root moved,
+                // a cache write can fail before the provider reports the cause.
+                let resolved = self.resolve_uri(path);
+                if matches!(resolved, Err(FileIoError::PathNotFound(_))) {
+                    self.evict_cache(path, &uri)?;
+                }
+                let uri = create_if_missing(resolved)?;
                 open_document(&uri, open_mode.as_str())
             }
             result => result,
@@ -583,6 +586,10 @@ impl FileIo for AndroidFsIo {
         StorageLocation::Local
     }
 
+    fn library_path_prefix<'a>(&self, _root: &'a Path) -> Option<&'a Path> {
+        None
+    }
+
     fn open(&self, path: &Path, open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError> {
         Ok(Box::new(self.open_sync(path, open_mode)?))
     }
@@ -596,7 +603,7 @@ impl FileIo for AndroidFsIo {
         path: &Path,
         open_mode: OpenMode,
     ) -> Result<Box<dyn FileStream>, FileIoError> {
-        Ok(Box::new(self.open_sync(path, open_mode)?))
+        self.open(path, open_mode)
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileIoError> {
@@ -876,6 +883,42 @@ impl FileIo for AndroidFsIo {
             self.write(path, &[]).await?;
         }
         self.canonicalize(path)
+    }
+
+    async fn ensure_sqlite_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
+        // ExternalStorageProvider exposes local files. Other providers may
+        // hand out a temporary copy and publish it only when the handle closes.
+        if !self
+            .root_uri
+            .starts_with("content://com.android.externalstorage.documents/")
+        {
+            return Err(FileIoError::NotSupported(
+                "this document provider does not support a portable SQLite index; store the index in the configuration directory".into()
+            ));
+        }
+        // Android can serve a read-only descriptor from a mount hidden from
+        // the app. Request the provider's writable view without truncating it.
+        let document = self.open_sync(path, OpenMode::ReadWrite)?;
+        let native_path = fs::read_link(format!("/proc/self/fd/{}", document.as_raw_fd()))?;
+        let granted = document.metadata()?;
+        let native = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&native_path)
+            .and_then(|file| file.metadata())
+            .map_err(|error| {
+                FileIoError::Saf(format!(
+                    "cannot open {} as a writable SQLite file: {error}",
+                    path.display()
+                ))
+            })?;
+        if !native.is_file() || (native.dev(), native.ino()) != (granted.dev(), granted.ino()) {
+            return Err(FileIoError::Saf(format!(
+                "the provider did not expose {} as the same local file for SQLite",
+                path.display()
+            )));
+        }
+        Ok(native_path)
     }
 
     async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {

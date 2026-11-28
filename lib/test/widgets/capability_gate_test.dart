@@ -138,6 +138,8 @@ RequestCapabilities snapshot({
     sessionSnapshotRequest: capability,
     playlistRevisionRequest: capability,
     remotePlaylistRevisionRequest: capability,
+    relayedLoadResolvedItemsRequest: capability,
+    relayedPlaylistRevisionRequest: capability,
     setLikedRequest: capability,
     getLikedRequest: capability,
     complexQueryRequest: capability,

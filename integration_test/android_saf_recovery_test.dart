@@ -65,6 +65,8 @@ void main() {
     final original = before['startup_0.ogg']!;
     expect(original.libraryId, library.catalogLibraryId);
     expect(original.track, isNotEmpty);
+    expect(original.audioAvailability, AudioAvailability.local);
+    expect(original.path, 'startup_0.ogg');
 
     final saf = SafUtil();
     // Start with read-only access to another folder and no grant for a third.

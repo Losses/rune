@@ -7601,6 +7601,313 @@ async fn cast_preflight_and_load_check_renderer_library_grants_over_websocket() 
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relayed_cast_and_revision_check_the_controller_not_only_the_intermediary() -> Result<()> {
+    use crate::backends::remote::connect_remote;
+    use crate::messages::{
+        CastResolvedItemsResponse, RemotePlaylistRevisionRequest,
+        RemoteRequestFailed,
+    };
+
+    let controller_dir = tempfile::tempdir()?;
+    let intermediary_dir = tempfile::tempdir()?;
+    let target_dir = tempfile::tempdir()?;
+    let controller = fixture(controller_dir.path()).await?;
+    let intermediary = fixture(intermediary_dir.path()).await?;
+    let target = fixture(target_dir.path()).await?;
+    let track_id = session_audio(&target, "relay-check.ogg").await?;
+    let track = library_track_for_id(&target, track_id).await?;
+
+    // The controller controls the intermediary, the intermediary controls the target, and the
+    // controller is approved on the target without Control.
+    let intermediary_addr = paired_full(&intermediary, &controller).await?;
+    paired_full(&target, &intermediary).await?;
+    pair(&target, &controller).await?;
+    let controller_info = info(&controller).await?;
+    let mut grants = DeviceGrants::guest();
+    grants.control = false;
+    target
+        .global_params
+        .node
+        .access_policy
+        .set(&controller_info.fingerprint, grants)?;
+    let target_info = info(&target).await?;
+
+    let mut socket = connect_remote(
+        "127.0.0.1",
+        intermediary_addr.port(),
+        &controller.global_params.config_path,
+        controller.global_params.cert_validator.read().await.clone(),
+        &controller.global_params.node.sync_tokens,
+    )
+    .await?;
+
+    let load = LoadResolvedItemsRequest {
+        call_id: None,
+        items: vec![track.into()],
+        start_index: Some(0),
+        mode: PlaylistOperateMode::Replace,
+        expected_revision: None,
+        playback_mode: None,
+        position_seconds: None,
+        play: LoadPlay::Auto,
+    };
+    let cast = CastResolvedItemsRequest {
+        call_id: None,
+        fingerprint: target_info.fingerprint.clone(),
+        load: load.clone(),
+    };
+    let revision_before = target.global_params.node.session()?.queue_revision().await;
+    let queue_before = target.global_params.player.lock().await.get_playlist();
+
+    let (name, payload, _) = controller_request(
+        &mut socket,
+        "CastResolvedItemsRequest",
+        rinf::serialize(&cast)?,
+    )
+    .await?;
+    assert_eq!(name, "RemoteRequestFailed");
+    assert_eq!(
+        rinf::deserialize::<RemoteRequestFailed>(&payload)?.kind,
+        RequestErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        target.global_params.node.session()?.queue_revision().await,
+        revision_before
+    );
+    assert_eq!(
+        target.global_params.player.lock().await.get_playlist(),
+        queue_before
+    );
+
+    let revision_request = RemotePlaylistRevisionRequest {
+        call_id: None,
+        fingerprint: target_info.fingerprint.clone(),
+    };
+    let (name, payload, _) = controller_request(
+        &mut socket,
+        "RemotePlaylistRevisionRequest",
+        rinf::serialize(&revision_request)?,
+    )
+    .await?;
+    assert_eq!(name, "RemoteRequestFailed");
+    assert_eq!(
+        rinf::deserialize::<RemoteRequestFailed>(&payload)?.kind,
+        RequestErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        target.global_params.node.session()?.queue_revision().await,
+        revision_before
+    );
+
+    // Granting the controller Control on the target keeps the direct-control path working.
+    let grants = DeviceGrants::guest();
+    target
+        .global_params
+        .node
+        .access_policy
+        .set(&controller_info.fingerprint, grants)?;
+    let (name, payload, _) = controller_request(
+        &mut socket,
+        "CastResolvedItemsRequest",
+        rinf::serialize(&cast)?,
+    )
+    .await?;
+    assert_eq!(name, "CastResolvedItemsResponse");
+    let response: CastResolvedItemsResponse = rinf::deserialize(&payload)?;
+    assert!(response.result.left_out_items.is_empty());
+    let expected: playback::player::PlayingItem = track.into();
+    wait_player(&target, |status| {
+        status.playlist.len() == 1 && status.playlist[0] == expected
+    })
+    .await?;
+
+    let (name, payload, _) = controller_request(
+        &mut socket,
+        "RemotePlaylistRevisionRequest",
+        rinf::serialize(&revision_request)?,
+    )
+    .await?;
+    assert_eq!(name, "RemotePlaylistRevisionResponse");
+    let revision: crate::messages::RemotePlaylistRevisionResponse =
+        rinf::deserialize(&payload)?;
+    assert_eq!(
+        revision.revision,
+        target.global_params.node.session()?.queue_revision().await
+    );
+    assert!(
+        revision.revision > revision_before,
+        "the granted cast advanced the target queue revision"
+    );
+
+    controller.global_params.node.shutdown().await?;
+    intermediary.global_params.node.shutdown().await?;
+    target.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relaying_to_a_target_older_than_the_relayed_requests_fails_closed() -> Result<()> {
+    use crate::backends::remote::connect_remote;
+    use crate::messages::{RemotePlaylistRevisionRequest, RemoteRequestFailed};
+
+    let controller_dir = tempfile::tempdir()?;
+    let intermediary_dir = tempfile::tempdir()?;
+    let target_dir = tempfile::tempdir()?;
+    let controller = fixture(controller_dir.path()).await?;
+    let intermediary = fixture(intermediary_dir.path()).await?;
+    let target = fixture(target_dir.path()).await?;
+    let track_id = session_audio(&target, "relay-old-target.ogg").await?;
+    let track = library_track_for_id(&target, track_id).await?;
+
+    // The controller controls the intermediary, and the target answers discovery as a device
+    // of the protocol minor before the relayed requests.
+    let old_target = protocol_version::ProtocolVersion {
+        minor: RelayedLoadResolvedItemsRequest::INTRODUCED_MINOR - 1,
+        ..protocol_version::PROTOCOL_VERSION
+    };
+    let intermediary_addr = paired_full(&intermediary, &controller).await?;
+    super::paired_full_with_protocol_version(&target, &intermediary, old_target).await?;
+    let target_info = info(&target).await?;
+
+    let mut socket = connect_remote(
+        "127.0.0.1",
+        intermediary_addr.port(),
+        &controller.global_params.config_path,
+        controller.global_params.cert_validator.read().await.clone(),
+        &controller.global_params.node.sync_tokens,
+    )
+    .await?;
+
+    let revision_before = target.global_params.node.session()?.queue_revision().await;
+    let queue_before = target.global_params.player.lock().await.get_playlist();
+
+    let cast = CastResolvedItemsRequest {
+        call_id: None,
+        fingerprint: target_info.fingerprint.clone(),
+        load: LoadResolvedItemsRequest {
+            call_id: None,
+            items: vec![track.into()],
+            start_index: Some(0),
+            mode: PlaylistOperateMode::Replace,
+            expected_revision: None,
+            playback_mode: None,
+            position_seconds: None,
+            play: LoadPlay::Auto,
+        },
+    };
+    let (name, payload, _) = controller_request(
+        &mut socket,
+        "CastResolvedItemsRequest",
+        rinf::serialize(&cast)?,
+    )
+    .await?;
+    assert_eq!(name, "RemoteRequestFailed");
+    assert_eq!(
+        rinf::deserialize::<RemoteRequestFailed>(&payload)?.kind,
+        RequestErrorKind::PeerNeedsUpdate,
+        "a target that cannot see the controlling device must not be relayed to at all"
+    );
+    assert_eq!(
+        target.global_params.node.session()?.queue_revision().await,
+        revision_before
+    );
+    assert_eq!(
+        target.global_params.player.lock().await.get_playlist(),
+        queue_before
+    );
+
+    let revision_request = RemotePlaylistRevisionRequest {
+        call_id: None,
+        fingerprint: target_info.fingerprint.clone(),
+    };
+    let (name, payload, _) = controller_request(
+        &mut socket,
+        "RemotePlaylistRevisionRequest",
+        rinf::serialize(&revision_request)?,
+    )
+    .await?;
+    assert_eq!(name, "RemoteRequestFailed");
+    assert_eq!(
+        rinf::deserialize::<RemoteRequestFailed>(&payload)?.kind,
+        RequestErrorKind::PeerNeedsUpdate
+    );
+
+    controller.global_params.node.shutdown().await?;
+    intermediary.global_params.node.shutdown().await?;
+    target.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+/// The plain playback control requests keep the wire layout they had before the relayed
+/// request types: a payload encoded by a build of the protocol minor before them must still
+/// decode, and one encoded now must decode on such a build. Both directions are the same
+/// check, so the layouts are encoded by hand in the shape that minor had.
+#[test]
+fn playlist_revision_and_load_requests_decode_the_layout_before_the_relayed_requests()
+-> Result<()> {
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct MasterPlaylistRevisionRequest {
+        call_id: Option<u64>,
+    }
+
+    #[derive(Serialize)]
+    struct MasterLoadResolvedItemsRequest {
+        items: Vec<crate::messages::PlayingItemRef>,
+        start_index: Option<u32>,
+        mode: PlaylistOperateMode,
+        expected_revision: Option<u64>,
+        playback_mode: Option<WirePlaybackMode>,
+        position_seconds: Option<f64>,
+        play: LoadPlay,
+        call_id: Option<u64>,
+    }
+
+    let revision_wire = rinf::serialize(&MasterPlaylistRevisionRequest { call_id: None })?;
+    let revision: PlaylistRevisionRequest = rinf::deserialize(&revision_wire)?;
+    assert_eq!(revision.call_id, None);
+    let revision_wire = rinf::serialize(&MasterPlaylistRevisionRequest { call_id: Some(7) })?;
+    let revision: PlaylistRevisionRequest = rinf::deserialize(&revision_wire)?;
+    assert_eq!(revision.call_id, Some(7));
+
+    let master_load = MasterLoadResolvedItemsRequest {
+        items: vec![PlayingItemRef::LibraryTrack {
+            library_id: "library".to_string(),
+            track: "track".to_string(),
+        }],
+        start_index: Some(2),
+        mode: PlaylistOperateMode::PlayNext,
+        expected_revision: Some(17),
+        playback_mode: Some(WirePlaybackMode::Shuffle),
+        position_seconds: Some(12.5),
+        play: LoadPlay::Play,
+        call_id: Some(23),
+    };
+    let load_wire = rinf::serialize(&master_load)?;
+    let load: LoadResolvedItemsRequest = rinf::deserialize(&load_wire)?;
+    assert_eq!(load.call_id, Some(23));
+    assert_eq!(load.start_index, Some(2));
+    assert_eq!(load.mode, PlaylistOperateMode::PlayNext);
+    assert_eq!(load.expected_revision, Some(17));
+    assert_eq!(load.playback_mode, Some(WirePlaybackMode::Shuffle));
+    assert_eq!(load.position_seconds, Some(12.5));
+    assert_eq!(load.play, LoadPlay::Play);
+    assert_eq!(
+        load.items,
+        vec![PlayingItemRef::LibraryTrack {
+            library_id: "library".to_string(),
+            track: "track".to_string(),
+        }]
+    );
+    // The current encoding of the plain requests is the layout the master minor had: encoding
+    // the decoded requests again produces the master payload byte for byte.
+    assert_eq!(rinf::serialize(&revision)?, revision_wire);
+    assert_eq!(rinf::serialize(&load)?, load_wire);
+    Ok(())
+}
+
 #[test]
 fn cast_resolved_items_request_serializes_one_complete_load() -> Result<()> {
     use crate::messages::{CastResolvedItemsRequest, LoadResolvedItemsRequest, PlayingItemRef};
