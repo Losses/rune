@@ -100,17 +100,6 @@ void main() {
     await expectLater(importPlaylist(), unavailable);
     await playlistFile.writeAsString(playlist);
 
-    // ExternalStorageProvider changes the document ID on rename. Android then
-    // revokes the old tree's grants, including temporary and persisted access.
-    await saf.rename(uri, true, '$name.moved');
-    expect(await moved.exists(), isTrue);
-    expect(await saf.hasPersistedPermission(uri), isFalse);
-    // Restore the same files before scanning so the missing grant alone keeps
-    // Rune from seeing the new track. Raw paths are only used to stage fixtures.
-    await moved.rename(root.path);
-    await _writeTrack(root, 'startup_1.ogg');
-    await expectLater(importPlaylist(), unavailable);
-
     $push('/settings/library');
     final page = find.byType(SettingsLibraryPage);
     await lifecycle.expectVisible(tester, page);
@@ -122,14 +111,38 @@ void main() {
       of: find.byType(ScanLibraryButton),
       matching: find.byType(Button),
     );
-    await tapWhenReady(tester, scanButton);
     final choose = find.text(labels.pickDirectory);
-    await lifecycle.expectVisible(tester, choose);
-    expect(manager.getScanTaskProgress(recordId)?.status, TaskStatus.failed);
-    expect(
-      manager.getScanTaskProgress(recordId)?.scanFailure,
-      ScanFailure.documentFolderUnavailable,
-    );
+    Future<void> expectFolderRecovery() async {
+      await tapWhenReady(tester, scanButton);
+      await lifecycle.expectVisible(tester, choose);
+      final task = manager.getScanTaskProgress(recordId);
+      expect(task?.status, TaskStatus.failed);
+      expect(task?.scanFailure, ScanFailure.documentFolderUnavailable);
+    }
+
+    // Move the directory outside SAF so its tree grant stays in place while
+    // ExternalStorageProvider can no longer return the root document.
+    await root.rename(moved.path);
+    try {
+      await expectFolderRecovery();
+      expect(await _persistedAccess(saf, uri), (true, true));
+      expect(
+        _identity((await _catalog())[original.title]!),
+        _identity(original),
+      );
+      await tapWhenReady(tester, find.text(labels.close));
+    } finally {
+      await moved.rename(root.path);
+    }
+
+    // Renaming through the provider now revokes the original tree grant.
+    await saf.rename(uri, true, '$name.moved');
+    expect(await moved.exists(), isTrue);
+    expect(await saf.hasPersistedPermission(uri), isFalse);
+    await moved.rename(root.path);
+    await _writeTrack(root, 'startup_1.ogg');
+    await expectLater(importPlaylist(), unavailable);
+    await expectFolderRecovery();
     // Both the database count and the public track listing survive grant loss.
     expect(await getMediaFilesCount(), before.length);
     final denied = (await _catalog())[original.title]!;
@@ -199,8 +212,7 @@ void main() {
       );
       expect(manager.getScanTaskProgress(recordId)?.status, TaskStatus.failed);
       await tapWhenReady(tester, find.text(labels.close));
-      await tapWhenReady(tester, scanButton);
-      await lifecycle.expectVisible(tester, choose);
+      await expectFolderRecovery();
     }
     final restoredUri = await chooseFolder(name);
     await lifecycle.waitFor(

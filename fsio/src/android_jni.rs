@@ -14,6 +14,7 @@ pub(super) enum Operation {
 enum Cause {
     AccessDenied,
     Missing,
+    NoCursor,
     Runtime(&'static str),
     Other(&'static str),
 }
@@ -23,6 +24,7 @@ impl Cause {
         match self {
             Self::AccessDenied => "SecurityException",
             Self::Missing => "FileNotFoundException",
+            Self::NoCursor => "provider returned no cursor",
             Self::Runtime(name) | Self::Other(name) => name,
         }
     }
@@ -42,7 +44,7 @@ impl Operation {
             Self::RootQuery => {
                 let detail = format!("query root document: {description}");
                 match cause {
-                    Cause::AccessDenied | Cause::Missing => {
+                    Cause::AccessDenied | Cause::Missing | Cause::NoCursor => {
                         FileIoError::DocumentRootUnavailable(detail)
                     }
                     _ => FileIoError::DocumentListingIncomplete(detail),
@@ -126,14 +128,13 @@ pub(super) fn with_document_env<T>(
 /// Close on all paths, including when reading the cursor raised an exception.
 pub(super) fn with_document_cursor<'local, T>(
     env: &mut JNIEnv<'local>,
+    operation: Operation,
     cursor: &JObject,
     extras: impl FnOnce(&mut JNIEnv<'local>, &JObject) -> anyhow::Result<JObject<'local>>,
     read: impl FnOnce(&mut JNIEnv<'local>, &JObject) -> anyhow::Result<T>,
 ) -> Result<T, FileIoError> {
     if cursor.is_null() {
-        return Err(FileIoError::DocumentListingIncomplete(
-            "provider returned no cursor".into(),
-        ));
+        return Err(operation.error(Cause::NoCursor));
     }
     let rows = (|| {
         let extras = extras(env, cursor)?;
@@ -171,11 +172,11 @@ pub(super) fn with_document_cursor<'local, T>(
 
         read(env, cursor)
     })();
-    let rows = checked_result(env, Operation::List, rows);
+    let rows = checked_result(env, operation, rows);
     let close = env
         .call_method(cursor, "close", "()V", &[])
         .and_then(|v| v.v());
-    let closed = checked_result(env, Operation::List, close.map_err(Into::into));
+    let closed = checked_result(env, operation, close.map_err(Into::into));
     let rows = rows?;
     closed?;
     Ok(rows)

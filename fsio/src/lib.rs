@@ -52,7 +52,7 @@ pub fn is_document_provider_error(error: &anyhow::Error) -> bool {
     ) || is_document_scan_interrupted(error)
 }
 
-/// The root document itself is missing or access to it was denied.
+/// Android could not access the library root document.
 pub fn is_document_root_unavailable(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<FileIoError>(),

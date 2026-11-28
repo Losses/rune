@@ -84,47 +84,92 @@ fn check_worker(vm: &JavaVM, launcher: &GlobalRef) -> Result<()> {
 
 fn check_listings(vm: &JavaVM, launcher: &GlobalRef) -> Result<()> {
     let mut env = vm.attach_current_thread()?;
-    for state in ["null", "empty", "loading", "error", "info", "read failure"] {
-        let state_string = env.new_string(state)?;
-        let cursor = env
-            .call_static_method(
-                launcher,
-                "listing",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[(&state_string).into()],
-            )?
-            .l()?;
-        let mut read = false;
-        let result = with_document_cursor(
-            &mut env,
-            &cursor,
-            |env, cursor| Ok(env.new_local_ref(cursor)?),
-            |env, cursor| {
-                read = true;
-                Ok(env.call_method(cursor, "hasNext", "()Z", &[])?.z()?)
-            },
-        );
-        if state == "empty" {
-            ensure!(
-                matches!(result, Ok(false)),
-                "empty listing rejected: {result:?}"
-            );
-        } else {
-            ensure!(
-                matches!(result, Err(FileIoError::DocumentListingIncomplete(_))),
-                "incomplete {state} listing accepted: {result:?}"
-            );
-        }
-        ensure!(
-            read == matches!(state, "empty" | "read failure"),
-            "read unexpected rows from {state}"
-        );
-        ensure!(!env.exception_check()?, "pending exception after {state}");
-        if !cursor.is_null() {
-            ensure!(
-                env.call_method(cursor, "isClosed", "()Z", &[])?.z()?,
-                "unclosed {state} listing"
-            );
+    for operation in [Operation::RootQuery, Operation::List] {
+        // Finish with an ordinary empty cursor on the same worker after all exceptions.
+        for (state, exception, should_read) in [
+            ("null", None, false),
+            ("loading", None, false),
+            ("error", None, false),
+            ("info", None, false),
+            ("extras denied", Some("SecurityException"), false),
+            ("extras missing", Some("FileNotFoundException"), false),
+            ("read invalid", Some("IllegalStateException"), true),
+            ("read denied", Some("SecurityException"), true),
+            ("read missing", Some("FileNotFoundException"), true),
+            ("close denied", Some("SecurityException"), true),
+            ("close missing", Some("FileNotFoundException"), true),
+            (
+                "read denied, close invalid",
+                Some("SecurityException"),
+                true,
+            ),
+            ("empty", None, true),
+        ] {
+            env.with_local_frame(32, |env| -> Result<()> {
+                let name = env.new_string(state)?;
+                let cursor = env
+                    .call_static_method(
+                        launcher,
+                        "listing",
+                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                        &[(&name).into()],
+                    )?
+                    .l()?;
+                let mut read = false;
+                let result = with_document_cursor(
+                    env,
+                    operation,
+                    &cursor,
+                    |env, cursor| {
+                        Ok(env
+                            .call_method(cursor, "getExtras", "()Ljava/lang/Object;", &[])?
+                            .l()?)
+                    },
+                    |env, cursor| {
+                        read = true;
+                        Ok(env.call_method(cursor, "moveToNext", "()Z", &[])?.z()?)
+                    },
+                );
+                ensure!(!env.exception_check()?, "pending exception after {state}");
+                ensure!(read == should_read, "unexpected row access for {state}");
+                if !cursor.is_null() {
+                    ensure!(
+                        env.call_method(&cursor, "closeCount", "()I", &[])?.i()? == 1,
+                        "cursor was not closed exactly once for {state}"
+                    );
+                }
+                if state == "empty" {
+                    ensure!(
+                        matches!(result, Ok(false)),
+                        "empty listing rejected: {result:?}"
+                    );
+                } else {
+                    let error = result.expect_err("incomplete cursor accepted");
+                    let root_unavailable = matches!(operation, Operation::RootQuery)
+                        && (state == "null"
+                            || matches!(
+                                exception,
+                                Some("SecurityException" | "FileNotFoundException")
+                            ));
+                    let expected = if root_unavailable {
+                        matches!(error, FileIoError::DocumentRootUnavailable(_))
+                    } else {
+                        matches!(error, FileIoError::DocumentListingIncomplete(_))
+                    };
+                    ensure!(expected, "wrong scope for {state}: {error}");
+                    if let Some(class) = exception {
+                        ensure!(
+                            error.to_string().contains(class),
+                            "lost {class} for {state}: {error}"
+                        );
+                    }
+                    ensure!(
+                        !error.to_string().contains("private-provider-message"),
+                        "provider diagnostic escaped for {state}"
+                    );
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())

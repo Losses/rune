@@ -420,7 +420,9 @@ impl DocumentScan {
         let db = fixtures::memory_database(node).await?;
         let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
         Ok(Self {
-            root: tempfile::tempdir()?,
+            // Managed files can be opened through canonical paths. The test
+            // filesystem matches errors by exact path on every open.
+            root: tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir())?)?,
             db,
             actor: node.to_string(),
             store,

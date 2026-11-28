@@ -158,20 +158,20 @@ fn read_cursor(
 /// Use the provider's cursor directly. ndk-saf's list_files maps a null
 /// cursor to an empty folder and does not expose partial results.
 fn query_documents(url: &str, target: DocumentQuery) -> Result<Vec<AndroidFile>, FileIoError> {
-    with_saf(Operation::List, |env| {
+    let (get_id, build_uri, operation) = match target {
+        DocumentQuery::Root => (
+            "getTreeDocumentId",
+            "buildDocumentUriUsingTree",
+            Operation::RootQuery,
+        ),
+        DocumentQuery::Children => (
+            "getDocumentId",
+            "buildChildDocumentsUriUsingTree",
+            Operation::List,
+        ),
+    };
+    with_saf(operation, |env| {
         let (resolver, tree) = resolver_and_uri(env, url)?;
-        let (get_id, build_uri, operation) = match target {
-            DocumentQuery::Root => (
-                "getTreeDocumentId",
-                "buildDocumentUriUsingTree",
-                Operation::RootQuery,
-            ),
-            DocumentQuery::Children => (
-                "getDocumentId",
-                "buildChildDocumentsUriUsingTree",
-                Operation::List,
-            ),
-        };
         let id = env
             .call_static_method(
                 DOCUMENTS_CONTRACT,
@@ -200,6 +200,7 @@ fn query_documents(url: &str, target: DocumentQuery) -> Result<Vec<AndroidFile>,
         let cursor = checked_result(env, operation, query.map_err(Into::into))?;
         Ok(with_document_cursor(
             env,
+            operation,
             &cursor,
             |env, cursor| {
                 Ok(env

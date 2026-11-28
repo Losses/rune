@@ -1,3 +1,4 @@
+import java.io.FileNotFoundException;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -12,17 +13,35 @@ class DocumentProviderJni {
     // value types as DocumentsContract cursor extras.
     public static final class Listing implements AutoCloseable {
         private final String state;
-        private boolean closed;
+        private int closeCount;
 
         Listing(String state) { this.state = state; }
+
+        private void checkStage(String stage) throws FileNotFoundException {
+            if (state.contains(stage + " denied")) throw new SecurityException("private-provider-message");
+            if (state.contains(stage + " missing")) throw new FileNotFoundException("private-provider-message");
+            if (state.contains(stage + " invalid")) throw new IllegalStateException("private-provider-message");
+        }
+
+        public Object getExtras() throws FileNotFoundException {
+            checkStage("extras");
+            return this;
+        }
+
         public boolean getBoolean(String key) { return key.equals("loading") && key.equals(state); }
         public String getString(String key) { return key.equals(state) ? "private-provider-message" : null; }
-        public boolean hasNext() {
-            if (state.equals("read failure")) throw new IllegalStateException("private-provider-message");
+
+        public boolean moveToNext() throws FileNotFoundException {
+            checkStage("read");
             return false;
         }
-        public void close() { closed = true; }
-        public boolean isClosed() { return closed; }
+
+        public void close() throws FileNotFoundException {
+            closeCount++;
+            checkStage("close");
+        }
+
+        public int closeCount() { return closeCount; }
     }
 
     private static Object listing(String state) {
