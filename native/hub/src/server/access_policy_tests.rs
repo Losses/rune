@@ -2792,6 +2792,8 @@ mod access_policy_tests {
             }
             "PlaylistRevisionRequest" => RequestAccess::Control,
             "CastResolvedItemsRequest" | "RemotePlaylistRevisionRequest" => RequestAccess::Control,
+            "RelayedLoadResolvedItemsRequest" => RequestAccess::Control,
+            "RelayedPlaylistRevisionRequest" => RequestAccess::Control,
             "CastPreflightRequest" => RequestAccess::Control,
             "SessionSnapshotRequest" | "RefreshSessionRequest" => RequestAccess::Control,
             "SetLikedRequest" => RequestAccess::ConnectionEdit,
