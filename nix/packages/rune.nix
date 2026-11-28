@@ -103,7 +103,7 @@ let
     inherit version src;
     pname = "libhub";
 
-    cargoHash = "sha256-Ye8oACv/HOgRc9elTndt6nw6lKAeFPnUeFZSAJI6EkQ=";
+    cargoHash = "sha256-7IJ06o6vLt5q5ykvGeld4yye9H77U5tu1C5ndZ3dPRY=";
 
     env = {
       FETCHCONTENT_SOURCE_DIR_UTFCPP = "${utfcppSource}";

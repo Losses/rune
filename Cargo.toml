@@ -20,7 +20,6 @@ opt-level = 3
 
 [patch.crates-io]
 stream-download = { path = "./stream-download" }
-core-graphics = { path = "./core-graphics" }
 # Patched fork to fix MSVC ARM64 (aarch64-pc-windows-msvc): FDK_archdef.h does not
 # recognize _M_ARM64 (VS 18), so the preprocessor falls into the #warning branch
 # and MSVC 14.51 promotes #warning to fatal error C1188. Patch adds an _M_ARM64

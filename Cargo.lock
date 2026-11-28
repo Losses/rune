@@ -10990,7 +10990,3 @@ dependencies = [
  "syn 3.0.6",
  "winnow 1.0.5",
 ]
-
-[[patch.unused]]
-name = "core-graphics"
-version = "0.22.3"
