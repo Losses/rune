@@ -1,26 +1,21 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/main.dart' as app;
-import 'package:rune/providers/library_manager.dart';
 import 'package:rune/providers/library_open_state.dart';
-import 'package:rune/providers/local_folder_picker.dart';
-import 'package:rune/screens/home/widgets/welcome.dart';
 import 'package:rune/screens/library_home/library_home.dart';
 import 'package:rune/screens/tracks/tracks.dart';
 import 'package:rune/test/android_playback_progress_test.dart'
     show trackProgress;
 import 'package:rune/utils/api/fetch_media_files.dart';
 import 'package:rune/utils/api/get_media_files_count.dart';
-import 'package:rune/utils/l10n.dart';
 import 'package:saf_util/saf_util.dart';
 
+import 'android_saf_test_support.dart';
 import 'e2e_library_flow_test.dart' as lifecycle;
 
 const _treeId = String.fromEnvironment('RUNE_SAF_TREE_ID');
@@ -36,18 +31,23 @@ void main() {
     expect(Platform.isAndroid, isTrue);
     expect(_treeId, isNotEmpty);
     expect(['fresh', 'seed', 'reopen'], contains(_phase));
-    app.main(const []);
-    if (_phase != 'reopen') await _register(tester);
-
-    final home = find.byType(LibraryHomePage);
-    await lifecycle.expectVisible(tester, home);
-    final context = tester.element(home);
-    final library = context.read<LibraryOpenStateProvider>();
-    final granted = Uri.parse(library.openLocalFolderPath!);
-    expect(granted.scheme, 'content');
-    expect(granted.authority, _authority);
-    expect(granted.pathSegments, ['tree', _treeId, 'document', _treeId]);
-    expect(await SafUtil().hasPersistedPermission(granted.toString()), isTrue);
+    final LibraryOpenStateProvider library;
+    if (_phase == 'reopen') {
+      app.main(const []);
+      final home = find.byType(LibraryHomePage);
+      await lifecycle.expectVisible(tester, home);
+      library = tester.element(home).read<LibraryOpenStateProvider>();
+      final granted = Uri.parse(library.openLocalFolderPath!);
+      expect(granted.scheme, 'content');
+      expect(granted.authority, _authority);
+      expect(granted.pathSegments, ['tree', _treeId, 'document', _treeId]);
+      expect(
+        await SafUtil().hasPersistedPermission(granted.toString()),
+        isTrue,
+      );
+    } else {
+      library = await openGrantedFixture(tester, _treeId);
+    }
 
     final count = await getMediaFilesCount();
     expect(count, greaterThan(0), reason: 'the scan ingested no tracks');
@@ -87,13 +87,13 @@ void main() {
       PlaybackStatus.latestRustSignal?.message.state,
       isNot(PlaybackState.playing),
     );
-    await _tap(tester, find.text(S.of(context).tracks));
+    await tapWhenReady(tester, find.text(lifecycle.localized(tester).tracks));
     for (final fixture in fixtures) {
       final expected = PlayingItemRefLibraryTrack(
         libraryId: fixture.libraryId,
         track: fixture.track,
       );
-      await _tap(
+      await tapWhenReady(
         tester,
         find.descendant(
           of: find.byType(TracksPage),
@@ -106,13 +106,13 @@ void main() {
       );
       expect(fixture.audioAvailability, AudioAvailability.local);
       expect(fixture.audioOrigin, AudioOrigin.host);
-        expect(
-          fixture.path,
-          fixture.title == 'startup_1.ogg'
-              ? 'Album/startup_1.ogg'
-              : 'startup_0.ogg',
-          reason: 'the catalog path is relative to the granted tree',
-        );
+      expect(
+        fixture.path,
+        fixture.title == 'startup_1.ogg'
+            ? 'Album/startup_1.ogg'
+            : 'startup_0.ogg',
+        reason: 'the catalog path is relative to the granted tree',
+      );
       expect(
         PlaylistUpdate.latestRustSignal?.message.items.map((row) => row.item),
         contains(expected),
@@ -125,62 +125,4 @@ void main() {
       );
     }
   }, timeout: const Timeout(Duration(minutes: 4)));
-}
-
-Future<void> _register(WidgetTester tester) async {
-  final welcome = find.byType(WelcomePage);
-  await lifecycle.expectVisible(tester, welcome);
-  final context = tester.element(welcome);
-  final labels = S.of(context);
-  final library = context.read<LibraryOpenStateProvider>();
-  final manager = context.read<LibraryManagerProvider>();
-  // Start the real picker at this run's fixture. The host confirms it.
-  context.read<LocalFolderPickerProvider>().pickDirectory = (_) async {
-    final picked = await SafUtil().pickDirectory(
-      initialUri: Uri(
-        scheme: 'content',
-        host: _authority,
-        pathSegments: ['document', _treeId],
-      ).toString(),
-      persistablePermission: true,
-      writePermission: true,
-    );
-    return picked?.uri;
-  };
-  await Stream<void>.periodic(const Duration(milliseconds: 250))
-      .asyncMap((_) => Permission.manageExternalStorage.isGranted)
-      .where((granted) => granted)
-      .timeout(const Duration(seconds: 30))
-      .first;
-
-  await _tap(tester, find.text(labels.addLibrary));
-  await _tap(tester, find.text(labels.localFolder));
-  await _tap(tester, find.widgetWithText(Button, labels.confirm));
-  await _tap(tester, find.text(labels.localMode));
-  await lifecycle.waitFor(
-    tester,
-    () => manager.getScanTaskProgress(library.openRecord?.recordId) != null,
-    description: 'the initial scan to start for the selected SAF library',
-  );
-  expect(
-    await manager.waitForScanToComplete(library.openRecord!.recordId),
-    TaskStatus.finished,
-    reason: 'the initial scan must finish for the selected SAF library',
-  );
-}
-
-Future<void> _tap(WidgetTester tester, Finder matches) async {
-  await lifecycle.expectVisible(
-    tester,
-    matches,
-    description: '$matches to appear',
-  );
-  final target = matches.last;
-  await tester.ensureVisible(target);
-  await lifecycle.waitFor(
-    tester,
-    () => target.hitTestable().evaluate().isNotEmpty,
-    description: '$target to accept a tap',
-  );
-  await tester.tap(target.hitTestable());
 }
