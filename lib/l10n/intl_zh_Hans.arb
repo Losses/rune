@@ -122,6 +122,18 @@
   "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
+  "gpuScore": "GPU 性能分数",
+  "@gpuScore": {},
+  "gpuTier": "GPU 性能档位",
+  "@gpuTier": {},
+  "gpuTierValue": "第 {tier} 档",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "cpu": "CPU",
   "@cpu": {},
   "performanceLevel": "性能水平",

@@ -3188,6 +3188,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu_benchmark"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "csv",
+ "flate2",
+ "gpu_catalog",
+ "midas2",
+ "rand 0.9.5",
+ "rayon",
+ "regex",
+ "reqwest 0.12.18",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gpu_catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "regex",
+ "serde",
+]
+
+[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3473,6 +3502,7 @@ dependencies = [
  "futures",
  "futures-channel",
  "futures-util",
+ "gpu_catalog",
  "http-request",
  "humantime",
  "hyper",
@@ -4574,6 +4604,17 @@ dependencies = [
  "log",
  "objc",
  "paste",
+]
+
+[[package]]
+name = "midas2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rand 0.9.5",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

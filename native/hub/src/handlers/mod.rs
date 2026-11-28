@@ -6,6 +6,7 @@ mod controllers;
 mod cover_art;
 mod device_grants;
 mod directory;
+pub(crate) mod gpu;
 mod library_home;
 mod library_manage;
 mod license;

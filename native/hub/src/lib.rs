@@ -131,6 +131,7 @@ async fn main() {
     };
 
     start_standalone_request_receivers();
+    tokio::spawn(handlers::gpu::receive_gpu_benchmark_requests());
     tokio::spawn(session::hosted::receive_hosted_player_events(
         node::node_slot(),
     ));

@@ -102,6 +102,7 @@ fsio = { version = "0.1.0", path = "../../fsio", features = ["endpoint-url"] }
 fsio_browse = { version = "0.1.0", path = "../../fsio-browse" }
 mimetype-detector = "0.1.1"
 http-request = { version = "0.1.0", path = "../../http-request" }
+gpu_catalog = { path = "../../gpu-catalog" }
 
 [build-dependencies]
 anyhow = { version = "1.0.98", features = ["backtrace"] }

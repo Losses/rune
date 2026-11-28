@@ -70,7 +70,8 @@ class SettingsAboutPage extends StatefulWidget {
 
 class _SettingsAboutPageState extends State<SettingsAboutPage> {
   late final Future<SystemInfoResponse> _systemInfoFuture = systemInfo();
-  late final Future<String?> _gpuNameFuture = GpuInfo.getRendererGpu();
+  late final Future<GpuPerformanceInfo?> _gpuPerformanceFuture =
+      GpuInfo.getPerformance();
 
   @override
   Widget build(BuildContext context) {
@@ -78,8 +79,8 @@ class _SettingsAboutPageState extends State<SettingsAboutPage> {
       child: FutureBuilder<SystemInfoResponse>(
         future: _systemInfoFuture,
         builder: (context, systemSnapshot) {
-          return FutureBuilder<String?>(
-            future: _gpuNameFuture,
+          return FutureBuilder<GpuPerformanceInfo?>(
+            future: _gpuPerformanceFuture,
             builder: (context, gpuSnapshot) {
               return SmallerOrEqualTo(
                 deviceType: DeviceType.tablet,
@@ -96,7 +97,7 @@ class _SettingsAboutPageState extends State<SettingsAboutPage> {
                               _LogoSection(),
                               _InfoSection(
                                 data: systemSnapshot.data,
-                                gpuName: gpuSnapshot.data,
+                                gpuPerformance: gpuSnapshot.data,
                               ),
                             ],
                           ),
@@ -116,7 +117,7 @@ class _SettingsAboutPageState extends State<SettingsAboutPage> {
                       Expanded(
                         child: _InfoSection(
                           data: systemSnapshot.data,
-                          gpuName: gpuSnapshot.data,
+                          gpuPerformance: gpuSnapshot.data,
                         ),
                       ),
                     ],
@@ -214,9 +215,9 @@ class _LogoSectionState extends State<_LogoSection> {
 
 class _InfoSection extends StatelessWidget {
   final SystemInfoResponse? data;
-  final String? gpuName;
+  final GpuPerformanceInfo? gpuPerformance;
 
-  const _InfoSection({this.data, this.gpuName});
+  const _InfoSection({this.data, this.gpuPerformance});
 
   @override
   Widget build(BuildContext context) {
@@ -230,7 +231,10 @@ class _InfoSection extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _BuildInfo(data: data),
-                  SystemInfo(data: data, gpuName: gpuName),
+                  SystemInfo(
+                    data: data,
+                    gpuPerformance: gpuPerformance,
+                  ),
                   _ActivationInfo(),
                   _CopyrightInfo(),
                 ],
@@ -247,7 +251,10 @@ class _InfoSection extends StatelessWidget {
                   runSpacing: 24,
                   children: [
                     _BuildInfo(data: data),
-                    SystemInfo(data: data, gpuName: gpuName),
+                    SystemInfo(
+                      data: data,
+                      gpuPerformance: gpuPerformance,
+                    ),
                     _ActivationInfo(),
                     _CopyrightInfo(),
                   ],
@@ -266,21 +273,28 @@ class SystemInfo extends StatelessWidget {
     super.key,
     required this.data,
     this.gpuName,
+    this.gpuPerformance,
   });
 
   final SystemInfoResponse? data;
   final String? gpuName;
+  final GpuPerformanceInfo? gpuPerformance;
 
   @override
   Widget build(BuildContext context) {
+    final s = S.of(context);
+    final score = gpuPerformance?.score;
+    final tier = gpuPerformance?.tier;
     return _InfoTable(
-      title: S.of(context).system,
+      title: s.system,
       rows: [
-        [S.of(context).operatingSystem, data?.systemName ?? ""],
-        [S.of(context).systemVersion, data?.systemOsVersion ?? ""],
-        [S.of(context).kernelVersion, data?.systemKernelVersion ?? ""],
-        [S.of(context).hostName, data?.systemHostName ?? ""],
-        [S.of(context).gpu, gpuName ?? ""],
+        [s.operatingSystem, data?.systemName ?? ""],
+        [s.systemVersion, data?.systemOsVersion ?? ""],
+        [s.kernelVersion, data?.systemKernelVersion ?? ""],
+        [s.hostName, data?.systemHostName ?? ""],
+        [s.gpu, gpuPerformance?.rendererName ?? gpuName ?? ""],
+        [s.gpuScore, score != null ? '$score FPS' : ""],
+        [s.gpuTier, tier != null ? s.gpuTierValue(tier) : ""],
       ],
     );
   }

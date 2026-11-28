@@ -122,6 +122,18 @@
   "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
+  "gpuScore": "GPU Score",
+  "@gpuScore": {},
+  "gpuTier": "GPU Tier",
+  "@gpuTier": {},
+  "gpuTierValue": "Tier {tier}",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "cpu": "CPU",
   "@cpu": {},
   "performanceLevel": "Performance Level",
