@@ -95,6 +95,12 @@ This is stream-download 0.24.5 from crates.io, with its original licenses, used 
   over `TempStorageProvider`, so it exercises a sparse file: it fails when the read is not
   truncated at the hole (memory storage never hands out a hole's bytes, so it cannot guard
   that).
+- Stream item errors (`src/source/mod.rs`, `Source::handle_bytes`): an error from a stream
+  that cannot seek, such as an `AsyncRead` reader, fails the download, so the reader gets an
+  I/O error instead of a normal end of stream. The wrapped reader stream ends after an error,
+  and without seeking nothing can fetch the missing data again. Streams that can seek still
+  log the error and continue. Tests: `src/async_read.rs` (`--features async-read`) and
+  `src/source/lifecycle_tests.rs`; on unpatched 0.24.5 the reader-error test fails.
 
 Regression tests: `src/source/lifecycle_tests.rs` (on unpatched 0.24.5 the cached-seek,
 zero-prefetch, downloader-panic and read-across-gap tests fail; the two gap tests guard
