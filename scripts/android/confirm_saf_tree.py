@@ -22,7 +22,31 @@ def focused_package():
     return None
 
 
-def confirm_folder(folder, app_package):
+def tap(node):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+    subprocess.run(
+        ["adb", "shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2)],
+        check=True,
+    )
+
+
+def open_provider_root(nodes, name):
+    drawer = next((n for n in nodes if n.get("resource-id", "").endswith("/roots_list")), None)
+    if drawer is not None:
+        root = next((n for n in drawer.iter("node") if n.get("text") == name), None)
+        if root is not None:
+            tap(root)
+        return
+    toolbar = next((n for n in nodes if n.get("resource-id", "").endswith("/toolbar")), None)
+    if toolbar is not None:
+        toggle = next((n for n in toolbar.iter("node")
+                       if n.get("class") == "android.widget.ImageButton"
+                       and n.get("clickable") == "true"), None)
+        if toggle is not None:
+            tap(toggle)
+
+
+def confirm_folder(folder, app_package, provider_root=False):
     selected = False
     confirmed = False
     while True:
@@ -47,6 +71,12 @@ def confirm_folder(folder, app_package):
         if selected:
             # Both screens can use android:id/button1. Wait for the dialog.
             ready = not confirmed and any(n.get("resource-id") == "android:id/button2" for n in nodes)
+        elif provider_root:
+            # Some Android pickers ignore INITIAL_URI for a third-party provider.
+            ready = any(n.get("text") == folder
+                        and n.get("resource-id", "").endswith("/breadcrumb_text") for n in nodes)
+            if not ready:
+                open_provider_root(nodes, folder)
         else:
             ready = any(n.get("text") == folder for n in nodes)
         if ready:
@@ -55,11 +85,7 @@ def confirm_folder(folder, app_package):
                     continue
                 if node.get("enabled") != "true":
                     continue
-                x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
-                subprocess.run(
-                    ["adb", "shell", "input", "tap", str((x1 + x2) // 2),
-                     str((y1 + y2) // 2)], check=True,
-                )
+                tap(node)
                 confirmed = selected
                 selected = True
                 break
@@ -71,8 +97,9 @@ if __name__ == "__main__":
     parser.add_argument("folders", nargs="+", help="fixture folders in picker order")
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--package", default="ci.not.rune")
+    parser.add_argument("--provider-root", action="store_true", help="select a named provider root")
     args = parser.parse_args()
     for _ in range(args.count):
         for index, folder in enumerate(args.folders, start=1):
-            confirm_folder(folder, args.package)
+            confirm_folder(folder, args.package, args.provider_root)
             print(f"Confirmed DocumentsUI selection {index}/{len(args.folders)}", flush=True)

@@ -19,9 +19,9 @@ import 'e2e_library_flow_test.dart' as lifecycle;
 Future<LibraryOpenStateProvider> openGrantedFixture(
   WidgetTester tester,
   String treeId, {
+  String authority = 'com.android.externalstorage.documents',
   Future<void> Function()? prepareFixture,
 }) async {
-  const authority = 'com.android.externalstorage.documents';
   app.main(const []);
   final welcome = find.byType(WelcomePage);
   await lifecycle.expectVisible(tester, welcome);
