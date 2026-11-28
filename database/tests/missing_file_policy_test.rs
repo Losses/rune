@@ -201,6 +201,8 @@ async fn missing_host_file_keep_as_remote_marks_unavailable() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_waits_for_a_conclusive_file_lookup() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
     let node = Uuid::new_v4();
     let library = support::SqlLibrary::new(Uuid::new_v4(), node).await?;
     let store = library.sync_store.record_store();
@@ -234,7 +236,7 @@ async fn cleanup_waits_for_a_conclusive_file_lookup() -> Result<()> {
     // The directory remains listable while the link loop makes this lookup fail.
     fs::create_dir(root.join("still-mounted"))?;
     fs::remove_file(&track)?;
-    std::os::unix::fs::symlink("track.ogg", &track)?;
+    symlink("track.ogg", &track)?;
     assert!(fs.exists(&track).is_err());
     scan().await?;
     assert_eq!(
