@@ -1,8 +1,18 @@
 #![recursion_limit = "256"]
 
+use chrono::Local;
 use fmt::time::ChronoLocal;
+use std::env;
+use tracing_appender::rolling;
 pub mod access_policy;
 mod apple_bridge;
+mod apple_music_account;
+mod apple_music_artists;
+mod apple_music_binding;
+mod apple_music_classes;
+mod apple_music_held;
+mod apple_music_import;
+mod apple_music_translate;
 pub mod flutter_bridge;
 #[macro_use]
 mod macros;
@@ -15,6 +25,7 @@ pub mod node;
 pub mod request_error;
 mod request_owner;
 pub mod rpc;
+mod service;
 pub mod session;
 mod subsonic_binding;
 mod subsonic_translate;
@@ -45,6 +56,7 @@ use macros::{receive_node_requests, start_standalone_request_receivers};
 
 use crate::utils::init_logging;
 
+#[derive(Clone)]
 pub struct Session {
     pub public_key: String,
     pub fingerprint: String,
@@ -92,7 +104,7 @@ async fn main() {
         panic!("{e:#?}");
     };
 
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = env::args().collect();
     let enable_log = args.contains(&"--enable-log".to_string());
 
     let scrobbler = ScrobblingManager::new(10, Duration::new(5, 0));
@@ -100,9 +112,9 @@ async fn main() {
 
     let _guard = if enable_log {
         let file_filter = EnvFilter::new("debug");
-        let now = chrono::Local::now();
+        let now = Local::now();
         let file_name = format!("{}.rune.log", now.format("%Y-%m-%d_%H-%M-%S"));
-        let file_appender = tracing_appender::rolling::never(".", file_name);
+        let file_appender = rolling::never(".", file_name);
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
         tracing_subscriber::fmt()
@@ -119,6 +131,9 @@ async fn main() {
     };
 
     start_standalone_request_receivers();
+    tokio::spawn(session::hosted::receive_hosted_player_events(
+        node::node_slot(),
+    ));
     tokio::spawn(receive_node_requests(
         node::node_slot(),
         utils::ProductionNodeRequestHandlers::new(Arc::clone(&scrobbler)),

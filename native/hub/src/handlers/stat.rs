@@ -8,20 +8,20 @@ use ::database::error::ExpectedError;
 use ::database::library_registry::LibraryAccess;
 use ::playback::player::PlayingItem;
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     Session, Signal,
-    handlers::playback::{playing_item_from_request, reject_remote_independent_item},
+    handlers::playback::{
+        item_service_binding, playing_item_from_request, reject_remote_independent_item,
+    },
     library_pool::{LibraryHandle, LibraryPool},
     messages::*,
     node::NodeContext,
     request_error::ExpectedRequestError,
-    subsonic_binding::SubsonicBinding,
-    subsonic_translate::{get_liked_request, set_liked_request},
-    utils::{GlobalParams, ParamsExtractor, require_library, subsonic_binding_for_playback},
+    utils::{GlobalParams, ParamsExtractor, require_library},
 };
-use ::database::library_registry::{LibraryRecordId, LibraryRegistry, ProtocolAdapter};
+use uuid::Uuid;
 
 type LikedParams = (Arc<NodeContext>, Arc<LibraryPool>, Option<LibraryHandle>);
 
@@ -33,39 +33,23 @@ fn liked_params(all_params: &GlobalParams) -> LikedParams {
     )
 }
 
-async fn item_subsonic_binding(
-    node: &Arc<NodeContext>,
+/// The library of a library track. A request's own library is used when it is the track's,
+/// so that a like from another device keeps the commit permit of the library it addressed.
+async fn item_library(
+    pool: &Arc<LibraryPool>,
+    request_library: Option<&LibraryHandle>,
     item: &PlayingItemRef,
-) -> Result<Option<Arc<SubsonicBinding>>> {
-    let PlayingItemRef::LibraryTrack { library_id, .. } = item else {
-        return Ok(None);
-    };
-    let library_id = uuid::Uuid::parse_str(library_id).map_err(|error| {
-        ExpectedRequestError::invalid_input(format!("Invalid library id: {error}"))
-    })?;
-    let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
-    let Ok(record) = registry.record(LibraryRecordId(library_id)) else {
-        return Ok(None);
-    };
-    if !matches!(&record.protocol, ProtocolAdapter::SubsonicTranslate { .. }) {
-        return Ok(None);
-    }
-    if let Some(binding) = node.subsonic_binding(library_id)? {
-        return Ok(Some(binding));
-    }
-    subsonic_binding_for_playback(node, library_id)
-        .await
-        .map(Some)
-}
-
-async fn item_library(pool: &Arc<LibraryPool>, item: &PlayingItemRef) -> Result<LibraryHandle> {
+) -> Result<LibraryHandle> {
     let PlayingItemRef::LibraryTrack { library_id, .. } = item else {
         anyhow::bail!("Liked state requires a library track");
     };
-    let library_id = uuid::Uuid::parse_str(library_id).map_err(|error| {
+    let library_id = Uuid::parse_str(library_id).map_err(|error| {
         ExpectedRequestError::invalid_input(format!("Invalid library id: {error}"))
     })?;
-    pool.acquire_for_request(library_id).await
+    match request_library.filter(|library| library.library_id == library_id) {
+        Some(library) => Ok(library.clone()),
+        None => pool.acquire_for_request(library_id).await,
+    }
 }
 
 impl ParamsExtractor for SetLikedRequest {
@@ -89,11 +73,13 @@ impl Signal for SetLikedRequest {
         let request = dart_signal;
         if let Some(item) = &request.item {
             reject_remote_independent_item(session.as_ref(), item)?;
-            if let Some(binding) = item_subsonic_binding(&node, item).await? {
-                return set_liked_request(&binding, request).await;
+            if let Some(binding) = item_service_binding(&node, ui_library.as_ref(), item).await? {
+                return binding.translate_set_liked_request(request).await;
             }
             let library = match item {
-                PlayingItemRef::LibraryTrack { .. } => item_library(&pool, item).await?,
+                PlayingItemRef::LibraryTrack { .. } => {
+                    item_library(&pool, ui_library.as_ref(), item).await?
+                }
                 PlayingItemRef::IndependentFile { .. } => require_library(ui_library)?,
             };
             let parsed_item = playing_item_from_request(item.clone(), Some(&library)).await?;
@@ -110,7 +96,7 @@ impl Signal for SetLikedRequest {
                 )
                 .into());
             }
-            let file_uuid = uuid::Uuid::parse_str(&track).map_err(|error| {
+            let file_uuid = Uuid::parse_str(&track).map_err(|error| {
                 ExpectedRequestError::invalid_input(format!("Invalid track id: {error}"))
             })?;
             if library.descriptor.access_level() == Some(LibraryAccess::Read) {
@@ -172,11 +158,13 @@ impl Signal for GetLikedRequest {
         let request = dart_signal;
         if let Some(item) = &request.item {
             reject_remote_independent_item(session.as_ref(), item)?;
-            if let Some(binding) = item_subsonic_binding(&node, item).await? {
-                return get_liked_request(&binding, request).await;
+            if let Some(binding) = item_service_binding(&node, ui_library.as_ref(), item).await? {
+                return binding.translate_get_liked_request(request).await;
             }
             let library = match item {
-                PlayingItemRef::LibraryTrack { .. } => item_library(&pool, item).await?,
+                PlayingItemRef::LibraryTrack { .. } => {
+                    item_library(&pool, ui_library.as_ref(), item).await?
+                }
                 PlayingItemRef::IndependentFile { .. } => require_library(ui_library)?,
             };
             let parsed_item = playing_item_from_request(item.clone(), Some(&library)).await?;
@@ -184,7 +172,7 @@ impl Signal for GetLikedRequest {
             let response = match parsed_item {
                 PlayingItem::LibraryTrack { library_id, track }
                     if library_id == library.library_id
-                        && let Ok(file_uuid) = uuid::Uuid::parse_str(&track) =>
+                        && let Ok(file_uuid) = Uuid::parse_str(&track) =>
                 {
                     let Some(file_id) = file_ids_by_uuid(&library.main_db, &[file_uuid])
                         .await?

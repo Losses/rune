@@ -1,6 +1,7 @@
 use rinf::{RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
+use super::playback::PlayingItemRef;
 use crate::rpc::{Slot, UnsupportedReason};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
@@ -19,12 +20,15 @@ pub enum CapabilityReason {
     AccountRoleMissing,
     /// The grants this controller holds do not allow the call, though the owner could grant it.
     NotAllowed,
+    /// The open library is kept on this device, so no other device can use it.
+    DeviceOnly,
 }
 
 /// One field per request in the catalogue (`native/requests`), named after it.
 /// rinf only reads structs written out in source, so this one is kept by hand;
 /// `capability_snapshot` builds it from the catalogue, so a missing or extra
-/// field fails to compile.
+/// field fails to compile. Paired devices read it by position, so a request added later goes
+/// at the end, never in the middle, and counts in `APPENDED_SINCE_2_0`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, RustSignal)]
 pub struct RequestCapabilities {
     pub record_id: Option<String>,
@@ -41,7 +45,7 @@ pub struct RequestCapabilities {
     pub list_local_libraries_request: RequestCapability,
     pub list_library_records_request: RequestCapability,
     pub remove_library_record_request: RequestCapability,
-    pub set_library_background_sync_request: RequestCapability,
+    pub sync_share_library_request: RequestCapability,
     pub list_peer_libraries_request: RequestCapability,
     pub add_remote_library_request: RequestCapability,
     pub get_sync_settings_request: RequestCapability,
@@ -147,13 +151,9 @@ pub struct RequestCapabilities {
     pub system_info_request: RequestCapability,
     pub register_license_request: RequestCapability,
     pub validate_license_request: RequestCapability,
-    pub start_broadcast_request: RequestCapability,
-    pub stop_broadcast_request: RequestCapability,
     pub start_listening_request: RequestCapability,
     pub stop_listening_request: RequestCapability,
     pub get_discovered_device_request: RequestCapability,
-    pub start_server_request: RequestCapability,
-    pub stop_server_request: RequestCapability,
     pub list_clients_request: RequestCapability,
     pub list_paired_servers_request: RequestCapability,
     pub get_ssl_certificate_fingerprint_request: RequestCapability,
@@ -179,6 +179,49 @@ pub struct RequestCapabilities {
     pub open_library_request: RequestCapability,
     pub initialize_node_request: RequestCapability,
     pub run_fs_self_test_request: RequestCapability,
+    pub list_file_dialog_places_request: RequestCapability,
+    pub resolve_file_dialog_path_request: RequestCapability,
+    pub list_file_dialog_folder_request: RequestCapability,
+    pub fetch_file_dialog_thumbnail_request: RequestCapability,
+    pub create_file_dialog_folder_request: RequestCapability,
+    pub rename_file_dialog_entry_request: RequestCapability,
+    pub fetch_artist_page_request: RequestCapability,
+    pub fetch_artist_section_albums_request: RequestCapability,
+    pub pause_reporting_request: RequestCapability,
+    pub register_service_library_request: RequestCapability,
+    pub sign_in_service_library_request: RequestCapability,
+    pub sign_out_service_library_request: RequestCapability,
+    pub set_online_lyrics_request: RequestCapability,
+    pub prepare_handoff_request: RequestCapability,
+    pub cancel_handoff_request: RequestCapability,
+    pub empty_library_cleanup_request: RequestCapability,
+    pub relayed_load_resolved_items_request: RequestCapability,
+    pub relayed_playlist_revision_request: RequestCapability,
+}
+
+impl RequestCapabilities {
+    /// How many fields at the end of a snapshot a paired device of an older build may leave
+    /// out: those appended since protocol 2.0, the two artist page requests of 2.1, the request
+    /// that pauses and reports what it stopped, the three service library requests and the one
+    /// that allows a service library to look lyrics up online, the two local handoff controls,
+    /// the local empty-folder cleanup request, and the two relayed control requests.
+    const APPENDED_SINCE_2_0: usize = 12;
+
+    /// Reads a snapshot a paired device sent. A device of an older build ends it before the
+    /// fields appended since, so those are read as refused for a device too old to answer them.
+    /// An older device reads a newer snapshot, which is longer, as far as its own fields go.
+    pub(crate) fn from_peer(payload: &[u8]) -> anyhow::Result<Self> {
+        rinf::deserialize(payload).or_else(|error| {
+            let too_old = rinf::serialize(&RequestCapability::Disabled {
+                reason: CapabilityReason::PeerTooOld,
+            })?;
+            (1..=Self::APPENDED_SINCE_2_0)
+                .find_map(|missing| {
+                    rinf::deserialize(&[payload, &too_old.repeat(missing)].concat()).ok()
+                })
+                .ok_or_else(|| error.into())
+        })
+    }
 }
 
 impl From<Slot> for RequestCapability {
@@ -208,3 +251,203 @@ impl From<Slot> for RequestCapability {
 }
 
 crate::implement_rinf_rust_signal_trait!(RequestCapabilities);
+
+/// What the current item of this device's player supports of the requests a device answers by
+/// the library of the item they name (`RequestRouting::Item` in the catalogue), one field per
+/// request, named after it, as that library's implementation declares in its item slots. The
+/// open library's [`RequestCapabilities`] cannot say this, as the queue may hold items of other
+/// libraries. Sent before the status that first names `item`; Dart applies it only while `item`
+/// plays. Kept by hand for rinf like [`RequestCapabilities`]; `item_capability_snapshot` builds
+/// it from the catalogue, so a missing or extra field fails to compile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, RustSignal)]
+pub struct PlayingItemCapabilities {
+    pub item: Option<PlayingItemRef>,
+    pub set_liked_request: RequestCapability,
+    pub get_liked_request: RequestCapability,
+    pub get_lyric_by_track_id_request: RequestCapability,
+    pub get_primary_color_by_track_id_request: RequestCapability,
+}
+
+crate::implement_rinf_rust_signal_trait!(PlayingItemCapabilities);
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use super::{CapabilityReason, RequestCapabilities, RequestCapability};
+
+    const TOO_OLD: RequestCapability = RequestCapability::Disabled {
+        reason: CapabilityReason::PeerTooOld,
+    };
+
+    /// A snapshot of this version, and how it is sent. One request of the fields protocol 2.0
+    /// has is refused, so a field read from the wrong place shows.
+    fn current() -> Result<(RequestCapabilities, Vec<u8>)> {
+        // More fields than it has, the rest unread.
+        let mut payload = rinf::serialize(&(Some("record".to_owned()), 3_u64, None::<String>))?;
+        for _ in 0..1000 {
+            payload.extend(rinf::serialize(&RequestCapability::Available)?);
+        }
+        let current = RequestCapabilities {
+            next_request: RequestCapability::Disabled {
+                reason: CapabilityReason::NotAllowed,
+            },
+            ..rinf::deserialize(&payload)?
+        };
+        let full = rinf::serialize(&current)?;
+        Ok((current, full))
+    }
+
+    #[test]
+    fn a_snapshot_from_a_device_of_protocol_2_0_reads_the_requests_added_since_as_too_old()
+    -> Result<()> {
+        let (current, full) = current()?;
+        // A device of 2.0 sends the same snapshot without the fields appended since.
+        let appended = rinf::serialize(&(
+            current.fetch_artist_page_request,
+            current.fetch_artist_section_albums_request,
+            current.pause_reporting_request,
+            current.register_service_library_request,
+            current.sign_in_service_library_request,
+            current.sign_out_service_library_request,
+            current.set_online_lyrics_request,
+            current.prepare_handoff_request,
+            current.cancel_handoff_request,
+            current.empty_library_cleanup_request,
+            current.relayed_load_resolved_items_request,
+            current.relayed_playlist_revision_request,
+        ))?;
+        let old = &full[..full.len() - appended.len()];
+
+        assert_eq!(
+            RequestCapabilities::from_peer(old)?,
+            RequestCapabilities {
+                fetch_artist_page_request: TOO_OLD,
+                fetch_artist_section_albums_request: TOO_OLD,
+                pause_reporting_request: TOO_OLD,
+                register_service_library_request: TOO_OLD,
+                sign_in_service_library_request: TOO_OLD,
+                sign_out_service_library_request: TOO_OLD,
+                set_online_lyrics_request: TOO_OLD,
+                prepare_handoff_request: TOO_OLD,
+                cancel_handoff_request: TOO_OLD,
+                empty_library_cleanup_request: TOO_OLD,
+                relayed_load_resolved_items_request: TOO_OLD,
+                relayed_playlist_revision_request: TOO_OLD,
+                ..current.clone()
+            }
+        );
+        // A snapshot of this version reads as it is.
+        assert_eq!(RequestCapabilities::from_peer(&full)?, current);
+        // One that ends before more fields than were appended since 2.0 is not a snapshot.
+        let field = rinf::serialize(&RequestCapability::Available)?.len();
+        assert!(RequestCapabilities::from_peer(&old[..old.len() - field]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_from_a_device_of_protocol_2_1_reads_the_service_library_requests_as_too_old()
+    -> Result<()> {
+        let (current, full) = current()?;
+        // A device of a 2.1 build before them sends the same snapshot without the service
+        // library fields appended last.
+        let appended = rinf::serialize(&(
+            current.register_service_library_request,
+            current.sign_in_service_library_request,
+            current.sign_out_service_library_request,
+            current.set_online_lyrics_request,
+            current.prepare_handoff_request,
+            current.cancel_handoff_request,
+            current.empty_library_cleanup_request,
+            current.relayed_load_resolved_items_request,
+            current.relayed_playlist_revision_request,
+        ))?;
+        let old = &full[..full.len() - appended.len()];
+
+        assert_eq!(
+            RequestCapabilities::from_peer(old)?,
+            RequestCapabilities {
+                register_service_library_request: TOO_OLD,
+                sign_in_service_library_request: TOO_OLD,
+                sign_out_service_library_request: TOO_OLD,
+                set_online_lyrics_request: TOO_OLD,
+                prepare_handoff_request: TOO_OLD,
+                cancel_handoff_request: TOO_OLD,
+                empty_library_cleanup_request: TOO_OLD,
+                relayed_load_resolved_items_request: TOO_OLD,
+                relayed_playlist_revision_request: TOO_OLD,
+                ..current.clone()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_requests_added_since_protocol_2_0_are_the_last_of_a_snapshot() -> Result<()> {
+        // Paired devices read a snapshot by position, so a request in the middle would move
+        // every later one for a device of 2.0, in both directions.
+        let (current, full) = current()?;
+        let refused = RequestCapability::Disabled {
+            reason: CapabilityReason::AccountRoleMissing,
+        };
+        let appended = [
+            RequestCapabilities {
+                fetch_artist_page_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                fetch_artist_section_albums_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                pause_reporting_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                register_service_library_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                sign_in_service_library_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                sign_out_service_library_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                set_online_lyrics_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                prepare_handoff_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                cancel_handoff_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                empty_library_cleanup_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                relayed_load_resolved_items_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                relayed_playlist_revision_request: refused,
+                ..current.clone()
+            },
+        ];
+        assert_eq!(appended.len(), RequestCapabilities::APPENDED_SINCE_2_0);
+        let one = rinf::serialize(&RequestCapability::Available)?.len();
+        let of_2_0 = full.len() - appended.len() * one;
+        for (place, snapshot) in appended.iter().enumerate() {
+            let sent = rinf::serialize(snapshot)?;
+            let differs = full.iter().zip(&sent).position(|(a, b)| a != b);
+            assert_eq!(differs, Some(of_2_0 + place * one));
+        }
+        Ok(())
+    }
+}

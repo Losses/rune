@@ -40,10 +40,28 @@ pub trait TargetRequest: TypedRequest {
     const ACCESS: RequestAccess;
     const BODY_LIBRARIES: BodyLibraries;
     const INTRODUCED_MINOR: u32;
+    /// Whether this device answers the request by the library of the item it names, whichever
+    /// library the UI has open.
+    const ROUTED_BY_ITEM: bool = false;
 
     fn slot(slots: &RequestSlots) -> Slot;
 
     fn set_slot(_slots: &mut RequestSlots, _slot: Slot) {}
+
+    /// Visits the libraries the request names, for a request another device may be sent: one
+    /// that devices serve to each other, which names them as [`NamedLibraries`] says. A
+    /// request only this device serves names none here.
+    fn visit_forwarded_libraries<'a>(&'a self, _visit: &mut dyn FnMut(&'a str)) {}
+
+    /// Whether the request, for one another device may be sent, lists items of a library
+    /// `kept` names, as [`NamedLibraries::lists_kept`] says.
+    fn forwarded_lists_kept(&self, _kept: &dyn Fn(&str) -> bool) -> bool {
+        false
+    }
+
+    /// Leaves out of the request, for one another device may be sent, the items
+    /// [`Self::forwarded_lists_kept`] finds.
+    fn leave_kept_out_of_forwarded(&mut self, _kept: &dyn Fn(&str) -> bool) {}
 
     fn translate<'a>(
         &'a self,
@@ -70,6 +88,15 @@ pub trait NamedLibraries {
 
     /// Visit the id of every library this value names, as it appears on the wire.
     fn visit_libraries<'a>(&'a self, visit: &mut dyn FnMut(&'a str));
+
+    /// Whether the value lists items of a library `kept` names: items it names only to skip
+    /// or select them, without reading their libraries, so it does not name those libraries.
+    fn lists_kept(&self, _kept: &dyn Fn(&str) -> bool) -> bool {
+        false
+    }
+
+    /// Leaves out the items [`Self::lists_kept`] finds.
+    fn leave_out_kept(&mut self, _kept: &dyn Fn(&str) -> bool) {}
 }
 
 macro_rules! names_no_library {
@@ -94,6 +121,16 @@ impl<T: NamedLibraries> NamedLibraries for Option<T> {
             value.visit_libraries(visit);
         }
     }
+
+    fn lists_kept(&self, kept: &dyn Fn(&str) -> bool) -> bool {
+        self.as_ref().is_some_and(|value| value.lists_kept(kept))
+    }
+
+    fn leave_out_kept(&mut self, kept: &dyn Fn(&str) -> bool) {
+        if let Some(value) = self {
+            value.leave_out_kept(kept);
+        }
+    }
 }
 
 impl<T: NamedLibraries> NamedLibraries for Vec<T> {
@@ -102,6 +139,16 @@ impl<T: NamedLibraries> NamedLibraries for Vec<T> {
     fn visit_libraries<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
         for value in self {
             value.visit_libraries(visit);
+        }
+    }
+
+    fn lists_kept(&self, kept: &dyn Fn(&str) -> bool) -> bool {
+        self.iter().any(|value| value.lists_kept(kept))
+    }
+
+    fn leave_out_kept(&mut self, kept: &dyn Fn(&str) -> bool) {
+        for value in self {
+            value.leave_out_kept(kept);
         }
     }
 }
@@ -155,8 +202,9 @@ pub(crate) fn narrow_slot(slot: Slot, introduced_minor: u32, peer_minor: u32) ->
 mod tests {
     use super::{RequestSlots, Slot, TargetRequest, UnsupportedReason};
     use crate::messages::{
-        FetchAllPlaylistsRequest, FetchCollectionByIdsRequest, FetchMediaFileByIdsRequest,
-        GetLikedRequest, PlayRequest, SearchForRequest, SetLikedRequest, SetPlaybackModeRequest,
+        FetchAllPlaylistsRequest, FetchArtistPageRequest, FetchArtistSectionAlbumsRequest,
+        FetchCollectionByIdsRequest, FetchMediaFileByIdsRequest, GetLikedRequest, PlayRequest,
+        SearchForRequest, SetLikedRequest, SetPlaybackModeRequest,
     };
     use subsonic::{SubsonicProbe, SubsonicRoles};
 
@@ -199,6 +247,46 @@ mod tests {
         assert_eq!(PlayRequest::slot(&jukebox), Slot::Translate);
         assert_eq!(SetPlaybackModeRequest::slot(&jukebox), Slot::Translate);
     }
+
+    #[test]
+    fn each_library_declares_the_artist_page_in_its_own_table() {
+        let unsupported = Slot::Unsupported {
+            reason: UnsupportedReason::NotImplemented,
+        };
+        // The open local library answers it itself and Subsonic never did, and a Rune peer
+        // forwards it as it does the other library requests.
+        assert_eq!(
+            FetchArtistPageRequest::slot(&RequestSlots::local()),
+            Slot::Native
+        );
+        let subsonic = RequestSlots::subsonic(&SubsonicProbe {
+            api_version: "1.16.1".into(),
+            open_subsonic: false,
+            server_type: None,
+            server_version: None,
+            extensions: Vec::new(),
+            roles: SubsonicRoles::default(),
+            roles_known: true,
+        });
+        assert_eq!(FetchArtistPageRequest::slot(&subsonic), unsupported);
+        assert_eq!(
+            FetchArtistPageRequest::slot(&RequestSlots::rune()),
+            Slot::Forward
+        );
+        // Its albums go the same way.
+        assert_eq!(
+            FetchArtistSectionAlbumsRequest::slot(&RequestSlots::local()),
+            Slot::Native
+        );
+        assert_eq!(
+            FetchArtistSectionAlbumsRequest::slot(&subsonic),
+            unsupported
+        );
+        assert_eq!(
+            FetchArtistSectionAlbumsRequest::slot(&RequestSlots::rune()),
+            Slot::Forward
+        );
+    }
 }
 
 #[cfg(test)]
@@ -217,5 +305,26 @@ mod narrow_tests {
             reason: UnsupportedReason::OwnerOnly,
         };
         assert_eq!(narrow_slot(owner_only, 2, 0), owner_only);
+    }
+
+    #[test]
+    fn artist_requests_are_not_forwarded_to_a_peer_of_minor_zero() {
+        use super::TargetRequest;
+        use crate::macros::RequestSlots;
+        use crate::messages::{FetchArtistPageRequest, FetchArtistSectionAlbumsRequest};
+        let too_old = Slot::Unsupported {
+            reason: UnsupportedReason::PeerTooOld,
+        };
+        let mut old_peer = RequestSlots::rune();
+        old_peer.narrow_to_minor(0);
+        assert_eq!(FetchArtistPageRequest::slot(&old_peer), too_old);
+        assert_eq!(FetchArtistSectionAlbumsRequest::slot(&old_peer), too_old);
+        let mut new_peer = RequestSlots::rune();
+        new_peer.narrow_to_minor(1);
+        assert_eq!(FetchArtistPageRequest::slot(&new_peer), Slot::Forward);
+        assert_eq!(
+            FetchArtistSectionAlbumsRequest::slot(&new_peer),
+            Slot::Forward
+        );
     }
 }

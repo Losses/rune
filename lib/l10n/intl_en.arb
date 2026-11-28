@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "The title of the button in the settings page that triggers the 'Reset Library History' action."
   },
-  "factoryResetSubtitle": "Remove all items from the library list.",
+  "factoryResetSubtitle": "Remove all items from the library list, and the playlists, mixes and likes Rune keeps on this device for streaming libraries.",
   "@factoryResetSubtitle": {
     "description": "The descriptive text for the 'Factory Reset' button in the settings interface."
   },
@@ -635,7 +635,7 @@
   "@resetLibraryQuestion": {
     "description": "Modal title asking users if they want to reset the library."
   },
-  "resetLibrarySubtitle": "Resetting the library will clear your file open history. Your existing media library will remain unchanged. Do you want to proceed?",
+  "resetLibrarySubtitle": "Resetting the library will clear your file open history and permanently delete the playlists, mixes and likes Rune keeps on this device for streaming libraries. Your existing media library will remain unchanged. Do you want to proceed?",
   "@resetLibrarySubtitle": {},
   "unavailable": "Unavailable",
   "@unavailable": {
@@ -975,6 +975,18 @@
   "@registerInvalidSubtitle": {
     "description": "The content of the invalid register key modal"
   },
+  "importM3u8AmbiguousSubtitle": "Your tracks have been imported, but some entries matched multiple files. Rune imported one match for each.",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "Matched multiple files",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "Not found",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "Partially Successful",
   "@importM3u8Success": {
     "description": "The title of the partially import success modal"
@@ -1163,10 +1175,6 @@
   "@addNeighborManuallySubtitle": {
     "description": "Clarify 'local network' ≠ public internet (e.g. IP/port within LAN). 'connect' implies establishing a direct link, not just visibility."
   },
-  "stop": "Stop",
-  "@stop": {
-    "description": "Action button to terminate active."
-  },
   "deviceFingerprint": "Device Fingerprint",
   "@deviceFingerprint": {
     "description": "A unique identifier for the device, used for secure identification and connection."
@@ -1227,13 +1235,13 @@
   "@server": {
     "description": "The settings page title for controlling media player sharing behaviors. Includes managing authorized users and broadcasting device presence."
   },
-  "serverControl": "Server Control",
-  "@serverControl": {
-    "description": "Section title for controlling the local network server. 'Server' here refers to the background service that handles device discovery."
+  "mediaServer": "Media Server",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "Start the server to allow other devices to discover this device on the local network.",
-  "@serverControlSubtitle": {
-    "description": "Clarify that the server only operates on the local network. Emphasize that starting enables visibility to others."
+  "mediaServerSubtitle": "Let other devices connect to this device to sync libraries and control playback. Turn off to refuse every connection.",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "Network Interface",
   "@selectInterface": {
@@ -1423,6 +1431,10 @@
       }
     }
   },
+  "visualizerNoAnswer": "The visualizer did not answer.",
+  "@visualizerNoAnswer": {
+    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
+  },
   "visualizerDeleteScene": "Delete Scene",
   "@visualizerDeleteScene": {
     "description": "Button and dialog title that delete an imported visualizer scene."
@@ -1502,13 +1514,29 @@
     "description": "Explains that disabling downloads does not delete audio."
   },
   "audioUnavailable": "Audio Unavailable",
+  "allowRemoteControl": "Allow Remote Control",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "Let paired devices control playback on this device.",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
   "allowPairedSync": "Allow Paired Sync",
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
-  "allowPairedSyncDescription": "Turn off to stop other devices from connecting to this device.",
+  "allowPairedSyncDescription": "Let paired devices sync libraries with this device.",
   "@allowPairedSyncDescription": {
     "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "Sync with Devices Automatically",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "Keep libraries that are not open in sync with paired devices. The open library always syncs.",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
   },
   "offlineCleanupDefault": "Delete Unneeded Downloads",
   "@offlineCleanupDefault": {
@@ -1648,6 +1676,7 @@
   },
   "requestPublicKeyMismatch": "The device key does not match its fingerprint.",
   "requestRegistrationConflict": "A device with this fingerprint is already registered.",
+  "peerMetadataSyncRetrying": "Library sync interrupted. Retrying…",
   "remoteLibraryReconnecting": "Reconnecting to {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1692,13 +1721,39 @@
   "libraryUntrusted": "This device is not trusted.",
   "libraryInvalidSource": "This folder cannot be used as a library.",
   "libraryStorageFailure": "The library could not be saved.",
+  "documentFolderUnavailable": "Rune could not access the library folder. Make sure the folder is available, then choose it again under Add Library → Local Folder to restore access.",
+  "selectOriginalLibraryFolder": "You selected a different folder. Select the original library folder to restore access to its tracks.",
+  "restoreDocumentFolderAccess": "Rune could not access the library folder. Make sure it is available, then select the same folder to restore access and scan again.",
+  "libraryNewerVersion": "This library was made by a newer version of Rune. Update Rune on this device to open it.",
+  "libraryShareStoreUnavailable": "Shared storage is unavailable. Sync will retry automatically.",
+  "@libraryShareStoreUnavailable": {
+    "description": "Shown when the shared storage holding the library is unreachable and the share sync retries on its own."
+  },
+  "libraryShareStoreUnavailableOnRequest": "Shared storage is unavailable.",
+  "@libraryShareStoreUnavailableOnRequest": {
+    "description": "Shown when a sync the user asked for could not reach the shared storage. Nothing is retried on its own."
+  },
   "libraryRemoteNotAuthorized": "The device did not allow this connection.",
   "libraryRemoteUnreachable": "The device could not be reached.",
   "libraryRemoteProtocolFailure": "The device returned an incompatible response.",
   "libraryProtocolIncompatible": "This device uses an incompatible protocol version.",
   "libraryNotSupportedYet": "This library type is not supported yet.",
-  "turnOnBackgroundSync": "Turn On Background Sync",
-  "turnOffBackgroundSync": "Turn Off Background Sync",
+  "autoShareSync": "Sync Shared Libraries Automatically",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "Keep libraries stored in a shared folder in sync while they are not open. The open library always syncs.",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "Sync Now",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "Syncing",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
   "shareLibraryModeSubtitle": "Where should Rune store your index?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1728,10 +1783,423 @@
   "libraryOpenDalUnreachable": "Check the server address and network connection.",
   "libraryOpenDalNotFolder": "Check that the selected folder exists and is accessible.",
   "libraryOpenDalReadOnly": "Choose a writable folder to keep the index in the share.",
+  "libraryShareIdentityChanged": "The shared library at this location has changed. Sync cannot continue with the previous identity.",
   "subsonic": "Subsonic",
   "subsonicSubtitle": "Connect to a Subsonic music server.",
   "playOnThisDevice": "Play on This Device",
   "controlServerPlayer": "Control the Server's Player",
-  "howDoYouWantToUseIt": "How do you want to use it?"
-
+  "howDoYouWantToUseIt": "How do you want to use it?",
+  "fileDialogOpenTitle": "Open",
+  "@fileDialogOpenTitle": {
+    "description": "Title of the file dialog when opening a file."
+  },
+  "fileDialogSaveTitle": "Save As",
+  "@fileDialogSaveTitle": {
+    "description": "Title of the file dialog when saving a file."
+  },
+  "fileDialogFolderTitle": "Select Folder",
+  "@fileDialogFolderTitle": {
+    "description": "Title of the file dialog when picking a folder."
+  },
+  "fileDialogOpen": "Open",
+  "@fileDialogOpen": {
+    "description": "Button and menu command that opens the selected file or folder in the file dialog."
+  },
+  "fileDialogSelectFolder": "Select Folder",
+  "@fileDialogSelectFolder": {
+    "description": "Confirm button of the file dialog when picking a folder."
+  },
+  "fileDialogFileName": "File Name",
+  "@fileDialogFileName": {
+    "description": "Label of the file dialog's file name box."
+  },
+  "fileDialogSaveAsType": "Save as Type",
+  "@fileDialogSaveAsType": {
+    "description": "Label of the file type box when saving."
+  },
+  "fileDialogFileTypes": "File Types",
+  "@fileDialogFileTypes": {
+    "description": "Accessible name of the file type box when opening files."
+  },
+  "fileDialogAllFiles": "All Files",
+  "@fileDialogAllFiles": {
+    "description": "File type entry that shows every file."
+  },
+  "fileDialogForward": "Forward",
+  "@fileDialogForward": {
+    "description": "Button that goes forward to the next folder."
+  },
+  "fileDialogRecentLocations": "Recent Locations",
+  "@fileDialogRecentLocations": {
+    "description": "Button listing folders visited in the file dialog."
+  },
+  "fileDialogUp": "Up",
+  "@fileDialogUp": {
+    "description": "Button that goes to the parent folder."
+  },
+  "fileDialogAddress": "Address",
+  "@fileDialogAddress": {
+    "description": "Accessible name of the file dialog's address bar."
+  },
+  "fileDialogSearchIn": "Search {folder}",
+  "@fileDialogSearchIn": {
+    "description": "Placeholder of the search box; folder is the folder being shown.",
+    "placeholders": {
+      "folder": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogNewFolder": "New Folder",
+  "@fileDialogNewFolder": {
+    "description": "Command that creates a folder; also the new folder's first name."
+  },
+  "fileDialogView": "View",
+  "@fileDialogView": {
+    "description": "Menu of layouts for the items."
+  },
+  "fileDialogExtraLargeIcons": "Extra Large Icons",
+  "fileDialogLargeIcons": "Large Icons",
+  "fileDialogMediumIcons": "Medium Icons",
+  "fileDialogSmallIcons": "Small Icons",
+  "fileDialogList": "List",
+  "@fileDialogList": {
+    "description": "Layout that lists items in columns."
+  },
+  "fileDialogDetails": "Details",
+  "@fileDialogDetails": {
+    "description": "Layout that shows items with columns of details."
+  },
+  "fileDialogTiles": "Tiles",
+  "@fileDialogTiles": {
+    "description": "Layout that shows items as tiles."
+  },
+  "fileDialogContent": "Content",
+  "@fileDialogContent": {
+    "description": "Layout that shows items with their details on one line."
+  },
+  "fileDialogHiddenItems": "Hidden Items",
+  "@fileDialogHiddenItems": {
+    "description": "Toggle that shows hidden files and folders."
+  },
+  "fileDialogName": "Name",
+  "@fileDialogName": {
+    "description": "Column header and sort option."
+  },
+  "fileDialogDateModified": "Date Modified",
+  "@fileDialogDateModified": {
+    "description": "Column header and sort option."
+  },
+  "fileDialogSize": "Size",
+  "@fileDialogSize": {
+    "description": "Column header and sort option."
+  },
+  "fileDialogAscending": "Ascending",
+  "@fileDialogAscending": {
+    "description": "Sort direction."
+  },
+  "fileDialogDescending": "Descending",
+  "@fileDialogDescending": {
+    "description": "Sort direction."
+  },
+  "fileDialogFileFolder": "File Folder",
+  "@fileDialogFileFolder": {
+    "description": "Type shown for folders."
+  },
+  "fileDialogFileOfType": "{extension} File",
+  "@fileDialogFileOfType": {
+    "description": "Type shown for a file; extension is its extension in capitals, such as FLAC.",
+    "placeholders": {
+      "extension": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogFile": "File",
+  "@fileDialogFile": {
+    "description": "Type shown for a file without an extension."
+  },
+  "fileDialogQuickAccess": "Quick Access",
+  "@fileDialogQuickAccess": {
+    "description": "Navigation pane group of the folders pinned in the system's file browser."
+  },
+  "fileDialogThisDevice": "This Device",
+  "@fileDialogThisDevice": {
+    "description": "Navigation pane group of this device's folders and drives."
+  },
+  "fileDialogDesktop": "Desktop",
+  "fileDialogDocuments": "Documents",
+  "fileDialogDownloads": "Downloads",
+  "fileDialogMusic": "Music",
+  "fileDialogPictures": "Pictures",
+  "fileDialogVideos": "Videos",
+  "fileDialogLocalDisk": "Local Disk",
+  "@fileDialogLocalDisk": {
+    "description": "Name of a drive without a label."
+  },
+  "fileDialogRemovableDisk": "Removable Disk",
+  "@fileDialogRemovableDisk": {
+    "description": "Name of a removable drive without a label."
+  },
+  "fileDialogOpticalDrive": "Optical Drive",
+  "@fileDialogOpticalDrive": {
+    "description": "Name of a CD or DVD drive without a label."
+  },
+  "fileDialogNetworkDrive": "Network Drive",
+  "@fileDialogNetworkDrive": {
+    "description": "Name of a network drive without a label."
+  },
+  "fileDialogDriveName": "{name} ({drive})",
+  "@fileDialogDriveName": {
+    "description": "A drive's name with its letter or mount point, such as Local Disk (C:).",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "drive": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogFreeSpace": "{free} free of {total}",
+  "@fileDialogFreeSpace": {
+    "description": "Free space of a drive.",
+    "placeholders": {
+      "free": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogCopyAsPath": "Copy as Path",
+  "@fileDialogCopyAsPath": {
+    "description": "Context menu command that copies the item's path."
+  },
+  "fileDialogRename": "Rename",
+  "@fileDialogRename": {
+    "description": "Context menu command that renames the item."
+  },
+  "fileDialogEmptyFolder": "This folder is empty.",
+  "fileDialogNoMatches": "No items match your search.",
+  "fileDialogNotFound": "Cannot find {location}. Check the spelling and try again.",
+  "@fileDialogNotFound": {
+    "placeholders": {
+      "location": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogFileNotFound": "Cannot find the file {name}. Check the file name and try again.",
+  "@fileDialogFileNotFound": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogPathNotFound": "The path {name} does not exist. Check the path and try again.",
+  "@fileDialogPathNotFound": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogFolderNotFound": "The folder {name} does not exist. Check the folder name and try again.",
+  "@fileDialogFolderNotFound": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogSizeColumnToFit": "Size Column to Fit",
+  "fileDialogSizeAllColumnsToFit": "Size All Columns to Fit",
+  "fileDialogChangeView": "Change Your View",
+  "fileDialogMoreOptions": "More Options",
+  "fileDialogPermissionDenied": "You do not have permission to access {location}.",
+  "@fileDialogPermissionDenied": {
+    "placeholders": {
+      "location": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogUnavailable": "{location} is unavailable. Check that the drive is connected and try again.",
+  "@fileDialogUnavailable": {
+    "placeholders": {
+      "location": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogNotAFolder": "{location} is a file and cannot be opened as a folder.",
+  "@fileDialogNotAFolder": {
+    "placeholders": {
+      "location": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogAlreadyExists": "An item named {name} already exists in this location.",
+  "@fileDialogAlreadyExists": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogInvalidName": "{name} cannot be used as a name here.",
+  "@fileDialogInvalidName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogConfirmSaveAs": "Confirm Save As",
+  "@fileDialogConfirmSaveAs": {
+    "description": "Title of the question asked before replacing a file."
+  },
+  "fileDialogReplacePrompt": "{name} already exists. Do you want to replace it?",
+  "@fileDialogReplacePrompt": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "fileDialogReplace": "Replace",
+  "@fileDialogReplace": {
+    "description": "Button that replaces an existing file."
+  },
+  "fileDialogItemCount": "{count, plural, =1{1 item} other{{count} items}}",
+  "@fileDialogItemCount": {
+    "description": "Number of items in the folder, read out by screen readers.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "fileDialogNavigationPane": "Navigation Pane",
+  "@fileDialogNavigationPane": {
+    "description": "Accessible name of the list of places on the left."
+  },
+  "fileDialogItems": "Items",
+  "@fileDialogItems": {
+    "description": "Accessible name of the area listing the folder's items."
+  },
+  "addingToPlaylist": "Adding to Playlist",
+  "@addingToPlaylist": {
+    "description": "The title of the dialog that shows the progress of adding the songs of an album, an artist, a playlist or a mix to a playlist."
+  },
+  "addingToPlaylistPreparing": "Preparing",
+  "@addingToPlaylistPreparing": {
+    "description": "The text of the button of the dialog that adds songs to a playlist, while it reads which songs are to be added."
+  },
+  "addingToPlaylistProgress": "{added} of {total}",
+  "@addingToPlaylistProgress": {
+    "description": "The text of the button of the dialog that adds songs to a playlist, saying how many of the songs are added so far.",
+    "placeholders": {
+      "added": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "releases": "Releases",
+  "@releases": {
+    "description": "The heading above the release tiles of an artist's page."
+  },
+  "artistSectionCompilations": "Compilations",
+  "@artistSectionCompilations": {
+    "description": "The name of the tile on an artist's page that opens the compilations the artist is on."
+  },
+  "artistSectionLive": "Live",
+  "@artistSectionLive": {
+    "description": "The name of the tile on an artist's page that opens the artist's live albums."
+  },
+  "artistSectionAppearsOn": "Appears On",
+  "@artistSectionAppearsOn": {
+    "description": "The name of the tile on an artist's page that opens the releases of other artists the artist appears on."
+  },
+  "artistSectionSinglesAndEps": "Singles & EPs",
+  "@artistSectionSinglesAndEps": {
+    "description": "The name of the tile on an artist's page that opens the artist's singles and EPs together, when the library gives the section no name."
+  },
+  "artistSectionLatestRelease": "Latest Release",
+  "@artistSectionLatestRelease": {
+    "description": "The name of the tile on an artist's page that opens the artist's newest release, when the library gives the section no name."
+  },
+  "artistSectionEssentialAlbums": "Essential Albums",
+  "@artistSectionEssentialAlbums": {
+    "description": "The name of the tile on an artist's page that opens the albums picked as the artist's essential ones, when the library gives the section no name."
+  },
+  "capabilityDeviceOnly": "This library stays on this device, so no other device can play it.",
+  "appleMusic": "Apple Music",
+  "@appleMusic": {
+    "description": "The name of the Apple Music source in the add-library dialog, and of the library it adds."
+  },
+  "appleMusicSubtitle": "Play your Apple Music library through this Mac.",
+  "@appleMusicSubtitle": {
+    "description": "Subtitle for the Apple Music source and its library on a Mac."
+  },
+  "appleMusicSubtitleIOS": "Play your Apple Music library on this iPhone or iPad.",
+  "@appleMusicSubtitleIOS": {
+    "description": "Subtitle for the Apple Music source and its library on an iPhone or iPad."
+  },
+  "appleMusicSubtitleAndroid": "Play your Apple Music library on this device.",
+  "@appleMusicSubtitleAndroid": {
+    "description": "Subtitle for the Apple Music source and its library on an Android device."
+  },
+  "appleMusicAccessDenied": "Apple Music access was not granted. Allow it for Rune in System Settings, then try again.",
+  "appleMusicAccessDeniedIOS": "Apple Music access was not granted. Allow it for Rune in Settings > Privacy & Security > Media & Apple Music, then try again.",
+  "appleMusicAccessDeniedAndroid": "Apple Music access was not granted. Sign in to the Apple Music app and allow Rune, then try again.",
+  "appleMusicNoToken": "Apple Music did not give Rune the access it needs. Try again.",
+  "appleMusicSignInFailed": "Apple Music did not accept the login. Try again.",
+  "appleMusicUnreachable": "Rune could not reach Apple Music. Check the network connection, then try again.",
+  "appleMusicUnexpectedResponse": "Apple Music returned an unexpected response. Try again later.",
+  "appleMusicNeedsNewerMacOS": "Apple Music needs macOS 14 or later.",
+  "appleMusicNeedsNewerIOS": "Apple Music needs iOS 16.1 or later.",
+  "appleMusicNeedsAppAndroid": "Apple Music needs the Apple Music app. Install it from Google Play, sign in, then try again.",
+  "appleMusicAccountUnavailable": "The Apple Account on this Mac cannot use Apple Music. Check the account in the Music app, then try again.",
+  "appleMusicAccountUnavailableIOS": "The Apple Account on this device cannot use Apple Music. Check the account in the Music app, then try again.",
+  "appleMusicAccountUnavailableAndroid": "The Apple Account in the Apple Music app cannot use Apple Music. Check the account in the Apple Music app, then try again.",
+  "appleMusicPrivacyNotice": "Open the Music app once and agree to its privacy notice, then try again.",
+  "recentlyPlayed": "Recently Played",
+  "@recentlyPlayed": {
+    "description": "The name of the group of what was played lately that a streaming service recommends, whatever title it gives the group."
+  },
+  "forYou": "For You",
+  "@forYou": {
+    "description": "The name of a group of mixes that a streaming service recommends and gives no title."
+  },
+  "mixesLibraryHomeSubtitle": "Find mixes made for you and the ones you keep.",
+  "@mixesLibraryHomeSubtitle": {
+    "description": "Subtitle for the mixes section in the library home."
+  },
+  "onlineLyricsNotice": "The lyrics of this library's songs come from LRCLIB (lrclib.net), a free, open lyrics database. When this is on, Rune sends LRCLIB each song's title, artist, album and length to look up its lyrics. Nothing else is sent.",
+  "@onlineLyricsNotice": {
+    "description": "The body of the Lyrics dialog of a streaming library in Settings, which says where its lyrics come from and what looking them up sends."
+  },
+  "emptyLibraryCleanupTitle": "The Library Folder Appears Empty",
+  "emptyLibraryCleanupExplanation": "If the folder is temporarily unavailable, keep the tracks and scan again once it returns. If you intentionally removed the files, you can remove {count, plural, one{one missing track} other{{count} missing tracks}} from this library and its synced copies.",
+  "@emptyLibraryCleanupExplanation": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "emptyLibraryCleanupRemove": "Remove Missing Tracks",
+  "emptyLibraryCleanupKeep": "Keep Tracks",
+  "emptyLibraryCleanupChanged": "The library or missing tracks changed. Scan again before confirming cleanup.",
+  "emptyLibraryCleanupOutcomeUnknown": "Rune did not receive the cleanup result in time. Check your library before trying again.",
+  "lookUpLyricsOnLrclib": "Look Up Lyrics on LRCLIB",
+  "@lookUpLyricsOnLrclib": {
+    "description": "The label of the switch in the Lyrics dialog of a streaming library in Settings that allows or stops looking lyrics up at LRCLIB."
+  }
 }

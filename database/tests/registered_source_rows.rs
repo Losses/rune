@@ -2,6 +2,7 @@ use anyhow::Result;
 use database::actions::mixes::{add_item_to_mix, executable_queries_on};
 use database::test_fixtures::causal_library as support;
 use database::{entities::*, sync::model::*};
+use migration::catalog_identity;
 use migration::catalog_identity::ParentKind;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
@@ -9,6 +10,7 @@ use sea_orm::{
 };
 use support::fixtures;
 use sync::protocol::{self as p, SyncModel};
+use sync_orm::row_policy;
 use uuid::Uuid;
 
 async fn database() -> Result<DatabaseConnection> {
@@ -60,8 +62,8 @@ async fn repeated_tags_reorder_without_replacing_source_rows_or_local_file_state
         .filter(media_files::Column::Id.eq(local))
         .exec(&db)
         .await?;
-    let previous = media_metadata::Entity::find()
-        .order_by_asc(media_metadata::Column::SourceUuid)
+    let previous = source_tags::Entity::find()
+        .order_by_asc(source_tags::Column::SourceUuid)
         .all(&db)
         .await?;
     let mut swapped = vec![second, first, custom];
@@ -71,8 +73,8 @@ async fn repeated_tags_reorder_without_replacing_source_rows_or_local_file_state
     let payload = support::metadata_track(swapped);
     RuneModel::project(&db, &key, Some(&payload)).await?;
     assert_eq!(RuneModel::encode_on(&db, &key).await?, Some(payload));
-    let after = media_metadata::Entity::find()
-        .order_by_asc(media_metadata::Column::SourceUuid)
+    let after = source_tags::Entity::find()
+        .order_by_asc(source_tags::Column::SourceUuid)
         .all(&db)
         .await?;
     assert_eq!(
@@ -92,7 +94,7 @@ async fn repeated_tags_reorder_without_replacing_source_rows_or_local_file_state
 async fn reference_arrival_and_parent_removal_leave_membership_untouched() -> Result<()> {
     let db = database().await?;
     let track_id = Uuid::new_v4();
-    let album_id = migration::catalog_identity::parent(ParentKind::Album, "Album");
+    let album_id = catalog_identity::parent(ParentKind::Album, "Album");
     let membership = key(Collection::TrackAlbums, track_id);
     let payload = Payload::TrackAlbum(TrackAlbum {
         track_id,
@@ -100,7 +102,7 @@ async fn reference_arrival_and_parent_removal_leave_membership_untouched() -> Re
         track_number: Some(7),
     });
     RuneModel::project(&db, &membership, Some(&payload)).await?;
-    let before = media_file_albums::Entity::find().one(&db).await?.unwrap();
+    let before = track_album_sources::Entity::find().one(&db).await?.unwrap();
     assert!(
         RuneModel::missing_references_on(&db, &payload, 1)
             .await
@@ -134,7 +136,7 @@ async fn reference_arrival_and_parent_removal_leave_membership_untouched() -> Re
     );
     RuneModel::project(&db, &key(Collection::Albums, album_id), None).await?;
     assert_eq!(
-        media_file_albums::Entity::find().one(&db).await?.unwrap(),
+        track_album_sources::Entity::find().one(&db).await?.unwrap(),
         before
     );
     assert_eq!(
@@ -283,7 +285,7 @@ async fn source_scan_and_declared_effect_failure_are_transactional() -> Result<(
         &tx,
         &Collection::Tracks,
         None,
-        sync_orm::row_policy::ScanLimits {
+        row_policy::ScanLimits {
             max_records: 128,
             max_rows: 1024,
             max_bytes: 4 * 1024 * 1024,
@@ -294,7 +296,7 @@ async fn source_scan_and_declared_effect_failure_are_transactional() -> Result<(
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].payload, payload);
     tx.commit().await?;
-    db.execute_unprepared("CREATE TRIGGER reject_tag BEFORE UPDATE ON media_metadata BEGIN SELECT RAISE(ABORT, 'test fault'); END").await?;
+    db.execute_unprepared("CREATE TRIGGER reject_tag BEFORE UPDATE ON music_metadata_source_tags BEGIN SELECT RAISE(ABORT, 'test fault'); END").await?;
     let Payload::Track(mut changed) = payload.clone() else {
         panic!()
     };
@@ -370,4 +372,40 @@ async fn adding_a_mix_selection_preserves_unbound_directories_and_clause_groups(
     assert!(after[0].local_directory.is_none());
     assert!(executable_queries_on(&db, &id.to_string()).await.is_err());
     Ok(())
+}
+
+#[test]
+fn a_synced_mix_holds_no_list_of_an_artists_page() {
+    let mix_with = |operator: &str, parameter: &str, target: Option<Uuid>| {
+        Some(Payload::Mix(Mix {
+            name: "Mix".into(),
+            group: String::new(),
+            mode: None,
+            scriptlet_mode: false,
+            locked: false,
+            queries: vec![MixClause {
+                id: Uuid::new_v4(),
+                position: 0,
+                operator: operator.into(),
+                parameter: parameter.into(),
+                target_uuid: target,
+                group: 0,
+            }],
+        }))
+    };
+    let validate = |value: Option<Payload>| {
+        RuneModel::validate_revision(
+            &key(Collection::Mixes, Uuid::new_v4()),
+            &value,
+            &p::Revision {
+                counter: 1,
+                actor: Uuid::new_v4(),
+            },
+        )
+    };
+    let artist = Some(Uuid::new_v4());
+    assert!(validate(mix_with("lib::artist", "", artist)).is_ok());
+    assert!(validate(mix_with("lib::artist_tracks", "", artist)).is_err());
+    assert!(validate(mix_with("lib::artist_section", "1:albums", None)).is_err());
+    assert!(validate(mix_with("lib::artist_section", "", artist)).is_err());
 }

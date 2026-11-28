@@ -1,9 +1,13 @@
 use std::fmt;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use discovery::endpoint::{EndpointUrl, HttpTransport};
-use rand::RngCore;
+use rand::Rng;
+use reqwest::header;
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
@@ -44,7 +48,7 @@ impl fmt::Debug for SubsonicCredentials {
 
 /// Typed Subsonic failures. Transport errors drop their URL, which carries the
 /// authentication query parameters, but keep the cause.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum SubsonicError {
     #[error("Subsonic transport failed: {0}")]
     Transport(String),
@@ -115,14 +119,14 @@ impl From<i64> for SubsonicServerError {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SubsonicRoles {
     pub stream_role: bool,
     pub download_role: bool,
     pub jukebox_role: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SubsonicProbe {
     pub api_version: String,
     pub open_subsonic: bool,
@@ -147,7 +151,7 @@ impl SubsonicProbe {
 /// A Subsonic client with caller-owned credentials and an HTTP client.
 pub struct SubsonicClient {
     base_url: Url,
-    credentials: SubsonicCredentials,
+    credentials: ArcSwap<SubsonicCredentials>,
     http: Client,
 }
 
@@ -155,9 +159,19 @@ impl SubsonicClient {
     pub fn new(base_url: Url, credentials: SubsonicCredentials, http: Client) -> Self {
         Self {
             base_url,
-            credentials,
+            credentials: ArcSwap::from_pointee(credentials),
             http,
         }
+    }
+
+    /// Use a verified replacement for subsequent requests, including from existing players.
+    pub fn replace_credentials(&self, credentials: SubsonicCredentials) {
+        self.credentials.store(Arc::new(credentials));
+    }
+
+    /// Return the account name the requests are made for, when the credentials carry one.
+    pub fn user(&self) -> Option<String> {
+        self.credentials.load().user().map(str::to_owned)
     }
 
     pub fn from_endpoint(
@@ -194,9 +208,9 @@ impl SubsonicClient {
                 .map(|extension| (extension.name, extension.versions.unwrap_or_default()))
                 .collect();
         }
-        let username = match &self.credentials {
-            SubsonicCredentials::Password { user, .. } => user.clone(),
-            SubsonicCredentials::ApiKey { .. } => {
+        let username = match self.credentials.load().user().map(str::to_owned) {
+            Some(user) => user,
+            None => {
                 let response: TokenInfoResponse = self.call("tokenInfo", &[]).await?;
                 response
                     .token_info
@@ -265,7 +279,7 @@ impl SubsonicClient {
         let existing_keys: Vec<String> =
             url.query_pairs().map(|(key, _)| key.into_owned()).collect();
         let mut query = url.query_pairs_mut();
-        for (key, value) in self.auth_query() {
+        for (key, value) in Self::auth_query(&self.credentials.load()) {
             if !existing_keys.iter().any(|existing| existing == key) {
                 query.append_pair(key, &value);
             }
@@ -309,16 +323,24 @@ impl SubsonicClient {
         size: u32,
         offset: u32,
     ) -> Result<Vec<SubsonicAlbum>, SubsonicError> {
+        self.album_list_by("alphabeticalByName", size, offset).await
+    }
+
+    /// List albums in the order of a Subsonic list type that takes no other parameter, such as
+    /// `newest` or `alphabeticalByName`, using the Subsonic paging parameters. `byYear` and
+    /// `byGenre` need parameters this does not send.
+    pub async fn album_list_by(
+        &self,
+        list_type: &str,
+        size: u32,
+        offset: u32,
+    ) -> Result<Vec<SubsonicAlbum>, SubsonicError> {
         let size = size.to_string();
         let offset = offset.to_string();
         let response: AlbumListResponse = self
             .call(
                 "getAlbumList2",
-                &[
-                    ("type", "alphabeticalByName"),
-                    ("size", &size),
-                    ("offset", &offset),
-                ],
+                &[("type", list_type), ("size", &size), ("offset", &offset)],
             )
             .await?;
         Ok(response
@@ -644,7 +666,7 @@ impl SubsonicClient {
     /// Build a stream URL with the same authentication parameters used by requests.
     pub fn stream_url(&self, song_id: &str, options: StreamOptions) -> Url {
         let mut url = self.endpoint_url("stream");
-        let mut query = self.auth_query();
+        let mut query = Self::auth_query(&self.credentials.load());
         query.push(("id", song_id.to_owned()));
         if let Some(format) = options.format {
             query.push(("format", format));
@@ -669,7 +691,7 @@ impl SubsonicClient {
                 Some(end) => format!("bytes={start}-{end}"),
                 None => format!("bytes={start}-"),
             };
-            request = request.header(reqwest::header::RANGE, value);
+            request = request.header(header::RANGE, value);
         }
         let response = request.send().await.map_err(|_| StreamError::Unreachable)?;
         let status = response.status();
@@ -687,7 +709,7 @@ impl SubsonicClient {
         }
         if response
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("json"))
         {
@@ -719,7 +741,7 @@ impl SubsonicClient {
     /// Build a cover-art URL with the same authentication parameters used by requests.
     pub fn cover_art_url(&self, id: &str, size: Option<u32>) -> Url {
         let mut url = self.endpoint_url("getCoverArt");
-        let mut query = self.auth_query();
+        let mut query = Self::auth_query(&self.credentials.load());
         query.push(("id", id.to_owned()));
         if let Some(size) = size {
             query.push(("size", size.to_string()));
@@ -771,13 +793,13 @@ impl SubsonicClient {
         url
     }
 
-    fn auth_query(&self) -> Vec<(&'static str, String)> {
+    fn auth_query(credentials: &SubsonicCredentials) -> Vec<(&'static str, String)> {
         let mut query = vec![
             ("c", "rune".to_owned()),
             ("v", CLIENT_VERSION.to_owned()),
             ("f", "json".to_owned()),
         ];
-        match &self.credentials {
+        match credentials {
             SubsonicCredentials::Password { user, password } => {
                 let salt = random_salt();
                 let digest = md5::compute(format!("{password}{salt}"));
@@ -796,7 +818,9 @@ impl SubsonicClient {
         params: &[(&str, &str)],
     ) -> Result<T, SubsonicError> {
         let url = self.endpoint_url(endpoint);
-        let mut query = self.auth_query();
+        // A response must redact the secret that signed its request, even across a re-login.
+        let credentials = self.credentials.load_full();
+        let mut query = Self::auth_query(&credentials);
         query.extend(
             params
                 .iter()
@@ -823,14 +847,18 @@ impl SubsonicClient {
             .await
             .map_err(|error| SubsonicError::Transport(error.without_url().to_string()))?;
         let envelope: RawEnvelope = serde_json::from_slice(&bytes).map_err(|error| {
-            SubsonicError::Malformed(self.redact_secrets(&query, &error.to_string()))
+            SubsonicError::Malformed(Self::redact_secrets(
+                &credentials,
+                &query,
+                &error.to_string(),
+            ))
         })?;
         if envelope.response.status == "failed" {
             let error = envelope
                 .response
                 .error
                 .ok_or_else(|| SubsonicError::Malformed("failed response omitted error".into()))?;
-            let message = self.redact_secrets(&query, &error.message);
+            let message = Self::redact_secrets(&credentials, &query, &error.message);
             if endpoint == "jukeboxControl"
                 && matches!(error.code, 0 | 70)
                 && message.to_ascii_lowercase().contains("jukebox")
@@ -845,12 +873,20 @@ impl SubsonicClient {
         if envelope.response.status != "ok" {
             return Err(SubsonicError::Malformed("unknown response status".into()));
         }
-        serde_json::from_value(serde_json::Value::Object(envelope.response.data)).map_err(|error| {
-            SubsonicError::Malformed(self.redact_secrets(&query, &error.to_string()))
+        serde_json::from_value(Value::Object(envelope.response.data)).map_err(|error| {
+            SubsonicError::Malformed(Self::redact_secrets(
+                &credentials,
+                &query,
+                &error.to_string(),
+            ))
         })
     }
 
-    fn redact_secrets(&self, query: &[(&str, String)], text: &str) -> String {
+    fn redact_secrets(
+        credentials: &SubsonicCredentials,
+        query: &[(&str, String)],
+        text: &str,
+    ) -> String {
         let mut redacted = text.to_owned();
         let mut redact = |secret: &str| {
             if secret.is_empty() {
@@ -871,7 +907,7 @@ impl SubsonicClient {
                 redact(secret);
             }
         }
-        match &self.credentials {
+        match credentials {
             SubsonicCredentials::Password { password, .. } => redact(password),
             SubsonicCredentials::ApiKey { key } => redact(key),
         }
@@ -881,11 +917,11 @@ impl SubsonicClient {
 
 fn random_salt() -> String {
     let mut bytes = [0_u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubsonicArtist {
     pub id: String,
@@ -903,7 +939,7 @@ pub struct SubsonicArtistDetail {
     pub albums: Vec<SubsonicAlbum>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubsonicAlbum {
     pub id: String,
@@ -931,7 +967,7 @@ pub struct SubsonicAlbumDetail {
     pub songs: Vec<SubsonicSong>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubsonicSong {
     pub id: String,

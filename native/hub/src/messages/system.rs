@@ -2,8 +2,9 @@ use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CastLibraryState, LibraryOpenErrorKind, LibraryTaskKind, OpenLibraryFailureKind,
-    RegisterLibraryFailureKind, RemoveLibraryRecordFailureKind, ScrobbleAuthenticationFailure,
+    CastLibraryState, FileDialogFailure, LibraryOpenErrorKind, LibraryTaskKind,
+    OpenLibraryFailureKind, RegisterLibraryFailureKind, RemoveLibraryRecordFailureKind,
+    ScrobbleAuthenticationFailure,
 };
 
 #[derive(Serialize, Deserialize, DartSignal)]
@@ -63,7 +64,9 @@ pub enum RequestFailureCause {
         local_version: String,
         peer_version: Option<String>,
     },
-    SubsonicNotAuthorized,
+    ServiceSignInRequired {
+        record_id: String,
+    },
     LibraryTaskAlreadyRunning {
         task: LibraryTaskKind,
     },
@@ -83,7 +86,13 @@ pub enum RequestFailureCause {
     ScrobbleAuthentication {
         failure: ScrobbleAuthenticationFailure,
     },
-    IndefiniteBroadcastAlreadyRunning,
+    /// Rune's file dialog could not read or change an item.
+    FileDialogFailed {
+        failure: FileDialogFailure,
+    },
+    /// The target does not implement the request for what it names, as the library of an item
+    /// declares: asking again changes nothing.
+    Unsupported,
 }
 
 #[derive(Deserialize, Serialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +142,7 @@ mod tests {
             query_str: "search".to_owned(),
             fields: Vec::new(),
             n: 10,
+            refresh: false,
         };
         assert_eq!(request.call_id(), Some(42));
     }

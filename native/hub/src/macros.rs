@@ -113,9 +113,9 @@ mod node_request_loop_tests {
             SetDeviceGrantsResponse
         );
         error_handler!(
-            handle_set_library_background_sync_request,
-            SetLibraryBackgroundSyncRequest,
-            SetLibraryBackgroundSyncResponse
+            handle_sync_share_library_request,
+            SyncShareLibraryRequest,
+            SyncShareLibraryResponse
         );
         error_handler!(
             handle_list_peer_libraries_request,
@@ -178,6 +178,26 @@ mod node_request_loop_tests {
             TestLibraryInitializedResponse
         );
         error_handler!(
+            handle_register_service_library_request,
+            RegisterServiceLibraryRequest,
+            RegisterLibraryResponse
+        );
+        error_handler!(
+            handle_sign_in_service_library_request,
+            SignInServiceLibraryRequest,
+            SignInServiceLibraryResponse
+        );
+        error_handler!(
+            handle_sign_out_service_library_request,
+            SignOutServiceLibraryRequest,
+            SignOutServiceLibraryResponse
+        );
+        error_handler!(
+            handle_set_online_lyrics_request,
+            SetOnlineLyricsRequest,
+            SetOnlineLyricsResponse
+        );
+        error_handler!(
             handle_set_mix_with_others_request,
             SetMixWithOthersRequest,
             ()
@@ -237,26 +257,6 @@ mod node_request_loop_tests {
             handle_fetch_server_certificate_request,
             FetchServerCertificateRequest,
             FetchServerCertificateResponse
-        );
-        error_handler!(
-            handle_start_server_request,
-            StartServerRequest,
-            StartServerResponse
-        );
-        error_handler!(
-            handle_stop_server_request,
-            StopServerRequest,
-            StopServerResponse
-        );
-        error_handler!(
-            handle_start_broadcast_request,
-            StartBroadcastRequest,
-            StartBroadcastResponse
-        );
-        error_handler!(
-            handle_stop_broadcast_request,
-            StopBroadcastRequest,
-            StopBroadcastResponse
         );
         error_handler!(handle_start_listening_request, StartListeningRequest, ());
         error_handler!(handle_stop_listening_request, StopListeningRequest, ());
@@ -425,7 +425,7 @@ mod node_request_loop_tests {
         let (device_grants_tx, device_grants_rx) = signal_channel();
         let (set_device_grants_tx, set_device_grants_rx) = signal_channel();
         let (list_tx, list_rx) = signal_channel();
-        let (background_sync_tx, background_sync_rx) = signal_channel();
+        let (sync_share_library_tx, sync_share_library_rx) = signal_channel();
         let (local_libraries_tx, local_libraries_rx) = signal_channel();
         let (peer_libraries_tx, peer_libraries_rx) = signal_channel();
         let (add_remote_tx, add_remote_rx) = signal_channel();
@@ -434,8 +434,6 @@ mod node_request_loop_tests {
         let (discovered_tx, discovered_rx) = signal_channel();
         let (clients_tx, clients_rx) = signal_channel();
         let (paired_servers_tx, paired_servers_rx) = signal_channel();
-        let (start_server_tx, start_server_rx) = signal_channel();
-        let (stop_server_tx, stop_server_rx) = signal_channel();
         let (library_test_tx, library_test_rx) = signal_channel();
         let (mix_with_others_tx, mix_with_others_rx) = signal_channel();
         let (sync_settings_tx, sync_settings_rx) = signal_channel();
@@ -453,8 +451,6 @@ mod node_request_loop_tests {
         let (fingerprint_tx, fingerprint_rx) = signal_channel();
         let (visualizer_support_tx, visualizer_support_rx) = signal_channel();
         let (visualizer_presets_tx, visualizer_presets_rx) = signal_channel();
-        let (broadcast_tx, broadcast_rx) = signal_channel();
-        let (stop_broadcast_tx, stop_broadcast_rx) = signal_channel();
         let (listening_tx, listening_rx) = signal_channel();
         let (stop_listening_tx, stop_listening_rx) = signal_channel();
         let (visualizer_dirs_tx, visualizer_dirs_rx) = signal_channel();
@@ -468,6 +464,10 @@ mod node_request_loop_tests {
         let (_detect_share_tx, detect_share_rx) = signal_channel();
         let (open_tx, open_rx) = signal_channel();
         let (_get_open_library_tx, get_open_library_rx) = signal_channel();
+        let (_register_service_tx, register_service_rx) = signal_channel();
+        let (_sign_in_service_tx, sign_in_service_rx) = signal_channel();
+        let (_sign_out_service_tx, sign_out_service_rx) = signal_channel();
+        let (_online_lyrics_tx, online_lyrics_rx) = signal_channel();
         let (output_tx, mut output_rx) = mpsc::unbounded_channel();
         let emit = move |signal: &dyn RinfRustSignal| {
             output_tx
@@ -489,7 +489,7 @@ mod node_request_loop_tests {
                 get_device_grants_request_receiver: device_grants_rx,
                 set_device_grants_request_receiver: set_device_grants_rx,
                 list_library_records_request_receiver: list_rx,
-                set_library_background_sync_request_receiver: background_sync_rx,
+                sync_share_library_request_receiver: sync_share_library_rx,
                 list_local_libraries_request_receiver: local_libraries_rx,
                 list_peer_libraries_request_receiver: peer_libraries_rx,
                 add_remote_library_request_receiver: add_remote_rx,
@@ -498,8 +498,6 @@ mod node_request_loop_tests {
                 get_discovered_device_request_receiver: discovered_rx,
                 list_clients_request_receiver: clients_rx,
                 list_paired_servers_request_receiver: paired_servers_rx,
-                start_server_request_receiver: start_server_rx,
-                stop_server_request_receiver: stop_server_rx,
                 test_library_initialized_request_receiver: library_test_rx,
                 set_mix_with_others_request_receiver: mix_with_others_rx,
                 get_sync_settings_request_receiver: sync_settings_rx,
@@ -517,8 +515,6 @@ mod node_request_loop_tests {
                 get_ssl_certificate_fingerprint_request_receiver: fingerprint_rx,
                 visualizer_support_request_receiver: visualizer_support_rx,
                 list_visualizer_presets_request_receiver: visualizer_presets_rx,
-                start_broadcast_request_receiver: broadcast_rx,
-                stop_broadcast_request_receiver: stop_broadcast_rx,
                 start_listening_request_receiver: listening_rx,
                 stop_listening_request_receiver: stop_listening_rx,
                 set_visualizer_preset_dirs_request_receiver: visualizer_dirs_rx,
@@ -532,6 +528,10 @@ mod node_request_loop_tests {
                 detect_open_dal_share_data_request_receiver: detect_share_rx,
                 open_library_request_receiver: open_rx,
                 get_open_library_request_receiver: get_open_library_rx,
+                register_service_library_request_receiver: register_service_rx,
+                sign_in_service_library_request_receiver: sign_in_service_rx,
+                sign_out_service_library_request_receiver: sign_out_service_rx,
+                set_online_lyrics_request_receiver: online_lyrics_rx,
             },
         ));
 
@@ -559,30 +559,6 @@ mod node_request_loop_tests {
                 .0,
             "RequestFailedResponse"
         );
-        start_server_tx.send(DartSignalPack {
-            message: StartServerRequest {
-                interface: String::new(),
-                alias: String::new(),
-                call_id: None,
-            },
-            binary: Vec::new(),
-        });
-        assert_eq!(
-            response_or_loop_exit(&mut loop_future, &mut output_rx)
-                .await
-                .0,
-            "RequestFailedResponse"
-        );
-        stop_server_tx.send(DartSignalPack {
-            message: StopServerRequest { call_id: None },
-            binary: Vec::new(),
-        });
-        assert_eq!(
-            response_or_loop_exit(&mut loop_future, &mut output_rx)
-                .await
-                .0,
-            "RequestFailedResponse"
-        );
         set_device_grants_tx.send(DartSignalPack {
             message: SetDeviceGrantsRequest {
                 fingerprint: String::new(),
@@ -597,10 +573,9 @@ mod node_request_loop_tests {
                 .0,
             "RequestFailedResponse"
         );
-        background_sync_tx.send(DartSignalPack {
-            message: SetLibraryBackgroundSyncRequest {
+        sync_share_library_tx.send(DartSignalPack {
+            message: SyncShareLibraryRequest {
                 library_id: String::new(),
-                enabled: false,
                 call_id: None,
             },
             binary: Vec::new(),
@@ -727,31 +702,6 @@ mod node_request_loop_tests {
                 .0,
             "RequestFailedResponse"
         );
-
-        broadcast_tx.send(DartSignalPack {
-            message: StartBroadcastRequest {
-                duration_seconds: 1,
-                alias: String::new(),
-                call_id: None,
-            },
-            binary: Vec::new(),
-        });
-        assert_eq!(
-            response_or_loop_exit(&mut loop_future, &mut output_rx)
-                .await
-                .0,
-            "RequestFailedResponse"
-        );
-        stop_broadcast_tx.send(DartSignalPack {
-            message: StopBroadcastRequest { call_id: None },
-            binary: Vec::new(),
-        });
-        assert_eq!(
-            response_or_loop_exit(&mut loop_future, &mut output_rx)
-                .await
-                .0,
-            "RequestFailedResponse"
-        );
         listening_tx.send(DartSignalPack {
             message: StartListeningRequest {
                 alias: String::new(),
@@ -845,8 +795,13 @@ mod node_request_loop_tests {
         set_sync_settings_tx.send(DartSignalPack {
             message: SetSyncSettingsRequest {
                 request_id: String::new(),
-                listen: false,
-                missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                media_server: None,
+                broadcast: None,
+                accept_remote_control: None,
+                accept_sync: None,
+                auto_device_sync: None,
+                auto_share_sync: None,
+                missing_host_file: None,
                 call_id: None,
             },
             binary: Vec::new(),
@@ -1026,6 +981,7 @@ mod node_request_loop_tests {
             message: RemoveLibraryRecordRequest {
                 call_id: None,
                 record_id: "invalid".into(),
+                delete_device_data: false,
             },
             binary: Vec::new(),
         });
@@ -1125,7 +1081,16 @@ mod node_request_loop_tests {
     fn standalone_receivers_are_catalogued() {
         assert_eq!(
             standalone_request_names(),
-            ["InitializeNodeRequest", "RunFsSelfTestRequest"]
+            [
+                "InitializeNodeRequest",
+                "RunFsSelfTestRequest",
+                "ListFileDialogPlacesRequest",
+                "ResolveFileDialogPathRequest",
+                "ListFileDialogFolderRequest",
+                "FetchFileDialogThumbnailRequest",
+                "CreateFileDialogFolderRequest",
+                "RenameFileDialogEntryRequest",
+            ]
         );
     }
 }

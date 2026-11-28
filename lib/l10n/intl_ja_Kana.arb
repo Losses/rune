@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "セッティングページで'リセットライブラリヒストリー'アクションをトリガーするボタンのタイトル。"
   },
-  "factoryResetSubtitle": "ライブラリリストからすべてのアイテムをリムーブします。",
+  "factoryResetSubtitle": "ライブラリリストからすべてのアイテムと、ストリーミングライブラリのためにRuneがこのデバイスにセーブしているプレイリスツ、ミクス、ライクドをリムーブします。",
   "@factoryResetSubtitle": {
     "description": "'ファクトリーリセット'ボタンの説明テキスト。"
   },
@@ -613,7 +613,7 @@
   "@resetLibraryQuestion": {
     "description": "ユーザーがライブラリをリセットしたいかどうかを尋ねるモーダルタイトル。"
   },
-  "resetLibrarySubtitle": "ライブラリをリセットすると、ファイルオープンヒストリーがクリアされます。これまでのメディアライブラリはチェンジされません。つづく？",
+  "resetLibrarySubtitle": "ライブラリをリセットすると、ファイルオープンヒストリーがクリアされ、ストリーミングライブラリのためにRuneがこのデバイスにセーブしているプレイリスツ、ミクス、ライクドもパーマネントにデリートされます。これまでのメディアライブラリはチェンジされません。つづく？",
   "@resetLibrarySubtitle": {},
   "unavailable": "アンアベイラブル",
   "@unavailable": {
@@ -950,6 +950,18 @@
   "@registerInvalidSubtitle": {
     "description": "無効なレジストレーションキーのモーダルコンテンツ。"
   },
+  "importM3u8AmbiguousSubtitle": "トラックはインポートされましたが、複数ノファイルニ一致スル項目ガアリマシタ。各項目ニツイテ一致シタ曲ヲ１ツ取リ込ミマシタ。",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "複数ノファイルニ一致",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "見ツカリマセン",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "パーシャリーサクセスフル",
   "@importM3u8Success": {
     "description": "部分的にインポート成功したモーダルのタイトル。"
@@ -1130,10 +1142,6 @@
   "@addNeighborManuallySubtitle": {
     "description": "Clarify 'local network' ≠ public internet (e.g. IP/port within LAN). 'connect' implies establishing a direct link, not just visibility."
   },
-  "stop": "ストップ",
-  "@stop": {
-    "description": "Action button to terminate active."
-  },
   "deviceFingerprint": "デバイスフィンガープリント",
   "@deviceFingerprint": {
     "description": "A unique identifier for the device, used for secure identification and connection."
@@ -1194,13 +1202,13 @@
   "@server": {
     "description": "The settings page title for controlling media player sharing behaviors. Includes managing authorized users and broadcasting device presence."
   },
-  "serverControl": "サーバーコントロール",
-  "@serverControl": {
-    "description": "Section title for controlling the local network server. 'Server' here refers to the background service that handles device discovery."
+  "mediaServer": "メディアサーバー",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "ほかのデバイスがローカルネットワークでこのデバイスをディスカバーできるようにサーバーをスタートします。",
-  "@serverControlSubtitle": {
-    "description": "Clarify that the server only operates on the local network. Emphasize that starting enables visibility to others."
+  "mediaServerSubtitle": "ほかのデバイスがこのデバイスにコネクトして、ライブラリをシンクしたりプレイバックをコントロールしたりできるようにします。オフにすると、すべてのコネクションをリフューズします。",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "ネットワークインターフェース",
   "@selectInterface": {
@@ -1523,6 +1531,9 @@
   "libraryUntrusted": "コノデバイスハシンライサレテイマセン。",
   "libraryInvalidSource": "コノフォルダーハライブラリートシテシヨウデキマセン。",
   "libraryStorageFailure": "ライブラリーヲホゾンデキマセンデシタ。",
+  "libraryNewerVersion": "コノライブラリーハアタラシイバージョンノルーンデサクセイサレマシタ。ヒラクニハ、コノデバイスデルーンヲコウシンシテクダサイ。",
+  "libraryShareStoreUnavailable": "キョウユウストレージニセツゾクデキマセン。ドウキハジドウテキニサイシコウサレマス。",
+  "libraryShareStoreUnavailableOnRequest": "キョウユウストレージニセツゾクデキマセン。",
   "libraryRemoteNotAuthorized": "デバイスガセツゾクヲキョカシマセンデシタ。",
   "libraryRemoteUnreachable": "デバイスニセツゾクデキマセン。",
   "libraryRemoteProtocolFailure": "デバイスカラゴカンセイノナイオウトウガアリマシタ。",
@@ -1585,6 +1596,10 @@
         "example": "Night Drive"
       }
     }
+  },
+  "visualizerNoAnswer": "ビジュアライザーカラレスポンスガアリマセン",
+  "@visualizerNoAnswer": {
+    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
   },
   "visualizerDeleteScene": "シーンヲサクジョ",
   "@visualizerDeleteScene": {
@@ -1661,13 +1676,29 @@
     "description": "Explains that disabling downloads does not delete audio."
   },
   "audioUnavailable": "オンセイヲリヨウデキマセン",
+  "allowRemoteControl": "リモートソウサヲキョカ",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "ペアリングスミデバイスガコノデバイスノサイセイヲソウサデキルヨウニシマス。",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
   "allowPairedSync": "ドウキヲキョカ",
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
-  "allowPairedSyncDescription": "オフニスルト、ホカノデバイスカラセツゾクデキナクナリマス。",
+  "allowPairedSyncDescription": "ペアリングスミデバイスガコノデバイストライブラリーヲドウキデキルヨウニシマス。",
   "@allowPairedSyncDescription": {
     "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "デバイストジドウテキニドウキ",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "ヒライテイナイライブラリーヲ、ペアリングスミデバイストドウキシタジョウタイニタモチマス。ヒライテイルライブラリーハツネニドウキサレマス。",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
   },
   "offlineCleanupDefault": "フヨウナダウンロードヲサクジョ",
   "@offlineCleanupDefault": {
@@ -1685,8 +1716,22 @@
   "@offlineSelectionCleaned": {
     "description": "Confirmation after attempting to clean up offline downloads."
   },
-  "turnOnBackgroundSync": "バックグラウンドデドウキヲオンニスル",
-  "turnOffBackgroundSync": "バックグラウンドデドウキヲオフニスル",
+  "autoShareSync": "キョウユウライブラリーヲジドウテキニドウキ",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "キョウユウフォルダーニホゾンサレタライブラリーヲ、ヒライテイナイアイダモドウキシタジョウタイニタモチマス。ヒライテイルライブラリーハツネニドウキサレマス。",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "イマスグドウキ",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "ドウキチュウ",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
   "allowAccess": "アクセスをアラウ",
   "allowAccessSubtitle": "このデバイスからのプレイバックコントロールとトラックダウンロードのアクセスをグラントします。",
   "shareLibraryModeSubtitle": "Rune はインデックスをどこにストアしますか？",
@@ -1718,10 +1763,113 @@
   "libraryOpenDalUnreachable": "サーバーノアドレストネットワークセツゾクヲカクニンシテクダサイ。",
   "libraryOpenDalNotFolder": "センタクシタフォルダーガアリ、アクセスデキルコトヲカクニンシテクダサイ。",
   "libraryOpenDalReadOnly": "きょうゆうフォルダーにインデックスをストアするには、かきこみできるフォルダーをえらんでください。",
+  "libraryShareIdentityChanged": "コノバショノキョウユウライブラリーガヘンコウサレマシタ。ドウキハマエノアイデンティティーデツヅケルコトガデキマセン。",
   "subsonic": "Subsonic",
   "subsonicSubtitle": "Subsonic オンガクサーバーに セツゾクします。",
   "playOnThisDevice": "このデバイスで サイセイ",
   "controlServerPlayer": "サーバーのプレーヤーを ソウサ",
-  "howDoYouWantToUseIt": "どのように シヨウしますか？"
-
+  "howDoYouWantToUseIt": "どのように シヨウしますか？",
+  "fileDialogOpenTitle": "オープン",
+  "fileDialogSaveTitle": "セーブアズ",
+  "fileDialogFolderTitle": "フォルダーセレクト",
+  "fileDialogOpen": "オープン",
+  "fileDialogSelectFolder": "フォルダーセレクト",
+  "fileDialogFileName": "ファイルネーム",
+  "fileDialogSaveAsType": "セーブアズタイプ",
+  "fileDialogFileTypes": "ファイルタイプ",
+  "fileDialogAllFiles": "オールファイル",
+  "fileDialogForward": "フォワード",
+  "fileDialogRecentLocations": "リセントロケーション",
+  "fileDialogUp": "アップ",
+  "fileDialogAddress": "アドレス",
+  "fileDialogSearchIn": "{folder} ヲサーチ",
+  "fileDialogNewFolder": "ニューフォルダー",
+  "fileDialogView": "ビュー",
+  "fileDialogExtraLargeIcons": "エクストララージアイコン",
+  "fileDialogLargeIcons": "ラージアイコン",
+  "fileDialogMediumIcons": "ミディアムアイコン",
+  "fileDialogSmallIcons": "スモールアイコン",
+  "fileDialogList": "リスト",
+  "fileDialogDetails": "ディテール",
+  "fileDialogTiles": "タイル",
+  "fileDialogContent": "コンテンツ",
+  "fileDialogHiddenItems": "ヒドゥンアイテム",
+  "fileDialogName": "ネーム",
+  "fileDialogDateModified": "モディファイドデート",
+  "fileDialogSize": "サイズ",
+  "fileDialogAscending": "アセンディング",
+  "fileDialogDescending": "ディセンディング",
+  "fileDialogFileFolder": "ファイルフォルダー",
+  "fileDialogFileOfType": "{extension} ファイル",
+  "fileDialogFile": "ファイル",
+  "fileDialogQuickAccess": "クイックアクセス",
+  "fileDialogThisDevice": "ディスデバイス",
+  "fileDialogDesktop": "デスクトップ",
+  "fileDialogDocuments": "ドキュメント",
+  "fileDialogDownloads": "ダウンロード",
+  "fileDialogMusic": "ミュージック",
+  "fileDialogPictures": "ピクチャー",
+  "fileDialogVideos": "ビデオ",
+  "fileDialogLocalDisk": "ローカルディスク",
+  "fileDialogRemovableDisk": "リムーバブルディスク",
+  "fileDialogOpticalDrive": "オプティカルドライブ",
+  "fileDialogNetworkDrive": "ネットワークドライブ",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{total} ノウチ {free} フリー",
+  "fileDialogCopyAsPath": "パストシテコピー",
+  "fileDialogRename": "リネーム",
+  "fileDialogEmptyFolder": "コノフォルダーハカラデス。",
+  "fileDialogNoMatches": "サーチニマッチスルアイテムハアリマセン。",
+  "fileDialogNotFound": "{location} ガミツカリマセン。スペルヲカクニンシテ、モウイチドオタメシクダサイ。",
+  "fileDialogFileNotFound": "ファイル {name} ガミツカリマセン。ファイルネームヲカクニンシテ、モウイチドオタメシクダサイ。",
+  "fileDialogPathNotFound": "パス {name} ハアリマセン。パスヲカクニンシテ、モウイチドオタメシクダサイ。",
+  "fileDialogFolderNotFound": "フォルダー {name} ハアリマセン。フォルダーネームヲカクニンシテ、モウイチドオタメシクダサイ。",
+  "fileDialogSizeColumnToFit": "カラムヲフィット",
+  "fileDialogSizeAllColumnsToFit": "オールカラムヲフィット",
+  "fileDialogChangeView": "ビューチェンジ",
+  "fileDialogMoreOptions": "モアオプション",
+  "fileDialogPermissionDenied": "{location} ヘノアクセスケンガアリマセン。",
+  "fileDialogUnavailable": "{location} ハツカエマセン。ドライブガツナガッテイルカカクニンシテ、モウイチドオタメシクダサイ。",
+  "fileDialogNotAFolder": "{location} ハファイルナノデ、フォルダートシテオープンデキマセン。",
+  "fileDialogAlreadyExists": "コノロケーションニハ {name} トイウネームノアイテムガスデニアリマス。",
+  "fileDialogInvalidName": "{name} ハココデハネームニツカエマセン。",
+  "fileDialogConfirmSaveAs": "セーブアズノコンファーム",
+  "fileDialogReplacePrompt": "{name} ハスデニアリマス。リプレイスシマスカ？",
+  "fileDialogReplace": "リプレイス",
+  "fileDialogItemCount": "{count, plural, other{{count} アイテム}}",
+  "fileDialogNavigationPane": "ナビゲーションペイン",
+  "fileDialogItems": "アイテム",
+  "addingToPlaylist": "プレイリストにアドしています",
+  "addingToPlaylistPreparing": "プレパレーション",
+  "addingToPlaylistProgress": "{added} オブ {total}",
+  "releases": "リリースズ",
+  "artistSectionCompilations": "コンピレーションズ",
+  "artistSectionLive": "ライブ",
+  "artistSectionAppearsOn": "アピアーズオン",
+  "artistSectionSinglesAndEps": "シングルズアンドイーピーズ",
+  "artistSectionLatestRelease": "レイテストリリース",
+  "artistSectionEssentialAlbums": "エッセンシャルアルバムズ",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "この Mac で Apple Music のライブラリーを プレイします。",
+  "appleMusicSubtitleIOS": "この iPhone か iPad で Apple Music のライブラリーを プレイします。",
+  "appleMusicSubtitleAndroid": "このデバイスで Apple Music のライブラリーを プレイします。",
+  "appleMusicAccessDenied": "Apple Music へのアクセスが キョカされませんでした。システムセッテイで Rune に キョカしてから、リトライしてください。",
+  "appleMusicAccessDeniedIOS": "Apple Music へのアクセスが キョカされませんでした。セッテイ > プライバシーとセキュリティ > メディアと Apple Music で Rune に キョカしてから、リトライしてください。",
+  "appleMusicAccessDeniedAndroid": "Apple Music へのアクセスが キョカされませんでした。Apple Music アプリに サインインして Rune に キョカしてから、リトライしてください。",
+  "appleMusicNoToken": "Apple Music から ヒツヨウなアクセスを エられませんでした。リトライしてください。",
+  "appleMusicSignInFailed": "Apple Music が ログインを ウけつけませんでした。リトライしてください。",
+  "appleMusicUnreachable": "Apple Music に セツゾクできませんでした。ネットワークを チェックしてから、リトライしてください。",
+  "appleMusicUnexpectedResponse": "Apple Music から ヨキしないレスポンスが カエされました。あとで リトライしてください。",
+  "appleMusicNeedsNewerMacOS": "Apple Music には macOS 14 イコウが ヒツヨウです。",
+  "appleMusicNeedsNewerIOS": "Apple Music には iOS 16.1 イコウが ヒツヨウです。",
+  "appleMusicNeedsAppAndroid": "Apple Music には Apple Music アプリが ヒツヨウです。Google Play から インストールして サインインしてから、リトライしてください。",
+  "appleMusicAccountUnavailable": "この Mac の Apple Account では Apple Music を ツカえません。ミュージックアプリで アカウントを チェックしてから、リトライしてください。",
+  "appleMusicAccountUnavailableIOS": "このデバイスの Apple Account では Apple Music を ツカえません。ミュージックアプリで アカウントを チェックしてから、リトライしてください。",
+  "appleMusicAccountUnavailableAndroid": "Apple Music アプリの Apple Account では Apple Music を ツカえません。Apple Music アプリで アカウントを チェックしてから、リトライしてください。",
+  "appleMusicPrivacyNotice": "ミュージックアプリを イチドオープンして プライバシーノーティスに ドウイしてから、リトライしてください。",
+  "recentlyPlayed": "リセントリープレイド",
+  "forYou": "フォーユー",
+  "mixesLibraryHomeSubtitle": "メイドフォーユーノミクストキープシタミクスヲファインド",
+  "onlineLyricsNotice": "コノライブラリーノ ソングノ リリクスハ、フリーデ オープンナ リリクスデータベースノ LRCLIB（lrclib.net）カラ ゲットします。オンニスルト、Rune ハ リリクスヲ サーチスルタメニ カクソングノ タイトル、アーティスト、アルバム、レングスヲ LRCLIB ニ センドします。ホカニハ ナニモ センドしません。",
+  "lookUpLyricsOnLrclib": "LRCLIB デリリクスヲサーチスル"
 }

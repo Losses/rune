@@ -5,10 +5,12 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../utils/router/navigation.dart';
 import '../screens/collection/utils/collection_data_provider.dart';
 import '../bindings/bindings.dart';
+import '../l10n/app_localizations.dart';
 import '../constants/configurations.dart';
 import '../constants/settings_manager.dart';
 import '../utils/api/request_failure.dart';
 import '../utils/api/call_id.dart';
+import '../utils/api/library_registry.dart' as library_api;
 
 enum TaskStatus { working, finished, cancelled, failed }
 
@@ -54,6 +56,7 @@ class ScanTaskProgress {
   bool initialize;
   String? error;
   RequestFailure? failure;
+  ScanFailure? scanFailure;
 
   ScanTaskProgress({
     required this.recordId,
@@ -63,6 +66,11 @@ class ScanTaskProgress {
     this.status = TaskStatus.working,
     this.initialize = false,
   });
+
+  String? errorMessage(AppLocalizations labels) =>
+      scanFailure == ScanFailure.documentFolderUnavailable
+      ? labels.documentFolderUnavailable
+      : error;
 
   @override
   String toString() {
@@ -103,22 +111,28 @@ class LibraryManagerProvider with ChangeNotifier {
   final Map<String, Completer<TaskStatus>> _scanCompleters = {};
   final Map<String, Completer<void>> _analyzeCompleters = {};
   final Map<String, Completer<void>> _deduplicateCompleters = {};
+  final Map<(String, LibraryTaskKind), String> _taskRunIds = {};
   final Map<String, bool> _analysisInitializeIntent = {};
   final Map<String, bool> _scanInitializeUsesLibraryNavigator = {};
   final Map<int, _PendingLibraryTaskCall> _pendingTaskCalls = {};
+  final Map<String, Future<ShareSyncFailure?>> _shareSyncs = {};
+  bool _disposed = false;
 
   final void Function(ScanAudioLibraryRequest)? _sendScanRequest;
   final void Function(String)? _navigate;
+  final Future<ShareSyncFailure?> Function(String libraryId) _syncShareLibrary;
   final Stream<LibraryTaskStateChanged> _libraryTaskStates;
   final Stream<RequestFailedResponse> _requestFailures;
 
   LibraryManagerProvider({
     void Function(ScanAudioLibraryRequest)? sendScanRequest,
     void Function(String)? navigate,
+    Future<ShareSyncFailure?> Function(String libraryId)? syncShareLibrary,
     Stream<LibraryTaskStateChanged>? libraryTaskStates,
     Stream<RequestFailedResponse>? requestFailures,
   }) : _sendScanRequest = sendScanRequest,
        _navigate = navigate,
+       _syncShareLibrary = syncShareLibrary ?? library_api.syncShareLibrary,
        _libraryTaskStates =
            libraryTaskStates ??
            LibraryTaskStateChanged.rustSignalStream.map(
@@ -197,6 +211,19 @@ class LibraryManagerProvider with ChangeNotifier {
     );
   }
 
+  /// Records the run that a record's task is currently following.
+  void _followRun(String recordId, LibraryTaskKind task, String runId) {
+    _taskRunIds[(recordId, task)] = runId;
+  }
+
+  /// Whether a state from [runId] still describes the run the task follows.
+  /// A state from an older run can arrive after a newer run has started, and
+  /// it must not replace the newer run's progress or settle its waiter.
+  bool _isCurrentRun(String recordId, LibraryTaskKind task, String runId) {
+    final currentRunId = _taskRunIds[(recordId, task)];
+    return currentRunId == null || currentRunId == runId;
+  }
+
   Stream<RequestFailure> get failureFeedback => _failureFeedback.stream;
 
   void _applyLibraryTaskState(LibraryTaskState state) {
@@ -205,10 +232,12 @@ class LibraryManagerProvider with ChangeNotifier {
         return;
       case LibraryTaskStateScanRunning(
         :final recordId,
+        :final runId,
         :final progress,
         :final total,
         :final phase,
       ):
+        _followRun(recordId, LibraryTaskKind.scan, runId);
         _updateScanProgress(
           recordId,
           progress,
@@ -220,11 +249,13 @@ class LibraryManagerProvider with ChangeNotifier {
         CollectionCache().clearAll();
       case LibraryTaskStateScanEnded(
         :final recordId,
+        :final runId,
         :final progress,
         :final total,
         :final phase,
         :final outcome,
       ):
+        if (!_isCurrentRun(recordId, LibraryTaskKind.scan, runId)) return;
         _forgetTaskCalls(recordId, LibraryTaskKind.scan);
         final status = switch (outcome) {
           ScanOutcomeFinished() => TaskStatus.finished,
@@ -240,7 +271,9 @@ class LibraryManagerProvider with ChangeNotifier {
           getScanTaskProgress(recordId)?.initialize ?? false,
         );
         if (outcome is ScanOutcomeFailed) {
-          getScanTaskProgress(recordId)?.error = 'Scan failed';
+          getScanTaskProgress(recordId)
+            ?..scanFailure = outcome.value
+            ..error = 'Scan failed';
         }
         if (status == TaskStatus.finished &&
             getScanTaskProgress(recordId)?.initialize == true) {
@@ -261,9 +294,11 @@ class LibraryManagerProvider with ChangeNotifier {
         CollectionCache().clearAll();
       case LibraryTaskStateAnalysisRunning(
         :final recordId,
+        :final runId,
         :final progress,
         :final total,
       ):
+        _followRun(recordId, LibraryTaskKind.analyze, runId);
         _updateAnalyzeProgress(
           recordId,
           progress,
@@ -275,10 +310,12 @@ class LibraryManagerProvider with ChangeNotifier {
         );
       case LibraryTaskStateAnalysisEnded(
         :final recordId,
+        :final runId,
         :final progress,
         :final total,
         :final outcome,
       ):
+        if (!_isCurrentRun(recordId, LibraryTaskKind.analyze, runId)) return;
         _forgetTaskCalls(recordId, LibraryTaskKind.analyze);
         final status = switch (outcome) {
           AnalysisOutcomeFinished() => TaskStatus.finished,
@@ -297,9 +334,11 @@ class LibraryManagerProvider with ChangeNotifier {
         _analyzeCompleters.remove(recordId)?.complete();
       case LibraryTaskStateDeduplicationRunning(
         :final recordId,
+        :final runId,
         :final progress,
         :final total,
       ):
+        _followRun(recordId, LibraryTaskKind.deduplicate, runId);
         _updateDeduplicateProgress(
           recordId,
           progress,
@@ -308,10 +347,14 @@ class LibraryManagerProvider with ChangeNotifier {
         );
       case LibraryTaskStateDeduplicationEnded(
         :final recordId,
+        :final runId,
         :final progress,
         :final total,
         :final outcome,
       ):
+        if (!_isCurrentRun(recordId, LibraryTaskKind.deduplicate, runId)) {
+          return;
+        }
         _forgetTaskCalls(recordId, LibraryTaskKind.deduplicate);
         final status = switch (outcome) {
           DeduplicationOutcomeFinished() => TaskStatus.finished,
@@ -340,6 +383,7 @@ class LibraryManagerProvider with ChangeNotifier {
       if (status == TaskStatus.working) {
         _scanTasks[recordId]!
           ..error = null
+          ..scanFailure = null
           ..failure = null;
       }
     } else {
@@ -401,12 +445,30 @@ class LibraryManagerProvider with ChangeNotifier {
 
   void clearAll(String recordId) {
     _pendingTaskCalls.removeWhere((_, pending) => pending.recordId == recordId);
+    _taskRunIds.removeWhere((key, _) => key.$1 == recordId);
     _settleScanWaiters();
     _scanTasks.clear();
     _scanInitializeUsesLibraryNavigator.clear();
     _analyzeTasks.clear();
     _deduplicateTasks.clear();
     notifyListeners();
+  }
+
+  Future<EmptyLibraryCleanupResponse> requestEmptyLibraryCleanup(
+    String recordId, {
+    EmptyLibraryCleanupProposal? confirmation,
+  }) async {
+    final signal = await awaitResponse(
+      'EmptyLibraryCleanupRequest',
+      EmptyLibraryCleanupResponse.rustSignalStream,
+      responseCallId: (response) => response.message.callId?.toInt(),
+      send: (callId) => EmptyLibraryCleanupRequest(
+        recordId: recordId,
+        confirmation: confirmation,
+        callId: callId,
+      ).sendSignalToRust(),
+    );
+    return signal.message;
   }
 
   Future<void> scanLibrary(
@@ -567,6 +629,27 @@ class LibraryManagerProvider with ChangeNotifier {
     return _deduplicateCompleters[recordId]!.future;
   }
 
+  /// Whether a sync of [libraryId] with its shared folder, started here, has
+  /// not ended yet.
+  bool isShareSyncing(String libraryId) => _shareSyncs.containsKey(libraryId);
+
+  /// Syncs a library stored in a shared folder with that folder now, and
+  /// returns why the pass failed, or null when it succeeded. The sync is
+  /// tracked here and not by the page that started it, so the page still shows
+  /// it as running after being left and opened again. A call for a library
+  /// whose sync has not ended joins that sync.
+  Future<ShareSyncFailure?> syncShareLibrary(String libraryId) {
+    final running = _shareSyncs[libraryId];
+    if (running != null) return running;
+    final sync = _syncShareLibrary(libraryId).whenComplete(() {
+      _shareSyncs.remove(libraryId);
+      if (!_disposed) notifyListeners();
+    });
+    _shareSyncs[libraryId] = sync;
+    notifyListeners();
+    return sync;
+  }
+
   Future<void> cancelTask(String recordId, CancelTaskType type) async {
     CancelTaskRequest(recordId: recordId, rType: type).sendSignalToRust();
   }
@@ -580,6 +663,7 @@ class LibraryManagerProvider with ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _settleScanWaiters();
     _libraryContentSubscription?.cancel();
     _libraryTaskSubscription?.cancel();

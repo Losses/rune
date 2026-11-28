@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "Назва кнопки на сторінці налаштувань, яка виконує дію 'Скидання історії бібліотеки'."
   },
-  "factoryResetSubtitle": "Видалити всі елементи зі списку бібліотеки.",
+  "factoryResetSubtitle": "Видалити всі елементи зі списку бібліотеки, а також плейлисти, мікси та вподобані, які Rune зберігає на цьому пристрої для стрімінгових бібліотек.",
   "@factoryResetSubtitle": {
     "description": "Описовий текст для кнопки 'Скидання до заводських налаштувань' в інтерфейсі налаштувань."
   },
@@ -613,7 +613,7 @@
   "@resetLibraryQuestion": {
     "description": "Назва модального вікна, що запитує користувача, чи хоче він скинути бібліотеку."
   },
-  "resetLibrarySubtitle": "Скидання бібліотеки очистить вашу історію відкриття файлів. Ваша існуюча медіа-бібліотека залишиться незмінною. Ви хочете продовжити?",
+  "resetLibrarySubtitle": "Скидання бібліотеки очистить вашу історію відкриття файлів і остаточно видалить плейлисти, мікси та вподобані, які Rune зберігає на цьому пристрої для стрімінгових бібліотек. Ваша існуюча медіа-бібліотека залишиться незмінною. Ви хочете продовжити?",
   "@resetLibrarySubtitle": {},
   "unavailable": "Недоступно",
   "@unavailable": {
@@ -950,6 +950,18 @@
   "@registerInvalidSubtitle": {
     "description": "Вміст модального вікна з недійсним реєстраційним ключем"
   },
+  "importM3u8AmbiguousSubtitle": "Ваші треки були імпортовані, але деякі записи збігалися з кількома файлами. Rune імпортував по одному збігу для кожного.",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "Збігається кілька файлів",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "Не знайдено",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "Частково успішно",
   "@importM3u8Success": {
     "description": "Заголовок модального вікна про частково успішне імпортування"
@@ -1130,10 +1142,6 @@
   "@addNeighborManuallySubtitle": {
     "description": "Уточнює 'локальна мережа' ≠ публічний інтернет (наприклад, IP/порт у межах LAN). 'підключитися' означає встановлення прямого зв'язку, а не лише видимість."
   },
-  "stop": "Зупинити",
-  "@stop": {
-    "description": "Кнопка дії для припинення активної дії."
-  },
   "deviceFingerprint": "Відбиток пристрою",
   "@deviceFingerprint": {
     "description": "Унікальний ідентифікатор пристрою, використовується для безпечної ідентифікації та підключення."
@@ -1194,13 +1202,13 @@
   "@server": {
     "description": "Заголовок сторінки налаштувань для керування поведінкою спільного використання медіаплеєра. Включає управління авторизованими користувачами та трансляцію присутності пристрою."
   },
-  "serverControl": "Керування сервером",
-  "@serverControl": {
-    "description": "Заголовок розділу для керування сервером локальної мережі. 'Сервер' тут стосується фонової служби, яка обробляє виявлення пристроїв."
+  "mediaServer": "Медіасервер",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "Запустіть сервер, щоб дозволити іншим пристроям виявляти цей пристрій у локальній мережі.",
-  "@serverControlSubtitle": {
-    "description": "Уточнює, що сервер працює лише в локальній мережі. Підкреслює, що запуск дозволяє видимість для інших."
+  "mediaServerSubtitle": "Дозвольте іншим пристроям підключатися до цього пристрою, щоб синхронізувати бібліотеки та керувати відтворенням. Вимкніть, щоб відхиляти всі підключення.",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "Мережевий інтерфейс",
   "@selectInterface": {
@@ -1398,13 +1406,29 @@
     "description": "Explains that disabling downloads does not delete audio."
   },
   "audioUnavailable": "Аудіо недоступне",
+  "allowRemoteControl": "Дозволити віддалене керування",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "Дозволити спареним пристроям керувати відтворенням на цьому пристрої.",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
   "allowPairedSync": "Дозволити синхронізацію",
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
-  "allowPairedSyncDescription": "Вимкніть, щоб заборонити іншим пристроям підключатися до цього.",
+  "allowPairedSyncDescription": "Дозволити спареним пристроям синхронізувати бібліотеки з цим пристроєм.",
   "@allowPairedSyncDescription": {
     "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "Автоматично синхронізувати з пристроями",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "Підтримувати синхронізацію невідкритих бібліотек зі спареними пристроями. Відкрита бібліотека синхронізується завжди.",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
   },
   "offlineCleanupDefault": "Видаляти непотрібні завантаження",
   "@offlineCleanupDefault": {
@@ -1588,6 +1612,9 @@
   "libraryUntrusted": "Цей пристрій не є довіреним.",
   "libraryInvalidSource": "Цю папку не можна використовувати як медіатеку.",
   "libraryStorageFailure": "Не вдалося зберегти медіатеку.",
+  "libraryNewerVersion": "Цю медіатеку створено новішою версією Rune. Оновіть Rune на цьому пристрої, щоб відкрити її.",
+  "libraryShareStoreUnavailable": "Спільне сховище недоступне. Синхронізація повторить спробу автоматично.",
+  "libraryShareStoreUnavailableOnRequest": "Спільне сховище недоступне.",
   "libraryRemoteNotAuthorized": "Пристрій не дозволив це з’єднання.",
   "libraryRemoteUnreachable": "Не вдалося під’єднатися до пристрою.",
   "libraryRemoteProtocolFailure": "Пристрій надіслав несумісну відповідь.",
@@ -1651,6 +1678,10 @@
       }
     }
   },
+  "visualizerNoAnswer": "Візуалізатор не відповів",
+  "@visualizerNoAnswer": {
+    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
+  },
   "visualizerDeleteScene": "Видалити сцену",
   "@visualizerDeleteScene": {
     "description": "Button and dialog title that delete an imported visualizer scene."
@@ -1685,8 +1716,22 @@
   "@interfaceScaleFollowTextSize": {
     "description": "Option that sizes the interface to match the system text size."
   },
-  "turnOnBackgroundSync": "Увімкнути Фонову Синхронізацію",
-  "turnOffBackgroundSync": "Вимкнути Фонову Синхронізацію",
+  "autoShareSync": "Автоматично синхронізувати спільні бібліотеки",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "Підтримувати синхронізацію бібліотек, що зберігаються у спільній папці, поки вони не відкриті. Відкрита бібліотека синхронізується завжди.",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "Синхронізувати зараз",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "Синхронізація",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
   "shareLibraryModeSubtitle": "Де Rune зберігатиме ваш медіа-індекс?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1716,10 +1761,113 @@
   "libraryOpenDalUnreachable": "Перевірте адресу сервера та мережеве з’єднання.",
   "libraryOpenDalNotFolder": "Перевірте, чи існує вибрана папка та чи є до неї доступ.",
   "libraryOpenDalReadOnly": "Виберіть теку з можливістю запису, щоб зберігати медіа-індекс у спільній теці.",
+  "libraryShareIdentityChanged": "Спільна медіатека за цією адресою змінилася. Синхронізація не може продовжуватися з попередньою ідентифікацією.",
   "subsonic": "Subsonic",
   "subsonicSubtitle": "Підключитися до музичного сервера Subsonic.",
   "playOnThisDevice": "Відтворювати на цьому пристрої",
   "controlServerPlayer": "Керувати програвачем сервера",
-  "howDoYouWantToUseIt": "Як ви хочете це використовувати?"
-
+  "howDoYouWantToUseIt": "Як ви хочете це використовувати?",
+  "fileDialogOpenTitle": "Відкрити",
+  "fileDialogSaveTitle": "Зберегти як",
+  "fileDialogFolderTitle": "Вибрати папку",
+  "fileDialogOpen": "Відкрити",
+  "fileDialogSelectFolder": "Вибрати папку",
+  "fileDialogFileName": "Ім'я файлу",
+  "fileDialogSaveAsType": "Тип файлу",
+  "fileDialogFileTypes": "Типи файлів",
+  "fileDialogAllFiles": "Усі файли",
+  "fileDialogForward": "Вперед",
+  "fileDialogRecentLocations": "Нещодавні розташування",
+  "fileDialogUp": "Вгору",
+  "fileDialogAddress": "Адреса",
+  "fileDialogSearchIn": "Пошук у {folder}",
+  "fileDialogNewFolder": "Нова папка",
+  "fileDialogView": "Вигляд",
+  "fileDialogExtraLargeIcons": "Дуже великі піктограми",
+  "fileDialogLargeIcons": "Великі піктограми",
+  "fileDialogMediumIcons": "Середні піктограми",
+  "fileDialogSmallIcons": "Малі піктограми",
+  "fileDialogList": "Список",
+  "fileDialogDetails": "Подробиці",
+  "fileDialogTiles": "Плитки",
+  "fileDialogContent": "Вміст",
+  "fileDialogHiddenItems": "Приховані елементи",
+  "fileDialogName": "Ім'я",
+  "fileDialogDateModified": "Дата змінення",
+  "fileDialogSize": "Розмір",
+  "fileDialogAscending": "За зростанням",
+  "fileDialogDescending": "За спаданням",
+  "fileDialogFileFolder": "Папка з файлами",
+  "fileDialogFileOfType": "Файл {extension}",
+  "fileDialogFile": "Файл",
+  "fileDialogQuickAccess": "Швидкий доступ",
+  "fileDialogThisDevice": "Цей пристрій",
+  "fileDialogDesktop": "Робочий стіл",
+  "fileDialogDocuments": "Документи",
+  "fileDialogDownloads": "Завантаження",
+  "fileDialogMusic": "Музика",
+  "fileDialogPictures": "Зображення",
+  "fileDialogVideos": "Відео",
+  "fileDialogLocalDisk": "Локальний диск",
+  "fileDialogRemovableDisk": "Знімний диск",
+  "fileDialogOpticalDrive": "Оптичний дисковод",
+  "fileDialogNetworkDrive": "Мережевий диск",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{free} вільно з {total}",
+  "fileDialogCopyAsPath": "Копіювати як шлях",
+  "fileDialogRename": "Перейменувати",
+  "fileDialogEmptyFolder": "Ця папка порожня.",
+  "fileDialogNoMatches": "Жоден елемент не відповідає пошуку.",
+  "fileDialogNotFound": "Не вдалося знайти {location}. Перевірте написання та спробуйте ще раз.",
+  "fileDialogFileNotFound": "Не вдалося знайти файл {name}. Перевірте ім'я файлу та спробуйте ще раз.",
+  "fileDialogPathNotFound": "Шлях {name} не існує. Перевірте шлях та спробуйте ще раз.",
+  "fileDialogFolderNotFound": "Папки {name} не існує. Перевірте назву папки та спробуйте ще раз.",
+  "fileDialogSizeColumnToFit": "Підігнати ширину стовпця",
+  "fileDialogSizeAllColumnsToFit": "Підігнати ширину всіх стовпців",
+  "fileDialogChangeView": "Змінити вигляд",
+  "fileDialogMoreOptions": "Інші параметри",
+  "fileDialogPermissionDenied": "Немає дозволу на доступ до {location}.",
+  "fileDialogUnavailable": "{location} недоступне. Перевірте, чи підключено диск, і спробуйте ще раз.",
+  "fileDialogNotAFolder": "{location} є файлом, тому його не можна відкрити як папку.",
+  "fileDialogAlreadyExists": "Елемент з ім'ям {name} уже існує в цьому розташуванні.",
+  "fileDialogInvalidName": "{name} не можна використати як ім'я тут.",
+  "fileDialogConfirmSaveAs": "Підтвердження збереження",
+  "fileDialogReplacePrompt": "{name} уже існує. Замінити?",
+  "fileDialogReplace": "Замінити",
+  "fileDialogItemCount": "{count, plural, one{{count} елемент} few{{count} елементи} many{{count} елементів} other{{count} елемента}}",
+  "fileDialogNavigationPane": "Область переходів",
+  "fileDialogItems": "Елементи",
+  "addingToPlaylist": "Додавання до плейлиста",
+  "addingToPlaylistPreparing": "Підготовка",
+  "addingToPlaylistProgress": "{added} з {total}",
+  "releases": "Релізи",
+  "artistSectionCompilations": "Збірки",
+  "artistSectionLive": "Концертні записи",
+  "artistSectionAppearsOn": "З'являється на",
+  "artistSectionSinglesAndEps": "Сингли та EP",
+  "artistSectionLatestRelease": "Останній реліз",
+  "artistSectionEssentialAlbums": "Головні альбоми",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "Відтворювати бібліотеку Apple Music через цей Mac.",
+  "appleMusicSubtitleIOS": "Відтворювати бібліотеку Apple Music на цьому iPhone або iPad.",
+  "appleMusicSubtitleAndroid": "Відтворювати бібліотеку Apple Music на цьому пристрої.",
+  "appleMusicAccessDenied": "Доступ до Apple Music не надано. Дозвольте його для Rune в Системних параметрах і спробуйте ще раз.",
+  "appleMusicAccessDeniedIOS": "Доступ до Apple Music не надано. Дозвольте його для Rune в Параметри > Приватність і безпека > Медіа й Apple Music і спробуйте ще раз.",
+  "appleMusicAccessDeniedAndroid": "Доступ до Apple Music не надано. Увійдіть у програму Apple Music, дозвольте доступ для Rune і спробуйте ще раз.",
+  "appleMusicNoToken": "Apple Music не надав Rune потрібного доступу. Спробуйте ще раз.",
+  "appleMusicSignInFailed": "Apple Music не прийняв вхід. Спробуйте ще раз.",
+  "appleMusicUnreachable": "Rune не вдалося зв’язатися з Apple Music. Перевірте мережеве з’єднання і спробуйте ще раз.",
+  "appleMusicUnexpectedResponse": "Apple Music повернув неочікувану відповідь. Спробуйте пізніше.",
+  "appleMusicNeedsNewerMacOS": "Для Apple Music потрібна macOS 14 або новіша.",
+  "appleMusicNeedsNewerIOS": "Для Apple Music потрібна iOS 16.1 або новіша.",
+  "appleMusicNeedsAppAndroid": "Для Apple Music потрібна програма Apple Music. Установіть її з Google Play, увійдіть і спробуйте ще раз.",
+  "appleMusicAccountUnavailable": "Apple Account на цьому Mac не може користуватися Apple Music. Перевірте обліковий запис у програмі «Музика» і спробуйте ще раз.",
+  "appleMusicAccountUnavailableIOS": "Apple Account на цьому пристрої не може користуватися Apple Music. Перевірте обліковий запис у програмі «Музика» і спробуйте ще раз.",
+  "appleMusicAccountUnavailableAndroid": "Apple Account у програмі Apple Music не може користуватися Apple Music. Перевірте обліковий запис у програмі Apple Music і спробуйте ще раз.",
+  "appleMusicPrivacyNotice": "Відкрийте програму «Музика» один раз і прийміть сповіщення про приватність, а потім спробуйте ще раз.",
+  "recentlyPlayed": "Нещодавно відтворені",
+  "forYou": "Для вас",
+  "mixesLibraryHomeSubtitle": "Знаходьте мікси, створені для вас, і ті, що ви зберегли",
+  "onlineLyricsNotice": "Тексти пісень цієї бібліотеки надходять із LRCLIB (lrclib.net) — вільної та відкритої бази текстів пісень. Коли цю опцію ввімкнено, Rune надсилає LRCLIB назву, виконавця, альбом і тривалість кожної пісні, щоб знайти її текст. Нічого іншого не надсилається.",
+  "lookUpLyricsOnLrclib": "Шукати тексти пісень на LRCLIB"
 }

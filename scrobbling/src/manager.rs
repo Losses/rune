@@ -1,4 +1,10 @@
-use std::{collections::VecDeque, fmt, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -10,6 +16,7 @@ use crate::{
     LastFmApiCredentialField, ScrobblingAuthFailure, ScrobblingClient, ScrobblingTrack,
     last_fm::LastFmClient, libre_fm::LibreFmClient, listen_brainz::ListenBrainzClient,
 };
+use anyhow::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScrobblingService {
@@ -72,9 +79,44 @@ pub struct LoginStatus {
     pub error_message: Option<String>,
 }
 
+const MIN_LISTEN_DURATION: Duration = Duration::from_secs(4 * 60);
+const LAST_FM_MIN_TRACK_DURATION_SECS: f64 = 30.0;
+
+/// The listening a service requires before it accepts a final submission. A track that lasts
+/// longer than four minutes still needs only four minutes of listening; an unknown duration
+/// falls back to the same four minutes.
+fn required_listen(track: &ScrobblingTrack) -> Duration {
+    track
+        .duration
+        .filter(|seconds| *seconds > 0.0)
+        .map(|seconds| Duration::from_secs_f64(seconds.min(f64::from(u32::MAX))) / 2)
+        .unwrap_or(MIN_LISTEN_DURATION)
+        .min(MIN_LISTEN_DURATION)
+}
+
+/// Whether `listened` qualifies as a play for `service`. Last.fm also refuses tracks of 30
+/// seconds or less; ListenBrainz and Libre.fm have no track-length rule.
+fn listen_qualifies(
+    track: &ScrobblingTrack,
+    listened: Duration,
+    service: ScrobblingService,
+) -> bool {
+    let long_enough = match service {
+        ScrobblingService::LastFm => track
+            .duration
+            .filter(|seconds| *seconds > 0.0)
+            .is_none_or(|seconds| seconds > LAST_FM_MIN_TRACK_DURATION_SECS),
+        ScrobblingService::LibreFm | ScrobblingService::ListenBrainz => true,
+    };
+    long_enough && listened >= required_listen(track)
+}
+
+/// Submits listening history to the services the user has authenticated.
 #[async_trait]
 pub trait ScrobblingServiceManager: Send + Sync {
+    /// Sends the current login state to every subscriber.
     async fn send_login_status(&self);
+    /// Authenticates `service` and keeps its session for later submissions.
     async fn authenticate(
         &mut self,
         service: &ScrobblingService,
@@ -83,18 +125,107 @@ pub trait ScrobblingServiceManager: Send + Sync {
         api_key: Option<String>,
         api_secret: Option<String>,
         enable_retry: bool,
+    ) -> Result<()> {
+        self.authenticate_staged(
+            service,
+            username,
+            password,
+            api_key,
+            api_secret,
+            enable_retry,
+        )
+        .await?;
+        self.commit_staged_authentication().await;
+        Ok(())
+    }
+    /// Authenticates `service` and stages the client without activating it.
+    ///
+    /// The current login stays active until [`Self::commit_staged_authentication`]
+    /// is called. A failed staged authentication leaves the current login active.
+    async fn authenticate_staged(
+        &mut self,
+        service: &ScrobblingService,
+        username: &str,
+        password: &str,
+        api_key: Option<String>,
+        api_secret: Option<String>,
+        enable_retry: bool,
     ) -> Result<()>;
+    /// Activates the staged client, flushes queued submissions to it, and
+    /// publishes the new login state.
+    async fn commit_staged_authentication(&mut self);
+    /// The generation of `service`'s active login.
+    ///
+    /// Every activated login and every logout of `service` advances it, so a
+    /// caller can tell whether the account changed since it read the epoch.
+    fn login_epoch(&self, service: &ScrobblingService) -> u64;
+    /// Authenticates `service` as part of restoring a saved account and keeps
+    /// its session only if the login is still current.
+    ///
+    /// `epoch` is the generation [`Self::login_epoch`] reported when the
+    /// restore was started. A login or logout committed since then supersedes
+    /// the restore, so it is skipped or its result discarded instead of
+    /// replacing the newer account or signing a logged-out user back in.
+    async fn authenticate_restore(
+        &mut self,
+        credential: &ScrobblingCredential,
+        enable_retry: bool,
+        epoch: u64,
+    ) -> Result<()> {
+        let service = &credential.service;
+        // A restore that is already superseded does not authenticate at all:
+        // staging it would overwrite the newer login's error state and publish
+        // its failure as a login error.
+        if self.login_epoch(service) != epoch {
+            info!("Skipping a superseded {service} restore: the login changed before it started");
+            return Ok(());
+        }
+        self.authenticate_staged(
+            service,
+            &credential.username,
+            &credential.password,
+            credential.api_key.clone(),
+            credential.api_secret.clone(),
+            enable_retry,
+        )
+        .await?;
+        // Committing is safe without re-checking the epoch: the caller holds
+        // the manager lock across the restore, and a login or logout needs
+        // that same lock to advance the epoch.
+        self.commit_staged_authentication().await;
+        Ok(())
+    }
+    /// Drops the staged client without activating it or sending it queued
+    /// submissions. The current login stays active.
+    ///
+    /// This is synchronous so a dropped login future can call it from `Drop`.
+    fn discard_staged_authentication(&mut self);
+    /// Reports that `track` started playing on `service`.
     async fn update_now_playing(&mut self, service: &ScrobblingService, track: ScrobblingTrack);
+    /// Restores a saved session key for `service`.
     fn restore_session(&mut self, service: &ScrobblingService, session_key: String) -> Result<()>;
+    /// Reports that `track` started playing on every authenticated service.
     fn update_now_playing_all(&mut self, track: ScrobblingTrack);
-    async fn scrobble(&mut self, service: ScrobblingService, track: ScrobblingTrack);
-    fn scrobble_all(&mut self, track: ScrobblingTrack);
+    /// Submits one final listen to `service` when `listened` qualifies.
+    async fn scrobble(
+        &mut self,
+        service: ScrobblingService,
+        track: ScrobblingTrack,
+        listened: Duration,
+    );
+    /// Submits one final listen to every authenticated service whose rule `listened` meets.
+    fn scrobble_all(&mut self, track: ScrobblingTrack, listened: Duration);
+    /// Forgets the session and credentials of `service`.
     async fn logout(&mut self, service: ScrobblingService);
+    /// Receives submission and authentication errors.
     fn subscribe_error(&self) -> SimpleReceiver<ScrobblingError>;
+    /// Receives the login state after it changes.
     fn subscribe_login_status(&self) -> SimpleReceiver<Vec<LoginStatus>>;
+    /// Returns the sender that carries submission and authentication errors.
     fn error_sender(&self) -> Arc<SimpleSender<ScrobblingError>>;
 }
 
+/// Submits listens to the services the user has authenticated.
 pub struct ScrobblingManager {
     lastfm: Option<LastFmClient>,
     librefm: Option<LibreFmClient>,
@@ -104,14 +235,19 @@ pub struct ScrobblingManager {
     librefm_error: Option<String>,
     listenbrainz_error: Option<String>,
 
+    lastfm_epoch: u64,
+    librefm_epoch: u64,
+    listenbrainz_epoch: u64,
+
     max_retries: u32,
     retry_delay: Duration,
     error_sender: Arc<SimpleSender<ScrobblingError>>,
     login_status_sender: Arc<SimpleSender<Vec<LoginStatus>>>,
 
     is_authenticating: bool,
+    staged: Option<StagedAuthentication>,
     now_playing_cache: VecDeque<ScrobblingTrack>,
-    scrobble_cache: VecDeque<ScrobblingTrack>,
+    scrobble_cache: VecDeque<(ScrobblingTrack, Duration)>,
 }
 
 pub struct ScrobblingCredential {
@@ -120,6 +256,12 @@ pub struct ScrobblingCredential {
     pub password: String,
     pub api_key: Option<String>,
     pub api_secret: Option<String>,
+}
+
+enum StagedAuthentication {
+    LastFm(LastFmClient),
+    LibreFm(LibreFmClient),
+    ListenBrainz(ListenBrainzClient),
 }
 
 fn redact_authentication_secrets(
@@ -192,6 +334,24 @@ fn classify_authentication_error(
 }
 
 impl ScrobblingManager {
+    fn epoch(&self, service: &ScrobblingService) -> u64 {
+        match service {
+            ScrobblingService::LastFm => self.lastfm_epoch,
+            ScrobblingService::LibreFm => self.librefm_epoch,
+            ScrobblingService::ListenBrainz => self.listenbrainz_epoch,
+        }
+    }
+
+    fn advance_epoch(&mut self, service: &ScrobblingService) {
+        match service {
+            ScrobblingService::LastFm => self.lastfm_epoch += 1,
+            ScrobblingService::LibreFm => self.librefm_epoch += 1,
+            ScrobblingService::ListenBrainz => self.listenbrainz_epoch += 1,
+        }
+    }
+
+    /// Creates a manager that retries a failed submission `max_retries` times, waiting
+    /// `retry_delay` between attempts.
     pub fn new(max_retries: u32, retry_delay: Duration) -> Self {
         let (error_sender, _) = SimpleChannel::channel(32);
         let (login_status_sender, _) = SimpleChannel::channel(32);
@@ -205,18 +365,23 @@ impl ScrobblingManager {
             librefm_error: None,
             listenbrainz_error: None,
 
+            lastfm_epoch: 0,
+            librefm_epoch: 0,
+            listenbrainz_epoch: 0,
+
             max_retries,
             retry_delay,
             error_sender: Arc::new(error_sender),
             login_status_sender: Arc::new(login_status_sender),
 
             is_authenticating: false,
+            staged: None,
             now_playing_cache: VecDeque::with_capacity(1),
             scrobble_cache: VecDeque::with_capacity(48),
         }
     }
 
-    async fn process_cache(&mut self) {
+    fn process_cache(&mut self) {
         if self.is_authenticating {
             return;
         }
@@ -225,8 +390,8 @@ impl ScrobblingManager {
             self.update_now_playing_all(track);
         }
 
-        while let Some(track) = self.scrobble_cache.pop_front() {
-            self.scrobble_all(track);
+        while let Some((track, listened)) = self.scrobble_cache.pop_front() {
+            self.scrobble_all(track, listened);
         }
     }
 
@@ -280,22 +445,39 @@ impl ScrobblingManager {
         }
     }
 
+    /// Reads the login generations of `services`, for [`Self::authenticate_all`]
+    /// to compare its restores against.
+    pub async fn restore_epochs(
+        manager: &Mutex<dyn ScrobblingServiceManager>,
+        services: &[ScrobblingService],
+    ) -> HashMap<ScrobblingService, u64> {
+        let manager = manager.lock().await;
+        services
+            .iter()
+            .map(|service| (*service, manager.login_epoch(service)))
+            .collect()
+    }
+
+    /// Restores each saved account, skipping the ones `epochs` shows as
+    /// superseded. `epochs` comes from [`Self::restore_epochs`], called when
+    /// the restore batch starts: a login or logout committed afterwards
+    /// advances its generation, and the restore is skipped or discarded
+    /// instead of replacing the newer account or signing a logged-out user
+    /// back in.
     pub fn authenticate_all(
         manager: Arc<Mutex<dyn ScrobblingServiceManager>>,
         credentials_list: Vec<ScrobblingCredential>,
+        epochs: HashMap<ScrobblingService, u64>,
     ) {
         tokio::spawn(async move {
             for credentials in credentials_list {
                 let mut manager = manager.lock().await;
+                let epoch = epochs
+                    .get(&credentials.service)
+                    .copied()
+                    .unwrap_or_default();
                 let result = manager
-                    .authenticate(
-                        &credentials.service,
-                        &credentials.username,
-                        &credentials.password,
-                        credentials.api_key.clone(),
-                        credentials.api_secret.clone(),
-                        true,
-                    )
+                    .authenticate_restore(&credentials, true, epoch)
                     .await;
 
                 if let Err(e) = result {
@@ -313,6 +495,10 @@ impl ScrobblingManager {
 
 #[async_trait]
 impl ScrobblingServiceManager for ScrobblingManager {
+    fn login_epoch(&self, service: &ScrobblingService) -> u64 {
+        self.epoch(service)
+    }
+
     async fn send_login_status(&self) {
         let statuses = vec![
             LoginStatus {
@@ -335,7 +521,7 @@ impl ScrobblingServiceManager for ScrobblingManager {
         self.login_status_sender.send(statuses);
     }
 
-    async fn authenticate(
+    async fn authenticate_staged(
         &mut self,
         service: &ScrobblingService,
         username: &str,
@@ -344,6 +530,7 @@ impl ScrobblingServiceManager for ScrobblingManager {
         api_secret: Option<String>,
         enable_retry: bool,
     ) -> Result<()> {
+        self.staged = None;
         self.is_authenticating = true;
         let mut attempts = 0;
 
@@ -367,8 +554,7 @@ impl ScrobblingServiceManager for ScrobblingManager {
                             match LastFmClient::new(api_key, api_secret) {
                                 Ok(mut client) => {
                                     client.authenticate(username, password).await.map(|_| {
-                                        self.lastfm = Some(client);
-                                        self.lastfm_error = None;
+                                        self.staged = Some(StagedAuthentication::LastFm(client));
                                     })
                                 }
                                 Err(error) => Err(error),
@@ -379,24 +565,19 @@ impl ScrobblingServiceManager for ScrobblingManager {
                 ScrobblingService::LibreFm => {
                     let mut client = LibreFmClient::new()?;
                     client.authenticate(username, password).await.map(|_| {
-                        self.librefm = Some(client);
-                        self.librefm_error = None;
+                        self.staged = Some(StagedAuthentication::LibreFm(client));
                     })
                 }
                 ScrobblingService::ListenBrainz => {
                     let mut client = ListenBrainzClient::new()?;
                     client.authenticate(username, password).await.map(|_| {
-                        self.listenbrainz = Some(client);
-                        self.listenbrainz_error = None;
+                        self.staged = Some(StagedAuthentication::ListenBrainz(client));
                     })
                 }
             };
 
             match result {
                 Ok(_) => {
-                    self.is_authenticating = false;
-                    self.process_cache().await;
-                    self.send_login_status().await;
                     info!("Authenticated to {}", { service });
                     break;
                 }
@@ -421,13 +602,45 @@ impl ScrobblingServiceManager for ScrobblingManager {
                     if attempts >= self.max_retries || !enable_retry {
                         self.is_authenticating = false;
                         self.send_login_status().await;
-                        return Err(anyhow::Error::new(failure));
+                        return Err(Error::new(failure));
                     }
                     sleep(self.retry_delay).await;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn commit_staged_authentication(&mut self) {
+        let Some(staged) = self.staged.take() else {
+            return;
+        };
+        match staged {
+            StagedAuthentication::LastFm(client) => {
+                self.lastfm = Some(client);
+                self.lastfm_error = None;
+                self.advance_epoch(&ScrobblingService::LastFm);
+            }
+            StagedAuthentication::LibreFm(client) => {
+                self.librefm = Some(client);
+                self.librefm_error = None;
+                self.advance_epoch(&ScrobblingService::LibreFm);
+            }
+            StagedAuthentication::ListenBrainz(client) => {
+                self.listenbrainz = Some(client);
+                self.listenbrainz_error = None;
+                self.advance_epoch(&ScrobblingService::ListenBrainz);
+            }
+        }
+        self.is_authenticating = false;
+        self.process_cache();
+        self.send_login_status().await;
+    }
+
+    fn discard_staged_authentication(&mut self) {
+        self.staged = None;
+        self.is_authenticating = false;
+        self.process_cache();
     }
 
     async fn update_now_playing(&mut self, service: &ScrobblingService, track: ScrobblingTrack) {
@@ -569,15 +782,24 @@ impl ScrobblingServiceManager for ScrobblingManager {
         });
     }
 
-    async fn scrobble(&mut self, service: ScrobblingService, track: ScrobblingTrack) {
+    async fn scrobble(
+        &mut self,
+        service: ScrobblingService,
+        track: ScrobblingTrack,
+        listened: Duration,
+    ) {
         if self.is_authenticating {
-            self.scrobble_cache.push_back(track);
+            self.scrobble_cache.push_back((track, listened));
             if self.scrobble_cache.len() > 48 {
                 self.scrobble_cache.pop_front();
             }
 
             info!("Caching scrobble for {}", { service });
 
+            return;
+        }
+
+        if !listen_qualifies(&track, listened, service) {
             return;
         }
 
@@ -622,9 +844,9 @@ impl ScrobblingServiceManager for ScrobblingManager {
         }
     }
 
-    fn scrobble_all(&mut self, track: ScrobblingTrack) {
+    fn scrobble_all(&mut self, track: ScrobblingTrack, listened: Duration) {
         if self.is_authenticating {
-            self.scrobble_cache.push_back(track);
+            self.scrobble_cache.push_back((track, listened));
             if self.scrobble_cache.len() > 48 {
                 self.scrobble_cache.pop_front();
             }
@@ -632,9 +854,21 @@ impl ScrobblingServiceManager for ScrobblingManager {
             return;
         }
 
-        let lastfm = self.lastfm.clone();
-        let librefm = self.librefm.clone();
-        let listenbrainz = self.listenbrainz.clone();
+        let lastfm = if listen_qualifies(&track, listened, ScrobblingService::LastFm) {
+            self.lastfm.clone()
+        } else {
+            None
+        };
+        let librefm = if listen_qualifies(&track, listened, ScrobblingService::LibreFm) {
+            self.librefm.clone()
+        } else {
+            None
+        };
+        let listenbrainz = if listen_qualifies(&track, listened, ScrobblingService::ListenBrainz) {
+            self.listenbrainz.clone()
+        } else {
+            None
+        };
         let max_retries = self.max_retries;
         let retry_delay = self.retry_delay;
         let error_sender = Arc::clone(&self.error_sender);
@@ -723,6 +957,7 @@ impl ScrobblingServiceManager for ScrobblingManager {
                 self.listenbrainz_error = None;
             }
         }
+        self.advance_epoch(&service);
 
         info!("Logged out from {}", { service });
         self.send_login_status().await;
@@ -741,12 +976,14 @@ impl ScrobblingServiceManager for ScrobblingManager {
     }
 }
 
+/// A manager that accepts calls without sending anything.
 pub struct MockScrobblingManager {
     error_sender: Arc<SimpleSender<ScrobblingError>>,
     login_status_sender: Arc<SimpleSender<Vec<LoginStatus>>>,
 }
 
 impl MockScrobblingManager {
+    /// Creates a manager that accepts calls without sending anything.
     pub fn new() -> Self {
         Self::default()
     }
@@ -766,12 +1003,16 @@ impl Default for MockScrobblingManager {
 
 #[async_trait]
 impl ScrobblingServiceManager for MockScrobblingManager {
+    fn login_epoch(&self, _service: &ScrobblingService) -> u64 {
+        0
+    }
+
     async fn send_login_status(&self) {
         // Mock implementation: send empty login status list
         self.login_status_sender.send(Vec::new());
     }
 
-    async fn authenticate(
+    async fn authenticate_staged(
         &mut self,
         _service: &ScrobblingService,
         _username: &str,
@@ -782,6 +1023,14 @@ impl ScrobblingServiceManager for MockScrobblingManager {
     ) -> Result<()> {
         // Mock implementation: always succeed
         Ok(())
+    }
+
+    async fn commit_staged_authentication(&mut self) {
+        // Mock implementation: nothing to activate
+    }
+
+    fn discard_staged_authentication(&mut self) {
+        // Mock implementation: nothing to discard
     }
 
     async fn update_now_playing(&mut self, _service: &ScrobblingService, _track: ScrobblingTrack) {
@@ -801,11 +1050,16 @@ impl ScrobblingServiceManager for MockScrobblingManager {
         // Mock implementation: do nothing
     }
 
-    async fn scrobble(&mut self, _service: ScrobblingService, _track: ScrobblingTrack) {
+    async fn scrobble(
+        &mut self,
+        _service: ScrobblingService,
+        _track: ScrobblingTrack,
+        _listened: Duration,
+    ) {
         // Mock implementation: do nothing
     }
 
-    fn scrobble_all(&mut self, _track: ScrobblingTrack) {
+    fn scrobble_all(&mut self, _track: ScrobblingTrack, _listened: Duration) {
         // Mock implementation: do nothing
     }
 
@@ -835,14 +1089,30 @@ mod tests {
 
     use super::{
         ActionType, ScrobblingManager, ScrobblingService, ScrobblingServiceManager,
-        classify_authentication_error, redact_authentication_secrets,
+        StagedAuthentication, classify_authentication_error, listen_qualifies,
+        redact_authentication_secrets,
     };
     use crate::{
-        ScrobblingAuthFailure,
+        ScrobblingAuthFailure, ScrobblingTrack,
         last_fm::LastFmClient,
         libre_fm::LibreFmClient,
-        test_support::{sample_track, spawn_sequence_server},
+        listen_brainz::ListenBrainzClient,
+        test_support::{sample_track, spawn_persistent_server, spawn_sequence_server},
     };
+
+    fn track_with_duration(seconds: f64) -> ScrobblingTrack {
+        ScrobblingTrack {
+            duration: Some(seconds),
+            ..sample_track()
+        }
+    }
+
+    fn lastfm_client(base_url: String, session_key: &str) -> LastFmClient {
+        let mut client = LastFmClient::new("api-key".into(), "api-secret".into()).unwrap();
+        client.base_url = base_url;
+        client.session_key = Some(session_key.into());
+        client
+    }
 
     #[test]
     fn auth_error_redaction_preserves_non_secret_details() {
@@ -878,6 +1148,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discard_staged_authentication_keeps_the_active_client() {
+        let (old_url, old_count, old_server) = spawn_sequence_server(vec![(
+            "200 OK",
+            r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+        )])
+        .await;
+        let (new_url, new_count, new_server) = spawn_sequence_server(vec![(
+            "200 OK",
+            r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+        )])
+        .await;
+
+        let mut manager = ScrobblingManager::new(1, Duration::from_millis(1));
+        manager.lastfm = Some(lastfm_client(old_url, "old-session"));
+        manager.staged = Some(StagedAuthentication::LastFm(lastfm_client(
+            new_url,
+            "new-session",
+        )));
+        manager.is_authenticating = true;
+        let status = manager.subscribe_login_status();
+        manager.scrobble_all(sample_track(), Duration::from_secs(30));
+
+        manager.discard_staged_authentication();
+
+        timeout(Duration::from_secs(5), old_server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_count.load(Ordering::SeqCst), 1);
+        assert_eq!(new_count.load(Ordering::SeqCst), 0);
+        assert!(
+            timeout(Duration::from_millis(50), status.recv())
+                .await
+                .is_err(),
+            "discarding a staged login must not publish a login change"
+        );
+        assert!(manager.staged.is_none());
+        assert!(manager.lastfm.is_some());
+        new_server.abort();
+    }
+
+    #[tokio::test]
+    async fn commit_staged_authentication_activates_the_staged_client() {
+        let (old_url, old_count, old_server) = spawn_sequence_server(vec![(
+            "200 OK",
+            r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+        )])
+        .await;
+        let (new_url, new_count, new_server) = spawn_sequence_server(vec![(
+            "200 OK",
+            r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+        )])
+        .await;
+
+        let mut manager = ScrobblingManager::new(1, Duration::from_millis(1));
+        manager.lastfm = Some(lastfm_client(old_url, "old-session"));
+        manager.staged = Some(StagedAuthentication::LastFm(lastfm_client(
+            new_url,
+            "new-session",
+        )));
+        manager.is_authenticating = true;
+        let status = manager.subscribe_login_status();
+        manager.scrobble_all(sample_track(), Duration::from_secs(30));
+
+        manager.commit_staged_authentication().await;
+
+        timeout(Duration::from_secs(5), new_server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_count.load(Ordering::SeqCst), 1);
+        assert_eq!(old_count.load(Ordering::SeqCst), 0);
+        let statuses = timeout(Duration::from_secs(5), status.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            statuses.iter().any(|status| {
+                status.service == ScrobblingService::LastFm && status.is_available
+            })
+        );
+        assert!(manager.staged.is_none());
+        assert!(manager.lastfm.is_some());
+        old_server.abort();
+    }
+
+    #[tokio::test]
     async fn scrobble_all_retries_rejected_last_fm_report_until_success() {
         let (base_url, request_count, server) = spawn_sequence_server(vec![
             (
@@ -899,7 +1256,7 @@ mod tests {
         manager.lastfm = Some(lastfm);
         let error_rx = manager.subscribe_error();
 
-        manager.scrobble_all(sample_track());
+        manager.scrobble_all(sample_track(), Duration::from_secs(30));
         timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
@@ -933,7 +1290,7 @@ mod tests {
         manager.librefm = Some(librefm);
         let error_rx = manager.subscribe_error();
 
-        manager.scrobble_all(sample_track());
+        manager.scrobble_all(sample_track(), Duration::from_secs(30));
         timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
@@ -999,5 +1356,553 @@ mod tests {
         assert_eq!(second.service, ScrobblingService::LibreFm);
         assert_eq!(second.action, ActionType::UpdateNowPlaying);
         assert_eq!(second.library_id.as_deref(), Some("lib-1"));
+    }
+
+    #[test]
+    fn listen_qualification_follows_each_services_rule() {
+        let check =
+            |duration: Option<f64>, listened: Duration, last_fm: bool, listen_brainz: bool| {
+                let track = ScrobblingTrack {
+                    duration,
+                    ..sample_track()
+                };
+                assert_eq!(
+                    listen_qualifies(&track, listened, ScrobblingService::LastFm),
+                    last_fm,
+                    "Last.fm eligibility for duration {duration:?} and {listened:?} listened"
+                );
+                for service in [ScrobblingService::LibreFm, ScrobblingService::ListenBrainz] {
+                    assert_eq!(
+                        listen_qualifies(&track, listened, service),
+                        listen_brainz,
+                        "{service} eligibility for duration {duration:?} and {listened:?} listened"
+                    );
+                }
+            };
+
+        check(Some(180.0), Duration::from_secs(4), false, false);
+        check(Some(180.0), Duration::from_secs(89), false, false);
+        check(Some(180.0), Duration::from_secs(90), true, true);
+        check(Some(20.0), Duration::from_secs(20), false, true);
+        check(Some(30.0), Duration::from_secs(30), false, true);
+        check(Some(30.5), Duration::from_millis(15_249), false, false);
+        check(Some(30.5), Duration::from_millis(15_250), true, true);
+        check(Some(31.0), Duration::from_millis(15_000), false, false);
+        check(Some(31.0), Duration::from_millis(15_500), true, true);
+        check(Some(600.0), Duration::from_secs(239), false, false);
+        check(Some(600.0), Duration::from_secs(240), true, true);
+        check(None, Duration::from_secs(239), false, false);
+        check(None, Duration::from_secs(240), true, true);
+        check(Some(0.0), Duration::from_secs(240), true, true);
+    }
+
+    fn last_fm(base_url: String) -> LastFmClient {
+        let mut client = LastFmClient::new("api-key".into(), "api-secret".into()).unwrap();
+        client.base_url = base_url;
+        client.session_key = Some("session-key".into());
+        client
+    }
+
+    fn listen_brainz(base_url: String) -> ListenBrainzClient {
+        let mut client =
+            ListenBrainzClient::with_base_url(base_url.trim_end_matches('/').to_string());
+        client.session_key = Some("session-key".into());
+        client
+    }
+
+    #[tokio::test]
+    async fn scrobble_all_submits_a_qualifying_listen_once_to_each_service() {
+        let (lastfm_url, lastfm_count, mut lastfm_requests, lastfm_server) =
+            spawn_persistent_server((
+                "200 OK",
+                r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+            ))
+            .await;
+        let (listenbrainz_url, listenbrainz_count, mut listenbrainz_requests, listenbrainz_server) =
+            spawn_persistent_server(("200 OK", r#"{"status":"ok"}"#.to_string())).await;
+
+        let mut manager = ScrobblingManager::new(2, Duration::from_millis(1));
+        manager.lastfm = Some(last_fm(lastfm_url));
+        manager.listenbrainz = Some(listen_brainz(listenbrainz_url));
+
+        manager.scrobble_all(track_with_duration(180.0), Duration::from_secs(180));
+
+        timeout(Duration::from_secs(5), lastfm_requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), listenbrainz_requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(500), lastfm_requests.recv())
+                .await
+                .is_err(),
+            "Last.fm received a duplicate submission"
+        );
+        assert!(
+            timeout(Duration::from_millis(500), listenbrainz_requests.recv())
+                .await
+                .is_err(),
+            "ListenBrainz received a duplicate submission"
+        );
+        assert_eq!(lastfm_count.load(Ordering::SeqCst), 1);
+        assert_eq!(listenbrainz_count.load(Ordering::SeqCst), 1);
+
+        lastfm_server.abort();
+        listenbrainz_server.abort();
+    }
+
+    #[tokio::test]
+    async fn scrobble_all_submits_a_short_track_only_to_listen_brainz() {
+        let (lastfm_url, lastfm_count, mut lastfm_requests, lastfm_server) =
+            spawn_persistent_server((
+                "200 OK",
+                r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+            ))
+            .await;
+        let (listenbrainz_url, listenbrainz_count, mut listenbrainz_requests, listenbrainz_server) =
+            spawn_persistent_server(("200 OK", r#"{"status":"ok"}"#.to_string())).await;
+
+        let mut manager = ScrobblingManager::new(2, Duration::from_millis(1));
+        manager.lastfm = Some(last_fm(lastfm_url));
+        manager.listenbrainz = Some(listen_brainz(listenbrainz_url));
+
+        manager.scrobble_all(track_with_duration(20.0), Duration::from_secs(20));
+
+        timeout(Duration::from_secs(5), listenbrainz_requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(listenbrainz_count.load(Ordering::SeqCst), 1);
+        assert!(
+            timeout(Duration::from_millis(500), lastfm_requests.recv())
+                .await
+                .is_err(),
+            "Last.fm must not receive a track of 30 seconds or less"
+        );
+        assert_eq!(lastfm_count.load(Ordering::SeqCst), 0);
+
+        lastfm_server.abort();
+        listenbrainz_server.abort();
+    }
+
+    #[tokio::test]
+    async fn scrobble_all_does_not_submit_an_unqualified_listen() {
+        let (lastfm_url, lastfm_count, mut lastfm_requests, lastfm_server) =
+            spawn_persistent_server((
+                "200 OK",
+                r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.to_string(),
+            ))
+            .await;
+        let (listenbrainz_url, listenbrainz_count, mut listenbrainz_requests, listenbrainz_server) =
+            spawn_persistent_server(("200 OK", r#"{"status":"ok"}"#.to_string())).await;
+
+        let mut manager = ScrobblingManager::new(2, Duration::from_millis(1));
+        manager.lastfm = Some(last_fm(lastfm_url));
+        manager.listenbrainz = Some(listen_brainz(listenbrainz_url));
+
+        manager.scrobble_all(track_with_duration(180.0), Duration::from_secs(4));
+
+        assert!(
+            timeout(Duration::from_millis(500), lastfm_requests.recv())
+                .await
+                .is_err(),
+            "Last.fm must not receive an unqualified listen"
+        );
+        assert!(
+            timeout(Duration::from_millis(500), listenbrainz_requests.recv())
+                .await
+                .is_err(),
+            "ListenBrainz must not receive an unqualified listen"
+        );
+        assert_eq!(lastfm_count.load(Ordering::SeqCst), 0);
+        assert_eq!(listenbrainz_count.load(Ordering::SeqCst), 0);
+
+        lastfm_server.abort();
+        listenbrainz_server.abort();
+    }
+
+    /// Committing a staged login advances only the login epoch of its own service.
+    #[tokio::test]
+    async fn committing_a_login_advances_only_its_own_epoch() {
+        let mut manager = ScrobblingManager::new(1, Duration::from_millis(1));
+        for service in [
+            ScrobblingService::LastFm,
+            ScrobblingService::LibreFm,
+            ScrobblingService::ListenBrainz,
+        ] {
+            assert_eq!(manager.login_epoch(&service), 0);
+        }
+
+        manager.staged = Some(StagedAuthentication::LastFm(lastfm_client(
+            "http://127.0.0.1/".into(),
+            "session",
+        )));
+        manager.commit_staged_authentication().await;
+
+        assert_eq!(manager.login_epoch(&ScrobblingService::LastFm), 1);
+        assert_eq!(manager.login_epoch(&ScrobblingService::LibreFm), 0);
+        assert_eq!(manager.login_epoch(&ScrobblingService::ListenBrainz), 0);
+
+        manager.discard_staged_authentication();
+        assert_eq!(
+            manager.login_epoch(&ScrobblingService::LastFm),
+            1,
+            "discarding a staged login changes nothing and must not advance the epoch"
+        );
+    }
+
+    /// Logging out advances the epoch even when no client is active, so a restore
+    /// captured before the logout is recognized as superseded.
+    #[tokio::test]
+    async fn logout_advances_the_epoch_of_its_service() {
+        let mut manager = ScrobblingManager::new(1, Duration::from_millis(1));
+
+        manager.logout(ScrobblingService::ListenBrainz).await;
+
+        assert_eq!(manager.login_epoch(&ScrobblingService::ListenBrainz), 1);
+        assert_eq!(manager.login_epoch(&ScrobblingService::LastFm), 0);
+    }
+
+    use std::collections::HashMap;
+
+    use async_trait::async_trait;
+    use tokio::sync::{Mutex, Notify, mpsc};
+
+    use super::{LoginStatus, MockScrobblingManager, ScrobblingCredential, ScrobblingError};
+    use simple_channel::{SimpleReceiver, SimpleSender};
+    use std::sync::Arc;
+
+    /// A scrobbler whose authentication completions the test controls: a restore of
+    /// "old-lastfm" stages only after the test releases its gate, and every staged,
+    /// committed and discarded authentication is reported in order.
+    struct RestoreScrobbler {
+        inner: MockScrobblingManager,
+        events: mpsc::UnboundedSender<String>,
+        gate: Arc<Notify>,
+        active: HashMap<ScrobblingService, String>,
+        staged: Option<(ScrobblingService, String)>,
+        epochs: HashMap<ScrobblingService, u64>,
+    }
+
+    #[async_trait]
+    impl ScrobblingServiceManager for RestoreScrobbler {
+        fn login_epoch(&self, service: &ScrobblingService) -> u64 {
+            *self.epochs.get(service).unwrap_or(&0)
+        }
+
+        async fn send_login_status(&self) {
+            self.inner.send_login_status().await;
+        }
+
+        async fn authenticate_staged(
+            &mut self,
+            service: &ScrobblingService,
+            username: &str,
+            _password: &str,
+            _api_key: Option<String>,
+            _api_secret: Option<String>,
+            _enable_retry: bool,
+        ) -> anyhow::Result<()> {
+            self.events
+                .send(format!("staged:start:{username}"))
+                .unwrap();
+            if username == "old-lastfm" {
+                self.gate.notified().await;
+            }
+            self.staged = Some((*service, username.to_owned()));
+            Ok(())
+        }
+
+        async fn commit_staged_authentication(&mut self) {
+            if let Some((service, username)) = self.staged.take() {
+                *self.epochs.entry(service).or_insert(0) += 1;
+                self.active.insert(service, username.clone());
+                self.events
+                    .send(format!("committed:{service}:{username}"))
+                    .unwrap();
+            }
+        }
+
+        fn discard_staged_authentication(&mut self) {
+            if let Some((service, username)) = self.staged.take() {
+                self.events
+                    .send(format!("discarded:{service}:{username}"))
+                    .unwrap();
+            }
+        }
+
+        async fn update_now_playing(
+            &mut self,
+            service: &ScrobblingService,
+            track: ScrobblingTrack,
+        ) {
+            self.inner.update_now_playing(service, track).await;
+        }
+
+        fn restore_session(
+            &mut self,
+            service: &ScrobblingService,
+            session_key: String,
+        ) -> anyhow::Result<()> {
+            self.inner.restore_session(service, session_key)
+        }
+
+        fn update_now_playing_all(&mut self, track: ScrobblingTrack) {
+            self.inner.update_now_playing_all(track);
+        }
+
+        async fn scrobble(
+            &mut self,
+            service: ScrobblingService,
+            track: ScrobblingTrack,
+            listened: Duration,
+        ) {
+            let routed = self
+                .active
+                .get(&service)
+                .cloned()
+                .unwrap_or_else(|| "<logged out>".to_owned());
+            self.events
+                .send(format!("scrobbled:{service}:{routed}"))
+                .unwrap();
+            self.inner.scrobble(service, track, listened).await;
+        }
+
+        fn scrobble_all(&mut self, track: ScrobblingTrack, listened: Duration) {
+            self.inner.scrobble_all(track, listened);
+        }
+
+        async fn logout(&mut self, service: ScrobblingService) {
+            *self.epochs.entry(service).or_insert(0) += 1;
+            self.active.remove(&service);
+            self.events.send(format!("logout:{service}")).unwrap();
+            self.inner.logout(service).await;
+        }
+
+        fn subscribe_error(&self) -> SimpleReceiver<ScrobblingError> {
+            self.inner.subscribe_error()
+        }
+
+        fn subscribe_login_status(&self) -> SimpleReceiver<Vec<LoginStatus>> {
+            self.inner.subscribe_login_status()
+        }
+
+        fn error_sender(&self) -> Arc<SimpleSender<ScrobblingError>> {
+            self.inner.error_sender()
+        }
+    }
+
+    type RestoreScrobblerFixture = (
+        Arc<Mutex<RestoreScrobbler>>,
+        Arc<Mutex<dyn ScrobblingServiceManager>>,
+        mpsc::UnboundedReceiver<String>,
+        Arc<Notify>,
+    );
+
+    fn restore_scrobbler() -> RestoreScrobblerFixture {
+        let (events, receiver) = mpsc::unbounded_channel();
+        let gate = Arc::new(Notify::new());
+        let scrobbler = Arc::new(Mutex::new(RestoreScrobbler {
+            inner: MockScrobblingManager::new(),
+            events,
+            gate: Arc::clone(&gate),
+            active: HashMap::new(),
+            staged: None,
+            epochs: HashMap::new(),
+        }));
+        let shared: Arc<Mutex<dyn ScrobblingServiceManager>> = scrobbler.clone();
+        (scrobbler, shared, receiver, gate)
+    }
+
+    fn saved(service: ScrobblingService, username: &str) -> ScrobblingCredential {
+        ScrobblingCredential {
+            service,
+            username: username.to_owned(),
+            password: "saved-password".into(),
+            api_key: Some("saved-api-key".into()),
+            api_secret: Some("saved-api-secret".into()),
+        }
+    }
+
+    async fn next_event(receiver: &mut mpsc::UnboundedReceiver<String>) -> String {
+        timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("timed out waiting for a scrobbler event")
+            .expect("scrobbler event channel closed")
+    }
+
+    /// Signs in `username` on ListenBrainz the way the interactive login handler does:
+    /// stage, then commit, under one lock.
+    async fn interactive_login(scrobbler: &Mutex<RestoreScrobbler>, username: &str) {
+        let mut scrobbler = scrobbler.lock().await;
+        scrobbler
+            .authenticate_staged(
+                &ScrobblingService::ListenBrainz,
+                username,
+                "new-password",
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        scrobbler.commit_staged_authentication().await;
+    }
+
+    /// The startup restore of the saved Last.fm and ListenBrainz accounts is delayed
+    /// inside the first entry's authentication. While it is suspended, the user signs
+    /// in to a new ListenBrainz account. The release then lets the older restores
+    /// complete. The queued ListenBrainz restore started before the login, so it must
+    /// not replace the account the user just selected, and a later submission must go
+    /// to the new account.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_newer_login_survives_a_delayed_startup_restore() {
+        let (scrobbler, shared, mut events, gate) = restore_scrobbler();
+        let batch = vec![
+            saved(ScrobblingService::LastFm, "old-lastfm"),
+            saved(ScrobblingService::ListenBrainz, "old-listenbrainz"),
+        ];
+        let services: Vec<ScrobblingService> = batch.iter().map(|c| c.service).collect();
+        let epochs = ScrobblingManager::restore_epochs(&*shared, &services).await;
+        ScrobblingManager::authenticate_all(Arc::clone(&shared), batch, epochs);
+
+        assert_eq!(next_event(&mut events).await, "staged:start:old-lastfm");
+
+        let login_scrobbler = Arc::clone(&scrobbler);
+        let login = tokio::spawn(async move {
+            interactive_login(&login_scrobbler, "new-listenbrainz").await;
+        });
+        // The login task registers on the contended manager lock during the same run
+        // that queued the restore gate release below, so it is next in line when the
+        // first restore entry completes.
+        gate.notify_one();
+        login.await.unwrap();
+
+        assert_eq!(
+            next_event(&mut events).await,
+            "committed:LastFm:old-lastfm",
+            "the first restore entry completes first because it already held the lock"
+        );
+        assert_eq!(
+            next_event(&mut events).await,
+            "staged:start:new-listenbrainz",
+            "the interactive login starts before the queued ListenBrainz restore"
+        );
+        assert_eq!(
+            next_event(&mut events).await,
+            "committed:ListenBrainz:new-listenbrainz",
+            "the interactive login commits before the queued ListenBrainz restore"
+        );
+        scrobbler
+            .lock()
+            .await
+            .scrobble(
+                ScrobblingService::ListenBrainz,
+                sample_track(),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            next_event(&mut events).await,
+            "scrobbled:ListenBrainz:new-listenbrainz",
+            "a later submission must use the newer login, not the restored account"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "the superseded restore must never be staged, committed, or scrobbled"
+        );
+    }
+
+    /// Without an intervening login the same restores commit normally and a later
+    /// submission uses the restored account.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_undisturbed_startup_restore_still_installs_the_saved_accounts() {
+        let (scrobbler, shared, mut events, gate) = restore_scrobbler();
+        let batch = vec![
+            saved(ScrobblingService::LastFm, "old-lastfm"),
+            saved(ScrobblingService::ListenBrainz, "old-listenbrainz"),
+        ];
+        let services: Vec<ScrobblingService> = batch.iter().map(|c| c.service).collect();
+        let epochs = ScrobblingManager::restore_epochs(&*shared, &services).await;
+        ScrobblingManager::authenticate_all(Arc::clone(&shared), batch, epochs);
+
+        assert_eq!(next_event(&mut events).await, "staged:start:old-lastfm");
+        gate.notify_one();
+
+        assert_eq!(next_event(&mut events).await, "committed:LastFm:old-lastfm");
+        assert_eq!(
+            next_event(&mut events).await,
+            "staged:start:old-listenbrainz"
+        );
+        assert_eq!(
+            next_event(&mut events).await,
+            "committed:ListenBrainz:old-listenbrainz"
+        );
+
+        scrobbler
+            .lock()
+            .await
+            .scrobble(
+                ScrobblingService::ListenBrainz,
+                sample_track(),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            next_event(&mut events).await,
+            "scrobbled:ListenBrainz:old-listenbrainz",
+            "an unchanged saved account must restore and receive later submissions"
+        );
+    }
+
+    /// A logout during the same startup window must not be undone by the delayed
+    /// restore either: after the user signs out, the restore has nothing to install.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delayed_startup_restore_does_not_sign_a_user_back_in_after_logout() {
+        let (scrobbler, shared, mut events, gate) = restore_scrobbler();
+        let batch = vec![
+            saved(ScrobblingService::LastFm, "old-lastfm"),
+            saved(ScrobblingService::ListenBrainz, "old-listenbrainz"),
+        ];
+        let services: Vec<ScrobblingService> = batch.iter().map(|c| c.service).collect();
+        let epochs = ScrobblingManager::restore_epochs(&*shared, &services).await;
+        ScrobblingManager::authenticate_all(Arc::clone(&shared), batch, epochs);
+
+        assert_eq!(next_event(&mut events).await, "staged:start:old-lastfm");
+
+        let logout_scrobbler = Arc::clone(&scrobbler);
+        let logout = tokio::spawn(async move {
+            logout_scrobbler
+                .lock()
+                .await
+                .logout(ScrobblingService::ListenBrainz)
+                .await;
+        });
+        gate.notify_one();
+        logout.await.unwrap();
+
+        assert_eq!(next_event(&mut events).await, "committed:LastFm:old-lastfm");
+        assert_eq!(next_event(&mut events).await, "logout:ListenBrainz");
+        scrobbler
+            .lock()
+            .await
+            .scrobble(
+                ScrobblingService::ListenBrainz,
+                sample_track(),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            next_event(&mut events).await,
+            "scrobbled:ListenBrainz:<logged out>",
+            "after logout a later submission must not reach the restored account"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "the superseded restore must never be staged, committed, or scrobbled"
+        );
     }
 }

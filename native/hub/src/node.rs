@@ -1,17 +1,18 @@
+mod handoff;
 mod reconnect;
+use anyhow::Error as AnyhowError;
+pub(crate) use handoff::{HandoffRun, HandoffTickets};
 pub(crate) use reconnect::ReconnectConfig;
 use reconnect::ReconnectTask;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{Debug, Formatter, Result as FmtResult},
     fs,
     path::Path,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 #[cfg(unix)]
@@ -27,9 +28,12 @@ use discovery::{
     server::{PermissionManager, UserStatus},
 };
 use playback::{
-    PlayerCommand, player::HandoffBlockId as PlayerHandoffBlockId, sfx_player::SfxPlayer,
+    PlayerCommand, hosted::host_of_path, player::HandoffBlockId as PlayerHandoffBlockId,
+    sfx_player::SfxPlayer,
 };
 use rinf::DartSignal;
+#[cfg(target_os = "linux")]
+use tokio::sync::watch;
 use tokio::{
     sync::{Mutex, RwLock, RwLockReadGuard, broadcast},
     task::JoinHandle,
@@ -40,14 +44,19 @@ use crate::access_policy::{Action, Denial, RuneAccessPolicy};
 use crate::backends::remote::{RemoteConnectError, RendererLink, RendererLinkUse};
 use crate::macros::{
     RequestAccess, RequestScope, StandaloneRequestReceiver, answer_node_request,
-    capability_snapshot, request_access, request_scope,
+    capability_snapshot, listen_local_gui, request_access, request_scope,
 };
 use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{CurrentPlayer, Implementation, OpenLibrary};
 use crate::rpc::{Slot, TargetRequest};
-use crate::server::sync_worker::SyncTokenStore;
+use crate::server::sync_worker::{ShareSyncRequests, SyncTokenStore};
+use crate::service::ServicePlayer;
+use crate::service::{
+    ServiceBinding,
+    covers::ServiceCoverCache,
+    registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
+};
 use crate::session::PlayerWrap;
-use crate::subsonic_binding::SubsonicBinding;
 use crate::visualizer::NodeVisualizer;
 use crate::{Session, session::PlayerSession};
 use crate::{
@@ -55,10 +64,11 @@ use crate::{
     messages::{
         AttachedRenderer, CapabilityReason, ClientStatus, ClientSummary,
         IncommingClientPermissionNotification, InitializeNodeRequest, InitializeNodeResponse,
-        LibraryTaskKind, LibraryTaskStateChanged, PauseRequest, PlaybackStatus, PlaylistItem,
-        ProtocolUpdateSide, RefreshSessionRequest, RemoteLibraryReconnecting, RemoteLossKind,
-        RendererAttachmentChanged, RendererLinkLost, RequestCapabilities, RequestCapability,
-        TrustListUpdated, TrustedClientsChanged, TrustedServerCertificate,
+        LibraryTaskKind, LibraryTaskStateChanged, PauseReport, PauseReportingRequest, PauseRequest,
+        PlaybackStatus, PlayerHostChanged, PlaylistItem, ProtocolUpdateSide, RefreshSessionRequest,
+        RemoteLibraryReconnecting, RemoteLossKind, RendererAttachmentChanged, RendererLinkLost,
+        RequestCapabilities, RequestCapability, RequestErrorKind, TakeBackHandoffBlockRequest,
+        TrustListUpdated, TrustedClientsChanged, TrustedServerCertificate, VisualizerInputsChanged,
     },
     server::{
         ServerManager, WebSocketService,
@@ -69,8 +79,8 @@ use crate::{
         RinfRustSignal, nid::get_or_create_node_id, sync_settings::SyncSettings,
     },
 };
-use ::visualizer::Visualizer;
-use database::library_registry::LibraryRecordId;
+use ::visualizer::{Visualizer, VisualizerInputs};
+use database::library_registry::{LibraryRecordId, LibraryRegistry};
 use discovery::DiscoveryParams;
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
 use discovery::endpoint::DEFAULT_DEVICE_PORT;
@@ -83,18 +93,17 @@ fn renderer_connection_error(error: RemoteConnectError) -> anyhow::Error {
     let detail = format!("Renderer connection failed: {error:?}");
     match error {
         RemoteConnectError::UntrustedEndpoint | RemoteConnectError::NotAuthorized => {
-            anyhow::Error::new(Denial::Untrusted).context(detail)
+            AnyhowError::new(Denial::Untrusted).context(detail)
         }
         RemoteConnectError::Unreachable | RemoteConnectError::Protocol(_) => {
-            anyhow::Error::new(ExpectedRequestError::Unavailable { what: "renderer" })
-                .context(detail)
+            AnyhowError::new(ExpectedRequestError::Unavailable { what: "renderer" }).context(detail)
         }
         RemoteConnectError::PeerNeedsUpdate {
             local,
             peer,
             update_peer,
             peer_alias,
-        } => anyhow::Error::new(ExpectedRequestError::PeerNeedsUpdate {
+        } => AnyhowError::new(ExpectedRequestError::PeerNeedsUpdate {
             update_side: if update_peer {
                 ProtocolUpdateSide::Peer
             } else {
@@ -122,7 +131,7 @@ struct OpenLibraryState {
 
 enum LibraryBinding {
     Local,
-    Subsonic(Arc<SubsonicBinding>),
+    Service(Arc<dyn ServiceBinding>),
     RemotePeer {
         fingerprint: String,
         reconnect: Option<ReconnectTask>,
@@ -208,8 +217,18 @@ async fn depart_local_player(
     };
     completion
         .await
-        .map_err(|error| anyhow::Error::new(player_command_error(error)))
+        .map_err(|error| AnyhowError::new(player_command_error(error)))
         .context("Pause local player when another player becomes current")
+}
+
+/// How the pause of a handoff source answered, when it could.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffPause {
+    /// The renderer's reporting pause answered what it stopped.
+    Reported(PauseReport),
+    /// The renderer's protocol predates the reporting pause, so nothing was answered and the
+    /// handoff reads the snapshot it took before the pause.
+    Unreported,
 }
 
 /// Process services shared by every local library and remote controller.
@@ -220,11 +239,21 @@ pub struct NodeContext {
     pub node_id: Arc<String>,
     pub library_pool: Arc<LibraryPool>,
     pub credentials: Arc<CredentialStore>,
+    /// The streaming service libraries this device holds a binding for, kept until the app
+    /// quits.
+    pub(crate) services: ServiceRegistry,
+    /// Orders the final credential check and binding installation with re-login's
+    /// store and client update. Subsonic HTTP probes run outside this lock.
+    pub(crate) subsonic_credential_commit: Mutex<()>,
     pub access_policy: Arc<RuneAccessPolicy>,
     pub permission_manager: Arc<RwLock<PermissionManager>>,
     pub cert_validator: Arc<RwLock<CertValidator>>,
     pub device_scanner: Arc<DiscoveryService>,
     pub sync_settings: Arc<RwLock<SyncSettings>>,
+    /// Serialises settings updates, so that the lock on `sync_settings` itself is only ever
+    /// held briefly: an update reconciles the server, which can wait on open connections,
+    /// while requests keep reading the settings.
+    pub(crate) sync_settings_update: Mutex<()>,
     pub broadcaster: Arc<dyn Broadcaster>,
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
@@ -232,17 +261,41 @@ pub struct NodeContext {
     pub renderer_link: Arc<StdMutex<Option<Arc<RendererLink>>>>,
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) mpris_status: Option<watch::Sender<Option<PlaybackStatus>>>,
     /// Ends when another player takes over from the local player, which cancels the UI
     /// requests to the local player that are still running. The ended tenure stays here until
     /// the local player's departure has queued its pause.
     local_player_tenure: Arc<StdMutex<Arc<LocalPlayerTenure>>>,
+    /// How many `HiddenLocalSession`s are alive. The session's events stay out of the UI while
+    /// any is.
+    local_session_hidden: Arc<AtomicUsize>,
+    /// The platform host that plays the current track of this device's own player, if one does,
+    /// so that it gives the visualizer nothing. Changed only under the `current_player` lock,
+    /// which orders the inputs published; that lock is taken first, this one after it.
+    local_track_host: StdMutex<Option<String>>,
+    /// Whether this device's own player has a track at all. The volume control goes back to
+    /// Rune's own volume without one, though `local_track_host` keeps what the last track said.
+    local_track_loaded: AtomicBool,
+    /// The platform hosts on this device that said they have a volume of their own, which the
+    /// player's gain sets. Changed only under the `current_player` lock, taken first.
+    own_volume_hosts: StdMutex<HashSet<String>>,
+    /// What the UI here was last told about the host of the current player's track: whether one
+    /// plays it, and whether it has a volume of its own. Changed only under the `current_player`
+    /// lock.
+    reported_hosted: AtomicBool,
+    reported_own_volume: AtomicBool,
+    /// What Dart was last told the current source gives the visualizer. Changed only under the
+    /// `current_player` lock, like the inputs themselves: that lock is taken first, this one
+    /// after it.
+    published_visualizer_inputs: StdMutex<Option<VisualizerInputs>>,
     open_generation: AtomicU64,
     reconnect_config: ReconnectConfig,
     visualizer: NodeVisualizer,
-    #[cfg(test)]
-    reconnect_attempts: AtomicUsize,
     pub token: Arc<CancellationToken>,
     pub(crate) sync_tokens: SyncTokenStore,
+    /// Requests for a manual share sync, taken by whichever sync worker is running.
+    pub(crate) share_sync_requests: ShareSyncRequests,
     pub library_tasks: Arc<StdMutex<LibraryTaskOwner>>,
     sync_library_tokens: Mutex<HashMap<Uuid, CancellationToken>>,
     pub server_manager: OnceLock<Arc<ServerManager>>,
@@ -250,9 +303,45 @@ pub struct NodeContext {
     current_ui: Mutex<Option<Weak<GlobalParams>>>,
     last_capabilities: StdMutex<Option<RequestCapabilities>>,
     event_handles: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) handoff_tickets: HandoffTickets,
     handoff_generation: AtomicU64,
     handoff_gate: Mutex<()>,
     handoff_blocks: Mutex<HashMap<String, PlayerHandoffBlockId>>,
+    /// Blocks whose take-back answer never arrived: the target may still hold them, and only a
+    /// confirmed answer may retire them. Reconciled when a connection to that renderer opens.
+    pending_handoff_rollbacks: Mutex<HashMap<String, Vec<PlayerHandoffBlockId>>>,
+    /// Weak references to service cover caches for cleanup when removing libraries.
+    cover_caches: Arc<StdMutex<HashMap<Uuid, Vec<Weak<ServiceCoverCache>>>>>,
+    /// Libraries currently being removed. A binding created during removal must not
+    /// register a cover cache that can write after the library is deleted.
+    removing_libraries: Arc<StdMutex<HashSet<Uuid>>>,
+}
+
+/// Until the automatic sync switches became global, every library had a background sync
+/// switch, and a library with it off was also refused to devices that asked to sync it. The
+/// switch is gone, so such a library is refused through the grants instead, once.
+///
+/// Grants first, registry second: a crash in between repeats the same denial, which changes
+/// nothing, and then rewrites the registry.
+///
+/// A registry that cannot be read does not stop the node from starting: no library can be
+/// served from it either, and the next start looks again.
+async fn deny_sync_of_libraries_with_background_sync_off(
+    config: &Path,
+    access_policy: &RuneAccessPolicy,
+) -> Result<()> {
+    let disabled = match LibraryRegistry::legacy_background_sync_disabled(config) {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            log::warn!("Could not read the background sync switches of the registry: {error:#}");
+            return Ok(());
+        }
+    };
+    if !disabled.is_empty() {
+        access_policy.deny_sync(&disabled)?;
+        LibraryRegistry::rewrite(config).await?;
+    }
+    Ok(())
 }
 
 impl Debug for NodeContext {
@@ -265,8 +354,29 @@ impl Debug for NodeContext {
 
 struct NodeBroadcaster {
     current_player: Arc<StdMutex<CurrentPlayer>>,
+    #[cfg(target_os = "linux")]
+    mpris_status: Option<watch::Sender<Option<PlaybackStatus>>>,
+    local_session_hidden: Arc<AtomicUsize>,
     local: Arc<dyn Broadcaster>,
     remote: Arc<WebSocketService>,
+}
+
+/// Keeps this device's session out of the UI for as long as it lives. The session's event loop
+/// drops it once it has caught up with its player. A switch that fails drops it at once, and so
+/// does a request to show the session that no event loop is left to take.
+pub(crate) struct HiddenLocalSession(Arc<AtomicUsize>);
+
+impl HiddenLocalSession {
+    fn new(hidden: &Arc<AtomicUsize>) -> Self {
+        hidden.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(hidden))
+    }
+}
+
+impl Drop for HiddenLocalSession {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// A report a renderer sent over one link, for a handoff that waits for that renderer to start
@@ -287,11 +397,23 @@ pub(crate) enum HandoffPlaybackReport {
 impl Broadcaster for NodeBroadcaster {
     fn broadcast(&self, message: &dyn RinfRustSignal) {
         let remote_event = message.remote_event();
-        let suppress_local_status = self
-            .current_player
-            .lock()
+        let current = self.current_player.lock();
+        let suppress_local_status = (current
+            .as_ref()
             .is_ok_and(|player| player.suppresses_local_session_events())
+            || self.local_session_hidden.load(Ordering::Acquire) > 0)
             && remote_event == Some(RemoteEventScope::Session);
+        #[cfg(target_os = "linux")]
+        if !suppress_local_status
+            && let Some(sender) = &self.mpris_status
+            && let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>()
+            && current
+                .as_ref()
+                .is_ok_and(|player| matches!(**player, CurrentPlayer::Local))
+        {
+            sender.send_replace(Some(status.clone()));
+        }
+        drop(current);
         if !suppress_local_status {
             self.local.broadcast(message);
         }
@@ -301,7 +423,61 @@ impl Broadcaster for NodeBroadcaster {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct ServiceMprisBroadcaster {
+    current_player: Weak<StdMutex<CurrentPlayer>>,
+    sender: watch::Sender<Option<PlaybackStatus>>,
+    gui: Arc<dyn Broadcaster>,
+    service: Weak<dyn ServicePlayer>,
+}
+
+#[cfg(target_os = "linux")]
+impl Broadcaster for ServiceMprisBroadcaster {
+    fn broadcast(&self, message: &dyn RinfRustSignal) {
+        if let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>()
+            && let Some(current) = self.current_player.upgrade()
+            && let Ok(current) = current.lock()
+            && let CurrentPlayer::ServicePlayer(player) = &*current
+            && self.service.ptr_eq(&Arc::downgrade(player))
+        {
+            self.sender.send_replace(Some(status.clone()));
+        }
+        self.gui.broadcast(message);
+    }
+}
+
 impl NodeContext {
+    pub(crate) fn service_player_broadcaster(
+        &self,
+        service: Weak<dyn ServicePlayer>,
+    ) -> Arc<dyn Broadcaster> {
+        #[cfg(target_os = "linux")]
+        if let Some(sender) = &self.mpris_status {
+            return Arc::new(ServiceMprisBroadcaster {
+                current_player: Arc::downgrade(&self.current_player),
+                sender: sender.clone(),
+                gui: Arc::clone(&self.gui_broadcaster),
+                service,
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(service);
+        Arc::clone(&self.gui_broadcaster)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_renderer_mpris_status(&self, id: Uuid, status: &PlaybackStatus) {
+        if let Some(sender) = &self.mpris_status
+            && let Ok(current) = self.current_player.lock()
+            && let CurrentPlayer::RunePeer {
+                link: Some(link), ..
+            } = &*current
+            && link.id() == id
+        {
+            sender.send_replace(Some(status.clone()));
+        }
+    }
+
     pub(crate) fn subscribe_handoff_playback_events(
         &self,
     ) -> broadcast::Receiver<HandoffPlaybackEvent> {
@@ -344,7 +520,7 @@ impl NodeContext {
     /// Send the request capability snapshot to Dart if it changed. It reads the UI
     /// library and renderer link locks, so never call it while holding either.
     pub(crate) fn publish_capabilities(&self) -> Result<()> {
-        let capabilities = capability_snapshot(self)?;
+        let capabilities = self.own_capabilities()?;
         let mut last = self
             .last_capabilities
             .lock()
@@ -380,10 +556,12 @@ impl NodeContext {
             ReconnectConfig::default(),
             PlayerSession::real_player(),
             visualizer,
+            ServiceSetup::default(),
         )
         .await
     }
 
+    /// `services` says how the streaming service libraries reach their services.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn with_reconnect_config(
         config_path: &str,
@@ -394,6 +572,7 @@ impl NodeContext {
         reconnect_config: ReconnectConfig,
         wrap_player: PlayerWrap,
         visualizer: Arc<Visualizer>,
+        services: ServiceSetup,
     ) -> Result<Arc<Self>> {
         #[cfg(unix)]
         raise_nofile_soft_limit();
@@ -403,6 +582,9 @@ impl NodeContext {
         let renderer_link = Arc::new(StdMutex::new(None));
         let ui_library = Arc::new(StdMutex::new(UiLibrary::Closed));
         let current_player = Arc::new(StdMutex::new(CurrentPlayer::Local));
+        #[cfg(target_os = "linux")]
+        let mpris_status = os_media_controls.then(|| watch::Sender::new(None));
+        let local_session_hidden = Arc::new(AtomicUsize::new(0));
         let sync_tokens = SyncTokenStore::default();
         let credentials = Arc::new(CredentialStore::open(Path::new(config_path)));
         let permission_manager = PermissionManager::new(config_path)?;
@@ -410,6 +592,12 @@ impl NodeContext {
             Path::new(config_path),
             &permission_manager.list_users().await,
         )?);
+        // Before anything of this node can write the registry, serve a request or run a sync
+        // pass: the registry is still the file the previous run left, and no library is
+        // served under the grants as they were.
+        deny_sync_of_libraries_with_background_sync_off(Path::new(config_path), &access_policy)
+            .await?;
+        keep_service_records_on_this_device(&access_policy, Path::new(config_path));
         let (handoff_playback_events, _) = broadcast::channel(128);
         let node = Arc::new(Self {
             protocol_version: StdMutex::new(PROTOCOL_VERSION),
@@ -422,14 +610,25 @@ impl NodeContext {
                 credentials.clone(),
             )?,
             credentials,
+            services: ServiceRegistry::new(
+                Arc::clone(&access_policy),
+                Path::new(config_path),
+                broadcaster.clone(),
+                services,
+            ),
+            subsonic_credential_commit: Mutex::new(()),
             node_id,
             permission_manager: Arc::new(RwLock::new(permission_manager)),
             access_policy,
             cert_validator: Arc::new(RwLock::new(CertValidator::new(config_path).await?)),
             device_scanner: Arc::new(DiscoveryService::without_store()),
             sync_settings: Arc::new(RwLock::new(SyncSettings::load(Path::new(config_path)))),
+            sync_settings_update: Mutex::new(()),
             broadcaster: Arc::new(NodeBroadcaster {
                 current_player: current_player.clone(),
+                #[cfg(target_os = "linux")]
+                mpris_status: mpris_status.clone(),
+                local_session_hidden: local_session_hidden.clone(),
                 local: broadcaster.clone(),
                 remote: websocket_service.clone(),
             }),
@@ -439,14 +638,22 @@ impl NodeContext {
             renderer_link,
             ui_library,
             current_player,
+            #[cfg(target_os = "linux")]
+            mpris_status,
             local_player_tenure: Arc::default(),
+            local_session_hidden,
+            local_track_host: StdMutex::new(None),
+            local_track_loaded: AtomicBool::new(false),
+            own_volume_hosts: StdMutex::new(HashSet::new()),
+            reported_hosted: AtomicBool::new(false),
+            reported_own_volume: AtomicBool::new(false),
+            published_visualizer_inputs: StdMutex::new(None),
             open_generation: AtomicU64::new(0),
             reconnect_config,
             visualizer: NodeVisualizer::new(visualizer),
-            #[cfg(test)]
-            reconnect_attempts: AtomicUsize::new(0),
             token: Arc::new(CancellationToken::new()),
             sync_tokens,
+            share_sync_requests: ShareSyncRequests::default(),
             library_tasks: Arc::new(StdMutex::new(LibraryTaskOwner::default())),
             sync_library_tokens: Mutex::new(HashMap::new()),
             server_manager: OnceLock::new(),
@@ -454,9 +661,13 @@ impl NodeContext {
             current_ui: Mutex::new(None),
             last_capabilities: StdMutex::new(None),
             event_handles: Mutex::new(Vec::new()),
+            handoff_tickets: HandoffTickets::default(),
             handoff_generation: AtomicU64::new(0),
             handoff_gate: Mutex::new(()),
             handoff_blocks: Mutex::new(HashMap::new()),
+            pending_handoff_rollbacks: Mutex::new(HashMap::new()),
+            cover_caches: Arc::new(StdMutex::new(HashMap::new())),
+            removing_libraries: Arc::new(StdMutex::new(HashSet::new())),
         });
         let policy = node.access_policy.clone();
         let revoked_tokens = node.sync_tokens.clone();
@@ -496,19 +707,24 @@ impl NodeContext {
         node.refresh_current_player(node.current_player()?)?;
         node.start_notifications().await;
         manager.start_worker().await?;
-        if node.sync_settings.read().await.listen {
+        let (media_server, broadcast) = {
+            let settings = node.sync_settings.read().await;
+            (settings.media_server, settings.broadcast)
+        };
+        if media_server {
             let result = async {
                 let device_info = node.device_info().await?;
                 manager
-                    .start_sync(
+                    .start(
                         ([0, 0, 0, 0], DEFAULT_DEVICE_PORT).into(),
                         DiscoveryParams { device_info },
+                        broadcast,
                     )
                     .await
             }
             .await;
             if let Err(error) = result {
-                log::warn!("Could not start paired sync server: {error:#}");
+                log::warn!("Could not start the media server: {error:#}");
             }
         }
         node.publish_capabilities()?;
@@ -596,6 +812,15 @@ impl NodeContext {
             .context("Node session is not initialized")
     }
 
+    /// What the item this device plays supports may have changed without a status from the
+    /// player: a service library signed in or lost its sign-in, the UI opened or closed a
+    /// library, or a library record went away. The UI hears it again.
+    pub(crate) fn item_capabilities_changed(&self) {
+        if let Ok(session) = self.session() {
+            session.item_capabilities_changed();
+        }
+    }
+
     /// Starts a handoff. Any pause retry left by an earlier handoff stops at its
     /// next attempt, so it never pauses a source this handoff starts again.
     pub(crate) async fn begin_handoff(&self) -> u64 {
@@ -618,39 +843,175 @@ impl NodeContext {
         self.handoff_blocks.lock().await.remove(fingerprint)
     }
 
+    /// Forget the remembered block for `fingerprint` only when it still is `block`, so a newer
+    /// handoff's record is never removed.
+    pub(crate) async fn forget_handoff_block(
+        &self,
+        fingerprint: &str,
+        block: PlayerHandoffBlockId,
+    ) {
+        let mut blocks = self.handoff_blocks.lock().await;
+        if blocks.get(fingerprint) == Some(&block) {
+            blocks.remove(fingerprint);
+        }
+    }
+
+    /// A block take-back whose outcome never came back: whether the target still holds it is
+    /// unknown, so it must be asked again when a connection to it opens.
+    pub(crate) async fn note_pending_handoff_rollback(
+        &self,
+        fingerprint: &str,
+        block: PlayerHandoffBlockId,
+    ) {
+        let mut pending = self.pending_handoff_rollbacks.lock().await;
+        let blocks = pending.entry(fingerprint.to_owned()).or_default();
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+
+    /// Whether the target's answer says the block is not there: either it never had it or it
+    /// already removed it. Transport failures are not this: the request may have applied.
+    pub(crate) fn handoff_block_confirmed_absent(error: &AnyhowError) -> bool {
+        error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::Remote {
+                    kind: RequestErrorKind::Unavailable,
+                    ..
+                })
+            )
+        })
+    }
+
+    /// Take back every block whose rollback outcome is still unknown for this renderer, once
+    /// each per connection: confirmed absent counts as resolved, because the target can only
+    /// say so once it no longer holds the block. The interrupted queue goes back without
+    /// playing: this device is the one the handoff returned to. Failures keep the block pending
+    /// for the next connection and never fail the connection itself. Entries stay recorded
+    /// until their outcome is known, so a connection that opens while another is reconciling
+    /// sees them rather than an empty list.
+    pub(crate) async fn reconcile_handoff_rollbacks(&self, link: &RendererLink) {
+        let blocks = {
+            let pending = self.pending_handoff_rollbacks.lock().await;
+            match pending.get(link.fingerprint()) {
+                Some(blocks) => blocks.clone(),
+                None => return,
+            }
+        };
+        let mut resolved = Vec::new();
+        for &block in &blocks {
+            match link
+                .call(&TakeBackHandoffBlockRequest {
+                    block: block.into(),
+                    resume: false,
+                    call_id: None,
+                })
+                .await
+            {
+                Ok(_) => resolved.push(block),
+                Err(error) if Self::handoff_block_confirmed_absent(&error) => {
+                    resolved.push(block);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Could not reconcile handoff block rollback with renderer {}: {error:#}",
+                        link.fingerprint()
+                    );
+                }
+            }
+        }
+        for &block in &resolved {
+            self.forget_handoff_block(link.fingerprint(), block).await;
+        }
+        let mut pending = self.pending_handoff_rollbacks.lock().await;
+        if let Some(blocks) = pending.get_mut(link.fingerprint()) {
+            // Only what this pass resolved may leave the list: anything newer and anything
+            // still unanswered stays pending for the next connection.
+            blocks.retain(|block| !resolved.contains(block));
+            if blocks.is_empty() {
+                pending.remove(link.fingerprint());
+            }
+        }
+    }
+
+    /// Whether rollback outcomes are still unknown for this renderer: while any are, a handoff
+    /// must not load onto it, because its queue may still hold the block being rolled back.
+    pub(crate) async fn has_pending_handoff_rollbacks(&self, fingerprint: &str) -> bool {
+        let pending = self.pending_handoff_rollbacks.lock().await;
+        pending
+            .get(fingerprint)
+            .is_some_and(|blocks| !blocks.is_empty())
+    }
+
     pub(crate) fn handoff_generation(&self) -> u64 {
         self.handoff_generation.load(Ordering::Acquire)
     }
 
+    /// Pauses the source renderer for a handoff. The pause answers what it stopped, so the
+    /// handoff keeps a source that was reopening to play playing: an earlier snapshot may be
+    /// too old for a play that reaches the player after it. `Ok(None)` when a newer handoff
+    /// has superseded this one.
+    ///
+    /// A renderer whose protocol predates the reporting pause cannot answer, so it receives
+    /// the plain pause and the answer is [`HandoffPause::Unreported`]: the handoff falls back
+    /// to the snapshot it took before the pause.
     pub(crate) async fn pause_handoff_source(
         self: &Arc<Self>,
         fingerprint: &str,
         source: &RendererLink,
         generation: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<HandoffPause>> {
         let _guard = self.handoff_gate.lock().await;
         if self.handoff_generation() != generation {
-            return Ok(false);
+            return Ok(None);
         }
 
-        match source.call(&PauseRequest { call_id: None }).await {
-            Ok(()) => Ok(true),
-            Err(first_error) => {
-                let (retry_link, _) = self
-                    .connect_renderer(fingerprint, RendererLinkUse::Cast)
-                    .await
-                    .with_context(|| format!("Pause source renderer {fingerprint}"))?;
-                let result = retry_link.call(&PauseRequest { call_id: None }).await;
-                retry_link.close();
-                result
-                    .context("Pause source renderer after reconnect")
-                    .map(|()| true)
-                    .or(Err(first_error))
+        // A renderer older than the reporting minor cannot answer what its pause stopped,
+        // so it gets the pause it knows and the handoff falls back to the snapshot it took
+        // before it.
+        if source.peer_version().minor >= PauseReportingRequest::INTRODUCED_MINOR {
+            match source.call(&PauseReportingRequest { call_id: None }).await {
+                Ok(response) => Ok(Some(HandoffPause::Reported(response.paused))),
+                Err(first_error) => {
+                    let (retry_link, _) = self
+                        .connect_renderer(fingerprint, RendererLinkUse::Cast)
+                        .await
+                        .with_context(|| format!("Pause source renderer {fingerprint}"))?;
+                    let result = retry_link
+                        .call(&PauseReportingRequest { call_id: None })
+                        .await;
+                    retry_link.close();
+                    result
+                        .context("Pause source renderer after reconnect")
+                        .map(|response| Some(HandoffPause::Reported(response.paused)))
+                        .or(Err(first_error))
+                }
+            }
+        } else {
+            match source.call(&PauseRequest { call_id: None }).await {
+                Ok(()) => Ok(Some(HandoffPause::Unreported)),
+                Err(first_error) => {
+                    let (retry_link, _) = self
+                        .connect_renderer(fingerprint, RendererLinkUse::Cast)
+                        .await
+                        .with_context(|| format!("Pause source renderer {fingerprint}"))?;
+                    let result = retry_link.call(&PauseRequest { call_id: None }).await;
+                    retry_link.close();
+                    result
+                        .context("Pause source renderer after reconnect")
+                        .map(|()| Some(HandoffPause::Unreported))
+                        .or(Err(first_error))
+                }
             }
         }
     }
 
-    pub async fn session_queue_for_library(&self, library_id: Uuid) -> Result<Vec<i32>> {
+    /// The tracks of `library_id` in the queue of this device's own player. Only work this
+    /// device does for itself reads it: choosing which downloads to keep. A request reads the
+    /// queue its caller sent ([`crate::messages::CallerQueue`]), which may belong to another
+    /// player.
+    pub async fn own_player_queue_for_library(&self, library_id: Uuid) -> Result<Vec<i32>> {
         self.session()?.queue_for_library(library_id).await
     }
 
@@ -724,7 +1085,7 @@ impl NodeContext {
             .await
             .contains_key(fingerprint)
         {
-            return Err(anyhow::Error::new(ExpectedError::NotFound {
+            return Err(AnyhowError::new(ExpectedError::NotFound {
                 what: "renderer",
             }));
         }
@@ -890,9 +1251,9 @@ impl NodeContext {
                 link: self.renderer_link()?,
             },
             UiLibrary::Open(OpenLibraryState {
-                catalog: LibraryBinding::Subsonic(binding),
+                catalog: LibraryBinding::Service(binding),
                 ..
-            }) => OpenLibrary::Subsonic(Arc::clone(binding)),
+            }) => OpenLibrary::Service(Arc::clone(binding)),
             UiLibrary::Closed => OpenLibrary::Closed,
         })
     }
@@ -912,13 +1273,11 @@ impl NodeContext {
                 reconnecting: reconnect.as_ref().map(|task| task.alias.clone()),
             },
             UiLibrary::Open(OpenLibraryState {
-                catalog: LibraryBinding::Subsonic(binding),
+                catalog: LibraryBinding::Service(binding),
                 ..
-            }) if binding.play_on_this_device => CurrentPlayer::Local,
-            UiLibrary::Open(OpenLibraryState {
-                catalog: LibraryBinding::Subsonic(binding),
-                ..
-            }) => CurrentPlayer::SubsonicJukebox(Arc::clone(binding)),
+            }) => Arc::clone(binding)
+                .own_player()
+                .map_or(CurrentPlayer::Local, CurrentPlayer::ServicePlayer),
             _ => match renderer_link {
                 Some(link) => CurrentPlayer::RunePeer {
                     link: Some(link),
@@ -931,6 +1290,27 @@ impl NodeContext {
 
     pub(crate) fn request_slot<R: TargetRequest>(&self) -> Result<Slot> {
         Ok(R::slot(&self.implementation_for_scope::<R>()?.slots()))
+    }
+
+    /// What this device's own UI may ask of the open library. Besides what the slots say, it
+    /// marks casting `DeviceOnly` for a library kept on this device. That is a fact about this
+    /// device only, so it is not part of `capability_snapshot`, which also goes to peers: a peer
+    /// cannot use the reason, and an older one does not know it.
+    pub(crate) fn own_capabilities(&self) -> Result<RequestCapabilities> {
+        let mut capabilities = capability_snapshot(self)?;
+        let kept = capabilities
+            .library_id
+            .as_deref()
+            .and_then(|library_id| Uuid::parse_str(library_id).ok())
+            .is_some_and(|library_id| self.access_policy.is_device_only(library_id));
+        // The reason is kept apart from `NotAllowed` so the UI can tell a library that
+        // cannot leave this device from a device that may not be controlled.
+        if kept && capabilities.cast_resolved_items_request == RequestCapability::Available {
+            capabilities.cast_resolved_items_request = RequestCapability::Disabled {
+                reason: CapabilityReason::DeviceOnly,
+            };
+        }
+        Ok(capabilities)
     }
 
     pub(crate) fn capabilities_for_peer(
@@ -1007,14 +1387,100 @@ impl NodeContext {
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(sender) = &self.mpris_status
+            && !match (&*current, &player) {
+                (CurrentPlayer::Local, CurrentPlayer::Local) => true,
+                (CurrentPlayer::ServicePlayer(a), CurrentPlayer::ServicePlayer(b)) => {
+                    Arc::ptr_eq(a, b)
+                }
+                (
+                    CurrentPlayer::RunePeer { link: Some(a), .. },
+                    CurrentPlayer::RunePeer { link: Some(b), .. },
+                ) => a.id() == b.id(),
+                _ => false,
+            }
+        {
+            sender.send_replace(None);
+        }
         *current = player;
-        self.visualizer().set_inputs(current.visualizer_inputs());
+        // This device's player owns the visualizer again, so its session's reports are the
+        // playback to show. Until then they are ignored: the session keeps reporting the paused
+        // track it holds beside the current player, which would take the clock away from the
+        // feed of the player that is current. The feed also ends when its player can no longer
+        // feed: a peer that lost its link for good keeps the visualizer frozen on its last
+        // report otherwise. While the peer is reconnecting the feed stays — its clock is closer
+        // to what plays than the local paused track, and it resumes with the link.
+        let feed_over = matches!(
+            *current,
+            CurrentPlayer::Local
+                | CurrentPlayer::RunePeer {
+                    link: None,
+                    reconnecting: None,
+                }
+        );
+        if feed_over {
+            self.visualizer().release_feed();
+        }
+        self.publish_visualizer_inputs(&current)?;
+        self.publish_player_host(&current);
         Ok(())
     }
 
     /// The current tenure of the local player as the UI's player.
     pub(crate) fn local_player_tenure(&self) -> Result<Arc<LocalPlayerTenure>> {
         lock_tenures(&self.local_player_tenure).map(|tenure| Arc::clone(&tenure))
+    }
+
+    /// Tells the UI here whether a platform host plays what the current player plays, and
+    /// whether that host has a volume of its own, when either changed. Only this device's own
+    /// player can be hosted: with a renderer or a service's own player current, the host is out
+    /// of the picture whatever the local player still holds. Called under the `current_player`
+    /// lock, which orders what is told.
+    fn publish_player_host(&self, current: &CurrentPlayer) {
+        let host = match current {
+            CurrentPlayer::Local if self.local_track_loaded.load(Ordering::Acquire) => self
+                .local_track_host
+                .lock()
+                .ok()
+                .and_then(|host| host.clone()),
+            _ => None,
+        };
+        let hosted = host.is_some();
+        let own_volume = host.is_some_and(|host| {
+            self.own_volume_hosts
+                .lock()
+                .is_ok_and(|hosts| hosts.contains(&host))
+        });
+        let hosted_changed = self.reported_hosted.swap(hosted, Ordering::AcqRel) != hosted;
+        let own_volume_changed =
+            self.reported_own_volume.swap(own_volume, Ordering::AcqRel) != own_volume;
+        if hosted_changed || own_volume_changed {
+            self.gui_broadcaster
+                .broadcast(&PlayerHostChanged { hosted, own_volume });
+        }
+    }
+
+    /// Notes whether a platform host on this device has a volume of its own, as it said when it
+    /// started, and tells the UI here when that changes what its volume control moves.
+    pub(crate) fn note_host_volume(&self, host: &str, own_volume: bool) -> Result<()> {
+        let current = self
+            .current_player
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
+        {
+            let mut hosts = self
+                .own_volume_hosts
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Own volume hosts lock poisoned"))?;
+            if own_volume {
+                hosts.insert(host.to_owned());
+            } else {
+                hosts.remove(host);
+            }
+        }
+        self.publish_player_host(&current);
+        Ok(())
     }
 
     /// Publishes the current player's visualizer inputs again, for when what that player
@@ -1024,7 +1490,84 @@ impl NodeContext {
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
-        self.visualizer().set_inputs(current.visualizer_inputs());
+        self.publish_visualizer_inputs(&current)?;
+        self.publish_player_host(&current);
+        Ok(())
+    }
+
+    /// Gives the visualizer what `current` feeds it, and tells Dart when that changed, so the UI
+    /// follows a source that stops or starts feeding the visualizer without asking. Call it
+    /// under the `current_player` lock, which orders what is published. The message goes
+    /// through the UI's own broadcaster, as the node's would take that lock again.
+    fn publish_visualizer_inputs(&self, current: &CurrentPlayer) -> Result<()> {
+        let inputs = self.visualizer_inputs(current);
+        self.visualizer().set_inputs(inputs);
+        let mut published = self
+            .published_visualizer_inputs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Published visualizer inputs lock poisoned"))?;
+        if *published != Some(inputs) {
+            *published = Some(inputs);
+            self.gui_broadcaster.broadcast(&VisualizerInputsChanged {
+                inputs: inputs.into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// What `current` gives the visualizer. This device's own player gives nothing while a
+    /// platform host plays its track.
+    fn visualizer_inputs(&self, current: &CurrentPlayer) -> VisualizerInputs {
+        let hosted = self
+            .local_track_host
+            .lock()
+            .is_ok_and(|host| host.is_some());
+        match current {
+            CurrentPlayer::Local if hosted => VisualizerInputs::None,
+            current => current.visualizer_inputs(),
+        }
+    }
+
+    fn local_track_host(&self) -> Result<StdMutexGuard<'_, Option<String>>> {
+        self.local_track_host
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Local track host lock poisoned"))
+    }
+
+    /// Notes the current track of this device's own player: its path, and whether it has a track
+    /// at all.
+    ///
+    /// The visualizer inputs are published again when the path changes whether a platform host
+    /// plays the track. A report without a path, as while the player stops between two tracks,
+    /// changes nothing there: the inputs do not come back between two hosted tracks, and stay
+    /// away after a hosted track until a file plays.
+    ///
+    /// The volume control follows `has_track` as well: without a track it is Rune's own volume,
+    /// whatever the last track was. A paused hosted track, restored at startup too, still counts
+    /// as hosted, because the next play goes to the host.
+    pub(crate) fn note_local_track(&self, path: Option<&Path>, has_track: bool) -> Result<()> {
+        // The host of the track the path names, none for a file, and nothing without a path.
+        let host = path.map(|path| host_of_path(path).map(str::to_owned));
+        let host_changes = match &host {
+            Some(host) => *self.local_track_host()? != *host,
+            None => false,
+        };
+        if !host_changes && has_track == self.local_track_loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let current = self
+            .current_player
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
+        if let Some(host) = host {
+            let hosted = host.is_some();
+            let was_hosted = std::mem::replace(&mut *self.local_track_host()?, host).is_some();
+            if was_hosted != hosted {
+                self.publish_visualizer_inputs(&current)?;
+            }
+        }
+        self.local_track_loaded.store(has_track, Ordering::Release);
+        self.publish_player_host(&current);
         Ok(())
     }
 
@@ -1036,12 +1579,12 @@ impl NodeContext {
         let leaving_local = matches!(
             (&previous, &current),
             (CurrentPlayer::Local, CurrentPlayer::RunePeer { .. })
-                | (CurrentPlayer::Local, CurrentPlayer::SubsonicJukebox(_))
+                | (CurrentPlayer::Local, CurrentPlayer::ServicePlayer(_))
         );
         let returning_local = matches!(
             (&previous, &current),
             (CurrentPlayer::RunePeer { .. }, CurrentPlayer::Local)
-                | (CurrentPlayer::SubsonicJukebox(_), CurrentPlayer::Local)
+                | (CurrentPlayer::ServicePlayer(_), CurrentPlayer::Local)
         );
         let renderer_lost = matches!(
             (&previous, &current),
@@ -1054,6 +1597,10 @@ impl NodeContext {
                 }
             )
         );
+        // From the switch until its event loop has handled what the player reported before, this
+        // device's session stays out of the UI, so that no status from before the pause reaches
+        // it. A failed switch drops this and leaves the session as it was.
+        let hidden = returning_local.then(|| HiddenLocalSession::new(&self.local_session_hidden));
         let leaving = {
             // A departure admits a new tenure under this lock, so none can be admitted between
             // the switch and taking the tenure it leaves. That tenure ends at the switch, so a
@@ -1075,7 +1622,9 @@ impl NodeContext {
             ))
             .await
             .context("Local player departure stopped")??;
-        } else if returning_local || renderer_lost {
+        } else if let Some(hidden) = hidden {
+            self.session()?.show_again(hidden).await;
+        } else if renderer_lost {
             self.session()?.reemit_current().await?;
         }
         Ok(())
@@ -1108,63 +1657,103 @@ impl NodeContext {
             .await
     }
 
-    pub(crate) async fn set_open_subsonic_catalog(
+    pub(crate) async fn set_open_service_catalog(
         self: &Arc<Self>,
         record_id: Option<LibraryRecordId>,
-        binding: Arc<SubsonicBinding>,
+        binding: Arc<dyn ServiceBinding>,
     ) -> Result<u64> {
-        let mut feed_changes = binding.subscribe_feed_link_changes();
-        let library_id = binding.library_id;
+        let input_changes = Arc::clone(&binding)
+            .own_player()
+            .map(|player| player.visualizer_input_changes());
+        let library_id = binding.library_id();
         let generation = self
             .set_open_catalog(
                 record_id,
                 Some(library_id),
-                LibraryBinding::Subsonic(binding),
+                LibraryBinding::Service(binding),
             )
             .await?;
-        // The visualizer inputs are published only from the current player. A feed that
-        // drops or returns publishes them again. The task ends when the binding is dropped.
-        let node = Arc::downgrade(self);
-        tokio::spawn(async move {
-            while feed_changes.changed().await.is_ok() {
-                let Some(node) = node.upgrade() else {
-                    break;
-                };
-                if let Err(error) = node.republish_current_player_inputs() {
-                    log::warn!("Could not republish the visualizer inputs: {error:#}");
+        // The visualizer inputs are published only from the current player. What the service's
+        // own player gives the visualizer may change, as when its feed drops or returns, which
+        // publishes them again. The task ends when the binding is dropped.
+        if let Some(mut input_changes) = input_changes {
+            let node = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while input_changes.changed().await.is_ok() {
+                    let Some(node) = node.upgrade() else {
+                        break;
+                    };
+                    if let Err(error) = node.republish_current_player_inputs() {
+                        log::warn!("Could not republish the visualizer inputs: {error:#}");
+                    }
                 }
-            }
-        });
+            });
+        }
         Ok(generation)
     }
 
-    pub(crate) fn subsonic_binding(
+    /// Opens a service library whose binding this device holds in the UI. Like any other
+    /// library, it gets UI params of its own and the request listeners, so its requests are
+    /// answered even when it is the first library opened since Rune started.
+    pub(crate) async fn open_service_catalog(
+        self: &Arc<Self>,
+        record_id: Option<LibraryRecordId>,
+        binding: Arc<dyn ServiceBinding>,
+    ) -> Result<u64> {
+        let mut params = self.params_for_ui()?;
+        params.library_id = Some(binding.library_id());
+        let params = Arc::new(params);
+        self.attach_ui(&params).await;
+        let generation = self
+            .set_open_service_catalog(record_id, Arc::clone(&binding))
+            .await?;
+        listen_local_gui(&params, &params.main_token);
+        binding.opened();
+        Ok(generation)
+    }
+
+    /// The binding of the service library `library_id` when it is the UI's open library.
+    pub(crate) fn service_binding(
         &self,
         library_id: Uuid,
-    ) -> Result<Option<Arc<SubsonicBinding>>> {
+    ) -> Result<Option<Arc<dyn ServiceBinding>>> {
         let ui = self
             .ui_library
             .lock()
             .map_err(|_| anyhow::anyhow!("UI library lock poisoned"))?;
         Ok(match &*ui {
             UiLibrary::Open(OpenLibraryState {
-                catalog: LibraryBinding::Subsonic(binding),
+                catalog: LibraryBinding::Service(binding),
                 ..
-            }) if binding.library_id == library_id => Some(Arc::clone(binding)),
+            }) if binding.library_id() == library_id => Some(Arc::clone(binding)),
             _ => None,
         })
     }
 
-    pub(crate) fn open_subsonic_binding(&self) -> Result<Option<Arc<SubsonicBinding>>> {
+    /// Whether the UI's open library is a service library.
+    pub(crate) fn service_library_open(&self) -> bool {
+        self.ui_library.lock().is_ok_and(|ui| {
+            matches!(
+                &*ui,
+                UiLibrary::Open(OpenLibraryState {
+                    catalog: LibraryBinding::Service(_),
+                    ..
+                })
+            )
+        })
+    }
+
+    /// The open service library, when this device plays its tracks itself.
+    pub(crate) fn open_service_played_here(&self) -> Result<Option<Arc<dyn ServiceBinding>>> {
         let ui = self
             .ui_library
             .lock()
             .map_err(|_| anyhow::anyhow!("UI library lock poisoned"))?;
         Ok(match &*ui {
             UiLibrary::Open(OpenLibraryState {
-                catalog: LibraryBinding::Subsonic(binding),
+                catalog: LibraryBinding::Service(binding),
                 ..
-            }) => Some(Arc::clone(binding)),
+            }) if Arc::clone(binding).own_player().is_none() => Some(Arc::clone(binding)),
             _ => None,
         })
     }
@@ -1176,10 +1765,8 @@ impl NodeContext {
         catalog: LibraryBinding,
     ) -> Result<u64> {
         let previous_player = self.current_player_snapshot()?;
-        let jukebox_binding = match &catalog {
-            LibraryBinding::Subsonic(binding) if !binding.play_on_this_device => {
-                Some(Arc::clone(binding))
-            }
+        let own_player = match &catalog {
+            LibraryBinding::Service(binding) => Arc::clone(binding).own_player(),
             _ => None,
         };
         let generation = {
@@ -1198,8 +1785,8 @@ impl NodeContext {
         };
         self.transition_current_player(previous_player, self.current_player()?)
             .await?;
-        if let Some(binding) = jukebox_binding {
-            binding.start_jukebox_polling();
+        if let Some(player) = own_player {
+            player.follow();
         }
         self.publish_capabilities()?;
         Ok(generation)
@@ -1237,6 +1824,75 @@ impl NodeContext {
             .context("Node server is not initialized")
     }
 
+    /// Verify that a remote session is an approved device, as this node knows it.
+    async fn verified_peer(&self, session: &Session) -> Result<PeerIdentity> {
+        Self::approved_peer(
+            &*self.permission_manager.read().await,
+            &session.fingerprint,
+            &session.public_key,
+        )
+        .await
+    }
+
+    /// The device a fingerprint and key authenticate, if `permissions` approves it with
+    /// that key.
+    async fn approved_peer(
+        permissions: &PermissionManager,
+        fingerprint: &str,
+        public_key: &str,
+    ) -> Result<PeerIdentity> {
+        let user = permissions
+            .verify_by_fingerprint(fingerprint)
+            .await
+            .filter(|user| user.status == UserStatus::Approved && user.public_key == public_key)
+            .ok_or(Denial::Untrusted)?;
+        Ok(PeerIdentity {
+            fingerprint: user.fingerprint,
+            public_key: user.public_key,
+        })
+    }
+
+    /// Authorize the controller a relayed request names. A device trusted to control this one
+    /// can forward a controller's cast or playlist request, but the controller itself must
+    /// also be an approved device holding Control here: control does not pass through the
+    /// relay.
+    pub(crate) async fn authorize_relayed_controller(
+        &self,
+        controlling_device: &crate::messages::ControllingDevice,
+    ) -> Result<()> {
+        // A device controls itself: a controller casting back to its own player through a
+        // relay never depends on the relay's grants.
+        if controlling_device.fingerprint == self.device_info().await?.fingerprint {
+            return Ok(());
+        }
+        let permissions = self.permission_manager.read().await;
+        let peer = Self::approved_peer(
+            &permissions,
+            &controlling_device.fingerprint,
+            &controlling_device.public_key,
+        )
+        .await?;
+        self.access_policy.check(&peer, &Action::Control)?;
+        Ok(())
+    }
+
+    /// Authorize a remote session to read the given libraries through this node. A player
+    /// request's own access rule is Control, which is node-wide, so the libraries its player
+    /// reads need this separate library-scoped check. The session is verified once for the
+    /// whole request.
+    pub(crate) async fn authorize_library_views(
+        &self,
+        session: &Session,
+        library_ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<()> {
+        let peer = self.verified_peer(session).await?;
+        for library_id in library_ids {
+            self.access_policy
+                .check(&peer, &Action::ConnectionView { library_id })?;
+        }
+        Ok(())
+    }
+
     /// Authorize against the exact UI library captured for this dispatch.
     pub(crate) async fn authorize_request(
         &self,
@@ -1245,16 +1901,22 @@ impl NodeContext {
         params: Option<&GlobalParams>,
         addressed_library_id: Option<Uuid>,
     ) -> Result<()> {
-        let user = self
-            .permission_manager
-            .read()
+        let permissions = self.permission_manager.read().await;
+        self.authorize_request_in(&permissions, session, name, params, addressed_library_id)
             .await
-            .verify_by_fingerprint(&session.fingerprint)
-            .await
-            .filter(|user| {
-                user.status == UserStatus::Approved && user.public_key == session.public_key
-            })
-            .ok_or(Denial::Untrusted)?;
+    }
+
+    /// [`Self::authorize_request`] while the caller holds the permission manager for reading.
+    pub(crate) async fn authorize_request_in(
+        &self,
+        permissions: &PermissionManager,
+        session: &Session,
+        name: &str,
+        params: Option<&GlobalParams>,
+        addressed_library_id: Option<Uuid>,
+    ) -> Result<()> {
+        let peer =
+            Self::approved_peer(permissions, &session.fingerprint, &session.public_key).await?;
         let access = request_access(name).ok_or(Denial::NodeLocal)?;
         if access == RequestAccess::NodeLocal {
             return Err(Denial::NodeLocal.into());
@@ -1282,13 +1944,7 @@ impl NodeContext {
             },
             RequestAccess::NodeLocal => return Err(Denial::NodeLocal.into()),
         };
-        self.access_policy.check(
-            &PeerIdentity {
-                fingerprint: user.fingerprint,
-                public_key: user.public_key,
-            },
-            &action,
-        )?;
+        self.access_policy.check(&peer, &action)?;
         Ok(())
     }
 
@@ -1333,6 +1989,7 @@ impl NodeContext {
             config_path: self.config_path.clone(),
             sync_settings: self.sync_settings.clone(),
             node_id: self.node_id.clone(),
+            handoff_token: Arc::new(token.child_token()),
             main_token: token.clone(),
             library_tasks: self.library_tasks.clone(),
             player: session.player.clone(),
@@ -1348,21 +2005,49 @@ impl NodeContext {
     }
 
     pub async fn attach_ui(&self, params: &Arc<GlobalParams>) {
-        let mut current = self.current_ui.lock().await;
-        if let Some(old) = current.as_ref().and_then(Weak::upgrade) {
-            if Arc::ptr_eq(&old, params) {
-                if let Err(error) = self.publish_capabilities() {
-                    log::warn!("Could not publish request capabilities on UI attach: {error:#}");
+        loop {
+            let mut current = self.current_ui.lock().await;
+            if let Some(old) = current.as_ref().and_then(Weak::upgrade) {
+                if Arc::ptr_eq(&old, params) {
+                    if let Err(error) = self.publish_capabilities() {
+                        log::warn!(
+                            "Could not publish request capabilities on UI attach: {error:#}"
+                        );
+                    }
+                    return;
                 }
-                return;
+                // The handoff can finish playback work that consults the current UI.
+                drop(current);
+                Self::settle_ui_handoff(&old).await;
+                current = self.current_ui.lock().await;
+                if !current
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|current| Arc::ptr_eq(&old, &current))
+                {
+                    continue;
+                }
+                Self::release_ui(&old).await;
             }
-            Self::release_ui(&old).await;
+            *current = Some(Arc::downgrade(params));
+            break;
         }
-        *current = Some(Arc::downgrade(params));
-        drop(current);
         self.leave_remote_ui().await;
         if let Err(error) = self.publish_capabilities() {
             log::warn!("Could not publish request capabilities on UI attach: {error:#}");
+        }
+        // A file played by its path is read through the UI's local library, if it has one.
+        self.item_capabilities_changed();
+    }
+
+    async fn settle_ui_handoff(params: &GlobalParams) {
+        if let Err(error) = params
+            .node
+            .handoff_tickets
+            .close_ui(&params.handoff_token)
+            .await
+        {
+            log::warn!("Handoff did not settle before closing the library: {error:#}");
         }
     }
 
@@ -1389,7 +2074,7 @@ impl NodeContext {
 
     async fn leave_remote_ui(&self) {
         let previous_player = self.current_player_snapshot().ok();
-        let (remote, subsonic) = self.ui_library.lock().map_or((false, None), |mut ui| {
+        let (remote, service) = self.ui_library.lock().map_or((false, None), |mut ui| {
             let remote = matches!(
                 &*ui,
                 UiLibrary::Open(OpenLibraryState {
@@ -1397,9 +2082,9 @@ impl NodeContext {
                     ..
                 })
             );
-            let subsonic = match &*ui {
+            let service = match &*ui {
                 UiLibrary::Open(OpenLibraryState {
-                    catalog: LibraryBinding::Subsonic(binding),
+                    catalog: LibraryBinding::Service(binding),
                     ..
                 }) => Some(Arc::clone(binding)),
                 _ => None,
@@ -1418,10 +2103,10 @@ impl NodeContext {
                     .broadcast(&RendererAttachmentChanged { renderer: None });
             }
             *ui = UiLibrary::Closed;
-            (remote, subsonic)
+            (remote, service)
         });
-        if let Some(binding) = subsonic {
-            binding.stop_jukebox_polling();
+        if let Some(binding) = service {
+            binding.close();
         }
         if !remote
             && let Some(previous_player) = previous_player
@@ -1441,6 +2126,18 @@ impl NodeContext {
     }
 
     pub async fn close_ui(&self, token: &Arc<CancellationToken>) {
+        let params = self
+            .current_ui
+            .lock()
+            .await
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|params| Arc::ptr_eq(&params.main_token, token));
+        let Some(params) = params else {
+            return;
+        };
+        Self::settle_ui_handoff(&params).await;
+
         let params = {
             let mut current = self.current_ui.lock().await;
             let params = current
@@ -1455,6 +2152,7 @@ impl NodeContext {
         if let Some(params) = params {
             self.leave_remote_ui().await;
             Self::release_ui(&params).await;
+            self.item_capabilities_changed();
         }
     }
 
@@ -1489,6 +2187,67 @@ impl NodeContext {
         }
         result = result.and(self.library_pool.close_idle().await);
         result
+    }
+
+    /// Register a service cover cache for tracking. The cache will be automatically
+    /// cleaned up when the last reference to it is dropped (using Weak).
+    pub(crate) fn register_cover_cache(&self, library_id: Uuid, cache: &Arc<ServiceCoverCache>) {
+        // Check if library is being removed - if so, don't register
+        {
+            let removing = self
+                .removing_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if removing.contains(&library_id) {
+                // Library is being removed, skip registration to prevent
+                // writes after removal completes
+                return;
+            }
+        }
+        let mut caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
+        caches
+            .entry(library_id)
+            .or_default()
+            .push(Arc::downgrade(cache));
+    }
+
+    /// Cancel cover downloads for a library and wait for them to complete.
+    pub(crate) async fn cancel_cover_downloads_for_library(&self, library_id: Uuid) {
+        // Mark library as being removed so new bindings don't register caches
+        {
+            let mut removing = self
+                .removing_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            removing.insert(library_id);
+        }
+
+        // Get all caches for this library and filter out expired ones
+        let caches_to_cancel = {
+            let caches = self.cover_caches.lock().unwrap_or_else(|e| e.into_inner());
+            caches
+                .get(&library_id)
+                .map(|vec| {
+                    vec.iter()
+                        .filter_map(|weak| weak.upgrade())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+
+        // Cancel and wait for downloads for each live cache
+        for cache in caches_to_cancel {
+            cache.close_and_wait_downloads().await;
+        }
+
+        // Remove from tracking
+        {
+            let mut removing = self
+                .removing_libraries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            removing.remove(&library_id);
+        }
     }
 }
 
@@ -1668,8 +2427,10 @@ pub async fn shutdown_node() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path as std_path;
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
+    use visualizer::Visualizer as VisualizerVisualizer;
 
     use discovery::{server::UserStatus, utils::DeviceType};
     use tokio::{
@@ -1698,7 +2459,7 @@ mod tests {
     #[tokio::test]
     async fn permission_status_change_emits_notification() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        crate::test_node::disable_sync_listener(dir.path())?;
+        crate::test_node::disable_media_server(dir.path())?;
         let path = dir.path().to_string_lossy();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let node = NodeContext::new(
@@ -1707,7 +2468,7 @@ mod tests {
             Arc::new(Quiet(Some(tx))),
             false,
             RunMode::App,
-            Arc::new(::visualizer::Visualizer::new()),
+            Arc::new(VisualizerVisualizer::new()),
         )
         .await?;
         let manager = node.permission_manager.read().await;
@@ -1753,6 +2514,9 @@ mod tests {
         let mut received = remote.broadcast_tx.subscribe();
         let broadcaster = NodeBroadcaster {
             current_player: Arc::new(StdMutex::new(CurrentPlayer::Local)),
+            #[cfg(target_os = "linux")]
+            mpris_status: None,
+            local_session_hidden: Arc::default(),
             local: Arc::new(Quiet(None)),
             remote,
         };
@@ -1776,7 +2540,7 @@ mod tests {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
         SyncSettings {
-            listen: false,
+            media_server: false,
             ..SyncSettings::default()
         }
         .save(first.path())?;
@@ -1794,7 +2558,7 @@ mod tests {
             answers.lock().unwrap().push(answer);
         };
 
-        let request = |path: &std::path::Path, call_id| InitializeNodeRequest {
+        let request = |path: &std_path::Path, call_id| InitializeNodeRequest {
             config_path: path.to_string_lossy().into_owned(),
             call_id: Some(call_id),
         };
@@ -1822,6 +2586,209 @@ mod tests {
             ]
         );
         slot.current().await?.shutdown().await?;
+        Ok(())
+    }
+
+    /// The registry of a node that last ran a build with a background sync switch on every
+    /// library: one owned library per entry, with its switch.
+    fn write_registry_with_background_sync_switches(
+        config: &std_path::Path,
+        libraries: &[(uuid::Uuid, bool)],
+    ) -> anyhow::Result<()> {
+        use database::library_registry::{
+            CatalogPlacement, FsAdapter, LibraryRecord, LibraryRecordId, ProtocolAdapter,
+        };
+
+        let records = libraries
+            .iter()
+            .map(|(library_id, background_sync)| {
+                let mut record = serde_json::to_value(LibraryRecord {
+                    record_id: LibraryRecordId(uuid::Uuid::new_v4()),
+                    alias: "Owned".into(),
+                    library_id: Some(*library_id),
+                    protocol: ProtocolAdapter::Native,
+                    fs: vec![FsAdapter::Local {
+                        path: format!("/music/{library_id}"),
+                    }],
+                    catalog: CatalogPlacement::InMediaRoot,
+                })?;
+                record["background_sync"] = (*background_sync).into();
+                Ok(record)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        std::fs::write(
+            config.join("libraries.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({ "version": 3, "libraries": records }))?,
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_read_does_not_stop_the_node_from_starting()
+    -> anyhow::Result<()> {
+        use database::library_registry::LibraryRegistry;
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        fs::write(
+            dir.path().join("libraries.json"),
+            br#"{"version":3,"libraries":["#,
+        )?;
+        let path = dir.path().to_string_lossy().into_owned();
+
+        let node = NodeContext::new(
+            &path,
+            &path,
+            Arc::new(Quiet(None)),
+            false,
+            RunMode::App,
+            Arc::new(VisualizerVisualizer::new()),
+        )
+        .await?;
+
+        // The registry is still unreadable, and says so where it is used.
+        assert!(LibraryRegistry::load(dir.path()).is_err());
+        node.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn libraries_with_background_sync_off_are_denied_to_devices_once_at_node_start()
+    -> anyhow::Result<()> {
+        use crate::access_policy::{DeviceGrants, SyncLevel};
+        use database::library_registry::LibraryRegistry;
+        use discovery::access_policy::AccessPolicy;
+        use discovery::server::PermissionManager;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        {
+            let devices = PermissionManager::new(&path)?;
+            devices
+                .add_user(
+                    "key".into(),
+                    "fingerprint".into(),
+                    "alias".into(),
+                    "model".into(),
+                    DeviceType::Desktop,
+                    "ip".into(),
+                )
+                .await?;
+            devices
+                .change_user_status("fingerprint", UserStatus::Approved)
+                .await?;
+        }
+        let (off, on) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        write_registry_with_background_sync_switches(dir.path(), &[(off, false), (on, true)])?;
+        let start = || {
+            NodeContext::new(
+                &path,
+                &path,
+                Arc::new(Quiet(None)),
+                false,
+                RunMode::App,
+                Arc::new(VisualizerVisualizer::new()),
+            )
+        };
+
+        let node = start().await?;
+        // Only the sync grant of the one library changed: the wildcard still gives the
+        // device every other library, and its connection grants are as they were.
+        let mut expected = DeviceGrants::my_device();
+        expected.sync.libraries.insert(off, SyncLevel::None);
+        let grants = node.access_policy.grants("fingerprint")?;
+        assert_eq!(grants, expected);
+        assert_eq!(grants.sync_level(off), SyncLevel::None);
+        assert_eq!(grants.sync_level(on), SyncLevel::PullPush);
+        assert_eq!(*node.access_policy.changes().borrow(), 1);
+        let registry_file = dir.path().join("libraries.json");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&registry_file)?)?;
+        let flags: Vec<_> = saved["libraries"]
+            .as_array()
+            .expect("saved libraries")
+            .iter()
+            .map(|record| record["background_sync"].as_bool())
+            .collect();
+        assert_eq!(flags, [Some(true), Some(true)]);
+        assert!(LibraryRegistry::legacy_background_sync_disabled(dir.path())?.is_empty());
+        let mut served = node.library_pool.served_library_ids().await?;
+        served.sort();
+        let mut registered = vec![off, on];
+        registered.sort();
+        assert_eq!(served, registered);
+        node.shutdown().await?;
+        drop(node);
+
+        // The next start finds nothing to move. A grant the user gives the device for that
+        // library afterwards would otherwise be taken away again.
+        let registry_before = std::fs::read(&registry_file)?;
+        let grants_before = std::fs::read(dir.path().join("grants.json"))?;
+        let node = start().await?;
+        assert_eq!(
+            *node.access_policy.changes().borrow(),
+            0,
+            "the second start changed the grants"
+        );
+        assert_eq!(node.access_policy.grants("fingerprint")?, expected);
+        assert_eq!(std::fs::read(&registry_file)?, registry_before);
+        assert_eq!(
+            std::fs::read(dir.path().join("grants.json"))?,
+            grants_before
+        );
+        node.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn background_sync_switches_of_a_version_2_registry_become_denials_and_a_repeat_is_harmless()
+    -> anyhow::Result<()> {
+        use super::deny_sync_of_libraries_with_background_sync_off;
+        use crate::access_policy::{RuneAccessPolicy, SyncLevel};
+        use database::library_registry::LibraryRegistry;
+        use discovery::access_policy::AccessPolicy;
+        use discovery::server::UserSummary;
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir()?;
+        let registry_file = dir.path().join("libraries.json");
+        let version_2 = br#"{
+  "version": 2,
+  "libraries": [
+    {"record_id":"00000000-0000-0000-0000-000000000001","alias":"On","kind":{"type":"owned","library_id":"10000000-0000-0000-0000-000000000001","storage":{"type":"local","path":"/music/on","placement":{"type":"portable"}},"background_sync":true}},
+    {"record_id":"00000000-0000-0000-0000-000000000002","alias":"Off","kind":{"type":"rune_replica","library_id":"10000000-0000-0000-0000-000000000002","owner_fingerprint":"owner","background_sync":false,"storage":{"type":"replica"}}}
+  ]
+}"#;
+        std::fs::write(&registry_file, version_2)?;
+        let off = uuid::Uuid::parse_str("10000000-0000-0000-0000-000000000002")?;
+        let on = uuid::Uuid::parse_str("10000000-0000-0000-0000-000000000001")?;
+        let policy = RuneAccessPolicy::load(
+            dir.path(),
+            &[UserSummary {
+                alias: "device".into(),
+                fingerprint: "device".into(),
+                device_model: String::new(),
+                device_type: DeviceType::Desktop,
+                status: UserStatus::Approved,
+                add_time: SystemTime::UNIX_EPOCH,
+            }],
+        )?;
+
+        deny_sync_of_libraries_with_background_sync_off(dir.path(), &policy).await?;
+        assert_eq!(policy.grants("device")?.sync_level(off), SyncLevel::None);
+        assert_eq!(policy.grants("device")?.sync_level(on), SyncLevel::PullPush);
+        assert_eq!(*policy.changes().borrow(), 1);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&registry_file)?)?;
+        assert_eq!(saved["version"], 3);
+        assert!(LibraryRegistry::legacy_background_sync_disabled(dir.path())?.is_empty());
+
+        // A crash after the grants were saved and before the registry was rewritten leaves
+        // the old registry behind. The next start repeats the denial, which changes nothing.
+        std::fs::write(&registry_file, version_2)?;
+        deny_sync_of_libraries_with_background_sync_off(dir.path(), &policy).await?;
+        assert_eq!(*policy.changes().borrow(), 1);
+        assert_eq!(policy.grants("device")?.sync_level(off), SyncLevel::None);
+        assert!(LibraryRegistry::legacy_background_sync_disabled(dir.path())?.is_empty());
+        assert_eq!(LibraryRegistry::load(dir.path())?.libraries.len(), 2);
         Ok(())
     }
 

@@ -3,14 +3,20 @@
 //! References are ordinary portable UUID columns. They are never followed or
 //! rewritten during projection; callers resolve them in their own read queries.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sea_orm::Condition;
+use sea_orm::DbBackend;
+use sea_orm::prelude;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Value, sea_query::Expr,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections;
 use std::collections::HashSet;
+use std::iter;
 use std::marker::PhantomData;
+use sync::protocol;
 use uuid::Uuid;
 
 /// Binary source-column data serialized as canonical standard base64 text.
@@ -96,7 +102,7 @@ fn column_value(row: &sea_orm::QueryResult, name: &str, sample: Value) -> Result
         Value::Double(_) => read!(f64),
         Value::String(_) => read!(String),
         Value::Bytes(_) => read!(Vec<u8>),
-        Value::Decimal(_) => read!(sea_orm::prelude::Decimal),
+        Value::Decimal(_) => read!(prelude::Decimal),
         _ => return Err(DbErr::Custom("unsupported source column type".into())),
     })
 }
@@ -274,7 +280,7 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
     fn validate_revision(
         _id: Uuid,
         _value: Option<&Self::Payload>,
-        _revision: &sync::protocol::Revision,
+        _revision: &protocol::Revision,
     ) -> Result<(), DbErr> {
         Ok(())
     }
@@ -294,7 +300,7 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
         Vec::new()
     }
     fn source_filter() -> sea_orm::Condition {
-        sea_orm::Condition::all()
+        Condition::all()
     }
     fn read_ceiling() -> u64 {
         1
@@ -315,6 +321,15 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
     async fn project_children_on(
         _tx: &sea_orm::DatabaseTransaction,
         _row: &RowView<E>,
+        _value: Option<&Self::Payload>,
+    ) -> Result<(), DbErr> {
+        Ok(())
+    }
+    /// Apply application projections after the selected row has changed.
+    async fn after_project_on(
+        _tx: &sea_orm::DatabaseTransaction,
+        _id: Uuid,
+        _before: Option<&RowView<E>>,
         _value: Option<&Self::Payload>,
     ) -> Result<(), DbErr> {
         Ok(())
@@ -359,7 +374,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         let mut query = E::find().select_only().filter(M::source_filter());
         for column in <E::PrimaryKey as Iterable>::iter()
             .map(|key| key.into_column())
-            .chain(std::iter::once(M::uuid_column()))
+            .chain(iter::once(M::uuid_column()))
             .chain(M::columns())
             .chain(M::local_read_columns())
         {
@@ -472,7 +487,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         };
         Self::validate_mapping()?;
         let backend = db.get_database_backend();
-        if backend != sea_orm::DbBackend::Sqlite {
+        if backend != DbBackend::Sqlite {
             return Err(DbErr::Custom(
                 "source schema validation supports SQLite only".into(),
             ));
@@ -491,7 +506,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         }
         let mut primary = Vec::new();
         let mut uuid_text = false;
-        let supplied: std::collections::HashSet<_> = std::iter::once(M::uuid_column())
+        let supplied: collections::HashSet<_> = iter::once(M::uuid_column())
             .chain(M::columns())
             .chain(M::local_defaults().into_iter().map(|(column, _)| column))
             .map(|column| column.as_str())
@@ -758,6 +773,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
                     .filter(M::uuid_column().eq(id.to_string()))
                     .exec(db)
                     .await?;
+                M::after_project_on(db, id, Some(row), None).await?;
             }
             return Ok(());
         };
@@ -775,8 +791,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         for (column, value) in columns.iter().copied().zip(values) {
             active.try_set(column, value)?;
         }
-        let mut protected: std::collections::HashSet<_> =
-            columns.iter().map(|c| c.as_str()).collect();
+        let mut protected: collections::HashSet<_> = columns.iter().map(|c| c.as_str()).collect();
         protected.insert(M::uuid_column().as_str());
         for key in <E::PrimaryKey as Iterable>::iter() {
             protected.insert(key.into_column().as_str());
@@ -807,6 +822,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
             .await?
             .ok_or_else(|| DbErr::Custom("source row missing after projection".into()))?;
         M::project_children_on(db, &row, Some(value)).await?;
+        M::after_project_on(db, id, existing.as_ref(), Some(value)).await?;
         Ok(())
     }
 }
@@ -826,6 +842,7 @@ macro_rules! row_mapping {
             $(lists: { $($list:ident : $item:ty => { entity: $list_entity:ty, mapping: $list_mapping:ty, owner: $list_owner:expr $(,)? }),* $(,)? },)?
             $(effects: { $($effect:ident => { entity: $effect_entity:ty, mapping: $effect_mapping:ty, owner: $effect_owner:expr, derive: $derive:expr $(,)? }),* $(,)? },)?
             $(local_updates: $local_updates:expr,)?
+            $(after_project: { run: $after_project:expr, reads: $after_reads:expr, mutations: $after_mutations:expr },)?
             $(references: { $($reference:ident => $target:literal),* $(,)? },)?
             $(limits: { $($bounded:ident => ($min:expr, $max:expr)),* $(,)? },)?
             $(owner: { field: $owner:ident, allow_removal: $allow_removal:expr },)?
@@ -898,8 +915,20 @@ macro_rules! row_mapping {
                     budget.max_reads += u64::from(<$effect_mapping as $crate::derived_effect::EffectMapping<$effect_entity>>::max_items()) + 1;
                     budget.max_mutations += u64::from(<$effect_mapping as $crate::derived_effect::EffectMapping<$effect_entity>>::max_items()) * 2;
                 )*)?
+                $(
+                    budget.max_reads += $after_reads;
+                    budget.max_mutations += $after_mutations;
+                )?
                 budget
             }
+            $(async fn after_project_on(
+                tx: &sea_orm::DatabaseTransaction,
+                id: uuid::Uuid,
+                before: Option<&$crate::row_policy::RowView<$entity>>,
+                value: Option<&Self::Payload>,
+            ) -> Result<(), sea_orm::DbErr> {
+                ($after_project)(tx, id, before, value).await
+            })?
             async fn hydrate_on<C: sea_orm::ConnectionTrait>(
                 db: &C, row: &$crate::row_policy::RowView<$entity>, value: &mut Self::Payload,
             ) -> Result<u64, sea_orm::DbErr> {

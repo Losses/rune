@@ -8,10 +8,13 @@ use axum::http::StatusCode;
 use axum::http::{HeaderMap, header::RANGE};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use reqwest::Client;
+use std::future;
 use subsonic::{
     SearchLimits, StreamOptions, SubsonicClient, SubsonicCredentials, SubsonicError,
     SubsonicServerError,
 };
+use tokio::time as tokio_time;
 use url::Url;
 
 mod support;
@@ -109,12 +112,12 @@ fn client(url: Url) -> SubsonicClient {
             user: "alice".into(),
             password: "secret-password".into(),
         },
-        reqwest::Client::new(),
+        Client::new(),
     )
 }
 
-async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(TEST_DEADLINE, future)
+async fn bounded<T>(future: impl future::Future<Output = T>) -> T {
+    tokio_time::timeout(TEST_DEADLINE, future)
         .await
         .expect("request timed out")
 }
@@ -223,6 +226,20 @@ async fn album_list_is_alphabetical_and_paged() {
     assert_eq!(requests[0].1["size"], "1");
     assert_eq!(requests[0].1["offset"], "0");
     assert_eq!(requests[1].1["offset"], "1");
+}
+
+#[tokio::test]
+async fn album_list_by_sends_the_list_type() {
+    let server = fixture().await;
+    let albums = bounded(client(server.url.clone()).album_list_by("newest", 500, 0))
+        .await
+        .unwrap();
+    assert_eq!(albums[0].id, "album-001");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests[0].0, "getAlbumList2");
+    assert_eq!(requests[0].1["type"], "newest");
+    assert_eq!(requests[0].1["size"], "500");
+    assert_eq!(requests[0].1["offset"], "0");
 }
 
 #[tokio::test]

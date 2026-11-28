@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "Il titolo del pulsante nella pagina delle impostazioni che attiva l'azione 'Resetta cronologia libreria'."
   },
-  "factoryResetSubtitle": "Rimuovi tutti gli elementi dalla lista della libreria.",
+  "factoryResetSubtitle": "Rimuovi tutti gli elementi dalla lista della libreria, insieme alle playlist, ai mix e ai brani piaciuti che Rune conserva su questo dispositivo per le librerie di streaming.",
   "@factoryResetSubtitle": {
     "description": "Il testo descrittivo per il pulsante 'Ripristino di fabbrica' nell'interfaccia delle impostazioni."
   },
@@ -613,7 +613,7 @@
   "@resetLibraryQuestion": {
     "description": "Titolo del modale che chiede agli utenti se vogliono reimpostare la libreria."
   },
-  "resetLibrarySubtitle": "Reimpostare la libreria cancellerà la cronologia di apertura dei file. La tua libreria multimediale esistente rimarrà invariata. Vuoi procedere?",
+  "resetLibrarySubtitle": "Reimpostare la libreria cancellerà la cronologia di apertura dei file ed eliminerà definitivamente le playlist, i mix e i brani piaciuti che Rune conserva su questo dispositivo per le librerie di streaming. La tua libreria multimediale esistente rimarrà invariata. Vuoi procedere?",
   "@resetLibrarySubtitle": {},
   "unavailable": "Non Disponibile",
   "@unavailable": {
@@ -952,6 +952,18 @@
   "@registerInvalidSubtitle": {
     "description": "Il contenuto del modal di chiave di registrazione non valida"
   },
+  "importM3u8AmbiguousSubtitle": "I tuoi brani sono stati importati, ma alcune voci corrispondevano a più file. Rune ha importato una corrispondenza per ciascuna.",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "Più file corrispondenti",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "Non trovato",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "Parzialmente Riuscito",
   "@importM3u8Success": {
     "description": "Il titolo del modal di importazione parzialmente riuscita"
@@ -1132,10 +1144,6 @@
   "@addNeighborManuallySubtitle": {
     "description": "Chiarisce che 'rete locale' ≠ Internet pubblico (es. IP/porta all'interno della LAN). 'connettersi' implica stabilire un collegamento diretto, non solo visibilità."
   },
-  "stop": "Ferma",
-  "@stop": {
-    "description": "Pulsante di azione per terminare un'azione attiva."
-  },
   "deviceFingerprint": "Impronta Digitale Dispositivo",
   "@deviceFingerprint": {
     "description": "Un identificatore unico per il dispositivo, utilizzato per identificazione e connessione sicure."
@@ -1196,13 +1204,13 @@
   "@server": {
     "description": "Il titolo della pagina delle impostazioni per controllare i comportamenti di condivisione del lettore multimediale. Include la gestione degli utenti autorizzati e la trasmissione della presenza del dispositivo."
   },
-  "serverControl": "Controllo Server",
-  "@serverControl": {
-    "description": "Titolo della sezione per controllare il server di rete locale. 'Server' qui si riferisce al servizio in background che gestisce la scoperta dei dispositivi."
+  "mediaServer": "Server Multimediale",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "Avvia il server per consentire ad altri dispositivi di scoprire questo dispositivo sulla rete locale.",
-  "@serverControlSubtitle": {
-    "description": "Chiarisce che il server opera solo sulla rete locale. Sottolinea che l'avvio abilita la visibilità agli altri."
+  "mediaServerSubtitle": "Consenti ad altri dispositivi di connettersi a questo dispositivo per sincronizzare le librerie e controllare la riproduzione. Disattiva per rifiutare ogni connessione.",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "Interfaccia di Rete",
   "@selectInterface": {
@@ -1400,13 +1408,29 @@
     "description": "Explains that disabling downloads does not delete audio."
   },
   "audioUnavailable": "Audio non disponibile",
+  "allowRemoteControl": "Consenti il controllo remoto",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "Consenti ai dispositivi associati di controllare la riproduzione su questo dispositivo.",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
   "allowPairedSync": "Consenti la sincronizzazione",
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
-  "allowPairedSyncDescription": "Disattiva per impedire agli altri dispositivi di connettersi a questo dispositivo.",
+  "allowPairedSyncDescription": "Consenti ai dispositivi associati di sincronizzare le librerie con questo dispositivo.",
   "@allowPairedSyncDescription": {
     "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "Sincronizza automaticamente con i dispositivi",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "Mantieni sincronizzate con i dispositivi associati le librerie non aperte. La libreria aperta viene sempre sincronizzata.",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
   },
   "offlineCleanupDefault": "Elimina i download non necessari",
   "@offlineCleanupDefault": {
@@ -1590,6 +1614,9 @@
   "libraryUntrusted": "Questo dispositivo non è attendibile.",
   "libraryInvalidSource": "Questa cartella non può essere usata come raccolta.",
   "libraryStorageFailure": "Impossibile salvare la raccolta.",
+  "libraryNewerVersion": "Questa raccolta è stata creata da una versione più recente di Rune. Aggiorna Rune su questo dispositivo per aprirla.",
+  "libraryShareStoreUnavailable": "L’archivio condiviso non è disponibile. La sincronizzazione verrà ritentata automaticamente.",
+  "libraryShareStoreUnavailableOnRequest": "L’archivio condiviso non è disponibile.",
   "libraryRemoteNotAuthorized": "Il dispositivo non ha autorizzato questa connessione.",
   "libraryRemoteUnreachable": "Impossibile raggiungere il dispositivo.",
   "libraryRemoteProtocolFailure": "Il dispositivo ha restituito una risposta incompatibile.",
@@ -1653,6 +1680,10 @@
       }
     }
   },
+  "visualizerNoAnswer": "Il visualizzatore non ha risposto",
+  "@visualizerNoAnswer": {
+    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
+  },
   "visualizerDeleteScene": "Elimina scena",
   "@visualizerDeleteScene": {
     "description": "Button and dialog title that delete an imported visualizer scene."
@@ -1687,8 +1718,22 @@
   "@interfaceScaleFollowTextSize": {
     "description": "Option that sizes the interface to match the system text size."
   },
-  "turnOnBackgroundSync": "Attiva la Sincronizzazione in Background",
-  "turnOffBackgroundSync": "Disattiva la Sincronizzazione in Background",
+  "autoShareSync": "Sincronizza automaticamente le librerie condivise",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "Mantieni sincronizzate le librerie archiviate in una cartella condivisa mentre non sono aperte. La libreria aperta viene sempre sincronizzata.",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "Sincronizza Ora",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "Sincronizzazione in Corso",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
   "shareLibraryModeSubtitle": "Dove Rune memorizzerà il tuo indice multimediale?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1718,10 +1763,113 @@
   "libraryOpenDalUnreachable": "Controlla l’indirizzo del server e la connessione di rete.",
   "libraryOpenDalNotFolder": "Controlla che la cartella scelta esista e sia accessibile.",
   "libraryOpenDalReadOnly": "Scegli una cartella scrivibile per conservare l’indice multimediale nella cartella condivisa.",
+  "libraryShareIdentityChanged": "La raccolta condivisa in questa posizione è cambiata. La sincronizzazione non può continuare con l'identità precedente.",
   "subsonic": "Subsonic",
   "subsonicSubtitle": "Connettiti a un server musicale Subsonic.",
   "playOnThisDevice": "Riproduci su questo dispositivo",
   "controlServerPlayer": "Controlla il lettore del server",
-  "howDoYouWantToUseIt": "Come vuoi usarlo?"
-
+  "howDoYouWantToUseIt": "Come vuoi usarlo?",
+  "fileDialogOpenTitle": "Apri",
+  "fileDialogSaveTitle": "Salva con nome",
+  "fileDialogFolderTitle": "Seleziona cartella",
+  "fileDialogOpen": "Apri",
+  "fileDialogSelectFolder": "Seleziona cartella",
+  "fileDialogFileName": "Nome File",
+  "fileDialogSaveAsType": "Salva come",
+  "fileDialogFileTypes": "Tipi di File",
+  "fileDialogAllFiles": "Tutti i File",
+  "fileDialogForward": "Avanti",
+  "fileDialogRecentLocations": "Percorsi Recenti",
+  "fileDialogUp": "Su",
+  "fileDialogAddress": "Indirizzo",
+  "fileDialogSearchIn": "Cerca in {folder}",
+  "fileDialogNewFolder": "Nuova Cartella",
+  "fileDialogView": "Visualizza",
+  "fileDialogExtraLargeIcons": "Icone Molto Grandi",
+  "fileDialogLargeIcons": "Icone Grandi",
+  "fileDialogMediumIcons": "Icone Medie",
+  "fileDialogSmallIcons": "Icone Piccole",
+  "fileDialogList": "Elenco",
+  "fileDialogDetails": "Dettagli",
+  "fileDialogTiles": "Riquadri",
+  "fileDialogContent": "Contenuto",
+  "fileDialogHiddenItems": "Elementi Nascosti",
+  "fileDialogName": "Nome",
+  "fileDialogDateModified": "Ultima Modifica",
+  "fileDialogSize": "Dimensione",
+  "fileDialogAscending": "Crescente",
+  "fileDialogDescending": "Decrescente",
+  "fileDialogFileFolder": "Cartella di File",
+  "fileDialogFileOfType": "File {extension}",
+  "fileDialogFile": "File",
+  "fileDialogQuickAccess": "Accesso Rapido",
+  "fileDialogThisDevice": "Questo Dispositivo",
+  "fileDialogDesktop": "Desktop",
+  "fileDialogDocuments": "Documenti",
+  "fileDialogDownloads": "Download",
+  "fileDialogMusic": "Musica",
+  "fileDialogPictures": "Immagini",
+  "fileDialogVideos": "Video",
+  "fileDialogLocalDisk": "Disco Locale",
+  "fileDialogRemovableDisk": "Disco Rimovibile",
+  "fileDialogOpticalDrive": "Unità Ottica",
+  "fileDialogNetworkDrive": "Unità di Rete",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{free} liberi su {total}",
+  "fileDialogCopyAsPath": "Copia come Percorso",
+  "fileDialogRename": "Rinomina",
+  "fileDialogEmptyFolder": "Questa cartella è vuota.",
+  "fileDialogNoMatches": "Nessun elemento corrisponde alla ricerca.",
+  "fileDialogNotFound": "Impossibile trovare {location}. Controlla l'ortografia e riprova.",
+  "fileDialogFileNotFound": "Impossibile trovare il file {name}. Controlla il nome del file e riprova.",
+  "fileDialogPathNotFound": "Il percorso {name} non esiste. Controlla il percorso e riprova.",
+  "fileDialogFolderNotFound": "La cartella {name} non esiste. Controlla il nome della cartella e riprova.",
+  "fileDialogSizeColumnToFit": "Adatta Larghezza Colonna",
+  "fileDialogSizeAllColumnsToFit": "Adatta Larghezza di Tutte le Colonne",
+  "fileDialogChangeView": "Cambia Visualizzazione",
+  "fileDialogMoreOptions": "Altre Opzioni",
+  "fileDialogPermissionDenied": "Non hai l'autorizzazione per accedere a {location}.",
+  "fileDialogUnavailable": "{location} non è disponibile. Controlla che l'unità sia collegata e riprova.",
+  "fileDialogNotAFolder": "{location} è un file e non può essere aperto come cartella.",
+  "fileDialogAlreadyExists": "In questo percorso esiste già un elemento chiamato {name}.",
+  "fileDialogInvalidName": "{name} non può essere usato come nome qui.",
+  "fileDialogConfirmSaveAs": "Conferma Salvataggio",
+  "fileDialogReplacePrompt": "{name} esiste già. Sostituirlo?",
+  "fileDialogReplace": "Sostituisci",
+  "fileDialogItemCount": "{count, plural, =1{1 elemento} other{{count} elementi}}",
+  "fileDialogNavigationPane": "Riquadro di Spostamento",
+  "fileDialogItems": "Elementi",
+  "addingToPlaylist": "Aggiunta alla playlist",
+  "addingToPlaylistPreparing": "Preparazione",
+  "addingToPlaylistProgress": "{added} di {total}",
+  "releases": "Pubblicazioni",
+  "artistSectionCompilations": "Compilation",
+  "artistSectionLive": "Live",
+  "artistSectionAppearsOn": "Compare In",
+  "artistSectionSinglesAndEps": "Singoli ed EP",
+  "artistSectionLatestRelease": "Ultima Uscita",
+  "artistSectionEssentialAlbums": "Album Essenziali",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "Riproduci la tua libreria di Apple Music da questo Mac.",
+  "appleMusicSubtitleIOS": "Riproduci la tua libreria di Apple Music su questo iPhone o iPad.",
+  "appleMusicSubtitleAndroid": "Riproduci la tua libreria di Apple Music su questo dispositivo.",
+  "appleMusicAccessDenied": "L'accesso ad Apple Music non è stato concesso. Consentilo per Rune in Impostazioni di Sistema, poi riprova.",
+  "appleMusicAccessDeniedIOS": "L'accesso ad Apple Music non è stato concesso. Consentilo per Rune in Impostazioni > Privacy e sicurezza > Media e Apple Music, poi riprova.",
+  "appleMusicAccessDeniedAndroid": "L'accesso ad Apple Music non è stato concesso. Accedi nell'app Apple Music e consenti l'accesso a Rune, poi riprova.",
+  "appleMusicNoToken": "Apple Music non ha dato a Rune l'accesso necessario. Riprova.",
+  "appleMusicSignInFailed": "Apple Music non ha accettato l'accesso. Riprova.",
+  "appleMusicUnreachable": "Rune non ha potuto raggiungere Apple Music. Controlla la connessione di rete, poi riprova.",
+  "appleMusicUnexpectedResponse": "Apple Music ha restituito una risposta inattesa. Riprova più tardi.",
+  "appleMusicNeedsNewerMacOS": "Apple Music richiede macOS 14 o versioni successive.",
+  "appleMusicNeedsNewerIOS": "Apple Music richiede iOS 16.1 o versioni successive.",
+  "appleMusicNeedsAppAndroid": "Apple Music richiede l'app Apple Music. Installala da Google Play, accedi, poi riprova.",
+  "appleMusicAccountUnavailable": "L'Apple Account di questo Mac non può usare Apple Music. Controlla l'account nell'app Musica, poi riprova.",
+  "appleMusicAccountUnavailableIOS": "L'Apple Account di questo dispositivo non può usare Apple Music. Controlla l'account nell'app Musica, poi riprova.",
+  "appleMusicAccountUnavailableAndroid": "L'Apple Account nell'app Apple Music non può usare Apple Music. Controlla l'account nell'app Apple Music, poi riprova.",
+  "appleMusicPrivacyNotice": "Apri una volta l'app Musica e accetta l'informativa sulla privacy, poi riprova.",
+  "recentlyPlayed": "Riprodotti di recente",
+  "forYou": "Per te",
+  "mixesLibraryHomeSubtitle": "Trova i mix creati per te e quelli che conservi",
+  "onlineLyricsNotice": "I testi dei brani di questa libreria provengono da LRCLIB (lrclib.net), un database di testi libero e aperto. Quando questa opzione è attiva, Rune invia a LRCLIB il titolo, l'artista, l'album e la durata di ogni brano per trovarne il testo. Non viene inviato nient'altro.",
+  "lookUpLyricsOnLrclib": "Cerca i Testi su LRCLIB"
 }

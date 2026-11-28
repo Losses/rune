@@ -26,14 +26,17 @@ use crate::backends::remote::{RemoteConnectError, token_error};
 use crate::handlers::neighbors::select_pinned_pair_host;
 use crate::library_pool::LibraryHandle;
 use crate::messages::{
-    CastLibraryState, ClientSummary, DeviceSyncLevel, PeerLibrary, RendererAvailability,
-    RendererCandidate,
+    CastLibraryState, ClientSummary, DeviceSyncLevel, PeerLibrary, RegisterLibraryFailureKind,
+    RendererAvailability, RendererCandidate,
 };
 use crate::node::NodeContext;
 use crate::request_error::ExpectedRequestError;
 use crate::server::api::{
     check_fingerprint, fetch_device_info, fetch_device_info_at_port, reported_status,
 };
+use tokio::task;
+use tokio::time as tokio_time;
+use url::Url;
 
 const PAIRED_SERVER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -86,10 +89,23 @@ pub(super) async fn peer_access(
         .sync
         .libraries
         .retain(|library_id, _| node.access_policy.library_visible(&peer, *library_id));
+    // A peer decides from this answer what it offers its user, so it reports what this
+    // device serves right now and not only what the peer was granted.
+    let (accept_remote_control, accept_sync) = {
+        let settings = node.sync_settings.read().await;
+        (settings.accept_remote_control, settings.accept_sync)
+    };
     Ok(Json(PeerAccess {
-        control: grants.control,
+        control: grants.control && accept_remote_control,
         connection: grants.connection,
-        sync: grants.sync,
+        sync: if accept_sync {
+            grants.sync
+        } else {
+            LibraryGrants {
+                all_libraries: None,
+                libraries: BTreeMap::new(),
+            }
+        },
         administer: grants.administer,
     }))
 }
@@ -102,11 +118,24 @@ pub(super) async fn cast_preflight(
     let node = manager
         .node()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !node.sync_settings.read().await.accept_remote_control {
+        return Err(StatusCode::FORBIDDEN);
+    }
     node.access_policy
         .check(&peer, &Action::Control)
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let library_ids =
         parse_library_ids(&request.library_ids).map_err(|_| StatusCode::BAD_REQUEST)?;
+    for library_id in &library_ids {
+        node.access_policy
+            .check(
+                &peer,
+                &Action::ConnectionView {
+                    library_id: *library_id,
+                },
+            )
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
     let libraries = cast_library_states(&node, &library_ids)
         .await
         .into_iter()
@@ -160,7 +189,7 @@ pub(crate) async fn list_renderer_candidates(
             .or_default()
             .push(endpoint);
     }
-    let mut probes = tokio::task::JoinSet::<Result<Option<RendererCandidate>>>::new();
+    let mut probes = task::JoinSet::<Result<Option<RendererCandidate>>>::new();
     for (fingerprint, endpoints) in peers {
         let node = node.clone();
         let private_key = private_key.clone();
@@ -179,7 +208,7 @@ pub(crate) async fn list_renderer_candidates(
                 blocked_library_id: None,
                 library_state: None,
             };
-            match tokio::time::timeout(
+            match tokio_time::timeout(
                 Duration::from_secs(3),
                 probe_renderer(
                     node,
@@ -223,7 +252,7 @@ pub(crate) async fn list_paired_servers(node: &NodeContext) -> Result<Vec<Client
     let own = node.device_info().await?.fingerprint;
     let validator = node.cert_validator.read().await.clone();
     let trusted = validator.clone_trusted_entries().await;
-    let mut probes = tokio::task::JoinSet::<Option<ClientSummary>>::new();
+    let mut probes = task::JoinSet::<Option<ClientSummary>>::new();
     for (fingerprint, hosts) in trusted {
         if fingerprint == own || hosts.is_empty() || refused_here(node, &fingerprint).await {
             continue;
@@ -231,7 +260,7 @@ pub(crate) async fn list_paired_servers(node: &NodeContext) -> Result<Vec<Client
         let validator = validator.clone();
         let own_fingerprint = own.clone();
         probes.spawn(async move {
-            match tokio::time::timeout(
+            match tokio_time::timeout(
                 PAIRED_SERVER_PROBE_TIMEOUT,
                 probe_paired_server(validator, &own_fingerprint, fingerprint.clone(), hosts),
             )
@@ -300,7 +329,7 @@ async fn probe_renderer(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let selected = select_renderer_host(&node, hosts).await?;
-    let url = url::Url::parse(&selected)?;
+    let url = Url::parse(&selected)?;
     let address = DeviceAddress::new(
         url.host_str().context("Invalid peer host")?,
         url.port().unwrap_or(DEFAULT_DEVICE_PORT),
@@ -367,6 +396,16 @@ async fn probe_renderer(
     };
     if !access.control {
         candidate.availability = RendererAvailability::NoControl;
+        return Ok(Some(candidate));
+    }
+    // No other device holds a library kept on this one, so its id is not sent to ask.
+    if let Some(kept) = library_ids
+        .iter()
+        .find(|library_id| node.access_policy.is_device_only(**library_id))
+    {
+        candidate.availability = RendererAvailability::CantPlay;
+        candidate.blocked_library_id = Some(kept.to_string());
+        candidate.library_state = Some(CastLibraryState::NotHeld);
         return Ok(Some(candidate));
     }
     if !library_ids.is_empty() {
@@ -539,6 +578,7 @@ pub(super) async fn list_libraries(
         .access_policy
         .grants(&peer.fingerprint)
         .map_err(|_| StatusCode::FORBIDDEN)?;
+    let accept_sync = node.sync_settings.read().await.accept_sync;
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
@@ -553,7 +593,11 @@ pub(super) async fn list_libraries(
                         library_id,
                         alias: library.alias.clone(),
                         connection: grants.connection_level(library_id),
-                        sync: grants.sync_level(library_id),
+                        sync: if accept_sync {
+                            grants.sync_level(library_id)
+                        } else {
+                            SyncLevel::None
+                        },
                     })
             })
             .collect(),
@@ -652,6 +696,14 @@ pub(crate) async fn add_remote_library(
     let library_id = Uuid::parse_str(library_id).map_err(|error| {
         ExpectedRequestError::invalid_input(format!("Invalid library id: {error}"))
     })?;
+    // A replica holds the owner's database, so it needs at least pull access.
+    // A record without it could never open or synchronize.
+    if matches!(access_level, DeviceSyncLevel::None) {
+        return Err(ExpectedRequestError::LibraryRegistrationFailed {
+            kind: RegisterLibraryFailureKind::SyncNotShared,
+        }
+        .into());
+    }
     let descriptor =
         create_replica(config_dir, &mut registry, library_id, alias, fingerprint).await?;
     LibraryRegistry::set_access_level(

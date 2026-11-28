@@ -1,7 +1,9 @@
 import '../../utils/api/request_failure.dart';
 import '../../utils/l10n.dart';
 import '../../utils/logger.dart';
+import '../../utils/dialogs/information/error.dart';
 import 'dart:async';
+import 'dart:math';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/scheduler.dart';
@@ -18,6 +20,7 @@ import '../../widgets/track_list/large_screen_track_list.dart';
 import '../../widgets/track_list/small_screen_track_list.dart';
 import '../../widgets/track_list/utils/internal_media_file.dart';
 import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
+import '../../widgets/start_screen/stacked_layout.dart';
 import '../../providers/responsive_providers.dart';
 
 /// Loads one page of a mix query. The production loader is [queryMixTracks].
@@ -27,21 +30,57 @@ typedef QueryTrackPageLoader = Future<List<InternalMediaFile>> Function(
   int pageSize,
 );
 
+/// Loads one page of a playlist's entries. The production loader is
+/// [fetchPlaylistOccurrences].
+typedef PlaylistPageLoader =
+    Future<PlaylistOccurrencePage> Function(
+      int playlistId,
+      PlaylistOccurrenceCursor? after,
+      int pageSize,
+    );
+
 class QueryTrackListView extends StatefulWidget {
   final QueryList queries;
   final StartScreenLayoutManager layoutManager;
   final PlaybackMode? mode;
 
+  /// Fires when the library's content changes. Tests pass their own stream;
+  /// it defaults to [LibraryContentChanged.rustSignalStream].
+  final Stream<void>? contentChanged;
+
   /// Replaces how pages of a non-playlist query are loaded. Tests use it to
   /// drive the list without the native hub.
   final QueryTrackPageLoader loadMixPage;
+
+  /// Replaces how pages of a playlist are loaded. Tests use it to drive the
+  /// list without the native hub.
+  final PlaylistPageLoader loadPlaylistPage;
+
+  /// The layout to draw the tracks in instead of the one the window size
+  /// picks, for a page that decides on its own.
+  final DeviceType? layout;
+
+  /// Set when the list is the child of a [StartGroupStackedLayout], which
+  /// already pads its child. The large list then adds no padding above or to
+  /// the left of its first column.
+  final bool underTitle;
+
+  /// Drawn as the first item of the small and the band lists, scrolling away
+  /// with the tracks. It stays while the tracks load, and when they fail to,
+  /// with the failure after it. The large list has no header.
+  final Widget? header;
 
   const QueryTrackListView({
     super.key,
     required this.layoutManager,
     required this.queries,
     required this.mode,
+    this.contentChanged,
     this.loadMixPage = queryMixTracks,
+    this.loadPlaylistPage = fetchPlaylistOccurrences,
+    this.layout,
+    this.underTitle = false,
+    this.header,
   });
 
   @override
@@ -50,6 +89,10 @@ class QueryTrackListView extends StatefulWidget {
 
 class QueryTrackListViewState extends State<QueryTrackListView> {
   static const _pageSize = 20;
+
+  // How many tracks beyond one the list builds are loaded ahead of it, so a
+  // track has arrived before its place scrolls into view.
+  static const _loadAhead = 3 * _pageSize;
 
   int _totalCount = 0;
   final Map<int, InternalMediaFile> _loadedItems = {};
@@ -60,6 +103,14 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
   final Set<int> _failedPages = {};
   final Map<int, PlaylistOccurrenceCursor?> _playlistCursors = {0: null};
   bool _isInitialized = false;
+  bool _reloading = false;
+  // Content changes that come while a reload runs make one more reload after
+  // it, not one each.
+  bool _reloadRunning = false;
+  bool _reloadPending = false;
+  // Whether this list's failure dialog is open, so that refreshes failing
+  // while it is open add no second one.
+  bool _showingFailure = false;
   // A failure the hub reported, or a request that got no answer in time.
   Object? _failure;
   bool _reachedEnd = false;
@@ -69,21 +120,32 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
   @override
   void initState() {
     super.initState();
-    _contentSubscription = LibraryContentChanged.rustSignalStream.listen((_) {
-      _generation++;
-      _loadedItems.clear();
-      _playlistCursors
-        ..clear()
-        ..[0] = null;
-      _loadingIndices.clear();
+    final changes =
+        widget.contentChanged ??
+        LibraryContentChanged.rustSignalStream.map<void>((_) {});
+    _contentSubscription = changes.listen((_) {
+      // Failed pages may load now that the library changed.
       _failedPages.clear();
-      _reachedEnd = false;
-      _totalCount = 0;
-      setState(() {
-        _isInitialized = false;
-        _failure = null;
-      });
-      _initializeData();
+      _requestReload();
+    });
+    _initializeData();
+  }
+
+  // Starts the listing over from an empty page, for the page's own refresh.
+  void _restartListing() {
+    _generation++;
+    _reloading = false;
+    _loadedItems.clear();
+    _playlistCursors
+      ..clear()
+      ..[0] = null;
+    _loadingIndices.clear();
+    _failedPages.clear();
+    _reachedEnd = false;
+    _totalCount = 0;
+    setState(() {
+      _isInitialized = false;
+      _failure = null;
     });
     _initializeData();
   }
@@ -93,6 +155,7 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.queries == widget.queries) return;
     _generation++;
+    _reloading = false;
     _loadedItems.clear();
     _loadingIndices.clear();
     _failedPages.clear();
@@ -106,24 +169,138 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     _initializeData();
   }
 
-  Future<List<InternalMediaFile>> _fetchPage(int cursor) async {
+  // Playlist pages follow the cursors in [cursors], the list's own unless a
+  // reload builds a new chain.
+  Future<List<InternalMediaFile>> _fetchPage(
+    int cursor, [
+    Map<int, PlaylistOccurrenceCursor?>? cursors,
+  ]) async {
     final playlistId = getPlaylistIdFromQueryList(widget.queries);
     if (playlistId == null) {
       return widget.loadMixPage(widget.queries, cursor, _pageSize);
     }
-    if (!_playlistCursors.containsKey(cursor)) {
+    final chain = cursors ?? _playlistCursors;
+    if (!chain.containsKey(cursor)) {
       throw StateError('The preceding playlist page has not loaded');
     }
     final generation = _generation;
-    final page = await fetchPlaylistOccurrences(
+    final page = await widget.loadPlaylistPage(
       playlistId,
-      _playlistCursors[cursor],
+      chain[cursor],
       _pageSize,
     );
     if (mounted && generation == _generation && page.next != null) {
-      _playlistCursors[cursor + page.items.length] = page.next;
+      chain[cursor + page.items.length] = page.next;
     }
     return page.items;
+  }
+
+  // Reloads now, or once more after the reload in flight, however many changes
+  // arrive meanwhile.
+  void _requestReload() {
+    if (_reloadRunning) {
+      _reloadPending = true;
+      return;
+    }
+    unawaited(_runReload());
+  }
+
+  Future<void> _runReload() async {
+    _reloadRunning = true;
+    try {
+      await _reloadInPlace();
+    } finally {
+      _reloadRunning = false;
+    }
+    if (_reloadPending && mounted) {
+      _reloadPending = false;
+      unawaited(_runReload());
+    }
+  }
+
+  // Keeps the old list on screen until the fresh pages have all arrived, so a
+  // scrolled list does not jump back to the start. If a page fails, the old
+  // list and its cursors stay as they were.
+  Future<void> _reloadInPlace() async {
+    _generation++;
+    final generation = _generation;
+    _reloading = true;
+    final furthest = _loadedItems.keys.fold<int>(-1, (a, b) => a > b ? a : b);
+    // Playlist pages are chained by cursors, so they must be fetched in order,
+    // into a new chain that replaces the old one once all have arrived.
+    final cursors = <int, PlaylistOccurrenceCursor?>{0: null};
+    final fresh = <int, InternalMediaFile>{};
+    var reachedEnd = false;
+    var totalCount = 0;
+    try {
+      var cursor = 0;
+      while (true) {
+        final newItems = await _fetchPage(cursor, cursors);
+        if (!mounted || generation != _generation) return;
+        for (var i = 0; i < newItems.length; i++) {
+          fresh[cursor + i] = newItems[i];
+        }
+        final loadedCount = cursor + newItems.length;
+        if (newItems.length < _pageSize ||
+            (getPlaylistIdFromQueryList(widget.queries) != null &&
+                !cursors.containsKey(loadedCount))) {
+          reachedEnd = true;
+          totalCount = loadedCount;
+          break;
+        }
+        totalCount = loadedCount + _pageSize;
+        cursor = loadedCount;
+        if (cursor > furthest) break;
+      }
+    } catch (error) {
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        // The new generation dropped the pages that were loading.
+        _loadingIndices.clear();
+        _isInitialized = true;
+        _reloading = false;
+      });
+      _loadFailed(error);
+      return;
+    }
+    setState(() {
+      _loadedItems
+        ..clear()
+        ..addAll(fresh);
+      _playlistCursors
+        ..clear()
+        ..addAll(cursors);
+      _loadingIndices.clear();
+      _reachedEnd = reachedEnd;
+      _totalCount = totalCount;
+      _isInitialized = true;
+      _reloading = false;
+      _failure = null;
+    });
+    Timer(
+      Duration(milliseconds: gridAnimationDelay),
+      () => widget.layoutManager.playAnimations(),
+    );
+  }
+
+  // Decides what a failed load shows. Tracks already on the page stay and the
+  // failure shows in the error dialog, one at a time; with none, the page
+  // shows the failure. Only the list of the page shown opens the dialog: the
+  // lists of the pages stacked under it fail together with it, and the user
+  // needs the error once.
+  void _loadFailed(Object error) {
+    if (_loadedItems.isEmpty) {
+      if (_shownFailure(error)) setState(() => _failure = error);
+      return;
+    }
+    if (_showingFailure || ModalRoute.isCurrentOf(context) == false) return;
+    _showingFailure = true;
+    final s = S.of(context);
+    showErrorDialog(
+      context: context,
+      title: s.unknownError,
+      errorMessage: requestErrorText(s, error),
+    ).whenComplete(() => _showingFailure = false);
   }
 
   Future<void> _initializeData() async {
@@ -170,7 +347,7 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     } catch (error) {
       if (!mounted || generation != _generation) return;
       _loadingIndices.remove(cursor);
-      if (_shownFailure(error)) _failure = error;
+      _loadFailed(error);
     }
   }
 
@@ -214,6 +391,9 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
           }
         });
       });
+      // Nothing moves on the page while it waits, so the frame that applies
+      // what arrived is asked for.
+      SchedulerBinding.instance.ensureVisualUpdate();
 
       Timer(
         Duration(milliseconds: gridAnimationDelay),
@@ -222,20 +402,35 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
     } catch (error) {
       if (!mounted || generation != _generation) return;
 
+      // A later playlist page conflicts when the playlist changed after its first
+      // page was listed, as when another client edits a Subsonic playlist. The
+      // cursors no longer fit, so list the playlist again from its first page,
+      // which cannot conflict.
+      if (error is RequestFailure &&
+          error.kind == RequestErrorKind.conflict &&
+          getPlaylistIdFromQueryList(widget.queries) != null) {
+        SchedulerBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || generation != _generation) return;
+          _restartListing();
+        });
+        SchedulerBinding.instance.ensureVisualUpdate();
+        return;
+      }
+
       SchedulerBinding.instance.addPostFrameCallback((_) {
         if (!mounted || generation != _generation) return;
         setState(() {
           _loadingIndices.remove(cursor);
           _failedPages.add(cursor);
-          if (!_shownFailure(error)) return;
-          // Tracks already loaded stay on the page.
-          if (_loadedItems.isEmpty) {
-            _failure = error;
-          } else {
-            logger.w('Failed to load tracks from $cursor: $error');
-          }
         });
+        if (!_shownFailure(error)) return;
+        // Tracks already loaded stay on the page.
+        if (_loadedItems.isNotEmpty) {
+          logger.w('Failed to load tracks from $cursor: $error');
+        }
+        _loadFailed(error);
       });
+      SchedulerBinding.instance.ensureVisualUpdate();
     }
   }
 
@@ -245,6 +440,7 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
       error is RequestFailure || error is TimeoutException;
 
   void _checkAndLoadItem(int index) {
+    if (_reloading) return;
     if (_loadedItems.containsKey(index) ||
         (index >= _totalCount && _reachedEnd)) {
       return;
@@ -260,15 +456,20 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
 
   InternalMediaFile? _getItem(int index) {
     _checkAndLoadItem(index);
+    // Pages load one after another, so the one asked for ahead is at most the
+    // first that has not loaded, the last the count reaches.
+    final ahead = min(index + _loadAhead, _totalCount - 1);
+    if (ahead > index) _checkAndLoadItem(ahead);
     return _loadedItems[index];
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_failure != null) {
-      return Center(child: Text(requestErrorText(S.of(context), _failure!)));
-    }
-    if (!_isInitialized) {
+    final failure = _failure == null
+        ? null
+        : Center(child: Text(requestErrorText(S.of(context), _failure!)));
+    if (failure != null && widget.header == null) return failure;
+    if (!_isInitialized && widget.header == null) {
       return const Center(child: ProgressRing());
     }
 
@@ -280,7 +481,23 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
         DeviceType.zune,
         DeviceType.tv,
       ],
-      builder: (context, activeBreakpoint) {
+      builder: (context, detected) {
+        final activeBreakpoint = widget.layout ?? detected;
+        // The failure follows the header where the tracks would be, along the
+        // list. The header is in the flex from the start, so that it keeps
+        // its state when the failure comes.
+        final header = widget.header == null
+            ? null
+            : Flex(
+                direction:
+                    activeBreakpoint == DeviceType.band ||
+                        activeBreakpoint == DeviceType.belt
+                    ? Axis.horizontal
+                    : Axis.vertical,
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [widget.header!, ?failure],
+              );
         if (activeBreakpoint == DeviceType.belt) {
           return BeltContainer(
             child: BandScreenTrackList(
@@ -288,6 +505,8 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
               getItem: _getItem,
               queries: widget.queries,
               mode: widget.mode,
+              reloadData: _restartListing,
+              header: header,
             ),
           );
         }
@@ -299,6 +518,8 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
             getItem: _getItem,
             queries: widget.queries,
             mode: widget.mode,
+            reloadData: _restartListing,
+            header: header,
           );
         }
 
@@ -308,14 +529,19 @@ class QueryTrackListViewState extends State<QueryTrackListView> {
             getItem: _getItem,
             queries: widget.queries,
             mode: widget.mode,
+            reloadData: _restartListing,
+            header: header,
           );
         }
 
+        if (failure != null) return failure;
         return LargeScreenTrackList(
           totalCount: _totalCount,
           getItem: _getItem,
           queries: widget.queries,
           mode: widget.mode,
+          reloadData: _restartListing,
+          underTitle: widget.underTitle,
         );
       },
     );

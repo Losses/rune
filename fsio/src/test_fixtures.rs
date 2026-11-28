@@ -9,6 +9,9 @@ use std::{
     },
 };
 
+#[cfg(any(windows, all(unix, not(target_vendor = "apple"))))]
+use std::ffi::OsString;
+use std::io;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -20,14 +23,14 @@ use tokio::{
 /// `suffix`. Apple file systems store only UTF-8 names.
 #[allow(dead_code)]
 #[cfg(any(windows, all(unix, not(target_vendor = "apple"))))]
-pub fn non_unicode_name(prefix: &str, suffix: &str) -> std::ffi::OsString {
+pub fn non_unicode_name(prefix: &str, suffix: &str) -> OsString {
     #[cfg(unix)]
     let name = {
         use std::os::unix::ffi::OsStringExt;
         let mut bytes = prefix.as_bytes().to_vec();
         bytes.push(0xff);
         bytes.extend_from_slice(suffix.as_bytes());
-        std::ffi::OsString::from_vec(bytes)
+        OsString::from_vec(bytes)
     };
     #[cfg(windows)]
     let name = {
@@ -37,7 +40,7 @@ pub fn non_unicode_name(prefix: &str, suffix: &str) -> std::ffi::OsString {
             .chain([0xd800])
             .chain(suffix.encode_utf16())
             .collect();
-        std::ffi::OsString::from_wide(&wide)
+        OsString::from_wide(&wide)
     };
     name
 }
@@ -53,26 +56,45 @@ pub enum S3ObjectMetadata {
 }
 
 impl S3ObjectMetadata {
-    fn headers(self, bytes: &[u8]) -> String {
+    fn headers(self, etag: &str) -> String {
         match self {
-            Self::Full => format!(
-                "Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\nETag: {}\r\n",
-                fixture_etag(bytes)
-            ),
+            Self::Full => {
+                format!("Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\nETag: {etag}\r\n")
+            }
             Self::Hidden => String::new(),
         }
     }
 
-    fn list_properties(self, bytes: &[u8]) -> String {
+    fn list_properties(self, etag: &str) -> String {
         match self {
-            Self::Full => format!(
-                "<LastModified>2025-01-01T00:00:00Z</LastModified><ETag>{}</ETag>",
-                fixture_etag(bytes)
-            ),
+            Self::Full => {
+                format!("<LastModified>2025-01-01T00:00:00Z</LastModified><ETag>{etag}</ETag>")
+            }
             // Listings must carry a modification time for clients to parse.
             Self::Hidden => "<LastModified>2025-01-01T00:00:00Z</LastModified>".to_owned(),
         }
     }
+}
+
+struct FixtureFile {
+    bytes: Vec<u8>,
+    etag: String,
+}
+
+impl FixtureFile {
+    fn new(bytes: Vec<u8>) -> Arc<Self> {
+        let etag = format!("\"{}\"", blake3::hash(&bytes).to_hex());
+        Arc::new(Self { bytes, etag })
+    }
+}
+
+type FixtureFiles = Arc<Mutex<HashMap<String, Arc<FixtureFile>>>>;
+
+fn fixture_files(files: Vec<(String, Vec<u8>)>) -> FixtureFiles {
+    let entries = files
+        .into_iter()
+        .map(|(name, bytes)| (name, FixtureFile::new(bytes)));
+    Arc::new(Mutex::new(entries.collect()))
 }
 
 type ReadRanges = Arc<Mutex<Vec<Option<(usize, usize)>>>>;
@@ -82,27 +104,29 @@ pub struct WebDavFixture {
     pub endpoint: String,
     writes: Arc<Mutex<Vec<String>>>,
     ranges: ReadRanges,
-    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    files: FixtureFiles,
     #[allow(dead_code)]
     reject_reads: Arc<AtomicBool>,
     #[allow(dead_code)]
     reject_writes: Arc<AtomicBool>,
     #[allow(dead_code)]
     not_modified_for_every_tag: Arc<AtomicBool>,
+    omit_put_etag: Arc<AtomicBool>,
     task: Arc<JoinHandle<()>>,
 }
 
 impl WebDavFixture {
-    pub async fn start(files: Vec<(String, Vec<u8>)>) -> std::io::Result<Self> {
+    pub async fn start(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let files = Arc::new(Mutex::new(files.into_iter().collect::<HashMap<_, _>>()));
+        let files = fixture_files(files);
         let directories = Arc::new(Mutex::new(BTreeSet::new()));
         let writes = Arc::new(Mutex::new(Vec::new()));
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let reject_reads = Arc::new(AtomicBool::new(false));
         let reject_writes = Arc::new(AtomicBool::new(false));
         let not_modified_for_every_tag = Arc::new(AtomicBool::new(false));
+        let omit_put_etag = Arc::new(AtomicBool::new(false));
         let server_state = WebDavServerState {
             files: files.clone(),
             directories: directories.clone(),
@@ -111,6 +135,7 @@ impl WebDavFixture {
             reject_reads: reject_reads.clone(),
             reject_writes: reject_writes.clone(),
             not_modified_for_every_tag: not_modified_for_every_tag.clone(),
+            omit_put_etag: omit_put_etag.clone(),
         };
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -137,6 +162,7 @@ impl WebDavFixture {
             reject_reads,
             reject_writes,
             not_modified_for_every_tag,
+            omit_put_etag,
             task: Arc::new(task),
         })
     }
@@ -158,14 +184,15 @@ impl WebDavFixture {
 
     #[allow(dead_code)]
     pub fn set_file(&self, name: &str, bytes: Vec<u8>) {
+        let file = FixtureFile::new(bytes);
         self.files
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(name.to_owned(), bytes);
+            .insert(name.to_owned(), file);
     }
 
     #[allow(dead_code)]
-    pub async fn start_read_only(files: Vec<(String, Vec<u8>)>) -> std::io::Result<Self> {
+    pub async fn start_read_only(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
         let fixture = Self::start(files).await?;
         fixture.reject_writes.store(true, Ordering::SeqCst);
         Ok(fixture)
@@ -187,6 +214,13 @@ impl WebDavFixture {
     pub fn answer_not_modified_for_every_tag(&self) {
         self.not_modified_for_every_tag
             .store(true, Ordering::SeqCst);
+    }
+
+    /// From now on answers PUT without an ETag, as Apache httpd with mod_dav does; its GET,
+    /// HEAD and PROPFIND responses still carry one.
+    #[allow(dead_code)]
+    pub fn omit_etag_in_put_responses(&self) {
+        self.omit_put_etag.store(true, Ordering::SeqCst);
     }
 }
 
@@ -210,48 +244,46 @@ pub struct S3Fixture {
     #[allow(dead_code)]
     versioned: Arc<AtomicBool>,
     #[allow(dead_code)]
-    versions: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
+    versions: Arc<Mutex<HashMap<String, Vec<Arc<FixtureFile>>>>>,
     #[allow(dead_code)]
     reject_writes: Arc<AtomicBool>,
     ranges: ReadRanges,
-    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    files: FixtureFiles,
     task: Arc<JoinHandle<()>>,
 }
 
 #[derive(Clone)]
 struct S3ServerState {
-    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    files: FixtureFiles,
     writes: Arc<Mutex<Vec<String>>>,
     conflict_next_put: Arc<AtomicBool>,
     conflict_next_conditional_put: Arc<AtomicBool>,
     versioned: Arc<AtomicBool>,
-    versions: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
+    versions: Arc<Mutex<HashMap<String, Vec<Arc<FixtureFile>>>>>,
     reject_writes: Arc<AtomicBool>,
     ranges: ReadRanges,
     object_metadata: S3ObjectMetadata,
 }
 
 impl S3Fixture {
-    pub async fn start(files: Vec<(String, Vec<u8>)>) -> std::io::Result<Self> {
+    pub async fn start(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
         Self::start_with_metadata(files, S3ObjectMetadata::Full).await
     }
 
     /// Starts a server that reports neither an ETag nor a modification time,
     /// so clients have no change signal for its objects.
     #[allow(dead_code)]
-    pub async fn start_without_object_metadata(
-        files: Vec<(String, Vec<u8>)>,
-    ) -> std::io::Result<Self> {
+    pub async fn start_without_object_metadata(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
         Self::start_with_metadata(files, S3ObjectMetadata::Hidden).await
     }
 
     async fn start_with_metadata(
         files: Vec<(String, Vec<u8>)>,
         object_metadata: S3ObjectMetadata,
-    ) -> std::io::Result<Self> {
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let files = Arc::new(Mutex::new(files.into_iter().collect::<HashMap<_, _>>()));
+        let files = fixture_files(files);
         let writes = Arc::new(Mutex::new(Vec::new()));
         let conflict_next_put = Arc::new(AtomicBool::new(false));
         let conflict_next_conditional_put = Arc::new(AtomicBool::new(false));
@@ -339,7 +371,7 @@ impl S3Fixture {
     }
 
     #[allow(dead_code)]
-    pub async fn start_read_only(files: Vec<(String, Vec<u8>)>) -> std::io::Result<Self> {
+    pub async fn start_read_only(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
         let fixture = Self::start(files).await?;
         fixture.reject_writes.store(true, Ordering::SeqCst);
         Ok(fixture)
@@ -363,10 +395,11 @@ impl S3Fixture {
 
     #[allow(dead_code)]
     pub fn set_file(&self, name: &str, bytes: Vec<u8>) {
+        let file = FixtureFile::new(bytes);
         self.files
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(name.to_owned(), bytes);
+            .insert(name.to_owned(), file);
     }
 }
 
@@ -431,9 +464,9 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                 .get("if-none-match")
                 .is_some_and(|value| value == "*")
                 && current.is_some()
-                || headers.get("if-match").is_some_and(|value| {
-                    current.map(|bytes| fixture_etag(bytes)) != Some(value.clone())
-                });
+                || headers
+                    .get("if-match")
+                    .is_some_and(|value| current.map(|file| &file.etag) != Some(value));
             if condition_failed {
                 (
                     412,
@@ -442,7 +475,7 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                     b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
                 )
             } else if method == "PUT" {
-                let tag = fixture_etag(&request_body);
+                let file = FixtureFile::new(request_body);
                 if versioned.load(Ordering::SeqCst) {
                     if let Some(previous) = current {
                         versions
@@ -456,12 +489,16 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                 files
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(name.to_owned(), request_body);
+                    .insert(name.to_owned(), file.clone());
                 (
                     200,
                     "application/xml",
-                    format!("ETag: {tag}\r\n"),
-                    format!("<PutObjectResult><ETag>{tag}</ETag></PutObjectResult>").into_bytes(),
+                    format!("ETag: {}\r\n", file.etag),
+                    format!(
+                        "<PutObjectResult><ETag>{}</ETag></PutObjectResult>",
+                        file.etag
+                    )
+                    .into_bytes(),
                 )
             } else {
                 if files
@@ -504,7 +541,7 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                 .unwrap_or(1000);
             let mut keys = files_snapshot
                 .iter()
-                .map(|(name, bytes)| (format!("library/{name}"), bytes))
+                .map(|(name, file)| (format!("library/{name}"), file))
                 .filter(|(key, _)| key.starts_with(prefix))
                 .collect::<Vec<_>>();
             keys.sort_by(|left, right| left.0.cmp(&right.0));
@@ -523,7 +560,7 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                 .unwrap_or_default();
             keys.truncate(max_keys);
             let mut content_count = 0;
-            for (key, bytes) in keys {
+            for (key, file) in keys {
                 let Some(remainder) = key.strip_prefix(prefix) else {
                     continue;
                 };
@@ -531,7 +568,7 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                     prefixes.insert(format!("{prefix}{directory}/"));
                 } else {
                     content_count += 1;
-                    contents.push_str(&format!("<Contents><Key>{key}</Key>{}<Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", object_metadata.list_properties(bytes), bytes.len()));
+                    contents.push_str(&format!("<Contents><Key>{key}</Key>{}<Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", object_metadata.list_properties(&file.etag), file.bytes.len()));
                 }
             }
             let key_count = content_count + prefixes.len();
@@ -547,26 +584,27 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
         } else {
             let name = path.rsplit("/library/").next().unwrap_or_default();
             match files_snapshot.get(name) {
-                Some(_bytes) if method == "HEAD" => (
+                Some(file) if method == "HEAD" => (
                     200,
                     "application/octet-stream",
-                    object_metadata.headers(_bytes),
+                    object_metadata.headers(&file.etag),
                     Vec::new(),
                 ),
-                Some(bytes)
+                Some(file)
                     if method == "GET"
                         && headers
                             .get("if-none-match")
-                            .is_some_and(|tag| tag == &fixture_etag(bytes)) =>
+                            .is_some_and(|tag| tag == &file.etag) =>
                 {
                     (
                         304,
                         "application/octet-stream",
-                        format!("ETag: {}\r\n", fixture_etag(bytes)),
+                        format!("ETag: {}\r\n", file.etag),
                         Vec::new(),
                     )
                 }
-                Some(bytes) if method == "GET" => {
+                Some(file) if method == "GET" => {
+                    let bytes = &file.bytes;
                     let range = headers
                         .get("range")
                         .and_then(|value| value.strip_prefix("bytes="));
@@ -593,7 +631,7 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .push(range_header);
-                    let mut extra = object_metadata.headers(bytes);
+                    let mut extra = object_metadata.headers(&file.etag);
                     if let Some((start, end)) = range_header {
                         extra.push_str(&format!(
                             "Content-Range: bytes {start}-{end}/{}\r\n",
@@ -622,7 +660,7 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
         let length = if method == "HEAD" {
             files_snapshot
                 .get(path.rsplit("/library/").next().unwrap_or_default())
-                .map_or(0, Vec::len)
+                .map_or(0, |file| file.bytes.len())
         } else {
             body.len()
         };
@@ -646,13 +684,14 @@ async fn serve_s3(stream: TcpStream, state: S3ServerState) {
 
 #[derive(Clone)]
 struct WebDavServerState {
-    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    files: FixtureFiles,
     directories: Arc<Mutex<BTreeSet<String>>>,
     writes: Arc<Mutex<Vec<String>>>,
     ranges: ReadRanges,
     reject_reads: Arc<AtomicBool>,
     reject_writes: Arc<AtomicBool>,
     not_modified_for_every_tag: Arc<AtomicBool>,
+    omit_put_etag: Arc<AtomicBool>,
 }
 
 async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
@@ -664,6 +703,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
         reject_reads,
         reject_writes,
         not_modified_for_every_tag,
+        omit_put_etag,
     } = state;
     let mut reader = BufReader::new(stream);
     loop {
@@ -730,18 +770,23 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
                 .get("if-none-match")
                 .is_some_and(|value| value == "*")
                 && current.is_some()
-                || headers.get("if-match").is_some_and(|value| {
-                    current.map(|bytes| fixture_etag(bytes)) != Some(value.clone())
-                });
+                || headers
+                    .get("if-match")
+                    .is_some_and(|value| current.map(|file| &file.etag) != Some(value));
             if condition_failed {
                 (412, "text/plain", String::new(), Vec::new())
             } else if method == "PUT" {
-                let tag = fixture_etag(&request_body);
+                let file = FixtureFile::new(request_body);
                 files
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(name.to_owned(), request_body);
-                (201, "text/plain", format!("ETag: {tag}\r\n"), Vec::new())
+                    .insert(name.to_owned(), file.clone());
+                let extra = if omit_put_etag.load(Ordering::SeqCst) {
+                    String::new()
+                } else {
+                    format!("ETag: {}\r\n", file.etag)
+                };
+                (201, "text/plain", extra, Vec::new())
             } else if files
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -761,18 +806,8 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
             } else {
                 format!("{directory}/")
             };
-            let entries = if files_snapshot.contains_key(directory) {
-                files_snapshot
-                    .get(directory)
-                    .map(|bytes| {
-                        vec![dav_entry(
-                            &path,
-                            false,
-                            bytes.len(),
-                            Some(fixture_etag(bytes)),
-                        )]
-                    })
-                    .unwrap_or_default()
+            let entries = if let Some(file) = files_snapshot.get(directory) {
+                vec![dav_entry(&path, false, file.bytes.len(), Some(&file.etag))]
             } else {
                 let has_children = files_snapshot
                     .keys()
@@ -787,7 +822,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
                     Vec::new()
                 };
                 let mut directories = BTreeSet::new();
-                for (name, bytes) in files_snapshot.iter() {
+                for (name, file) in files_snapshot.iter() {
                     let Some(remainder) = name.strip_prefix(&prefix) else {
                         continue;
                     };
@@ -797,8 +832,8 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
                         entries.push(dav_entry(
                             &format!("/dav/library/{prefix}{remainder}"),
                             false,
-                            bytes.len(),
-                            Some(fixture_etag(bytes)),
+                            file.bytes.len(),
+                            Some(&file.etag),
                         ));
                     }
                 }
@@ -815,27 +850,27 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
         } else if method == "GET" || method == "HEAD" {
             let name = path.trim_start_matches("/dav/library/");
             match files_snapshot.get(name) {
-                Some(_bytes) if method == "HEAD" => (
+                Some(file) if method == "HEAD" => (
                     200,
                     "application/octet-stream",
-                    format!("ETag: {}\r\n", fixture_etag(_bytes)),
+                    format!("ETag: {}\r\n", file.etag),
                     Vec::new(),
                 ),
-                Some(bytes)
+                Some(file)
                     if method == "GET"
                         && headers.get("if-none-match").is_some_and(|tag| {
-                            tag == &fixture_etag(bytes)
-                                || not_modified_for_every_tag.load(Ordering::SeqCst)
+                            tag == &file.etag || not_modified_for_every_tag.load(Ordering::SeqCst)
                         }) =>
                 {
                     (
                         304,
                         "application/octet-stream",
-                        format!("ETag: {}\r\n", fixture_etag(bytes)),
+                        format!("ETag: {}\r\n", file.etag),
                         Vec::new(),
                     )
                 }
-                Some(bytes) => {
+                Some(file) => {
+                    let bytes = &file.bytes;
                     let range = headers
                         .get("range")
                         .and_then(|value| value.strip_prefix("bytes="));
@@ -862,7 +897,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .push(bounds);
-                    let mut extra = format!("ETag: {}\r\n", fixture_etag(bytes));
+                    let mut extra = format!("ETag: {}\r\n", file.etag);
                     if let Some((start, end)) = bounds {
                         extra.push_str(&format!(
                             "Content-Range: bytes {start}-{end}/{}\r\n",
@@ -897,7 +932,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
         let length = if method == "HEAD" {
             files_snapshot
                 .get(path.trim_start_matches("/dav/library/"))
-                .map_or(0, Vec::len)
+                .map_or(0, |file| file.bytes.len())
         } else {
             body.len()
         };
@@ -921,7 +956,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
 
 async fn read_request(
     reader: &mut BufReader<TcpStream>,
-) -> std::io::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
+) -> io::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
     let mut line = String::new();
     if reader.read_line(&mut line).await? == 0 {
         return Ok(None);
@@ -963,7 +998,7 @@ async fn read_request(
     Ok(Some((method, path, headers, body)))
 }
 
-async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<u8>> {
+async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
     let mut buffer = [0; 8192];
     let mut body = Vec::new();
     loop {
@@ -1005,11 +1040,7 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> std::io::Result
     }
 }
 
-async fn write_response(
-    stream: &mut TcpStream,
-    headers: &[u8],
-    body: &[u8],
-) -> std::io::Result<()> {
+async fn write_response(stream: &mut TcpStream, headers: &[u8], body: &[u8]) -> io::Result<()> {
     stream.write_all(headers).await?;
     stream.write_all(body).await?;
     stream.flush().await?;
@@ -1024,11 +1055,7 @@ fn request_wants_close(headers: &HashMap<String, String>) -> bool {
     })
 }
 
-fn fixture_etag(bytes: &[u8]) -> String {
-    format!("\"{}\"", blake3::hash(bytes).to_hex())
-}
-
-fn dav_entry(path: &str, directory: bool, size: usize, etag: Option<String>) -> String {
+fn dav_entry(path: &str, directory: bool, size: usize, etag: Option<&str>) -> String {
     let resource = if directory { "<D:collection/>" } else { "" };
     let etag = etag.map_or_else(String::new, |tag| format!("<D:getetag>{tag}</D:getetag>"));
     format!(

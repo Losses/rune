@@ -4,13 +4,15 @@ use thiserror::Error as ThisError;
 
 use crate::access_policy::Denial;
 use crate::messages::{
-    CastLibraryState, LibraryOpenErrorKind, LibraryTaskKind, OpenLibraryFailureKind,
-    ProtocolUpdateSide, RegisterLibraryFailureKind, RemoveLibraryRecordFailureKind,
-    RequestErrorKind, RequestFailureCause, ScrobbleAuthenticationFailure,
+    CastLibraryState, FileDialogFailure, LibraryOpenErrorKind, LibraryTaskKind,
+    OpenLibraryFailureKind, ProtocolUpdateSide, RegisterLibraryFailureKind,
+    RemoveLibraryRecordFailureKind, RequestErrorKind, RequestFailureCause,
+    ScrobbleAuthenticationFailure,
 };
 use crate::rpc::UnsupportedReason;
 use discovery::protocol_version::ProtocolVersion;
 use playback::player::PlayerCommandError;
+use std::fmt;
 
 /// Expected failures at the request boundary.
 #[derive(Debug, ThisError)]
@@ -21,8 +23,8 @@ pub enum ExpectedRequestError {
     Reconnecting { alias: String },
     #[error("{what} unavailable")]
     Unavailable { what: &'static str },
-    #[error("Subsonic account is not authorized for this request")]
-    SubsonicNotAuthorized,
+    #[error("The streaming service of library {record_id} needs a new sign-in")]
+    ServiceSignInRequired { record_id: String },
     #[error("{request} is unsupported by this target: {reason}")]
     Unsupported {
         request: &'static str,
@@ -34,8 +36,6 @@ pub enum ExpectedRequestError {
     PublicKeyMismatch,
     #[error("A device with this fingerprint is already registered")]
     RegistrationConflict,
-    #[error("Device announcements are already running")]
-    BroadcastAlreadyRunning { indefinite: bool },
     #[error(
         "protocol versions are incompatible: this device {local_version}, peer {peer_version:?}"
     )]
@@ -55,6 +55,8 @@ pub enum ExpectedRequestError {
     UnexpectedResponse { expected: String, actual: String },
     #[error("Queue changed: expected revision {expected}, current revision {current}")]
     StaleQueueRevision { expected: u64, current: u64 },
+    #[error("The playlist changed since it was listed")]
+    PlaylistChanged,
     #[error("Cannot start a library task while {task} is running")]
     LibraryTaskAlreadyRunning { task: LibraryTaskKind },
     #[error("Handoff was superseded by a newer request")]
@@ -92,6 +94,8 @@ pub enum ExpectedRequestError {
     ScrobbleAuthentication {
         failure: ScrobbleAuthenticationFailure,
     },
+    #[error("File dialog request failed: {failure:?}")]
+    FileDialog { failure: FileDialogFailure },
 }
 
 impl ExpectedRequestError {
@@ -123,8 +127,8 @@ pub struct FailedCall {
     pub call_id: u64,
 }
 
-impl std::fmt::Display for FailedCall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FailedCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "call {}", self.call_id)
     }
 }
@@ -142,6 +146,7 @@ fn registration_failure_kind(kind: RegisterLibraryFailureKind) -> RequestErrorKi
         Kind::Untrusted
         | Kind::RemoteUntrusted
         | Kind::RemoteNotAuthorized
+        | Kind::SyncNotShared
         | Kind::SubsonicWrongCredentials
         | Kind::SubsonicRoleMissing
         | Kind::OpenDalAuthenticationRejected
@@ -164,9 +169,12 @@ fn open_failure_kind(kind: OpenLibraryFailureKind) -> RequestErrorKind {
         Kind::RecordNotFound | Kind::MediaFolderMissing => RequestErrorKind::NotFound,
         Kind::RemoteUntrusted | Kind::RemoteNotAuthorized => RequestErrorKind::PermissionDenied,
         Kind::ProtocolIncompatible => RequestErrorKind::PeerNeedsUpdate,
-        Kind::RemoteUnreachable | Kind::RemoteProtocol | Kind::NotSupportedYet | Kind::Storage => {
-            RequestErrorKind::Unavailable
-        }
+        Kind::RemoteUnreachable
+        | Kind::DocumentFolderUnavailable
+        | Kind::RemoteProtocol
+        | Kind::NotSupportedYet
+        | Kind::NewerVersion
+        | Kind::Storage => RequestErrorKind::Unavailable,
     }
 }
 
@@ -191,17 +199,17 @@ pub fn classify(error: &Error) -> RequestErrorKind {
                 ExpectedRequestError::Unavailable { .. }
                 | ExpectedRequestError::Reconnecting { .. }
                 | ExpectedRequestError::Unsupported { .. } => RequestErrorKind::Unavailable,
-                ExpectedRequestError::SubsonicNotAuthorized => RequestErrorKind::PermissionDenied,
+                ExpectedRequestError::ServiceSignInRequired { .. } => {
+                    RequestErrorKind::PermissionDenied
+                }
                 ExpectedRequestError::CertificateMismatch => RequestErrorKind::InvalidInput,
                 ExpectedRequestError::PublicKeyMismatch => RequestErrorKind::InvalidInput,
-                ExpectedRequestError::RegistrationConflict
-                | ExpectedRequestError::BroadcastAlreadyRunning { .. } => {
-                    RequestErrorKind::Conflict
-                }
+                ExpectedRequestError::RegistrationConflict => RequestErrorKind::Conflict,
                 ExpectedRequestError::PeerNeedsUpdate { .. } => RequestErrorKind::PeerNeedsUpdate,
                 ExpectedRequestError::Remote { kind, .. } => *kind,
                 ExpectedRequestError::UnexpectedResponse { .. } => RequestErrorKind::Internal,
-                ExpectedRequestError::StaleQueueRevision { .. } => RequestErrorKind::Conflict,
+                ExpectedRequestError::StaleQueueRevision { .. }
+                | ExpectedRequestError::PlaylistChanged => RequestErrorKind::Conflict,
                 ExpectedRequestError::LibraryTaskAlreadyRunning { .. } => {
                     RequestErrorKind::Conflict
                 }
@@ -249,6 +257,15 @@ pub fn classify(error: &Error) -> RequestErrorKind {
                     }
                     ScrobbleAuthenticationFailure::Other { .. } => RequestErrorKind::Internal,
                 },
+                ExpectedRequestError::FileDialog { failure } => match failure {
+                    FileDialogFailure::NotFound => RequestErrorKind::NotFound,
+                    FileDialogFailure::NotAFolder | FileDialogFailure::InvalidName => {
+                        RequestErrorKind::InvalidInput
+                    }
+                    FileDialogFailure::PermissionDenied => RequestErrorKind::PermissionDenied,
+                    FileDialogFailure::Unavailable => RequestErrorKind::Unavailable,
+                    FileDialogFailure::AlreadyExists => RequestErrorKind::Conflict,
+                },
             };
         }
     }
@@ -284,9 +301,6 @@ pub fn request_failure_cause(error: &Error) -> Option<RequestFailureCause> {
                 ExpectedRequestError::PublicKeyMismatch => {
                     return Some(RequestFailureCause::PublicKeyMismatch);
                 }
-                ExpectedRequestError::BroadcastAlreadyRunning { indefinite: true } => {
-                    return Some(RequestFailureCause::IndefiniteBroadcastAlreadyRunning);
-                }
                 ExpectedRequestError::RegistrationConflict => {
                     return Some(RequestFailureCause::RegistrationConflict);
                 }
@@ -303,8 +317,10 @@ pub fn request_failure_cause(error: &Error) -> Option<RequestFailureCause> {
                         peer_version: peer_version.map(|version| version.to_string()),
                     });
                 }
-                ExpectedRequestError::SubsonicNotAuthorized => {
-                    return Some(RequestFailureCause::SubsonicNotAuthorized);
+                ExpectedRequestError::ServiceSignInRequired { record_id } => {
+                    return Some(RequestFailureCause::ServiceSignInRequired {
+                        record_id: record_id.clone(),
+                    });
                 }
                 ExpectedRequestError::LicenseInvalid => {
                     return Some(RequestFailureCause::LicenseInvalid);
@@ -326,6 +342,15 @@ pub fn request_failure_cause(error: &Error) -> Option<RequestFailureCause> {
                         failure: failure.clone(),
                     });
                 }
+                ExpectedRequestError::FileDialog { failure } => {
+                    return Some(RequestFailureCause::FileDialogFailed { failure: *failure });
+                }
+                ExpectedRequestError::Unsupported {
+                    reason: UnsupportedReason::NotImplemented,
+                    ..
+                } => {
+                    return Some(RequestFailureCause::Unsupported);
+                }
                 _ => {}
             }
         }
@@ -342,6 +367,7 @@ mod tests {
     use crate::messages::{
         CastLibraryState, LibraryTaskKind, RequestErrorKind, RequestFailureCause,
     };
+    use crate::rpc::UnsupportedReason;
     use sea_orm::{
         ConnectionTrait, SqlxSqliteConnector,
         sqlx::{SqlitePool, sqlite::SqliteConnectOptions},
@@ -417,6 +443,50 @@ mod tests {
             })
         );
         assert!(format!("{error:#}").contains("scan is running"));
+    }
+
+    #[test]
+    fn service_sign_in_required_is_a_typed_permission_failure_after_context() {
+        let error = Error::new(ExpectedRequestError::ServiceSignInRequired {
+            record_id: "record-a".into(),
+        })
+        .context("FetchMediaFilesRequest");
+        assert_eq!(classify(&error), RequestErrorKind::PermissionDenied);
+        assert_eq!(
+            request_failure_cause(&error),
+            Some(RequestFailureCause::ServiceSignInRequired {
+                record_id: "record-a".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_request_not_implemented_says_so() {
+        let unsupported = |reason| {
+            Error::new(ExpectedRequestError::Unsupported {
+                request: "GetLyricByTrackIdRequest",
+                reason,
+            })
+            .context("lyrics of a streaming item")
+        };
+        let error = unsupported(UnsupportedReason::NotImplemented);
+        assert_eq!(classify(&error), RequestErrorKind::Unavailable);
+        assert_eq!(
+            request_failure_cause(&error),
+            Some(RequestFailureCause::Unsupported)
+        );
+        // Whatever else keeps the request from running may change: it says nothing more.
+        for reason in [
+            UnsupportedReason::OwnerOnly,
+            UnsupportedReason::PeerTooOld,
+            UnsupportedReason::AccountRoleMissing,
+        ] {
+            assert_eq!(
+                request_failure_cause(&unsupported(reason)),
+                None,
+                "{reason:?}"
+            );
+        }
     }
 
     #[test]

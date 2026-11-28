@@ -25,6 +25,8 @@ use log::{info, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::rhythm::Rhythm;
+use bincode::config;
+use bincode::serde as bincode_serde;
 
 /// The streams, in the order of [`ChartState::events`]; a lead of `i + 1` is stream `i`.
 const STREAMS: [&str; 5] = ["low", "mid", "high", "harmonic", "phrase"];
@@ -198,14 +200,24 @@ pub struct ChartState {
 impl Chart {
     /// Encode a completed analysis for the renderer feed.
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard()).map_err(Into::into)
+        bincode_serde::encode_to_vec(self, config::standard()).map_err(Into::into)
     }
 
     /// Decode a chart supplied by the renderer feed.
     pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
         let (chart, consumed) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())?;
+            bincode_serde::decode_from_slice::<Self, _>(bytes, config::standard())?;
         anyhow::ensure!(consumed == bytes.len(), "chart has trailing bytes");
+        // A lead names none (0) or one of the streams, which `Chart::at` indexes with. A
+        // decoded chart may hold anything, so refuse what the lookup cannot use.
+        anyhow::ensure!(
+            chart.lead.iter().all(|lead| {
+                lead.stream.is_finite()
+                    && lead.stream.fract() == 0.0
+                    && (0.0..=STREAMS.len() as f64).contains(&lead.stream)
+            }),
+            "chart has an invalid lead stream"
+        );
         Ok(chart)
     }
 
@@ -603,7 +615,9 @@ impl SongClock {
 
 /// The chart of the file followed last, kept by a follower that goes for the next one: the
 /// visualizer stops (it is closed) and starts again on the same song, which is not analysed again.
-pub type KeptChart = Arc<Mutex<Option<(PathBuf, Arc<Chart>)>>>;
+/// The source is the local file it was made for, so the same path through another filesystem does
+/// not get it.
+pub type KeptChart = Arc<Mutex<Option<(ChartSource, Arc<Chart>)>>>;
 
 /// The chart of the file that plays, made off the render thread, and the song time.
 ///
@@ -651,11 +665,11 @@ impl ChartFollower {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
-                .filter(|(path, _)| {
-                    matches!(&self.source, ChartSource::LocalFile { path: current, .. } if current == path)
-                });
-            if let Some((path, chart)) = kept {
-                info!("The chart of {} was kept", path.display());
+                .filter(|(source, _)| self.source.same_item(source));
+            if let Some((_, chart)) = kept {
+                if let ChartSource::LocalFile { path, .. } = &self.source {
+                    info!("The chart of {} was kept", path.display());
+                }
                 self.chart = Some(chart);
                 self.arrivals += 1;
             } else if let ChartSource::LocalFile {
@@ -776,15 +790,18 @@ impl Drop for ChartFollower {
     fn drop(&mut self) {
         info!("The visualizer stopped following the song");
         self.cancel_analysis();
-        if let (ChartSource::LocalFile { path, .. }, Some(chart)) = (&self.source, &self.chart) {
+        if let (ChartSource::LocalFile { .. }, Some(chart)) = (&self.source, &self.chart) {
             *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((path.clone(), Arc::clone(chart)));
+                Some((self.source.clone(), Arc::clone(chart)));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fs;
+    use std::process as std_process;
 
     use super::*;
     use crate::{Visualizer, VisualizerInputs};
@@ -1018,9 +1035,8 @@ mod tests {
     /// `seconds` in a folder of its own.
     fn write_clicks(name: &str, seconds: usize) -> PathBuf {
         const RATE: u32 = 22050;
-        let dir =
-            std::env::temp_dir().join(format!("visualizer_chart_{name}_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = env::temp_dir().join(format!("visualizer_chart_{name}_{}", std_process::id()));
+        fs::create_dir_all(&dir).unwrap();
         let mut samples = vec![0i16; seconds * RATE as usize];
         for start in (0..samples.len()).step_by(RATE as usize / 2) {
             for i in 0..2000.min(samples.len() - start) {
@@ -1045,15 +1061,19 @@ mod tests {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
         let path = dir.join("clicks.wav");
-        std::fs::write(&path, bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
         path
     }
 
     fn playing(path: &Path, position: f64) -> Playback {
+        playing_with(path, position, Arc::new(FsIo::new()))
+    }
+
+    fn playing_with(path: &Path, position: f64, fsio: Arc<FsIo>) -> Playback {
         Playback {
             source: ChartSource::LocalFile {
                 path: path.to_path_buf(),
-                fsio: Some(Arc::new(FsIo::new())),
+                fsio: Some(fsio),
             },
             position: Duration::from_secs_f64(position),
             playing: false,
@@ -1082,7 +1102,7 @@ mod tests {
         // The live tracker has the say until the analysis is done.
         assert!(follower.tick(&playback, Instant::now()).is_none());
         let state = wait_for_chart(&mut follower, &playback).expect("no chart in time");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        fs::remove_dir_all(path.parent().unwrap()).ok();
         // What the analyzer gives for it: the clicks' own 120 beats per minute.
         assert!((state.bpm - 120.0).abs() < 1.0, "{}", state.bpm);
         assert!(state.beat > 5.0 && state.beats_per_bar >= 1.0);
@@ -1150,6 +1170,95 @@ mod tests {
         assert_eq!(visualizer.status().inputs, VisualizerInputs::None);
     }
 
+    /// A feed chart is decoded before its item is looked at, so an invalid lead stream is
+    /// refused for any item and leaves the chart in use alone.
+    #[test]
+    fn invalid_feed_lead_streams_are_rejected_before_use() {
+        let fixture = || {
+            let mut chart = chart_analyzer::Chart::empty(2.0);
+            chart.curves.loudness = vec![0.4, 0.6];
+            chart.curves.feel = vec![4.0, 4.0];
+            chart.tempo.feel = 4.0;
+            chart.streams.phrase.events = vec![[0.0, 0.8]];
+            chart.lead.push(chart_analyzer::chart::LeadSpan {
+                start: 0.0,
+                end: 2.0,
+                stream: Some("low".into()),
+            });
+            Chart::from_analysis(chart)
+        };
+        let lead_at = |visualizer: &Visualizer| {
+            let mut follower = ChartFollower::new(KeptChart::default());
+            follower
+                .tick(&crate::lock(&visualizer.shared.playback), Instant::now())
+                .map(|state| state.lead)
+        };
+
+        let visualizer = Visualizer::new();
+        let item = ChartItem::LibraryTrack {
+            library_id: "library".into(),
+            track: "track".into(),
+        };
+        // Paused at 0.25 s: the lookups below must not depend on how long the test takes.
+        visualizer.set_feed_playback(Some(item.clone()), Duration::from_secs_f64(0.25), false);
+        visualizer
+            .set_feed_chart(item.clone(), &fixture().encode().unwrap())
+            .unwrap();
+        assert_eq!(lead_at(&visualizer), Some(1.0));
+
+        // Every lead stream must be finite, whole and in 0..=STREAMS.len(); fractional and
+        // non-finite values are as invalid as one past the last stream.
+        for stream in [6.0, -1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut malformed = fixture();
+            malformed.lead[0].stream = stream;
+            let bytes = malformed.encode().unwrap();
+            assert!(
+                Chart::decode(&bytes).is_err(),
+                "lead stream {stream} was decoded"
+            );
+            // Decoding comes before the item check: a wrong item does not excuse the bytes.
+            let wrong = ChartItem::IndependentFile {
+                path: "other".into(),
+            };
+            assert!(
+                visualizer.set_feed_chart(wrong, &bytes).is_err(),
+                "lead stream {stream} was accepted for a wrong item"
+            );
+            assert!(
+                visualizer.set_feed_chart(item.clone(), &bytes).is_err(),
+                "lead stream {stream} was accepted"
+            );
+            // The chart that was already there still is, and still looks up without panicking.
+            assert_eq!(lead_at(&visualizer), Some(1.0));
+        }
+
+        // A valid chart for another item is ignored, though it decodes: its lead is the last
+        // stream, so using it would show.
+        let mut other = fixture();
+        other.lead[0].stream = STREAMS.len() as f64;
+        visualizer
+            .set_feed_chart(
+                ChartItem::IndependentFile {
+                    path: "other".into(),
+                },
+                &other.encode().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(lead_at(&visualizer), Some(1.0));
+
+        // 0 (none) and 5 (the last stream, phrase) are valid leads.
+        let mut none = fixture();
+        none.lead[0].stream = 0.0;
+        let state = Chart::decode(&none.encode().unwrap()).unwrap().at(0.25);
+        assert_eq!((state.lead, state.lead_event), (0.0, 0.0));
+
+        let mut phrase = fixture();
+        phrase.lead[0].stream = STREAMS.len() as f64;
+        let state = Chart::decode(&phrase.encode().unwrap()).unwrap().at(0.25);
+        assert_eq!(state.lead, 5.0);
+        assert!(state.lead_event > 0.0 && state.lead_event == state.events[4]);
+    }
+
     #[test]
     fn no_file_system_or_no_path_means_no_analysis() {
         let path = write_clicks("none", 5);
@@ -1171,7 +1280,7 @@ mod tests {
         };
         assert!(follower.tick(&online, Instant::now()).is_none());
         assert!(follower.loading.is_none() && follower.cancel.is_none());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -1199,26 +1308,77 @@ mod tests {
         drop(follower);
         assert!(third.load(Ordering::Relaxed));
         for path in [long, short] {
-            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+            fs::remove_dir_all(path.parent().unwrap()).ok();
         }
     }
 
     #[test]
     fn a_chart_is_kept_for_the_next_follower_of_the_same_file() {
         let kept = KeptChart::default();
+        let fsio = Arc::new(FsIo::new());
         let (a, b) = (Path::new("/music/a.flac"), Path::new("/music/b.flac"));
         let mut follower = ChartFollower::new(Arc::clone(&kept));
-        follower.tick(&playing(a, 1.0), Instant::now());
+        follower.tick(&playing_with(a, 1.0, Arc::clone(&fsio)), Instant::now());
         follower.chart = Some(Arc::new(chart()));
         drop(follower);
         // The visualizer starts again on the same song: the chart is there at once.
         let mut follower = ChartFollower::new(Arc::clone(&kept));
-        assert!(follower.tick(&playing(a, 2.0), Instant::now()).is_some());
+        assert!(
+            follower
+                .tick(&playing_with(a, 2.0, Arc::clone(&fsio)), Instant::now())
+                .is_some()
+        );
         assert_eq!(follower.chart().map(|(arrival, _, _)| arrival), Some(1));
         drop(follower);
         // On another song it is not, and it is gone.
         let mut follower = ChartFollower::new(Arc::clone(&kept));
-        assert!(follower.tick(&playing(b, 2.0), Instant::now()).is_none());
+        assert!(
+            follower
+                .tick(&playing_with(b, 2.0, Arc::clone(&fsio)), Instant::now())
+                .is_none()
+        );
         assert!(kept.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_chart_is_not_kept_for_the_same_path_in_another_filesystem() {
+        let kept = KeptChart::default();
+        let path = Path::new("/music/song.flac");
+        let fsio = Arc::new(FsIo::new());
+        let expected = Arc::new(chart());
+        let mut follower = ChartFollower::new(Arc::clone(&kept));
+        follower.tick(&playing_with(path, 1.0, Arc::clone(&fsio)), Instant::now());
+        follower.chart = Some(Arc::clone(&expected));
+        drop(follower);
+
+        // The same path through the same filesystem reuses the chart without analysing.
+        let mut follower = ChartFollower::new(Arc::clone(&kept));
+        assert!(
+            follower
+                .tick(&playing_with(path, 2.0, Arc::clone(&fsio)), Instant::now())
+                .is_some()
+        );
+        assert!(
+            follower
+                .chart
+                .as_ref()
+                .is_some_and(|chart| Arc::ptr_eq(chart, &expected))
+        );
+        assert!(follower.loading.is_none());
+        drop(follower);
+
+        // The same path through another filesystem is another file: its chart is not reused.
+        let mut follower = ChartFollower::new(Arc::clone(&kept));
+        let playback = playing_with(path, 2.0, Arc::new(FsIo::new()));
+        assert!(follower.tick(&playback, Instant::now()).is_none());
+        assert!(follower.chart.is_none());
+        assert!(
+            follower.cancel.is_some(),
+            "the other filesystem's file was not analysed"
+        );
+        assert!(
+            kept.lock().unwrap().is_none(),
+            "the kept chart was not consumed"
+        );
     }
 }

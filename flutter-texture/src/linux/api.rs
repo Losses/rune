@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use log::error;
 
 use crate::{Result, TextureError};
+use std::mem;
 
 /// `GType`.
 pub(crate) type GType = usize;
@@ -116,9 +117,6 @@ pub(crate) struct Api {
     pub main_context_is_owner: unsafe extern "C" fn(Gpointer) -> Gboolean,
     /// `g_idle_add_full`: attaches to the default main context.
     pub idle_add_full: unsafe extern "C" fn(c_int, SourceFunc, Gpointer, DestroyNotify) -> c_uint,
-    /// `g_timeout_add_full`: attaches to the default main context.
-    pub timeout_add_full:
-        unsafe extern "C" fn(c_int, c_uint, SourceFunc, Gpointer, DestroyNotify) -> c_uint,
     /// `g_quark_from_static_string`.
     pub quark_from_static_string: unsafe extern "C" fn(*const c_char) -> u32,
     /// `g_set_error_literal`.
@@ -164,7 +162,6 @@ impl Api {
             main_context_default: lookup(c"g_main_context_default")?,
             main_context_is_owner: lookup(c"g_main_context_is_owner")?,
             idle_add_full: lookup(c"g_idle_add_full")?,
-            timeout_add_full: lookup(c"g_timeout_add_full")?,
             quark_from_static_string: lookup(c"g_quark_from_static_string")?,
             set_error_literal: lookup(c"g_set_error_literal")?,
             engine_get_texture_registrar: lookup(c"fl_engine_get_texture_registrar")?,
@@ -213,12 +210,13 @@ pub(crate) fn lookup_optional<F: Copy>(name: &CStr) -> Option<F> {
 pub(crate) unsafe fn function<F: Copy>(address: *mut c_void) -> F {
     const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
     // SAFETY: a function pointer of the size of `F`, which the caller says is its signature.
-    unsafe { std::mem::transmute_copy::<*mut c_void, F>(&address) }
+    unsafe { mem::transmute_copy::<*mut c_void, F>(&address) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem;
 
     #[test]
     fn layouts_match_glib() {
@@ -226,10 +224,10 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(size_of::<ObjectClass>(), 136);
-            assert_eq!(std::mem::offset_of!(ObjectClass, dispose), 40);
-            assert_eq!(std::mem::offset_of!(ObjectClass, finalize), 48);
+            assert_eq!(mem::offset_of!(ObjectClass, dispose), 40);
+            assert_eq!(mem::offset_of!(ObjectClass, finalize), 48);
             assert_eq!(size_of::<TypeInfo>(), 72);
-            assert_eq!(std::mem::offset_of!(TypeInfo, instance_size), 48);
+            assert_eq!(mem::offset_of!(TypeInfo, instance_size), 48);
             assert_eq!(size_of::<TypeQuery>(), 24);
         }
     }

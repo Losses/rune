@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "설정 페이지에서 '라이브러리 기록 초기화' 작업을 트리거하는 버튼의 제목입니다."
   },
-  "factoryResetSubtitle": "라이브러리 목록에서 모든 항목 제거",
+  "factoryResetSubtitle": "라이브러리 목록에서 모든 항목 제거 및 스트리밍 라이브러리를 위해 Rune이 이 기기에 보관하는 재생 목록, 믹스, 좋아요 제거",
   "@factoryResetSubtitle": {
     "description": "설정 인터페이스의 '공장 초기화' 버튼에 대한 설명 텍스트입니다."
   },
@@ -613,7 +613,7 @@
   "@resetLibraryQuestion": {
     "description": "사용자에게 라이브러리를 재설정할 것인지 묻는 모달 제목입니다."
   },
-  "resetLibrarySubtitle": "라이브러리를 재설정하면 파일 열기 기록이 지워집니다. 기존 미디어 라이브러리는 변경되지 않습니다. 계속하시겠습니까?",
+  "resetLibrarySubtitle": "라이브러리를 재설정하면 파일 열기 기록이 지워지고, 스트리밍 라이브러리를 위해 Rune이 이 기기에 보관하는 재생 목록, 믹스, 좋아요가 영구적으로 삭제됩니다. 기존 미디어 라이브러리는 변경되지 않습니다. 계속하시겠습니까?",
   "@resetLibrarySubtitle": {},
   "unavailable": "사용 불가",
   "@unavailable": {
@@ -952,6 +952,18 @@
   "@registerInvalidSubtitle": {
     "description": "잘못된 등록 키 모달의 내용입니다."
   },
+  "importM3u8AmbiguousSubtitle": "트랙이 가져와졌지만 여러 파일과 일치하는 항목이 있습니다. 각 항목마다 일치하는 트랙 하나를 가져왔습니다.",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "여러 파일과 일치",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "찾을 수 없음",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "부분적으로 성공",
   "@importM3u8Success": {
     "description": "부분적으로 가져오기 성공 모달의 제목입니다."
@@ -1132,10 +1144,6 @@
   "@addNeighborManuallySubtitle": {
     "description": "'로컬 네트워크' ≠ 공용 인터넷(예: LAN 내 IP/포트)임을 명확히. '연결'은 단순한 가시성이 아닌 직접 연결 설정을 의미."
   },
-  "stop": "중지",
-  "@stop": {
-    "description": "활성 작업을 종료하는 작업 버튼."
-  },
   "deviceFingerprint": "기기 지문",
   "@deviceFingerprint": {
     "description": "기기의 고유 식별자로, 보안 식별 및 연결에 사용됨."
@@ -1196,13 +1204,13 @@
   "@server": {
     "description": "미디어 플레이어 공유 동작을 제어하는 설정 페이지 제목. 승인된 사용자 관리 및 기기 존재 브로드캐스트 포함."
   },
-  "serverControl": "서버 제어",
-  "@serverControl": {
-    "description": "로컬 네트워크 서버를 제어하는 섹션 제목. 여기서 '서버'는 기기 발견을 처리하는 백그라운드 서비스를 의미."
+  "mediaServer": "미디어 서버",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "다른 기기들이 로컬 네트워크에서 이 기기를 발견할 수 있도록 서버를 시작하세요.",
-  "@serverControlSubtitle": {
-    "description": "서버가 로컬 네트워크에서만 작동한다는 점을 명확히. 시작하면 다른 기기들에게 가시성이 활성화된다는 점을 강조."
+  "mediaServerSubtitle": "다른 기기가 이 기기에 연결하여 라이브러리를 동기화하고 재생을 제어할 수 있도록 합니다. 끄면 모든 연결을 거부합니다.",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "네트워크 인터페이스",
   "@selectInterface": {
@@ -1400,13 +1408,29 @@
     "description": "Explains that disabling downloads does not delete audio."
   },
   "audioUnavailable": "오디오를 사용할 수 없음",
+  "allowRemoteControl": "원격 제어 허용",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "페어링된 기기가 이 기기의 재생을 제어할 수 있도록 합니다.",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
   "allowPairedSync": "동기화 허용",
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
-  "allowPairedSyncDescription": "끄면 다른 기기가 이 기기에 연결할 수 없습니다.",
+  "allowPairedSyncDescription": "페어링된 기기가 이 기기와 라이브러리를 동기화할 수 있도록 합니다.",
   "@allowPairedSyncDescription": {
     "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "기기와 자동으로 동기화",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "열려 있지 않은 라이브러리를 페어링된 기기와 동기화된 상태로 유지합니다. 열려 있는 라이브러리는 항상 동기화됩니다.",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
   },
   "offlineCleanupDefault": "불필요한 다운로드 삭제",
   "@offlineCleanupDefault": {
@@ -1590,6 +1614,9 @@
   "libraryUntrusted": "이 기기는 신뢰할 수 없습니다.",
   "libraryInvalidSource": "이 폴더를 라이브러리로 사용할 수 없습니다.",
   "libraryStorageFailure": "라이브러리를 저장하지 못했습니다.",
+  "libraryNewerVersion": "이 라이브러리는 더 새로운 버전의 Rune에서 만들어졌습니다. 열려면 이 기기에서 Rune을 업데이트하세요.",
+  "libraryShareStoreUnavailable": "공유 저장소를 사용할 수 없습니다. 동기화가 자동으로 다시 시도됩니다.",
+  "libraryShareStoreUnavailableOnRequest": "공유 저장소를 사용할 수 없습니다.",
   "libraryRemoteNotAuthorized": "기기에서 연결을 승인하지 않았습니다.",
   "libraryRemoteUnreachable": "기기에 연결할 수 없습니다.",
   "libraryRemoteProtocolFailure": "기기에서 호환되지 않는 응답을 보냈습니다.",
@@ -1653,6 +1680,10 @@
       }
     }
   },
+  "visualizerNoAnswer": "비주얼라이저가 응답하지 않았습니다",
+  "@visualizerNoAnswer": {
+    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
+  },
   "visualizerDeleteScene": "장면 삭제",
   "@visualizerDeleteScene": {
     "description": "Button and dialog title that delete an imported visualizer scene."
@@ -1687,8 +1718,22 @@
   "@interfaceScaleFollowTextSize": {
     "description": "Option that sizes the interface to match the system text size."
   },
-  "turnOnBackgroundSync": "백그라운드 동기화 켜기",
-  "turnOffBackgroundSync": "백그라운드 동기화 끄기",
+  "autoShareSync": "공유 라이브러리 자동 동기화",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "공유 폴더에 저장된 라이브러리를 열려 있지 않은 동안에도 동기화된 상태로 유지합니다. 열려 있는 라이브러리는 항상 동기화됩니다.",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "지금 동기화",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "동기화 중",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
   "shareLibraryModeSubtitle": "Rune은 미디어 인덱스를 어디에 저장할까요?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1718,10 +1763,113 @@
   "libraryOpenDalUnreachable": "서버 주소와 네트워크 연결을 확인하세요.",
   "libraryOpenDalNotFolder": "선택한 폴더가 있고 접근할 수 있는지 확인하세요.",
   "libraryOpenDalReadOnly": "미디어 인덱스를 공유 폴더에 저장하려면 쓰기 가능한 폴더를 선택하세요.",
+  "libraryShareIdentityChanged": "이 위치에 있는 공유 라이브러리가 변경되었습니다. 동기화는 이전 ID로 계속할 수 없습니다.",
   "subsonic": "Subsonic",
   "subsonicSubtitle": "Subsonic 음악 서버에 연결합니다.",
   "playOnThisDevice": "이 기기에서 재생",
   "controlServerPlayer": "서버 플레이어 제어",
-  "howDoYouWantToUseIt": "어떻게 사용하시겠습니까?"
-
+  "howDoYouWantToUseIt": "어떻게 사용하시겠습니까?",
+  "fileDialogOpenTitle": "열기",
+  "fileDialogSaveTitle": "다른 이름으로 저장",
+  "fileDialogFolderTitle": "폴더 선택",
+  "fileDialogOpen": "열기",
+  "fileDialogSelectFolder": "폴더 선택",
+  "fileDialogFileName": "파일 이름",
+  "fileDialogSaveAsType": "파일 형식",
+  "fileDialogFileTypes": "파일 형식",
+  "fileDialogAllFiles": "모든 파일",
+  "fileDialogForward": "앞으로",
+  "fileDialogRecentLocations": "최근 위치",
+  "fileDialogUp": "위로",
+  "fileDialogAddress": "주소",
+  "fileDialogSearchIn": "{folder} 검색",
+  "fileDialogNewFolder": "새 폴더",
+  "fileDialogView": "보기",
+  "fileDialogExtraLargeIcons": "아주 큰 아이콘",
+  "fileDialogLargeIcons": "큰 아이콘",
+  "fileDialogMediumIcons": "보통 아이콘",
+  "fileDialogSmallIcons": "작은 아이콘",
+  "fileDialogList": "목록",
+  "fileDialogDetails": "자세히",
+  "fileDialogTiles": "타일",
+  "fileDialogContent": "내용",
+  "fileDialogHiddenItems": "숨긴 항목",
+  "fileDialogName": "이름",
+  "fileDialogDateModified": "수정한 날짜",
+  "fileDialogSize": "크기",
+  "fileDialogAscending": "오름차순",
+  "fileDialogDescending": "내림차순",
+  "fileDialogFileFolder": "파일 폴더",
+  "fileDialogFileOfType": "{extension} 파일",
+  "fileDialogFile": "파일",
+  "fileDialogQuickAccess": "빠른 액세스",
+  "fileDialogThisDevice": "이 기기",
+  "fileDialogDesktop": "바탕 화면",
+  "fileDialogDocuments": "문서",
+  "fileDialogDownloads": "다운로드",
+  "fileDialogMusic": "음악",
+  "fileDialogPictures": "사진",
+  "fileDialogVideos": "동영상",
+  "fileDialogLocalDisk": "로컬 디스크",
+  "fileDialogRemovableDisk": "이동식 디스크",
+  "fileDialogOpticalDrive": "광학 드라이브",
+  "fileDialogNetworkDrive": "네트워크 드라이브",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{total} 중 {free} 사용 가능",
+  "fileDialogCopyAsPath": "경로로 복사",
+  "fileDialogRename": "이름 바꾸기",
+  "fileDialogEmptyFolder": "이 폴더는 비어 있습니다.",
+  "fileDialogNoMatches": "검색과 일치하는 항목이 없습니다.",
+  "fileDialogNotFound": "{location}을(를) 찾을 수 없습니다. 철자를 확인하고 다시 시도하세요.",
+  "fileDialogFileNotFound": "파일 {name}을(를) 찾을 수 없습니다. 파일 이름을 확인하고 다시 시도하세요.",
+  "fileDialogPathNotFound": "경로 {name}이(가) 없습니다. 경로를 확인하고 다시 시도하세요.",
+  "fileDialogFolderNotFound": "폴더 {name}이(가) 없습니다. 폴더 이름을 확인하고 다시 시도하세요.",
+  "fileDialogSizeColumnToFit": "열 너비 자동 맞춤",
+  "fileDialogSizeAllColumnsToFit": "모든 열 너비 자동 맞춤",
+  "fileDialogChangeView": "보기 변경",
+  "fileDialogMoreOptions": "추가 옵션",
+  "fileDialogPermissionDenied": "{location}에 액세스할 권한이 없습니다.",
+  "fileDialogUnavailable": "{location}을(를) 사용할 수 없습니다. 드라이브가 연결되어 있는지 확인하고 다시 시도하세요.",
+  "fileDialogNotAFolder": "{location}은(는) 파일이므로 폴더로 열 수 없습니다.",
+  "fileDialogAlreadyExists": "이 위치에 이름이 {name}인 항목이 이미 있습니다.",
+  "fileDialogInvalidName": "{name}은(는) 여기에서 이름으로 사용할 수 없습니다.",
+  "fileDialogConfirmSaveAs": "다른 이름으로 저장 확인",
+  "fileDialogReplacePrompt": "{name}이(가) 이미 있습니다. 바꾸시겠습니까?",
+  "fileDialogReplace": "바꾸기",
+  "fileDialogItemCount": "{count, plural, other{항목 {count}개}}",
+  "fileDialogNavigationPane": "탐색 창",
+  "fileDialogItems": "항목",
+  "addingToPlaylist": "재생 목록에 추가 중",
+  "addingToPlaylistPreparing": "준비 중",
+  "addingToPlaylistProgress": "{added} / {total}",
+  "releases": "릴리스",
+  "artistSectionCompilations": "컴필레이션",
+  "artistSectionLive": "라이브",
+  "artistSectionAppearsOn": "참여 작품",
+  "artistSectionSinglesAndEps": "싱글 및 EP",
+  "artistSectionLatestRelease": "최신 릴리스",
+  "artistSectionEssentialAlbums": "필수 앨범",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "이 Mac에서 Apple Music 라이브러리를 재생합니다.",
+  "appleMusicSubtitleIOS": "이 iPhone 또는 iPad에서 Apple Music 라이브러리를 재생합니다.",
+  "appleMusicSubtitleAndroid": "이 기기에서 Apple Music 라이브러리를 재생합니다.",
+  "appleMusicAccessDenied": "Apple Music 접근이 허용되지 않았습니다. 시스템 설정에서 Rune에 허용한 다음 다시 시도하세요.",
+  "appleMusicAccessDeniedIOS": "Apple Music 접근이 허용되지 않았습니다. 설정 > 개인정보 보호 및 보안 > 미디어 및 Apple Music에서 Rune에 허용한 다음 다시 시도하세요.",
+  "appleMusicAccessDeniedAndroid": "Apple Music 접근이 허용되지 않았습니다. Apple Music 앱에 로그인하고 Rune의 접근을 허용한 다음 다시 시도하세요.",
+  "appleMusicNoToken": "Apple Music이 Rune에 필요한 접근 권한을 주지 않았습니다. 다시 시도하세요.",
+  "appleMusicSignInFailed": "Apple Music이 로그인을 받아들이지 않았습니다. 다시 시도하세요.",
+  "appleMusicUnreachable": "Apple Music에 연결할 수 없습니다. 네트워크 연결을 확인한 다음 다시 시도하세요.",
+  "appleMusicUnexpectedResponse": "Apple Music이 예상하지 못한 응답을 보냈습니다. 나중에 다시 시도하세요.",
+  "appleMusicNeedsNewerMacOS": "Apple Music을 사용하려면 macOS 14 이상이 필요합니다.",
+  "appleMusicNeedsNewerIOS": "Apple Music을 사용하려면 iOS 16.1 이상이 필요합니다.",
+  "appleMusicNeedsAppAndroid": "Apple Music을 사용하려면 Apple Music 앱이 필요합니다. Google Play에서 설치하고 로그인한 다음 다시 시도하세요.",
+  "appleMusicAccountUnavailable": "이 Mac의 Apple 계정으로는 Apple Music을 사용할 수 없습니다. 음악 앱에서 계정을 확인한 다음 다시 시도하세요.",
+  "appleMusicAccountUnavailableIOS": "이 기기의 Apple 계정으로는 Apple Music을 사용할 수 없습니다. 음악 앱에서 계정을 확인한 다음 다시 시도하세요.",
+  "appleMusicAccountUnavailableAndroid": "Apple Music 앱의 Apple 계정으로는 Apple Music을 사용할 수 없습니다. Apple Music 앱에서 계정을 확인한 다음 다시 시도하세요.",
+  "appleMusicPrivacyNotice": "음악 앱을 한 번 열어 개인정보 보호 고지에 동의한 다음 다시 시도하세요.",
+  "recentlyPlayed": "최근 재생",
+  "forYou": "회원님을 위한 추천",
+  "mixesLibraryHomeSubtitle": "나를 위한 믹스와 보관한 믹스를 찾아보세요",
+  "onlineLyricsNotice": "이 라이브러리 노래의 가사는 무료 공개 가사 데이터베이스인 LRCLIB(lrclib.net)에서 가져옵니다. 이 옵션을 켜면 Rune은 가사를 찾기 위해 각 노래의 제목, 아티스트, 앨범, 길이를 LRCLIB에 보냅니다. 그 밖의 정보는 보내지 않습니다.",
+  "lookUpLyricsOnLrclib": "LRCLIB에서 가사 찾기"
 }

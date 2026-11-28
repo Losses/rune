@@ -24,6 +24,7 @@ use sea_orm::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::result;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -171,12 +172,10 @@ impl HttpRouterPeer {
         let request = builder
             .body(Body::from(bytes))
             .map_err(|err| SyncError::Transport(err.to_string()))?;
-        let response = self
-            .app
-            .clone()
-            .oneshot(request)
-            .await
-            .map_err(|err| SyncError::Transport(err.to_string()))?;
+        let response = match self.app.clone().oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
             return Err(SyncError::Unauthorized);
@@ -729,7 +728,7 @@ async fn sync_over_http(
     source: &HttpRouterPeer,
     target: &HttpRouterPeer,
     limits: SessionLimits,
-) -> std::result::Result<ReceiveProgress, SyncError> {
+) -> result::Result<ReceiveProgress, SyncError> {
     let mut coordinator = Coordinator::new(scope(), limits)?;
     let max_bytes = coordinator.limits.work.max_bytes;
     let max_requests = coordinator.limits.work.max_requests;

@@ -12,8 +12,9 @@ use ::database::{
 };
 use ::fsio::FsIo;
 use anyhow::Result;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, EntityTrait, QueryOrder, Statement};
+use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -23,11 +24,17 @@ async fn setup_db() -> Result<DatabaseConnection> {
     Ok(db)
 }
 
+fn content_hash(id: i32) -> String {
+    format!("{id:064x}")
+}
+
 async fn insert_file(db: &DatabaseConnection, id: i32) -> Result<()> {
     db.execute_unprepared(&format!(
         "INSERT INTO media_files (id, file_name, directory, extension, file_hash, last_modified, \
-         sample_rate, duration, source_uuid) \
-         VALUES ({id}, 'f{id}.mp3', '.', 'mp3', 'hash{id}', '0', 44100, 1.0, 'file-{id}')"
+         sample_rate, duration, source_uuid, content_hash, content_size) \
+         VALUES ({id}, 'f{id}.mp3', '.', 'mp3', 'hash{id}', '0', 44100, 1.0, 'file-{id}', \
+         '{}', 100)",
+        content_hash(id)
     ))
     .await?;
     Ok(())
@@ -36,8 +43,10 @@ async fn insert_file(db: &DatabaseConnection, id: i32) -> Result<()> {
 /// A track whose analysis has `rms = x` and `zcr = y`, everything else NULL (0).
 async fn insert_analysis(db: &DatabaseConnection, file_id: i32, x: f64, y: f64) -> Result<()> {
     db.execute_unprepared(&format!(
-        "INSERT INTO media_analysis (analysis_version, file_id, rms, zcr, source_uuid) \
-         VALUES (2, {file_id}, {x}, {y}, 'analysis-{file_id}')"
+        "INSERT INTO media_analysis (analysis_version, file_id, rms, zcr, source_uuid, \
+         source_hash, source_size) \
+         VALUES (2, {file_id}, {x}, {y}, 'analysis-{file_id}', '{}', 100)",
+        content_hash(file_id)
     ))
     .await?;
     Ok(())
@@ -117,8 +126,8 @@ async fn connect_loads_vectors_and_deletes_the_legacy_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let lib_path = dir.path().to_str().unwrap();
     let legacy = dir.path().join(".rune").join(".analysis.db");
-    std::fs::create_dir_all(legacy.parent().unwrap())?;
-    std::fs::write(&legacy, b"lmdb")?;
+    fs::create_dir_all(legacy.parent().unwrap())?;
+    fs::write(&legacy, b"lmdb")?;
 
     let fsio = FsIo::new();
     let recommend_db = connect_recommendation_db(&fsio, lib_path, None, &db).await?;
@@ -145,13 +154,13 @@ async fn connect_does_not_fail_when_the_legacy_file_cannot_be_deleted() -> Resul
     let dir = tempfile::tempdir()?;
     let lib_path = dir.path().to_str().unwrap();
     let rune_dir = dir.path().join(".rune");
-    std::fs::create_dir_all(&rune_dir)?;
-    std::fs::write(rune_dir.join(".analysis.db"), b"lmdb")?;
+    fs::create_dir_all(&rune_dir)?;
+    fs::write(rune_dir.join(".analysis.db"), b"lmdb")?;
     // A read-only directory does not allow deleting its entries.
-    std::fs::set_permissions(&rune_dir, Permissions::from_mode(0o555))?;
+    fs::set_permissions(&rune_dir, Permissions::from_mode(0o555))?;
 
     let result = connect_recommendation_db(&FsIo::new(), lib_path, None, &db).await;
-    std::fs::set_permissions(&rune_dir, Permissions::from_mode(0o755))?;
+    fs::set_permissions(&rune_dir, Permissions::from_mode(0o755))?;
 
     let recommend_db = result?;
     assert_eq!(
@@ -168,12 +177,12 @@ async fn connect_deletes_the_legacy_directory_and_keeps_other_files() -> Result<
     let lib_path = dir.path().to_str().unwrap();
     let rune_dir = dir.path().join(".rune");
     let legacy_dir = rune_dir.join(".analysis");
-    std::fs::create_dir_all(legacy_dir.join("nested"))?;
-    std::fs::write(legacy_dir.join("data.mdb"), b"lmdb")?;
-    std::fs::write(legacy_dir.join("nested").join("lock.mdb"), b"lock")?;
-    std::fs::write(rune_dir.join(".analysis.db"), b"lmdb")?;
+    fs::create_dir_all(legacy_dir.join("nested"))?;
+    fs::write(legacy_dir.join("data.mdb"), b"lmdb")?;
+    fs::write(legacy_dir.join("nested").join("lock.mdb"), b"lock")?;
+    fs::write(rune_dir.join(".analysis.db"), b"lmdb")?;
     for keep in [".0.db", ".android-fs.db", ".analysis.backup", "analysis"] {
-        std::fs::write(rune_dir.join(keep), b"keep")?;
+        fs::write(rune_dir.join(keep), b"keep")?;
     }
 
     connect_recommendation_db(&FsIo::new(), lib_path, None, &db).await?;
@@ -181,7 +190,7 @@ async fn connect_deletes_the_legacy_directory_and_keeps_other_files() -> Result<
     assert!(!legacy_dir.exists());
     assert!(!rune_dir.join(".analysis.db").exists());
     for keep in [".0.db", ".android-fs.db", ".analysis.backup", "analysis"] {
-        assert_eq!(std::fs::read(rune_dir.join(keep))?, b"keep", "{keep}");
+        assert_eq!(fs::read(rune_dir.join(keep))?, b"keep", "{keep}");
     }
     Ok(())
 }
@@ -198,22 +207,22 @@ async fn connect_works_in_redirected_storage() -> Result<()> {
     let db_path = storage.path().to_str().unwrap();
     let uuid = "0b1c3a4e-5f60-4d7a-8b9c-0d1e2f3a4b5c";
     let rune_dir = lib.path().join(".rune");
-    std::fs::create_dir_all(&rune_dir)?;
-    std::fs::write(rune_dir.join(".redirect"), uuid)?;
+    fs::create_dir_all(&rune_dir)?;
+    fs::write(rune_dir.join(".redirect"), uuid)?;
     let db_dir = storage.path().join(uuid);
-    std::fs::create_dir_all(db_dir.join(".analysis"))?;
-    std::fs::write(db_dir.join(".analysis").join("data.mdb"), b"lmdb")?;
-    std::fs::write(db_dir.join(".analysis.db"), b"lmdb")?;
-    std::fs::write(db_dir.join(".0.db"), b"keep")?;
+    fs::create_dir_all(db_dir.join(".analysis"))?;
+    fs::write(db_dir.join(".analysis").join("data.mdb"), b"lmdb")?;
+    fs::write(db_dir.join(".analysis.db"), b"lmdb")?;
+    fs::write(db_dir.join(".0.db"), b"keep")?;
     // The library's own .rune directory is not touched in this mode.
-    std::fs::write(rune_dir.join(".analysis.db"), b"other")?;
+    fs::write(rune_dir.join(".analysis.db"), b"other")?;
 
     let recommend_db =
         connect_recommendation_db(&FsIo::new(), lib_path, Some(db_path), &db).await?;
 
     assert!(!db_dir.join(".analysis").exists());
     assert!(!db_dir.join(".analysis.db").exists());
-    assert_eq!(std::fs::read(db_dir.join(".0.db"))?, b"keep");
+    assert_eq!(fs::read(db_dir.join(".0.db"))?, b"keep");
     assert!(rune_dir.join(".analysis.db").exists());
     assert_eq!(
         get_recommendation_by_parameter(&recommend_db, point(0.0, 0.0), 5)?,
@@ -303,7 +312,17 @@ async fn loaded_vectors_are_bit_identical_to_the_model_conversion() -> Result<()
         .await?
         .into_iter()
         .map(|r| r.try_get::<String>("", "name").unwrap())
-        .filter(|c| !["id", "file_id", "analysis_version", "source_uuid"].contains(&c.as_str()))
+        .filter(|c| {
+            ![
+                "id",
+                "file_id",
+                "analysis_version",
+                "source_hash",
+                "source_size",
+                "source_uuid",
+            ]
+            .contains(&c.as_str())
+        })
         .collect();
     assert_eq!(columns.len(), 61);
 
@@ -313,19 +332,21 @@ async fn loaded_vectors_are_bit_identical_to_the_model_conversion() -> Result<()
         // Mixed magnitudes and many digits, some NULLs.
         let values: Vec<String> = columns
             .iter()
-            .map(|_| match rng.gen_range(0..6) {
+            .map(|_| match rng.random_range(0..6) {
                 0 => "NULL".to_string(),
-                1 => format!("{}", rng.gen_range(-1.0e6f64..1.0e6)),
-                2 => format!("{}", rng.gen_range(-1.0e-6f64..1.0e-6)),
-                3 => format!("{}", rng.r#gen::<f64>().sin() * 1.0e-12),
-                _ => format!("{}", rng.gen_range(-1.0f64..1.0)),
+                1 => format!("{}", rng.random_range(-1.0e6f64..1.0e6)),
+                2 => format!("{}", rng.random_range(-1.0e-6f64..1.0e-6)),
+                3 => format!("{}", rng.random::<f64>().sin() * 1.0e-12),
+                _ => format!("{}", rng.random_range(-1.0f64..1.0)),
             })
             .collect();
         db.execute_unprepared(&format!(
-            "INSERT INTO media_analysis (analysis_version, file_id, {}, source_uuid) \
-             VALUES (2, {id}, {}, 'a{id}')",
+            "INSERT INTO media_analysis (analysis_version, file_id, {}, source_uuid, \
+             source_hash, source_size) \
+             VALUES (2, {id}, {}, 'a{id}', '{}', 100)",
             columns.join(", "),
-            values.join(", ")
+            values.join(", "),
+            content_hash(id)
         ))
         .await?;
     }
@@ -364,14 +385,14 @@ fn perf_query_over_100k_vectors() {
     let recommend_db = RecommendationDbConnection::new();
     recommend_db.replace((1..=100_000u32).map(|id| {
         let mut v = [0f32; 61];
-        v.iter_mut().for_each(|x| *x = rng.gen_range(-1.0..1.0));
+        v.iter_mut().for_each(|x| *x = rng.random_range(-1.0..1.0));
         (id, v)
     }));
 
     let mut times: Vec<f64> = (0..200)
         .map(|_| {
             let mut q = [0f32; 61];
-            q.iter_mut().for_each(|x| *x = rng.gen_range(-1.0..1.0));
+            q.iter_mut().for_each(|x| *x = rng.random_range(-1.0..1.0));
             let start = Instant::now();
             let result = get_recommendation_by_parameter(&recommend_db, q, 30).unwrap();
             assert_eq!(result.len(), 30);
@@ -409,6 +430,8 @@ async fn perf_load_100k_rows() -> Result<()> {
             c.as_str() != "id"
                 && c.as_str() != "file_id"
                 && c.as_str() != "analysis_version"
+                && c.as_str() != "source_hash"
+                && c.as_str() != "source_size"
                 && c.as_str() != "source_uuid"
         })
         .collect();
@@ -419,10 +442,12 @@ async fn perf_load_100k_rows() -> Result<()> {
             .map(|i| format!("{}", (id as f64 * 0.37 + i as f64).sin()))
             .collect();
         db.execute_unprepared(&format!(
-            "INSERT INTO media_analysis (analysis_version, file_id, {}, source_uuid) \
-             VALUES (2, {id}, {}, 'a{id}')",
+            "INSERT INTO media_analysis (analysis_version, file_id, {}, source_uuid, \
+             source_hash, source_size) \
+             VALUES (2, {id}, {}, 'a{id}', '{}', 100)",
             columns.join(", "),
-            values.join(", ")
+            values.join(", "),
+            content_hash(id)
         ))
         .await?;
     }

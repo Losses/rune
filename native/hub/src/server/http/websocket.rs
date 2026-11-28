@@ -1,4 +1,4 @@
-use crate::access_policy::Action;
+use crate::access_policy::{Action, RuneAccessPolicy};
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
 use std::time::Duration;
 use std::{net::SocketAddr, sync::Arc};
@@ -7,7 +7,10 @@ use axum::{
     Extension,
     extract::{
         ConnectInfo, State,
-        ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade},
+        ws::{
+            CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade,
+            rejection::WebSocketUpgradeRejection,
+        },
     },
     http::StatusCode,
     http::{HeaderMap, HeaderName, HeaderValue, header::HOST},
@@ -25,10 +28,12 @@ use crate::{
     Session,
     backends::remote::{decode_message, decode_message_with_library_id, encode_message},
     macros::capability_snapshot,
-    messages::{RemoteRequestFailed, RequestCapabilities, RequestCapability},
+    messages::{
+        LibraryTaskStateChanged, RemoteRequestFailed, RequestCapabilities, RequestCapability,
+    },
     node::NodeContext,
     request_error::{FailedCall, classify, request_failure_cause},
-    server::{ServerState, sync_auth::AuthenticatedFingerprint},
+    server::{ServerManager, ServerState, sync_auth::AuthenticatedFingerprint},
 };
 use discovery::endpoint::{DeviceAddress, DeviceScheme};
 use discovery::protocol_version::{
@@ -36,6 +41,8 @@ use discovery::protocol_version::{
     compatibility,
 };
 use discovery::server::{User, UserStatus};
+use std::future;
+use tokio::time as tokio_time;
 
 async fn capabilities_for_peer(
     node: &NodeContext,
@@ -72,17 +79,49 @@ fn tailor_capability_message(
     }
 }
 
-fn is_capability_message(message: &[u8]) -> bool {
-    decode_message(message).is_some_and(|(name, _, _)| name == "RequestCapabilities")
+/// Whether a broadcast must not reach a paired device because it tells about a library kept on
+/// this device. Only the task state names its library, by record. Content changes name none:
+/// the bindings of such libraries broadcast to this device's own UI only, so they never get here.
+/// A message that cannot be read is withheld.
+pub(crate) fn withheld_library_event(
+    access_policy: &RuneAccessPolicy,
+    name: &str,
+    payload: &[u8],
+) -> bool {
+    if name != "LibraryTaskStateChanged" {
+        return false;
+    }
+    let Ok(changed) = rinf::deserialize::<LibraryTaskStateChanged>(payload) else {
+        return true;
+    };
+    uuid::Uuid::parse_str(changed.state.record_id())
+        .is_ok_and(|record| access_policy.is_device_only(record))
 }
 
 pub async fn websocket_handler(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     Extension(AuthenticatedFingerprint(fingerprint)): Extension<AuthenticatedFingerprint>,
+    Extension(manager): Extension<Arc<ServerManager>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Response {
+    // Take the token before reading the setting: a session admitted just before remote
+    // control is switched off then still holds the token that the switch cancels.
+    let remote_control_cancel = manager.remote_control_token();
+    let Some(node) = state.node.upgrade() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // Controllers already handle 404 from a device that does not offer remote control. It
+    // answers every request, well-formed upgrade or not, as a missing route would.
+    if !node.sync_settings.read().await.accept_remote_control {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    drop(node);
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
     let (local_version, local_alias) = {
         let info = state.discovery_device_info.read().await;
         (
@@ -136,7 +175,14 @@ pub async fn websocket_handler(
             (
                 response_headers,
                 ws.on_upgrade(move |socket| {
-                    handle_socket(socket, state, user, base_url, broadcast_rx)
+                    handle_socket(
+                        socket,
+                        state,
+                        user,
+                        base_url,
+                        broadcast_rx,
+                        remote_control_cancel,
+                    )
                 }),
             )
                 .into_response()
@@ -154,6 +200,7 @@ pub async fn handle_socket(
     user: User,
     base_url: url::Url,
     mut broadcast_rx: Receiver<Vec<u8>>,
+    remote_control_cancel: CancellationToken,
 ) {
     let mut changes = state.permission_manager.read().await.changes();
     let Some(node) = state.node.upgrade() else {
@@ -366,7 +413,16 @@ pub async fn handle_socket(
             {
                 continue;
             }
-            let is_capability = is_capability_message(&message);
+            let (is_capability, withheld) = match decode_message(&message) {
+                Some((name, payload, _)) => (
+                    name == "RequestCapabilities",
+                    withheld_library_event(&outgoing_policy, &name, &payload),
+                ),
+                None => (false, false),
+            };
+            if withheld {
+                continue;
+            }
             let Some(node) = outgoing_node.upgrade() else {
                 break;
             };
@@ -406,13 +462,17 @@ pub async fn handle_socket(
     let controller_cancelled = async {
         match &controller_cancel {
             Some(cancel) => cancel.cancelled().await,
-            None => std::future::pending().await,
+            None => future::pending().await,
         }
     };
     let (close, drain_peer) = tokio::select! {
         biased;
         _ = session_cancel.cancelled() => (
             Some(CloseFrame { code: 1001, reason: "server stopping".into() }),
+            true,
+        ),
+        _ = remote_control_cancel.cancelled() => (
+            Some(CloseFrame { code: 1001, reason: "remote control disabled".into() }),
             true,
         ),
         end = incoming => match end {
@@ -436,8 +496,16 @@ pub async fn handle_socket(
         ),
     };
     if let Some(frame) = close {
-        let _ = tx.send(WsMessage::Close(Some(frame))).await;
-        if drain_peer {
+        // A peer that stops reading keeps the outgoing queue full, so queuing the
+        // Close frame must not wait forever. Without a queued Close the peer has
+        // nothing to answer, so the drain is skipped.
+        let queued = tokio::time::timeout(
+            Duration::from_secs(1),
+            tx.send(WsMessage::Close(Some(frame))),
+        )
+        .await
+        .is_ok_and(|sent| sent.is_ok());
+        if queued && drain_peer {
             let drain = async {
                 let mut receiver = receiver.lock().await;
                 while let Some(message) = receiver.next().await {
@@ -446,7 +514,7 @@ pub async fn handle_socket(
                     }
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_secs(1), drain).await;
+            let _ = tokio_time::timeout(Duration::from_secs(1), drain).await;
         }
     }
     drop(tx);
@@ -458,7 +526,7 @@ pub async fn handle_socket(
 }
 
 async fn wait_for_send_task(mut send_task: JoinHandle<()>) {
-    match tokio::time::timeout(Duration::from_secs(1), &mut send_task).await {
+    match tokio_time::timeout(Duration::from_secs(1), &mut send_task).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !error.is_cancelled() => {
             warn!("WebSocket send task failed during shutdown: {error}");
@@ -489,6 +557,7 @@ fn remote_failure(request: String, error: &anyhow::Error) -> RemoteRequestFailed
 #[cfg(test)]
 mod failure_tests {
     use super::{FailedCall, remote_failure, wait_for_send_task};
+    use std::future;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -505,7 +574,7 @@ mod failure_tests {
 
     #[tokio::test]
     async fn stalled_send_task_is_cancelled_during_shutdown() {
-        let send_task = tokio::spawn(std::future::pending());
+        let send_task = tokio::spawn(future::pending());
         timeout(Duration::from_secs(3), wait_for_send_task(send_task))
             .await
             .expect("send task shutdown must be bounded");

@@ -57,6 +57,54 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.17" date="2026-11-27">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Support Apple Music libraries on macOS, iOS, and Android by @XMLHexagram in https://github.com/Losses/rune/pull/913.</li>
+          <li>Support Subsonic and OpenSubsonic servers as libraries by @XMLHexagram (#876), @ChestnutLUO (#708), @hang333 (#648).</li>
+          <li>Support WebDAV and S3 music libraries via OpenDAL by @ChestnutLUO (#826), @Palpitace (#980), @hang333 (#680).</li>
+          <li>Support casting and playback handoff between Rune devices by @XMLHexagram (#351), @shaonianche (#910), @Palpitace (#1010), @hang333 (#849).</li>
+          <li>Unify the Media Server and per-library device permissions on the Devices page by @ChestnutLUO in https://github.com/Losses/rune/pull/923.</li>
+          <li>Support peer-to-peer and cloud-share library synchronization with offline audio downloads by @Palpitace (#1012), @hang333 (#682), @ChestnutLUO (#924), @shaonianche (#837).</li>
+          <li>Add a built-in cross-platform file dialog with File Explorer views and thumbnails.</li>
+          <li>Redesign the Artist page with release tiles, year groups, and top tracks by @XMLHexagram in https://github.com/Losses/rune/pull/884.</li>
+          <li>Adopt WinJS-style tile groups and expand track, collection, and mix menus by @XMLHexagram in https://github.com/Losses/rune/pull/866.</li>
+          <li>Adapt the interface and system media controls for iPhone by @XMLHexagram in https://github.com/Losses/rune/pull/340.</li>
+          <li>Add Android MediaSession, foreground service, and audio focus support by @XMLHexagram in https://github.com/Losses/rune/pull/998.</li>
+          <li>Add Embedded Linux (arm64 and armhf) DRM/KMS kiosk bundles by @Losses in https://github.com/Losses/rune/pull/349.</li>
+          <li>Add Steam Runtime 4 builds for Linux x86_64 and ARM64 by @abc1763613206 in https://github.com/Losses/rune/pull/907.</li>
+          <li>Adopt TagLib for metadata reading and migrate the music catalog by @baka-gourd in https://github.com/Losses/rune/pull/862.</li>
+          <li>Add Visualizer Lab and song-time tracking for visualizer scenes by @XMLHexagram in https://github.com/Losses/rune/pull/339.</li>
+          <li>Render the spectrum glow with a GPU shader and optimize cover wall repaints.</li>
+          <li>Upgrade rodio to 0.23.0 and cpal to 0.18.2 by @hang333 in https://github.com/Losses/rune/pull/996.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Improve playback, streaming download, and queue stability by @shaonianche (#831), @Palpitace (#747), @Ovler-Young (#808), @delete-cloud (#614), @hang333 (#938), @ChestnutLUO (#716).</li>
+          <li>Improve library scanning, database migrations, and catalog recovery by @Palpitace (#1014), @mvanhorn (#770), @shaonianche (#788), @Wenbobobo (#694), @delete-cloud (#676), @ChestnutLUO (#608), @XMLHexagram (#343).</li>
+          <li>Improve library sync reconciliation and offline download handling by @hang333 (#905), @Palpitace (#997), @shaonianche (#842), @Wenbobobo (#701), @ChestnutLUO (#671).</li>
+          <li>Fix Apple Music, Subsonic, and OpenDAL cloud library issues by @XMLHexagram (#946), @ChestnutLUO (#712), @Palpitace (#982), @hang333 (#757), @Wenbobobo (#700).</li>
+          <li>Fix GPU FFT analysis, chart analysis, and visualizer scene rendering by @Ovler-Young (#666), @delete-cloud (#615), @shaonianche (#900), @ChestnutLUO (#605).</li>
+          <li>Show application notices in dialogs instead of toasts by @ChestnutLUO (#978), @hang333 (#693).</li>
+          <li>Fix startup theme loading, list reload scrolling, queue flyout, and playback bar clicks by @XMLHexagram (#729), @baka-gourd (#335), @mofeisi2333 (#623), @Palpitace (#744), @ChestnutLUO (#717).</li>
+          <li>Fix lyrics loading, scrobbling, M3U8 playlists, and CLI behavior by @Palpitace (#743), @ChestnutLUO (#839), @shaonianche (#781), @Wenbobobo (#705), @Ovler-Young (#625).</li>
+          <li>Fix macOS Now Playing and Core Graphics safety by @ChestnutLUO (#970), @JohnSpirit (#859), @XMLHexagram (#348).</li>
+          <li>Fix iOS App Store build compliance and folder picker issues by @XMLHexagram in https://github.com/Losses/rune/pull/994.</li>
+          <li>Fix Android playlist import, SAF paths, and release APK network access by @Palpitace (#1009), @hang333 (#732), @ChestnutLUO (#624).</li>
+          <li>Fix Linux Flatpak ID, D-Bus fallback, MPRIS controls, and texture lifecycle by @Fei1Yang (#333), @ChestnutLUO (#964), @Palpitace (#985), @shaonianche (#809).</li>
+          <li>Fix Windows Store license polling, long paths, and media control threading by @Palpitace (#981), @hang333 (#802), @Wenbobobo (#704).</li>
+          <li>Fix release tool, startup --profile handling, documentation, and test infrastructure by @ShouNichi (#618), @JohnSpirit (#611), @CircleCrop (#949), @Losses (#984), @shaonianche (#799), @hang333 (#806).</li>
+        </ul>
+        <p>Security</p>
+        <ul>
+          <li>Encrypt local library and scrobbling credentials and redact Subsonic error credentials by @Wenbobobo in https://github.com/Losses/rune/pull/620.</li>
+          <li>Enforce per-library device grants, certificate checks, and server path validation by @Wenbobobo (#702), @Ovler-Young (#764), @shaonianche (#914), @hang333 (#947).</li>
+          <li>Bump quinn-proto from 0.11.13 to 0.11.19 by @dependabot[bot] in https://github.com/Losses/rune/pull/334.</li>
+          <li>Update rpassword to 7.5.5, rand to 0.10.3, and the web panel to SvelteKit 3 by @ChestnutLUO in https://github.com/Losses/rune/pull/973.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.16" date="2026-10-31">
       <description>
         <p>Features</p>

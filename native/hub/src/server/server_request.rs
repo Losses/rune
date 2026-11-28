@@ -1,10 +1,17 @@
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
+use async_trait::async_trait;
+use discovery::server::PermissionManager;
 use serde::Serialize;
+use sync_orm::causal_store::CommitPermit;
+use tokio::sync::OwnedRwLockReadGuard;
 use uuid::Uuid;
 
-use crate::macros::{BodyLibraries, RequestScope};
+use crate::macros::{BodyLibraries, RequestAccess, RequestScope};
 use crate::node::NodeContext;
 use crate::request_error::{ExpectedRequestError, FailedCall};
 use crate::rpc::{NamedLibraries, TargetRequest};
@@ -37,6 +44,11 @@ where
                 .await?;
         }
         let library = node.library_pool.acquire_for_request(library_id).await?;
+        let library = match &session {
+            Some(session) if R::ACCESS == RequestAccess::ConnectionEdit => library
+                .with_commit_permit(EditPermit::new(node, session, R::wire_name(), library_id)),
+            _ => library,
+        };
         match node.current_ui().await {
             Ok(ui_params) => Arc::new(ui_params.for_library(library)),
             Err(_) => Arc::new(node.params_for_library(library)?),
@@ -76,7 +88,80 @@ where
     }
 }
 
+/// Lets an edit from another device commit only while the device may still make it.
+///
+/// The request's library handle carries the permit, and the library's sync store confirms it
+/// once the edit's transaction holds the library's write lock, after anything the edit waited
+/// for. Confirming repeats the request's authorization and keeps the permission manager
+/// read-locked until the request drops the permit. Approving or blocking a device and setting
+/// its grants take the permission manager for writing, so each such change comes either before
+/// the confirmation, which then checks against it, or after the edit's transaction has ended.
+struct EditPermit {
+    node: Arc<NodeContext>,
+    session: Session,
+    request: &'static str,
+    library_id: Uuid,
+    permissions: Mutex<Option<OwnedRwLockReadGuard<PermissionManager>>>,
+}
+
+impl EditPermit {
+    fn new(
+        node: &Arc<NodeContext>,
+        session: &Session,
+        request: &'static str,
+        library_id: Uuid,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            node: node.clone(),
+            session: session.clone(),
+            request,
+            library_id,
+            permissions: Mutex::new(None),
+        })
+    }
+
+    fn permissions(&self) -> MutexGuard<'_, Option<OwnedRwLockReadGuard<PermissionManager>>> {
+        self.permissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl CommitPermit for EditPermit {
+    async fn confirm(&self) -> Result<()> {
+        // A second write of the request checks under the lock it already holds: asking for the
+        // lock again would wait behind a queued grant change, which waits for this request.
+        let held = self.permissions().take();
+        let permissions = match held {
+            Some(permissions) => permissions,
+            None => self.node.permission_manager.clone().read_owned().await,
+        };
+        self.node
+            .authorize_request_in(
+                &permissions,
+                &self.session,
+                self.request,
+                None,
+                Some(self.library_id),
+            )
+            .await?;
+        *self.permissions() = Some(permissions);
+        Ok(())
+    }
+}
+
+/// The most distinct libraries one request body may name. A queue that spans hundreds of
+/// libraries is not a real use, and the limit keeps the central authorization bounded before
+/// any handler runs.
+pub(crate) const MAX_BODY_LIBRARIES: usize = 256;
+
 /// Authorize the libraries a request's body names, as its catalogue entry declares.
+///
+/// `PlayerReads` and `Views` requests are scoped to the player or the session, not to an
+/// addressed library, so each named library is checked with the caller's connection view
+/// grant instead of the request's node-wide Control rule. A request naming more than
+/// [`MAX_BODY_LIBRARIES`] distinct libraries is refused before any per-library work.
 async fn authorize_body_libraries<R: TargetRequest + NamedLibraries>(
     node: &NodeContext,
     session: &Session,
@@ -84,30 +169,56 @@ async fn authorize_body_libraries<R: TargetRequest + NamedLibraries>(
     request: &R,
 ) -> Result<()> {
     match R::BODY_LIBRARIES {
-        BodyLibraries::NoLibrary | BodyLibraries::PlayerReads => return Ok(()),
-        BodyLibraries::Authorized => {}
+        BodyLibraries::NoLibrary => return Ok(()),
+        BodyLibraries::Authorized | BodyLibraries::PlayerReads | BodyLibraries::Views => {}
     }
-    let mut named = Vec::new();
+    let mut named = HashSet::new();
+    let mut ordered = Vec::new();
     request.visit_libraries(&mut |library_id| {
-        if !named.contains(&library_id) {
-            named.push(library_id);
+        if named.len() > MAX_BODY_LIBRARIES {
+            return;
+        }
+        if named.insert(library_id) {
+            ordered.push(library_id);
         }
     });
-    for library_id in named {
-        let library_id = Uuid::parse_str(library_id).map_err(|error| {
-            ExpectedRequestError::invalid_input(format!("Invalid library id: {error}"))
-        })?;
-        node.authorize_request(session, R::wire_name(), None, Some(library_id))
-            .await?;
-        let addressed_library = addressed_library.ok_or(ExpectedRequestError::Unavailable {
-            what: "addressed library id",
-        })?;
-        if library_id != addressed_library {
-            return Err(ExpectedRequestError::invalid_input(
-                "request library does not match the item's library",
-            )
-            .into());
+    if ordered.len() > MAX_BODY_LIBRARIES {
+        return Err(ExpectedRequestError::invalid_input(format!(
+            "A request may name at most {MAX_BODY_LIBRARIES} libraries"
+        ))
+        .into());
+    }
+    let library_ids = ordered
+        .into_iter()
+        .map(|library_id| {
+            Uuid::parse_str(library_id).map_err(|error| {
+                Error::new(ExpectedRequestError::invalid_input(format!(
+                    "Invalid library id: {error}"
+                )))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match R::BODY_LIBRARIES {
+        BodyLibraries::Authorized => {
+            for library_id in library_ids {
+                node.authorize_request(session, R::wire_name(), None, Some(library_id))
+                    .await?;
+                let addressed_library =
+                    addressed_library.ok_or(ExpectedRequestError::Unavailable {
+                        what: "addressed library id",
+                    })?;
+                if library_id != addressed_library {
+                    return Err(ExpectedRequestError::invalid_input(
+                        "request library does not match the item's library",
+                    )
+                    .into());
+                }
+            }
         }
+        BodyLibraries::PlayerReads | BodyLibraries::Views => {
+            node.authorize_library_views(session, library_ids).await?;
+        }
+        BodyLibraries::NoLibrary => {}
     }
     Ok(())
 }

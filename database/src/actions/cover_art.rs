@@ -23,7 +23,21 @@ use ::fsio::FsIo;
 use ::metadata::cover_art::{CoverArt, extract_cover_art_binary, get_primary_color};
 use uuid::Uuid;
 
+use crate::entities::music_metadata::{details as metadata_details, native_audio};
 use crate::entities::{media_cover_art, media_files};
+use chrono::DateTime;
+use chrono::Utc;
+use http_request::sync as http_request_sync;
+use metadata::cover_art;
+use migration::catalog_identity;
+use sea_orm::{
+    ExprTrait,
+    sea_query::{Expr, Query},
+};
+use std::collections;
+use sync_orm::causal_store;
+use tokio::task;
+use tokio::time as tokio_time;
 
 pub async fn get_magic_cover_art(
     main_db: &DatabaseConnection,
@@ -95,7 +109,7 @@ fn bake_cover_art_by_cover_arts(
             continue;
         }
         let digest = blake3::hash(&cover_art.binary).to_hex().to_string();
-        if migration::catalog_identity::artwork(&digest).to_string() != cover_art.source_uuid
+        if catalog_identity::artwork(&digest).to_string() != cover_art.source_uuid
             || cover_art.content_hash.as_deref() != Some(digest.as_str())
             || cover_art.content_size != Some(cover_art.binary.len() as i64)
         {
@@ -131,7 +145,7 @@ pub async fn bake_cover_art_by_media_files(
     main_db: &DatabaseConnection,
     files: Vec<media_files::Model>,
 ) -> Result<HashMap<i32, String>> {
-    let ids: std::collections::BTreeSet<_> = files
+    let ids: collections::BTreeSet<_> = files
         .iter()
         .filter_map(|file| file.cover_art_uuid.as_deref())
         .collect();
@@ -246,24 +260,14 @@ where
                     return Ok((file, None));
                 }
                 let path = root.join(&file.directory).join(&file.file_name);
-                let expected = match (&file.content_hash, file.content_size) {
-                    (Some(hash), Some(size)) if size >= 0 => Some(BlobRef {
-                        digest: hash.clone(),
-                        size: size as u64,
-                    }),
-                    _ => None,
-                };
-                let inspected = tokio::task::spawn_blocking(move || {
+                let expected = file_reference(&file);
+                let inspected = task::spawn_blocking(move || {
                     if let Some(expected) = &expected
                         && hash_file(&fs, &path).ok().as_ref() != Some(expected)
                     {
                         return None;
                     }
-                    let art = metadata::cover_art::extract_cover_art_binary_checked(
-                        &fs,
-                        Some(&root),
-                        &path,
-                    );
+                    let art = cover_art::extract_cover_art_binary_checked(&fs, Some(&root), &path);
                     if let Some(expected) = &expected
                         && hash_file(&fs, &path).ok().as_ref() != Some(expected)
                     {
@@ -302,20 +306,191 @@ where
     Ok(processed)
 }
 
+/// Revalidate checked folder artwork from the audio scan's existing local filesystem walk.
+pub(super) async fn refresh_checked_external_artwork(
+    fsio: &FsIo,
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+    root: &Path,
+    scanned_directories: collections::HashSet<String>,
+    possible_covers: collections::HashSet<PathBuf>,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(());
+    }
+    let fs = fsio.clone();
+    let scan_root = root.to_owned();
+    let selection_cancel = cancel.cloned();
+    // A parent cover may serve several disc directories. Keep one image in
+    // memory at a time and apply it to all the directories that selected it.
+    let by_cover = task::spawn_blocking(move || {
+        group_external_artwork_directories(
+            &fs,
+            &scan_root,
+            scanned_directories,
+            &possible_covers,
+            selection_cancel.as_ref(),
+        )
+    })
+    .await?;
+
+    'group: for (path, directories) in by_cover {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        let fs = fsio.clone();
+        let mut body =
+            match task::spawn_blocking(move || path.as_ref().map(|path| fs.read(path)).transpose())
+                .await?
+            {
+                Ok(body) => body,
+                Err(error) => {
+                    log::warn!("Unable to read external artwork: {error:#}");
+                    continue;
+                }
+            };
+        let wanted = body.as_ref().map(|body| {
+            catalog_identity::artwork(blake3::hash(body).to_hex().as_ref()).to_string()
+        });
+        let mut art = None;
+        for directories in directories.chunks(48) {
+            for current in checked_tracks_without_embedded_artwork(db, directories).await? {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(());
+                }
+                if !artwork_inspection_is_current(&current) || current.cover_art_uuid == wanted {
+                    continue;
+                }
+                // An artwork edit may outlive the indexed audio. Verify its
+                // bytes before publishing a new assignment for this identity.
+                let Some(expected) = file_reference(&current) else {
+                    continue;
+                };
+                let fs = fsio.clone();
+                let path = root.join(&current.directory).join(&current.file_name);
+                let still_current = task::spawn_blocking(move || {
+                    hash_file(&fs, &path).ok().as_ref() == Some(&expected)
+                })
+                .await?;
+                if !still_current {
+                    continue;
+                }
+                if let Some(bytes) = body.take() {
+                    match task::spawn_blocking(move || cover_art::cover_from_bytes(bytes)).await? {
+                        Ok(decoded) => art = Some(decoded),
+                        Err(error) => {
+                            log::warn!("Unable to decode external artwork: {error:#}");
+                            continue 'group;
+                        }
+                    }
+                }
+                if let Err(error) = assign_inspected(db, store, &current, art.clone()).await {
+                    if super::metadata::is_fatal_scan_error(&error) {
+                        return Err(error);
+                    }
+                    log::warn!("artwork assignment for {} failed: {error:#}", current.id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn group_external_artwork_directories(
+    fsio: &FsIo,
+    root: &Path,
+    directories: collections::HashSet<String>,
+    possible_covers: &collections::HashSet<PathBuf>,
+    cancel: Option<&CancellationToken>,
+) -> HashMap<Option<PathBuf>, Vec<String>> {
+    let mut locations = HashMap::new();
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    'directory: for directory in directories {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        let track_directory = root.join(&directory);
+        let mut selected = None;
+        for ancestor in track_directory
+            .ancestors()
+            .take_while(|dir| dir.starts_with(root))
+        {
+            if !possible_covers.contains(ancestor) {
+                continue;
+            }
+            match locations
+                .entry(ancestor.to_owned())
+                .or_insert_with(|| cover_art::find_external_cover_in_directory(fsio, ancestor))
+            {
+                Ok(Some(path)) => {
+                    selected = Some(path.clone());
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("Unable to inspect external artwork in {ancestor:?}: {error:#}");
+                    continue 'directory;
+                }
+            }
+        }
+        groups.entry(selected).or_default().push(directory);
+    }
+    groups
+}
+
+async fn checked_tracks_without_embedded_artwork(
+    db: &DatabaseConnection,
+    directories: &[String],
+) -> Result<Vec<media_files::Model>> {
+    use super::resolved_metadata::CreditScope;
+    let track_id = Expr::col(media_files::Column::Id.as_column_ref());
+    let known_audio = Query::select()
+        .column(native_audio::Column::FileId)
+        .from(native_audio::Entity)
+        .and_where(Expr::col(native_audio::Column::FileId.as_column_ref()).eq(track_id.clone()))
+        .to_owned();
+    // The native audio scope's artwork is embedded. Album and disc details
+    // can instead contain resolved sidecars.
+    let embedded = Query::select()
+        .column(metadata_details::Column::FileId)
+        .from(metadata_details::Entity)
+        .and_where(Expr::col(metadata_details::Column::FileId.as_column_ref()).eq(track_id))
+        .and_where(metadata_details::Column::Scope.eq(CreditScope::Audio as i32))
+        .and_where(metadata_details::Column::Artwork.is_not_null())
+        .to_owned();
+    Ok(media_files::Entity::find()
+        .filter(media_files::Column::Directory.is_in(directories.iter().cloned()))
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .filter(media_files::Column::CoverArtCheckedAt.is_not_null())
+        .filter(Expr::exists(known_audio))
+        .filter(Expr::not_exists(embedded))
+        .all(db)
+        .await?)
+}
+
+fn file_reference(file: &media_files::Model) -> Option<BlobRef> {
+    let (digest, size) = (file.content_hash.as_ref()?, file.content_size?);
+    Some(BlobRef {
+        digest: digest.clone(),
+        size: size.try_into().ok()?,
+    })
+}
+
 fn artwork_inspection_is_current(file: &media_files::Model) -> bool {
     inspection_timestamp_is_current(&file.last_modified, file.cover_art_checked_at.as_deref())
 }
 
 fn inspection_timestamp_is_current(modified: &str, checked: Option<&str>) -> bool {
-    let Some(checked) = checked.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
+    let Some(checked) = checked.and_then(|s| DateTime::parse_from_rfc3339(s).ok()) else {
         return false;
     };
     let modified = modified
         .parse::<i64>()
         .ok()
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
         .or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(modified)
+            DateTime::parse_from_rfc3339(modified)
                 .ok()
                 .map(|v| v.to_utc())
         });
@@ -458,12 +633,15 @@ pub async fn get_primary_color_by_cover_art_id(
 mod identity_tests {
     use super::*;
     use crate::sync::SeaOrmSyncStore;
+    use migration::catalog_identity;
     use migration::{Migrator, MigratorTrait};
     use sea_orm::{Database, EntityTrait, Set};
+    use std::fs;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn matching_crc_does_not_merge_distinct_bodies() -> anyhow::Result<()> {
-        let node = uuid::Uuid::new_v4();
+        let node = Uuid::new_v4();
         let _ = migration::initialize_node_id(node.to_string());
         let db = Database::connect("sqlite::memory:").await?;
         Migrator::up(&db, None).await?;
@@ -517,8 +695,8 @@ mod identity_tests {
             .collect::<Vec<_>>();
         let baked = bake_cover_art_by_cover_art_ids(&FsIo::new(), &db, ids.clone()).await?;
         assert_ne!(baked[&ids[0]], baked[&ids[1]]);
-        assert_eq!(std::fs::read(&baked[&ids[0]])?, vec![1, 2, 3]);
-        assert_eq!(std::fs::read(&baked[&ids[1]])?, vec![4, 5, 6]);
+        assert_eq!(fs::read(&baked[&ids[0]])?, vec![1, 2, 3]);
+        assert_eq!(fs::read(&baked[&ids[1]])?, vec![4, 5, 6]);
         for file in files {
             let art = media_cover_art::Entity::find()
                 .filter(media_cover_art::Column::SourceUuid.eq(file.cover_art_uuid.unwrap()))
@@ -528,7 +706,7 @@ mod identity_tests {
             let digest = blake3::hash(&art.binary).to_hex().to_string();
             assert_eq!(
                 art.source_uuid,
-                migration::catalog_identity::artwork(&digest).to_string()
+                catalog_identity::artwork(&digest).to_string()
             );
         }
         Ok(())
@@ -556,7 +734,7 @@ pub fn verify_body(id: Uuid, digest: &str, size: u64, body: &[u8]) -> Result<()>
         "artwork digest mismatch"
     );
     ensure!(
-        migration::catalog_identity::artwork(digest) == id,
+        catalog_identity::artwork(digest) == id,
         "artwork identity mismatch"
     );
     Ok(())
@@ -565,11 +743,12 @@ pub fn verify_body(id: Uuid, digest: &str, size: u64, body: &[u8]) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use migration::catalog_identity;
     #[test]
     fn rejects_wrong_size_digest_and_identity() {
         let body = b"artwork bytes";
         let digest = blake3::hash(body).to_hex().to_string();
-        let id = migration::catalog_identity::artwork(&digest);
+        let id = catalog_identity::artwork(&digest);
         assert!(verify_body(id, &digest, body.len() as u64, body).is_ok());
         assert!(verify_body(id, &digest, body.len() as u64 + 1, body).is_err());
         assert!(verify_body(id, &digest, body.len() as u64, b"corrupt data!").is_err());
@@ -653,7 +832,7 @@ pub async fn assign_inspected(
     db: &sea_orm::DatabaseConnection,
     store: &crate::sync::SeaOrmSyncStore,
     observed: &media_files::Model,
-    art: Option<metadata::cover_art::CoverArt>,
+    art: Option<cover_art::CoverArt>,
 ) -> Result<()> {
     use crate::entities::media_files;
     use crate::sync::model::{Collection, ObjectKey, author_source_on};
@@ -669,6 +848,8 @@ pub async fn assign_inspected(
         .ok_or_else(|| anyhow::anyhow!("inspected file disappeared"))?;
     ensure!(
         current.source_uuid == observed.source_uuid
+            && current.directory == observed.directory
+            && current.file_name == observed.file_name
             && current.last_modified == observed.last_modified
             && current.content_hash == observed.content_hash
             && current.content_size == observed.content_size
@@ -677,7 +858,7 @@ pub async fn assign_inspected(
     );
     let artwork_id = if let Some(art) = art {
         let digest = blake3::hash(&art.data).to_hex().to_string();
-        let id = migration::catalog_identity::artwork(&digest);
+        let id = catalog_identity::artwork(&digest);
         let size = art.data.len() as u64;
         attach_body(&tx, id, &digest, size, art.data, Some(art.primary_color)).await?;
         let key = ObjectKey {
@@ -696,7 +877,7 @@ pub async fn assign_inspected(
         )
         .col_expr(
             media_files::Column::CoverArtCheckedAt,
-            Expr::value(Some(chrono::Utc::now().to_rfc3339())),
+            Expr::value(Some(Utc::now().to_rfc3339())),
         )
         .filter(media_files::Column::Id.eq(current.id))
         .exec(&tx)
@@ -781,7 +962,7 @@ pub async fn artwork_candidates(
     db: &DatabaseConnection,
     store: &crate::sync::SeaOrmSyncStore,
     cursor: Option<Uuid>,
-) -> Result<sync_orm::causal_store::ProjectedPage<RuneModel>> {
+) -> Result<causal_store::ProjectedPage<RuneModel>> {
     use sea_orm::TransactionTrait;
     let tx = db.begin().await?;
     let page = crate_sync_accepted::AcceptedState::new(&tx, store)
@@ -805,6 +986,7 @@ mod received_body_tests {
         LibrarySyncStore,
         model::{Artwork, Collection, ObjectKey, Payload},
     };
+    use migration::catalog_identity;
     use sea_orm::{Database, sea_query::Expr};
 
     #[tokio::test]
@@ -815,7 +997,7 @@ mod received_body_tests {
         let library = LibrarySyncStore::open(db.clone(), actor, None).await?;
         let bytes = b"verified artwork bytes".to_vec();
         let digest = blake3::hash(&bytes).to_hex().to_string();
-        let id = migration::catalog_identity::artwork(&digest);
+        let id = catalog_identity::artwork(&digest);
         let key = ObjectKey {
             collection: Collection::Artworks,
             id,
@@ -885,8 +1067,8 @@ pub async fn fetch_missing(
     store: &SeaOrmSyncStore,
     server: &str,
     client: &reqwest::Client,
-    cursor: &mut http_request::sync::PageCursor,
-    deadline: tokio::time::Instant,
+    cursor: &mut http_request_sync::PageCursor,
+    deadline: tokio_time::Instant,
 ) -> Result<(usize, usize)> {
     use crate::sync::model::Payload;
     use std::ops::ControlFlow;
@@ -895,7 +1077,7 @@ pub async fn fetch_missing(
     use tokio::time::Instant;
     let attached = AtomicUsize::new(0);
     let pending = AtomicUsize::new(0);
-    http_request::sync::visit_page(
+    http_request_sync::visit_page(
         cursor,
         |cursor| async move {
             let page = artwork_candidates(db, store, cursor).await?;
@@ -921,11 +1103,11 @@ pub async fn fetch_missing(
                     return Ok(ControlFlow::Continue(()));
                 }
                 let limit = deadline.min(Instant::now() + Duration::from_secs(1));
-                let result = tokio::time::timeout_at(limit, async {
+                let result = tokio_time::timeout_at(limit, async {
                     let body = artwork.body()?;
                     let url = format!("{}/sync/artworks/{id}", server.trim_end_matches('/'));
                     let bytes =
-                        http_request::sync::fetch_bounded(client, &url, body.size, limit).await?;
+                        http_request_sync::fetch_bounded(client, &url, body.size, limit).await?;
                     attach_received_body(db, store, id, &artwork, bytes).await?;
                     Ok::<_, anyhow::Error>(())
                 })

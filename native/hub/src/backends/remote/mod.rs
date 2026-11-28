@@ -1,8 +1,11 @@
 use crate::node::{HandoffPlaybackEvent, HandoffPlaybackReport, NodeContext};
 use crate::request_error::ExpectedRequestError;
 use crate::request_owner::OpenLibrary;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
+use reqwest::Client;
+use reqwest::StatusCode;
+use reqwest::header;
+use std::fmt;
+use std::result;
 use std::{
     collections::HashMap,
     sync::{
@@ -11,6 +14,9 @@ use std::{
     },
     time::Duration,
 };
+use tokio::task;
+use tokio::time as tokio_time;
+use url::Url;
 
 use anyhow::{Context, Result};
 use database::library_registry::LibraryRecordId;
@@ -50,10 +56,9 @@ use crate::{
     },
     visualizer::ChartItem,
 };
-#[cfg(test)]
-use ::discovery::protocol_version::PROTOCOL_VERSION;
 use ::discovery::protocol_version::{
-    Compatibility, DEVICE_ALIAS_HEADER, PROTOCOL_VERSION_HEADER, ProtocolVersion, compatibility,
+    Compatibility, DEVICE_ALIAS_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ProtocolVersion,
+    compatibility,
 };
 use ::discovery::{
     client::{CertValidator, select_best_host},
@@ -171,7 +176,7 @@ impl RemoteConnectError {
     }
 }
 
-fn protocol(error: impl std::fmt::Display) -> RemoteConnectError {
+fn protocol(error: impl fmt::Display) -> RemoteConnectError {
     RemoteConnectError::Protocol(error.to_string())
 }
 
@@ -180,7 +185,7 @@ pub(crate) fn token_error(error: anyhow::Error) -> RemoteConnectError {
     if let Some(error) = error.downcast_ref::<reqwest::Error>() {
         if matches!(
             error.status(),
-            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
         ) {
             return RemoteConnectError::NotAuthorized;
         }
@@ -191,7 +196,32 @@ pub(crate) fn token_error(error: anyhow::Error) -> RemoteConnectError {
     protocol(error)
 }
 
-pub(crate) type RemoteStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// A WebSocket stream to a paired Rune server's control endpoint.
+pub type RemoteStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Connects to a paired Rune server's control socket with the certificate trust,
+/// authorization and protocol handshake the remote backend requires.
+///
+/// The server must list this device as approved. The returned stream has passed
+/// the pinned TLS check, the bearer-token authorization and the protocol version
+/// checks on both the request and the server's response.
+pub async fn connect_controller(
+    host: &str,
+    port: u16,
+    config_path: &str,
+    validator: CertValidator,
+) -> std::result::Result<RemoteStream, RemoteConnectError> {
+    connect_remote_with_version(
+        host,
+        port,
+        config_path,
+        validator,
+        &SyncTokenStore::default(),
+        PROTOCOL_VERSION,
+    )
+    .await
+}
+
 type PendingReplies = Arc<Mutex<HashMap<Uuid, oneshot::Sender<Result<(String, Vec<u8>)>>>>>;
 
 /// A node-owned control connection to a remote renderer.
@@ -213,10 +243,8 @@ pub struct RendererLink {
     cancel: CancellationToken,
     locally_detached: Arc<AtomicBool>,
     pending_replies: PendingReplies,
-    #[cfg(test)]
-    sent_requests: AtomicUsize,
     node: Weak<NodeContext>,
-    reader: tokio::task::JoinHandle<()>,
+    reader: task::JoinHandle<()>,
 }
 
 impl RendererLink {
@@ -224,7 +252,7 @@ impl RendererLink {
         node: Arc<NodeContext>,
         fingerprint: &str,
         link_use: RendererLinkUse,
-    ) -> std::result::Result<(Self, String, String), RemoteConnectError> {
+    ) -> result::Result<(Self, String, String), RemoteConnectError> {
         Self::connect_with_addresses(node, fingerprint, None, link_use).await
     }
 
@@ -233,7 +261,7 @@ impl RendererLink {
         fingerprint: &str,
         addresses: Option<Vec<String>>,
         link_use: RendererLinkUse,
-    ) -> std::result::Result<(Self, String, String), RemoteConnectError> {
+    ) -> result::Result<(Self, String, String), RemoteConnectError> {
         let validator = node.cert_validator.read().await.clone();
         let trusted_hosts = validator.get_hosts_for_fingerprint(fingerprint).await;
         if trusted_hosts.is_empty() {
@@ -258,7 +286,7 @@ impl RendererLink {
             return Err(RemoteConnectError::UntrustedEndpoint);
         }
         let endpoint = select_renderer_host(&node, hosts).await?;
-        let parsed = url::Url::parse(&endpoint).map_err(protocol)?;
+        let parsed = Url::parse(&endpoint).map_err(protocol)?;
         let host = parsed
             .host_str()
             .ok_or_else(|| protocol("invalid renderer host"))?;
@@ -309,6 +337,9 @@ impl RendererLink {
             .map(|library_id| Uuid::parse_str(&library_id).map_err(protocol))
             .transpose()?;
         link.set_active_library_id(library_id);
+        // A connection reaching the renderer is the one moment stale handoff blocks from a
+        // rollback whose outcome was lost can be asked about again.
+        node.reconcile_handoff_rollbacks(&link).await;
         Ok((link, host.to_owned(), alias))
     }
 
@@ -366,7 +397,7 @@ impl RendererLink {
                                     .send(TungsteniteMessage::Close(frame.clone()))
                                     .await
                             };
-                            match tokio::time::timeout(Duration::from_secs(1), reply).await {
+                            match tokio_time::timeout(Duration::from_secs(1), reply).await {
                                 Ok(Ok(())) => {}
                                 Ok(Err(error)) => {
                                     detail = format!(
@@ -405,8 +436,6 @@ impl RendererLink {
             cancel,
             locally_detached,
             pending_replies,
-            #[cfg(test)]
-            sent_requests: AtomicUsize::new(0),
             node: Arc::downgrade(&node),
             reader,
         }
@@ -496,7 +525,7 @@ impl RendererLink {
                 .send(TungsteniteMessage::Binary(frame.into()))
                 .await
         };
-        let send_result = tokio::time::timeout(Duration::from_secs(10), send).await;
+        let send_result = tokio_time::timeout(Duration::from_secs(10), send).await;
         let send_error = match send_result {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(format!("Could not send request to renderer: {error}")),
@@ -507,9 +536,7 @@ impl RendererLink {
             self.report_send_failure(detail).await;
             return Err(ExpectedRequestError::Unavailable { what: "renderer" }.into());
         }
-        #[cfg(test)]
-        self.sent_requests.fetch_add(1, Ordering::Relaxed);
-        match tokio::time::timeout(Duration::from_secs(30), receiver).await {
+        match tokio_time::timeout(Duration::from_secs(30), receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) | Err(_) => {
                 self.pending_replies.lock().await.remove(&request_id);
@@ -535,11 +562,6 @@ impl RendererLink {
 
     pub(crate) fn active_library_id(&self) -> Option<Uuid> {
         self.active_library_id.read().ok().and_then(|value| *value)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sent_request_count(&self) -> usize {
-        self.sent_requests.load(Ordering::Relaxed)
     }
 
     fn set_active_library_id(&self, library_id: Option<Uuid>) {
@@ -611,7 +633,7 @@ async fn register_session_handlers(
                 let current_link = node.renderer_link().ok().flatten();
                 let active = current_link.as_ref().is_some_and(|link| link.id() == id);
                 if event_name == "RequestCapabilities" {
-                    match rinf::deserialize::<RequestCapabilities>(&payload) {
+                    match RequestCapabilities::from_peer(&payload) {
                         Ok(capabilities) => {
                             let library_id = capabilities
                                 .library_id
@@ -645,6 +667,8 @@ async fn register_session_handlers(
                 match decode(&payload) {
                     Ok(message) => {
                         if let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>() {
+                            #[cfg(target_os = "linux")]
+                            node.publish_renderer_mpris_status(id, status);
                             node.publish_handoff_playback_event(HandoffPlaybackEvent {
                                 link: id,
                                 report: HandoffPlaybackReport::Status(Box::new(status.clone())),
@@ -754,8 +778,8 @@ async fn connect_remote_with_version(
     validator: CertValidator,
     sync_tokens: &SyncTokenStore,
     local_version: ProtocolVersion,
-) -> std::result::Result<RemoteStream, RemoteConnectError> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+) -> result::Result<RemoteStream, RemoteConnectError> {
+    tokio_time::timeout(Duration::from_secs(10), async {
         let entries = validator.clone_trusted_entries().await;
         if !entries.iter().any(|(_, hosts)| {
             hosts.iter().any(|candidate| {
@@ -780,7 +804,7 @@ async fn connect_remote_with_version(
             .await
             .map_err(protocol)?;
         let pinned_config = tls_config(validator, &server_fingerprint);
-        let client = reqwest::Client::builder()
+        let client = Client::builder()
             .use_preconfigured_tls(pinned_config.clone())
             .redirect(Policy::none())
             .build()
@@ -804,7 +828,7 @@ async fn connect_remote_with_version(
             .to_string();
         let mut request = url.as_str().into_client_request().map_err(protocol)?;
         request.headers_mut().insert(
-            reqwest::header::AUTHORIZATION,
+            header::AUTHORIZATION,
             format!("Bearer {token}").parse().map_err(protocol)?,
         );
         request.headers_mut().insert(
@@ -821,7 +845,7 @@ async fn connect_remote_with_version(
         let (stream, response) = match result {
             Ok(connection) => connection,
             Err(TungsteniteError::Http(response))
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED =>
+                if response.status() == StatusCode::UNAUTHORIZED =>
             {
                 sync_tokens.invalidate(&server_fingerprint, &base);
                 let fresh_token = obtain_or_reuse_token(
@@ -836,7 +860,7 @@ async fn connect_remote_with_version(
                 .map_err(token_error)?;
                 let mut retry = url.as_str().into_client_request().map_err(protocol)?;
                 retry.headers_mut().insert(
-                    reqwest::header::AUTHORIZATION,
+                    header::AUTHORIZATION,
                     format!("Bearer {fresh_token}").parse().map_err(protocol)?,
                 );
                 retry.headers_mut().insert(
@@ -879,9 +903,7 @@ fn map_websocket_connect_error(
 ) -> RemoteConnectError {
     error!("WebSocket upgrade failed: {error}");
     match error {
-        TungsteniteError::Http(response)
-            if response.status() == reqwest::StatusCode::UPGRADE_REQUIRED =>
-        {
+        TungsteniteError::Http(response) if response.status() == StatusCode::UPGRADE_REQUIRED => {
             let peer = response
                 .headers()
                 .get(PROTOCOL_VERSION_HEADER)
@@ -946,7 +968,9 @@ pub(crate) async fn open_remote_library_for_fingerprint(
         RendererLinkUse::Control,
     )
     .await?;
-    link.call(&RefreshSessionRequest { call_id: None }).await?;
+    // The renderer answers the session refresh only after it has re-emitted its
+    // session. Install the link before asking, as the reconnect does, so those
+    // events reach the UI instead of being discarded as not yet installed.
     let mut params = node.params_for_ui()?;
     params.library_id = link.active_library_id();
     let params = Arc::new(params);
@@ -957,6 +981,11 @@ pub(crate) async fn open_remote_library_for_fingerprint(
     node.install_renderer_link(link, alias)?;
     node.transition_current_player(previous_player, node.current_player()?)
         .await?;
+    if let Some(link) = node.renderer_link()?
+        && let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await
+    {
+        log::warn!("Remote library opened, but its state refresh failed: {error:#}");
+    }
     listen_local_gui(&params, &params.main_token);
     Ok((params, generation))
 }
@@ -964,12 +993,12 @@ pub(crate) async fn open_remote_library_for_fingerprint(
 pub(crate) async fn select_renderer_host(
     node: &NodeContext,
     hosts: Vec<String>,
-) -> std::result::Result<String, RemoteConnectError> {
+) -> result::Result<String, RemoteConnectError> {
     let validator = node.cert_validator.read().await.clone();
     let client_config = Arc::new(validator).into_client_config();
     let hosts = hosts
         .into_iter()
-        .map(|host| -> std::result::Result<String, RemoteConnectError> {
+        .map(|host| -> result::Result<String, RemoteConnectError> {
             if host.contains("://") {
                 Ok(host)
             } else {
@@ -980,7 +1009,7 @@ pub(crate) async fn select_renderer_host(
                     .map_err(protocol)
             }
         })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<result::Result<Vec<_>, _>>()?;
     select_best_host(hosts, Arc::new(client_config))
         .await
         .map_err(|error| {
@@ -995,6 +1024,7 @@ pub(crate) use loss_tests::connect_remote;
 #[cfg(test)]
 mod loss_tests {
     use super::*;
+    use std::result;
 
     pub(crate) async fn connect_remote(
         host: &str,
@@ -1002,7 +1032,7 @@ mod loss_tests {
         config_path: &str,
         validator: CertValidator,
         sync_tokens: &SyncTokenStore,
-    ) -> std::result::Result<RemoteStream, RemoteConnectError> {
+    ) -> result::Result<RemoteStream, RemoteConnectError> {
         connect_remote_with_version(
             host,
             port,

@@ -18,15 +18,16 @@ use crate::{
     Signal, TypedRequest,
     backends::remote::RendererLink,
     library_pool::LibraryHandle,
-    macros::{RequestScope, RequestSlots},
-    messages::{RemoveDownloadRuleRequest, SetDownloadRuleRequest},
+    macros::{BodyLibraries, RequestScope, RequestSlots},
+    messages::{CastLibraryState, RemoveDownloadRuleRequest, SetDownloadRuleRequest},
     node::NodeContext,
     request_error::ExpectedRequestError,
     rpc::{Slot, TargetRequest},
-    subsonic_binding::SubsonicBinding,
+    service::{ServiceBinding, ServicePlayer, item_slots},
     utils::{GlobalParams, ParamsExtractor},
     visualizer::RANDOM_COVERS,
 };
+use uuid::Uuid;
 
 /// The implementation currently connected to the UI as its library.
 #[derive(Clone)]
@@ -37,7 +38,7 @@ pub(crate) enum OpenLibrary {
         reconnecting: Option<String>,
         link: Option<Arc<RendererLink>>,
     },
-    Subsonic(Arc<SubsonicBinding>),
+    Service(Arc<dyn ServiceBinding>),
 }
 
 /// The implementation currently connected to the UI as its player.
@@ -48,7 +49,71 @@ pub(crate) enum CurrentPlayer {
         link: Option<Arc<RendererLink>>,
         reconnecting: Option<String>,
     },
-    SubsonicJukebox(Arc<SubsonicBinding>),
+    /// The own player of the open service library, which its binding controls.
+    ServicePlayer(Arc<dyn ServicePlayer>),
+}
+
+/// Refuses to send another device anything that names a library kept on this device, such as a
+/// streaming service account signed in here: no other device holds that library, so none can
+/// play or read it. It is the rule the websocket filter applies to what this device
+/// broadcasts, and like it, it counts a library as kept when the policy cannot tell.
+/// `visit_libraries` visits the libraries a request names. Items to load onto the other
+/// device's player are refused as a cast that is not possible, anything else as unavailable.
+pub(crate) fn refuse_libraries_kept_here<'a>(
+    node: &NodeContext,
+    loads_player: bool,
+    visit_libraries: impl FnOnce(&mut dyn FnMut(&'a str)),
+) -> Result<()> {
+    let mut kept = None;
+    visit_libraries(&mut |library_id: &'a str| {
+        if kept.is_none() && library_kept_here(node, library_id) {
+            kept = Some(library_id);
+        }
+    });
+    match kept {
+        Some(library_id) if loads_player => Err(ExpectedRequestError::CastNotPossible {
+            library_id: library_id.to_owned(),
+            state: CastLibraryState::NotHeld,
+        }
+        .into()),
+        Some(_) => Err(ExpectedRequestError::Unavailable {
+            what: "library kept on this device",
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// Whether the library of `library_id`, as it appears on the wire, is kept on this device.
+fn library_kept_here(node: &NodeContext, library_id: &str) -> bool {
+    Uuid::parse_str(library_id)
+        .is_ok_and(|library_id| node.access_policy.is_device_only(library_id))
+}
+
+/// Whether `request` names a library and every library it names is kept on this device.
+fn names_only_libraries_kept_here<R: TargetRequest>(node: &NodeContext, request: &R) -> bool {
+    let (mut named, mut all_kept) = (false, true);
+    request.visit_forwarded_libraries(&mut |library_id| {
+        named = true;
+        all_kept &= library_kept_here(node, library_id);
+    });
+    named && all_kept
+}
+
+/// A copy of `request` without the items it lists of libraries kept on this device, when it
+/// lists any: it names them only to skip or select them, and the other device has no use for
+/// them. None when it lists none, so the request goes as it is.
+fn without_items_kept_here<R>(node: &NodeContext, request: &R) -> Result<Option<R>>
+where
+    R: TargetRequest + DartSignal + Serialize,
+{
+    let kept = |library_id: &str| library_kept_here(node, library_id);
+    if !request.forwarded_lists_kept(&kept) {
+        return Ok(None);
+    }
+    let mut copy: R = rinf::deserialize(&rinf::serialize(request)?)?;
+    copy.leave_kept_out_of_forwarded(&kept);
+    Ok(Some(copy))
 }
 
 /// Executes requests for one concrete library or player implementation.
@@ -63,12 +128,7 @@ pub(crate) enum Implementation {
         link: Option<Arc<RendererLink>>,
         reconnecting: Option<String>,
     },
-    Subsonic(Arc<SubsonicBinding>),
-    #[cfg(test)]
-    TestOverride {
-        implementation: Box<Implementation>,
-        slots: RequestSlots,
-    },
+    Service(Arc<dyn ServiceBinding>),
 }
 
 impl Implementation {
@@ -77,15 +137,19 @@ impl Implementation {
         item: &PlayingItem,
         node: &NodeContext,
     ) -> Result<(Option<String>, Vec<String>)> {
-        match self.execution_implementation() {
-            Self::Subsonic(binding) => binding.visualizer_covers(item).await,
+        match self {
+            Self::Service(binding) => {
+                let PlayingItem::LibraryTrack { track, .. } = item else {
+                    anyhow::bail!("Service visualizer item is not a library track");
+                };
+                binding.visualizer_covers(track).await
+            }
             _ => {
                 let PlayingItem::LibraryTrack { library_id, .. } = item else {
                     anyhow::bail!("Visualizer item does not belong to a library");
                 };
                 let library = node.library_pool.acquire(*library_id).await?;
                 let (_, playing) = self.item_metadata(item, true, &library).await?;
-                let queue = node.session_queue_for_library(*library_id).await?;
                 let files = query_mix_media_files(
                     &library.main_db,
                     &library.recommend_db,
@@ -95,7 +159,8 @@ impl Implementation {
                     ],
                     0,
                     RANDOM_COVERS,
-                    &queue,
+                    // The query has no `lib::queue`, so it selects nothing from a queue.
+                    &[],
                 )
                 .await?;
                 let ids = files.iter().map(|file| file.id).collect::<Vec<_>>();
@@ -119,12 +184,12 @@ impl Implementation {
         with_cover: bool,
         library: &LibraryHandle,
     ) -> Result<(PlayingItemMetadataSummary, Option<String>)> {
-        match self.execution_implementation() {
-            Self::Subsonic(binding) => {
-                let PlayingItem::LibraryTrack { library_id, track } = item else {
-                    anyhow::bail!("Subsonic library item is not a library track");
+        match self {
+            Self::Service(binding) => {
+                let PlayingItem::LibraryTrack { track, .. } = item else {
+                    anyhow::bail!("Service library item is not a library track");
                 };
-                binding.item_metadata(*library_id, track, with_cover).await
+                binding.item_metadata(track, with_cover).await
             }
             _ => {
                 let dispatcher = PlayingItemActionDispatcher::new();
@@ -149,18 +214,14 @@ impl Implementation {
     }
 
     pub(crate) async fn track_started(&self, item: &PlayingItem, start_time: u64) {
-        if let (Self::Subsonic(binding), PlayingItem::LibraryTrack { track, .. }) =
-            (self.execution_implementation(), item)
-        {
-            binding.report_track_started_at(track, start_time).await;
+        if let (Self::Service(binding), PlayingItem::LibraryTrack { track, .. }) = (self, item) {
+            binding.track_started(track, start_time).await;
         }
     }
 
     pub(crate) async fn track_played_through(&self, item: &PlayingItem) {
-        if let (Self::Subsonic(binding), PlayingItem::LibraryTrack { track, .. }) =
-            (self.execution_implementation(), item)
-        {
-            binding.report_track_played(track).await;
+        if let (Self::Service(binding), PlayingItem::LibraryTrack { track, .. }) = (self, item) {
+            binding.track_played_through(track).await;
         }
     }
 
@@ -169,10 +230,11 @@ impl Implementation {
         item: &PlayingItem,
         library: &LibraryHandle,
     ) -> Result<()> {
-        let Self::Subsonic(_) = self.execution_implementation() else {
+        // A service counts the plays of its own tracks, which have no local statistics.
+        let Self::Service(_) = self else {
             if let PlayingItem::LibraryTrack { track, .. } = item {
                 let file_uuid =
-                    uuid::Uuid::parse_str(track).context("Invalid Rune library track UUID")?;
+                    Uuid::parse_str(track).context("Invalid Rune library track UUID")?;
                 let ids = file_ids_by_uuid(&library.main_db, &[file_uuid]).await?;
                 let id = ids
                     .get(&file_uuid)
@@ -197,9 +259,22 @@ impl Implementation {
                 slots
             }
             Self::RunePeer { .. } => RequestSlots::rune(),
-            Self::Subsonic(binding) => RequestSlots::subsonic(&binding.probe),
-            #[cfg(test)]
-            Self::TestOverride { slots, .. } => *slots,
+            Self::Service(binding) => binding.slots(),
+        }
+    }
+
+    /// How this implementation answers the requests routed by item about the items of its own
+    /// library. The slots of other requests mean nothing here. An open service library leaves
+    /// those requests to the library of each item named, while its own items have what the
+    /// service declares for them, with what the user chose for the library.
+    pub(crate) fn item_slots(&self) -> RequestSlots {
+        match self {
+            Self::Service(binding) => item_slots(binding.service(), binding.online_lyrics()),
+            // A Rune library answers about its items as it answers as the open library: here,
+            // or through the device that holds it. The session resolves each item it plays to
+            // the library this device holds of it, so a peer's slots apply only to an item a
+            // peer answers for.
+            Self::Local | Self::LocalBeside(_) | Self::RunePeer { .. } => self.slots(),
         }
     }
 
@@ -218,26 +293,40 @@ impl Implementation {
             + Serialize,
         <R as TypedRequest>::Response: DeserializeOwned,
     {
-        match self.execution_implementation() {
-            Self::RunePeer {
-                reconnecting: Some(alias),
-                ..
-            } => {
-                return Err(ExpectedRequestError::Reconnecting {
-                    alias: alias.clone(),
-                }
-                .into());
-            }
-            Self::RunePeer { link: None, .. } => {
-                return Err(ExpectedRequestError::Unavailable {
-                    what: "remote UI library",
-                }
-                .into());
-            }
-            _ => {}
+        let mut slot = R::slot(&self.slots());
+        let mut answered_here = false;
+        // An item of a library kept here is answered here, by the binding of its own library,
+        // as when a library of this device is open, even while the remote library reconnects.
+        if slot == Slot::Forward
+            && R::ROUTED_BY_ITEM
+            && names_only_libraries_kept_here(&params.node, request)
+        {
+            slot = Slot::Native;
+            answered_here = true;
         }
 
-        match R::slot(&self.slots()) {
+        if !answered_here {
+            match self {
+                Self::RunePeer {
+                    reconnecting: Some(alias),
+                    ..
+                } => {
+                    return Err(ExpectedRequestError::Reconnecting {
+                        alias: alias.clone(),
+                    }
+                    .into());
+                }
+                Self::RunePeer { link: None, .. } => {
+                    return Err(ExpectedRequestError::Unavailable {
+                        what: "remote UI library",
+                    }
+                    .into());
+                }
+                _ => {}
+            }
+        }
+
+        match slot {
             Slot::Native => {
                 request
                     .handle(request.extract_params(params), None, request)
@@ -246,10 +335,17 @@ impl Implementation {
             Slot::Forward => {
                 let Self::RunePeer {
                     link: Some(link), ..
-                } = self.execution_implementation()
+                } = self
                 else {
                     anyhow::bail!("Forward slot has no renderer link");
                 };
+                // Only a request whose body names items for a player loads them onto one.
+                let loads_player = matches!(R::BODY_LIBRARIES, BodyLibraries::PlayerReads);
+                refuse_libraries_kept_here(&params.node, loads_player, |visit| {
+                    request.visit_forwarded_libraries(visit)
+                })?;
+                let copy = without_items_kept_here(&params.node, request)?;
+                let request = copy.as_ref().unwrap_or(request);
                 let response = if R::SCOPE == RequestScope::Library {
                     link.call_for_current_library(request).await?
                 } else {
@@ -258,8 +354,8 @@ impl Implementation {
                 Ok(Some(response))
             }
             Slot::Translate => {
-                let Self::Subsonic(binding) = self.execution_implementation() else {
-                    anyhow::bail!("Translate slot has no Subsonic binding");
+                let Self::Service(binding) = self else {
+                    anyhow::bail!("Translate slot has no service binding");
                 };
                 request.translate(binding.as_ref()).await
             }
@@ -273,25 +369,7 @@ impl Implementation {
 
     /// Whether requests run on this device's own player and libraries.
     pub(crate) fn is_local(&self) -> bool {
-        matches!(self.execution_implementation(), Self::Local)
-    }
-
-    fn execution_implementation(&self) -> &Self {
-        match self {
-            #[cfg(test)]
-            Self::TestOverride { implementation, .. } => implementation.execution_implementation(),
-            implementation => implementation,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_slots(self, edit: impl FnOnce(&mut RequestSlots)) -> Self {
-        let mut slots = self.slots();
-        edit(&mut slots);
-        Self::TestOverride {
-            implementation: Box::new(self),
-            slots,
-        }
+        matches!(self, Self::Local)
     }
 }
 
@@ -303,7 +381,7 @@ impl OpenLibrary {
                 link: link.as_ref().map(Arc::clone),
                 reconnecting: reconnecting.clone(),
             },
-            Self::Subsonic(binding) => Implementation::Subsonic(Arc::clone(binding)),
+            Self::Service(binding) => Implementation::Service(Arc::clone(binding)),
         }
     }
 
@@ -312,9 +390,7 @@ impl OpenLibrary {
     pub(crate) fn node_implementation(&self) -> Implementation {
         match self {
             Self::Closed | Self::Local | Self::RunePeer { .. } => Implementation::Local,
-            Self::Subsonic(binding) => {
-                Implementation::LocalBeside(Box::new(RequestSlots::subsonic(&binding.probe)))
-            }
+            Self::Service(binding) => Implementation::LocalBeside(Box::new(binding.slots())),
         }
     }
 }
@@ -363,7 +439,7 @@ impl CurrentPlayer {
         match self {
             Self::Local => VisualizerInputs::Full,
             Self::RunePeer { .. } => VisualizerInputs::Full,
-            Self::SubsonicJukebox(binding) => binding.visualizer_inputs(),
+            Self::ServicePlayer(player) => player.visualizer_inputs(),
         }
     }
 
@@ -376,14 +452,14 @@ impl CurrentPlayer {
                 link: link.as_ref().map(Arc::clone),
                 reconnecting: reconnecting.clone(),
             },
-            Self::SubsonicJukebox(binding) => Implementation::Subsonic(Arc::clone(binding)),
+            Self::ServicePlayer(player) => Implementation::Service(Arc::clone(player) as _),
         }
     }
 
     pub(crate) fn suppresses_local_session_events(&self) -> bool {
         match self {
             Self::Local => false,
-            Self::RunePeer { .. } | Self::SubsonicJukebox(_) => true,
+            Self::RunePeer { .. } | Self::ServicePlayer(_) => true,
         }
     }
 }

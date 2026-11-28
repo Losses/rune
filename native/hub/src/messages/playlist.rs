@@ -1,6 +1,7 @@
 use requests::NamedLibraries;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
+use std::collections;
 
 #[derive(Clone, Serialize, Deserialize, SignalPiece)]
 pub struct Playlist {
@@ -140,6 +141,12 @@ pub struct CreateM3u8PlaylistResponse {
     pub not_found_paths: Vec<String>,
     #[serde(default)]
     pub call_id: Option<u64>,
+    /// Playlist entries that matched more than one file in the library.
+    ///
+    /// The import still adds the match with the highest database ID for each
+    /// entry.
+    #[serde(default)]
+    pub ambiguous_paths: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
@@ -186,7 +193,7 @@ pub struct FetchPlaylistOccurrencesResponse {
     pub request_id: String,
     pub entries: Vec<PlaylistOccurrence>,
     pub next: Option<PlaylistOccurrenceCursor>,
-    pub cover_art_map: std::collections::HashMap<i32, String>,
+    pub cover_art_map: collections::HashMap<i32, String>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

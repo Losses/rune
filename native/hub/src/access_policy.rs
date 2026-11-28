@@ -1,9 +1,9 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{Mutex, PoisonError, RwLock},
 };
 
 use anyhow::{Context, Result};
@@ -154,6 +154,8 @@ pub struct RuneAccessPolicy {
     snapshot: RwLock<GrantsFile>,
     writer: Mutex<()>,
     changes: watch::Sender<u64>,
+    /// Libraries no other device may reach, whatever its grants say.
+    device_only: RwLock<HashSet<Uuid>>,
 }
 impl RuneAccessPolicy {
     pub fn load(config: &Path, users: &[UserSummary]) -> Result<Self> {
@@ -208,6 +210,7 @@ impl RuneAccessPolicy {
             snapshot: RwLock::new(file.clone()),
             writer: Mutex::new(()),
             changes: watch::channel(0).0,
+            device_only: RwLock::new(HashSet::new()),
         };
         policy.persist(&file)?;
         Ok(policy)
@@ -263,11 +266,37 @@ impl RuneAccessPolicy {
             devices.insert(fingerprint.to_owned(), grants);
         })
     }
+    /// Refuse every device synchronization of `library_ids`, whatever its wildcard grants.
+    /// Connection grants are not touched.
+    pub fn deny_sync(&self, library_ids: &[Uuid]) -> Result<()> {
+        self.update(|devices| {
+            for grants in devices.values_mut() {
+                for library_id in library_ids {
+                    grants.sync.libraries.insert(*library_id, SyncLevel::None);
+                }
+            }
+        })
+    }
     /// Returns whether `peer` can see `library_id` via connection view or sync pull access.
     pub fn library_visible(&self, peer: &PeerIdentity, library_id: Uuid) -> bool {
         self.check(peer, &Action::ConnectionView { library_id })
             .is_ok()
             || self.check(peer, &Action::SyncPull { library_id }).is_ok()
+    }
+    /// Keeps `library_id` from every other device, whatever its grants say. A streaming
+    /// service account signed in here is not lent to other devices.
+    pub fn keep_on_this_device(&self, library_id: Uuid) {
+        self.device_only
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(library_id);
+    }
+    /// Whether `library_id` is kept from every other device. When the answer is unknown the
+    /// library counts as kept, so a filter built on this fails closed.
+    pub fn is_device_only(&self, library_id: Uuid) -> bool {
+        self.device_only
+            .read()
+            .map_or(true, |kept| kept.contains(&library_id))
     }
     pub fn trust_changed(&self, fingerprint: &str, status: Option<&UserStatus>) -> Result<()> {
         self.update(|devices| {
@@ -290,6 +319,24 @@ impl AccessPolicy for RuneAccessPolicy {
             .devices
             .get(&peer.fingerprint)
             .ok_or(Denial::MissingGrants)?;
+        let library_id = match action {
+            Action::ConnectionView { library_id }
+            | Action::ConnectionEdit { library_id }
+            | Action::SyncPull { library_id }
+            | Action::SyncPush { library_id } => Some(library_id),
+            Action::Control | Action::Administer => None,
+        };
+        if let Some(library_id) = library_id
+            && self
+                .device_only
+                .read()
+                .map_err(|_| Denial::Unavailable)?
+                .contains(library_id)
+        {
+            return Err(Denial::Action {
+                action: action.clone(),
+            });
+        }
         let allowed = match action {
             Action::Control => grants.control,
             Action::ConnectionView { library_id } => {
@@ -324,6 +371,7 @@ mod load_tests {
         server::{UserStatus, UserSummary},
         utils::DeviceType,
     };
+    use std::fs;
     use std::time::SystemTime;
 
     fn approved(fingerprint: &str) -> UserSummary {
@@ -348,7 +396,7 @@ mod load_tests {
     #[test]
     fn an_unreadable_file_resets_approved_devices_to_guest() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(
+        fs::write(
             dir.path().join("grants.json"),
             br#"{"version":1,"devices":{}}"#,
         )?;
@@ -365,7 +413,7 @@ mod load_tests {
         let dir = tempfile::tempdir()?;
         let shared = Uuid::new_v4();
         let unshared = Uuid::new_v4();
-        std::fs::write(
+        fs::write(
             dir.path().join("grants.json"),
             serde_json::to_vec(&serde_json::json!({
                 "version": 2,
@@ -432,7 +480,7 @@ mod load_tests {
 
         let dir = tempfile::tempdir()?;
         let unshared = Uuid::new_v4();
-        std::fs::write(
+        fs::write(
             dir.path().join("grants.json"),
             serde_json::to_vec(&serde_json::json!({
                 "version": 2,
@@ -505,8 +553,31 @@ mod load_tests {
 }
 
 #[cfg(test)]
+mod device_only_tests {
+    use super::RuneAccessPolicy;
+    use uuid::Uuid;
+
+    #[test]
+    fn an_unreadable_set_counts_every_library_as_kept() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy = RuneAccessPolicy::load(dir.path(), &[])?;
+        let kept = Uuid::new_v4();
+        policy.keep_on_this_device(kept);
+        assert!(policy.is_device_only(kept));
+        assert!(!policy.is_device_only(Uuid::new_v4()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = policy.device_only.write().unwrap();
+            panic!("poison the set");
+        }));
+        assert!(policy.is_device_only(Uuid::new_v4()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod change_tests {
-    use super::{DeviceGrants, RuneAccessPolicy};
+    use super::{ConnectionLevel, DeviceGrants, RuneAccessPolicy, SyncLevel};
+    use uuid::Uuid;
 
     #[test]
     fn unchanged_grants_do_not_notify() -> anyhow::Result<()> {
@@ -523,6 +594,47 @@ mod change_tests {
         );
         policy.set("a", DeviceGrants::my_device())?;
         assert!(changes.has_changed()?);
+        Ok(())
+    }
+
+    #[test]
+    fn denying_sync_overrides_the_wildcard_of_every_device_and_nothing_else() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let policy = RuneAccessPolicy::load(dir.path(), &[])?;
+        policy.set("full", DeviceGrants::my_device())?;
+        policy.set("guest", DeviceGrants::guest())?;
+        let (denied, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut changes = policy.changes.subscribe();
+
+        policy.deny_sync(&[denied])?;
+        assert!(changes.has_changed()?);
+        changes.borrow_and_update();
+        for fingerprint in ["full", "guest"] {
+            assert_eq!(
+                policy.grants(fingerprint)?.sync_level(denied),
+                SyncLevel::None
+            );
+        }
+        let mut expected = DeviceGrants::my_device();
+        expected.sync.libraries.insert(denied, SyncLevel::None);
+        assert_eq!(policy.grants("full")?, expected);
+        assert_eq!(
+            policy.grants("full")?.sync_level(other),
+            SyncLevel::PullPush
+        );
+        assert_eq!(
+            policy.grants("full")?.connection_level(denied),
+            ConnectionLevel::ViewEdit
+        );
+
+        // Repeating the step after a crash is not a grant change.
+        policy.deny_sync(&[denied])?;
+        assert!(!changes.has_changed()?);
+        assert!(
+            std::fs::read_to_string(dir.path().join("grants.json"))?.contains(&denied.to_string()),
+            "the denial was not saved"
+        );
         Ok(())
     }
 }

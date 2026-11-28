@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::{error, warn};
 
 use ::database::{
@@ -12,41 +12,71 @@ use ::lyric::{
 use ::metadata::reader::get_lyrics;
 
 use crate::{
-    Session, Signal,
-    handlers::playback::{playing_item_from_request, reject_remote_independent_item},
+    Session, Signal, TypedRequest,
+    handlers::playback::{
+        ItemRoutingParams, item_service_binding, item_service_slots, local_item_library,
+        playing_item_from_request, reject_remote_independent_item,
+    },
     library_pool::LibraryHandle,
     messages::*,
+    request_error::ExpectedRequestError,
+    rpc::{Slot, TargetRequest},
     utils::{GlobalParams, ParamsExtractor, require_library},
 };
 
 impl ParamsExtractor for GetLyricByTrackIdRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = ItemRoutingParams;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(),)
+        (
+            all_params.library.clone(),
+            all_params.node.clone(),
+            all_params.library_pool.clone(),
+        )
     }
 }
 
 impl Signal for GetLyricByTrackIdRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = ItemRoutingParams;
     type Response = GetLyricByTrackIdResponse;
 
     async fn handle(
         &self,
-        (library,): Self::Params,
+        (library, node, pool): Self::Params,
         session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
-        let library = require_library(library)?;
-        let fsio = &library.fsio;
-        let media_root = &library.media_root;
-        let main_db = &library.main_db;
-        let item = &dart_signal.item;
-
-        let Some(item) = item else {
+        let Some(item) = &dart_signal.item else {
+            require_library(library)?;
             return Ok(None);
         };
         reject_remote_independent_item(session.as_ref(), item)?;
+        // A streaming library's item is answered as its library declares for its items,
+        // whichever library is open: by that library's binding, or as unsupported.
+        if let Some(slots) = item_service_slots(&node, library.as_ref(), item)? {
+            return match GetLyricByTrackIdRequest::slot(&slots) {
+                Slot::Translate => {
+                    let binding = item_service_binding(&node, library.as_ref(), item)
+                        .await?
+                        .context("Streaming library is not available")?;
+                    binding
+                        .translate_get_lyric_by_track_id_request(dart_signal)
+                        .await
+                }
+                Slot::Unsupported { reason } => Err(ExpectedRequestError::Unsupported {
+                    request: GetLyricByTrackIdRequest::wire_name(),
+                    reason,
+                }
+                .into()),
+                Slot::Native | Slot::Forward => {
+                    anyhow::bail!("A streaming library's lyrics come from its service")
+                }
+            };
+        }
+        let library = local_item_library(library, &pool, item).await?;
+        let fsio = &library.fsio;
+        let media_root = &library.media_root;
+        let main_db = &library.main_db;
 
         let lines = match load_lyric_lines(fsio, media_root, main_db, item, &library).await {
             Ok(lines) => lines,
@@ -82,33 +112,44 @@ async fn load_lyric_lines(
         return Ok(Vec::new());
     };
 
-    let embedded = match get_lyrics(fsio, path) {
-        Ok(x) => x.filter(|x| !x.trim().is_empty()),
-        Err(err) => {
-            error!("Unable to read embedded lyric: path={path:?}: {err:#}");
-            None
-        }
-    };
-
-    let mut lyric = None;
-
-    if let Some(content) = embedded {
-        match parse_embedded_lyric(&content) {
-            Ok(file) if !file.lyrics.is_empty() => lyric = Some(file),
-            Ok(_) => warn!("Embedded lyric has no timed lines, falling back: path={path:?}"),
+    // Reading embedded lyrics and the sidecar search are synchronous filesystem
+    // work: on OpenDAL backends they block the calling thread on a runtime, which
+    // must not be an async worker, so both run on one blocking worker.
+    let worker_fsio = fsio.clone();
+    let worker_path = path.to_path_buf();
+    let lyric = tokio::task::spawn_blocking(move || -> Result<Option<LyricFile>> {
+        let embedded = match get_lyrics(&worker_fsio, &worker_path) {
+            Ok(x) => x.filter(|x| !x.trim().is_empty()),
             Err(err) => {
-                warn!("Unable to parse embedded lyric, falling back: path={path:?}: {err:#}")
+                error!("Unable to read embedded lyric: path={worker_path:?}: {err:#}");
+                None
+            }
+        };
+
+        if let Some(content) = embedded {
+            match parse_embedded_lyric(&content) {
+                Ok(file) if !file.lyrics.is_empty() => return Ok(Some(file)),
+                Ok(_) => {
+                    warn!("Embedded lyric has no timed lines, falling back: path={worker_path:?}")
+                }
+                Err(err) => {
+                    warn!(
+                        "Unable to parse embedded lyric, falling back: path={worker_path:?}: {err:#}"
+                    )
+                }
             }
         }
-    }
 
-    let lyric = match lyric {
-        Some(x) => x,
-        None => match parse_audio_lyrics(path.to_path_buf()) {
-            Some(Ok(x)) => x,
-            Some(Err(err)) => return Err(err.context("Unable to parse sidecar lyric")),
-            None => return Ok(Vec::new()),
-        },
+        match parse_audio_lyrics(&worker_fsio, worker_path) {
+            Some(Ok(x)) => Ok(Some(x)),
+            Some(Err(err)) => Err(err.context("Unable to parse sidecar lyric")),
+            None => Ok(None),
+        }
+    })
+    .await??;
+
+    let Some(lyric) = lyric else {
+        return Ok(Vec::new());
     };
 
     Ok(content_lines(lyric))

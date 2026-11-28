@@ -17,6 +17,8 @@ import kotlin.concurrent.thread
 class MainActivity: FlutterActivity() {
     private var popChannel: MethodChannel? = null
     private var sceneChannel: MethodChannel? = null
+    private var systemVolume: SystemVolume? = null
+    private var documentTreeRecovery: DocumentTreeRecovery? = null
 
     // Scene file paths received before Dart called takePending.
     private val pendingSceneFiles = mutableListOf<String>()
@@ -40,10 +42,18 @@ class MainActivity: FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        documentTreeRecovery = DocumentTreeRecovery(this, flutterEngine.dartExecutor.binaryMessenger)
+        // Apple Music, in a build that includes it.
+        appleMusicPlugin()?.let { flutterEngine.plugins.add(it) }
         if (!attachFlutter(flutterEngine.renderer)) {
             Log.e("Visualizer", "The hub could not take the texture registry")
         }
         popChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/pop")
+
+        // The system volume, which Rune's volume control stands for while a platform host plays.
+        systemVolume = SystemVolume(applicationContext).also {
+            it.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
 
         // Scene files: paths queue until Dart has called takePending once, then they are sent
         // with "open".
@@ -63,6 +73,22 @@ class MainActivity: FlutterActivity() {
         }
         // The file that launched the app.
         handleSceneIntent(intent)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        documentTreeRecovery?.detach()
+        documentTreeRecovery = null
+        systemVolume?.detach()
+        systemVolume = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == DocumentTreeRecovery.REQUEST_CODE) {
+            documentTreeRecovery?.onResult(resultCode, data)
+        } else {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

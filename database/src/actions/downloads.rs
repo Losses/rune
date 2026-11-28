@@ -1,5 +1,7 @@
 //! Device-local rules for keeping selected audio available offline.
-use crate::actions::file::{MANAGED_AUDIO_DIRECTORY, blob_path_for_track, is_managed_directory};
+use crate::actions::file::{
+    MANAGED_AUDIO_DIRECTORY, blob_path_for_track, canonical_download_path, is_managed_directory,
+};
 use crate::actions::mixes::query_mix_media_files;
 use crate::connection::RecommendationDbConnection;
 use crate::error::ExpectedError;
@@ -10,14 +12,15 @@ use crate::{
     entities::{media_files, mixes, sync_download_jobs, sync_download_rules},
 };
 use anyhow::{Result, ensure};
+use chrono::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use fsio::{FileIoError, FsIo};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
-    sea_query::OnConflict,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait, sea_query::OnConflict,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -35,9 +38,19 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
     for (operator, parameter) in queries {
         match QueryOperator::parse(operator, parameter).map_err(ExpectedError::from)? {
             QueryOperator::LibAll(value) | QueryOperator::LibQueue(value) => selects |= value,
-            QueryOperator::LibArtist(id)
-            | QueryOperator::LibAlbum(id)
-            | QueryOperator::LibGenre(id)
+            QueryOperator::LibRelease(_)
+            | QueryOperator::LibArtistId(_)
+            | QueryOperator::LibAlbumArtist(_)
+            | QueryOperator::LibLabel(_) => {
+                selects = true;
+            }
+            QueryOperator::LibArtist(id) | QueryOperator::LibAlbum(id) => {
+                selects = true;
+                if id == 0 {
+                    return Err(invalid("invalid offline query operator or parameter"));
+                }
+            }
+            QueryOperator::LibGenre(id)
             | QueryOperator::LibPlaylist(id)
             | QueryOperator::LibTrack(id)
             | QueryOperator::LibRandom(id) => {
@@ -51,6 +64,12 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
                 if path.is_empty() {
                     return Err(invalid("invalid offline query operator or parameter"));
                 }
+            }
+            // An offline rule is stored by what it names, so other devices apply it too. These
+            // name a device's own artist number and sections the device derives from its tags
+            // and play counts, which another device may not share, so a rule cannot hold them.
+            QueryOperator::LibArtistSection(..) | QueryOperator::LibArtistTracks(_) => {
+                return Err(invalid("invalid offline query operator or parameter"));
             }
             QueryOperator::FilterLiked(_)
             | QueryOperator::FilterAnalyzed(_)
@@ -143,19 +162,23 @@ pub struct CleanupReport {
     pub delete_failures: usize,
 }
 
-pub async fn cleanup_unselected_downloads(
-    db: &DatabaseConnection,
-    recommend_db: &RecommendationDbConnection,
-    fsio: &FsIo,
-    root: &Path,
-    store: &SeaOrmSyncStore,
-    playback_queue: &[i32],
-) -> Result<CleanupReport> {
-    let rules = sync_download_rules::Entity::find()
+pub async fn enabled_download_rules(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<sync_download_rules::Model>> {
+    Ok(sync_download_rules::Entity::find()
         .filter(sync_download_rules::Column::Enabled.eq(true))
         .order_by_asc(sync_download_rules::Column::Id)
         .all(db)
-        .await?;
+        .await?)
+}
+
+/// Determine which local audio files the enabled rules currently select.
+pub async fn selected_download_files(
+    db: &DatabaseConnection,
+    recommend_db: &RecommendationDbConnection,
+    playback_queue: &[i32],
+) -> Result<HashSet<i32>> {
+    let rules = enabled_download_rules(db).await?;
     let mut selected = HashSet::new();
     const PAGE: usize = 100;
     for rule in rules {
@@ -185,13 +208,25 @@ pub async fn cleanup_unselected_downloads(
             }
         }
     }
+    Ok(selected)
+}
+
+pub async fn cleanup_unselected_downloads(
+    db: &DatabaseConnection,
+    recommend_db: &RecommendationDbConnection,
+    fsio: &FsIo,
+    root: &Path,
+    store: &SeaOrmSyncStore,
+    playback_queue: &[i32],
+) -> Result<CleanupReport> {
+    let selected = selected_download_files(db, recommend_db, playback_queue).await?;
     let rows = media_files::Entity::find()
         .filter(media_files::Column::LocalAvailable.eq(true))
         .all(db)
         .await?;
-    let canonical_root = fsio.canonicalize_path(root)?;
+    let canonical_root = canonical_download_path(fsio, root)?;
     let managed_path = root.join(MANAGED_AUDIO_DIRECTORY);
-    let managed = match fsio.canonicalize_path(&managed_path) {
+    let managed = match canonical_download_path(fsio, &managed_path) {
         Ok(path) => path,
         Err(error) => {
             let missing = matches!(&error, FileIoError::PathNotFound(_))
@@ -222,8 +257,7 @@ pub async fn cleanup_unselected_downloads(
         }
         let path = root.join(&row.directory).join(&row.file_name);
         // Only forget rows whose file provably lives inside the managed directory.
-        let contained = fsio
-            .canonicalize_path(&path)
+        let contained = canonical_download_path(fsio, &path)
             .is_ok_and(|canonical| canonical.starts_with(&managed) && canonical != managed);
         if !contained {
             log::warn!(
@@ -275,7 +309,7 @@ pub async fn prepare_download(
 ) -> Result<PathBuf> {
     let path = blob_path_for_track(fsio, root, track_id, &blob.digest, extension)?;
     #[cfg(not(target_os = "android"))]
-    let canonical_root = fsio.canonicalize_path(root)?;
+    let canonical_root = canonical_download_path(fsio, root)?;
     #[cfg(target_os = "android")]
     let canonical_root = root.to_path_buf();
     let relative = path.strip_prefix(&canonical_root)?;
@@ -400,8 +434,8 @@ pub async fn record_download_failure(
     };
     let attempts = job.attempts.saturating_add(1).max(1);
     let delay = (5_i64 << attempts.min(6)).min(300);
-    let retry = (Utc::now() + chrono::Duration::seconds(delay))
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let retry =
+        (Utc::now() + Duration::seconds(delay)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sync_download_jobs::Entity::update_many()
         .col_expr(sync_download_jobs::Column::State, Expr::value("pending"))
         .col_expr(sync_download_jobs::Column::Attempts, Expr::value(attempts))
@@ -418,7 +452,6 @@ pub async fn record_download_failure(
 }
 
 pub async fn release_obsolete_reservations(db: &DatabaseConnection) -> Result<()> {
-    use sea_orm::QuerySelect;
     let mut after = String::new();
     loop {
         let jobs = sync_download_jobs::Entity::find()
@@ -449,6 +482,45 @@ pub async fn release_obsolete_reservations(db: &DatabaseConnection) -> Result<()
             tx.commit().await?;
         }
     }
+}
+
+/// Returns the pending job IDs keyed by track after obsolete content is released.
+pub async fn pending_download_reservations(
+    db: &DatabaseConnection,
+) -> Result<HashMap<String, String>> {
+    let pending = sync_download_jobs::Entity::find()
+        .select_only()
+        .column(sync_download_jobs::Column::FileUuid)
+        .column(sync_download_jobs::Column::Id)
+        .filter(sync_download_jobs::Column::State.eq("pending"))
+        .into_tuple::<(String, String)>()
+        .all(db)
+        .await?;
+    Ok(pending.into_iter().collect())
+}
+
+/// Releases the pending jobs a complete pass left unselected, while its rules still apply.
+pub async fn release_unselected_reservations(
+    db: &DatabaseConnection,
+    rules: &[sync_download_rules::Model],
+    unselected: HashMap<String, String>,
+) -> Result<()> {
+    if unselected.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = unselected.into_values().collect();
+    let tx = db.begin().await?;
+    if enabled_download_rules(&tx).await?.as_slice() == rules {
+        for ids in ids.chunks(128) {
+            sync_download_jobs::Entity::delete_many()
+                .filter(sync_download_jobs::Column::Id.is_in(ids.iter().cloned()))
+                .filter(sync_download_jobs::Column::State.eq("pending"))
+                .exec(&tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]

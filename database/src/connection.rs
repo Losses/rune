@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use log::{info, warn};
+use sea_orm::sqlx;
 use sea_orm::{
     Database, SqlxSqliteConnector,
     sqlx::{
@@ -14,6 +15,10 @@ use sea_orm::{
         sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqliteSynchronous},
     },
 };
+#[cfg(windows)]
+use std::path as std_path;
+use sync_orm::causal_store;
+use tokio::fs;
 use uuid::Uuid;
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
@@ -24,12 +29,19 @@ use ::fsio::FsIo;
 
 use crate::actions::mixes::initialize_mix_queries_before_replication;
 use crate::actions::recommendation::load_recommendation_vectors;
+use crate::error::NewerLibraryDatabase;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageMode {
     Portable,
     Redirected(Uuid),
 }
+
+pub(crate) fn redirected_db_dir(db_root: &Path, key: Uuid) -> PathBuf {
+    db_root.join(key.to_string())
+}
+
+pub(crate) const MAIN_DATABASE_FILE: &str = ".0.db";
 
 pub struct StorageInfo {
     pub state: LibraryState,
@@ -39,7 +51,7 @@ pub struct StorageInfo {
 
 impl StorageInfo {
     pub fn get_main_db_path(&self) -> PathBuf {
-        self.db_dir.join(".0.db")
+        self.db_dir.join(MAIN_DATABASE_FILE)
     }
 
     /// Where older versions kept the LMDB recommendation index: a directory
@@ -72,11 +84,13 @@ impl LibraryState {
 /// Native folders, including replicas in app storage, use the full path.
 fn rune_dir_path(lib_path: &str) -> PathBuf {
     if cfg!(target_os = "android") && lib_path.starts_with("content://") {
-        PathBuf::from(".rune")
+        PathBuf::from(RUNE_INDEX_DIRECTORY)
     } else {
-        Path::new(lib_path).join(".rune")
+        Path::new(lib_path).join(RUNE_INDEX_DIRECTORY)
     }
 }
+
+pub(crate) const RUNE_INDEX_DIRECTORY: &str = ".rune";
 
 /// Redirected databases live in the app's local storage (an absolute path),
 /// which FsIo on Android cannot address (it is rooted at the SAF tree).
@@ -113,7 +127,7 @@ pub fn detect_storage_mode(fsio: &FsIo, rune_dir: &Path) -> Result<StorageMode> 
 }
 
 #[cfg(windows)]
-fn set_hidden_attribute(path: &std::path::Path) -> Result<()> {
+fn set_hidden_attribute(path: &std_path::Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
 
@@ -164,7 +178,7 @@ pub fn get_storage_info(fsio: &FsIo, lib_path: &str, db_path: Option<&str>) -> R
             StorageMode::Portable => rune_dir.clone(),
             StorageMode::Redirected(uuid) => {
                 let db_path = db_path.context("db_path is required for redirected storage")?;
-                PathBuf::from(db_path).join(uuid.to_string())
+                redirected_db_dir(Path::new(db_path), *uuid)
             }
         },
     };
@@ -187,9 +201,11 @@ enum WalFallbackReason {
 }
 
 fn open_sqlite_options(path: &Path) -> SqliteConnectOptions {
+    // The storage backend already opened or created the catalog. If it was
+    // removed since then, SQLite must not replace it with an empty database.
     SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(true)
+        .create_if_missing(false)
         .synchronous(SqliteSynchronous::Extra)
 }
 
@@ -199,7 +215,7 @@ async fn set_delete_mode(path: &Path, exclusive: bool) -> Result<()> {
         options = options.locking_mode(SqliteLockingMode::Exclusive);
     }
     let mut connection = options.connect().await?;
-    let mode: String = sea_orm::sqlx::query_scalar("PRAGMA journal_mode=DELETE")
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE")
         .fetch_one(&mut connection)
         .await?;
     connection.close().await?;
@@ -213,16 +229,16 @@ async fn set_delete_mode(path: &Path, exclusive: bool) -> Result<()> {
 /// Read and rewrite the header's `user_version` through the WAL. Reading maps the
 /// `-shm` index and writing appends to `-wal`, which is what fails on filesystems
 /// without shared-memory support. It changes neither the schema nor any data.
-async fn probe_wal(connection: &mut sea_orm::sqlx::SqliteConnection) -> Result<()> {
-    let version: i64 = sea_orm::sqlx::query_scalar("PRAGMA user_version")
+async fn probe_wal(connection: &mut sqlx::SqliteConnection) -> Result<()> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *connection)
         .await?;
-    sea_orm::sqlx::query(sea_orm::sqlx::AssertSqlSafe(format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "PRAGMA user_version = {version}"
     )))
     .execute(&mut *connection)
     .await?;
-    let reread: i64 = sea_orm::sqlx::query_scalar("PRAGMA user_version")
+    let reread: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *connection)
         .await?;
     anyhow::ensure!(
@@ -248,7 +264,7 @@ async fn configure_journal_mode(
             .connect()
             .await
             .map_err(|error| WalFallbackReason::CouldNotOpen(format!("{error:#}")))?;
-        let mode: String = sea_orm::sqlx::query_scalar("PRAGMA journal_mode=WAL")
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
             .fetch_one(&mut connection)
             .await
             .map_err(|error| WalFallbackReason::CouldNotEnable(format!("{error:#}")))?;
@@ -286,6 +302,43 @@ async fn configure_journal_mode(
             set_delete_mode(path, true).await?;
             Ok(false)
         }
+    }
+}
+
+/// The migrations the SQLite database at [path] records; none for a new,
+/// empty file.
+async fn recorded_migrations(path: &Path) -> Result<Vec<String>> {
+    let mut connection = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .connect()
+        .await?;
+    let table: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'seaql_migrations'",
+    )
+    .fetch_optional(&mut connection)
+    .await?;
+    let versions = match table {
+        Some(_) => {
+            sqlx::query_scalar("SELECT version FROM seaql_migrations")
+                .fetch_all(&mut connection)
+                .await?
+        }
+        None => Vec::new(),
+    };
+    connection.close().await?;
+    Ok(versions)
+}
+
+/// A library database written by a newer Rune records migrations this
+/// version does not have. It is left as it is and not opened
+/// ([`NewerLibraryDatabase`]); every other one goes to the migrator.
+async fn refuse_newer_history(sqlite_path: &Path) -> Result<()> {
+    match migration::MigrationHistory::of(&recorded_migrations(sqlite_path).await?) {
+        migration::MigrationHistory::Newer(migrations) => {
+            Err(NewerLibraryDatabase { migrations }.into())
+        }
+        migration::MigrationHistory::Known | migration::MigrationHistory::Unknown(_) => Ok(()),
     }
 }
 
@@ -334,18 +387,15 @@ async fn connect_main_db_from_storage_info(
     let db_file = storage_info.get_main_db_path();
 
     let db_path = if let Some(fsio) = catalog_fs {
-        if !storage_info.db_dir.exists() {
-            fsio.ensure_directory(&storage_info.db_dir).await?;
-        }
-        let db_node = fsio.ensure_file(&db_file).await?;
-        fsio.canonicalize_path(&db_node.path)?
+        fsio.ensure_sqlite_path(&db_file).await?
     } else {
-        tokio::fs::create_dir_all(&storage_info.db_dir).await?;
-        if !tokio::fs::try_exists(&db_file).await? {
-            tokio::fs::write(&db_file, b"").await?;
+        fs::create_dir_all(&storage_info.db_dir).await?;
+        if !fs::try_exists(&db_file).await? {
+            fs::write(&db_file, b"").await?;
         }
         db_file
     };
+    refuse_newer_history(&db_path).await?;
 
     // The path goes in as it is, not through a URL: a Windows path such as `\\?\UNC\...`
     // would otherwise be cut at its `?`.
@@ -364,11 +414,7 @@ async fn connect_main_db_from_storage_info(
     } else {
         SqliteJournalMode::Delete
     };
-    let connection_options = SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true)
-        .synchronous(SqliteSynchronous::Extra)
-        .journal_mode(journal_mode);
+    let connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
 
     let pool = SqlitePool::connect_with(connection_options).await?;
 
@@ -390,7 +436,7 @@ pub async fn initialize_db(conn: &sea_orm::DatabaseConnection, node_id: &str) ->
     let _ = migration::initialize_node_id(node_id.to_string());
 
     migration::up_with_actor(conn, Some(node_id), None).await?;
-    if sync_orm::causal_store::list_namespace_ids_on(conn, 1)
+    if causal_store::list_namespace_ids_on(conn, 1)
         .await?
         .is_empty()
     {
@@ -410,7 +456,9 @@ pub async fn connect_fake_main_db() -> Result<MainDbConnection> {
 #[cfg(test)]
 mod journal_mode_tests {
     use super::*;
+    use sea_orm::sqlx;
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::fs;
     use tempfile::TempDir;
 
     async fn mode(db: &MainDbConnection) -> Result<String> {
@@ -452,6 +500,94 @@ mod journal_mode_tests {
         Ok(())
     }
 
+    /// A library folder whose database records [versions], with a table the
+    /// way an old version made it.
+    async fn library_recording(root: &Path, versions: &[&str]) -> Result<Vec<u8>> {
+        let rune_dir = root.join(".rune");
+        tokio::fs::create_dir_all(&rune_dir).await?;
+        let mut old = SqliteConnectOptions::new()
+            .filename(rune_dir.join(".0.db"))
+            .create_if_missing(true)
+            .connect()
+            .await?;
+        sqlx::query("CREATE TABLE seaql_migrations (version TEXT PRIMARY KEY, applied_at INTEGER)")
+            .execute(&mut old)
+            .await?;
+        for version in versions {
+            sqlx::query("INSERT INTO seaql_migrations VALUES (?, 0)")
+                .bind(*version)
+                .execute(&mut old)
+                .await?;
+        }
+        sqlx::query("CREATE TABLE media_analysis (id INTEGER PRIMARY KEY)")
+            .execute(&mut old)
+            .await?;
+        old.close().await?;
+        Ok(tokio::fs::read(rune_dir.join(".0.db")).await?)
+    }
+
+    #[tokio::test]
+    async fn a_library_from_before_the_first_release_opens_in_place() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("Chaos");
+        let rune_dir = root.join(".rune");
+        tokio::fs::create_dir_all(&rune_dir).await?;
+        let old = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(rune_dir.join(".0.db"))
+                .create_if_missing(true),
+        )
+        .await?;
+        migration::test_fixtures::write_pre_release_library(
+            &SqlxSqliteConnector::from_sqlx_sqlite_pool(old.clone()),
+            migration::test_fixtures::PreReleaseLibrary::August26,
+        )
+        .await?;
+        old.close().await;
+
+        let fsio = FsIo::new();
+        let db =
+            connect_main_db(&fsio, root.to_str().context("library path")?, None, "node").await?;
+        let files: Vec<String> =
+            sqlx::query_scalar("SELECT file_name FROM media_files ORDER BY id")
+                .fetch_all(db.get_sqlite_connection_pool())
+                .await?;
+        assert_eq!(files, ["Intro.flac", "Outro.flac"]);
+        db.close().await?;
+        // Migrated where it is: nothing beside it.
+        let mut entries = tokio::fs::read_dir(&rune_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(name.starts_with(".0.db"), "{name}");
+            assert!(!name.contains("replaced"), "{name}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_database_from_a_newer_version_is_left_alone() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("Later");
+        let recorded = library_recording(
+            &root,
+            &[
+                "m20230701_000001_create_media_files_table",
+                "m29991231_000999_from_a_later_version",
+            ],
+        )
+        .await?;
+        let fsio = FsIo::new();
+        let opened =
+            connect_main_db(&fsio, root.to_str().context("library path")?, None, "node").await;
+        let refused = opened.err().context("a newer library opened")?;
+        let newer = refused
+            .downcast_ref::<NewerLibraryDatabase>()
+            .context("refused for another reason")?;
+        assert_eq!(newer.migrations, ["m29991231_000999_from_a_later_version"]);
+        assert_eq!(tokio::fs::read(root.join(".rune/.0.db")).await?, recorded);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn redirected_database_uses_wal_after_verified_probe() -> Result<()> {
         let dir = TempDir::new()?;
@@ -475,14 +611,14 @@ mod journal_mode_tests {
         let dir = TempDir::new()?;
         let root = dir.path().join("library");
         let rune_dir = root.join(".rune");
-        std::fs::create_dir_all(&rune_dir)?;
+        fs::create_dir_all(&rune_dir)?;
         let file = rune_dir.join(".0.db");
         let mut existing = SqliteConnectOptions::new()
             .filename(&file)
             .create_if_missing(true)
             .connect()
             .await?;
-        sea_orm::sqlx::query_scalar::<_, String>("PRAGMA journal_mode=WAL")
+        sqlx::query_scalar::<_, String>("PRAGMA journal_mode=WAL")
             .fetch_one(&mut existing)
             .await?;
         existing.close().await?;
@@ -492,6 +628,22 @@ mod journal_mode_tests {
             connect_main_db(&fsio, root.to_str().context("library path")?, None, "node").await?;
         assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
         db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_connections_do_not_recreate_a_removed_catalog() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().to_str().context("library path")?;
+        let db = connect_main_db(&FsIo::new(), root, None, "node").await?;
+        let pool_options = db.get_sqlite_connection_pool().connect_options();
+        db.close().await?;
+        let file = dir.path().join(".rune/.0.db");
+        fs::remove_file(&file)?;
+
+        assert!(configure_journal_mode(&file, false, false).await.is_err());
+        assert!(pool_options.connect().await.is_err());
+        assert!(!file.try_exists()?);
         Ok(())
     }
 
@@ -524,8 +676,9 @@ pub type RecommendationVectors = Arc<Vec<(u32, [f32; 61])>>;
 ///
 /// The data lives in the `media_analysis` table of the main database and is
 /// read from there: when the library is opened (see
-/// [`connect_recommendation_db`]) and again after every analysis run (see
-/// `sync_recommendation`). Nothing is stored on disk.
+/// [`connect_recommendation_db`]), before and after a library scan, and again
+/// after every analysis run (see `sync_recommendation`). Nothing is stored on
+/// disk.
 ///
 /// The vectors are replaced as a whole behind an `Arc`, so a query only holds
 /// the lock for the moment it takes to clone the pointer and never while it
@@ -603,9 +756,9 @@ pub async fn connect_recommendation_db_redirected(
     main_db: &MainDbConnection,
 ) -> Result<RecommendationDbConnection> {
     for legacy_path in [db_dir.join(".analysis"), db_dir.join(".analysis.db")] {
-        match tokio::fs::symlink_metadata(&legacy_path).await {
-            Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(&legacy_path).await?,
-            Ok(_) => tokio::fs::remove_file(&legacy_path).await?,
+        match fs::symlink_metadata(&legacy_path).await {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&legacy_path).await?,
+            Ok(_) => fs::remove_file(&legacy_path).await?,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         }
@@ -626,15 +779,15 @@ async fn remove_legacy_recommendation_db(
     legacy_path: &Path,
 ) -> Result<()> {
     if db_uses_local_fs(&storage_info.db_dir) {
-        let metadata = match tokio::fs::symlink_metadata(legacy_path).await {
+        let metadata = match fs::symlink_metadata(legacy_path).await {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
         if metadata.is_dir() {
-            tokio::fs::remove_dir_all(legacy_path).await?;
+            fs::remove_dir_all(legacy_path).await?;
         } else {
-            tokio::fs::remove_file(legacy_path).await?;
+            fs::remove_file(legacy_path).await?;
         }
     } else {
         if !fsio.exists(legacy_path)? {

@@ -7,6 +7,9 @@ use sea_orm::{
     sea_query::{Alias, ColumnDef, Expr, OnConflict, Query, Table},
 };
 use serde::{Deserialize, Serialize};
+use std::cmp;
+use std::fmt;
+use std::result;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -115,11 +118,21 @@ pub struct OwnRecord {
 pub enum OwnContents {
     /// A base manifest.
     Manifest {
-        /// The size of the stored manifest, which the base cut decision takes for the size of
-        /// the base.
-        bytes: u64,
+        /// Compressed bytes of the chunks and context fragments that the manifest references.
+        /// `None` for a manifest recorded before this size was kept.
+        content_gzip_bytes: Option<u64>,
         /// The bucket chunks and context fragments the manifest references.
         chunks: BTreeSet<String>,
+        /// Whether the manifest references any candidate chunks, which tells a base with no
+        /// catalog content from one whose content is only context fragments. `None` for a
+        /// manifest recorded before this flag was kept.
+        #[serde(default)]
+        has_candidates: Option<bool>,
+        /// The compressed bytes of the manifest itself, which is all a base without candidate
+        /// chunks contributes to the share. State recorded before this name was kept stores it
+        /// as `bytes`.
+        #[serde(alias = "bytes")]
+        manifest_gzip_bytes: u64,
     },
     /// A segment: what a reference to it holds besides its level, range and name.
     Segment {
@@ -135,10 +148,16 @@ pub enum OwnContents {
 }
 
 impl OwnContents {
-    fn manifest<M: SyncModel>(bytes: u64, manifest: &BaseManifest<M>) -> Self {
+    fn manifest<M: SyncModel>(
+        content_gzip_bytes: u64,
+        manifest_gzip_bytes: u64,
+        manifest: &BaseManifest<M>,
+    ) -> Self {
         Self::Manifest {
-            bytes,
+            content_gzip_bytes: Some(content_gzip_bytes),
             chunks: manifest_chunk_names(manifest).collect(),
+            has_candidates: Some(manifest_has_candidates(manifest)),
+            manifest_gzip_bytes,
         }
     }
 
@@ -147,10 +166,15 @@ impl OwnContents {
     fn decode<M: SyncModel>(object: &ObjectKey, bytes: &[u8]) -> SharePushResult<Self> {
         let failed = |error: FormatError| SharePushError::Failed(error.to_string());
         match object {
-            ObjectKey::Base { base_id, .. } => Ok(Self::manifest(
-                bytes.len() as u64,
-                &decode_manifest::<M>(bytes, base_id).map_err(failed)?,
-            )),
+            ObjectKey::Base { base_id, .. } => {
+                let manifest = decode_manifest::<M>(bytes, base_id).map_err(failed)?;
+                Ok(Self::Manifest {
+                    content_gzip_bytes: None,
+                    chunks: manifest_chunk_names(&manifest).collect(),
+                    has_candidates: Some(manifest_has_candidates(&manifest)),
+                    manifest_gzip_bytes: bytes.len() as u64,
+                })
+            }
             ObjectKey::Segment { .. } => {
                 let segment = decode_segment::<M>(bytes).map_err(failed)?;
                 Ok(Self::Segment {
@@ -171,11 +195,12 @@ mod object_key_map {
     use super::ObjectKey;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
+    use std::result;
 
     pub fn serialize<S, V>(
         objects: &BTreeMap<ObjectKey, V>,
         serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error>
+    ) -> result::Result<S::Ok, S::Error>
     where
         S: Serializer,
         V: Serialize,
@@ -185,7 +210,7 @@ mod object_key_map {
 
     pub fn deserialize<'de, D, V>(
         deserializer: D,
-    ) -> std::result::Result<BTreeMap<ObjectKey, V>, D::Error>
+    ) -> result::Result<BTreeMap<ObjectKey, V>, D::Error>
     where
         D: Deserializer<'de>,
         V: Deserialize<'de>,
@@ -383,7 +408,7 @@ pub enum SharePullError {
     Cancelled,
 }
 
-pub type SharePullResult<T> = std::result::Result<T, SharePullError>;
+pub type SharePullResult<T> = result::Result<T, SharePullError>;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SharePushError {
@@ -403,7 +428,7 @@ pub enum SharePushError {
     Failed(String),
 }
 
-pub type SharePushResult<T> = std::result::Result<T, SharePushError>;
+pub type SharePushResult<T> = result::Result<T, SharePushError>;
 
 pub struct PublishJournalRequest<'a, M: SyncModel> {
     pub db: &'a DatabaseConnection,
@@ -543,7 +568,13 @@ pub async fn cut_base<M: SyncModel>(request: BaseCutRequest<'_, M>) -> SharePush
             &object.bytes,
             capabilities,
             "immutable base object name collision",
-            is_manifest.then(|| OwnContents::manifest(object.bytes.len() as u64, &export.manifest)),
+            is_manifest.then(|| {
+                OwnContents::manifest(
+                    export.content_gzip_bytes,
+                    object.bytes.len() as u64,
+                    &export.manifest,
+                )
+            }),
         )
         .await?;
     }
@@ -1205,6 +1236,14 @@ fn manifest_chunk_names<M: SyncModel>(
     })
 }
 
+/// Whether a base manifest references any candidate chunks.
+fn manifest_has_candidates<M: SyncModel>(manifest: &BaseManifest<M>) -> bool {
+    manifest
+        .collections
+        .values()
+        .any(|collection| !collection.buckets.is_empty())
+}
+
 fn observed_head_last_change(state: &ShareState, prefix: &DevicePrefix) -> Option<u64> {
     [0, 1]
         .into_iter()
@@ -1561,7 +1600,7 @@ pub async fn pull<M: SyncModel>(
     }
 
     let mut peers = newest.into_values().collect::<Vec<_>>();
-    peers.sort_by_key(|(_, head)| std::cmp::Reverse(head.head.seq));
+    peers.sort_by_key(|(_, head)| cmp::Reverse(head.head.seq));
     let candidates = base_candidates(&peers)?;
     record_library_binding(db, library_id).await?;
     let mut local_state = load_or_create_state(
@@ -1569,7 +1608,7 @@ pub async fn pull<M: SyncModel>(
         local_identity.replica,
         library_id,
         cache_path.clone(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await
     .map_err(internal_error)?;
@@ -1583,7 +1622,7 @@ pub async fn pull<M: SyncModel>(
     {
         local_state.rotate_generation();
     }
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = Utc::now().timestamp_millis();
     for (key, tag) in observed_tags {
         local_state.observe_tag(key, tag, now_ms);
     }
@@ -1606,9 +1645,10 @@ pub async fn pull<M: SyncModel>(
             }
             continue;
         }
-        // A base that cannot be read is skipped for this stream in this pull only: an object can
-        // be missing just while the share recovers, so the next pull tries the base again. Each
-        // attempt rereads the checkpoint, which a failed attempt may have advanced.
+        // A base that cannot be read, or that the stream's floor passes during the pull, is
+        // skipped for this stream in this pull only: an object can be missing just while the
+        // share recovers, so the next pull tries the base again. Each attempt rereads the
+        // checkpoint, which a failed attempt may have advanced.
         let mut unavailable_bases = BTreeSet::new();
         let (done, selected_base) = 'selection: loop {
             let applied = local
@@ -1778,7 +1818,7 @@ pub async fn publish_journal<M: SyncModel>(
             anchor: current_head.head.anchor,
         },
         existing_segments: &current_head.segments,
-        newest_base_gzip_bytes: newest_base,
+        newest_base,
         export_cursor: cursor_status,
         max_events_per_segment,
     })
@@ -2276,8 +2316,9 @@ async fn observe_own_object(
 /// What this device knows of one of its base manifests or segments, for the bytes the store holds
 /// now, or `None` when the object is gone. A record is taken only when the store has confirmed the
 /// tag it belongs to; other bytes are downloaded, unless `observed` holds them already, decoded,
-/// and recorded in its place. `observed` is what observing the object found in this pass; without
-/// it the object is observed here.
+/// and recorded in its place. A manifest whose candidate flag is unknown, recorded by an earlier
+/// build, is read and decoded too, so it always returns one that knows. `observed` is what
+/// observing the object found in this pass; without it the object is observed here.
 async fn own_contents<M: SyncModel>(
     store: &dyn ObjectStore,
     state: &mut ShareState,
@@ -2296,9 +2337,20 @@ async fn own_contents<M: SyncModel>(
         OwnObjectRead::Downloaded(value) => value,
         OwnObjectRead::Unchanged => {
             if let Some(contents) = state.recorded(object) {
-                return Ok(Some(contents.clone()));
+                let resolved = !matches!(
+                    contents,
+                    OwnContents::Manifest {
+                        has_candidates: None,
+                        ..
+                    }
+                );
+                if resolved {
+                    return Ok(Some(contents.clone()));
+                }
             }
-            // Confirmed, but nothing is recorded for these bytes, as after an earlier build.
+            // Confirmed, but nothing is recorded for these bytes, as after an earlier build, or
+            // the recorded manifest does not yet say whether it holds candidates. Read the bytes
+            // so the flag is resolved before anything decides with the contents.
             match store.get(key).await {
                 Ok(value) => {
                     state.observe_tag(object.clone(), value.tag.clone(), now_ms);
@@ -2309,9 +2361,154 @@ async fn own_contents<M: SyncModel>(
             }
         }
     };
-    let contents = OwnContents::decode::<M>(object, &value.bytes)?;
+    let contents = match OwnContents::decode::<M>(object, &value.bytes)? {
+        OwnContents::Manifest {
+            content_gzip_bytes: None,
+            chunks,
+            has_candidates,
+            manifest_gzip_bytes,
+        } => {
+            // The manifest names its content by hash, so a recorded size for the same chunks
+            // still describes these bytes after the manifest was read again, even when the store
+            // reports another tag for the bytes it wrote.
+            let content_gzip_bytes = match state.own_objects.get(object) {
+                Some(OwnRecord {
+                    contents:
+                        OwnContents::Manifest {
+                            content_gzip_bytes: Some(bytes),
+                            chunks: recorded_chunks,
+                            ..
+                        },
+                    ..
+                }) if recorded_chunks == &chunks => Some(*bytes),
+                _ => None,
+            };
+            OwnContents::Manifest {
+                content_gzip_bytes,
+                chunks,
+                has_candidates,
+                manifest_gzip_bytes,
+            }
+        }
+        other => other,
+    };
     state.record(object.clone(), value.tag, contents.clone());
     Ok(Some(contents))
+}
+
+/// The compressed sizes a base contributes to the share: its content, the chunks and context
+/// fragments that its manifest references, and the manifest itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BaseGzipSizes {
+    /// The content bytes, always the full chunk and context fragment total.
+    pub content: u64,
+    /// The manifest bytes.
+    pub manifest: u64,
+    /// Whether the manifest references any candidate chunks. A base without them holds no
+    /// catalog content; the planners decide what that means for a change.
+    pub has_candidates: bool,
+}
+
+/// The compressed sizes of a base and whether it holds candidate chunks: the chunks and context
+/// fragments that its manifest references, and the manifest itself. A base cut records both sizes
+/// with the manifest; a manifest from an earlier build resolves its candidate flag and measures
+/// its content once, by reading its chunks, then records them. `None` means the manifest or one
+/// of its chunks is gone.
+pub(crate) async fn base_gzip_sizes<M: SyncModel>(
+    store: &dyn ObjectStore,
+    state: &mut ShareState,
+    prefix: &DevicePrefix,
+    base_id: &str,
+    capabilities: ShareCapabilities,
+    now_ms: i64,
+) -> SharePushResult<Option<BaseGzipSizes>> {
+    let object = ObjectKey::Base {
+        prefix: prefix.clone(),
+        base_id: base_id.to_owned(),
+    };
+    if let Some(OwnContents::Manifest {
+        content_gzip_bytes: Some(content_gzip_bytes),
+        has_candidates: Some(has_candidates),
+        manifest_gzip_bytes,
+        ..
+    }) = state.recorded(&object)
+    {
+        return Ok(Some(BaseGzipSizes {
+            content: *content_gzip_bytes,
+            manifest: *manifest_gzip_bytes,
+            has_candidates: *has_candidates,
+        }));
+    }
+    let key = base_key(&prefix.to_string(), base_id)
+        .map_err(|error| SharePushError::Failed(error.to_string()))?;
+    let Some(OwnContents::Manifest {
+        content_gzip_bytes,
+        has_candidates,
+        chunks,
+        manifest_gzip_bytes,
+    }) = own_contents::<M>(store, state, &object, &key, None, capabilities, now_ms).await?
+    else {
+        return Ok(None);
+    };
+    // `own_contents` reads a manifest whose flag is unknown, so a manifest it returns always
+    // knows whether it holds candidates.
+    let Some(has_candidates) = has_candidates else {
+        return Err(SharePushError::Failed(
+            "the base manifest left its candidate flag unresolved".into(),
+        ));
+    };
+    if let Some(content_gzip_bytes) = content_gzip_bytes {
+        return Ok(Some(BaseGzipSizes {
+            content: content_gzip_bytes,
+            manifest: manifest_gzip_bytes,
+            has_candidates,
+        }));
+    }
+    // A manifest recorded by an earlier build names no content size yet; count every chunk it
+    // references, context fragments included.
+    let mut measured = 0_u64;
+    for chunk in &chunks {
+        let key = chunk_key(&prefix.to_string(), chunk)
+            .map_err(|error| SharePushError::Failed(error.to_string()))?;
+        match store.get(&key).await {
+            Ok(value) => {
+                measured = measured
+                    .checked_add(value.bytes.len() as u64)
+                    .ok_or_else(|| SharePushError::Failed("base content size overflow".into()))?;
+            }
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(error) => return Err(push_store_error(error)),
+        }
+    }
+    record_base_gzip_sizes(state, &object, Some(measured), manifest_gzip_bytes);
+    Ok(Some(BaseGzipSizes {
+        content: measured,
+        manifest: manifest_gzip_bytes,
+        has_candidates,
+    }))
+}
+
+/// Replaces the recorded content and manifest sizes of one base manifest, keeping the candidate
+/// flag recorded with them.
+fn record_base_gzip_sizes(
+    state: &mut ShareState,
+    object: &ObjectKey,
+    content_gzip_bytes: Option<u64>,
+    manifest_gzip_bytes: u64,
+) {
+    if let Some(OwnRecord {
+        contents:
+            OwnContents::Manifest {
+                content_gzip_bytes: recorded_content,
+                manifest_gzip_bytes: recorded_manifest,
+                ..
+            },
+        ..
+    }) = state.own_objects.get_mut(object)
+    {
+        *recorded_content = content_gzip_bytes;
+        *recorded_manifest = manifest_gzip_bytes;
+    }
 }
 
 struct BaseCandidate {
@@ -2400,7 +2597,7 @@ async fn choose_live_base<M: SyncModel>(
         candidate
             .covers
             .get(&target_prefix)
-            .is_some_and(|cover| cover.seq > head.floor.seq || cover == &head.floor)
+            .is_some_and(|cover| cover.reaches(&head.floor))
             && !unavailable_bases
                 .contains(&(candidate.owner_prefix.clone(), candidate.base_id.clone()))
     }) {
@@ -2411,7 +2608,7 @@ async fn choose_live_base<M: SyncModel>(
             .ok_or_else(|| SharePullError::Invalid("base coverage sum overflows".into()))?;
         ordered.push((candidate, coverage));
     }
-    ordered.sort_by_key(|(_, coverage)| std::cmp::Reverse(*coverage));
+    ordered.sort_by_key(|(_, coverage)| cmp::Reverse(*coverage));
     for (candidate, _) in ordered {
         let key = base_key(&candidate.owner_prefix.to_string(), &candidate.base_id)
             .map_err(|error| SharePullError::Invalid(error.to_string()))?;
@@ -2556,7 +2753,7 @@ fn store_error(error: StoreError) -> SharePullError {
         other => SharePullError::Store(format!("{other:?}")),
     }
 }
-fn internal_error(error: impl std::fmt::Display) -> SharePullError {
+fn internal_error(error: impl fmt::Display) -> SharePullError {
     SharePullError::Store(error.to_string())
 }
 
@@ -2566,8 +2763,15 @@ mod tests {
     use crate::sync::model::RuneModel;
     use migration::{Migrator, MigratorTrait};
     use sea_orm::Database;
+    use std::sync as std_sync;
+    use std::sync::Mutex as StdMutex;
+    use std::time as std_time;
     use std::time::Duration;
+    use std::time::Instant;
+    use sync::protocol;
     use sync::share::{ConditionalGet, MemoryObjectStore, ObjectValue, StoreOperation};
+    use tokio::sync as tokio_sync;
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn bound_library_removed_reports_changed_without_recreating() -> Result<()> {
@@ -2743,21 +2947,21 @@ mod tests {
     /// the device read library.json back.
     struct DeviceStoreView {
         store: Arc<MemoryObjectStore>,
-        held_upload: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-        upload_landed: std::sync::Mutex<Option<std::time::Instant>>,
-        read_back_after: std::sync::Mutex<Option<Duration>>,
+        held_upload: Option<(Arc<tokio_sync::Notify>, Arc<tokio_sync::Notify>)>,
+        upload_landed: std_sync::Mutex<Option<std_time::Instant>>,
+        read_back_after: std_sync::Mutex<Option<Duration>>,
     }
 
     impl DeviceStoreView {
         fn new(
             store: Arc<MemoryObjectStore>,
-            held_upload: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+            held_upload: Option<(Arc<tokio_sync::Notify>, Arc<tokio_sync::Notify>)>,
         ) -> Self {
             Self {
                 store,
                 held_upload,
-                upload_landed: std::sync::Mutex::new(None),
-                read_back_after: std::sync::Mutex::new(None),
+                upload_landed: StdMutex::new(None),
+                read_back_after: StdMutex::new(None),
             }
         }
 
@@ -2767,10 +2971,7 @@ mod tests {
     }
 
     impl ObjectStore for DeviceStoreView {
-        fn get<'a>(
-            &'a self,
-            key: &'a str,
-        ) -> sync::protocol::BoxFuture<'a, ObjectValue, StoreError> {
+        fn get<'a>(&'a self, key: &'a str) -> protocol::BoxFuture<'a, ObjectValue, StoreError> {
             Box::pin(async move {
                 if key == library_key()
                     && let Some(landed) = *self.upload_landed.lock().unwrap()
@@ -2788,7 +2989,7 @@ mod tests {
             &'a self,
             key: &'a str,
             tag: &'a ObjectTag,
-        ) -> sync::protocol::BoxFuture<'a, ConditionalGet, StoreError> {
+        ) -> protocol::BoxFuture<'a, ConditionalGet, StoreError> {
             self.store.get_if_none_match(key, tag)
         }
 
@@ -2796,7 +2997,7 @@ mod tests {
             &'a self,
             key: &'a str,
             bytes: &'a [u8],
-        ) -> sync::protocol::BoxFuture<'a, ObjectTag, StoreError> {
+        ) -> protocol::BoxFuture<'a, ObjectTag, StoreError> {
             Box::pin(async move {
                 if key != library_key() {
                     return self.store.put(key, bytes).await;
@@ -2806,7 +3007,7 @@ mod tests {
                     lands.notified().await;
                 }
                 let tag = self.store.put(key, bytes).await;
-                *self.upload_landed.lock().unwrap() = Some(std::time::Instant::now());
+                *self.upload_landed.lock().unwrap() = Some(Instant::now());
                 tag
             })
         }
@@ -2815,7 +3016,7 @@ mod tests {
             &'a self,
             key: &'a str,
             bytes: &'a [u8],
-        ) -> sync::protocol::BoxFuture<'a, ObjectTag, StoreError> {
+        ) -> protocol::BoxFuture<'a, ObjectTag, StoreError> {
             self.store.create(key, bytes)
         }
 
@@ -2824,18 +3025,18 @@ mod tests {
             key: &'a str,
             tag: &'a ObjectTag,
             bytes: &'a [u8],
-        ) -> sync::protocol::BoxFuture<'a, ObjectTag, StoreError> {
+        ) -> protocol::BoxFuture<'a, ObjectTag, StoreError> {
             self.store.put_if_match(key, tag, bytes)
         }
 
-        fn delete<'a>(&'a self, key: &'a str) -> sync::protocol::BoxFuture<'a, (), StoreError> {
+        fn delete<'a>(&'a self, key: &'a str) -> protocol::BoxFuture<'a, (), StoreError> {
             self.store.delete(key)
         }
 
         fn list_prefix<'a>(
             &'a self,
             prefix: &'a str,
-        ) -> sync::protocol::BoxFuture<'a, Vec<String>, StoreError> {
+        ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
             self.store.list_prefix(prefix)
         }
     }
@@ -2850,8 +3051,8 @@ mod tests {
         Migrator::up(&second_db, None).await?;
         let first_library = Uuid::new_v4();
         let second_library = Uuid::new_v4();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let lands = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(Notify::new());
+        let lands = Arc::new(Notify::new());
         let first_view = DeviceStoreView::new(store.clone(), None);
         let second_view = Arc::new(DeviceStoreView::new(
             store.clone(),

@@ -2,14 +2,14 @@ use anyhow::{Result, anyhow};
 use database::actions::collection::CollectionQueryType;
 use database::actions::utils::generate_group_name;
 use database::error::ExpectedError;
-use futures::{StreamExt, stream};
 use lyric::lrc::parse_lrc;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
+    time::Instant,
 };
 use subsonic::{
-    SearchLimits, SubsonicAlbum, SubsonicArtist, SubsonicError, SubsonicPlaylist,
+    SearchLimits, SubsonicAlbum, SubsonicArtist, SubsonicClient, SubsonicError, SubsonicPlaylist,
     SubsonicServerError, SubsonicSong,
 };
 
@@ -18,24 +18,26 @@ use crate::macros::{RequestSlots, RequestTranslator};
 use crate::messages::{
     AddItemToPlaylistRequest, AddItemToPlaylistResponse, Album, Artist, AudioAvailability,
     AudioOrigin, CastPreflightRequest, Collection, CollectionGroup, CollectionGroupSummary,
-    CollectionGroupSummaryResponse, CollectionType, CreatePlaylistRequest, CreatePlaylistResponse,
-    FetchAllPlaylistsRequest, FetchAllPlaylistsResponse, FetchCollectionByIdsRequest,
-    FetchCollectionByIdsResponse, FetchCollectionGroupSummaryRequest, FetchCollectionGroupsRequest,
+    CollectionGroupSummaryResponse, CollectionType, ComplexQueryRequest, ComplexQueryResponse,
+    CreatePlaylistRequest, CreatePlaylistResponse, FetchAllPlaylistsRequest,
+    FetchAllPlaylistsResponse, FetchCollectionByIdsRequest, FetchCollectionByIdsResponse,
+    FetchCollectionGroupSummaryRequest, FetchCollectionGroupsRequest,
     FetchCollectionGroupsResponse, FetchMediaFileByIdsRequest, FetchMediaFileByIdsResponse,
     FetchMediaFilesRequest, FetchMediaFilesResponse, FetchParsedMediaFileRequest,
-    FetchParsedMediaFileResponse, GetLikedRequest, GetLikedResponse, GetLyricByTrackIdRequest,
+    FetchParsedMediaFileResponse, FetchPlaylistOccurrencesRequest,
+    FetchPlaylistOccurrencesResponse, GetLikedRequest, GetLikedResponse, GetLyricByTrackIdRequest,
     GetLyricByTrackIdResponse, GetMediaFilesCountRequest, GetMediaFilesCountResponse,
-    GetPlaylistByIdRequest, GetPlaylistByIdResponse, HandoffLoadRequest, LoadPlay, LoadRequest,
-    LoadResolvedItemsRequest, LoadResolvedItemsResponse, LyricContentLine, LyricContentLineSection,
-    MediaFile, MediaFileSummary, MixQuery, MixQueryRequest, MixQueryResponse,
-    MovePlaylistItemRequest, NextRequest, PauseRequest, PlayRequest, PlaybackMode, PlayingItemRef,
-    Playlist, PlaylistOperateMode, PlaylistRevisionRequest, PlaylistRevisionResponse,
-    PreviousRequest, RefreshSessionRequest, RemoveItemFromPlaylistRequest,
-    RemoveItemFromPlaylistResponse, RemovePlaylistRequest, RemovePlaylistResponse, RemoveRequest,
-    ReorderPlaylistItemPositionRequest, ReorderPlaylistItemPositionResponse,
-    ResolveMixQueryRequest, ResolveMixQueryResponse, SearchCollectionSummaryRequest,
-    SearchCollectionSummaryResponse, SearchForRequest, SearchForResponse,
-    SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SeekRequest,
+    GetPlaylistByIdRequest, GetPlaylistByIdResponse, GetPrimaryColorByTrackIdRequest,
+    HandoffLoadRequest, LibraryContentChanged, LoadPlay, LoadRequest, LoadResolvedItemsRequest,
+    LoadResolvedItemsResponse, LyricContentLine, LyricContentLineSection, MediaFile,
+    MediaFileSummary, MixQueryRequest, MixQueryResponse, MovePlaylistItemRequest, NextRequest,
+    PauseRequest, PlayRequest, PlaybackMode, PlayingItemRef, Playlist, PlaylistOperateMode,
+    PlaylistRevisionRequest, PlaylistRevisionResponse, PreviousRequest, RefreshSessionRequest,
+    RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse, RemovePlaylistRequest,
+    RemovePlaylistResponse, RemoveRequest, ReorderPlaylistItemPositionRequest,
+    ReorderPlaylistItemPositionResponse, ResolveMixQueryRequest, ResolveMixQueryResponse,
+    SearchCollectionSummaryRequest, SearchCollectionSummaryResponse, SearchForRequest,
+    SearchForResponse, SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SeekRequest,
     SessionSnapshotRequest, SessionSnapshotResponse, SetAdaptiveSwitchingEnabledRequest,
     SetLikedRequest, SetLikedResponse, SetPlaybackModeRequest, SetRealtimeFFTEnabledRequest,
     SwitchRequest, TakeBackHandoffBlockRequest, UpdatePlaylistRequest, UpdatePlaylistResponse,
@@ -43,9 +45,19 @@ use crate::messages::{
 };
 use crate::request_error::ExpectedRequestError;
 use crate::rpc::{RequestTranslationFuture, Slot, UnsupportedReason};
-use crate::subsonic_binding::{SubsonicBinding, SubsonicIdKind};
-use crate::utils::{RESOLVED_TRACK_LIMIT, resolved_start};
-use database::actions::mixes::QueryOperator;
+use crate::service::{
+    ServiceFuture,
+    home::{self, HomeItem, HomeSource, HomeTrack},
+    ids::RemoteIdMap,
+    mixes::{self, MixItem, MixSource, MixTarget, Plan},
+    positional_occurrences::{
+        listed_after, occurrence_id, occurrence_page, occurrence_position, occurrences_response,
+        parse_occurrence_id, playlist_fingerprint,
+    },
+};
+use crate::subsonic_binding::{SubsonicBinding, SubsonicCatalog, SubsonicIdKind};
+use crate::utils::RESOLVED_TRACK_LIMIT;
+use reqwest::StatusCode as ReqwestStatusCode;
 use uuid::Uuid;
 
 fn subsonic_track_id(binding: &SubsonicBinding, item: Option<&PlayingItemRef>) -> Result<String> {
@@ -72,13 +84,13 @@ pub(crate) async fn set_liked_request(
             .client
             .star(&[&track])
             .await
-            .map_err(subsonic_request_error)?;
+            .map_err(|error| subsonic_request_error(binding, error))?;
     } else {
         binding
             .client
             .unstar(&[&track])
             .await
-            .map_err(subsonic_request_error)?;
+            .map_err(|error| subsonic_request_error(binding, error))?;
     }
     Ok(request.item.clone().map(|item| SetLikedResponse {
         item,
@@ -96,7 +108,7 @@ pub(crate) async fn get_liked_request(
         .client
         .song(&track)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     Ok(request.item.clone().map(|item| GetLikedResponse {
         item,
         liked: song.starred.is_some(),
@@ -113,9 +125,9 @@ pub(crate) async fn get_lyric_request(
         .client
         .song(&track)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     let needs_extension = binding
-        .probe
+        .probe()
         .extensions
         .iter()
         .any(|(name, _)| name == "songLyrics");
@@ -124,13 +136,13 @@ pub(crate) async fn get_lyric_request(
             .client
             .lyrics_by_song_id(&track)
             .await
-            .map_err(subsonic_request_error)?
+            .map_err(|error| subsonic_request_error(binding, error))?
     } else {
         binding
             .client
             .lyrics(song.artist.as_deref().unwrap_or_default(), &song.title)
             .await
-            .map_err(subsonic_request_error)?
+            .map_err(|error| subsonic_request_error(binding, error))?
     };
     let mut lines = Vec::new();
     if let Some(lyric) = lyrics
@@ -227,11 +239,22 @@ async fn fetch_remote_playlist(
         .client
         .playlist(&remote_id)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     Ok((
         remote_id,
         playlist.songs.into_iter().map(|song| song.id).collect(),
     ))
+}
+
+/// A playlist's songs in the server's order, repeats included.
+async fn playlist_songs(binding: &SubsonicBinding, id: i32) -> Result<Vec<SubsonicSong>> {
+    let remote_id = resolve_playlist_id(binding, id)?;
+    Ok(binding
+        .client
+        .playlist(&remote_id)
+        .await
+        .map_err(|error| subsonic_request_error(binding, error))?
+        .songs)
 }
 
 /// The server's playlists, under the IDs this library gives them.
@@ -240,7 +263,7 @@ async fn interned_playlists(binding: &SubsonicBinding) -> Result<Vec<(i32, Subso
         .client
         .playlists()
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     let mut catalog = binding
         .catalog
         .lock()
@@ -284,7 +307,7 @@ pub(crate) async fn get_playlist_by_id_request(
         .client
         .playlist(&remote_id)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     Ok(Some(GetPlaylistByIdResponse {
         playlist: Playlist {
             id: playlist_id(binding, &remote.id)?,
@@ -303,7 +326,7 @@ pub(crate) async fn create_playlist_request(
         .client
         .playlists()
         .await
-        .map_err(subsonic_request_error)?
+        .map_err(|error| subsonic_request_error(binding, error))?
         .into_iter()
         .map(|item| item.id)
         .collect::<HashSet<_>>();
@@ -311,12 +334,14 @@ pub(crate) async fn create_playlist_request(
         .client
         .create_playlist(&request.name, &[])
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    // The playlist exists from now on, whether or not it can be read back.
+    playlist_entries_changed(binding);
     let remote = binding
         .client
         .playlists()
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     let created = remote
         .into_iter()
         .find(|item| item.name == request.name && !existing_ids.contains(&item.id))
@@ -324,9 +349,10 @@ pub(crate) async fn create_playlist_request(
             expected: "created Subsonic playlist".into(),
             actual: "no matching playlist returned".into(),
         })?;
+    let id = playlist_id(binding, &created.id)?;
     Ok(Some(CreatePlaylistResponse {
         playlist: Playlist {
-            id: playlist_id(binding, &created.id)?,
+            id,
             name: created.name,
             group: String::new(),
         },
@@ -343,7 +369,8 @@ pub(crate) async fn update_playlist_request(
         .client
         .update_playlist(&remote_id, Some(&request.name), &[], &[])
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    playlist_entries_changed(binding);
     Ok(Some(UpdatePlaylistResponse {
         playlist: Playlist {
             id: request.playlist_id,
@@ -363,7 +390,8 @@ pub(crate) async fn remove_playlist_request(
         .client
         .delete_playlist(&remote_id)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    playlist_entries_changed(binding);
     Ok(Some(RemovePlaylistResponse {
         playlist_id: request.playlist_id,
         call_id: None,
@@ -389,8 +417,8 @@ pub(crate) async fn add_item_to_playlist_request(
         .client
         .playlist(&playlist_remote)
         .await
-        .map_err(subsonic_request_error)?;
-    let songs = playlist
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    let mut songs = playlist
         .songs
         .iter()
         .map(|song| song.id.clone())
@@ -411,38 +439,47 @@ pub(crate) async fn add_item_to_playlist_request(
         .client
         .update_playlist(&playlist_remote, None, &[&track_remote], &[])
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    playlist_entries_changed(binding);
+    songs.push(track_remote);
     Ok(Some(AddItemToPlaylistResponse {
-        occurrence_id: append_position.to_string(),
+        occurrence_id: occurrence_id(
+            append_position,
+            &playlist_fingerprint(songs.iter().map(String::as_str)),
+        ),
         call_id: None,
     }))
 }
 
-fn occurrence_position(value: &str, len: usize) -> Result<usize> {
-    let position = value
-        .parse::<usize>()
-        .map_err(|_| ExpectedRequestError::invalid_input("Invalid Subsonic playlist occurrence"))?;
-    if position >= len {
-        return Err(
-            ExpectedRequestError::invalid_input("Unknown Subsonic playlist occurrence").into(),
-        );
-    }
-    Ok(position)
+/// Tells open listings that the playlists or a playlist's entries changed, as a local library
+/// does: the playlists page shows the change, and a listing of the entries lists them again
+/// rather than page or edit with occurrences of the old order. Subsonic names entries only by
+/// their order, so an occurrence is a position together with the fingerprint of the order it
+/// was listed in (see `positional_occurrences`).
+fn playlist_entries_changed(binding: &SubsonicBinding) {
+    binding
+        .covers
+        .broadcaster
+        .broadcast(&LibraryContentChanged {
+            path: String::new(),
+        });
 }
 
 pub(crate) async fn remove_item_from_playlist_request(
     binding: &SubsonicBinding,
     request: &RemoveItemFromPlaylistRequest,
 ) -> Result<Option<RemoveItemFromPlaylistResponse>> {
+    let occurrence = parse_occurrence_id(&request.occurrence_id)?;
     let (remote_id, songs) = fetch_remote_playlist(binding, request.playlist_id).await?;
-    let position = occurrence_position(&request.occurrence_id, songs.len())?;
+    let position = occurrence_position(occurrence, &songs)?;
     let position = u32::try_from(position)
         .map_err(|_| ExpectedRequestError::invalid_input("Subsonic playlist is too large"))?;
     binding
         .client
         .update_playlist(&remote_id, None, &[], &[position])
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    playlist_entries_changed(binding);
     Ok(Some(RemoveItemFromPlaylistResponse { call_id: None }))
 }
 
@@ -450,8 +487,9 @@ pub(crate) async fn reorder_playlist_item_position_request(
     binding: &SubsonicBinding,
     request: &ReorderPlaylistItemPositionRequest,
 ) -> Result<Option<ReorderPlaylistItemPositionResponse>> {
+    let occurrence = parse_occurrence_id(&request.occurrence_id)?;
     let (remote_id, songs) = fetch_remote_playlist(binding, request.playlist_id).await?;
-    let from = occurrence_position(&request.occurrence_id, songs.len())?;
+    let from = occurrence_position(occurrence, &songs)?;
     let target = usize::try_from(request.new_position)
         .map_err(|_| ExpectedRequestError::invalid_input("Invalid playlist position"))?;
     if target >= songs.len() {
@@ -465,7 +503,8 @@ pub(crate) async fn reorder_playlist_item_position_request(
         .client
         .replace_playlist_songs(&remote_id, &refs)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    playlist_entries_changed(binding);
     Ok(Some(ReorderPlaylistItemPositionResponse { call_id: None }))
 }
 
@@ -486,6 +525,33 @@ async fn cached_cover_map(
         }
     }
     Ok((map, missing))
+}
+
+/// Lists a playlist's entries in order, repeats included, named as the playlist edits above
+/// name them. A page continues only the order the previous page was listed in.
+pub(crate) async fn fetch_playlist_occurrences_request(
+    binding: &SubsonicBinding,
+    request: &FetchPlaylistOccurrencesRequest,
+) -> Result<Option<FetchPlaylistOccurrencesResponse>> {
+    let after = listed_after(request)?;
+    let songs = playlist_songs(binding, request.playlist_id).await?;
+    let page = occurrence_page(
+        after,
+        songs.iter().map(|song| song.id.as_str()),
+        request.page_size,
+    )?;
+    let (files, covers) = translate_songs(binding, &songs[page.range.clone()])?;
+    let cover_art_map = if request.bake_cover_arts {
+        subsonic_cover_map(binding, covers).await?
+    } else {
+        HashMap::new()
+    };
+    Ok(Some(occurrences_response(
+        request,
+        page,
+        files,
+        cover_art_map,
+    )?))
 }
 
 async fn subsonic_cover_map(
@@ -529,7 +595,7 @@ pub(crate) async fn search_for_request(
         .client
         .search(&request.query_str, limits)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     let playlists = if count > 0 && (all || fields.contains(&CollectionQueryType::Playlist)) {
         // The search box ends its text with `*`, the prefix wildcard of Rune's search
         // syntax, which is not part of any playlist name.
@@ -590,6 +656,36 @@ pub(crate) async fn search_for_request(
     }))
 }
 
+/// The song a track id names: as listed before, or else as the server gives it now, which is
+/// kept.
+async fn song_by_id(binding: &SubsonicBinding, id: i32) -> Result<SubsonicSong> {
+    let (remote_id, cached_song) = {
+        let catalog = binding
+            .catalog
+            .lock()
+            .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+        (
+            catalog.ids.resolve(SubsonicIdKind::Track, id)?.to_owned(),
+            catalog.songs.get(&id).cloned(),
+        )
+    };
+    if let Some(song) = cached_song {
+        return Ok(song);
+    }
+    let song = binding
+        .client
+        .song(&remote_id)
+        .await
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    let mut catalog = binding
+        .catalog
+        .lock()
+        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+    let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
+    catalog.songs.insert(id, song.clone());
+    Ok(song)
+}
+
 pub(crate) async fn fetch_media_file_by_ids_request(
     binding: &SubsonicBinding,
     request: &FetchMediaFileByIdsRequest,
@@ -597,33 +693,7 @@ pub(crate) async fn fetch_media_file_by_ids_request(
     let mut media_files = Vec::with_capacity(request.ids.len());
     let mut covers = Vec::with_capacity(request.ids.len());
     for id in &request.ids {
-        let (remote_id, cached_song) = {
-            let catalog = binding
-                .catalog
-                .lock()
-                .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-            (
-                catalog.ids.resolve(SubsonicIdKind::Track, *id)?.to_owned(),
-                catalog.songs.get(id).cloned(),
-            )
-        };
-        let song = match cached_song {
-            Some(song) => song,
-            None => {
-                let song = binding
-                    .client
-                    .song(&remote_id)
-                    .await
-                    .map_err(subsonic_request_error)?;
-                let mut catalog = binding
-                    .catalog
-                    .lock()
-                    .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-                let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
-                catalog.songs.insert(id, song.clone());
-                song
-            }
-        };
+        let song = song_by_id(binding, *id).await?;
         let cover_art_id = {
             let mut catalog = binding
                 .catalog
@@ -646,7 +716,11 @@ pub(crate) async fn fetch_media_file_by_ids_request(
     }))
 }
 
-fn empty_search_error(error: SubsonicError, request: &'static str) -> anyhow::Error {
+fn empty_search_error(
+    binding: &SubsonicBinding,
+    error: SubsonicError,
+    request: &'static str,
+) -> anyhow::Error {
     match error {
         SubsonicError::Server {
             kind: SubsonicServerError::MissingParameter,
@@ -656,7 +730,7 @@ fn empty_search_error(error: SubsonicError, request: &'static str) -> anyhow::Er
             reason: UnsupportedReason::NotImplemented,
         }
         .into(),
-        error => subsonic_request_error(error),
+        error => subsonic_request_error(binding, error),
     }
 }
 
@@ -724,7 +798,7 @@ pub(crate) async fn fetch_media_files_request(
             offset,
         )
         .await
-        .map_err(|error| empty_search_error(error, FetchMediaFilesRequest::wire_name()))?
+        .map_err(|error| empty_search_error(binding, error, FetchMediaFilesRequest::wire_name()))?
         .songs;
     let mut media_files = Vec::with_capacity(songs.len());
     let mut covers = Vec::new();
@@ -763,7 +837,7 @@ pub(crate) async fn get_media_files_count_request(
         .client
         .scan_status()
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     let count = scan_status
         .count
         .ok_or_else(|| ExpectedRequestError::UnexpectedResponse {
@@ -796,7 +870,7 @@ pub(crate) async fn fetch_parsed_media_file_request(
         .client
         .song(&remote_id)
         .await
-        .map_err(subsonic_request_error)?;
+        .map_err(|error| subsonic_request_error(binding, error))?;
     let mut catalog = binding
         .catalog
         .lock()
@@ -855,7 +929,9 @@ pub(crate) async fn search_media_file_summary_request(
             },
         )
         .await
-        .map_err(|error| empty_search_error(error, SearchMediaFileSummaryRequest::wire_name()))?
+        .map_err(|error| {
+            empty_search_error(binding, error, SearchMediaFileSummaryRequest::wire_name())
+        })?
         .songs;
     let mut catalog = binding
         .catalog
@@ -919,10 +995,9 @@ pub(crate) async fn search_collection_summary_request(
             .into());
         }
     };
-    let results =
-        binding.client.search("", limits).await.map_err(|error| {
-            empty_search_error(error, SearchCollectionSummaryRequest::wire_name())
-        })?;
+    let results = binding.client.search("", limits).await.map_err(|error| {
+        empty_search_error(binding, error, SearchCollectionSummaryRequest::wire_name())
+    })?;
     let entries = {
         let mut catalog = binding
             .catalog
@@ -1056,7 +1131,7 @@ pub(crate) async fn fetch_collection_by_ids_request(
                         .client
                         .artist(&remote_id)
                         .await
-                        .map_err(subsonic_request_error)?;
+                        .map_err(|error| subsonic_request_error(binding, error))?;
                     let name = item.name.clone();
                     let mut catalog = binding
                         .catalog
@@ -1078,7 +1153,7 @@ pub(crate) async fn fetch_collection_by_ids_request(
                         .client
                         .album(&remote_id)
                         .await
-                        .map_err(subsonic_request_error)?;
+                        .map_err(|error| subsonic_request_error(binding, error))?;
                     let name = item.name.clone();
                     let mut catalog = binding
                         .catalog
@@ -1158,26 +1233,33 @@ fn jukebox_disabled(request: &'static str) -> anyhow::Error {
     .into()
 }
 
-fn jukebox_error(error: SubsonicError, request: &'static str) -> anyhow::Error {
+fn jukebox_error(
+    binding: &SubsonicBinding,
+    error: SubsonicError,
+    request: &'static str,
+) -> anyhow::Error {
     match error {
         SubsonicError::Transport(_) => ExpectedRequestError::Unavailable {
             what: "Subsonic jukebox",
         }
         .into(),
-        SubsonicError::HttpStatus(status) if status == reqwest::StatusCode::UNAUTHORIZED => {
-            ExpectedRequestError::SubsonicNotAuthorized.into()
+        SubsonicError::HttpStatus(status) if status == ReqwestStatusCode::UNAUTHORIZED => {
+            sign_in_required(binding)
         }
         SubsonicError::HttpStatus(_) => ExpectedRequestError::Unavailable {
             what: "Subsonic jukebox",
         }
         .into(),
         SubsonicError::JukeboxUnsupported => jukebox_disabled(request),
-        error => subsonic_request_error(error),
+        error => subsonic_request_error(binding, error),
     }
 }
 
-pub(crate) fn jukebox_error_for_refresh(error: SubsonicError) -> anyhow::Error {
-    jukebox_error(error, RefreshSessionRequest::wire_name())
+pub(crate) fn jukebox_error_for_refresh(
+    binding: &SubsonicBinding,
+    error: SubsonicError,
+) -> anyhow::Error {
+    jukebox_error(binding, error, RefreshSessionRequest::wire_name())
 }
 
 async fn jukebox_status(binding: &SubsonicBinding) -> Result<subsonic::SubsonicJukeboxStatus> {
@@ -1185,7 +1267,7 @@ async fn jukebox_status(binding: &SubsonicBinding) -> Result<subsonic::SubsonicJ
         .client
         .jukebox_status()
         .await
-        .map_err(|error| jukebox_error(error, "Subsonic jukebox status"))
+        .map_err(|error| jukebox_error(binding, error, "Subsonic jukebox status"))
 }
 
 async fn jukebox_play_request(binding: &SubsonicBinding, _: &PlayRequest) -> Result<Option<()>> {
@@ -1193,7 +1275,7 @@ async fn jukebox_play_request(binding: &SubsonicBinding, _: &PlayRequest) -> Res
         .client
         .jukebox_start()
         .await
-        .map_err(|error| jukebox_error(error, PlayRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, PlayRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1202,7 +1284,7 @@ async fn jukebox_pause_request(binding: &SubsonicBinding, _: &PauseRequest) -> R
         .client
         .jukebox_stop()
         .await
-        .map_err(|error| jukebox_error(error, PauseRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, PauseRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1217,7 +1299,7 @@ async fn jukebox_load_request(
         .client
         .jukebox_skip(index, 0)
         .await
-        .map_err(|error| jukebox_error(error, LoadRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, LoadRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1226,7 +1308,7 @@ async fn jukebox_next_request(binding: &SubsonicBinding, _: &NextRequest) -> Res
         .client
         .jukebox_get()
         .await
-        .map_err(|error| jukebox_error(error, NextRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, NextRequest::wire_name()))?;
     // The jukebox reports Sequential, so Next follows Rune's sequential rule: the
     // next song if there is one, otherwise playback stops. With no current song
     // there is nothing to move on from.
@@ -1239,13 +1321,13 @@ async fn jukebox_next_request(binding: &SubsonicBinding, _: &NextRequest) -> Res
             .client
             .jukebox_skip(next, 0)
             .await
-            .map_err(|error| jukebox_error(error, NextRequest::wire_name()))?;
+            .map_err(|error| jukebox_error(binding, error, NextRequest::wire_name()))?;
     } else {
         binding
             .client
             .jukebox_stop()
             .await
-            .map_err(|error| jukebox_error(error, NextRequest::wire_name()))?;
+            .map_err(|error| jukebox_error(binding, error, NextRequest::wire_name()))?;
     }
     Ok(Some(()))
 }
@@ -1258,13 +1340,13 @@ async fn jukebox_previous_request(
         .client
         .jukebox_get()
         .await
-        .map_err(|error| jukebox_error(error, PreviousRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, PreviousRequest::wire_name()))?;
     let index = queue.status.current_index.unwrap_or(0).saturating_sub(1);
     binding
         .client
         .jukebox_skip(index, 0)
         .await
-        .map_err(|error| jukebox_error(error, PreviousRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, PreviousRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1276,7 +1358,7 @@ async fn jukebox_switch_request(
         .client
         .jukebox_skip(request.index, 0)
         .await
-        .map_err(|error| jukebox_error(error, SwitchRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, SwitchRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1296,7 +1378,7 @@ async fn jukebox_seek_request(
         .client
         .jukebox_skip(status.current_index.unwrap_or(0), position)
         .await
-        .map_err(|error| jukebox_error(error, SeekRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, SeekRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1308,7 +1390,7 @@ async fn jukebox_volume_request(
         .client
         .jukebox_set_gain(request.volume)
         .await
-        .map_err(|error| jukebox_error(error, VolumeRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, VolumeRequest::wire_name()))?;
     Ok(Some(VolumeResponse {
         volume: request.volume,
         call_id: request.call_id,
@@ -1330,7 +1412,7 @@ async fn jukebox_playback_mode_request(
         .client
         .jukebox_shuffle()
         .await
-        .map_err(|error| jukebox_error(error, SetPlaybackModeRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, SetPlaybackModeRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1342,7 +1424,7 @@ async fn jukebox_remove_request(
         .client
         .jukebox_remove(request.index)
         .await
-        .map_err(|error| jukebox_error(error, RemoveRequest::wire_name()))?;
+        .map_err(|error| jukebox_error(binding, error, RemoveRequest::wire_name()))?;
     Ok(Some(()))
 }
 
@@ -1418,7 +1500,7 @@ async fn jukebox_insert_after_current(binding: &SubsonicBinding, ids: &[String])
         .client
         .jukebox_get()
         .await
-        .map_err(|error| jukebox_error(error, request))?;
+        .map_err(|error| jukebox_error(binding, error, request))?;
     let existing = queue.playlist.songs.iter().map(|song| song.id.as_str());
     let added = ids.iter().map(String::as_str);
     let Some(current) = queue
@@ -1431,7 +1513,7 @@ async fn jukebox_insert_after_current(binding: &SubsonicBinding, ids: &[String])
             .client
             .jukebox_add(&added.collect::<Vec<_>>())
             .await
-            .map_err(|error| jukebox_error(error, request))?;
+            .map_err(|error| jukebox_error(binding, error, request))?;
         return Ok(end);
     };
     let split = current as usize + 1;
@@ -1445,24 +1527,24 @@ async fn jukebox_insert_after_current(binding: &SubsonicBinding, ids: &[String])
         .client
         .jukebox_set(&rebuilt)
         .await
-        .map_err(|error| jukebox_error(error, request))?;
+        .map_err(|error| jukebox_error(binding, error, request))?;
     binding
         .client
         .jukebox_skip(current, queue.status.position_secs.unwrap_or_default())
         .await
-        .map_err(|error| jukebox_error(error, request))?;
+        .map_err(|error| jukebox_error(binding, error, request))?;
     if queue.status.playing {
         binding
             .client
             .jukebox_start()
             .await
-            .map_err(|error| jukebox_error(error, request))?;
+            .map_err(|error| jukebox_error(binding, error, request))?;
     } else {
         binding
             .client
             .jukebox_stop()
             .await
-            .map_err(|error| jukebox_error(error, request))?;
+            .map_err(|error| jukebox_error(binding, error, request))?;
     }
     Ok(current + 1)
 }
@@ -1471,7 +1553,7 @@ async fn jukebox_load_resolved_items_request(
     binding: &SubsonicBinding,
     request: &LoadResolvedItemsRequest,
 ) -> Result<Option<LoadResolvedItemsResponse>> {
-    let error = |error| jukebox_error(error, LoadResolvedItemsRequest::wire_name());
+    let error = |error| jukebox_error(binding, error, LoadResolvedItemsRequest::wire_name());
     let ids = subsonic_track_ids(binding, request)?;
     let references = ids.iter().map(String::as_str).collect::<Vec<_>>();
     let start = load_start(request)?;
@@ -1575,65 +1657,102 @@ async fn jukebox_session_snapshot_request(
     }))
 }
 
-async fn ensure_artists(binding: &SubsonicBinding) -> Result<()> {
-    let loaded = binding
-        .catalog
-        .lock()
-        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?
-        .artists_loaded;
-    if loaded {
-        return Ok(());
-    }
-    let artists = binding
-        .client
-        .artists()
-        .await
-        .map_err(subsonic_request_error)?;
+/// The items of a kept list, under the ids this library gives them, each as the catalog holds it:
+/// a read since the list's, such as one of the item's own page, keeps what it found. The catalog
+/// keeps the items it did not hold.
+fn numbered<T: Clone>(
+    ids: &mut RemoteIdMap<SubsonicIdKind>,
+    held: &mut HashMap<i32, T>,
+    kind: SubsonicIdKind,
+    items: &[T],
+    remote_id: fn(&T) -> &str,
+) -> Result<Vec<(i32, T)>> {
+    items
+        .iter()
+        .map(|item| {
+            let id = ids.intern(kind, remote_id(item))?;
+            Ok((id, held.entry(id).or_insert_with(|| item.clone()).clone()))
+        })
+        .collect()
+}
+
+/// The albums of a kept list, numbered as `numbered` does.
+fn numbered_albums(
+    binding: &SubsonicBinding,
+    albums: &[SubsonicAlbum],
+) -> Result<Vec<(i32, SubsonicAlbum)>> {
     let mut catalog = binding
         .catalog
         .lock()
         .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-    for artist in artists {
-        let id = catalog.ids.intern(SubsonicIdKind::Artist, &artist.id)?;
-        catalog.artists.insert(id, artist);
-    }
-    catalog.artists_loaded = true;
-    Ok(())
+    let catalog = &mut *catalog;
+    numbered(
+        &mut catalog.ids,
+        &mut catalog.albums,
+        SubsonicIdKind::Album,
+        albums,
+        |album| album.id.as_str(),
+    )
 }
 
-async fn ensure_albums(binding: &SubsonicBinding) -> Result<()> {
-    let loaded = binding
+/// The artists, in the order the server lists them, from the kept list.
+async fn listed_artists(binding: &SubsonicBinding) -> Result<Vec<(i32, SubsonicArtist)>> {
+    let artists = binding
+        .lists
+        .artists
+        .get(Instant::now())
+        .await
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    let mut catalog = binding
         .catalog
         .lock()
-        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?
-        .albums_loaded;
-    if loaded {
-        return Ok(());
-    }
+        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+    let catalog = &mut *catalog;
+    numbered(
+        &mut catalog.ids,
+        &mut catalog.artists,
+        SubsonicIdKind::Artist,
+        &artists,
+        |artist| artist.id.as_str(),
+    )
+}
+
+/// Every album, by name, from the kept list.
+async fn listed_albums(binding: &SubsonicBinding) -> Result<Vec<(i32, SubsonicAlbum)>> {
+    let albums = binding
+        .lists
+        .albums
+        .get(Instant::now())
+        .await
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    numbered_albums(binding, &albums)
+}
+
+/// Every album by name, each once, read page after page, for the kept list. A short page ends
+/// the list, and so does a page that adds no album, as a server that ignores the offset repeats
+/// one.
+pub(crate) async fn read_albums_by_name(
+    client: &SubsonicClient,
+) -> Result<Vec<SubsonicAlbum>, SubsonicError> {
+    let mut albums = Vec::new();
+    let mut listed = HashSet::new();
     let mut offset = 0_u32;
     loop {
-        let albums = binding
-            .client
-            .album_list(500, offset)
-            .await
-            .map_err(subsonic_request_error)?;
-        let count = u32::try_from(albums.len()).unwrap_or(u32::MAX);
-        let mut catalog = binding
-            .catalog
-            .lock()
-            .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-        for album in albums {
-            let id = catalog.ids.intern(SubsonicIdKind::Album, &album.id)?;
-            catalog.albums.insert(id, album);
+        let page = client.album_list(500, offset).await?;
+        let count = u32::try_from(page.len()).unwrap_or(u32::MAX);
+        let before = albums.len();
+        albums.extend(
+            page.into_iter()
+                .filter(|album| listed.insert(album.id.clone())),
+        );
+        if count < 500 || albums.len() == before {
+            return Ok(albums);
         }
-        if count < 500 {
-            catalog.albums_loaded = true;
-            return Ok(());
-        }
-        drop(catalog);
-        offset = offset.checked_add(count).ok_or_else(|| {
-            ExpectedRequestError::invalid_input("Subsonic album list is too large")
-        })?;
+        // A list longer than an offset can name ends there.
+        let Some(next) = offset.checked_add(count) else {
+            return Ok(albums);
+        };
+        offset = next;
     }
 }
 
@@ -1642,54 +1761,37 @@ async fn collection_groups(
     collection_type: CollectionType,
     group_titles: &[String],
 ) -> Result<Vec<CollectionGroup>> {
-    let playlists = match collection_type {
-        CollectionType::Playlist => interned_playlists(binding).await?,
-        _ => Vec::new(),
-    };
-    let entries: Vec<(i32, String, String, Option<String>)> = {
-        let catalog = binding
-            .catalog
-            .lock()
-            .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-        match collection_type {
-            CollectionType::Artist => catalog
-                .artists
-                .iter()
-                .map(|(id, artist)| {
-                    (
-                        *id,
-                        artist.name.clone(),
-                        generate_group_name(&artist.name),
-                        artist.cover_art.clone(),
-                    )
-                })
-                .collect(),
-            CollectionType::Album => catalog
-                .albums
-                .iter()
-                .map(|(id, album)| {
-                    (
-                        *id,
-                        album.name.clone(),
-                        generate_group_name(&album.name),
-                        album.cover_art.clone(),
-                    )
-                })
-                .collect(),
-            CollectionType::Playlist => playlists
-                .into_iter()
-                .map(|(id, playlist)| {
-                    let group = generate_group_name(&playlist.name);
-                    (id, playlist.name, group, playlist.cover_art)
-                })
-                .collect(),
-            _ => {
-                return Err(ExpectedRequestError::Unsupported {
-                    request: FetchCollectionGroupsRequest::wire_name(),
-                    reason: UnsupportedReason::NotImplemented,
-                }
-                .into());
+    let entries: Vec<(i32, String, String, Option<String>)> = match collection_type {
+        CollectionType::Artist => listed_artists(binding)
+            .await?
+            .into_iter()
+            .map(|(id, artist)| {
+                let group = generate_group_name(&artist.name);
+                (id, artist.name, group, artist.cover_art)
+            })
+            .collect(),
+        CollectionType::Album => listed_albums(binding)
+            .await?
+            .into_iter()
+            .map(|(id, album)| {
+                let group = generate_group_name(&album.name);
+                (id, album.name, group, album.cover_art)
+            })
+            .collect(),
+        CollectionType::Playlist => interned_playlists(binding)
+            .await?
+            .into_iter()
+            .map(|(id, playlist)| {
+                let group = generate_group_name(&playlist.name);
+                (id, playlist.name, group, playlist.cover_art)
+            })
+            .collect(),
+        _ => {
+            return Err(ExpectedRequestError::Unsupported {
+                request: FetchCollectionGroupsRequest::wire_name(),
+                reason: UnsupportedReason::NotImplemented,
             }
+            .into());
         }
     };
     let mut groups = Vec::with_capacity(group_titles.len());
@@ -1733,16 +1835,22 @@ pub(crate) async fn fetch_collection_group_summary_request(
     binding: &SubsonicBinding,
     request: &FetchCollectionGroupSummaryRequest,
 ) -> Result<Option<CollectionGroupSummaryResponse>> {
-    let playlists = match request.collection_type {
-        CollectionType::Artist => {
-            ensure_artists(binding).await?;
-            Vec::new()
-        }
-        CollectionType::Album => {
-            ensure_albums(binding).await?;
-            Vec::new()
-        }
-        CollectionType::Playlist => interned_playlists(binding).await?,
+    let names: Vec<String> = match request.collection_type {
+        CollectionType::Artist => listed_artists(binding)
+            .await?
+            .into_iter()
+            .map(|(_, artist)| artist.name)
+            .collect(),
+        CollectionType::Album => listed_albums(binding)
+            .await?
+            .into_iter()
+            .map(|(_, album)| album.name)
+            .collect(),
+        CollectionType::Playlist => interned_playlists(binding)
+            .await?
+            .into_iter()
+            .map(|(_, playlist)| playlist.name)
+            .collect(),
         _ => {
             return Err(ExpectedRequestError::Unsupported {
                 request: FetchCollectionGroupSummaryRequest::wire_name(),
@@ -1751,29 +1859,8 @@ pub(crate) async fn fetch_collection_group_summary_request(
             .into());
         }
     };
-    let catalog = binding
-        .catalog
-        .lock()
-        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-    let names = match request.collection_type {
-        CollectionType::Artist => catalog
-            .artists
-            .values()
-            .map(|item| item.name.as_str())
-            .collect(),
-        CollectionType::Album => catalog
-            .albums
-            .values()
-            .map(|item| item.name.as_str())
-            .collect(),
-        CollectionType::Playlist => playlists
-            .iter()
-            .map(|(_, item)| item.name.as_str())
-            .collect(),
-        _ => Vec::new(),
-    };
     let mut groups = BTreeMap::<String, i32>::new();
-    for name in names {
+    for name in &names {
         *groups.entry(generate_group_name(name)).or_default() += 1;
     }
     Ok(Some(CollectionGroupSummaryResponse {
@@ -1783,6 +1870,7 @@ pub(crate) async fn fetch_collection_group_summary_request(
             .into_iter()
             .map(|(group_title, count)| CollectionGroupSummary { group_title, count })
             .collect(),
+        reserved_groups: Vec::new(),
     }))
 }
 
@@ -1790,18 +1878,6 @@ pub(crate) async fn fetch_collection_groups_request(
     binding: &SubsonicBinding,
     request: &FetchCollectionGroupsRequest,
 ) -> Result<Option<FetchCollectionGroupsResponse>> {
-    match request.collection_type {
-        CollectionType::Artist => ensure_artists(binding).await?,
-        CollectionType::Album => ensure_albums(binding).await?,
-        CollectionType::Playlist => {}
-        _ => {
-            return Err(ExpectedRequestError::Unsupported {
-                request: FetchCollectionGroupsRequest::wire_name(),
-                reason: UnsupportedReason::NotImplemented,
-            }
-            .into());
-        }
-    }
     Ok(Some(FetchCollectionGroupsResponse {
         call_id: None,
         groups: collection_groups(binding, request.collection_type, &request.group_titles).await?,
@@ -1817,40 +1893,6 @@ enum DetailQuery {
     Album(i32),
     /// The cover wall's query: random tracks that have a cover.
     RandomCovers(u32),
-}
-
-fn parse_detail_query(queries: &[MixQuery], request: &'static str) -> Result<DetailQuery> {
-    let Ok(operators) = queries
-        .iter()
-        .map(|query| QueryOperator::parse(&query.operator, &query.parameter))
-        .collect::<std::result::Result<Vec<_>, _>>()
-    else {
-        return Err(unsupported_detail_query(request).into());
-    };
-    match operators.as_slice() {
-        [QueryOperator::LibArtist(id)] => Ok(DetailQuery::Artist(*id)),
-        [QueryOperator::LibAlbum(id)] => Ok(DetailQuery::Album(*id)),
-        [
-            QueryOperator::LibRandom(count),
-            QueryOperator::FilterWithCoverArt(true),
-        ]
-        | [
-            QueryOperator::FilterWithCoverArt(true),
-            QueryOperator::LibRandom(count),
-        ] => Ok(DetailQuery::RandomCovers(
-            u32::try_from(*count)
-                .unwrap_or(1)
-                .clamp(1, SUBSONIC_RANDOM_SONGS_MAX),
-        )),
-        _ => Err(unsupported_detail_query(request).into()),
-    }
-}
-
-fn unsupported_detail_query(request: &'static str) -> ExpectedRequestError {
-    ExpectedRequestError::Unsupported {
-        request,
-        reason: UnsupportedReason::NotImplemented,
-    }
 }
 
 fn intern_songs(binding: &SubsonicBinding, songs: &[SubsonicSong]) -> Result<()> {
@@ -1872,7 +1914,7 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
                 .client
                 .random_songs(count)
                 .await
-                .map_err(subsonic_request_error)?;
+                .map_err(|error| subsonic_request_error(binding, error))?;
             songs.retain(|song| song.cover_art.is_some());
             intern_songs(binding, &songs)?;
             return Ok(songs);
@@ -1890,7 +1932,7 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
                 .client
                 .artist(&remote_id)
                 .await
-                .map_err(subsonic_request_error)?;
+                .map_err(|error| subsonic_request_error(binding, error))?;
             let mut catalog = binding
                 .catalog
                 .lock()
@@ -1920,7 +1962,7 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
             .client
             .album(&remote_id)
             .await
-            .map_err(subsonic_request_error)?;
+            .map_err(|error| subsonic_request_error(binding, error))?;
         album.songs.sort_by_key(|song| {
             (
                 song.disc.unwrap_or_default(),
@@ -1933,55 +1975,143 @@ async fn detail_songs(binding: &SubsonicBinding, query: DetailQuery) -> Result<V
     Ok(songs)
 }
 
-/// Waits until every cover of `songs` is in the local cover cache, fetching at most four at a
-/// time, and returns the IDs of the covers that are now cached. A cover that cannot be fetched
-/// is left out rather than failing the others.
+/// Waits until every cover of `songs` is in the local cover cache, and returns the IDs of the
+/// covers that are now cached. A cover that cannot be fetched is left out rather than failing
+/// the others.
 async fn cache_covers(binding: &SubsonicBinding, songs: &[SubsonicSong]) -> HashSet<String> {
     let cover_ids = songs
         .iter()
         .filter_map(|song| song.cover_art.clone())
-        .collect::<HashSet<_>>();
-    stream::iter(cover_ids)
-        .map(|cover_id| async move {
-            match binding
-                .covers
-                .ensure_cached(Arc::clone(&binding.client), &cover_id)
-                .await
-            {
-                Ok(Some(_)) => Some(cover_id),
-                Ok(None) => {
-                    log::debug!("Subsonic cover {cover_id} is not available");
-                    None
-                }
-                Err(error) => {
-                    log::debug!("Subsonic cover {cover_id} could not be cached: {error:#}");
-                    None
-                }
-            }
-        })
-        // The cover cache downloads four covers at a time, so waiting on more only queues them.
-        .buffer_unordered(4)
-        .filter_map(std::future::ready)
-        .collect()
+        .collect();
+    binding
+        .covers
+        .cache_covers(&binding.client, cover_ids)
         .await
+}
+
+/// A page of the whole song list, in the order the server's empty search gives them.
+async fn read_song_page(
+    client: &SubsonicClient,
+    offset: u32,
+    count: u32,
+) -> Result<Vec<SubsonicSong>, SubsonicError> {
+    Ok(client
+        .search_with_song_offset(
+            "",
+            SearchLimits {
+                songs: count,
+                ..Default::default()
+            },
+            offset,
+        )
+        .await?
+        .songs)
+}
+
+// A resolve takes its tracks from the song list read for the kept one.
+const _: () = assert!(mixes::MAX_COVER_POOL >= RESOLVED_TRACK_LIMIT);
+
+/// The first songs of the whole song list, at most [`mixes::MAX_COVER_POOL`], each once, for the
+/// kept list. A cover filter has to look at every song, and the pages of its list are asked for
+/// one after another.
+pub(crate) async fn read_song_list(
+    client: &SubsonicClient,
+) -> Result<Vec<SubsonicSong>, SubsonicError> {
+    Ok(mixes::first_of_each_key(
+        read_songs_from(client, 0, mixes::MAX_COVER_POOL).await?,
+        |song| song.id.clone(),
+    ))
+}
+
+/// A song of a kept song list as the catalog holds it: a read since the list's, such as one of
+/// the song itself, keeps what it found.
+fn held_song<'a>(catalog: &'a SubsonicCatalog, song: &'a SubsonicSong) -> &'a SubsonicSong {
+    catalog
+        .ids
+        .lookup(SubsonicIdKind::Track, &song.id)
+        .and_then(|id| catalog.songs.get(&id))
+        .unwrap_or(song)
 }
 
 pub(crate) async fn mix_query_request(
     binding: &SubsonicBinding,
     request: &MixQueryRequest,
 ) -> Result<Option<MixQueryResponse>> {
-    let query = parse_detail_query(&request.queries, MixQueryRequest::wire_name())?;
-    let cover_wall = matches!(query, DetailQuery::RandomCovers(_));
-    // `getRandomSongs` takes no seed, so the pages of a seeded random list could not agree.
-    if cover_wall && request.random_seed.is_some() {
-        return Err(unsupported_detail_query(MixQueryRequest::wire_name()).into());
-    }
-    let mut songs = detail_songs(binding, query)
-        .await?
-        .into_iter()
-        .skip(usize::try_from(request.cursor.max(0)).unwrap_or(usize::MAX))
-        .take(usize::try_from(request.page_size.max(0)).unwrap_or(usize::MAX))
-        .collect::<Vec<_>>();
+    let planned = mixes::plan(&request.queries, MixQueryRequest::wire_name())?;
+    let cover_only = planned.cover_only;
+    let cover_wall = matches!(planned.plan, Plan::Random(_));
+    // The cover filter of every song pages through the kept song list.
+    let from_kept_list = cover_only && matches!(planned.plan, Plan::All);
+    let cursor = usize::try_from(request.cursor.max(0)).unwrap_or(usize::MAX);
+    let page_size = usize::try_from(request.page_size.max(0)).unwrap_or(usize::MAX);
+    // Songs without a cover are dropped before the page is cut, so a page of a cover filter is
+    // full of covers.
+    let paged = |songs: Vec<SubsonicSong>| -> Vec<SubsonicSong> {
+        songs
+            .into_iter()
+            .filter(|song| !cover_only || song.cover_art.is_some())
+            .skip(cursor)
+            .take(page_size)
+            .collect()
+    };
+    let mut songs = match planned.plan {
+        Plan::Random(count) if cover_only => {
+            // `getRandomSongs` takes no seed, so the pages of a seeded random list could not
+            // agree.
+            if request.random_seed.is_some() {
+                return Err(mixes::unsupported_query(MixQueryRequest::wire_name()));
+            }
+            let count = u32::try_from(count)
+                .unwrap_or(u32::MAX)
+                .clamp(1, SUBSONIC_RANDOM_SONGS_MAX);
+            paged(detail_songs(binding, DetailQuery::RandomCovers(count)).await?)
+        }
+        // Only the cover wall draws at random, and it keeps to the tracks that have a cover.
+        Plan::Random(_) => return Err(mixes::unsupported_query(MixQueryRequest::wire_name())),
+        // Subsonic builds no artist page.
+        Plan::ArtistPage { .. } => {
+            return Err(mixes::unsupported_query(MixQueryRequest::wire_name()));
+        }
+        Plan::Collection(MixTarget::Album(id)) => {
+            paged(detail_songs(binding, DetailQuery::Album(id)).await?)
+        }
+        Plan::Collection(MixTarget::Artist(id)) => {
+            paged(detail_songs(binding, DetailQuery::Artist(id)).await?)
+        }
+        Plan::Collection(MixTarget::Playlist(id)) => paged(playlist_songs(binding, id).await?),
+        Plan::All if !cover_only => {
+            songs_from(binding, cursor, page_size, MixQueryRequest::wire_name()).await?
+        }
+        // The server cannot be asked for songs with a cover, so the kept song list, a bounded
+        // pool of the songs, is filtered here.
+        Plan::All => {
+            let songs = binding
+                .lists
+                .songs
+                .get(Instant::now())
+                .await
+                .map_err(|error| {
+                    empty_search_error(binding, error, MixQueryRequest::wire_name())
+                })?;
+            let catalog = binding
+                .catalog
+                .lock()
+                .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+            // The pages count through the songs that had a cover when the list was read, so each
+            // keeps its songs whatever a later read finds. A song whose cover a later read found
+            // gone is left out of its page.
+            songs
+                .iter()
+                .filter(|song| song.cover_art.is_some())
+                .skip(cursor)
+                .take(page_size)
+                .map(|song| held_song(&catalog, song))
+                .filter(|song| song.cover_art.is_some())
+                .cloned()
+                .collect()
+        }
+        Plan::Items(items) => paged(items_songs(binding, &items).await?),
+    };
     // The cover wall shows only covers and reads them once, so its covers must be on disk
     // before it gets the tracks. Track lists show a cover whenever its background fetch lands.
     if cover_wall {
@@ -1992,34 +2122,11 @@ pub(crate) async fn mix_query_request(
                 .is_some_and(|cover| cached.contains(cover))
         });
     }
-    let translated = {
-        let mut catalog = binding
-            .catalog
-            .lock()
-            .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
-        songs
-            .into_iter()
-            .map(|song| {
-                let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
-                catalog.songs.insert(id, song.clone());
-                let cover_art_id = song
-                    .cover_art
-                    .as_deref()
-                    .map(|cover| catalog.ids.intern(SubsonicIdKind::CoverArt, cover))
-                    .transpose()?;
-                let media_file = subsonic_media_file(binding, id, cover_art_id, &song);
-                Ok((media_file, song.cover_art))
-            })
-            .collect::<Result<Vec<_>>>()?
+    let (mut files, covers) = if from_kept_list {
+        translate_kept_songs(binding, &songs)?
+    } else {
+        translate_songs(binding, &songs)?
     };
-    let covers = translated
-        .iter()
-        .filter_map(|(file, cover)| cover.clone().map(|cover| (file.id, cover)))
-        .collect();
-    let mut files = translated
-        .into_iter()
-        .map(|(file, _)| file)
-        .collect::<Vec<_>>();
     let cover_art_map = if cover_wall {
         // A batch larger than the cache can evict a cover cached above before the map is built.
         // The wall reads its covers once, so a track whose cover is gone is left out, and the
@@ -2037,132 +2144,481 @@ pub(crate) async fn mix_query_request(
     }))
 }
 
-/// A track list a click plays from: the tracks page, or an artist's or album's tracks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrackListQuery {
-    All,
-    Detail(DetailQuery),
-}
-
-fn parse_track_list_query(queries: &[MixQuery]) -> Result<TrackListQuery> {
-    if let [query] = queries
-        && let Ok(QueryOperator::LibAll(true)) =
-            QueryOperator::parse(&query.operator, &query.parameter)
-    {
-        return Ok(TrackListQuery::All);
-    }
-    match parse_detail_query(queries, ResolveMixQueryRequest::wire_name())? {
-        // A random list cannot be listed again, so a click in it cannot be resolved.
-        DetailQuery::RandomCovers(_) => {
-            Err(unsupported_detail_query(ResolveMixQueryRequest::wire_name()).into())
-        }
-        detail => Ok(TrackListQuery::Detail(detail)),
-    }
-}
-
 /// Songs asked for per search page while resolving the tracks page.
 const RESOLVE_PAGE_SIZE: u32 = 500;
 
-/// The server's songs in the order the tracks page lists them, as many as a resolve plays.
-/// Only an empty page ends the list: a server may return fewer songs than a page asks for.
-async fn tracks_page_songs(binding: &SubsonicBinding) -> Result<Vec<SubsonicSong>> {
+/// The server's first `limit` songs in the order the tracks page lists them, read for
+/// `request`.
+async fn tracks_page_songs(
+    binding: &SubsonicBinding,
+    limit: usize,
+    request: &'static str,
+) -> Result<Vec<SubsonicSong>> {
+    songs_from(binding, 0, limit, request).await
+}
+
+/// The server's songs in the order the tracks page lists them from `offset` on, at most `limit`
+/// of them, read for `request`.
+async fn songs_from(
+    binding: &SubsonicBinding,
+    offset: usize,
+    limit: usize,
+    request: &'static str,
+) -> Result<Vec<SubsonicSong>> {
+    read_songs_from(&binding.client, offset, limit)
+        .await
+        .map_err(|error| empty_search_error(binding, error, request))
+}
+
+/// The server's songs in the order the tracks page lists them from `offset` on, at most `limit`
+/// of them. Only an empty page ends the list: a server may return fewer songs than a page asks
+/// for. No page asks for more songs than are still wanted, and a list longer than an offset can
+/// name ends there.
+async fn read_songs_from(
+    client: &SubsonicClient,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<SubsonicSong>, SubsonicError> {
     let mut songs = Vec::new();
-    while songs.len() < RESOLVED_TRACK_LIMIT {
-        let page = binding
-            .client
-            .search_with_song_offset(
-                "",
-                SearchLimits {
-                    songs: RESOLVE_PAGE_SIZE,
-                    ..Default::default()
-                },
-                u32::try_from(songs.len())?,
-            )
-            .await
-            .map_err(|error| empty_search_error(error, ResolveMixQueryRequest::wire_name()))?
-            .songs;
+    while songs.len() < limit {
+        let Ok(page_offset) = u32::try_from(offset.saturating_add(songs.len())) else {
+            break;
+        };
+        let page = read_song_page(
+            client,
+            page_offset,
+            u32::try_from(limit - songs.len())
+                .map_or(RESOLVE_PAGE_SIZE, |left| left.min(RESOLVE_PAGE_SIZE)),
+        )
+        .await?;
         if page.is_empty() {
             break;
         }
         songs.extend(page);
     }
-    songs.truncate(RESOLVED_TRACK_LIMIT);
+    songs.truncate(limit);
     Ok(songs)
+}
+
+/// The songs of single tracks and collections together, as `mixes::union_order` lists them,
+/// each collection's as its own page lists them and each song once. An id the binding never
+/// gave names no song, as for a local library.
+async fn items_songs(binding: &SubsonicBinding, items: &[MixItem]) -> Result<Vec<SubsonicSong>> {
+    let mut songs = Vec::new();
+    for item in mixes::union_order(items) {
+        match item {
+            MixItem::Track(id) => {
+                let known = binding
+                    .catalog
+                    .lock()
+                    .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?
+                    .ids
+                    .resolve(SubsonicIdKind::Track, id)
+                    .is_ok();
+                if known {
+                    songs.push(song_by_id(binding, id).await?);
+                }
+            }
+            MixItem::Collection(MixTarget::Album(id)) => {
+                songs.extend(detail_songs(binding, DetailQuery::Album(id)).await?)
+            }
+            MixItem::Collection(MixTarget::Artist(id)) => {
+                songs.extend(detail_songs(binding, DetailQuery::Artist(id)).await?)
+            }
+            MixItem::Collection(MixTarget::Playlist(id)) => {
+                songs.extend(playlist_songs(binding, id).await?)
+            }
+        }
+    }
+    Ok(mixes::first_of_each_key(songs, |song| song.id.clone()))
+}
+
+/// Songs in wire form, and the `(media file id, cover id)` pairs of their covers.
+type WireSongs = (Vec<MediaFile>, Vec<(i32, String)>);
+
+/// Numbers songs and their covers and builds their wire form.
+fn translate_songs(binding: &SubsonicBinding, songs: &[SubsonicSong]) -> Result<WireSongs> {
+    let mut catalog = binding
+        .catalog
+        .lock()
+        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+    let mut files = Vec::with_capacity(songs.len());
+    let mut covers = Vec::new();
+    for song in songs {
+        let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
+        catalog.songs.insert(id, song.clone());
+        let cover_art_id = song
+            .cover_art
+            .as_deref()
+            .map(|cover| catalog.ids.intern(SubsonicIdKind::CoverArt, cover))
+            .transpose()?;
+        files.push(subsonic_media_file(binding, id, cover_art_id, song));
+        covers.extend(song.cover_art.clone().map(|cover| (id, cover)));
+    }
+    Ok((files, covers))
+}
+
+/// Numbers songs of a kept list and builds their wire form from what the catalog holds of them,
+/// which a read since the list's may have brought up to date. The catalog takes only the songs it
+/// did not hold, so a kept list never writes an older copy over a newer one.
+fn translate_kept_songs(binding: &SubsonicBinding, songs: &[SubsonicSong]) -> Result<WireSongs> {
+    let mut catalog = binding
+        .catalog
+        .lock()
+        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+    let mut files = Vec::with_capacity(songs.len());
+    let mut covers = Vec::new();
+    for song in songs {
+        let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
+        let song = catalog
+            .songs
+            .entry(id)
+            .or_insert_with(|| song.clone())
+            .clone();
+        let cover_art_id = song
+            .cover_art
+            .as_deref()
+            .map(|cover| catalog.ids.intern(SubsonicIdKind::CoverArt, cover))
+            .transpose()?;
+        files.push(subsonic_media_file(binding, id, cover_art_id, &song));
+        covers.extend(song.cover_art.clone().map(|cover| (id, cover)));
+    }
+    Ok((files, covers))
+}
+
+impl MixSource for SubsonicBinding {
+    fn library_id(&self) -> String {
+        self.library_id.to_string()
+    }
+
+    fn collection_tracks(&self, target: MixTarget) -> ServiceFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            let songs = match target {
+                MixTarget::Album(id) => detail_songs(self, DetailQuery::Album(id)).await?,
+                MixTarget::Artist(id) => detail_songs(self, DetailQuery::Artist(id)).await?,
+                // Read afresh, so the entries play as the playlist holds them now, repeats
+                // included.
+                MixTarget::Playlist(id) => playlist_songs(self, id).await?,
+            };
+            Ok(songs.into_iter().map(|song| song.id).collect())
+        })
+    }
+
+    fn all_tracks(&self, limit: usize) -> ServiceFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            // What a resolve plays or queues must be what the server has now, so it never takes
+            // the kept list: it waits for the list as the server lists it now, joining a read in
+            // flight, and the cover filter and the home keep what it read. The kept list holds
+            // more songs than a resolve takes.
+            let songs = self
+                .lists
+                .songs
+                .current(Instant::now())
+                .await
+                .map_err(|error| {
+                    empty_search_error(self, error, ResolveMixQueryRequest::wire_name())
+                })?;
+            Ok(songs
+                .iter()
+                .take(limit)
+                .map(|song| song.id.clone())
+                .collect())
+        })
+    }
+
+    fn track_key(&self, id: i32) -> Result<Option<String>> {
+        Ok(self
+            .catalog
+            .lock()
+            .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?
+            .ids
+            .resolve(SubsonicIdKind::Track, id)
+            .ok()
+            .map(str::to_owned))
+    }
 }
 
 /// Resolves the track list a track was clicked in. As in a local library, this library's
 /// tracks in the caller's queue are left out, and when the clicked track is not in the
-/// result the fallback tracks play instead.
+/// result the fallback tracks play instead. A fallback or clicked track of another library is
+/// refused before the server is asked anything.
 pub(crate) async fn resolve_mix_query_request(
     binding: &SubsonicBinding,
     request: &ResolveMixQueryRequest,
 ) -> Result<Option<ResolveMixQueryResponse>> {
-    let fallback = request
-        .fallback_playing_items
-        .iter()
-        .map(|item| subsonic_track_id(binding, Some(item)))
-        .collect::<Result<Vec<_>>>()?;
-    let initial = if request.instantly_play {
+    for item in request.fallback_playing_items.iter().chain(
         request
             .initial_playback_item
             .as_ref()
-            .map(|item| subsonic_track_id(binding, Some(item)))
-            .transpose()?
-    } else {
-        None
-    };
-    let library_id = binding.library_id.to_string();
-    let tracks = if request.queries.is_empty() {
-        fallback.clone()
-    } else {
-        let query = parse_track_list_query(&request.queries)?;
-        let queued = request
-            .excluded
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                PlayingItemRef::LibraryTrack {
-                    library_id: item_library,
-                    track,
-                } if *item_library == library_id => Some(track.as_str()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
-        let songs = match query {
-            TrackListQuery::All => tracks_page_songs(binding).await?,
-            TrackListQuery::Detail(query) => detail_songs(binding, query).await?,
-        };
-        songs
-            .into_iter()
-            .take(RESOLVED_TRACK_LIMIT)
-            .map(|song| song.id)
-            .filter(|track| !queued.contains(track.as_str()))
-            .collect()
-    };
-    let (tracks, start_index) = if request.instantly_play {
-        let (tracks, start_index) =
-            resolved_start(request.hint_position, tracks, initial.as_ref(), fallback);
-        let start_index = u32::try_from(start_index).map_err(|error| {
-            ExpectedRequestError::invalid_input(format!("Invalid start index: {error}"))
-        })?;
-        (tracks, Some(start_index))
-    } else {
-        (tracks, None)
-    };
-    Ok(Some(ResolveMixQueryResponse {
-        playing_items: tracks
-            .into_iter()
-            .map(|track| PlayingItemRef::LibraryTrack {
-                library_id: library_id.clone(),
-                track,
-            })
-            .collect(),
-        start_index,
-        call_id: request.call_id,
-    }))
+            .filter(|_| request.instantly_play),
+    ) {
+        subsonic_track_id(binding, Some(item))?;
+    }
+    Ok(Some(mixes::resolve_mix_query(binding, request).await?))
 }
 
-fn subsonic_request_error(error: SubsonicError) -> anyhow::Error {
+/// The tracks of songs, numbered and kept so their metadata is at hand later.
+fn song_tracks(binding: &SubsonicBinding, songs: Vec<SubsonicSong>) -> Result<Vec<HomeTrack>> {
+    let mut catalog = binding
+        .catalog
+        .lock()
+        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+    songs
+        .into_iter()
+        .map(|song| {
+            let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
+            let track = HomeTrack {
+                remote: song.id.clone(),
+                name: song.title.clone(),
+                cover: song.cover_art.clone(),
+            };
+            catalog.songs.insert(id, song);
+            Ok(track)
+        })
+        .collect()
+}
+
+/// The albums, oldest added first, from the kept list, which the server lists newest first.
+async fn albums_oldest_first(binding: &SubsonicBinding) -> Result<Vec<HomeItem>> {
+    let albums = binding
+        .lists
+        .newest_albums
+        .get(Instant::now())
+        .await
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    let mut items = album_items(numbered_albums(binding, &albums)?);
+    items.reverse();
+    Ok(items)
+}
+
+/// The `limit` newest albums, newest first: from the kept list when there is one, and else from
+/// as many of the server's pages as they take.
+async fn newest_albums(binding: &SubsonicBinding, limit: usize) -> Result<Vec<HomeItem>> {
+    if let Some(albums) = binding.lists.newest_albums.kept(Instant::now()).await {
+        let newest = &albums[..limit.min(albums.len())];
+        return Ok(album_items(numbered_albums(binding, newest)?));
+    }
+    let albums = read_newest_albums(&binding.client, limit)
+        .await
+        .map_err(|error| subsonic_request_error(binding, error))?;
+    let mut catalog = binding
+        .catalog
+        .lock()
+        .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+    albums
+        .into_iter()
+        .map(|album| {
+            let id = catalog.ids.intern(SubsonicIdKind::Album, &album.id)?;
+            let item = HomeItem {
+                id,
+                name: album.name.clone(),
+                cover: album.cover_art.clone(),
+            };
+            catalog.albums.insert(id, album);
+            Ok(item)
+        })
+        .collect()
+}
+
+/// The albums, newest added first, at most `limit` of them, read page after page. Only a page
+/// that adds no album ends the list, as a server may return fewer albums than a page asks for,
+/// or a page that repeats albums already listed, as one that ignores the offset does. A list
+/// longer than an offset can name ends there.
+pub(crate) async fn read_newest_albums(
+    client: &SubsonicClient,
+    limit: usize,
+) -> Result<Vec<SubsonicAlbum>, SubsonicError> {
+    let mut albums = Vec::new();
+    let mut listed = HashSet::new();
+    let mut offset = 0_u32;
+    while albums.len() < limit {
+        let size = u32::try_from(limit - albums.len()).map_or(500, |left| left.min(500));
+        let page = client.album_list_by("newest", size, offset).await?;
+        let count = u32::try_from(page.len()).unwrap_or(u32::MAX);
+        let before = albums.len();
+        albums.extend(
+            page.into_iter()
+                .filter(|album| listed.insert(album.id.clone())),
+        );
+        if albums.len() == before {
+            break;
+        }
+        let Some(next) = offset.checked_add(count) else {
+            break;
+        };
+        offset = next;
+    }
+    albums.truncate(limit);
+    Ok(albums)
+}
+
+/// Numbered albums as the home lists them.
+fn album_items(albums: Vec<(i32, SubsonicAlbum)>) -> Vec<HomeItem> {
+    albums
+        .into_iter()
+        .map(|(id, album)| HomeItem {
+            id,
+            name: album.name,
+            cover: album.cover_art,
+        })
+        .collect()
+}
+
+impl HomeSource for SubsonicBinding {
+    fn collections(&self, collection_type: CollectionType) -> ServiceFuture<'_, Vec<HomeItem>> {
+        Box::pin(async move {
+            match collection_type {
+                CollectionType::Album => albums_oldest_first(self).await,
+                // Subsonic dates no artist, so they stay in the order the server lists them.
+                CollectionType::Artist => Ok(listed_artists(self)
+                    .await?
+                    .into_iter()
+                    .map(|(id, artist)| HomeItem {
+                        id,
+                        name: artist.name,
+                        cover: artist.cover_art,
+                    })
+                    .collect()),
+                CollectionType::Playlist => Ok(interned_playlists(self)
+                    .await?
+                    .into_iter()
+                    .map(|(id, playlist)| HomeItem {
+                        id,
+                        name: playlist.name,
+                        cover: playlist.cover_art,
+                    })
+                    .collect()),
+                _ => Err(mixes::unsupported_query(ComplexQueryRequest::wire_name())),
+            }
+        })
+    }
+
+    fn editable(&self, collection_type: CollectionType) -> bool {
+        // As on the playlists page: a playlist can be renamed and deleted, and artists and
+        // albums cannot change.
+        collection_type == CollectionType::Playlist
+    }
+
+    fn newest(
+        &self,
+        collection_type: CollectionType,
+        limit: usize,
+    ) -> ServiceFuture<'_, Option<Vec<HomeItem>>> {
+        Box::pin(async move {
+            match collection_type {
+                CollectionType::Album => newest_albums(self, limit).await.map(Some),
+                // Subsonic dates no artist, and lists its playlists all at once.
+                _ => Ok(None),
+            }
+        })
+    }
+
+    fn tracks(&self, limit: usize) -> ServiceFuture<'_, Vec<HomeTrack>> {
+        Box::pin(async move {
+            // The first songs of the kept song list, else as many as the home shows.
+            let Some(songs) = self.lists.songs.kept(Instant::now()).await else {
+                let songs =
+                    tracks_page_songs(self, limit, ComplexQueryRequest::wire_name()).await?;
+                return song_tracks(self, songs);
+            };
+            // As the catalog holds them, under one lock, and only the songs it did not hold go
+            // into it, so a kept list never writes an older copy over a newer one.
+            let mut catalog = self
+                .catalog
+                .lock()
+                .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+            songs
+                .iter()
+                .take(limit)
+                .map(|song| {
+                    let id = catalog.ids.intern(SubsonicIdKind::Track, &song.id)?;
+                    let held = catalog.songs.entry(id).or_insert_with(|| song.clone());
+                    Ok(HomeTrack {
+                        remote: held.id.clone(),
+                        name: held.title.clone(),
+                        cover: held.cover_art.clone(),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn newest_tracks(&self, limit: usize) -> ServiceFuture<'_, Vec<HomeTrack>> {
+        Box::pin(async move {
+            // The server lists its newest albums, not its newest songs, so the newest tracks are
+            // those of the newest albums, each album's in its own order. An album holds a track
+            // at least, so `limit` albums are enough.
+            let mut songs = Vec::new();
+            let mut listed = HashSet::new();
+            for album in newest_albums(self, limit).await? {
+                if songs.len() >= limit {
+                    break;
+                }
+                let album_songs = detail_songs(self, DetailQuery::Album(album.id)).await?;
+                songs.extend(
+                    album_songs
+                        .into_iter()
+                        .filter(|song| listed.insert(song.id.clone())),
+                );
+            }
+            songs.truncate(limit);
+            song_tracks(self, songs)
+        })
+    }
+
+    fn liked(&self) -> ServiceFuture<'_, Vec<HomeTrack>> {
+        Box::pin(async move {
+            let songs = self
+                .client
+                .starred_songs()
+                .await
+                .map_err(|error| subsonic_request_error(self, error))?;
+            song_tracks(self, songs)
+        })
+    }
+
+    fn number(&self, tracks: Vec<HomeTrack>) -> Result<Vec<HomeItem>> {
+        let mut catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| anyhow!("Subsonic catalog lock poisoned"))?;
+        tracks
+            .into_iter()
+            .map(|track| {
+                Ok(HomeItem {
+                    id: catalog.ids.intern(SubsonicIdKind::Track, &track.remote)?,
+                    name: track.name,
+                    cover: track.cover,
+                })
+            })
+            .collect()
+    }
+
+    fn cover_paths(&self, covers: Vec<(i32, String)>) -> ServiceFuture<'_, HashMap<i32, String>> {
+        Box::pin(subsonic_cover_map(self, covers))
+    }
+
+    fn random_seed(&self) -> u64 {
+        home::rotating_seed(self.home_seed)
+    }
+}
+
+pub(crate) async fn complex_query_request(
+    binding: &SubsonicBinding,
+    request: &ComplexQueryRequest,
+) -> Result<Option<ComplexQueryResponse>> {
+    Ok(Some(home::complex_query(binding, request).await?))
+}
+
+/// The server no longer accepts the sign-in of the library `binding` serves.
+fn sign_in_required(binding: &SubsonicBinding) -> anyhow::Error {
+    ExpectedRequestError::ServiceSignInRequired {
+        record_id: binding.library_id.to_string(),
+    }
+    .into()
+}
+
+fn subsonic_request_error(binding: &SubsonicBinding, error: SubsonicError) -> anyhow::Error {
     match error {
         SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
             ExpectedRequestError::Unavailable {
@@ -2181,7 +2637,7 @@ fn subsonic_request_error(error: SubsonicError) -> anyhow::Error {
                 | SubsonicServerError::NotAuthorized
                 | SubsonicServerError::InvalidApiKey,
             ..
-        } => ExpectedRequestError::SubsonicNotAuthorized.into(),
+        } => sign_in_required(binding),
         SubsonicError::Server {
             kind: SubsonicServerError::NotFound,
             ..
@@ -2227,7 +2683,13 @@ macro_rules! subsonic_requests {
         routed_native { $($native_request:ty),* $(,)? }
         jukebox_supported { $($jukebox_request:ty => $jukebox_handler:ident as $jukebox_method:ident),* $(,)? }
         player { $($player_request:ty),* $(,)? }
+        items { $($item_request:ty => $item_slot:ident),* $(,)? }
     ) => {
+        $(const _: () = assert!(
+            <$item_request as crate::rpc::TargetRequest>::ROUTED_BY_ITEM,
+            "item slots are only for requests routed by item",
+        );)*
+
         impl RequestTranslator for SubsonicBinding {
             $(
                 fn $method<'a>(
@@ -2263,6 +2725,14 @@ macro_rules! subsonic_requests {
                 $(slots.set::<$native_request>(Slot::Native);)*
                 slots
             }
+
+            /// What a Subsonic library answers about its own items, of the requests routed by
+            /// item, whichever library is open. The others are unsupported for its items.
+            pub(crate) fn subsonic_items() -> Self {
+                let mut slots = Self::unimplemented();
+                $(slots.set::<$item_request>(Slot::$item_slot);)*
+                slots
+            }
         }
     };
 }
@@ -2280,6 +2750,7 @@ subsonic_requests! {
         AddItemToPlaylistRequest => add_item_to_playlist_request as translate_add_item_to_playlist_request,
         RemoveItemFromPlaylistRequest => remove_item_from_playlist_request as translate_remove_item_from_playlist_request,
         ReorderPlaylistItemPositionRequest => reorder_playlist_item_position_request as translate_reorder_playlist_item_position_request,
+        FetchPlaylistOccurrencesRequest => fetch_playlist_occurrences_request as translate_fetch_playlist_occurrences_request,
         FetchMediaFileByIdsRequest => fetch_media_file_by_ids_request as translate_fetch_media_file_by_ids_request,
         FetchMediaFilesRequest => fetch_media_files_request as translate_fetch_media_files_request,
         GetMediaFilesCountRequest => get_media_files_count_request as translate_get_media_files_count_request,
@@ -2292,10 +2763,13 @@ subsonic_requests! {
         MixQueryRequest => mix_query_request as translate_mix_query_request,
         ResolveMixQueryRequest => resolve_mix_query_request as translate_resolve_mix_query_request,
         SearchForRequest => search_for_request as translate_search_for_request,
+        ComplexQueryRequest => complex_query_request as translate_complex_query_request,
     }
     routed_native {
         SetLikedRequest,
         GetLikedRequest,
+        GetLyricByTrackIdRequest,
+        GetPrimaryColorByTrackIdRequest,
     }
     jukebox_supported {
         VolumeRequest => jukebox_volume_request as translate_volume_request,
@@ -2335,10 +2809,22 @@ subsonic_requests! {
         SessionSnapshotRequest,
         PlaylistRevisionRequest,
     }
+    items {
+        SetLikedRequest => Translate,
+        GetLikedRequest => Translate,
+        GetLyricByTrackIdRequest => Translate,
+        // The hub takes the color of a streaming item from its cover in the library's cover cache.
+        GetPrimaryColorByTrackIdRequest => Native,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use playback::player;
+    use reqwest::Client;
+    use serde_json::Map;
+    use std::fs;
+    use std::iter;
     use std::{
         collections::{HashMap, HashSet},
         net::SocketAddr,
@@ -2348,6 +2834,11 @@ mod tests {
         },
         time::Duration,
     };
+    use tokio::sync as tokio_sync;
+    use tokio::time as tokio_time;
+    use url::Url;
+    use url::form_urlencoded;
+    use visualizer::Visualizer;
 
     use axum::{
         Router,
@@ -2367,16 +2858,17 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        add_item_to_playlist_request, create_playlist_request, fetch_all_playlists_request,
-        fetch_collection_by_ids_request, fetch_collection_group_summary_request,
-        fetch_collection_groups_request, fetch_media_file_by_ids_request,
-        fetch_media_files_request, fetch_parsed_media_file_request, fetch_remote_playlist,
+        add_item_to_playlist_request, complex_query_request, create_playlist_request,
+        fetch_all_playlists_request, fetch_collection_by_ids_request,
+        fetch_collection_group_summary_request, fetch_collection_groups_request,
+        fetch_media_file_by_ids_request, fetch_media_files_request,
+        fetch_parsed_media_file_request, fetch_playlist_occurrences_request, fetch_remote_playlist,
         get_liked_request, get_lyric_request, get_media_files_count_request,
         get_playlist_by_id_request, jukebox_error, mix_query_request,
         remove_item_from_playlist_request, remove_playlist_request,
-        reorder_playlist_item_position_request, search_collection_summary_request,
-        search_for_request, search_media_file_summary_request, set_liked_request,
-        subsonic_request_error, update_playlist_request,
+        reorder_playlist_item_position_request, resolve_mix_query_request, resolve_playlist_id,
+        search_collection_summary_request, search_for_request, search_media_file_summary_request,
+        set_liked_request, subsonic_request_error, update_playlist_request,
     };
     use crate::{
         TypedRequest,
@@ -2391,14 +2883,14 @@ mod tests {
             GetLyricByTrackIdRequest, GetMediaFilesCountRequest, GetPlaylistByIdRequest,
             HandoffLoadRequest, LoadPlay, LoadRequest, LoadResolvedItemsRequest, MixQuery,
             MixQueryRequest, MovePlaylistItemRequest, NextRequest, PauseRequest, PlayRequest,
-            PlaybackMode, PlayingItemRef, PlaylistOperateMode, PlaylistRevisionRequest,
-            PreviousRequest, RefreshSessionRequest, RemoveItemFromPlaylistRequest,
-            RemovePlaylistRequest, RemoveRequest, ReorderPlaylistItemPositionRequest,
-            ResolveMixQueryRequest, SearchCollectionSummaryRequest, SearchForRequest,
-            SearchMediaFileSummaryRequest, SeekRequest, SessionSnapshotRequest,
-            SetAdaptiveSwitchingEnabledRequest, SetLikedRequest, SetPlaybackModeRequest,
-            SetRealtimeFFTEnabledRequest, SwitchRequest, TakeBackHandoffBlockRequest,
-            UpdatePlaylistRequest, VolumeRequest,
+            PlaybackMode, PlayingItemRef, PlaylistOccurrenceCursor, PlaylistOperateMode,
+            PlaylistRevisionRequest, PreviousRequest, RefreshSessionRequest,
+            RemoveItemFromPlaylistRequest, RemovePlaylistRequest, RemoveRequest,
+            ReorderPlaylistItemPositionRequest, ResolveMixQueryRequest,
+            SearchCollectionSummaryRequest, SearchForRequest, SearchMediaFileSummaryRequest,
+            SeekRequest, SessionSnapshotRequest, SetAdaptiveSwitchingEnabledRequest,
+            SetLikedRequest, SetPlaybackModeRequest, SetRealtimeFFTEnabledRequest, SwitchRequest,
+            TakeBackHandoffBlockRequest, UpdatePlaylistRequest, VolumeRequest,
         },
         request_error::{ExpectedRequestError, classify},
         request_owner::Implementation,
@@ -2407,6 +2899,10 @@ mod tests {
         utils::{Broadcaster, RinfRustSignal},
     };
 
+    use crate::messages::{
+        ComplexQuery, ComplexQueryRequest, LibraryHomeListMode, LibraryHomeQuery,
+        ResolveMixQueryResponse,
+    };
     use crate::messages::{RequestErrorKind, SearchField};
 
     #[derive(Clone)]
@@ -2425,7 +2921,16 @@ mod tests {
         random_song_sizes: Arc<Mutex<Vec<String>>>,
         no_random_songs: Arc<AtomicUsize>,
         // `error-cover` is answered only while this is not write-locked.
-        error_cover_gate: Arc<tokio::sync::RwLock<()>>,
+        error_cover_gate: Arc<tokio_sync::RwLock<()>>,
+        /// The song list gives covers to the odd songs when this is not zero.
+        listed_covers: Arc<AtomicUsize>,
+        /// How many albums the server added after the two it always lists.
+        newer_albums: Arc<AtomicUsize>,
+        /// How many of its four songs the song list holds.
+        listed_songs: Arc<AtomicUsize>,
+        /// Gives the same full page of albums by name for every offset when this is not zero, as a
+        /// server that ignores the offset does.
+        repeated_albums: Arc<AtomicUsize>,
     }
 
     type MockPlaylistCalls = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
@@ -2500,6 +3005,10 @@ mod tests {
             random_song_sizes: Arc::new(Mutex::new(Vec::new())),
             no_random_songs: Arc::new(AtomicUsize::new(0)),
             error_cover_gate: Arc::default(),
+            listed_covers: Arc::new(AtomicUsize::new(0)),
+            newer_albums: Arc::new(AtomicUsize::new(0)),
+            listed_songs: Arc::new(AtomicUsize::new(4)),
+            repeated_albums: Arc::new(AtomicUsize::new(0)),
         };
         let app = Router::new()
             .route("/rest/{*endpoint}", get(mock_endpoint))
@@ -2513,12 +3022,12 @@ mod tests {
         });
         let url = format!("http://{address}");
         let client = SubsonicClient::new(
-            url::Url::parse(&url).unwrap(),
+            Url::parse(&url).unwrap(),
             SubsonicCredentials::Password {
                 user: "alice".into(),
                 password: "cover-secret-password".into(),
             },
-            reqwest::Client::new(),
+            Client::new(),
         );
         let broadcasts = Arc::new(AtomicUsize::new(0));
         let binding = SubsonicBinding::new(
@@ -2539,7 +3048,7 @@ mod tests {
             Uuid::new_v4(),
             mode == SubsonicOpenMode::PlayOnThisDevice,
             Arc::new(CountingBroadcaster(Arc::clone(&broadcasts))),
-            Arc::new(::visualizer::Visualizer::new()),
+            Arc::new(Visualizer::new()),
         );
         (
             binding,
@@ -2562,7 +3071,7 @@ mod tests {
         let params = raw_query
             .as_deref()
             .map(|query| {
-                url::form_urlencoded::parse(query.as_bytes())
+                form_urlencoded::parse(query.as_bytes())
                     .map(|(key, value)| (key.into_owned(), value.into_owned()))
                     .collect::<Vec<_>>()
             })
@@ -2816,6 +3325,7 @@ mod tests {
                     }}));
                 }
                 let songs = ["song-1", "song-2", "song-3", "song-4"];
+                let songs = &songs[..state.listed_songs.load(Ordering::SeqCst)];
                 let offset = query
                     .get("songOffset")
                     .and_then(|value| value.parse::<usize>().ok())
@@ -2825,7 +3335,7 @@ mod tests {
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or_default()
                     .min(state.song_page_cap.load(Ordering::SeqCst));
-                let mut search = serde_json::Map::new();
+                let mut search = Map::new();
                 if query
                     .get("songCount")
                     .and_then(|value| value.parse::<u32>().ok())
@@ -2839,7 +3349,7 @@ mod tests {
                                 .iter()
                                 .skip(offset)
                                 .take(count)
-                                .map(|id| mock_song(id))
+                                .map(|id| listed_song(&state, id))
                                 .collect::<Vec<_>>()
                         ),
                     );
@@ -2868,12 +3378,61 @@ mod tests {
                 }
                 serde_json::json!({"searchResult3":search})
             }
+            // A newer album holds one track of its own.
+            "getAlbum"
+                if query
+                    .get("id")
+                    .is_some_and(|id| id.starts_with("album-new-")) =>
+            {
+                let id = &query["id"];
+                serde_json::json!({"album":{
+                    "id":id,"name":id,"artist":"Artist","artistId":"artist-1",
+                    "song":[mock_song(&format!("{id}-track"))]
+                }})
+            }
             "getAlbum" => {
-                let songs = ["song-1", "song-2"].map(mock_song);
+                // Out of order, and a later disc's first track has the lower track number.
+                let songs = [("song-2", 2, 1), ("song-1", 1, 2)].map(|(id, disc, track)| {
+                    let mut song = mock_song(id);
+                    song["discNumber"] = serde_json::json!(disc);
+                    song["track"] = serde_json::json!(track);
+                    song
+                });
                 serde_json::json!({"album":{
                     "id":"album-1","name":"Album One","artist":"Artist","artistId":"artist-1",
                     "song":songs
                 }})
+            }
+            // The newest albums come a page of one at a time, however many are asked for.
+            "getAlbumList2"
+                if query
+                    .get("type")
+                    .is_some_and(|kind| kind == "alphabeticalByName")
+                    && state.repeated_albums.load(Ordering::SeqCst) != 0 =>
+            {
+                let albums = (0..500)
+                    .map(|n| serde_json::json!({"id":format!("album-r-{n:03}"),"name":format!("Album {n:03}")}))
+                    .collect::<Vec<_>>();
+                serde_json::json!({"albumList2":{"album":albums}})
+            }
+            "getAlbumList2" if query.get("type").is_some_and(|kind| kind == "newest") => {
+                let offset = query
+                    .get("offset")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or_default();
+                let newer = (1..=state.newer_albums.load(Ordering::SeqCst))
+                    .rev()
+                    .map(|n| serde_json::json!({"id":format!("album-new-{n}"),"name":format!("New {n}"),"artist":"Artist"}));
+                let albums = newer
+                    .chain([
+                        serde_json::json!({"id":"album-2","name":"Album Two","artist":"Artist"}),
+                        serde_json::json!(
+                            {"id":"album-1","name":"Album One","artist":"Artist","coverArt":"cover-album"}
+                        ),
+                    ])
+                    .collect::<Vec<_>>();
+                let page = albums.iter().skip(offset).take(1).collect::<Vec<_>>();
+                serde_json::json!({"albumList2":{"album":page}})
             }
             "getArtists" => serde_json::json!({"artists":{"index":{
                 "name":"A","artist":[
@@ -2884,6 +3443,17 @@ mod tests {
             _ => serde_json::json!({}),
         };
         mock_response(inner)
+    }
+
+    /// A song as the song list gives it: the odd ones have a cover when `listed_covers` is set.
+    fn listed_song(state: &MockState, id: &str) -> serde_json::Value {
+        let mut song = mock_song(id);
+        if state.listed_covers.load(Ordering::SeqCst) != 0
+            && (id.ends_with('1') || id.ends_with('3'))
+        {
+            song["coverArt"] = serde_json::json!(format!("cover-{id}"));
+        }
+        song
     }
 
     fn mock_song(id: &str) -> serde_json::Value {
@@ -2906,7 +3476,7 @@ mod tests {
     }
 
     async fn wait_for_covers(binding: &SubsonicBinding, cover_ids: &[&str]) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio_time::timeout(Duration::from_secs(2), async {
             loop {
                 if cover_ids
                     .iter()
@@ -2914,7 +3484,7 @@ mod tests {
                 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio_time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2932,6 +3502,7 @@ mod tests {
                 query_str: "song".into(),
                 fields: vec![SearchField::Track],
                 n: 10,
+                refresh: false,
             },
         )
         .await
@@ -2977,6 +3548,7 @@ mod tests {
                 collection_type: CollectionType::Artist,
                 bake_cover_arts: true,
                 group_titles: vec!["A".into()],
+                queue: CallerQueue::default(),
             },
         )
         .await
@@ -3014,6 +3586,7 @@ mod tests {
                 query_str: "song".into(),
                 fields: vec![SearchField::Track],
                 n: 10,
+                refresh: false,
             },
         )
         .await
@@ -3097,15 +3670,11 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(added.occurrence_id, "3");
-        assert_eq!(
-            fetch_remote_playlist(&binding, playlist_id)
-                .await
-                .unwrap()
-                .1
-                .len(),
-            4
-        );
+        let after_add = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap();
+        assert_eq!(after_add.entries.len(), 4);
+        assert_eq!(after_add.entries[3].occurrence_id, added.occurrence_id);
 
         remove_item_from_playlist_request(
             &binding,
@@ -3126,11 +3695,14 @@ mod tests {
             ["song-1", "song-2", "song-1"]
         );
 
+        let before_reorder = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap();
         reorder_playlist_item_position_request(
             &binding,
             &ReorderPlaylistItemPositionRequest {
                 playlist_id,
-                occurrence_id: "0".into(),
+                occurrence_id: before_reorder.entries[0].occurrence_id.clone(),
                 new_position: 2,
                 call_id: None,
             },
@@ -3195,6 +3767,373 @@ mod tests {
         );
     }
 
+    async fn occurrence_page(
+        binding: &SubsonicBinding,
+        playlist_id: i32,
+        after: Option<PlaylistOccurrenceCursor>,
+        page_size: u32,
+    ) -> anyhow::Result<crate::messages::FetchPlaylistOccurrencesResponse> {
+        let page = fetch_playlist_occurrences_request(
+            binding,
+            &FetchPlaylistOccurrencesRequest {
+                request_id: "detail".into(),
+                playlist_id,
+                after,
+                page_size,
+                bake_cover_arts: false,
+                call_id: None,
+            },
+        )
+        .await?;
+        Ok(page.expect("an occurrence listing always answers"))
+    }
+
+    fn listed(page: &crate::messages::FetchPlaylistOccurrencesResponse) -> Vec<(i32, &str)> {
+        page.entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.position,
+                    entry.file.as_ref().map_or("", |file| file.track.as_str()),
+                )
+            })
+            .collect()
+    }
+
+    fn playlist_edits(server: &MockServer) -> usize {
+        server
+            .state
+            .playlist_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(endpoint, _)| endpoint != "getPlaylists" && endpoint != "getPlaylist")
+            .count()
+    }
+
+    fn assert_playlist_changed(error: &anyhow::Error) {
+        assert!(matches!(
+            error.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::PlaylistChanged)
+        ));
+        assert_eq!(
+            crate::request_error::classify(error),
+            crate::messages::RequestErrorKind::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_detail_pages_through_repeats_and_edits_the_listed_occurrence() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let playlist_id =
+            fetch_all_playlists_request(&binding, &FetchAllPlaylistsRequest { call_id: None })
+                .await
+                .unwrap()
+                .unwrap()
+                .playlists[0]
+                .id;
+
+        let first = occurrence_page(&binding, playlist_id, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(first.request_id, "detail");
+        assert_eq!(listed(&first), [(0, "song-1"), (1, "song-2")]);
+        let first_file = first.entries[0].file.as_ref().unwrap();
+        assert_eq!(first_file.title, "song-1");
+        assert_eq!(first_file.library_id, binding.library_id.to_string());
+        assert_eq!(first_file.audio_availability, AudioAvailability::RemoteOnly);
+        let second = occurrence_page(&binding, playlist_id, first.next.clone(), 2)
+            .await
+            .unwrap();
+        assert_eq!(listed(&second), [(2, "song-1")]);
+        assert!(second.next.is_none());
+        assert_eq!(second.entries[0].file.as_ref().unwrap().id, first_file.id);
+        let broadcasts = server.broadcasts.load(Ordering::SeqCst);
+
+        remove_item_from_playlist_request(
+            &binding,
+            &RemoveItemFromPlaylistRequest {
+                playlist_id,
+                occurrence_id: second.entries[0].occurrence_id.clone(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.broadcasts.load(Ordering::SeqCst), broadcasts + 1);
+        let after_remove = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap();
+        assert_eq!(listed(&after_remove), [(0, "song-1"), (1, "song-2")]);
+
+        add_item_to_playlist_request(
+            &binding,
+            &AddItemToPlaylistRequest {
+                playlist_id,
+                media_file_id: first_file.id,
+                position: None,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.broadcasts.load(Ordering::SeqCst), broadcasts + 2);
+        let repeated = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed(&repeated),
+            [(0, "song-1"), (1, "song-2"), (2, "song-1")]
+        );
+        reorder_playlist_item_position_request(
+            &binding,
+            &ReorderPlaylistItemPositionRequest {
+                playlist_id,
+                occurrence_id: repeated.entries[2].occurrence_id.clone(),
+                new_position: 1,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.broadcasts.load(Ordering::SeqCst), broadcasts + 3);
+        assert_eq!(
+            fetch_remote_playlist(&binding, playlist_id)
+                .await
+                .unwrap()
+                .1,
+            ["song-1", "song-1", "song-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_occurrence_listed_before_a_playlist_change_edits_nothing() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let playlist_id =
+            fetch_all_playlists_request(&binding, &FetchAllPlaylistsRequest { call_id: None })
+                .await
+                .unwrap()
+                .unwrap()
+                .playlists[0]
+                .id;
+        let first_page = occurrence_page(&binding, playlist_id, None, 1)
+            .await
+            .unwrap();
+        let listing = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed(&listing),
+            [(0, "song-1"), (1, "song-2"), (2, "song-1")]
+        );
+        remove_item_from_playlist_request(
+            &binding,
+            &RemoveItemFromPlaylistRequest {
+                playlist_id,
+                occurrence_id: listing.entries[0].occurrence_id.clone(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let edits = playlist_edits(&server);
+        let broadcasts = server.broadcasts.load(Ordering::SeqCst);
+
+        let stale_remove = remove_item_from_playlist_request(
+            &binding,
+            &RemoveItemFromPlaylistRequest {
+                playlist_id,
+                occurrence_id: listing.entries[1].occurrence_id.clone(),
+                call_id: None,
+            },
+        )
+        .await
+        .err()
+        .expect("the listed song-2 is no longer at its listed position");
+        assert_playlist_changed(&stale_remove);
+        let stale_reorder = reorder_playlist_item_position_request(
+            &binding,
+            &ReorderPlaylistItemPositionRequest {
+                playlist_id,
+                occurrence_id: listing.entries[2].occurrence_id.clone(),
+                new_position: 0,
+                call_id: None,
+            },
+        )
+        .await
+        .err()
+        .expect("the listed second song-1 is no longer at its listed position");
+        assert_playlist_changed(&stale_reorder);
+        let stale_page = occurrence_page(&binding, playlist_id, first_page.next.clone(), 2)
+            .await
+            .err()
+            .expect("a page cannot continue a listing of the old order");
+        assert_playlist_changed(&stale_page);
+        assert_eq!(playlist_edits(&server), edits);
+        assert_eq!(server.broadcasts.load(Ordering::SeqCst), broadcasts);
+        assert_eq!(
+            fetch_remote_playlist(&binding, playlist_id)
+                .await
+                .unwrap()
+                .1,
+            ["song-2", "song-1"]
+        );
+
+        let relisted = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap();
+        let remote_id = resolve_playlist_id(&binding, playlist_id).unwrap();
+        binding
+            .client
+            .update_playlist(&remote_id, None, &[], &[0])
+            .await
+            .unwrap();
+        let edits = playlist_edits(&server);
+        let changed_elsewhere = remove_item_from_playlist_request(
+            &binding,
+            &RemoveItemFromPlaylistRequest {
+                playlist_id,
+                occurrence_id: relisted.entries[1].occurrence_id.clone(),
+                call_id: None,
+            },
+        )
+        .await
+        .err()
+        .expect("another client changed the playlist after it was listed");
+        assert_playlist_changed(&changed_elsewhere);
+        assert_eq!(playlist_edits(&server), edits);
+        assert_eq!(
+            fetch_remote_playlist(&binding, playlist_id)
+                .await
+                .unwrap()
+                .1,
+            ["song-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_detail_lists_an_empty_playlist_and_rejects_pages_it_cannot_name() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let road =
+            fetch_all_playlists_request(&binding, &FetchAllPlaylistsRequest { call_id: None })
+                .await
+                .unwrap()
+                .unwrap()
+                .playlists[0]
+                .id;
+        let fresh = create_playlist_request(
+            &binding,
+            &CreatePlaylistRequest {
+                name: "Fresh".into(),
+                group: String::new(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .playlist
+        .id;
+        let empty = occurrence_page(&binding, fresh, None, 128).await.unwrap();
+        assert!(empty.entries.is_empty());
+        assert!(empty.next.is_none());
+        let road_listing = occurrence_page(&binding, road, None, 128).await.unwrap();
+        let second_entry = road_listing.entries[1].occurrence_id.as_str();
+
+        let cursor = |position, occurrence_id: &str| PlaylistOccurrenceCursor {
+            position,
+            occurrence_id: occurrence_id.into(),
+        };
+        let before = server.state.requests.lock().unwrap().len();
+        for (after, page_size) in [
+            (None, 0),
+            (None, 129),
+            (Some(cursor(0, second_entry)), 2),
+            (Some(cursor(-1, "-1")), 2),
+            (Some(cursor(0, "first")), 2),
+            (Some(cursor(0, "0")), 2),
+            (Some(cursor(0, "0@")), 2),
+            (Some(cursor(0, "0@not-a-hash")), 2),
+            (Some(cursor(0, "0@0123456789ABCDEF")), 2),
+            (Some(cursor(0, "0@0123456789abcdef0")), 2),
+        ] {
+            let error = occurrence_page(&binding, road, after, page_size)
+                .await
+                .err()
+                .expect("a page the listing cannot name is rejected");
+            assert!(matches!(
+                error.downcast_ref::<ExpectedRequestError>(),
+                Some(ExpectedRequestError::InvalidInput { .. })
+            ));
+        }
+        assert_eq!(server.state.requests.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn malformed_occurrences_edit_nothing_and_reach_no_server() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let playlist_id =
+            fetch_all_playlists_request(&binding, &FetchAllPlaylistsRequest { call_id: None })
+                .await
+                .unwrap()
+                .unwrap()
+                .playlists[0]
+                .id;
+        let listed_fingerprint = occurrence_page(&binding, playlist_id, None, 128)
+            .await
+            .unwrap()
+            .entries[0]
+            .occurrence_id
+            .split_once('@')
+            .unwrap()
+            .1
+            .to_owned();
+        let before = server.state.requests.lock().unwrap().len();
+        for occurrence_id in [
+            "0".to_owned(),
+            "0@".to_owned(),
+            "0@not-a-hash".to_owned(),
+            format!("0@{}", listed_fingerprint.to_uppercase()),
+            format!("0@{listed_fingerprint}0"),
+            format!("first@{listed_fingerprint}"),
+        ] {
+            let remove = remove_item_from_playlist_request(
+                &binding,
+                &RemoveItemFromPlaylistRequest {
+                    playlist_id,
+                    occurrence_id: occurrence_id.clone(),
+                    call_id: None,
+                },
+            )
+            .await
+            .err()
+            .expect("a malformed occurrence is not removed");
+            let reorder = reorder_playlist_item_position_request(
+                &binding,
+                &ReorderPlaylistItemPositionRequest {
+                    playlist_id,
+                    occurrence_id,
+                    new_position: 1,
+                    call_id: None,
+                },
+            )
+            .await
+            .err()
+            .expect("a malformed occurrence is not moved");
+            for error in [remove, reorder] {
+                assert!(matches!(
+                    error.downcast_ref::<ExpectedRequestError>(),
+                    Some(ExpectedRequestError::InvalidInput { .. })
+                ));
+            }
+        }
+        assert_eq!(server.state.requests.lock().unwrap().len(), before);
+    }
+
     #[test]
     fn subsonic_playlist_capabilities_support_only_expressible_playlist_requests() {
         let slots = RequestSlots::subsonic(&SubsonicProbe {
@@ -3209,6 +4148,7 @@ mod tests {
         for slot in [
             FetchAllPlaylistsRequest::slot(&slots),
             GetPlaylistByIdRequest::slot(&slots),
+            FetchPlaylistOccurrencesRequest::slot(&slots),
             CreatePlaylistRequest::slot(&slots),
             UpdatePlaylistRequest::slot(&slots),
             RemovePlaylistRequest::slot(&slots),
@@ -3218,17 +4158,12 @@ mod tests {
         ] {
             assert_eq!(slot, Slot::Translate);
         }
-        for slot in [
-            FetchPlaylistOccurrencesRequest::slot(&slots),
+        assert_eq!(
             CreateM3u8PlaylistRequest::slot(&slots),
-        ] {
-            assert_eq!(
-                slot,
-                Slot::Unsupported {
-                    reason: UnsupportedReason::NotImplemented
-                }
-            );
-        }
+            Slot::Unsupported {
+                reason: UnsupportedReason::NotImplemented
+            }
+        );
     }
 
     fn add_mock_playlist(server: &MockServer, id: &str, name: &str) {
@@ -3284,6 +4219,7 @@ mod tests {
                 collection_type: CollectionType::Playlist,
                 bake_cover_arts: false,
                 group_titles: vec!["A".into(), "R".into()],
+                queue: CallerQueue::default(),
             },
         )
         .await
@@ -3322,6 +4258,7 @@ mod tests {
             collection_type: CollectionType::Playlist,
             bake_cover_arts: false,
             ids,
+            queue: CallerQueue::default(),
             call_id: None,
         };
 
@@ -3385,6 +4322,7 @@ mod tests {
             query_str: query_str.into(),
             fields,
             n,
+            refresh: false,
         };
 
         let everything = search_for_request(&binding, &search("ROA*", Vec::new(), 10))
@@ -3508,6 +4446,8 @@ mod tests {
 
         binding
             .probe
+            .get_mut()
+            .unwrap()
             .extensions
             .push(("songLyrics".into(), vec![1]));
         let lyrics = get_lyric_request(
@@ -3538,7 +4478,7 @@ mod tests {
         .unwrap();
         assert_eq!(lyrics.lines[0].start_time, 0);
         assert_eq!(lyrics.lines[0].sections[0].content, "extension plain text");
-        binding.probe.extensions.clear();
+        binding.probe.get_mut().unwrap().extensions.clear();
         let lyrics = get_lyric_request(
             &binding,
             &GetLyricByTrackIdRequest {
@@ -3580,7 +4520,13 @@ mod tests {
         });
         assert_eq!(SetLikedRequest::slot(&slots), Slot::Native);
         assert_eq!(GetLikedRequest::slot(&slots), Slot::Native);
-        assert_eq!(GetLyricByTrackIdRequest::slot(&slots), Slot::Translate);
+        // Lyrics are routed by item, as likes are: the open library leaves an item of another
+        // library to that library, and the binding answers for its own items.
+        assert_eq!(GetLyricByTrackIdRequest::slot(&slots), Slot::Native);
+        let items = RequestSlots::subsonic_items();
+        assert_eq!(GetLyricByTrackIdRequest::slot(&items), Slot::Translate);
+        assert_eq!(SetLikedRequest::slot(&items), Slot::Translate);
+        assert_eq!(GetLikedRequest::slot(&items), Slot::Translate);
     }
 
     #[test]
@@ -3854,13 +4800,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_album_page_lists_and_plays_its_tracks_in_disc_and_track_order() {
+        let root = TempDir::new().unwrap();
+        let (binding, _) =
+            mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
+        let library = binding.library_id;
+        let album = search_collection_summary_request(
+            &binding,
+            &SearchCollectionSummaryRequest {
+                collection_type: Some(CollectionType::Album),
+                bake_cover_arts: Some(false),
+                n: 1,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .remove(0)
+        .id
+        .to_string();
+        // The queries of the album page, `/albums/detail`, in either order.
+        let page = [
+            ("lib::album", album.as_str()),
+            ("sort::track_number", "true"),
+        ];
+        for queries in [page, [page[1], page[0]]] {
+            let listed = mix_query_request(&binding, &mix_request(&queries))
+                .await
+                .unwrap()
+                .unwrap();
+            let tracks = listed
+                .files
+                .iter()
+                .map(|file| file.track.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(tracks, ["song-1", "song-2"], "{queries:?}");
+
+            let clicked = click_resolve(&queries, 1, library_track(library, "song-2"))
+                .translate(&binding)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                clicked.playing_items,
+                library_tracks(library, &["song-1", "song-2"]),
+                "{queries:?}"
+            );
+            assert_eq!(clicked.start_index, Some(1), "{queries:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn clicked_tracks_resolve_the_list_they_were_clicked_in() {
         let root = TempDir::new().unwrap();
         let (binding, server) =
             mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
         let library = binding.library_id;
         assert_eq!(
-            ResolveMixQueryRequest::slot(&RequestSlots::subsonic(&binding.probe)),
+            ResolveMixQueryRequest::slot(&RequestSlots::subsonic(&binding.probe())),
             Slot::Translate
         );
 
@@ -3926,6 +4925,53 @@ mod tests {
             server.state.requests.lock().unwrap().len(),
             requests_before_search
         );
+    }
+
+    #[tokio::test]
+    async fn a_playlist_resolves_to_its_entries_in_order_with_repeats() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) =
+            mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
+        let library = binding.library_id;
+        let playlist = playlist_ids(&binding).await["Road"].to_string();
+        let road = [("lib::playlist", playlist.as_str())];
+        let entries = library_tracks(library, &["song-1", "song-2", "song-1"]);
+
+        let clicked = click_resolve(&road, 2, library_track(library, "song-1"))
+            .translate(&binding)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(clicked.playing_items, entries);
+        assert_eq!(clicked.start_index, Some(2));
+        assert_eq!(
+            server
+                .state
+                .requests
+                .lock()
+                .unwrap()
+                .last()
+                .map(String::as_str),
+            Some("getPlaylist")
+        );
+
+        // Start Playing on the playlist's tile names no track.
+        let mut started = click_resolve(&road, -1, library_track(library, "song-1"));
+        started.initial_playback_item = None;
+        let started = started.translate(&binding).await.unwrap().unwrap();
+        assert_eq!(started.playing_items, entries);
+        assert_eq!(started.start_index, Some(0));
+
+        let mut queued = click_resolve(&road, -1, library_track(library, "song-1"));
+        queued.initial_playback_item = None;
+        queued.instantly_play = false;
+        queued.excluded.items = vec![library_track(library, "song-2")];
+        let queued = queued.translate(&binding).await.unwrap().unwrap();
+        assert_eq!(
+            queued.playing_items,
+            library_tracks(library, &["song-1", "song-1"])
+        );
+        assert_eq!(queued.start_index, None);
     }
 
     #[tokio::test]
@@ -4014,6 +5060,20 @@ mod tests {
             })
         ));
 
+        let unlisted_playlist = click_resolve(
+            &[("lib::playlist", "9999")],
+            0,
+            library_track(binding.library_id, "song-1"),
+        )
+        .translate(&binding)
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(
+            unlisted_playlist.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::InvalidInput { .. })
+        ));
+
         let foreign = click_resolve(
             &[("lib::all", "true")],
             0,
@@ -4037,7 +5097,7 @@ mod tests {
             mock_subsonic_mode(&root, true, SubsonicOpenMode::RemoteControl).await;
         let library = binding.library_id;
         set_mock_jukebox(&server, &["track-a"], Some(0), false, 0);
-        let slots = RequestSlots::subsonic(&binding.probe);
+        let slots = RequestSlots::subsonic(&binding.probe());
         assert_eq!(ResolveMixQueryRequest::slot(&slots), Slot::Translate);
         assert_eq!(PlaylistRevisionRequest::slot(&slots), Slot::Translate);
         assert_eq!(LoadResolvedItemsRequest::slot(&slots), Slot::Translate);
@@ -4207,7 +5267,7 @@ mod tests {
             assert_eq!(response.cover_art_map.len(), 2, "{queries:?}");
             for file in &response.files {
                 let cover = &response.cover_art_map[&file.id];
-                assert_eq!(std::fs::read(cover).unwrap(), b"image-cover-a", "{cover}");
+                assert_eq!(fs::read(cover).unwrap(), b"image-cover-a", "{cover}");
             }
         }
         assert_eq!(
@@ -4234,7 +5294,7 @@ mod tests {
         };
         // `cover-a` is cached while `error-cover` is held, then removed as eviction would.
         wait_for_covers(&binding, &["cover-a"]).await;
-        std::fs::remove_file(binding.covers.path_for("cover-a")).unwrap();
+        fs::remove_file(binding.covers.path_for("cover-a")).unwrap();
         drop(held);
 
         let response = query.await.unwrap().unwrap().unwrap();
@@ -4262,7 +5322,7 @@ mod tests {
     async fn other_mix_queries_stay_unsupported() {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, false).await;
-        let cases: [&[(&str, &str)]; 4] = [
+        let cases: [&[(&str, &str)]; 5] = [
             &[("lib::random", "40")],
             &[("filter::with_cover_art", "true")],
             &[("lib::random", "40"), ("filter::with_cover_art", "false")],
@@ -4271,15 +5331,13 @@ mod tests {
                 ("filter::with_cover_art", "true"),
                 ("lib::album", "1"),
             ],
+            &[("lib::album", "1"), ("sort::track_number", "false")],
         ];
         let seeded = MixQueryRequest {
             random_seed: Some(7),
             ..mix_request(&[("lib::random", "40"), ("filter::with_cover_art", "true")])
         };
-        let requests = cases
-            .into_iter()
-            .map(mix_request)
-            .chain(std::iter::once(seeded));
+        let requests = cases.into_iter().map(mix_request).chain(iter::once(seeded));
         for request in requests {
             let queries = &request.queries;
             let error = mix_query_request(&binding, &request)
@@ -4298,6 +5356,760 @@ mod tests {
             );
         }
         assert!(server.state.requests.lock().unwrap().is_empty());
+    }
+
+    fn track_ref(binding: &SubsonicBinding, track: &str) -> PlayingItemRef {
+        PlayingItemRef::LibraryTrack {
+            library_id: binding.library_id.to_string(),
+            track: track.into(),
+        }
+    }
+
+    fn resolve(
+        binding: &SubsonicBinding,
+        album: i32,
+        initial: &str,
+        excluded: &[&str],
+    ) -> ResolveMixQueryRequest {
+        resolve_queries(
+            binding,
+            vec![query("lib::album", &album.to_string())],
+            initial,
+            excluded,
+        )
+    }
+
+    fn resolve_queries(
+        binding: &SubsonicBinding,
+        queries: Vec<MixQuery>,
+        initial: &str,
+        excluded: &[&str],
+    ) -> ResolveMixQueryRequest {
+        ResolveMixQueryRequest {
+            queries,
+            hint_position: 0,
+            initial_playback_item: Some(track_ref(binding, initial)),
+            instantly_play: true,
+            fallback_playing_items: vec![track_ref(binding, "fallback")],
+            excluded: ExcludedItems {
+                items: excluded.iter().map(|id| track_ref(binding, id)).collect(),
+            },
+            call_id: None,
+        }
+    }
+
+    fn query(operator: &str, parameter: &str) -> MixQuery {
+        MixQuery {
+            operator: operator.into(),
+            parameter: parameter.into(),
+        }
+    }
+
+    fn keys(items: &[PlayingItemRef]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                PlayingItemRef::LibraryTrack { track, .. } => track.clone(),
+                PlayingItemRef::IndependentFile { path } => path.clone(),
+            })
+            .collect()
+    }
+
+    fn endpoint_count(server: &MockServer, endpoint: &str) -> usize {
+        server
+            .state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| asked.as_str() == endpoint)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn subsonic_resolves_a_mix_query_in_order_without_the_queue() {
+        let root = TempDir::new().unwrap();
+        let (binding, _server) = mock_subsonic(&root, false).await;
+        let album = binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(SubsonicIdKind::Album, "album-1")
+            .unwrap();
+        let tracks = |response: &ResolveMixQueryResponse| keys(&response.playing_items);
+        let all = resolve_mix_query_request(&binding, &resolve(&binding, album, "song-2", &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(&all), ["song-1", "song-2"]);
+        assert_eq!(all.start_index, Some(1));
+        // The caller's own queue is left out, and the start index follows.
+        let without =
+            resolve_mix_query_request(&binding, &resolve(&binding, album, "song-2", &["song-1"]))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(tracks(&without), ["song-2"]);
+        assert_eq!(without.start_index, Some(0));
+        // A track the query does not hold starts the fallback items at the hint.
+        let mut elsewhere = resolve(&binding, album, "elsewhere", &[]);
+        elsewhere
+            .fallback_playing_items
+            .push(track_ref(&binding, "fallback-2"));
+        elsewhere.hint_position = 1;
+        let missing = resolve_mix_query_request(&binding, &elsewhere)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(&missing), ["fallback", "fallback-2"]);
+        assert_eq!(missing.start_index, Some(1));
+        // Nothing to play: no index.
+        let mut quiet = resolve(&binding, album, "song-2", &[]);
+        quiet.instantly_play = false;
+        let quiet = resolve_mix_query_request(&binding, &quiet)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (tracks(&quiet), quiet.start_index),
+            (vec!["song-1".into(), "song-2".into()], None)
+        );
+    }
+
+    #[tokio::test]
+    async fn subsonic_home_lists_its_groups_and_leaves_the_rest_empty() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        assert_eq!(
+            ComplexQueryRequest::slot(&RequestSlots::subsonic(&binding.probe())),
+            Slot::Translate
+        );
+        server
+            .state
+            .starred
+            .lock()
+            .unwrap()
+            .insert("song-2".to_owned());
+        let group = |title: &str, query| ComplexQuery {
+            title: title.into(),
+            query,
+        };
+        let mode = LibraryHomeListMode::Forward;
+        let response = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![
+                    group("Artists", LibraryHomeQuery::Artists(mode)),
+                    group("Albums", LibraryHomeQuery::Albums(mode)),
+                    group("Playlists", LibraryHomeQuery::Playlists(mode)),
+                    group("Tracks", LibraryHomeQuery::Tracks(mode)),
+                    group("Liked", LibraryHomeQuery::Liked),
+                    group("Mixes", LibraryHomeQuery::Mixes(mode)),
+                    group("Genres", LibraryHomeQuery::Genres(mode)),
+                    group("Most", LibraryHomeQuery::Most),
+                ],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let names = |index: usize| {
+            response.result[index]
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            response
+                .result
+                .iter()
+                .map(|group| group.title.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Artists",
+                "Albums",
+                "Playlists",
+                "Tracks",
+                "Liked",
+                "Mixes",
+                "Genres",
+                "Most"
+            ]
+        );
+        assert_eq!(names(0), ["Artist One", "Artist Two"]);
+        assert_eq!(names(1), ["Album One", "Album Two"]);
+        assert_eq!(names(2), ["Road"]);
+        assert_eq!(names(3), ["song-1", "song-2", "song-3", "song-4"]);
+        // The newest first is the list reversed.
+        let reversed = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![group(
+                    "Albums",
+                    LibraryHomeQuery::Albums(LibraryHomeListMode::Reverse),
+                )],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reversed.result[0]
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Album Two", "Album One"]
+        );
+        assert_eq!(names(4), ["song-2"]);
+        for empty in 5..8 {
+            assert!(response.result[empty].entries.is_empty());
+        }
+        // An album opens by the query that lists its tracks, and a playlist by the id the
+        // playlists page gives it.
+        let album = &response.result[1].entries[0];
+        assert_eq!(album.queries[0].operator, "lib::album");
+        assert_eq!(album.queries[0].parameter, album.id.to_string());
+        let playlist = &response.result[2].entries[0];
+        assert_eq!(playlist.queries[0].operator, "lib::playlist");
+        assert_eq!(playlist.id, playlist_ids(&binding).await["Road"]);
+        // A track plays the listed tracks from itself.
+        let track = &response.result[3].entries[1];
+        let ids: Vec<_> = track
+            .queries
+            .iter()
+            .map(|query| query.parameter.clone())
+            .collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], track.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn home_playlists_can_be_renamed_and_removed_as_on_the_playlists_page() {
+        let root = TempDir::new().unwrap();
+        let (binding, _server) = mock_subsonic(&root, false).await;
+        let group = |title: &str, query| ComplexQuery {
+            title: title.into(),
+            query,
+        };
+        let mode = LibraryHomeListMode::Forward;
+        let home = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![
+                    group("Playlists", LibraryHomeQuery::Playlists(mode)),
+                    group("Albums", LibraryHomeQuery::Albums(mode)),
+                    group("Artists", LibraryHomeQuery::Artists(mode)),
+                ],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let readonly = |index: usize| {
+            home.result[index]
+                .entries
+                .iter()
+                .map(|entry| entry.readonly)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(readonly(0), [false]);
+        assert_eq!(readonly(1), [true, true]);
+        assert_eq!(readonly(2), [true, true]);
+    }
+
+    #[tokio::test]
+    async fn subsonic_home_track_entries_resolve_to_their_tracks() {
+        let root = TempDir::new().unwrap();
+        let (binding, _server) = mock_subsonic(&root, false).await;
+        let home = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![ComplexQuery {
+                    title: "Tracks".into(),
+                    query: LibraryHomeQuery::Tracks(LibraryHomeListMode::Forward),
+                }],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The oldest first: the sample as the server lists it.
+        let entries = &home.result[0].entries;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["song-1", "song-2", "song-3", "song-4"]
+        );
+        let resolved = resolve_mix_query_request(
+            &binding,
+            &resolve_queries(&binding, entries[1].queries.clone(), "song-2", &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            keys(&resolved.playing_items),
+            ["song-2", "song-3", "song-4", "song-1"]
+        );
+        assert_eq!(resolved.start_index, Some(0));
+        // Ids no one gave, and repeats, name no track.
+        let odd = resolve_mix_query_request(
+            &binding,
+            &resolve_queries(
+                &binding,
+                vec![
+                    query("lib::track", &entries[0].id.to_string()),
+                    query("lib::track", "9999"),
+                    query("lib::track", &entries[0].id.to_string()),
+                ],
+                "song-1",
+                &[],
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(keys(&odd.playing_items), ["song-1"]);
+    }
+
+    #[tokio::test]
+    async fn subsonic_takes_the_queries_the_tracks_and_album_pages_send() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let album = binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(SubsonicIdKind::Album, "album-1")
+            .unwrap();
+        // The tracks page: every song, in the order the server lists them.
+        let all = vec![query("lib::all", "true")];
+        let resolved = resolve_mix_query_request(
+            &binding,
+            &resolve_queries(&binding, all.clone(), "song-3", &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            keys(&resolved.playing_items),
+            ["song-1", "song-2", "song-3", "song-4"]
+        );
+        // Asking again without a click reads the list again, as the server has it now.
+        let before = endpoint_count(&server, "search3");
+        let mut again = resolve_queries(&binding, all.clone(), "song-1", &[]);
+        again.instantly_play = false;
+        resolve_mix_query_request(&binding, &again).await.unwrap();
+        assert!(endpoint_count(&server, "search3") > before);
+        let mut page = mix_query_request(
+            &binding,
+            &MixQueryRequest {
+                call_id: None,
+                queries: all,
+                cursor: 1,
+                page_size: 2,
+                bake_cover_arts: false,
+                queue: CallerQueue::default(),
+                random_seed: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            page.files
+                .drain(..)
+                .map(|file| file.track)
+                .collect::<Vec<_>>(),
+            ["song-2", "song-3"]
+        );
+        // An album's page: its tracks, with the track-number sort it already has.
+        let detail = vec![
+            query("lib::album", &album.to_string()),
+            query("sort::track_number", "true"),
+        ];
+        let resolved = resolve_mix_query_request(
+            &binding,
+            &resolve_queries(&binding, detail.clone(), "song-2", &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(keys(&resolved.playing_items), ["song-1", "song-2"]);
+        let page = mix_query_request(
+            &binding,
+            &MixQueryRequest {
+                call_id: None,
+                queries: detail,
+                cursor: 0,
+                page_size: 10,
+                bake_cover_arts: false,
+                queue: CallerQueue::default(),
+                random_seed: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(page.files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn subsonic_cover_filter_pages_through_the_songs_that_have_a_cover() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.listed_covers.store(1, Ordering::SeqCst);
+        let covered = |cursor: i32| MixQueryRequest {
+            cursor,
+            page_size: 30,
+            ..mix_request(&[("lib::all", "true"), ("filter::with_cover_art", "true")])
+        };
+        let tracks = |response: crate::messages::MixQueryResponse| {
+            response
+                .files
+                .into_iter()
+                .map(|file| file.track)
+                .collect::<Vec<_>>()
+        };
+        // Songs without a cover are dropped before the page is cut.
+        let first = mix_query_request(&binding, &covered(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(first), ["song-1", "song-3"]);
+        // The list read for the first page is kept for the next one.
+        let reads = endpoint_count(&server, "search3");
+        assert!(reads > 0);
+        let second = mix_query_request(&binding, &covered(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(second), ["song-3"]);
+        assert_eq!(endpoint_count(&server, "search3"), reads);
+        assert_eq!(endpoint_count(&server, "getRandomSongs"), 0);
+    }
+
+    #[tokio::test]
+    async fn the_pages_of_a_cover_filter_keep_their_songs_when_a_song_loses_its_cover() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.listed_covers.store(1, Ordering::SeqCst);
+        let covered = |cursor: i32| MixQueryRequest {
+            cursor,
+            page_size: 1,
+            ..mix_request(&[("lib::all", "true"), ("filter::with_cover_art", "true")])
+        };
+        let tracks = |response: crate::messages::MixQueryResponse| {
+            response
+                .files
+                .into_iter()
+                .map(|file| file.track)
+                .collect::<Vec<_>>()
+        };
+        let first = mix_query_request(&binding, &covered(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(first), ["song-1"]);
+        // A later read found that the first song has no cover any more.
+        {
+            let mut catalog = binding.catalog.lock().unwrap();
+            let id = catalog.ids.intern(SubsonicIdKind::Track, "song-1").unwrap();
+            catalog.songs.get_mut(&id).unwrap().cover_art = None;
+        }
+        let second = mix_query_request(&binding, &covered(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(second), ["song-3"]);
+    }
+
+    #[tokio::test]
+    async fn a_kept_cover_pool_leaves_newer_song_metadata_alone() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.listed_covers.store(1, Ordering::SeqCst);
+        let covered = mix_request(&[("lib::all", "true"), ("filter::with_cover_art", "true")]);
+        mix_query_request(&binding, &covered)
+            .await
+            .unwrap()
+            .unwrap();
+        // A later read found a new title for a song of the kept pool.
+        let id = {
+            let mut catalog = binding.catalog.lock().unwrap();
+            let id = catalog.ids.intern(SubsonicIdKind::Track, "song-1").unwrap();
+            catalog.songs.get_mut(&id).unwrap().title = "New".into();
+            id
+        };
+        let page = mix_query_request(&binding, &covered)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.files[0].title, "New");
+        assert_eq!(binding.catalog.lock().unwrap().songs[&id].title, "New");
+    }
+
+    #[tokio::test]
+    async fn subsonic_playlist_writes_announce_the_change() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let announced = || server.broadcasts.load(Ordering::SeqCst);
+        let before = announced();
+        let created = create_playlist_request(
+            &binding,
+            &CreatePlaylistRequest {
+                name: "Fresh".into(),
+                group: String::new(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .playlist
+        .id;
+        assert_eq!(announced(), before + 1);
+        update_playlist_request(
+            &binding,
+            &UpdatePlaylistRequest {
+                playlist_id: created,
+                name: "Renamed".into(),
+                group: String::new(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(announced(), before + 2);
+        remove_playlist_request(
+            &binding,
+            &RemovePlaylistRequest {
+                playlist_id: created,
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(announced(), before + 3);
+        assert!(!playlist_ids(&binding).await.contains_key("Renamed"));
+    }
+
+    #[tokio::test]
+    async fn a_created_subsonic_playlist_is_announced_when_it_cannot_be_read_back() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        // The server gives the new playlist the id of one it lists already, so the read back
+        // cannot tell the new one apart.
+        server.state.playlists.lock().unwrap()[0].id = "playlist-2".into();
+        let before = server.broadcasts.load(Ordering::SeqCst);
+        let created = create_playlist_request(
+            &binding,
+            &CreatePlaylistRequest {
+                name: "Fresh".into(),
+                group: String::new(),
+                call_id: None,
+            },
+        )
+        .await;
+        assert!(created.is_err());
+        assert_eq!(server.broadcasts.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[tokio::test]
+    async fn every_resolve_reads_the_current_song_list() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) =
+            mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
+        let library = binding.library_id;
+        let listed = |count: usize| server.state.listed_songs.store(count, Ordering::SeqCst);
+        let click =
+            |track: &str| click_resolve(&[("lib::all", "true")], 0, library_track(library, track));
+        listed(3);
+        let resolved = click("song-1").translate(&binding).await.unwrap().unwrap();
+        assert_eq!(
+            resolved.playing_items,
+            library_tracks(library, &["song-1", "song-2", "song-3"])
+        );
+        // The server added a song: a click on it finds it.
+        listed(4);
+        let resolved = click("song-4").translate(&binding).await.unwrap().unwrap();
+        assert_eq!(
+            resolved.playing_items,
+            library_tracks(library, &["song-1", "song-2", "song-3", "song-4"])
+        );
+        assert_eq!(resolved.start_index, Some(3));
+        // The server dropped two: a resolve that plays no clicked track, as one that adds the
+        // list to the queue, leaves them out.
+        listed(2);
+        let mut queued = click("song-1");
+        queued.instantly_play = false;
+        let queued = queued.translate(&binding).await.unwrap().unwrap();
+        assert_eq!(
+            queued.playing_items,
+            library_tracks(library, &["song-1", "song-2"])
+        );
+    }
+
+    #[tokio::test]
+    async fn home_artists_keep_the_server_order_whatever_was_numbered_first() {
+        let root = TempDir::new().unwrap();
+        let (binding, _server) = mock_subsonic(&root, false).await;
+        // A search numbered the second artist before the artist list was read.
+        binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .intern(SubsonicIdKind::Artist, "artist-2")
+            .unwrap();
+        let home = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![ComplexQuery {
+                    title: "Artists".into(),
+                    query: LibraryHomeQuery::Artists(LibraryHomeListMode::Forward),
+                }],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            home.result[0]
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Artist One", "Artist Two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn home_tracks_read_on_past_a_short_server_page() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.song_page_cap.store(3, Ordering::SeqCst);
+        let home = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![ComplexQuery {
+                    title: "Tracks".into(),
+                    query: LibraryHomeQuery::Tracks(LibraryHomeListMode::Forward),
+                }],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            home.result[0]
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["song-1", "song-2", "song-3", "song-4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_of_every_track_reads_on_past_a_short_server_page() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) =
+            mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
+        server.state.song_page_cap.store(2, Ordering::SeqCst);
+        let mut request = mix_request(&[("lib::all", "true")]);
+        request.cursor = 1;
+        request.page_size = 3;
+        let page = mix_query_request(&binding, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.files
+                .iter()
+                .map(|file| file.title.as_str())
+                .collect::<Vec<_>>(),
+            ["song-2", "song-3", "song-4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_newest_tracks_on_the_home_are_the_tracks_of_the_newest_albums() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.newer_albums.store(30, Ordering::SeqCst);
+        let home = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![ComplexQuery {
+                    title: "Tracks".into(),
+                    query: LibraryHomeQuery::Tracks(LibraryHomeListMode::Reverse),
+                }],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let names: Vec<_> = home.result[0]
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let newest: Vec<_> = (6..=30)
+            .rev()
+            .map(|n| format!("album-new-{n}-track"))
+            .collect();
+        assert_eq!(names, newest);
+    }
+
+    #[tokio::test]
+    async fn the_newest_albums_on_the_home_read_only_the_pages_they_need() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.newer_albums.store(30, Ordering::SeqCst);
+        let home = complex_query_request(
+            &binding,
+            &ComplexQueryRequest {
+                queries: vec![ComplexQuery {
+                    title: "Albums".into(),
+                    query: LibraryHomeQuery::Albums(LibraryHomeListMode::Reverse),
+                }],
+                queue: CallerQueue::default(),
+                call_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let names: Vec<_> = home.result[0]
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let newest: Vec<_> = (6..=30).rev().map(|n| format!("New {n}")).collect();
+        assert_eq!(names, newest);
+        // The server gives one album a page, so the 25 newest take 25 pages, not all 33.
+        assert_eq!(endpoint_count(&server, "getAlbumList2"), 25);
     }
 
     fn assert_secret_free(value: &str) {
@@ -4446,7 +6258,7 @@ mod tests {
             mock_subsonic_mode(&root, false, SubsonicOpenMode::PlayOnThisDevice).await;
         server._task.abort();
 
-        tokio::time::timeout(
+        tokio_time::timeout(
             Duration::from_secs(1),
             binding.report_track_started_at("song-42", 1_700_000_123_456),
         )
@@ -4896,7 +6708,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, true).await;
         let mut request = subsonic_load(binding.library_id, "unused", PlaylistOperateMode::Replace);
-        request.items[0] = PlayingItemRef::from(playback::player::LibraryItem {
+        request.items[0] = PlayingItemRef::from(player::LibraryItem {
             library_id: Uuid::new_v4(),
             file_uuid: Uuid::new_v4(),
         });
@@ -4919,7 +6731,7 @@ mod tests {
     async fn no_role_keeps_player_calls_unsupported_and_makes_no_jukebox_request() {
         let root = TempDir::new().unwrap();
         let (binding, server) = mock_subsonic(&root, false).await;
-        let slots = RequestSlots::subsonic(&binding.probe);
+        let slots = RequestSlots::subsonic(&binding.probe());
         for slot in [
             PlayRequest::slot(&slots),
             PauseRequest::slot(&slots),
@@ -4956,19 +6768,19 @@ mod tests {
         let (binding, server) = mock_subsonic(&root, true).await;
         let binding = Arc::new(binding);
         binding.start_jukebox_polling();
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio_time::timeout(Duration::from_secs(4), async {
             while server.broadcasts.load(Ordering::SeqCst) < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio_time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(3100)).await;
+        tokio_time::sleep(Duration::from_millis(3100)).await;
         assert_eq!(server.broadcasts.load(Ordering::SeqCst), 2);
         server.state.jukebox.lock().unwrap().playing = true;
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio_time::timeout(Duration::from_secs(4), async {
             while server.broadcasts.load(Ordering::SeqCst) < 4 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio_time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -4982,7 +6794,7 @@ mod tests {
             .unwrap()
             .entries
             .push(mock_song("after-close"));
-        tokio::time::sleep(Duration::from_millis(3200)).await;
+        tokio_time::sleep(Duration::from_millis(3200)).await;
         assert_eq!(server.broadcasts.load(Ordering::SeqCst), stopped_count);
     }
 
@@ -5004,6 +6816,7 @@ mod tests {
             collection_type: CollectionType::Artist,
             bake_cover_arts: true,
             group_titles: vec!["A".into()],
+            queue: CallerQueue::default(),
         };
         let immediate = fetch_collection_groups_request(&binding, &request)
             .await
@@ -5030,32 +6843,41 @@ mod tests {
         assert_eq!(server.state.cover_calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn rejected_request_credentials_are_typed_as_not_authorized() {
+    #[tokio::test]
+    async fn rejected_request_credentials_are_typed_as_not_authorized() {
         use subsonic::SubsonicServerError;
+        let root = TempDir::new().unwrap();
+        let (binding, _server) = mock_subsonic(&root, false).await;
         let failures = [
             SubsonicServerError::WrongCredentials,
             SubsonicServerError::NotAuthorized,
             SubsonicServerError::InvalidApiKey,
         ];
         for kind in failures {
-            let error = subsonic_request_error(SubsonicError::Server {
-                kind,
-                message: "rejected".into(),
-            });
+            let error = subsonic_request_error(
+                &binding,
+                SubsonicError::Server {
+                    kind,
+                    message: "rejected".into(),
+                },
+            );
             assert!(matches!(
                 error.downcast_ref::<ExpectedRequestError>(),
-                Some(ExpectedRequestError::SubsonicNotAuthorized)
+                Some(ExpectedRequestError::ServiceSignInRequired { record_id })
+                    if *record_id == binding.library_id.to_string()
             ));
             assert_eq!(classify(&error), RequestErrorKind::PermissionDenied);
         }
     }
 
-    #[test]
-    fn jukebox_failures_keep_authorization_unavailable_and_disabled_types() {
+    #[tokio::test]
+    async fn jukebox_failures_keep_authorization_unavailable_and_disabled_types() {
         use subsonic::SubsonicServerError;
 
+        let root = TempDir::new().unwrap();
+        let (binding, _server) = mock_subsonic(&root, true).await;
         let unauthorized = jukebox_error(
+            &binding,
             SubsonicError::Server {
                 kind: SubsonicServerError::WrongCredentials,
                 message: "rejected".into(),
@@ -5064,9 +6886,11 @@ mod tests {
         );
         assert!(matches!(
             unauthorized.downcast_ref::<ExpectedRequestError>(),
-            Some(ExpectedRequestError::SubsonicNotAuthorized)
+            Some(ExpectedRequestError::ServiceSignInRequired { record_id })
+                if *record_id == binding.library_id.to_string()
         ));
         let unavailable = jukebox_error(
+            &binding,
             SubsonicError::Transport("offline".into()),
             PlayRequest::wire_name(),
         );
@@ -5074,7 +6898,11 @@ mod tests {
             unavailable.downcast_ref::<ExpectedRequestError>(),
             Some(ExpectedRequestError::Unavailable { .. })
         ));
-        let disabled = jukebox_error(SubsonicError::JukeboxUnsupported, PlayRequest::wire_name());
+        let disabled = jukebox_error(
+            &binding,
+            SubsonicError::JukeboxUnsupported,
+            PlayRequest::wire_name(),
+        );
         assert!(matches!(
             disabled.downcast_ref::<ExpectedRequestError>(),
             Some(ExpectedRequestError::Unsupported {
@@ -5082,5 +6910,260 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A binding of the library `binding` serves, made again as the library is when it is
+    /// opened again, with a client of its own for the server at `url`.
+    fn reopened(root: &TempDir, binding: &SubsonicBinding, url: &str) -> SubsonicBinding {
+        SubsonicBinding::new(
+            SubsonicClient::new(
+                Url::parse(url).unwrap(),
+                SubsonicCredentials::Password {
+                    user: "alice".into(),
+                    password: "cover-secret-password".into(),
+                },
+                Client::new(),
+            ),
+            binding.probe(),
+            root.path().to_path_buf(),
+            binding.library_id,
+            binding.play_on_this_device,
+            Arc::new(CountingBroadcaster(Arc::default())),
+            Arc::new(Visualizer::new()),
+        )
+    }
+
+    /// Waits until the library `binding` serves keeps each of `lists` on disk.
+    async fn kept_on_disk(root: &TempDir, binding: &SubsonicBinding, lists: &[&str]) {
+        use crate::service::lists::lists_folder;
+        use crate::test_wait::wait_until;
+
+        let folder = lists_folder(root.path(), binding.library_id);
+        for list in lists {
+            let file = folder.join(format!("{list}.json"));
+            wait_until("the kept lists on disk", || {
+                let kept = file.is_file();
+                async move { Ok(kept.then_some(())) }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_library_opened_again_while_its_server_is_down_shows_its_lists_from_disk() {
+        use crate::messages::{
+            ComplexQuery, ComplexQueryRequest, ComplexQueryResponse, LibraryHomeListMode,
+            LibraryHomeQuery, MixQueryResponse,
+        };
+
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.listed_covers.store(1, Ordering::SeqCst);
+        let group = |title: &str, query| ComplexQuery {
+            title: title.into(),
+            query,
+        };
+        let home = ComplexQueryRequest {
+            queries: vec![
+                group(
+                    "Artists",
+                    LibraryHomeQuery::Artists(LibraryHomeListMode::Forward),
+                ),
+                group(
+                    "Albums",
+                    LibraryHomeQuery::Albums(LibraryHomeListMode::Forward),
+                ),
+            ],
+            queue: CallerQueue::default(),
+            call_id: None,
+        };
+        let names = |response: &ComplexQueryResponse| {
+            response
+                .result
+                .iter()
+                .map(|group| {
+                    group
+                        .entries
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let covered = mix_request(&[("lib::all", "true"), ("filter::with_cover_art", "true")]);
+        let tracks = |response: &MixQueryResponse| {
+            response
+                .files
+                .iter()
+                .map(|file| file.track.clone())
+                .collect::<Vec<_>>()
+        };
+        let artists = FetchCollectionGroupSummaryRequest {
+            call_id: None,
+            collection_type: CollectionType::Artist,
+        };
+
+        let first = complex_query_request(&binding, &home)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            names(&first),
+            [
+                vec!["Artist One".to_owned(), "Artist Two".to_owned()],
+                vec!["Album One".to_owned(), "Album Two".to_owned()]
+            ]
+        );
+        let first_covered = mix_query_request(&binding, &covered)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracks(&first_covered), ["song-1", "song-3"]);
+        kept_on_disk(&root, &binding, &["artists", "newest-albums", "songs"]).await;
+
+        // The server stops, and the library is opened again.
+        let MockServer {
+            url, _task: task, ..
+        } = server;
+        task.abort();
+        let _ = task.await;
+        let again = reopened(&root, &binding, &url);
+        drop(binding);
+        let home = complex_query_request(&again, &home).await.unwrap().unwrap();
+        assert_eq!(names(&home), names(&first));
+        let covered = mix_query_request(&again, &covered).await.unwrap().unwrap();
+        assert_eq!(tracks(&covered), ["song-1", "song-3"]);
+        let summary = fetch_collection_group_summary_request(&again, &artists)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.groups[0].count, 2);
+        // What no kept list answers still tells that the server cannot be reached.
+        let playlists =
+            fetch_all_playlists_request(&again, &FetchAllPlaylistsRequest { call_id: None })
+                .await
+                .err()
+                .unwrap();
+        assert!(matches!(
+            playlists.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::Unavailable { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_a_sign_in_to_another_account_clears_the_kept_lists() {
+        use crate::service::ServiceBinding;
+        use crate::service::lists::lists_folder;
+        use database::credentials::{Credential, Secret};
+
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        let summary = FetchCollectionGroupSummaryRequest {
+            call_id: None,
+            collection_type: CollectionType::Artist,
+        };
+        fetch_collection_group_summary_request(&binding, &summary)
+            .await
+            .unwrap();
+        kept_on_disk(&root, &binding, &["artists"]).await;
+        let kept = lists_folder(root.path(), binding.library_id).join("artists.json");
+        let sign_in = |username: &str, password: &str| Credential {
+            username: username.into(),
+            secret: Secret::new(password.as_bytes().to_vec()),
+        };
+
+        // A new password for the same account keeps its lists.
+        binding.renew_sign_in(&sign_in("alice", "new-password"));
+        fetch_collection_group_summary_request(&binding, &summary)
+            .await
+            .unwrap();
+        assert!(kept.is_file());
+        assert_eq!(endpoint_count(&server, "getArtists"), 1);
+
+        // The lists of another account are not this one's: they go, on disk too, and are read
+        // again.
+        binding.renew_sign_in(&sign_in("bob", "password"));
+        assert!(!kept.exists());
+        fetch_collection_group_summary_request(&binding, &summary)
+            .await
+            .unwrap();
+        assert_eq!(endpoint_count(&server, "getArtists"), 2);
+    }
+
+    #[tokio::test]
+    async fn an_album_list_whose_server_repeats_a_full_page_ends_and_lists_each_album_once() {
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        server.state.repeated_albums.store(1, Ordering::SeqCst);
+        let summary = tokio_time::timeout(
+            Duration::from_secs(10),
+            fetch_collection_group_summary_request(
+                &binding,
+                &FetchCollectionGroupSummaryRequest {
+                    call_id: None,
+                    collection_type: CollectionType::Album,
+                },
+            ),
+        )
+        .await
+        .expect("the album list did not end")
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            summary
+                .groups
+                .iter()
+                .map(|group| (group.group_title.as_str(), group.count))
+                .collect::<Vec<_>>(),
+            [("A", 500)]
+        );
+        // The page that added no album ends the list.
+        assert_eq!(endpoint_count(&server, "getAlbumList2"), 2);
+    }
+
+    #[tokio::test]
+    async fn another_account_asks_the_server_for_an_artist_the_first_one_listed() {
+        use crate::service::ServiceBinding;
+        use database::credentials::{Credential, Secret};
+
+        let root = TempDir::new().unwrap();
+        let (binding, server) = mock_subsonic(&root, false).await;
+        fetch_collection_group_summary_request(
+            &binding,
+            &FetchCollectionGroupSummaryRequest {
+                call_id: None,
+                collection_type: CollectionType::Artist,
+            },
+        )
+        .await
+        .unwrap();
+        let artist = binding
+            .catalog
+            .lock()
+            .unwrap()
+            .ids
+            .lookup(SubsonicIdKind::Artist, "artist-1")
+            .unwrap();
+        let fetch = FetchCollectionByIdsRequest {
+            call_id: None,
+            collection_type: CollectionType::Artist,
+            bake_cover_arts: false,
+            ids: vec![artist],
+            queue: CallerQueue::default(),
+        };
+        fetch_collection_by_ids_request(&binding, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(endpoint_count(&server, "getArtist"), 0);
+
+        // What the server told the first account is not the next one's to see: the id the UI
+        // holds still names the artist, and the server is asked about it.
+        binding.renew_sign_in(&Credential {
+            username: "bob".into(),
+            secret: Secret::new(b"password".to_vec()),
+        });
+        let _ = fetch_collection_by_ids_request(&binding, &fetch).await;
+        assert_eq!(endpoint_count(&server, "getArtist"), 1);
     }
 }

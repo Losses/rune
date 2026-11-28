@@ -1,19 +1,23 @@
 use database::test_fixtures::causal_library as support;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
 use database::sync::model::{Collection, ObjectKey, RuneModel};
 use database::sync::replica::PendingShareChange;
 use database::sync::share::{
-    BaseCutRequest, PublishJournalRequest, ShareCapabilities, SharePullError, SharePushError,
-    SharePushResult, ShareState, ShareWriter, cut_base, load_or_create_state, publish_journal,
-    save_state,
+    BaseCutRequest, OwnContents, OwnRecord, PublishJournalRequest, ShareCapabilities,
+    SharePullError, SharePushError, SharePushResult, ShareState, ShareWriter, cut_base,
+    load_or_create_state, publish_journal, save_state,
 };
-use rand::{Rng, SeedableRng, distributions::Alphanumeric, rngs::StdRng};
+use rand::{RngExt, SeedableRng, distr::Alphanumeric, rngs::StdRng};
 use sea_orm::{
     ConnectionTrait, Database, ExprTrait, TransactionTrait,
     sea_query::{Alias, Expr, Query},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::path as std_path;
+use std::result;
 use std::str::FromStr;
 use std::sync::{
     Arc, Mutex,
@@ -29,6 +33,7 @@ use sync::share::{
 use sync::{self as p, SyncModel, SyncPeer, SyncStore, share};
 use sync_orm::base_exporter::{BaseExportOptions, export_base};
 use sync_orm::causal_capabilities::CausalEndpoint;
+use sync_orm::causal_export_cursors;
 use sync_orm::causal_export_cursors::EXPORT_CURSOR_MAX_AGE_MS;
 use sync_orm::maintenance::Maintenance;
 use tokio::sync::Notify;
@@ -42,8 +47,8 @@ struct Published {
     store: Arc<MemoryObjectStore>,
 }
 
-fn cache_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("share-pull-{}", Uuid::new_v4()))
+fn cache_path() -> std_path::PathBuf {
+    env::temp_dir().join(format!("share-pull-{}", Uuid::new_v4()))
 }
 
 #[tokio::test]
@@ -145,7 +150,7 @@ async fn age_base_observation(
         )
         .await?;
     let identity = source.sync_store.identity().await?;
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = Utc::now().timestamp_millis();
     let mut state = load_or_create_state(
         &source.db,
         identity.replica,
@@ -188,7 +193,7 @@ async fn publish_base(
         identity.replica,
         identity.namespace,
         cache_path(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await?;
     let stream = state.stream;
@@ -590,8 +595,7 @@ async fn export_cursor_sequence(
     stream: Uuid,
 ) -> Result<Option<u64>> {
     let tx = source.db.begin().await?;
-    let cursor =
-        sync_orm::causal_export_cursors::read_on(&tx, namespace, stream.as_bytes()).await?;
+    let cursor = causal_export_cursors::read_on(&tx, namespace, stream.as_bytes()).await?;
     tx.commit().await?;
     cursor
         .map(|cursor| u64::try_from(cursor.sequence))
@@ -753,6 +757,7 @@ async fn push_pass_pulls_before_reading_and_publishing_the_local_tail() -> Resul
     let source = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
     let remote = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
     let target = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let mut rng = StdRng::seed_from_u64(761);
     source
         .sync_store
         .write_local(
@@ -760,7 +765,7 @@ async fn push_pass_pulls_before_reading_and_publishing_the_local_tail() -> Resul
                 collection: Collection::Playlists,
                 id: Uuid::from_u128(147),
             },
-            support::playlist("push pass baseline"),
+            support::playlist(&random_name(&mut rng, 4096)),
         )
         .await?;
     let store = Arc::new(MemoryObjectStore::default());
@@ -838,7 +843,7 @@ async fn stale_base_is_replaced_by_own_stream_cut() -> Result<()> {
         .bucket_chunks
         .iter()
         .map(|name| share::chunk_key(&published.prefix, name))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<result::Result<Vec<_>, _>>()?;
     let creates_before = unchanged_chunk_keys
         .iter()
         .map(|key| store.create_count(key))
@@ -866,7 +871,7 @@ async fn stale_base_is_replaced_by_own_stream_cut() -> Result<()> {
         identity.replica,
         namespace,
         cache_path(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await?;
     let base_key = share::base_key(&published.prefix, &published.head.bases[0].base_id)?;
@@ -874,7 +879,7 @@ async fn stale_base_is_replaced_by_own_stream_cut() -> Result<()> {
         .get(&base_key)
         .await
         .map_err(|error| anyhow::anyhow!("read base: {error:?}"))?;
-    let old_time = chrono::Utc::now().timestamp_millis() - share::BASE_MAX_AGE_MS as i64 - 1;
+    let old_time = Utc::now().timestamp_millis() - share::BASE_MAX_AGE_MS as i64 - 1;
     state.observe_tag(
         ShareObjectKey::Base {
             prefix: DevicePrefix::from_str(&published.prefix)?,
@@ -923,7 +928,7 @@ async fn stale_base_is_replaced_by_own_stream_cut() -> Result<()> {
         source.sync_store.identity().await?.replica,
         namespace,
         cache_path(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await?;
     let old_base = ShareObjectKey::Base {
@@ -935,9 +940,7 @@ async fn stale_base_is_replaced_by_own_stream_cut() -> Result<()> {
         .get_mut(&old_base)
         .context("old base timer was not recorded")?;
     old_base_observation.gc_state = ObjectGcState::Superseded {
-        since_ms: chrono::Utc::now().timestamp_millis()
-            - share::SUPERSEDED_BASE_RETENTION_MS as i64
-            - 1,
+        since_ms: Utc::now().timestamp_millis() - share::SUPERSEDED_BASE_RETENTION_MS as i64 - 1,
     };
     save_state(&source.db, &state).await?;
     let tail_key = ObjectKey {
@@ -1016,7 +1019,7 @@ async fn new_device_receives_every_record_of_a_multi_bucket_base() -> Result<()>
     }
     let mut rng = StdRng::seed_from_u64(577);
     while ids.len() < 1024 {
-        ids.insert(rng.gen_range(1..=u128::MAX));
+        ids.insert(rng.random_range(1..=u128::MAX));
     }
     let mut keys = Vec::with_capacity(ids.len());
     for id in ids {
@@ -1182,7 +1185,7 @@ async fn interrupted_base_cut_leaves_orphans_for_delayed_own_gc() -> Result<()> 
         identity.replica,
         namespace,
         cache_path(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await?;
     let prefix = format!("{}.{}", state.stream, state.generation);
@@ -1200,7 +1203,7 @@ async fn interrupted_base_cut_leaves_orphans_for_delayed_own_gc() -> Result<()> 
         .iter()
         .filter(|object| object.name != export.base_id)
         .map(|object| share::chunk_key(&prefix, &object.name))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<result::Result<Vec<_>, _>>()?;
     ensure!(
         !orphan_keys.is_empty(),
         "interrupted cut fixture has no chunks"
@@ -1294,12 +1297,11 @@ async fn interrupted_base_cut_leaves_orphans_for_delayed_own_gc() -> Result<()> 
         identity.replica,
         namespace,
         cache_path(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await?;
-    let old_time =
-        chrono::Utc::now().timestamp_millis() - share::OBJECT_UNREFERENCED_MS as i64 - 10;
-    let second_observation = chrono::Utc::now().timestamp_millis();
+    let old_time = Utc::now().timestamp_millis() - share::OBJECT_UNREFERENCED_MS as i64 - 10;
+    let second_observation = Utc::now().timestamp_millis();
     for key in &orphan_keys {
         let ShareObjectKey::Chunk { prefix, digest } = parse_key(key)? else {
             anyhow::bail!("orphan chunk key did not parse as a chunk");
@@ -1446,7 +1448,7 @@ async fn age_retired_heads(
     retired_prefix: &str,
 ) -> Result<()> {
     let identity = keeper.sync_store.identity().await?;
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = Utc::now().timestamp_millis();
     let mut state = load_or_create_state(
         &keeper.db,
         identity.replica,
@@ -2828,7 +2830,7 @@ async fn pulls_read_only_new_segments_and_skip_equal_base_bucket_chunks() -> Res
         .bucket_chunks
         .iter()
         .map(|name| share::chunk_key(&published.prefix, name))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<result::Result<Vec<_>, _>>()?;
     ensure!(!bucket_keys.is_empty(), "base fixture has no bucket chunks");
     let bucket_counts = bucket_keys
         .iter()
@@ -3690,6 +3692,143 @@ async fn bases_failing_after_reconciliation_began_leave_room_for_a_valid_base() 
     Ok(())
 }
 
+/// Holds the first read of an object under `prefix` until the test lets it go on, as a slow
+/// download would.
+struct ReadGate {
+    inner: Arc<MemoryObjectStore>,
+    prefix: String,
+    held: AtomicBool,
+    reached: Notify,
+    resume: Notify,
+}
+
+impl ReadGate {
+    async fn hold_at(&self, key: &str) {
+        if key.starts_with(&self.prefix) && !self.held.swap(true, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
+impl ObjectStore for ReadGate {
+    fn get<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, ObjectValue, StoreError> {
+        Box::pin(async move {
+            self.hold_at(key).await;
+            self.inner.get(key).await
+        })
+    }
+
+    fn get_if_none_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+    ) -> p::BoxFuture<'a, ConditionalGet, StoreError> {
+        self.inner.get_if_none_match(key, tag)
+    }
+
+    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> p::BoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.put(key, bytes)
+    }
+
+    fn create<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: &'a [u8],
+    ) -> p::BoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.create(key, bytes)
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        tag: &'a ObjectTag,
+        bytes: &'a [u8],
+    ) -> p::BoxFuture<'a, ObjectTag, StoreError> {
+        self.inner.put_if_match(key, tag, bytes)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> p::BoxFuture<'a, (), StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix<'a>(&'a self, prefix: &'a str) -> p::BoxFuture<'a, Vec<String>, StoreError> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+#[tokio::test]
+async fn pull_moves_on_to_the_base_a_stream_cuts_while_it_reconciles_against_an_older_one()
+-> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let source = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let publish = || {
+        source
+            .sync_store
+            .push_share(store.clone(), namespace, cache_path(), Default::default())
+    };
+    let first = ObjectKey {
+        collection: Collection::Playlists,
+        id: Uuid::from_u128(80),
+    };
+    source
+        .sync_store
+        .write_local(first.clone(), support::playlist("in the first base"))
+        .await?;
+    let first_head = publish()
+        .await?
+        .context("the first publication wrote no head")?;
+    let second = ObjectKey {
+        collection: Collection::Playlists,
+        id: Uuid::from_u128(81),
+    };
+    source
+        .sync_store
+        .write_local(second.clone(), support::playlist("in the next base"))
+        .await?;
+
+    // The receiver meets the stream for the first time and reconciles against its only base. It
+    // holds at its first read of an object of that base while the source publishes the second
+    // playlist. Its segment would be more than a quarter of the small first base, so the source
+    // cuts a new base, and the stream's floor passes the base the receiver reconciles against.
+    let gate = Arc::new(ReadGate {
+        inner: store.clone(),
+        prefix: format!(
+            "devices/{}.{}/obj/",
+            first_head.stream, first_head.generation
+        ),
+        held: AtomicBool::new(false),
+        reached: Notify::new(),
+        resume: Notify::new(),
+    });
+    let target = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let (pulled, next_head) = tokio::join!(
+        target
+            .sync_store
+            .pull_share(gate.clone(), namespace, cache_path(), Default::default()),
+        async {
+            gate.reached.notified().await;
+            let head = publish().await;
+            gate.resume.notify_one();
+            head
+        },
+    );
+    let next_head = next_head?.context("the second publication wrote no head")?;
+    ensure!(
+        next_head.floor.seq > first_head.floor.seq,
+        "the second publication did not cut a new base"
+    );
+    pulled.context("pull that met the stream's older base")?;
+    for key in [&first, &second] {
+        assert_eq!(
+            target.sync_store.get(key).await?,
+            source.sync_store.get(key).await?
+        );
+    }
+    Ok(())
+}
+
 async fn share_prefix_keys(store: &MemoryObjectStore, prefix: &str) -> Result<Vec<String>> {
     store
         .list_prefix(&format!("devices/{prefix}/"))
@@ -3844,7 +3983,7 @@ async fn share_prefix_whose_head_another_writer_session_wrote_is_never_removed()
         replica,
         namespace,
         cache_path(),
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
     )
     .await?;
     state.writer_session = Uuid::new_v4();
@@ -3974,7 +4113,7 @@ async fn journal_compacted_past_an_expired_export_cursor_is_published_as_a_base(
         )
         .await?;
     // An export cursor older than its maximum age stops pinning, so compaction passes it.
-    let expired = chrono::Utc::now().timestamp_millis() - EXPORT_CURSOR_MAX_AGE_MS - 60_000;
+    let expired = Utc::now().timestamp_millis() - EXPORT_CURSOR_MAX_AGE_MS - 60_000;
     device
         .db
         .execute(
@@ -4287,7 +4426,7 @@ async fn by_kind(
 /// cuts a new base.
 async fn age_newest_own_base(device: &SqlLibrary, head: &Head) -> Result<()> {
     let identity = device.sync_store.identity().await?;
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = Utc::now().timestamp_millis();
     let mut state = load_or_create_state(
         &device.db,
         identity.replica,
@@ -4315,6 +4454,14 @@ async fn age_newest_own_base(device: &SqlLibrary, head: &Head) -> Result<()> {
         .first_seen_ms = now_ms - share::BASE_MAX_AGE_MS as i64 - 1;
     save_state(&device.db, &state).await?;
     Ok(())
+}
+
+/// A deterministic, incompressible name of `len` characters.
+fn random_name(rng: &mut StdRng, len: usize) -> String {
+    rng.sample_iter(&Alphanumeric)
+        .take(len)
+        .map(char::from)
+        .collect()
 }
 
 /// Writes a playlist on `device`.
@@ -4345,8 +4492,9 @@ async fn push_pass_does_not_download_the_devices_unchanged_objects() -> Result<(
         let namespace = Uuid::new_v4();
         let store = Arc::new(DownloadCounter::default());
         let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+        let mut rng = StdRng::seed_from_u64(699);
         for id in 1..=40u128 {
-            add_playlist(&device, id, &format!("playlist {id}")).await?;
+            add_playlist(&device, id, &random_name(&mut rng, 4096)).await?;
         }
         // Pass 0 publishes the 40 playlists in the first base. Passes 1 to 3 each publish one
         // more playlist in a segment, and pass 4 publishes one more in a new base, as the first
@@ -4452,7 +4600,8 @@ async fn push_passes_after_a_roll_up_do_not_download_the_rolled_up_segments() ->
         .push_share(store.clone(), namespace, cache_path(), capabilities)
         .await
         .map_err(|error| anyhow::anyhow!("the keeper's push: {error:?}"))?;
-    add_playlist(&device, 1792, "in the device's first base").await?;
+    let mut rng = StdRng::seed_from_u64(707);
+    add_playlist(&device, 1792, &random_name(&mut rng, 8192)).await?;
     let prefix = device.sync_store.share_prefix(cache_path()).await?;
     let mut head: Option<Head> = None;
     let mut rolled_up = None;
@@ -4482,7 +4631,7 @@ async fn push_passes_after_a_roll_up_do_not_download_the_rolled_up_segments() ->
                 .map(|segment| {
                     share::segment_key(&prefix, segment.first, segment.last, &segment.name)
                 })
-                .collect::<std::result::Result<BTreeSet<_>, _>>()?,
+                .collect::<result::Result<BTreeSet<_>, _>>()?,
             _ => BTreeSet::new(),
         };
         let read_once = |key: &String| inputs.contains(key) && sent[key].0 == 1;
@@ -4594,8 +4743,9 @@ async fn push_passes_download_an_object_once_where_writes_return_other_tags() ->
     let namespace = Uuid::new_v4();
     let store = Arc::new(OtherWriteTags::default());
     let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let mut rng = StdRng::seed_from_u64(707);
     for id in 1..=40u128 {
-        add_playlist(&device, id, &format!("playlist {id}")).await?;
+        add_playlist(&device, id, &random_name(&mut rng, 4096)).await?;
     }
     let prefix = device.sync_store.share_prefix(cache_path()).await?;
     // Every manifest, chunk and segment that was in the device's folder after a pass.
@@ -4682,6 +4832,395 @@ async fn change_or_delete_manifest(
         .map_err(|error| anyhow::anyhow!("replace the manifest: {error:?}"))
 }
 
+/// The sizes that the base cut decision compares: the stored manifest and the compressed content
+/// that the manifest references. The content size counts each chunk and context fragment once,
+/// the way the base exporter totals it.
+async fn base_sizes(store: &MemoryObjectStore, prefix: &str, head: &Head) -> Result<(u64, u64)> {
+    let base = head.bases.last().context("the head has no base")?;
+    let manifest_bytes = store
+        .get(&share::base_key(prefix, &base.base_id)?)
+        .await
+        .map_err(|error| anyhow::anyhow!("read base manifest: {error:?}"))?
+        .bytes;
+    let manifest = share::decode_manifest::<RuneModel>(&manifest_bytes, &base.base_id)?;
+    let mut chunks = BTreeSet::new();
+    for collection in manifest.collections.values() {
+        chunks.extend(
+            collection
+                .buckets
+                .iter()
+                .map(|bucket| bucket.chunk.clone())
+                .chain(collection.context_fragments.iter().cloned()),
+        );
+    }
+    let mut content_gzip_bytes = 0_u64;
+    for chunk in chunks {
+        content_gzip_bytes += store
+            .get(&share::chunk_key(prefix, &chunk)?)
+            .await
+            .map_err(|error| anyhow::anyhow!("read base chunk: {error:?}"))?
+            .bytes
+            .len() as u64;
+    }
+    Ok((manifest_bytes.len() as u64, content_gzip_bytes))
+}
+
+/// Plans the update after `head` only to measure the gzip size of the segments it would publish.
+fn planned_segment_gzip_bytes(
+    identity: &p::StoreIdentity,
+    head: &Head,
+    entries: &[share::JournalEvent<RuneModel>],
+) -> Result<u64> {
+    let no_streams = BTreeSet::new();
+    let no_replicas = BTreeSet::new();
+    let share::PublishDecision::PublishSegments {
+        compressed_bytes, ..
+    } = share::plan_publish(share::PublishInput {
+        identity,
+        after_cursor: head.local_cursor,
+        entries,
+        share_stream_ids: &no_streams,
+        share_local_replicas: &no_replicas,
+        head: Checkpoint {
+            seq: head.head.seq,
+            anchor: head.head.anchor,
+        },
+        existing_segments: &head.segments,
+        newest_base: share::BaseSize::Absent,
+        export_cursor: share::ExportCursorStatus::Current,
+        max_events_per_segment: 100,
+    })
+    .map_err(|error| anyhow::anyhow!("plan the share update: {error}"))?
+    else {
+        anyhow::bail!("the share update did not plan as a segment");
+    };
+    Ok(compressed_bytes)
+}
+
+/// The base fraction compares the update's gzip bytes with the compressed content of the newest
+/// base, not with the size of its manifest. An update above a quarter of the manifest but within a
+/// quarter of the content publishes a segment; one above a quarter of the content cuts a base; and
+/// a base that is due by age still cuts for a small update.
+#[tokio::test]
+async fn push_uses_the_compressed_base_content_size_for_the_base_fraction() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let capabilities = memory_store_capabilities(true);
+    let mut rng = StdRng::seed_from_u64(440);
+    // Incompressible playlist names make the base's compressed chunks much larger than its
+    // manifest, so the two denominators give different decisions.
+    for id in 0..48_u128 {
+        add_playlist(&device, 5000 + id, &random_name(&mut rng, 4096)).await?;
+    }
+    let mut head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+    let prefix = device.sync_store.share_prefix(cache_path()).await?;
+    let (manifest_bytes, base_gzip_bytes) = base_sizes(&store, &prefix, &head).await?;
+
+    add_playlist(&device, 6000, &random_name(&mut rng, 4096)).await?;
+    let identity = SyncPeer::identity(&device.sync_store.endpoint()).await?;
+    let entries = journal_events_since(&device.sync_store.endpoint(), &head).await?;
+    let update_gzip_bytes = planned_segment_gzip_bytes(&identity, &head, &entries)?;
+    ensure!(
+        manifest_bytes < update_gzip_bytes.saturating_mul(4),
+        "the fixture does not exercise the manifest size: manifest {manifest_bytes}, update {update_gzip_bytes}"
+    );
+    ensure!(
+        update_gzip_bytes.saturating_mul(4) <= base_gzip_bytes,
+        "the fixture update exceeds a quarter of the base content: update {update_gzip_bytes}, content {base_gzip_bytes}"
+    );
+    head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the update published no head")?;
+    ensure!(
+        head.bases.len() == 1,
+        "the push cut a base for an update within a quarter of the base content"
+    );
+    ensure!(
+        head.segments.len() == 1 && head.segments[0].bytes == update_gzip_bytes,
+        "the push did not publish the planned segment"
+    );
+
+    // The other side of the quarter: an update above a quarter of the content still cuts.
+    for id in 0..8_u128 {
+        add_playlist(&device, 7000 + id, &random_name(&mut rng, 16384)).await?;
+    }
+    let entries = journal_events_since(&device.sync_store.endpoint(), &head).await?;
+    let large_update_gzip_bytes = planned_segment_gzip_bytes(&identity, &head, &entries)?;
+    ensure!(
+        large_update_gzip_bytes.saturating_mul(4) > base_gzip_bytes,
+        "the large fixture update stays within a quarter of the base content: update {large_update_gzip_bytes}, content {base_gzip_bytes}"
+    );
+    head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the large update published no head")?;
+    ensure!(
+        head.bases.len() == 2,
+        "the push kept the base for an update above a quarter of its content"
+    );
+
+    // A cut that is due by age happens for a small update that the base fraction would keep
+    // incremental.
+    let (_, aged_base_gzip_bytes) = base_sizes(&store, &prefix, &head).await?;
+    age_newest_own_base(&device, &head).await?;
+    add_playlist(&device, 8000, "an update after the base aged").await?;
+    let entries = journal_events_since(&device.sync_store.endpoint(), &head).await?;
+    let small_update_gzip_bytes = planned_segment_gzip_bytes(&identity, &head, &entries)?;
+    ensure!(
+        small_update_gzip_bytes.saturating_mul(4) <= aged_base_gzip_bytes,
+        "the small fixture update exceeds a quarter of the aged base content: update {small_update_gzip_bytes}, content {aged_base_gzip_bytes}"
+    );
+    head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the update after the base aged published no head")?;
+    ensure!(
+        head.bases.len() == 3,
+        "an aged base was not cut for a small update"
+    );
+    Ok(())
+}
+
+/// A base whose manifest is larger than a quarter of the update but whose compressed content is
+/// smaller must still cut: the fraction uses the content, not the manifest.
+#[tokio::test]
+async fn push_cuts_a_small_base_whose_manifest_is_larger_than_its_content() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let capabilities = memory_store_capabilities(true);
+    add_playlist(&device, 9000, "small base").await?;
+    let mut head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+    let prefix = device.sync_store.share_prefix(cache_path()).await?;
+    let (manifest_bytes, content_gzip_bytes) = base_sizes(&store, &prefix, &head).await?;
+
+    add_playlist(&device, 9001, "small update").await?;
+    let identity = SyncPeer::identity(&device.sync_store.endpoint()).await?;
+    let entries = journal_events_since(&device.sync_store.endpoint(), &head).await?;
+    let update_gzip_bytes = planned_segment_gzip_bytes(&identity, &head, &entries)?;
+    ensure!(
+        update_gzip_bytes.saturating_mul(4) > content_gzip_bytes,
+        "the fixture update stays within a quarter of the base content: update {update_gzip_bytes}, content {content_gzip_bytes}"
+    );
+    ensure!(
+        update_gzip_bytes.saturating_mul(4) <= manifest_bytes,
+        "the fixture manifest is not larger than a quarter of the update: update {update_gzip_bytes}, manifest {manifest_bytes}"
+    );
+    head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the update published no head")?;
+    ensure!(
+        head.bases.len() == 2,
+        "the push kept a base whose manifest is larger than a quarter of the update"
+    );
+    Ok(())
+}
+
+/// Replaces the manifest the device recorded for `base_id` with one from an earlier build: the
+/// content size and the candidate flag are unknown, as in a state file written before this build
+/// kept them.
+async fn forget_the_manifest_size_and_flag(device: &SqlLibrary, base_id: &str) -> Result<()> {
+    let identity = device.sync_store.identity().await?;
+    let now_ms = Utc::now().timestamp_millis();
+    let mut state = load_or_create_state(
+        &device.db,
+        identity.replica,
+        identity.namespace,
+        cache_path(),
+        now_ms,
+    )
+    .await?;
+    let object = ShareObjectKey::Base {
+        prefix: DevicePrefix {
+            stream: state.stream,
+            generation: state.generation,
+        },
+        base_id: base_id.to_owned(),
+    };
+    let record = state
+        .own_objects
+        .get_mut(&object)
+        .context("the base was never recorded")?;
+    let OwnContents::Manifest { chunks, .. } = &record.contents else {
+        bail!(
+            "the recorded base {base_id} is not a manifest: {:?}",
+            record.contents
+        );
+    };
+    record.contents = OwnContents::Manifest {
+        content_gzip_bytes: None,
+        chunks: chunks.clone(),
+        has_candidates: None,
+        manifest_gzip_bytes: 0,
+    };
+    save_state(&device.db, &state).await?;
+    Ok(())
+}
+
+/// The content size and candidate flag the device has recorded for `base_id`.
+async fn recorded_manifest_size_and_flag(
+    device: &SqlLibrary,
+    base_id: &str,
+) -> Result<(Option<u64>, Option<bool>)> {
+    let identity = device.sync_store.identity().await?;
+    let now_ms = Utc::now().timestamp_millis();
+    let state = load_or_create_state(
+        &device.db,
+        identity.replica,
+        identity.namespace,
+        cache_path(),
+        now_ms,
+    )
+    .await?;
+    let object = ShareObjectKey::Base {
+        prefix: DevicePrefix {
+            stream: state.stream,
+            generation: state.generation,
+        },
+        base_id: base_id.to_owned(),
+    };
+    let Some(OwnRecord {
+        contents:
+            OwnContents::Manifest {
+                content_gzip_bytes,
+                has_candidates,
+                ..
+            },
+        ..
+    }) = state.own_objects.get(&object)
+    else {
+        bail!("the base {base_id} was never recorded as a manifest");
+    };
+    Ok((*content_gzip_bytes, *has_candidates))
+}
+
+/// A manifest recorded by an earlier build carries neither a content size nor a candidate flag.
+/// The push must resolve both from the manifest itself before it decides with the size: a base of
+/// context only keeps its first edit incremental instead of cutting, and a base with candidates
+/// records its positive content total and the flag with it.
+#[tokio::test]
+async fn push_resolves_the_candidate_flag_of_a_manifest_record_from_an_earlier_build() -> Result<()>
+{
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let capabilities = memory_store_capabilities(true);
+    // The keeper cuts a base for the empty library. It holds the collection context fragments and
+    // no candidate chunk, so measuring its chunks must not stand in for catalog content.
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+    let base_id = head.bases[0].base_id.clone();
+    let (cut_content_gzip_bytes, cut_has_candidates) =
+        recorded_manifest_size_and_flag(&device, &base_id).await?;
+    ensure!(
+        cut_content_gzip_bytes.unwrap_or(0) > 0 && cut_has_candidates == Some(false),
+        "the empty base is not a context-only base: {cut_content_gzip_bytes:?}, {cut_has_candidates:?}"
+    );
+    forget_the_manifest_size_and_flag(&device, &base_id).await?;
+
+    add_playlist(&device, 9100, "first edit").await?;
+    let next = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the update published no head")?;
+    ensure!(
+        next.bases.len() == 1,
+        "the push cut a base for the first edit of a context-only base"
+    );
+    ensure!(
+        next.segments.len() == 1,
+        "the first edit of a context-only base did not publish a segment"
+    );
+    let (content_gzip_bytes, has_candidates) =
+        recorded_manifest_size_and_flag(&device, &base_id).await?;
+    ensure!(
+        content_gzip_bytes == cut_content_gzip_bytes,
+        "the context-only base did not record its content size: {content_gzip_bytes:?}, cut {cut_content_gzip_bytes:?}"
+    );
+    ensure!(
+        has_candidates == Some(false),
+        "the context-only base did not record its candidate flag: {has_candidates:?}"
+    );
+
+    // The same unknown flag on a base whose chunks do hold candidates is resolved too, and its
+    // positive content total is recorded with the flag before the fraction decides with it.
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let mut rng = StdRng::seed_from_u64(440);
+    // An incompressible name keeps the base content well above a quarter of the update.
+    add_playlist(&device, 9110, &random_name(&mut rng, 4096)).await?;
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+    let base_id = head.bases[0].base_id.clone();
+    let (cut_content_gzip_bytes, cut_has_candidates) =
+        recorded_manifest_size_and_flag(&device, &base_id).await?;
+    let cut_content_gzip_bytes = cut_content_gzip_bytes
+        .filter(|bytes| *bytes > 0)
+        .context("the candidate base recorded no content size")?;
+    ensure!(
+        cut_has_candidates == Some(true),
+        "the candidate base did not record its candidate flag: {cut_has_candidates:?}"
+    );
+    forget_the_manifest_size_and_flag(&device, &base_id).await?;
+
+    add_playlist(&device, 9111, "within the quarter").await?;
+    let prefix = device.sync_store.share_prefix(cache_path()).await?;
+    let (_, content_gzip_bytes) = base_sizes(&store, &prefix, &head).await?;
+    let identity = SyncPeer::identity(&device.sync_store.endpoint()).await?;
+    let entries = journal_events_since(&device.sync_store.endpoint(), &head).await?;
+    let update_gzip_bytes = planned_segment_gzip_bytes(&identity, &head, &entries)?;
+    ensure!(
+        update_gzip_bytes.saturating_mul(4) <= content_gzip_bytes,
+        "the fixture update does not stay within a quarter of the base content: update {update_gzip_bytes}, content {content_gzip_bytes}"
+    );
+    let next = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the update published no head")?;
+    ensure!(
+        next.bases.len() == 1,
+        "the push cut a base for an update within a quarter of the candidate base content"
+    );
+    let (recorded, has_candidates) = recorded_manifest_size_and_flag(&device, &base_id).await?;
+    ensure!(
+        recorded == Some(cut_content_gzip_bytes),
+        "the candidate base did not record its measured content total: {recorded:?}, cut {cut_content_gzip_bytes:?}"
+    );
+    ensure!(
+        has_candidates == Some(true),
+        "the candidate base did not record its candidate flag: {has_candidates:?}"
+    );
+    Ok(())
+}
+
 /// A base cut takes the chunk names of the bases it keeps from what the device recorded only once
 /// the store has confirmed each manifest. When one is gone, or no longer matches its base id, the
 /// pass stops before it writes anything of the new base.
@@ -4754,7 +5293,7 @@ async fn push_pass_learns_the_manifests_a_state_from_an_earlier_build_does_not_r
                 identity.replica,
                 namespace,
                 cache_path(),
-                chrono::Utc::now().timestamp_millis(),
+                Utc::now().timestamp_millis(),
             )
             .await?;
             let mut encoded = serde_json::to_value(&state)?;
@@ -4827,7 +5366,7 @@ async fn garbage_collection_starts_the_wait_again_for_an_object_that_changed() -
             .await?;
         // The run that first saw them is more than 24 hours ago, and a second run saw them too.
         let identity = device.sync_store.identity().await?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = Utc::now().timestamp_millis();
         let mut state = load_or_create_state(
             &device.db,
             identity.replica,
@@ -4868,7 +5407,7 @@ async fn garbage_collection_starts_the_wait_again_for_an_object_that_changed() -
             .await
             .map_err(|error| anyhow::anyhow!("read {replaced}: {error:?}"))?
             .tag;
-        let run_ms = chrono::Utc::now().timestamp_millis();
+        let run_ms = Utc::now().timestamp_millis();
         device
             .sync_store
             .push_share(store.clone(), namespace, cache_path(), capabilities)
@@ -4886,7 +5425,7 @@ async fn garbage_collection_starts_the_wait_again_for_an_object_that_changed() -
             identity.replica,
             namespace,
             cache_path(),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         let observed = state
@@ -4951,5 +5490,129 @@ async fn garbage_collection_stops_on_a_base_manifest_that_changed_or_disappeared
             );
         }
     }
+    Ok(())
+}
+
+/// The keeper does not rebuild a base that holds no candidate chunks just because a tail exists:
+/// replacing it on the first tail rebuilt the base for every acknowledgement. The tail stays a
+/// segment, the head keeps the single base, and a device joining afterwards reads the playlist
+/// through it.
+#[tokio::test]
+async fn pull_joins_a_share_whose_contentless_base_keeps_its_tail() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let capabilities = memory_store_capabilities(true);
+    // The keeper cuts a base for the empty library, and the first edit stays a segment.
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+    add_playlist(&device, 9300, "first content").await?;
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first edit published no head")?;
+    ensure!(
+        head.bases.len() == 1 && head.segments.len() == 1,
+        "the first edit of the empty base did not stay incremental: {:?}",
+        (head.bases.len(), head.segments.len())
+    );
+    let tail_head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await
+        .map_err(|error| anyhow::anyhow!("the pass with a tail failed: {error:?}"))?;
+    let head = tail_head.unwrap_or_else(|| head.clone());
+    ensure!(
+        head.bases.len() == 1 && head.segments.len() == 1,
+        "the keeper rebuilt the contentless base for its first tail: {:?}",
+        (head.bases.len(), head.segments.len())
+    );
+
+    let joining = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    joining
+        .sync_store
+        .pull_share(store.clone(), namespace, cache_path(), capabilities)
+        .await
+        .context("joining the share failed")?;
+    let playlist = joining
+        .sync_store
+        .get(&ObjectKey {
+            collection: Collection::Playlists,
+            id: Uuid::from_u128(9300),
+        })
+        .await?
+        .context("the joined device is missing the playlist")?;
+    ensure!(
+        playlist.value == support::playlist("first content"),
+        "the joined device read a different playlist: {:?}",
+        playlist.value
+    );
+    Ok(())
+}
+
+/// Regression test for the rule: an empty base only cuts when the tail carries catalog
+/// content. Share starts empty (base manifest only), then a library is added. The tail
+/// carries candidates, so the keeper cuts a new base containing the library. A joining
+/// device then reads the library from that new base rather than replaying segments.
+#[tokio::test]
+async fn pull_joins_with_empty_base_then_adds_library_through_new_base() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let store = Arc::new(MemoryObjectStore::default());
+    let device = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    let capabilities = memory_store_capabilities(true);
+
+    // First push: empty library, cuts a base with manifest only (no candidates)
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the first push pass published no head")?;
+    ensure!(head.bases.len() == 1, "the first push did not cut a base");
+
+    // Add 50 playlists to ensure the tail is large enough to exceed manifest/4
+    for i in 0..50 {
+        add_playlist(&device, 8888 + i, &format!("added library {}", i)).await?;
+    }
+
+    // Second push: tail has candidates, should cut a new base containing the library
+    let head = device
+        .sync_store
+        .push_share(store.clone(), namespace, cache_path(), capabilities)
+        .await?
+        .context("the push with library published no head")?;
+    ensure!(
+        head.bases.len() == 2,
+        "expected 2 bases after adding library (original empty + new with content), got {}",
+        head.bases.len()
+    );
+
+    // A joining device should read the playlist from the new base
+    let joining = SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+    joining
+        .sync_store
+        .pull_share(store.clone(), namespace, cache_path(), capabilities)
+        .await
+        .context("joining the share failed")?;
+
+    let playlist = joining
+        .sync_store
+        .get(&ObjectKey {
+            collection: Collection::Playlists,
+            id: Uuid::from_u128(8888),
+        })
+        .await?
+        .context("the joined device is missing the playlist")?;
+
+    ensure!(
+        playlist.value == support::playlist("added library 0"),
+        "the joined device read a different playlist: {:?}",
+        playlist.value
+    );
+
     Ok(())
 }

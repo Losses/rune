@@ -1,20 +1,39 @@
 //! Verified, bounded transfer of audio blobs.
 use crate::sync::model::BlobRef;
 use anyhow::{Context, Result, ensure};
+use blake3::Hasher;
 use fsio::{FsIo, OpenMode};
-use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ExprTrait,
+    sea_query::{Expr, Query},
+};
+use std::collections;
 use std::collections::HashSet;
 use std::path::Component;
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+use tokio::task;
 use uuid::Uuid;
 
+use crate::actions::resolved_metadata::queries::verified_audio;
 /// Maximum accepted audio object size (8 GiB).
 pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Reserved application-managed content; ordinary library scans do not author it.
 pub const MANAGED_AUDIO_DIRECTORY: &str = "Rune Sync";
+
+pub(crate) fn canonical_download_path(
+    fsio: &FsIo,
+    path: &Path,
+) -> Result<PathBuf, fsio::FileIoError> {
+    // A short Windows root and its long child must use the same path prefix.
+    #[cfg(windows)]
+    if fsio.storage() == fsio::StorageLocation::Local {
+        return std::fs::canonicalize(path).map_err(fsio::FileIoError::Io);
+    }
+    fsio.canonicalize_path(path)
+}
 
 pub fn is_managed_directory(directory: &str) -> bool {
     directory == MANAGED_AUDIO_DIRECTORY
@@ -50,7 +69,7 @@ pub fn validate_extension(extension: &str) -> Result<()> {
 /// Compute a full digest without loading the file into memory.
 pub fn hash_file(fsio: &FsIo, path: &Path) -> Result<BlobRef> {
     let mut input = fsio.open(path, OpenMode::Read)?;
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = Hasher::new();
     let mut size = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -80,10 +99,8 @@ pub fn blob_path(fsio: &FsIo, root: &Path, digest: &str, extension: &str) -> Res
     fsio.create_dir_all(&dir)?;
     #[cfg(not(target_os = "android"))]
     {
-        let canonical_root = fsio
-            .canonicalize_path(root)
-            .context("invalid library root")?;
-        let canonical_dir = fsio.canonicalize_path(&dir)?;
+        let canonical_root = canonical_download_path(fsio, root).context("invalid library root")?;
+        let canonical_dir = canonical_download_path(fsio, &dir)?;
         ensure!(
             canonical_dir.starts_with(&canonical_root),
             "download directory escapes library root"
@@ -110,8 +127,8 @@ pub fn blob_path_for_track(
     fsio.create_dir_all(&directory)?;
     #[cfg(not(target_os = "android"))]
     {
-        let parent = fsio.canonicalize_path(base.parent().unwrap())?;
-        let canonical = fsio.canonicalize_path(&directory)?;
+        let parent = canonical_download_path(fsio, base.parent().unwrap())?;
+        let canonical = canonical_download_path(fsio, &directory)?;
         ensure!(
             canonical.starts_with(parent),
             "track directory escapes library root"
@@ -124,10 +141,13 @@ pub fn blob_path_for_track(
 
 use super::access::materialized_path;
 use crate::{
+    actions::resolved_metadata,
     entities::{media_files, sync_download_jobs},
     sync::SeaOrmSyncStore,
 };
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+};
 
 pub async fn catalog_track(
     db: &DatabaseConnection,
@@ -159,7 +179,7 @@ pub async fn catalog_track(
 pub async fn remote_content_ids(
     db: &DatabaseConnection,
     ids: &[i32],
-) -> Result<std::collections::HashSet<i32>> {
+) -> Result<collections::HashSet<i32>> {
     let mut found = HashSet::new();
     for chunk in ids.chunks(512) {
         let rows = media_files::Entity::find()
@@ -254,20 +274,41 @@ pub async fn attach_download(
     path: &Path,
 ) -> Result<()> {
     #[cfg(not(target_os = "android"))]
-    let (canonical_root, canonical) =
-        (fsio.canonicalize_path(root)?, fsio.canonicalize_path(path)?);
+    let (canonical_root, canonical) = (
+        canonical_download_path(fsio, root)?,
+        canonical_download_path(fsio, path)?,
+    );
     #[cfg(not(target_os = "android"))]
     let relative = canonical
         .strip_prefix(&canonical_root)
         .context("download escapes library root")?;
     #[cfg(target_os = "android")]
     let relative = path.strip_prefix(root)?;
-    let hash_fsio = fsio.clone();
-    let hash_path = path.to_owned();
-    let actual = tokio::task::spawn_blocking(move || hash_file(&hash_fsio, &hash_path))
-        .await
-        .context("download verification task failed")??;
-    ensure!(&actual == blob, "download digest or size mismatch");
+    let expected = blob.clone();
+    let reader = fsio.clone();
+    let download = path.to_owned();
+    let cache = root.join(MANAGED_AUDIO_DIRECTORY);
+    let resolved = task::spawn_blocking(move || -> Result<_> {
+        ensure!(
+            hash_file(&reader, &download)? == expected,
+            "download digest or size mismatch"
+        );
+        let metadata = reader
+            .canonicalize(&download)
+            .map_err(anyhow::Error::from)
+            .and_then(|node| metadata::resolve::read_managed_audio(&reader, &node, &cache));
+        match metadata {
+            Ok(metadata) if metadata.audio.sample_rate.is_some() => Ok(Some(metadata)),
+            Ok(_) => Ok(None),
+            Err(error) if fsio::is_document_provider_error(&error) => Err(error),
+            Err(error) => {
+                log::warn!("Cannot read metadata for downloaded track {track_id}: {error:#}");
+                Ok(None)
+            }
+        }
+    })
+    .await
+    .context("download verification task failed")??;
     ensure!(
         relative
             .components()
@@ -302,32 +343,96 @@ pub async fn attach_download(
         .filter(sync_download_jobs::Column::Digest.eq(&blob.digest))
         .one(&tx)
         .await?;
-    let Some(job) = job else {
+    if let Some(job) = &job {
         ensure!(
-            row.local_available && row.directory == directory && row.file_name == name,
+            job.directory == directory
+                && job.file_name == name
+                && job.size == i64::try_from(blob.size)?,
+            "download job mismatch"
+        );
+        media_files::Entity::update_many()
+            .col_expr(media_files::Column::Directory, Expr::value(directory))
+            .col_expr(media_files::Column::FileName, Expr::value(name))
+            .col_expr(media_files::Column::LocalAvailable, Expr::value(true))
+            .filter(media_files::Column::Id.eq(row.id))
+            .exec(&tx)
+            .await?;
+    } else {
+        ensure!(
+            row.local_available
+                && Path::new(&row.directory) == Path::new(&directory)
+                && row.file_name == name,
             "missing download job"
         );
-        tx.commit().await?;
-        return Ok(());
-    };
-    ensure!(
-        job.directory == directory
-            && job.file_name == name
-            && job.size == i64::try_from(blob.size)?,
-        "download job mismatch"
-    );
-    media_files::Entity::update_many()
-        .col_expr(media_files::Column::Directory, Expr::value(directory))
-        .col_expr(media_files::Column::FileName, Expr::value(name))
-        .col_expr(media_files::Column::LocalAvailable, Expr::value(true))
-        .filter(media_files::Column::Id.eq(row.id))
-        .exec(&tx)
-        .await?;
-    sync_download_jobs::Entity::delete_by_id(job.id)
-        .exec(&tx)
-        .await?;
+    }
+
+    // A verified download keeps the catalog track's identity and uses the scanner's index writer.
+    if let Some(resolved) = resolved {
+        resolved_metadata::store_download(&tx, &row, &resolved).await?;
+    }
+    if let Some(job) = job {
+        sync_download_jobs::Entity::delete_by_id(job.id)
+            .exec(&tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
+}
+
+/// Backfill an already attached cache file when its current bytes have no rich index.
+pub(in crate::actions) async fn index_cached_download(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+    fsio: &FsIo,
+    description: &metadata::describe::FileDescription,
+) -> Result<()> {
+    let Some(root) = description.lib_path.as_deref() else {
+        return Ok(());
+    };
+    // Download records use filesystem separators, while scan descriptions use slashes.
+    let native_directory = description
+        .rel_path
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or_default();
+    use crate::entities::music_metadata::audio as indexed;
+    use media_files::Column as C;
+    let existing = Query::select()
+        .column(indexed::Column::FileId)
+        .from(verified_audio())
+        .and_where(
+            Expr::col(indexed::Column::FileId.as_column_ref()).eq(Expr::col(C::Id.as_column_ref())),
+        )
+        .to_owned();
+    let row = media_files::Entity::find()
+        .select_only()
+        .columns([C::SourceUuid, C::ContentHash, C::ContentSize])
+        .filter(C::Directory.is_in([native_directory, description.directory.as_str()]))
+        .filter(C::FileName.eq(&description.file_name))
+        .filter(C::LocalAvailable.eq(true))
+        .filter(C::ContentHash.is_not_null())
+        .filter(C::ContentSize.is_not_null())
+        .filter(Expr::not_exists(existing))
+        .into_tuple::<(String, String, i64)>()
+        .one(db)
+        .await?;
+    let Some((track, digest, size)) = row else {
+        return Ok(());
+    };
+    let blob = BlobRef {
+        digest,
+        size: u64::try_from(size)?,
+    };
+    attach_download(
+        db,
+        store,
+        fsio,
+        root,
+        track.parse()?,
+        &blob,
+        &description.raw_node.path,
+    )
+    .await
 }
 
 #[cfg(test)]

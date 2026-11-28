@@ -7,6 +7,9 @@ use rustls::{ClientConfig, RootCertStore};
 use sync::share::{ConditionalGet, ObjectStore, ObjectTag, ObjectValue, ProbeObject, StoreError};
 
 use crate::OpenDalConfig;
+use reqwest::Client;
+use sync::protocol;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ObjectStoreCapabilities {
@@ -30,7 +33,7 @@ impl fmt::Debug for OpenDalObjectStore {
 impl OpenDalObjectStore {
     /// Construct a share store rooted below `<backend-root>/.rune/sync/`.
     pub fn new(config: OpenDalConfig) -> Result<Self, StoreError> {
-        let http_client = reqwest::Client::builder()
+        let http_client = Client::builder()
             .tls_backend_preconfigured(
                 ClientConfig::builder()
                     .with_root_certificates(RootCertStore {
@@ -91,8 +94,7 @@ impl OpenDalObjectStore {
     /// The scratch objects are named by [`ProbeObject`], so share listings pass over them.
     pub async fn probe(&self, own_prefix: &str) -> Result<ObjectStoreCapabilities, StoreError> {
         let prefix = validate_device_prefix(own_prefix)?;
-        let scratch_key =
-            |object: ProbeObject| format!("{prefix}{}", object.name(uuid::Uuid::new_v4()));
+        let scratch_key = |object: ProbeObject| format!("{prefix}{}", object.name(Uuid::new_v4()));
         let name = scratch_key(ProbeObject::Roundtrip);
         let bytes = b"rune object-store probe";
         let mut caps = ObjectStoreCapabilities::default();
@@ -162,7 +164,7 @@ impl OpenDalObjectStore {
                     self.get_if_none_match(&get_key, &original.tag).await,
                     Ok(ConditionalGet::NotModified)
                 );
-                let other_tag = ObjectTag::new(format!("\"{}\"", uuid::Uuid::new_v4()));
+                let other_tag = ObjectTag::new(format!("\"{}\"", Uuid::new_v4()));
                 let changed = matches!(
                     self.get_if_none_match(&get_key, &other_tag).await,
                     Ok(ConditionalGet::Modified(value)) if value.bytes == bytes
@@ -215,6 +217,36 @@ fn etag(metadata: &opendal::Metadata, _bytes: &[u8]) -> Result<ObjectTag, StoreE
         .etag()
         .map(|value| ObjectTag::new(value.to_owned()))
         .ok_or_else(|| StoreError::Permanent("OpenDAL response omitted ETag".into()))
+}
+
+impl OpenDalObjectStore {
+    /// The object's tag after a write. Servers such as Apache httpd with mod_dav send no ETag
+    /// with the PUT response, though they report one for GET and PROPFIND, so the tag is then
+    /// read back with STAT. The read-back is not atomic with the write — another device writing
+    /// in between would put its own tag here — but servers of this kind do not answer the
+    /// conditional writes that depend on the tag's exactness either, so the probe reports them
+    /// as unconditional-write shares rather than rejecting them outright.
+    async fn write_tag(
+        &self,
+        key: &str,
+        metadata: opendal::Metadata,
+        bytes: &[u8],
+    ) -> Result<ObjectTag, StoreError> {
+        if let Some(tag) = metadata.etag() {
+            return Ok(ObjectTag::new(tag.to_owned()));
+        }
+        let stat = self
+            .operator
+            .stat(key)
+            .await
+            .map_err(|error| operation_error("STAT after write", key, error))?;
+        etag(&stat, bytes).map_err(|error| match error {
+            StoreError::Permanent(message) => StoreError::Permanent(format!(
+                "write {key}: server omits ETag from both write and stat responses: {message}"
+            )),
+            other => other,
+        })
+    }
 }
 
 fn map_error(error: opendal::Error) -> StoreError {
@@ -287,7 +319,7 @@ fn map_http_status(status: u16, detail: &str, temporary: bool) -> StoreError {
 }
 
 impl ObjectStore for OpenDalObjectStore {
-    fn get<'a>(&'a self, key: &'a str) -> sync::protocol::BoxFuture<'a, ObjectValue, StoreError> {
+    fn get<'a>(&'a self, key: &'a str) -> protocol::BoxFuture<'a, ObjectValue, StoreError> {
         Box::pin(async move {
             let key = object_key(key)?;
             let reader = self
@@ -312,7 +344,7 @@ impl ObjectStore for OpenDalObjectStore {
         &'a self,
         key: &'a str,
         tag: &'a ObjectTag,
-    ) -> sync::protocol::BoxFuture<'a, ConditionalGet, StoreError> {
+    ) -> protocol::BoxFuture<'a, ConditionalGet, StoreError> {
         Box::pin(async move {
             let key = object_key(key)?;
             let reader = match self
@@ -348,14 +380,13 @@ impl ObjectStore for OpenDalObjectStore {
         &'a self,
         key: &'a str,
         bytes: &'a [u8],
-    ) -> sync::protocol::BoxFuture<'a, ObjectTag, StoreError> {
+    ) -> protocol::BoxFuture<'a, ObjectTag, StoreError> {
         Box::pin(async move {
             let key = object_key(key)?;
-            self.operator
-                .write(&key, bytes.to_vec())
-                .await
-                .map_err(map_error)
-                .and_then(|metadata| etag(&metadata, bytes))
+            match self.operator.write(&key, bytes.to_vec()).await {
+                Ok(metadata) => self.write_tag(&key, metadata, bytes).await,
+                Err(error) => Err(map_error(error)),
+            }
         })
     }
 
@@ -363,15 +394,18 @@ impl ObjectStore for OpenDalObjectStore {
         &'a self,
         key: &'a str,
         bytes: &'a [u8],
-    ) -> sync::protocol::BoxFuture<'a, ObjectTag, StoreError> {
+    ) -> protocol::BoxFuture<'a, ObjectTag, StoreError> {
         Box::pin(async move {
             let key = object_key(key)?;
-            self.operator
+            match self
+                .operator
                 .write_with(&key, bytes.to_vec())
                 .if_not_exists(true)
                 .await
-                .map_err(map_error)
-                .and_then(|metadata| etag(&metadata, bytes))
+            {
+                Ok(metadata) => self.write_tag(&key, metadata, bytes).await,
+                Err(error) => Err(map_error(error)),
+            }
         })
     }
 
@@ -380,19 +414,22 @@ impl ObjectStore for OpenDalObjectStore {
         key: &'a str,
         tag: &'a ObjectTag,
         bytes: &'a [u8],
-    ) -> sync::protocol::BoxFuture<'a, ObjectTag, StoreError> {
+    ) -> protocol::BoxFuture<'a, ObjectTag, StoreError> {
         Box::pin(async move {
             let key = object_key(key)?;
-            self.operator
+            match self
+                .operator
                 .write_with(&key, bytes.to_vec())
                 .if_match(tag.as_str())
                 .await
-                .map_err(map_error)
-                .and_then(|metadata| etag(&metadata, bytes))
+            {
+                Ok(metadata) => self.write_tag(&key, metadata, bytes).await,
+                Err(error) => Err(map_error(error)),
+            }
         })
     }
 
-    fn delete<'a>(&'a self, key: &'a str) -> sync::protocol::BoxFuture<'a, (), StoreError> {
+    fn delete<'a>(&'a self, key: &'a str) -> protocol::BoxFuture<'a, (), StoreError> {
         Box::pin(async move {
             let key = object_key(key)?;
             match self.operator.delete(&key).await {
@@ -408,7 +445,7 @@ impl ObjectStore for OpenDalObjectStore {
     fn list_prefix<'a>(
         &'a self,
         prefix: &'a str,
-    ) -> sync::protocol::BoxFuture<'a, Vec<String>, StoreError> {
+    ) -> protocol::BoxFuture<'a, Vec<String>, StoreError> {
         Box::pin(async move {
             let prefix = if prefix.is_empty() {
                 String::new()

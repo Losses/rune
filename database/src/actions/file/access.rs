@@ -1,13 +1,14 @@
 //! Read-only local access state for catalog files.
 use crate::entities::{media_files, sync_download_jobs};
 use anyhow::{Result, ensure};
-use fsio::FsIo;
+use fsio::{FileIoError, FsIo, is_document_provider_error, is_document_root_unavailable};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use std::path::Component;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
+use tokio::task;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioAvailability {
@@ -47,21 +48,33 @@ fn row_path(fsio: &FsIo, root: &Path, row: &media_files::Model) -> Result<Option
     );
     #[cfg(not(target_os = "android"))]
     let managed = relative.starts_with(super::content::MANAGED_AUDIO_DIRECTORY);
-    let path = root.join(relative);
+    let path = fsio
+        .library_path_prefix(root)
+        .unwrap_or(Path::new(""))
+        .join(relative);
     #[cfg(not(target_os = "android"))]
     {
-        let Ok(canonical) = fsio.canonicalize_path(&path) else {
+        let canonical = if managed {
+            super::content::canonical_download_path(fsio, &path)
+        } else {
+            fsio.canonicalize_path(&path)
+        };
+        let Ok(canonical) = canonical else {
             return Ok(None);
         };
         ensure!(
-            !managed || canonical.starts_with(fsio.canonicalize_path(root)?),
+            !managed || canonical.starts_with(super::content::canonical_download_path(fsio, root)?),
             "local path escapes library root"
         );
     }
-    if !fsio.exists(&path)? || !fsio.canonicalize(&path)?.is_file {
+    if !fsio.exists(&path)? {
         return Ok(None);
     }
-    Ok(Some(path))
+    match fsio.canonicalize(&path) {
+        Ok(node) => Ok(node.is_file.then_some(path)),
+        Err(FileIoError::PathNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub async fn materialized_path<C: ConnectionTrait>(
@@ -75,7 +88,7 @@ pub async fn materialized_path<C: ConnectionTrait>(
     };
     let fsio = fsio.clone();
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || row_path(&fsio, &root, &row)).await?
+    task::spawn_blocking(move || row_path(&fsio, &root, &row)).await?
 }
 
 pub async fn audio_availability<C: ConnectionTrait>(
@@ -98,10 +111,25 @@ pub async fn audio_availability<C: ConnectionTrait>(
         .collect();
     let fsio = fsio.clone();
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    task::spawn_blocking(move || {
+        let mut root_unavailable = false;
         rows.into_iter()
             .map(|row| {
-                let state = if row_path(&fsio, &root, &row)?.is_some() {
+                // A provider can lose its grant while the catalog is open.
+                // Keep the row visible with its remaining sources of audio.
+                let has_local_audio = if root_unavailable {
+                    false
+                } else {
+                    match row_path(&fsio, &root, &row) {
+                        Ok(path) => path.is_some(),
+                        Err(error) if is_document_provider_error(&error) => {
+                            root_unavailable = is_document_root_unavailable(&error);
+                            false
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                let state = if has_local_audio {
                     AudioAvailability::Local
                 } else if pending.contains(&row.source_uuid) {
                     AudioAvailability::ImportPending

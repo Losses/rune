@@ -1,5 +1,6 @@
 use super::*;
-use crate::library_pool::{LibraryHandle, LibraryResources};
+use crate::handlers::sync::update_sync_settings;
+use crate::library_pool::{LibraryHandle, LibraryPool, LibraryResources};
 use crate::messages::{
     OpenDalLibraryService, OpenDalShareDataDetection, RegisterOpenDalLibraryRequest,
     ShareDataChoice,
@@ -7,22 +8,34 @@ use crate::messages::{
 use crate::node::NodeContext;
 use crate::server::utils::device::RunMode;
 use crate::test_wait::{TEST_DEADLINE, wait_until};
+use crate::utils::nid::get_or_create_node_id;
 use crate::utils::{
     Broadcaster, RinfRustSignal, detect_opendal_share_data, register_opendal_library_on_node,
 };
-use database::connection::RecommendationDbConnection;
+use chrono::Utc;
+use database::connection::{MainDbConnection, RecommendationDbConnection, check_storage_mode};
 use database::credentials::{Credential, CredentialRef, CredentialStore, Secret};
-use database::library_registry::{CatalogPlacement, FsAdapter, LibraryRecordId, ProtocolAdapter};
+use database::library_registry::{
+    CatalogPlacement, FsAdapter, LibraryRecordId, ProtocolAdapter, resolve_library,
+};
 use database::sync::LibrarySyncStore;
 use database::sync::model::{Collection, ObjectKey, RuneModel};
 use database::sync::share::{BaseCutRequest, ShareWriter, cut_base};
 use database::sync::share::{load_or_create_state, save_state};
+use fsio::FsIo;
 use fsio::test_fixtures::{S3Fixture, WebDavFixture};
 use fsio::{OpenDalConfig, OpenDalObjectStore};
 use futures::future::try_join_all;
+use rcgen::CertificateParams;
+use rcgen::KeyPair;
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fs;
+use std::path as std_path;
 use std::path::PathBuf;
+use std::sync as std_sync;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -35,8 +48,11 @@ use sync::share::{
     RETIREMENT_MS, StoreError, StoreOperation, base_key, decode_head, encode_library, library_key,
 };
 use tokio::sync::{Barrier, Notify};
+use tokio::task;
+use tokio::time as tokio_time;
 use tokio::time::Instant;
 use uuid::Uuid;
+use visualizer::Visualizer;
 
 #[path = "share_worker_tests/support.rs"]
 mod support;
@@ -128,7 +144,6 @@ fn test_record(library_id: Uuid) -> LibraryRecord {
             credential: CredentialRef(Uuid::new_v4()),
         }],
         catalog: CatalogPlacement::InShare(library_id),
-        background_sync: true,
     }
 }
 
@@ -149,7 +164,7 @@ async fn sync_pass(
     library_id: Uuid,
     session: &ShareStoreSession,
 ) -> Result<(), ShareSyncFailure> {
-    let cache = std::env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
+    let cache = env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
     share_sync_pass(
         library,
         library_id,
@@ -167,7 +182,7 @@ async fn detailed_sync_pass(
     library_id: Uuid,
     session: &ShareStoreSession,
 ) -> Result<()> {
-    let cache = std::env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
+    let cache = env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
     library
         .pull_share(
             session.store.clone(),
@@ -187,6 +202,12 @@ async fn detailed_sync_pass(
         .await
         .map_err(|error| anyhow::anyhow!("push: {error:?}"))?;
     Ok(())
+}
+
+/// A playlist name whose compressed bytes keep a base well above a small update's quarter, so a
+/// worker test that needs a segment keeps publishing one under the base-fraction rule.
+fn large_playlist_name() -> String {
+    (0..400).map(|_| Uuid::new_v4().to_string()).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,8 +346,9 @@ async fn hubs_on_share(namespace: Uuid, count: usize) -> Vec<support::SqlLibrary
 
 #[derive(Default)]
 struct QuietBroadcaster {
-    messages: std::sync::Mutex<Vec<String>>,
-    share_statuses: std::sync::Mutex<Vec<Option<ShareSyncFailure>>>,
+    messages: std_sync::Mutex<Vec<String>>,
+    share_statuses: std_sync::Mutex<Vec<Option<ShareSyncFailure>>>,
+    share_statuses_by_library: std_sync::Mutex<Vec<(String, Option<ShareSyncFailure>)>>,
     successful_share_passes: AtomicUsize,
     successful_share_pass: Notify,
 }
@@ -338,6 +360,10 @@ impl Broadcaster for QuietBroadcaster {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .push(status.share_failure);
+            self.share_statuses_by_library
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((status.library_id.clone(), status.share_failure));
             if status.share_failure.is_none() {
                 self.successful_share_passes.fetch_add(1, Ordering::SeqCst);
                 self.successful_share_pass.notify_waiters();
@@ -370,7 +396,7 @@ struct WorkerHub {
     broadcaster: Arc<QuietBroadcaster>,
     handle: Option<LibraryHandle>,
     cancel: CancellationToken,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<task::JoinHandle<()>>,
     factory: Arc<dyn ShareStoreFactory>,
     timers: ShareWorkerTimers,
 }
@@ -431,16 +457,22 @@ impl WorkerHub {
     }
 }
 
+/// Stops the worker a node starts for itself, so that the share worker a test runs is the only
+/// one: a share worker holds the node's share sync requests for as long as it runs, and the
+/// node's own worker would also work and report on the test's libraries.
+async fn stop_own_worker(node: &NodeContext) -> Result<()> {
+    node.manager()?.stop_worker().await
+}
+
 /// A node generates an RSA device certificate on first start, which takes seconds in a
 /// debug build, and the share worker never uses it. Starting from an elliptic-curve
 /// identity written beforehand, made in milliseconds, avoids that wait.
-fn write_quick_identity(directory: &std::path::Path) -> Result<()> {
-    let key = rcgen::KeyPair::generate()?;
-    let certificate =
-        rcgen::CertificateParams::new(vec!["share-test".to_owned()])?.self_signed(&key)?;
-    std::fs::write(directory.join("cid"), "R-share-test")?;
-    std::fs::write(directory.join("certificate.pem"), certificate.pem())?;
-    std::fs::write(directory.join("private_key.pem"), key.serialize_pem())?;
+fn write_quick_identity(directory: &std_path::Path) -> Result<()> {
+    let key = KeyPair::generate()?;
+    let certificate = CertificateParams::new(vec!["share-test".to_owned()])?.self_signed(&key)?;
+    fs::write(directory.join("cid"), "R-share-test")?;
+    fs::write(directory.join("certificate.pem"), certificate.pem())?;
+    fs::write(directory.join("private_key.pem"), key.serialize_pem())?;
     Ok(())
 }
 
@@ -454,7 +486,7 @@ async fn register_worker_library(
         .context("share test record has no library id")?;
     let path = directory.path().to_string_lossy().into_owned();
     write_quick_identity(directory.path())?;
-    crate::test_node::disable_sync_listener(directory.path())?;
+    crate::test_node::disable_media_server(directory.path())?;
     let broadcaster = Arc::new(QuietBroadcaster::default());
     let node = NodeContext::new(
         &path,
@@ -462,10 +494,12 @@ async fn register_worker_library(
         broadcaster.clone(),
         false,
         RunMode::App,
-        Arc::new(::visualizer::Visualizer::new()),
+        Arc::new(Visualizer::new()),
     )
     .await?;
-    std::fs::write(
+    // Stopped while it has no library to work on, so nothing of it is cut off half way.
+    stop_own_worker(&node).await?;
+    fs::write(
         directory.path().join("libraries.json"),
         serde_json::to_vec(&json!({
             "version": 3,
@@ -479,7 +513,7 @@ async fn register_worker_library(
         main_db: Arc::new(library.db.clone()),
         library_sync: library.sync_store.clone(),
         recommend_db: Arc::new(RecommendationDbConnection::new()),
-        fsio: Arc::new(fsio::FsIo::new()),
+        fsio: Arc::new(FsIo::new()),
         media_root: library.root.path().to_string_lossy().into_owned(),
         descriptor: record,
     };
@@ -513,19 +547,23 @@ async fn worker_hub_on_share(
     Ok(hub)
 }
 
-async fn worker_hub_on_share_prepared(
-    namespace: Uuid,
-    session: ShareStoreSession,
-    library: support::SqlLibrary,
-) -> Result<WorkerHub> {
-    let timers = ShareWorkerTimers {
+fn fast_share_timers() -> ShareWorkerTimers {
+    ShareWorkerTimers {
         tick: Duration::from_millis(25),
         foreground_pull: Duration::from_millis(50),
         background_pull: Duration::from_millis(50),
         push_debounce: Duration::from_millis(10),
         statistics_push: Duration::from_millis(50),
         idle_push: Duration::from_millis(100),
-    };
+    }
+}
+
+async fn worker_hub_on_share_prepared(
+    namespace: Uuid,
+    session: ShareStoreSession,
+    library: support::SqlLibrary,
+) -> Result<WorkerHub> {
+    let timers = fast_share_timers();
     let factory: Arc<dyn ShareStoreFactory> = Arc::new(FixedShareFactory { session });
     let directory = tempfile::tempdir()?;
     let (node, broadcaster, handle) =
@@ -546,7 +584,7 @@ async fn worker_hub_on_share_prepared(
 }
 
 #[tokio::test]
-async fn share_worker_fixtures_do_not_open_paired_sync_listeners() -> Result<()> {
+async fn share_worker_fixtures_do_not_start_the_media_server() -> Result<()> {
     let session = memory_session(&Arc::new(MemoryObjectStore::default())).await;
     let hubs =
         worker_hubs_on_share_sessions(Uuid::new_v4(), vec![session.clone(), session]).await?;
@@ -554,7 +592,7 @@ async fn share_worker_fixtures_do_not_open_paired_sync_listeners() -> Result<()>
     for hub in &hubs {
         let manager = hub.node.manager()?;
         listeners.push((
-            hub.node.sync_settings.read().await.listen,
+            hub.node.sync_settings.read().await.media_server,
             manager.get_address().await,
         ));
     }
@@ -564,8 +602,175 @@ async fn share_worker_fixtures_do_not_open_paired_sync_listeners() -> Result<()>
     assert_eq!(
         listeners,
         [(false, None), (false, None)],
-        "share workers must not request or bind a paired sync listener"
+        "share workers must not request or start the media server"
     );
+    Ok(())
+}
+
+/// A node with an ordinary, background-synced local library whose pool closes it after a
+/// controlled idle timeout. The pool is created with the timeout before the node, which reuses
+/// it, and the library opens through its registry record like a backgrounded real library.
+struct IdlePatrolNode {
+    _directory: tempfile::TempDir,
+    node: Arc<NodeContext>,
+    // The node reuses this pool only while the strong reference lives, so the harness keeps it.
+    pool: Arc<LibraryPool>,
+    library_id: Uuid,
+    cancel: CancellationToken,
+    task: Option<task::JoinHandle<()>>,
+}
+
+impl IdlePatrolNode {
+    async fn new(idle_timeout: Duration) -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let root = directory
+            .path()
+            .join("media")
+            .to_string_lossy()
+            .into_owned();
+        let fsio = FsIo::new();
+        let mode = check_storage_mode(&fsio, &root)?;
+        let mut registry = LibraryRegistry::load(directory.path())?;
+        let record = resolve_library(&fsio, &mut registry, &root, "Idle test", mode).await?;
+        let library_id = record.catalog_library_id().context("local library id")?;
+        let path = directory.path().to_string_lossy().into_owned();
+        write_quick_identity(directory.path())?;
+        crate::test_node::disable_media_server(directory.path())?;
+        get_or_create_node_id(&path).await?;
+        let credentials = Arc::new(CredentialStore::open(directory.path()));
+        let node_id = node_id_file(directory.path())?;
+        let pool = LibraryPool::with_idle_timeout_and_credentials(
+            directory.path(),
+            directory.path(),
+            &node_id,
+            idle_timeout,
+            credentials,
+        )?;
+        let broadcaster = Arc::new(QuietBroadcaster::default());
+        let node = NodeContext::new(
+            &path,
+            &path,
+            broadcaster,
+            false,
+            RunMode::App,
+            Arc::new(Visualizer::new()),
+        )
+        .await?;
+        anyhow::ensure!(
+            Arc::ptr_eq(&pool, &node.library_pool),
+            "the node did not reuse the controlled-timeout pool"
+        );
+        Ok(Self {
+            _directory: directory,
+            node,
+            pool,
+            library_id,
+            cancel: CancellationToken::new(),
+            task: None,
+        })
+    }
+
+    fn start_worker(&mut self) {
+        let cancel = self.cancel.clone();
+        let node = Arc::downgrade(&self.node);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        self.task = Some(tokio::spawn(run_share_worker(
+            node,
+            notify,
+            cancel,
+            Arc::new(MemoryShareFactory {
+                store: Arc::new(MemoryObjectStore::default()),
+            }),
+            fast_share_timers(),
+        )));
+    }
+
+    /// The pool's connection to the library, acquired as background work so the probe itself
+    /// cannot refresh the idle clock. Reuses the open entry or reopens the library.
+    async fn probe_connection(&self) -> Result<Arc<MainDbConnection>> {
+        Ok(self
+            .pool
+            .acquire_background(self.library_id)
+            .await?
+            .main_db
+            .clone())
+    }
+
+    /// The connection changes identity when the pool closed the idle database and the next
+    /// access reopened it.
+    async fn wait_for_reopen_after(&self, connection: &Arc<MainDbConnection>) -> Result<()> {
+        wait_until("the idle library to close and reopen", || async {
+            let probe = self.probe_connection().await?;
+            Ok((!Arc::ptr_eq(&probe, connection)).then_some(()))
+        })
+        .await
+    }
+
+    async fn stop(mut self) -> Result<()> {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.await?;
+        }
+        self.node.shutdown().await?;
+        Ok(())
+    }
+}
+
+fn node_id_file(config_dir: &std_path::Path) -> Result<String> {
+    Ok(fs::read_to_string(config_dir.join("nid"))?
+        .trim()
+        .to_owned())
+}
+
+#[tokio::test]
+async fn share_patrol_of_an_unshared_library_allows_idle_closure() -> Result<()> {
+    let idle_timeout = Duration::from_millis(400);
+    let mut fixture = IdlePatrolNode::new(idle_timeout).await?;
+    let library_id = fixture.library_id;
+    fixture.start_worker();
+
+    // The patrol does not visit a library that is not stored in a shared folder, so this
+    // probe is what opens it.
+    let initial = fixture.probe_connection().await?;
+    initial
+        .execute_unprepared("CREATE TABLE share_idle_probe (value INTEGER NOT NULL)")
+        .await?;
+    initial
+        .execute_unprepared("INSERT INTO share_idle_probe (value) VALUES (42)")
+        .await?;
+
+    // Background visits continue, yet once external use stops the library still closes after
+    // the idle timeout, and the next access reopens it.
+    fixture.wait_for_reopen_after(&initial).await?;
+    let reopened = fixture.probe_connection().await?;
+    let result = reopened
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT value FROM share_idle_probe".to_owned(),
+        ))
+        .await?;
+    assert_eq!(
+        result
+            .context("persisted probe data")?
+            .try_get::<i64>("", "value")?,
+        42
+    );
+
+    // An active lease keeps the library open across several idle periods. Eviction is only
+    // time-driven, so this negative observation needs one bounded wait rather than a condition.
+    let lease = fixture.node.library_pool.acquire(library_id).await?;
+    let leased_connection = lease.main_db.clone();
+    tokio_time::sleep(idle_timeout * 5).await;
+    let probe = fixture.probe_connection().await?;
+    assert!(
+        Arc::ptr_eq(&probe, &leased_connection),
+        "the idle library closed while a lease was held"
+    );
+    drop(lease);
+    drop(probe);
+    fixture.wait_for_reopen_after(&leased_connection).await?;
+
+    fixture.stop().await?;
     Ok(())
 }
 
@@ -1028,17 +1233,18 @@ async fn share_worker_skips_redirected_catalog_before_opening_a_store() -> Resul
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_string_lossy().into_owned();
     let broadcaster = Arc::new(QuietBroadcaster::default());
-    crate::test_node::disable_sync_listener(directory.path())?;
+    crate::test_node::disable_media_server(directory.path())?;
     let node = NodeContext::new(
         &path,
         &path,
         broadcaster,
         false,
         RunMode::App,
-        Arc::new(::visualizer::Visualizer::new()),
+        Arc::new(Visualizer::new()),
     )
     .await?;
-    std::fs::write(
+    stop_own_worker(&node).await?;
+    fs::write(
         directory.path().join("libraries.json"),
         serde_json::to_vec(&json!({
             "version": 3,
@@ -1053,7 +1259,7 @@ async fn share_worker_skips_redirected_catalog_before_opening_a_store() -> Resul
             main_db: Arc::new(library.db.clone()),
             library_sync: library.sync_store.clone(),
             recommend_db: Arc::new(RecommendationDbConnection::new()),
-            fsio: Arc::new(fsio::FsIo::new()),
+            fsio: Arc::new(FsIo::new()),
             media_root: library.root.path().to_string_lossy().into_owned(),
             descriptor: record,
         };
@@ -1189,10 +1395,11 @@ async fn share_worker_syncs_webdav_and_s3_shares_through_the_opendal_factory() -
         let mut record = test_record(namespace);
         record.fs =
             vec![share_adapter(config.clone(), &CredentialStore::open(directory.path())).await?];
-        // The node starts its sync worker, whose share worker opens stores through
+        // The node's own sync worker runs here: its share worker opens stores through
         // `OpenDalShareStoreFactory`, as in the app.
         let (node, broadcaster, handle) =
             register_worker_library(&directory, record, &library).await?;
+        node.manager()?.start_worker().await?;
         let first_status = wait_until("the share worker's first pass", || async {
             Ok(broadcaster
                 .share_statuses
@@ -1400,7 +1607,7 @@ async fn sh15_crash_after_segment_put_recovers_without_a_gap_or_duplicate() -> R
             id: Uuid::new_v4(),
         };
         seed.sync_store
-            .write_local(seed_key.clone(), support::playlist("crash recovery seed"))
+            .write_local(seed_key.clone(), support::playlist(&large_playlist_name()))
             .await?;
         let push_started = Instant::now();
         detailed_sync_pass(&seed.sync_store, namespace, &session).await?;
@@ -1441,7 +1648,7 @@ async fn sh15_crash_after_segment_put_recovers_without_a_gap_or_duplicate() -> R
         );
         let local_push = crash_started.elapsed();
         let crash_wait_started = Instant::now();
-        if tokio::time::timeout(TEST_DEADLINE, crash_store.wait_for_head_failure())
+        if tokio_time::timeout(TEST_DEADLINE, crash_store.wait_for_head_failure())
             .await
             .is_err()
         {
@@ -1587,7 +1794,7 @@ async fn sh15_new_device_catches_up_from_a_shared_base_on_webdav_and_s3() -> Res
             base_identity.replica,
             namespace,
             base_owner.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         let base_endpoint = base_owner.sync_store.endpoint();
@@ -1773,7 +1980,7 @@ async fn sh15_reader_recovers_from_another_live_base_after_floor_base_delete() -
             first_identity.replica,
             namespace,
             first.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         let endpoint = first.sync_store.endpoint();
@@ -1823,7 +2030,7 @@ async fn sh15_clone_restore_and_double_restore_use_new_generations() -> Result<(
             identity.replica,
             namespace,
             cache_path,
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         let backup = state.clone();
@@ -1846,7 +2053,7 @@ async fn sh15_clone_restore_and_double_restore_use_new_generations() -> Result<(
             identity.replica,
             namespace,
             library.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         active_state.generation = Uuid::new_v4();
@@ -1866,7 +2073,7 @@ async fn sh15_clone_restore_and_double_restore_use_new_generations() -> Result<(
             identity.replica,
             namespace,
             restored.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         assert_ne!(rotated.generation, previous_generation);
@@ -1881,7 +2088,7 @@ async fn sh15_clone_restore_and_double_restore_use_new_generations() -> Result<(
             identity.replica,
             namespace,
             restored.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         assert_ne!(restored_again.generation, previous_generation);
@@ -2037,7 +2244,7 @@ async fn sh15_new_base_reuses_every_unchanged_chunk() -> Result<()> {
             identity.replica,
             namespace,
             library.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         let endpoint = library.sync_store.endpoint();
@@ -2135,10 +2342,7 @@ async fn sh15_retired_device_return_uses_a_fresh_generation() -> Result<()> {
         };
         first
             .sync_store
-            .write_local(
-                shared_key,
-                support::playlist("retired owner has shared data"),
-            )
+            .write_local(shared_key, support::playlist(&large_playlist_name()))
             .await?;
         detailed_sync_pass(&first.sync_store, namespace, &session).await?;
         let returning = support::SqlLibrary::new(namespace, Uuid::new_v4()).await?;
@@ -2201,7 +2405,7 @@ async fn sh15_retired_device_return_uses_a_fresh_generation() -> Result<()> {
             .context("invalid returning device head key")?
             .to_owned();
         let returning_prefix = returning_prefix.parse::<DevicePrefix>()?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = Utc::now().timestamp_millis();
         let mut first_state = load_or_create_state(
             &first.db,
             first_identity.replica,
@@ -2271,7 +2475,7 @@ async fn sh15_retired_device_return_uses_a_fresh_generation() -> Result<()> {
             returning_identity.replica,
             namespace,
             returning.root.path().join("share-cache"),
-            chrono::Utc::now().timestamp_millis(),
+            Utc::now().timestamp_millis(),
         )
         .await?;
         assert_ne!(state.generation, old_generation);
@@ -2313,7 +2517,7 @@ async fn replaced_library_file_is_a_typed_share_change() -> Result<()> {
 /// A node on a device that has not added any library yet.
 async fn node_without_libraries(directory: &tempfile::TempDir) -> Result<Arc<NodeContext>> {
     write_quick_identity(directory.path())?;
-    crate::test_node::disable_sync_listener(directory.path())?;
+    crate::test_node::disable_media_server(directory.path())?;
     let path = directory.path().to_string_lossy().into_owned();
     NodeContext::new(
         &path,
@@ -2321,7 +2525,7 @@ async fn node_without_libraries(directory: &tempfile::TempDir) -> Result<Arc<Nod
         Arc::new(QuietBroadcaster::default()),
         false,
         RunMode::App,
-        Arc::new(::visualizer::Visualizer::new()),
+        Arc::new(Visualizer::new()),
     )
     .await
 }
@@ -2443,7 +2647,7 @@ async fn cancellation_drops_an_in_flight_share_pass() -> Result<()> {
         partial_write_bytes: None,
     });
     let session = memory_session(&store).await;
-    let cache = std::env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
+    let cache = env::temp_dir().join(format!("hub-share-{}", Uuid::new_v4()));
     let cancel = CancellationToken::new();
     let library_sync = library.sync_store.clone();
     let session = session.clone();
@@ -2499,6 +2703,10 @@ mod revocation_tests {
     use super::*;
     use discovery::server::UserStatus;
     use discovery::utils::DeviceType;
+    use tokio::task;
+    use tokio::time as tokio_time;
+    use tokio::time::Instant;
+    use visualizer::Visualizer;
 
     /// A node with `fingerprint` approved and `host` its trusted host.
     async fn node_with_trusted_peer(
@@ -2507,14 +2715,14 @@ mod revocation_tests {
         host: &str,
     ) -> Result<Arc<NodeContext>> {
         let path = directory.path().to_string_lossy().into_owned();
-        crate::test_node::disable_sync_listener(directory.path())?;
+        crate::test_node::disable_media_server(directory.path())?;
         let node = NodeContext::new(
             &path,
             &path,
             Arc::new(QuietBroadcaster::default()),
             false,
             RunMode::App,
-            Arc::new(::visualizer::Visualizer::new()),
+            Arc::new(Visualizer::new()),
         )
         .await?;
         {
@@ -2542,17 +2750,13 @@ mod revocation_tests {
     }
 
     /// Starts the watcher, and checks it keeps waiting while nothing changes.
-    async fn watch(
-        node: &Arc<NodeContext>,
-        fingerprint: &str,
-        host: &str,
-    ) -> tokio::task::JoinHandle<()> {
+    async fn watch(node: &Arc<NodeContext>, fingerprint: &str, host: &str) -> task::JoinHandle<()> {
         let weak = Arc::downgrade(node);
         let (fingerprint, host) = (fingerprint.to_owned(), host.to_owned());
         let watcher =
             tokio::spawn(async move { wait_for_revocation(weak, &fingerprint, &host).await });
         for _ in 0..20 {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert!(!watcher.is_finished(), "an approved peer is not revoked");
         watcher
@@ -2560,8 +2764,8 @@ mod revocation_tests {
 
     /// With the clock stopped from here on, only a change can end the watcher before a second of
     /// the clock has passed: a timer would need it to move.
-    async fn ends_within_a_tick(watcher: &tokio::task::JoinHandle<()>) -> Result<()> {
-        let started = tokio::time::Instant::now();
+    async fn ends_within_a_tick(watcher: &task::JoinHandle<()>) -> Result<()> {
+        let started = Instant::now();
         wait_until("the watcher to end", || async {
             Ok(watcher.is_finished().then_some(()))
         })
@@ -2579,7 +2783,7 @@ mod revocation_tests {
         let directory = tempfile::tempdir()?;
         let node = node_with_trusted_peer(&directory, "peer-a", "127.0.0.1:1").await?;
         let watcher = watch(&node, "peer-a", "127.0.0.1:1").await;
-        tokio::time::pause();
+        tokio_time::pause();
 
         node.permission_manager
             .read()
@@ -2597,7 +2801,7 @@ mod revocation_tests {
         let directory = tempfile::tempdir()?;
         let node = node_with_trusted_peer(&directory, "peer-b", "127.0.0.1:2").await?;
         let watcher = watch(&node, "peer-b", "127.0.0.1:2").await;
-        tokio::time::pause();
+        tokio_time::pause();
 
         node.cert_validator
             .read()
@@ -2615,7 +2819,7 @@ mod revocation_tests {
         let directory = tempfile::tempdir()?;
         let node = node_with_trusted_peer(&directory, "peer-c", "127.0.0.1:4").await?;
         let watcher = watch(&node, "peer-c", "127.0.0.1:4").await;
-        tokio::time::pause();
+        tokio_time::pause();
 
         node.shutdown().await?;
         drop(node);
@@ -2682,4 +2886,635 @@ pub(in crate::server) async fn test_peer_pass(
     TestPeerSession::default()
         .pass(params, private_key, endpoint, metadata)
         .await
+}
+
+impl QuietBroadcaster {
+    /// The share sync statuses broadcast for one library, in order.
+    fn share_statuses_of(&self, library_id: Uuid) -> Vec<Option<ShareSyncFailure>> {
+        self.share_statuses_by_library
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|(id, _)| *id == library_id.to_string())
+            .map(|(_, failure)| *failure)
+            .collect()
+    }
+}
+
+/// A node with two libraries stored in shared folders, each with its own store: `ui` is open
+/// in the UI, and `background` is open in the pool only, the way a library is that some
+/// other work holds.
+struct ShareSwitchFixture {
+    _directory: tempfile::TempDir,
+    node: Arc<NodeContext>,
+    broadcaster: Arc<QuietBroadcaster>,
+    ui: Uuid,
+    background: Uuid,
+    background_library: support::SqlLibrary,
+    background_store: Arc<MemoryObjectStore>,
+    /// Another device that keeps `background` in the same shared folder.
+    other_device: support::SqlLibrary,
+    opened: Arc<Mutex<HashMap<Uuid, usize>>>,
+    _handles: Vec<LibraryHandle>,
+    _ui_library: support::SqlLibrary,
+    cancel: CancellationToken,
+    task: task::JoinHandle<()>,
+}
+
+impl ShareSwitchFixture {
+    async fn start(auto_share_sync: bool) -> Result<Self> {
+        let ui = Uuid::new_v4();
+        let background = Uuid::new_v4();
+        let ui_library = support::SqlLibrary::new_persistent(ui, Uuid::new_v4()).await?;
+        let background_library =
+            support::SqlLibrary::new_persistent(background, Uuid::new_v4()).await?;
+        let other_device = support::SqlLibrary::new(background, Uuid::new_v4()).await?;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().to_string_lossy().into_owned();
+        write_quick_identity(directory.path())?;
+        crate::test_node::disable_media_server(directory.path())?;
+        let broadcaster = Arc::new(QuietBroadcaster::default());
+        let node = NodeContext::new(
+            &path,
+            &path,
+            broadcaster.clone(),
+            false,
+            RunMode::App,
+            Arc::new(Visualizer::new()),
+        )
+        .await?;
+        stop_own_worker(&node).await?;
+        update_sync_settings(&node, |settings| settings.auto_share_sync = auto_share_sync).await?;
+        let records = [test_record(ui), test_record(background)];
+        fs::write(
+            directory.path().join("libraries.json"),
+            serde_json::to_vec(&json!({
+                "version": 3,
+                "libraries": records,
+                "last_open_record": null,
+            }))?,
+        )?;
+        let mut handles = Vec::new();
+        for (library, record) in [&ui_library, &background_library].into_iter().zip(records) {
+            let library_id = record.library_id.context("share test record library id")?;
+            handles.push(
+                node.library_pool
+                    .register_ui(LibraryResources {
+                        library_id,
+                        display_name: record.alias.clone(),
+                        main_db: Arc::new(library.db.clone()),
+                        library_sync: library.sync_store.clone(),
+                        recommend_db: Arc::new(RecommendationDbConnection::new()),
+                        fsio: Arc::new(FsIo::new()),
+                        media_root: library.root.path().to_string_lossy().into_owned(),
+                        descriptor: record,
+                    })
+                    .await?,
+            );
+        }
+        // The held handle keeps `background` open in the pool after the UI lets go of it.
+        node.library_pool.unregister_ui(background).await;
+        anyhow::ensure!(
+            node.library_pool.ui_library_ids().await == [ui],
+            "only one share test library may be open in the UI"
+        );
+
+        let ui_store = Arc::new(MemoryObjectStore::default());
+        let background_store = Arc::new(MemoryObjectStore::default());
+        let opened = Arc::new(Mutex::new(HashMap::new()));
+        let factory: Arc<dyn ShareStoreFactory> = Arc::new(RoutedShareFactory {
+            stores: HashMap::from([(ui, ui_store), (background, background_store.clone())]),
+            opened: opened.clone(),
+        });
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_share_worker(
+            Arc::downgrade(&node),
+            Arc::new(|| {}),
+            cancel.clone(),
+            factory,
+            ShareWorkerTimers {
+                tick: Duration::from_millis(25),
+                foreground_pull: Duration::from_millis(50),
+                background_pull: Duration::from_millis(50),
+                push_debounce: Duration::from_millis(10),
+                statistics_push: Duration::from_millis(50),
+                idle_push: Duration::from_millis(100),
+            },
+        ));
+        Ok(Self {
+            _directory: directory,
+            node,
+            broadcaster,
+            ui,
+            background,
+            background_library,
+            background_store,
+            other_device,
+            opened,
+            _handles: handles,
+            _ui_library: ui_library,
+            cancel,
+            task,
+        })
+    }
+
+    /// How many times the worker opened a store session for `library_id`.
+    fn sessions_opened(&self, library_id: Uuid) -> usize {
+        self.opened
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&library_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// One pull and push by the other device that keeps `background` in the same share.
+    async fn other_device_pass(&self) -> Result<()> {
+        let session = memory_session(&self.background_store).await;
+        sync_pass(&self.other_device.sync_store, self.background, &session)
+            .await
+            .map_err(|failure| anyhow::anyhow!("other device share pass: {failure:?}"))
+    }
+
+    /// Waits until the worker has run `count` more scheduled passes over the UI library, so
+    /// that it has also had that many chances to schedule `background`.
+    async fn scheduled_ui_passes(&self, count: usize) -> Result<()> {
+        let before = self.broadcaster.share_statuses_of(self.ui).len();
+        wait_until("scheduled passes over the UI share library", || async {
+            Ok((self.broadcaster.share_statuses_of(self.ui).len() >= before + count).then_some(()))
+        })
+        .await
+    }
+
+    async fn set_auto_share_sync(&self, enabled: bool) -> Result<()> {
+        update_sync_settings(&self.node, |settings| settings.auto_share_sync = enabled).await
+    }
+
+    async fn request_sync(&self, library_id: String) -> Result<Option<ShareSyncFailure>> {
+        use crate::Signal;
+        use crate::messages::SyncShareLibraryRequest;
+
+        let request = SyncShareLibraryRequest {
+            library_id,
+            call_id: None,
+        };
+        Ok(request
+            .handle(self.node.clone(), None, &request)
+            .await?
+            .context("share sync response")?
+            .share_failure)
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.cancel.cancel();
+        self.task.await?;
+        drop(self._handles);
+        self.node.shutdown().await
+    }
+}
+
+#[tokio::test]
+async fn a_share_sync_request_ends_when_the_node_stops() -> Result<()> {
+    let requests = ShareSyncRequests::default();
+    let shutdown = CancellationToken::new();
+    let pending = requests.sync(Uuid::new_v4(), &shutdown);
+    tokio::pin!(pending);
+    // No worker runs here, so nothing ever takes the request.
+    assert!(futures::poll!(&mut pending).is_pending());
+
+    shutdown.cancel();
+    assert!(pending.await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_publication_leaves_out_a_library_that_only_syncs_on_request() -> Result<()> {
+    let mut fixture = ShareSwitchFixture::start(false).await?;
+    let background = fixture.background;
+    // The worker is stopped first: whether its own last publication runs depends on where the
+    // stop finds it, so the publication is called here with the session a request leaves.
+    fixture.cancel.cancel();
+    (&mut fixture.task).await?;
+    let after_the_request = new_playlist_key();
+    fixture
+        .node
+        .library_pool
+        .acquire_background(background)
+        .await?
+        .library_sync
+        .write_local(
+            after_the_request.clone(),
+            support::playlist("after the request"),
+        )
+        .await?;
+    let sessions = HashMap::from([(background, memory_session(&fixture.background_store).await)]);
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+    flush_share_worker(&Arc::downgrade(&fixture.node), &sessions, &notify).await;
+
+    fixture.other_device_pass().await?;
+    assert!(
+        fixture
+            .other_device
+            .sync_store
+            .get(&after_the_request)
+            .await?
+            .is_none(),
+        "the last publication pushed a library that automatic sync does not cover"
+    );
+
+    // With automatic sync on, the same publication covers it.
+    fixture.set_auto_share_sync(true).await?;
+    flush_share_worker(&Arc::downgrade(&fixture.node), &sessions, &notify).await;
+    fixture.other_device_pass().await?;
+    assert!(
+        fixture
+            .other_device
+            .sync_store
+            .get(&after_the_request)
+            .await?
+            .is_some()
+    );
+    let ShareSwitchFixture { node, _handles, .. } = fixture;
+    drop(_handles);
+    node.shutdown().await
+}
+
+fn new_playlist_key() -> ObjectKey {
+    ObjectKey {
+        collection: Collection::Playlists,
+        id: Uuid::new_v4(),
+    }
+}
+
+#[tokio::test]
+async fn share_library_not_open_in_the_ui_syncs_only_on_request_while_automatic_share_sync_is_off()
+-> Result<()> {
+    let fixture = ShareSwitchFixture::start(false).await?;
+    let background = fixture.background;
+    let from_other = new_playlist_key();
+    fixture
+        .other_device
+        .sync_store
+        .write_local(
+            from_other.clone(),
+            support::playlist("from the other device"),
+        )
+        .await?;
+    fixture.other_device_pass().await?;
+    let from_here = new_playlist_key();
+    fixture
+        .background_library
+        .sync_store
+        .write_local(from_here.clone(), support::playlist("from this device"))
+        .await?;
+
+    // The library open in the UI is scheduled whatever the switch says. The other one is not.
+    fixture.scheduled_ui_passes(3).await?;
+    assert_eq!(fixture.sessions_opened(fixture.ui), 1);
+    assert_eq!(
+        fixture.sessions_opened(background),
+        0,
+        "a library that is not open in the UI was scheduled"
+    );
+    assert!(fixture.broadcaster.share_statuses_of(background).is_empty());
+    assert!(
+        fixture
+            .background_library
+            .sync_store
+            .get(&from_other)
+            .await?
+            .is_none()
+    );
+
+    // A request runs one pass that both pulls and pushes, and is reported like a scheduled one.
+    assert_eq!(
+        fixture
+            .node
+            .share_sync_requests
+            .sync(background, &fixture.node.token)
+            .await?,
+        Ok(())
+    );
+    assert_eq!(fixture.sessions_opened(background), 1);
+    assert!(
+        fixture
+            .background_library
+            .sync_store
+            .get(&from_other)
+            .await?
+            .is_some(),
+        "the requested pass did not pull"
+    );
+    fixture.other_device_pass().await?;
+    assert!(
+        fixture
+            .other_device
+            .sync_store
+            .get(&from_here)
+            .await?
+            .is_some(),
+        "the requested pass did not push"
+    );
+    assert_eq!(fixture.broadcaster.share_statuses_of(background), [None]);
+
+    // The request the UI sends gets the same pass, and nothing is scheduled afterwards.
+    assert_eq!(fixture.request_sync(background.to_string()).await?, None);
+    let reported = fixture.broadcaster.share_statuses_of(background).len();
+    fixture.scheduled_ui_passes(3).await?;
+    assert_eq!(
+        fixture.broadcaster.share_statuses_of(background).len(),
+        reported
+    );
+
+    // With the switch on, the same library is scheduled.
+    fixture.set_auto_share_sync(true).await?;
+    let later = new_playlist_key();
+    fixture
+        .other_device
+        .sync_store
+        .write_local(
+            later.clone(),
+            support::playlist("later, from the other device"),
+        )
+        .await?;
+    fixture.other_device_pass().await?;
+    wait_until(
+        "a scheduled pass to pull into the background library",
+        || async {
+            Ok(fixture
+                .background_library
+                .sync_store
+                .get(&later)
+                .await?
+                .map(|_| ()))
+        },
+    )
+    .await?;
+
+    // Switching it off again keeps the store session for the next request.
+    fixture.set_auto_share_sync(false).await?;
+    fixture.scheduled_ui_passes(2).await?;
+    assert_eq!(
+        fixture
+            .node
+            .share_sync_requests
+            .sync(background, &fixture.node.token)
+            .await?,
+        Ok(())
+    );
+    assert_eq!(fixture.sessions_opened(background), 1);
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn manual_share_sync_answers_with_its_failure_and_runs_again_during_backoff() -> Result<()> {
+    let fixture = ShareSwitchFixture::start(false).await?;
+    let background = fixture.background;
+    let from_here = new_playlist_key();
+    fixture
+        .background_library
+        .sync_store
+        .write_local(from_here.clone(), support::playlist("from this device"))
+        .await?;
+    fixture
+        .background_store
+        .inject_error(StoreOperation::Put, StoreError::PermissionDenied);
+
+    // Every failure doubles the wait a scheduled pass would observe: after these four it is
+    // eight seconds. Each request still runs a pass at once, which is how it gets the failure.
+    let started = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(
+            fixture
+                .node
+                .share_sync_requests
+                .sync(background, &fixture.node.token)
+                .await?,
+            Err(ShareSyncFailure::ReadOnlyShare)
+        );
+    }
+    assert_eq!(
+        fixture.request_sync(background.to_string()).await?,
+        Some(ShareSyncFailure::ReadOnlyShare)
+    );
+    // The answer is the report. A broadcast as well would show the failure twice.
+    assert!(fixture.broadcaster.share_statuses_of(background).is_empty());
+
+    fixture.background_store.clear_error(StoreOperation::Put);
+    assert_eq!(
+        fixture
+            .node
+            .share_sync_requests
+            .sync(background, &fixture.node.token)
+            .await?,
+        Ok(())
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the requests took longer than the backoff they are meant to ignore"
+    );
+    fixture.other_device_pass().await?;
+    assert!(
+        fixture
+            .other_device
+            .sync_store
+            .get(&from_here)
+            .await?
+            .is_some(),
+        "the pass requested during backoff did not push"
+    );
+    assert_eq!(fixture.broadcaster.share_statuses_of(background), [None]);
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn manual_share_sync_refuses_a_library_that_is_not_stored_in_a_shared_folder() -> Result<()> {
+    use crate::messages::RequestErrorKind;
+    use crate::request_error::classify;
+
+    let fixture = ShareSwitchFixture::start(false).await?;
+    // The same record as a library whose files are remote and whose catalog is local.
+    let redirected = fixture.background;
+    let config = fixture.node.config_path.clone();
+    LibraryRegistry::update(Path::new(config.as_str()), |registry| {
+        let record = registry
+            .libraries
+            .iter_mut()
+            .find(|record| record.library_id == Some(redirected))
+            .context("background share record")?;
+        record.catalog = CatalogPlacement::Redirected(Uuid::new_v4());
+        Ok(())
+    })
+    .await?;
+
+    for library_id in [redirected, Uuid::new_v4()] {
+        let error = fixture
+            .node
+            .share_sync_requests
+            .sync(library_id, &fixture.node.token)
+            .await
+            .expect_err("a library outside a shared folder was synced with one");
+        assert_eq!(classify(&error), RequestErrorKind::InvalidInput);
+    }
+    let error = fixture
+        .request_sync(redirected.to_string())
+        .await
+        .expect_err("the request for a library outside a shared folder was answered");
+    assert_eq!(classify(&error), RequestErrorKind::InvalidInput);
+    let error = fixture
+        .request_sync("not a library id".into())
+        .await
+        .expect_err("a library id that is not a UUID was accepted");
+    assert_eq!(classify(&error), RequestErrorKind::InvalidInput);
+    assert_eq!(
+        fixture.sessions_opened(redirected),
+        0,
+        "a store was opened for a library that is not kept in one"
+    );
+    assert!(fixture.broadcaster.share_statuses_of(redirected).is_empty());
+    fixture.stop().await
+}
+
+#[test]
+fn record_summary_marks_libraries_stored_in_a_shared_folder() {
+    use crate::messages::LibraryRecordSummary;
+
+    let in_share = test_record(Uuid::new_v4());
+    assert!(LibraryRecordSummary::from(&in_share).share_sync);
+    let mut redirected = test_record(Uuid::new_v4());
+    redirected.catalog = CatalogPlacement::Redirected(Uuid::new_v4());
+    assert!(!LibraryRecordSummary::from(&redirected).share_sync);
+}
+
+/// Adds an analysis row whose file is gone, which metadata maintenance removes.
+async fn insert_orphan_analysis(library: &LibraryHandle) -> Result<()> {
+    use database::entities::media_analysis;
+    use sea_orm::{EntityTrait, Set};
+
+    media_analysis::Entity::insert(media_analysis::ActiveModel {
+        file_id: Set(i32::MAX),
+        analysis_version: Set(1),
+        source_uuid: Set(Uuid::new_v4().to_string()),
+        ..Default::default()
+    })
+    .exec(&*library.main_db)
+    .await?;
+    Ok(())
+}
+
+async fn wait_for_maintenance_pass(library: &LibraryHandle) -> Result<()> {
+    use database::entities::media_analysis;
+    use sea_orm::{EntityTrait, PaginatorTrait};
+
+    insert_orphan_analysis(library).await?;
+    wait_until("metadata maintenance to clean the library", || async {
+        Ok((media_analysis::Entity::find()
+            .count(&*library.main_db)
+            .await?
+            == 0)
+            .then_some(()))
+    })
+    .await
+}
+
+/// Metadata maintenance and audio verification work on the libraries that are open. With
+/// the whole worker running on a node that has no paired device and no library in a shared
+/// folder, they are the only work that looks at a library that is not open in the UI.
+#[tokio::test]
+async fn maintenance_and_audio_verification_never_open_a_library_or_keep_one_open() -> Result<()> {
+    use crate::library_pool::LibraryPool;
+    use crate::utils::nid::get_or_create_node_id;
+    use database::connection::StorageMode;
+    use database::library_registry::resolve_library;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path();
+    let path = config.to_string_lossy().into_owned();
+    write_quick_identity(config)?;
+    crate::test_node::disable_media_server(config)?;
+    let node_id = get_or_create_node_id(&path).await?.to_string();
+    let _ = migration::initialize_node_id(node_id.clone());
+    // The node takes this pool over, and with it the short idle timeout.
+    let pool = LibraryPool::with_idle_timeout_and_credentials(
+        config,
+        config,
+        &node_id,
+        Duration::from_millis(100),
+        Arc::new(CredentialStore::open(config)),
+    )?;
+    let mut registry = LibraryRegistry::load(config)?;
+    let mut ids = Vec::new();
+    for name in ["ui", "held"] {
+        let root = config.join(name);
+        fs::create_dir_all(&root)?;
+        let record = resolve_library(
+            &FsIo::new(),
+            &mut registry,
+            &root.to_string_lossy(),
+            name,
+            StorageMode::Portable,
+        )
+        .await?;
+        ids.push(record.catalog_library_id().context("library id")?);
+    }
+    let (ui_id, held_id) = (ids[0], ids[1]);
+    let held_database = config.join("held/.rune/.0.db");
+    let node = NodeContext::new(
+        &path,
+        &path,
+        Arc::new(QuietBroadcaster::default()),
+        false,
+        RunMode::App,
+        Arc::new(Visualizer::new()),
+    )
+    .await?;
+    anyhow::ensure!(
+        Arc::ptr_eq(&node.library_pool, &pool),
+        "the node did not take over the test pool"
+    );
+    let ui = pool.acquire_ui(ui_id).await?;
+    let mut served = pool.served_library_ids().await?;
+    served.sort();
+    let mut registered = vec![ui_id, held_id];
+    registered.sort();
+    assert_eq!(served, registered);
+
+    // Maintenance goes through every served library on each pass, so after two passes over
+    // the UI library it has gone past the closed one. Verification runs five times as often.
+    wait_for_maintenance_pass(&ui).await?;
+    wait_for_maintenance_pass(&ui).await?;
+    assert!(
+        pool.acquire_open_background(held_id).await.is_none(),
+        "background work opened a library"
+    );
+    assert!(
+        !held_database.exists(),
+        "background work created the database of a library nobody opened"
+    );
+
+    // Once something else has the library open, maintenance works on it too.
+    let held = pool.acquire(held_id).await?;
+    assert!(held_database.exists());
+    wait_for_maintenance_pass(&held).await?;
+    // It still closes when that user is gone, although maintenance and verification keep
+    // taking it while it is open.
+    drop(held);
+    wait_until("the held library to idle close", || async {
+        Ok(pool
+            .acquire_open_background(held_id)
+            .await
+            .is_none()
+            .then_some(()))
+    })
+    .await?;
+    wait_for_maintenance_pass(&ui).await?;
+    wait_for_maintenance_pass(&ui).await?;
+    assert!(
+        pool.acquire_open_background(held_id).await.is_none(),
+        "background work reopened a library that had idle closed"
+    );
+
+    drop(ui);
+    node.shutdown().await
 }

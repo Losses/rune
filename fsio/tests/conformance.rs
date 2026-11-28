@@ -1,9 +1,12 @@
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
-use fsio::{FileIoError, FsIo, OpenMode, StorageLocation};
+use fsio::self_test;
+use fsio::{DirEntryDetails, EntryKind, FileIoError, FsIo, FsNode, OpenMode, StorageLocation};
+use std::fs;
+use std::path as std_path;
 
-fn std_fsio_in(temp: &tempfile::TempDir) -> (FsIo, std::path::PathBuf) {
+fn std_fsio_in(temp: &tempfile::TempDir) -> (FsIo, std_path::PathBuf) {
     (FsIo::new(), temp.path().to_path_buf())
 }
 
@@ -171,9 +174,9 @@ async fn std_walk_dir_errors_on_a_root_it_cannot_read() {
     let locked = root.join("locked");
     fsio.create_dir_all(&locked).unwrap();
     fsio.write(&locked.join("track.ogg"), b"1").await.unwrap();
-    std::fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
     let walk = fsio.walk_dir(&locked, false);
-    std::fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
 
     assert!(
         matches!(&walk, Err(FileIoError::Io(error)) if error.kind() == ErrorKind::PermissionDenied),
@@ -349,6 +352,140 @@ async fn std_modified_time_reports_real_mtime() {
     assert_eq!(noop.modified_time(Path::new("any")).unwrap(), 0);
 }
 
+#[tokio::test]
+async fn std_read_dir_details_reports_kind_size_time_and_hidden() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fsio, root) = std_fsio_in(&temp);
+    fsio.write(&root.join("song.flac"), b"12345").await.unwrap();
+    fsio.write(&root.join(".secret"), b"x").await.unwrap();
+    fsio.create_dir(&root, "Albums").await.unwrap();
+
+    // Plain paths have no document provider to name them to.
+    assert_eq!(fsio.content_uri(&root.join("song.flac")).unwrap(), None);
+
+    let mut entries = fsio.read_dir_details(&root).await.unwrap();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let summary: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.kind, entry.size, entry.hidden))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (".secret", EntryKind::File, 1, cfg!(not(windows))),
+            ("Albums", EntryKind::Directory, 0, false),
+            ("song.flac", EntryKind::File, 5, false),
+        ]
+    );
+    let song = &entries[2];
+    assert_eq!(song.path, root.join("song.flac"));
+    assert_eq!(song.modified, Some(fsio.modified_time(&song.path).unwrap()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn std_read_dir_details_follows_links_and_keeps_broken_ones() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (fsio, root) = std_fsio_in(&temp);
+    fsio.create_dir(&root, "real").await.unwrap();
+    fsio.write(&root.join("real/track.mp3"), b"abc")
+        .await
+        .unwrap();
+    symlink(root.join("real"), root.join("linked")).unwrap();
+    symlink(root.join("real/track.mp3"), root.join("linked.mp3")).unwrap();
+    symlink(root.join("gone"), root.join("broken")).unwrap();
+
+    let mut entries = fsio.read_dir_details(&root).await.unwrap();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let kinds: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.kind, entry.size))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("broken", EntryKind::Other, 0),
+            ("linked", EntryKind::Directory, 0),
+            ("linked.mp3", EntryKind::File, 3),
+            ("real", EntryKind::Directory, 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn std_read_dir_details_fails_on_a_missing_or_file_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fsio, root) = std_fsio_in(&temp);
+    fsio.write(&root.join("file.txt"), b"x").await.unwrap();
+
+    let missing = fsio.read_dir_details(&root.join("missing")).await;
+    assert!(
+        matches!(&missing, Err(FileIoError::Io(error)) if error.kind() == ErrorKind::NotFound),
+        "{missing:?}"
+    );
+    assert!(fsio.read_dir_details(&root.join("file.txt")).await.is_err());
+}
+
+#[tokio::test]
+async fn default_read_dir_details_derives_from_nodes() {
+    let node = FsNode {
+        filename: ".hidden.txt".into(),
+        path: "dir/.hidden.txt".into(),
+        raw_path: "dir/.hidden.txt".into(),
+        is_dir: false,
+        is_file: true,
+        size: 9,
+    };
+    let details = DirEntryDetails::from_node(node);
+    assert_eq!(details.kind, EntryKind::File);
+    assert_eq!(details.size, 9);
+    assert!(details.hidden);
+    assert_eq!(details.modified, None);
+
+    let fsio = FsIo::new_noop();
+    assert!(fsio
+        .read_dir_details(Path::new("any"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn std_rename_entry_renames_files_and_folders_without_replacing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fsio, root) = std_fsio_in(&temp);
+    fsio.write(&root.join("a.flac"), b"a").await.unwrap();
+    fsio.write(&root.join("taken.flac"), b"keep").await.unwrap();
+    fsio.create_dir(&root, "New folder").await.unwrap();
+
+    fsio.rename_entry(&root.join("a.flac"), &root.join("b.flac"))
+        .await
+        .unwrap();
+    fsio.rename_entry(&root.join("New folder"), &root.join("Live"))
+        .await
+        .unwrap();
+    assert!(fsio.is_file(&root.join("b.flac")).await.unwrap());
+    assert!(fsio.is_dir(&root.join("Live")).await.unwrap());
+
+    let taken = fsio
+        .rename_entry(&root.join("b.flac"), &root.join("taken.flac"))
+        .await;
+    assert!(
+        matches!(&taken, Err(FileIoError::Io(error)) if error.kind() == ErrorKind::AlreadyExists),
+        "{taken:?}"
+    );
+    assert_eq!(fsio.read(&root.join("taken.flac")).unwrap(), b"keep");
+
+    fsio.create_dir(&root, "elsewhere").await.unwrap();
+    assert!(matches!(
+        fsio.rename_entry(&root.join("b.flac"), &root.join("elsewhere/b.flac"))
+            .await,
+        Err(FileIoError::InvalidPath)
+    ));
+}
+
 // NoOpFsIo is the remote-mode stub: every operation succeeds and returns
 // empty values. These tests pin that contract.
 
@@ -389,7 +526,7 @@ async fn std_fs_self_test_all_layers() {
     fsio.write(&root.join("probe.txt"), b"probe").await.unwrap();
 
     let mut progress = Vec::new();
-    let results = fsio::self_test::run_fs_self_test(&fsio, &root, |r| {
+    let results = self_test::run_fs_self_test(&fsio, &root, |r| {
         progress.push(r.clone());
     })
     .await;

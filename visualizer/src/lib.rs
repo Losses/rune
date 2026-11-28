@@ -52,10 +52,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use anyhow::Error;
 use anyhow::{Context, Result, bail};
 use fsio::FsIo;
 use log::{debug, error, info, warn};
 use rtrb::Consumer;
+use std::env;
+#[cfg(target_os = "windows")]
+use std::ffi;
 
 pub use bind::{Level, RuntimeBindings, Used};
 
@@ -128,6 +132,9 @@ pub struct PcmInput {
     pub channels: Arc<AtomicU32>,
     /// Sample rate of the samples (0 while unknown).
     pub sample_rate: Arc<AtomicU32>,
+    /// Callback to get a new consumer when the old one is abandoned.
+    /// Returns None if no new consumer is available.
+    pub on_consumer_abandoned: Box<dyn Fn() -> Option<Consumer<f32>> + Send + Sync>,
 }
 
 /// One rendered picture.
@@ -182,7 +189,7 @@ impl Frame {
     /// The NT handle of the shared texture, if the frame is in one. It stays valid while the frame
     /// is held; the receiver opens its own reference and must not close the handle.
     #[cfg(target_os = "windows")]
-    pub fn shared_handle(&self) -> Option<*mut std::ffi::c_void> {
+    pub fn shared_handle(&self) -> Option<*mut ffi::c_void> {
         match &self.data {
             FrameData::Shared(texture) => Some(texture.handle()),
             FrameData::Mapped(_) => None,
@@ -446,6 +453,42 @@ impl Shared {
         }
     }
 
+    /// Keep `atlas`, made by job `job`, unless a later job was started or the covers were dropped
+    /// since.
+    fn store_covers(&self, job: u64, atlas: Option<Arc<covers::Atlas>>) {
+        let mut state = lock(&self.covers);
+        if self.covers_job.load(Ordering::Relaxed) != job {
+            return;
+        }
+        state.atlas = atlas;
+        state.version += 1;
+    }
+
+    /// Keep `cell`, made by job `job`, unless a later job was started or the covers were dropped
+    /// since.
+    fn store_playing_cover(&self, job: u64, cell: covers::Cell) {
+        let mut state = lock(&self.playing_cover);
+        if self.playing_cover_job.load(Ordering::Relaxed) != job {
+            return;
+        }
+        state.cell = Some(Arc::new(cell));
+        state.version += 1;
+    }
+
+    /// Drop the atlas and the playing cover, and the results of jobs still running.
+    fn clear_covers(&self) {
+        {
+            let mut covers = lock(&self.covers);
+            self.covers_job.fetch_add(1, Ordering::Relaxed);
+            covers.atlas = None;
+            covers.version += 1;
+        }
+        let mut playing_cover = lock(&self.playing_cover);
+        self.playing_cover_job.fetch_add(1, Ordering::Relaxed);
+        playing_cover.cell = None;
+        playing_cover.version += 1;
+    }
+
     fn status(&self) -> MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -495,7 +538,7 @@ impl Visualizer {
                 next_frame_id: AtomicU64::new(1),
                 // `RUNE_VISUALIZER_READBACK=1` picks the readback path, to compare the two.
                 prefer_readback: AtomicBool::new(
-                    std::env::var_os("RUNE_VISUALIZER_READBACK").is_some_and(|v| v == "1"),
+                    env::var_os("RUNE_VISUALIZER_READBACK").is_some_and(|v| v == "1"),
                 ),
                 // Until the player says otherwise, draw.
                 playing: AtomicBool::new(true),
@@ -641,12 +684,7 @@ impl Visualizer {
             .name("visualizer-covers".into())
             .spawn(move || {
                 let atlas = covers::build(current.as_ref(), &random).map(Arc::new);
-                if shared.covers_job.load(Ordering::Relaxed) != job {
-                    return;
-                }
-                let mut state = lock(&shared.covers);
-                state.atlas = atlas;
-                state.version += 1;
+                shared.store_covers(job, atlas);
             });
         if let Err(e) = spawned {
             error!("Visualizer: no thread for the covers: {e}");
@@ -669,13 +707,7 @@ impl Visualizer {
         let spawned = thread::Builder::new()
             .name("visualizer-cover".into())
             .spawn(move || {
-                let cell = Arc::new(covers::build_cell(path.as_ref()));
-                if shared.playing_cover_job.load(Ordering::Relaxed) != job {
-                    return;
-                }
-                let mut state = lock(&shared.playing_cover);
-                state.cell = Some(cell);
-                state.version += 1;
+                shared.store_playing_cover(job, covers::build_cell(path.as_ref()));
             });
         if let Err(e) = spawned {
             error!("Visualizer: no thread for the playing cover: {e}");
@@ -683,14 +715,27 @@ impl Visualizer {
     }
 
     /// Follow the player: while the music is paused or stopped the visualizer draws nothing and
-    /// its clock stops, so scenes resume where they were.
+    /// its clock stops, so scenes resume where they were. Ignored while a remote feed owns the
+    /// playback (see [`Self::set_feed_playback`]), which reports its playing state itself.
     pub fn set_playing(&self, playing: bool) {
+        // The store stays inside the lock so a feed report cannot slip between the ownership
+        // check and the write.
+        let playback = lock(&self.shared.playback);
+        if playback.source.is_remote() {
+            return;
+        }
         self.shared.playing.store(playing, Ordering::Relaxed);
     }
 
     /// Follow the player's file source and position (call it with every progress report). The file
     /// is analysed in the background; once that is done, scenes get
     /// the beats, bars and sections from the chart.
+    ///
+    /// This device's session reports it even while another player is current, where it holds a
+    /// paused track the visualizer must not show. So while a remote feed owns the playback the
+    /// report is ignored: taking it would jump the clock between two unrelated positions. The
+    /// hub ends that ownership with [`Self::release_feed`] when this device's player is current
+    /// again, and the next report takes over.
     pub fn set_playback(
         &self,
         path: Option<&Path>,
@@ -698,7 +743,36 @@ impl Visualizer {
         playing: bool,
         fsio: Option<Arc<FsIo>>,
     ) {
-        let mut playback = lock(&self.shared.playback);
+        // The ownership check and the write share one lock acquisition, so a feed report
+        // cannot install a remote source between them.
+        let playback = lock(&self.shared.playback);
+        if playback.source.is_remote() {
+            return;
+        }
+        self.take_local_playback(playback, path, position, playing, fsio);
+    }
+
+    /// End the remote feed's ownership of the playback, as when this device's player becomes
+    /// current again: the feed's source, covers and spectrum go, and the next
+    /// [`Self::set_playback`] report of this device's player takes the clock over.
+    pub fn release_feed(&self) {
+        let playback = lock(&self.shared.playback);
+        if !playback.source.is_remote() {
+            return;
+        }
+        self.take_local_playback(playback, None, Duration::ZERO, false, None);
+    }
+
+    /// The local write behind [`Self::set_playback`], where the caller has decided that this
+    /// device's player owns the playback and already holds the playback lock.
+    fn take_local_playback(
+        &self,
+        mut playback: MutexGuard<'_, Playback>,
+        path: Option<&Path>,
+        position: Duration,
+        playing: bool,
+        fsio: Option<Arc<FsIo>>,
+    ) {
         let leaving_feed = playback.source.is_remote();
         let previous_path = match &playback.source {
             ChartSource::LocalFile { path, .. } => Some(path.as_path()),
@@ -719,27 +793,24 @@ impl Visualizer {
         playback.position = position;
         playback.playing = playing;
         playback.at = Some(Instant::now());
-        drop(playback);
+        // The render thread's flag follows the owner's write, here under the playback lock so
+        // a feed report cannot interleave. The release path passes `false`, so it stops the
+        // clock until this device's player reports again.
+        self.shared.playing.store(playing, Ordering::Relaxed);
+        // The feed's covers go under the same lock as its source: a feed report slipping into
+        // the gap would install covers the old release then wiped. `clear_covers` locks only
+        // the covers states, which nothing takes before the playback lock, so this order is
+        // safe. The covers request is user code and runs after the lock.
         if leaving_feed {
             *lock(&self.shared.feed_covers) = None;
-            self.shared.covers_job.fetch_add(1, Ordering::Relaxed);
-            self.shared
-                .playing_cover_job
-                .fetch_add(1, Ordering::Relaxed);
-            {
-                let mut covers = lock(&self.shared.covers);
-                covers.atlas = None;
-                covers.version += 1;
-            }
-            {
-                let mut playing_cover = lock(&self.shared.playing_cover);
-                playing_cover.cell = None;
-                playing_cover.version += 1;
-            }
+            self.shared.clear_covers();
         }
-        if leaving_feed
-            && self.wants_covers()
-            && let Some(request) = lock(&self.shared.covers_requester).clone()
+        let request_covers = leaving_feed
+            .then(|| lock(&self.shared.covers_requester).clone())
+            .flatten();
+        drop(playback);
+        if self.wants_covers()
+            && let Some(request) = request_covers
         {
             request();
         }
@@ -764,12 +835,16 @@ impl Visualizer {
         });
         let track_changed = !playback.source.same_item(&source);
         if track_changed {
+            playback.generation += 1;
             *lock(&self.shared.feed_spectrum) = None;
         }
         playback.source = source;
         playback.position = position;
         playback.playing = playing;
         playback.at = Some(Instant::now());
+        // The render thread's flag follows the feed's own report, under the same lock as the
+        // source write so a release cannot be overwritten by a late store.
+        self.shared.playing.store(playing, Ordering::Relaxed);
         let current_item = match &playback.source {
             ChartSource::Remote { item, .. } => Some(item.clone()),
             ChartSource::None | ChartSource::LocalFile { .. } | ChartSource::RemoteWithoutItem => {
@@ -778,20 +853,7 @@ impl Visualizer {
         };
         drop(playback);
         if track_changed {
-            self.shared.covers_job.fetch_add(1, Ordering::Relaxed);
-            self.shared
-                .playing_cover_job
-                .fetch_add(1, Ordering::Relaxed);
-            {
-                let mut covers = lock(&self.shared.covers);
-                covers.atlas = None;
-                covers.version += 1;
-            }
-            {
-                let mut playing_cover = lock(&self.shared.playing_cover);
-                playing_cover.cell = None;
-                playing_cover.version += 1;
-            }
+            self.shared.clear_covers();
         }
         if lock(&self.shared.feed_covers)
             .as_ref()
@@ -799,7 +861,6 @@ impl Visualizer {
         {
             *lock(&self.shared.feed_covers) = None;
         }
-        self.shared.playing.store(playing, Ordering::Relaxed);
     }
 
     /// A realtime spectrum frame reached this visualizer from the player feed.
@@ -840,13 +901,13 @@ impl Visualizer {
         Ok(())
     }
 
-    /// Return a completed chart retained for `path`, if a previous visualizer run analysed it.
-    pub fn cached_chart(&self, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Return a completed chart retained for `source`, if a previous visualizer run analysed it.
+    pub fn cached_chart(&self, source: &ChartSource) -> anyhow::Result<Option<Vec<u8>>> {
         let kept = lock(&self.shared.kept_chart);
-        let Some((cached_path, chart)) = kept.as_ref() else {
+        let Some((cached_source, chart)) = kept.as_ref() else {
             return Ok(None);
         };
-        if cached_path != path {
+        if !cached_source.same_item(source) {
             return Ok(None);
         }
         chart.encode().map(Some)
@@ -890,14 +951,9 @@ impl Visualizer {
             .spawn(move || {
                 let atlas =
                     covers::build_from_bytes(current_atlas.as_deref(), &random_atlas).map(Arc::new);
-                if shared.covers_job.load(Ordering::Relaxed) != atlas_job {
-                    return;
-                }
-                let mut state = lock(&shared.covers);
-                state.atlas = atlas;
-                state.version += 1;
+                shared.store_covers(atlas_job, atlas);
             })
-            .map_err(anyhow::Error::from)?;
+            .map_err(Error::from)?;
 
         let cover_job = self
             .shared
@@ -908,15 +964,12 @@ impl Visualizer {
         thread::Builder::new()
             .name("visualizer-feed-cover".into())
             .spawn(move || {
-                let cell = Arc::new(covers::build_cell_from_bytes(current.as_deref()));
-                if shared.playing_cover_job.load(Ordering::Relaxed) != cover_job {
-                    return;
-                }
-                let mut state = lock(&shared.playing_cover);
-                state.cell = Some(cell);
-                state.version += 1;
+                shared.store_playing_cover(
+                    cover_job,
+                    covers::build_cell_from_bytes(current.as_deref()),
+                );
             })
-            .map_err(anyhow::Error::from)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 
@@ -1153,7 +1206,7 @@ impl Visualizer {
         if library.folder.len() == 0 {
             return Ok(());
         }
-        let preset = library.folder.random(&mut rand::thread_rng())?;
+        let preset = library.folder.random(&mut rand::rng())?;
         drop(library);
         self.load_entry(&preset)
     }
@@ -1427,16 +1480,44 @@ fn run(
             }
         }
 
-        let channels = match input.channels.load(Ordering::Relaxed) {
+        let mut channels = match input.channels.load(Ordering::Relaxed) {
             0 => 2,
             n => n as usize,
         };
-        drain(&mut input.consumer, &mut pcm);
+
+        // If the consumer is abandoned (due to a format change recreating the ring),
+        // get a new consumer and re-read both channels and sample_rate from the new format.
+        // This ensures each drained batch uses the format published with the ring that produced it.
+        if input.consumer.is_abandoned() {
+            if let Some(new_consumer) = (input.on_consumer_abandoned)() {
+                input.consumer = new_consumer;
+                // Re-read both channels and sample_rate after consumer replacement
+                // to get the format that matches the new ring
+                channels = match input.channels.load(Ordering::Relaxed) {
+                    0 => 2,
+                    n => n as usize,
+                };
+                drain(&mut input.consumer, &mut pcm);
+            } else {
+                // No new consumer available, skip this frame
+                pcm.clear();
+                // Continue processing commands - don't return early
+            }
+        } else {
+            drain(&mut input.consumer, &mut pcm);
+        }
         // The tracker hears every sample, also while the window is out of sight, so it keeps
-        // the beat for when it is back.
-        match input.sample_rate.load(Ordering::Relaxed) {
+        // the beat for when it is back. Read sample_rate after draining to ensure it matches
+        // the ring that produced the samples we just consumed.
+        let sample_rate = input.sample_rate.load(Ordering::Relaxed);
+        match sample_rate {
             0 => {}
-            rate if rate != tracker.sample_rate() => tracker = BeatTracker::new(rate),
+            rate if rate != tracker.sample_rate() => {
+                tracker = BeatTracker::new(rate);
+                // The spectrum is read from the same audio: the frequency a bin is at moves
+                // with the rate, or the same tone would land on another column.
+                pipeline.set_sample_rate(rate);
+            }
             _ => {}
         }
         tracker.push(&pcm, channels);
@@ -2264,6 +2345,10 @@ fn publish(shared: &Shared, width: u32, height: u32, data: FrameData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::fs;
+    use std::process as std_process;
+    use std::slice;
 
     fn feed_item(track: &str) -> ChartItem {
         ChartItem::LibraryTrack {
@@ -2348,6 +2433,38 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_chart_is_returned_only_for_the_same_file_and_filesystem() {
+        let visualizer = Visualizer::new();
+        let path = Path::new("/music/song.flac");
+        let fsio = Arc::new(FsIo::new());
+        let source = ChartSource::LocalFile {
+            path: path.to_path_buf(),
+            fsio: Some(Arc::clone(&fsio)),
+        };
+        let chart = Arc::new(Chart::decode(&feed_chart_bytes()).unwrap());
+        *lock(&visualizer.shared.kept_chart) = Some((source.clone(), chart));
+
+        assert!(visualizer.cached_chart(&source).unwrap().is_some());
+
+        let other_filesystem = ChartSource::LocalFile {
+            path: path.to_path_buf(),
+            fsio: Some(Arc::new(FsIo::new())),
+        };
+        assert!(
+            visualizer
+                .cached_chart(&other_filesystem)
+                .unwrap()
+                .is_none()
+        );
+
+        let other_path = ChartSource::LocalFile {
+            path: Path::new("/music/other.flac").to_path_buf(),
+            fsio: Some(Arc::clone(&fsio)),
+        };
+        assert!(visualizer.cached_chart(&other_path).unwrap().is_none());
+    }
+
+    #[test]
     fn feed_covers_are_kept_only_for_the_feed_item_playing_and_within_their_limits() {
         let visualizer = Visualizer::new();
         let (first, next) = (feed_item("first"), feed_item("next"));
@@ -2380,11 +2497,47 @@ mod tests {
     }
 
     #[test]
-    fn local_playback_ends_the_feed() {
+    fn the_feed_keeps_the_playback_clock_from_local_reports_until_it_is_released() {
         let visualizer = Visualizer::new();
-        visualizer.set_feed_playback(Some(feed_item("first")), Duration::ZERO, true);
+        let remote = feed_item("remote");
+        visualizer.set_feed_playback(Some(remote.clone()), Duration::from_secs(30), true);
         assert!(visualizer.is_feed_playback());
-        visualizer.set_playback(None, Duration::ZERO, false, None);
+
+        // This device's paused session keeps reporting its frozen position; it is not the
+        // current player, so it must not move the clock or replace the remote source.
+        let local = Path::new("/music/paused.flac");
+        visualizer.set_playback(Some(local), Duration::from_secs(9), false, None);
+        visualizer.set_playing(false);
+        let playback = lock(&visualizer.shared.playback);
+        assert!(matches!(
+            playback.source,
+            ChartSource::Remote { ref item, .. } if item == &remote
+        ));
+        assert_eq!(playback.position, Duration::from_secs(30));
+        assert!(playback.playing);
+        drop(playback);
+        assert!(visualizer.shared.playing.load(Ordering::Relaxed));
+
+        // The feed goes on owning the clock.
+        visualizer.set_feed_playback(Some(remote.clone()), Duration::from_secs(36), true);
+        assert_eq!(
+            lock(&visualizer.shared.playback).position,
+            Duration::from_secs(36)
+        );
+
+        // Once the hub says this device's player is current again, its reports take over, and
+        // the release stops the clock the feed left playing.
+        visualizer.release_feed();
+        assert!(!visualizer.shared.playing.load(Ordering::Relaxed));
+        assert!(!lock(&visualizer.shared.playback).playing);
+        visualizer.set_playback(Some(local), Duration::from_secs(9), false, None);
+        let playback = lock(&visualizer.shared.playback);
+        assert!(matches!(
+            playback.source,
+            ChartSource::LocalFile { ref path, .. } if path == local
+        ));
+        assert_eq!(playback.position, Duration::from_secs(9));
+        drop(playback);
         assert!(!visualizer.is_feed_playback());
     }
 
@@ -2430,11 +2583,10 @@ mod tests {
         visualizer.set_inputs(VisualizerInputs::SpectrumOnly);
         assert_eq!(visualizer.status().inputs, VisualizerInputs::None);
 
-        let root =
-            std::env::temp_dir().join(format!("rune-visualizer-inputs-{}", std::process::id()));
+        let root = env::temp_dir().join(format!("rune-visualizer-inputs-{}", std_process::id()));
         let scene = root.join("spectrum-only");
-        std::fs::create_dir_all(&scene).unwrap();
-        std::fs::write(
+        fs::create_dir_all(&scene).unwrap();
+        fs::write(
             scene.join("scene.toml"),
             r#"format = 1
 name = "Spectrum Only"
@@ -2448,9 +2600,7 @@ target = "out"
         )
         .unwrap();
 
-        visualizer
-            .set_preset_dirs(std::slice::from_ref(&root))
-            .unwrap();
+        visualizer.set_preset_dirs(slice::from_ref(&root)).unwrap();
         assert_eq!(visualizer.status().inputs, VisualizerInputs::SpectrumOnly);
 
         let mut library = lock(&visualizer.library);
@@ -2468,7 +2618,7 @@ target = "out"
             &Location::Builtin("Armillary".into()),
             VisualizerInputs::SpectrumOnly
         ));
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2641,5 +2791,209 @@ target = "out"
         };
         assert_eq!((last.bucket, last.columns_version), (4800, old));
         assert_eq!((first.bucket, first.columns_version), (0, new));
+    }
+
+    #[test]
+    fn a_new_feed_item_is_a_new_catalogue_and_a_repeated_report_keeps_the_old_one() {
+        let visualizer = Visualizer::new();
+        let shared = &visualizer.shared;
+        let song = || lock(&shared.playback).generation;
+        let key = |song| (1, 1, 0, song);
+        let (first, next) = (feed_item("first"), feed_item("next"));
+        visualizer.set_feed_playback(Some(first.clone()), Duration::ZERO, true);
+        let a = song();
+        // Another report of the same item keeps the song, and with it the catalogue.
+        visualizer.set_feed_playback(Some(first.clone()), Duration::from_secs(1), true);
+        assert_eq!(song(), a);
+        lock(&shared.lab).follow(key(a), scene::fixtures::lab_scene);
+        let old = lock(&shared.lab).columns().unwrap().version;
+        // The first item's bucket at 4:00 is still open when the next item's first frame comes.
+        lock(&shared.lab).record(240.0, &Inspect::default(), Level::A);
+        visualizer.set_feed_playback(Some(next), Duration::ZERO, true);
+        assert_ne!(song(), a);
+        let mut lab = lock(&shared.lab);
+        lab.follow(key(song()), scene::fixtures::lab_scene);
+        lab.record(0.0, &Inspect::default(), Level::A);
+        lab.record(0.5, &Inspect::default(), Level::A);
+        let new = lab.columns().unwrap().version;
+        assert_ne!(new, old);
+        let samples = lab.drain();
+        let [last, first] = &samples[..] else {
+            panic!("two buckets: {}", samples.len())
+        };
+        assert_eq!((last.bucket, last.columns_version), (4800, old));
+        assert_eq!((first.bucket, first.columns_version), (0, new));
+    }
+
+    /// Cover jobs that are overtaken while they wait for the lock of their slot. Linux shows which
+    /// lock a thread waits on, so a test knows the job has decoded its cover and passed every check
+    /// it makes before it takes that lock.
+    #[cfg(target_os = "linux")]
+    mod cover_jobs {
+        use super::*;
+        use std::io;
+        use std::mem;
+
+        use image::{ImageFormat, Rgba, RgbaImage};
+
+        const OLD: [u8; 4] = [255, 0, 0, 255];
+        const NEW: [u8; 4] = [0, 0, 255, 255];
+
+        /// A PNG of one colour.
+        fn png(colour: [u8; 4]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            RgbaImage::from_pixel(8, 8, Rgba(colour))
+                .write_to(&mut io::Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            bytes
+        }
+
+        /// A PNG file of one colour, named `name`.
+        fn png_file(name: &str, colour: [u8; 4]) -> PathBuf {
+            let dir = env::temp_dir().join(format!("rune-visualizer-covers-{}", std_process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            fs::write(&path, png(colour)).unwrap();
+            path
+        }
+
+        /// The colour of the first pixel of `rgba`: of cell 0 for an atlas.
+        fn first_pixel(rgba: &[u8]) -> [u8; 4] {
+            rgba[..4].try_into().unwrap()
+        }
+
+        fn wait_until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::yield_now();
+            }
+        }
+
+        /// Whether a thread of this process is blocked in a system call on the memory of `mutex`,
+        /// that is waiting to lock it.
+        fn waits_on<T>(mutex: &Mutex<T>) -> bool {
+            let start = mutex as *const Mutex<T> as usize;
+            let memory = start..start + mem::size_of::<Mutex<T>>();
+            fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| fs::read_to_string(task.ok()?.path().join("syscall")).ok())
+                .any(|syscall| {
+                    syscall
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|arg| {
+                            usize::from_str_radix(arg.trim_start_matches("0x"), 16).ok()
+                        })
+                        .is_some_and(|arg| memory.contains(&arg))
+                })
+        }
+
+        /// Run the cover job `start` begins until it waits for `slot`, held here. Then do what a
+        /// newer job or a source change does under that lock, here because the lock is held:
+        /// count a newer job in `job` and `replace` what the slot holds. Let the old job go and
+        /// wait until every job has ended.
+        fn invalidate_waiting_job<T>(
+            visualizer: &Visualizer,
+            slot: &Mutex<T>,
+            job: &AtomicU64,
+            start: impl FnOnce(),
+            replace: impl FnOnce(&mut T),
+        ) {
+            let mut held = lock(slot);
+            start();
+            wait_until("the cover job to wait for its slot", || waits_on(slot));
+            job.fetch_add(1, Ordering::Relaxed);
+            replace(&mut held);
+            drop(held);
+            wait_until("the cover jobs to end", || {
+                Arc::strong_count(&visualizer.shared) == 1
+            });
+        }
+
+        #[test]
+        fn a_local_atlas_job_overtaken_while_waiting_for_its_slot_keeps_the_newer_atlas() {
+            let visualizer = Visualizer::new();
+            let shared = &visualizer.shared;
+            let old = png_file("old-atlas.png", OLD);
+            let new = png_file("new-atlas.png", NEW);
+            invalidate_waiting_job(
+                &visualizer,
+                &shared.covers,
+                &shared.covers_job,
+                || visualizer.set_covers(Some(old), Vec::new()),
+                |state| {
+                    state.atlas = covers::build(Some(&new), &[]).map(Arc::new);
+                    state.version += 1;
+                },
+            );
+            let atlas = lock(&shared.covers).atlas.clone().unwrap();
+            assert_eq!(first_pixel(&atlas.rgba), NEW);
+        }
+
+        #[test]
+        fn a_local_playing_cover_job_overtaken_while_waiting_for_its_slot_keeps_it_cleared() {
+            let visualizer = Visualizer::new();
+            let shared = &visualizer.shared;
+            let old = png_file("old-cell.png", OLD);
+            invalidate_waiting_job(
+                &visualizer,
+                &shared.playing_cover,
+                &shared.playing_cover_job,
+                || visualizer.set_playing_cover(Some(old)),
+                |state| {
+                    state.cell = None;
+                    state.version += 1;
+                },
+            );
+            assert!(lock(&shared.playing_cover).cell.is_none());
+        }
+
+        #[test]
+        fn a_feed_atlas_job_overtaken_while_waiting_for_its_slot_keeps_it_cleared() {
+            let visualizer = Visualizer::new();
+            let shared = &visualizer.shared;
+            let item = feed_item("first");
+            visualizer.set_feed_playback(Some(item.clone()), Duration::ZERO, true);
+            invalidate_waiting_job(
+                &visualizer,
+                &shared.covers,
+                &shared.covers_job,
+                || {
+                    visualizer
+                        .set_feed_covers(&item, Some(png(OLD)), Vec::new())
+                        .unwrap()
+                },
+                |state| {
+                    state.atlas = None;
+                    state.version += 1;
+                },
+            );
+            assert!(lock(&shared.covers).atlas.is_none());
+        }
+
+        #[test]
+        fn a_feed_playing_cover_job_overtaken_while_waiting_for_its_slot_keeps_the_newer_cover() {
+            let visualizer = Visualizer::new();
+            let shared = &visualizer.shared;
+            let item = feed_item("first");
+            visualizer.set_feed_playback(Some(item.clone()), Duration::ZERO, true);
+            invalidate_waiting_job(
+                &visualizer,
+                &shared.playing_cover,
+                &shared.playing_cover_job,
+                || {
+                    visualizer
+                        .set_feed_covers(&item, Some(png(OLD)), Vec::new())
+                        .unwrap()
+                },
+                |state| {
+                    state.cell = Some(Arc::new(covers::build_cell_from_bytes(Some(&png(NEW)))));
+                    state.version += 1;
+                },
+            );
+            let cell = lock(&shared.playing_cover).cell.clone().unwrap();
+            assert_eq!(first_pixel(&cell.rgba), NEW);
+        }
     }
 }

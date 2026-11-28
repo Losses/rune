@@ -1,5 +1,9 @@
 use crate::utils::sync_settings::SyncSettings;
-use database::actions::metadata::ScanOptions;
+use database::actions::metadata::{
+    EmptyLibraryCleanupDeferred, MissingHostFilePolicy, ScanOptions, confirm_empty_library_cleanup,
+    preview_empty_library_cleanup,
+};
+use fsio::is_document_root_unavailable;
 use std::time::Instant;
 use std::{
     path::Path,
@@ -7,9 +11,12 @@ use std::{
 };
 use tokio::runtime::{Handle, Runtime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::{info, warn};
-use tokio::{sync::RwLock, task};
+use tokio::{
+    sync::{RwLock, oneshot},
+    task,
+};
 use tokio_util::sync::CancellationToken;
 
 use ::analysis::utils::computing_device::ComputingDevice;
@@ -147,16 +154,21 @@ impl Signal for ScanAudioLibraryRequest {
                 scan_runtime.block_on(async move {
                     let result: Result<usize> = async {
                         let refresh_start = Instant::now();
-                        if let Err(e) = _library.fsio.refresh_cache() {
-                            warn!("Failed to refresh filesystem cache before scan: {e:#?}");
-                        } else {
-                            info!(
-                                "Filesystem cache refreshed in {:?}",
-                                refresh_start.elapsed()
-                            );
-                        }
+                        _library
+                            .fsio
+                            .refresh_cache()
+                            .context("Could not refresh the library folder before scanning")?;
+                        info!(
+                            "Filesystem cache refreshed in {:?}",
+                            refresh_start.elapsed()
+                        );
 
-                        let file_processed = scan_audio_library(
+                        // The recommendation store is an in-memory copy of the
+                        // analysis rows. Drop it before the scan can delete
+                        // them, so a failure cannot leave stale features
+                        // behind; reload the rows that remain afterwards.
+                        _library.recommend_db.replace(Vec::new());
+                        let scan_result = scan_audio_library(
                             &_library.fsio,
                             &main_db_clone,
                             &node_id,
@@ -184,7 +196,11 @@ impl Signal for ScanAudioLibraryRequest {
                             },
                             &_library.library_sync.record_store(),
                         )
-                        .await?;
+                        .await;
+                        let sync_result =
+                            sync_recommendation(&_library.main_db, &_library.recommend_db).await;
+                        let file_processed = scan_result?;
+                        sync_result?;
 
                         if new_token.is_cancelled() {
                             info!("Operation cancelled during artist processing.");
@@ -244,11 +260,22 @@ impl Signal for ScanAudioLibraryRequest {
                 })
             })
             .await;
+            if matches!(&result, Ok(Err(error)) if error.is::<EmptyLibraryCleanupDeferred>()) {
+                worker_owner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record_empty_cleanup_deferral(&worker_record_id, &worker_run_id);
+            }
             let (outcome, progress, total) = match result {
                 Ok(Ok(count)) => (ScanOutcome::Finished, count as i32, count as i32),
                 Ok(Err(error)) => {
                     warn!("Scan failed for library record {worker_record_id}: {error:#}");
-                    (ScanOutcome::Failed(ScanFailure::ScanFailed), 0, 0)
+                    let failure = if is_document_root_unavailable(&error) {
+                        ScanFailure::DocumentFolderUnavailable
+                    } else {
+                        ScanFailure::ScanFailed
+                    };
+                    (ScanOutcome::Failed(failure), 0, 0)
                 }
                 Err(error) => {
                     warn!("Scan worker failed for library record {worker_record_id}: {error}");
@@ -284,6 +311,179 @@ impl From<ComputingDeviceRequest> for ComputingDevice {
             ComputingDeviceRequest::Cpu => ComputingDevice::Cpu,
             ComputingDeviceRequest::Gpu => ComputingDevice::Gpu,
         }
+    }
+}
+
+pub struct EmptyLibraryCleanupParams {
+    library: Option<LibraryHandle>,
+    node: Arc<NodeContext>,
+    sync_settings: Arc<RwLock<SyncSettings>>,
+    owner: Arc<StdMutex<LibraryTaskOwner>>,
+    broadcaster: Arc<dyn Broadcaster>,
+}
+
+impl ParamsExtractor for EmptyLibraryCleanupRequest {
+    type Params = EmptyLibraryCleanupParams;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        EmptyLibraryCleanupParams {
+            library: all_params.library.clone(),
+            node: all_params.node.clone(),
+            sync_settings: all_params.sync_settings.clone(),
+            owner: all_params.library_tasks.clone(),
+            broadcaster: all_params.broadcaster.clone(),
+        }
+    }
+}
+
+impl Signal for EmptyLibraryCleanupRequest {
+    type Params = EmptyLibraryCleanupParams;
+    type Response = EmptyLibraryCleanupResponse;
+
+    async fn handle(
+        &self,
+        params: Self::Params,
+        session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        anyhow::ensure!(
+            session.is_none(),
+            "Empty-folder cleanup requires the local app"
+        );
+        let library = require_library(params.library)?;
+        let record_id = library.descriptor.record_id.0.to_string();
+        let identity = params.node.capability_library_identity()?;
+        let mut response = EmptyLibraryCleanupResponse {
+            proposal: None,
+            removed: false,
+            call_id: None,
+        };
+        if request.record_id != record_id
+            || identity.0.as_deref() != Some(record_id.as_str())
+            || library.descriptor.local_folder_path().is_none()
+            || library.media_root.starts_with("content://")
+        {
+            return Ok(Some(response));
+        }
+        let settings = params.sync_settings.read_owned().await;
+        if settings.missing_host_file != MissingHostFilePolicy::RemoveEverywhere {
+            return Ok(Some(response));
+        }
+        let path = Path::new(&library.media_root);
+        let Some(confirmation) = &request.confirmation else {
+            let scan_run_id = params
+                .owner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .empty_cleanup_run(&record_id)
+                .map(str::to_owned);
+            let Some(scan_run_id) = scan_run_id else {
+                return Ok(Some(response));
+            };
+            if let Some(preview) =
+                preview_empty_library_cleanup(&library.fsio, &library.main_db, path).await?
+                && params.node.capability_library_identity()? == identity
+            {
+                response.proposal = Some(EmptyLibraryCleanupProposal {
+                    generation: identity.1,
+                    scan_run_id,
+                    count: preview.count.try_into()?,
+                    fingerprint: preview.fingerprint,
+                });
+            }
+            return Ok(Some(response));
+        };
+        if confirmation.generation != identity.1 {
+            return Ok(Some(response));
+        }
+
+        let (state, token) = {
+            let mut owner = params.owner.lock().unwrap_or_else(PoisonError::into_inner);
+            if owner.empty_cleanup_run(&record_id) != Some(confirmation.scan_run_id.as_str()) {
+                return Ok(Some(response));
+            }
+            owner.start(&record_id, LibraryTaskKind::Scan)?
+        };
+        let LibraryTaskState::ScanRunning { run_id, .. } = &state else {
+            unreachable!("the task owner started a scan");
+        };
+        let run_id = run_id.clone();
+        params
+            .broadcaster
+            .broadcast(&LibraryTaskStateChanged { state });
+        let fingerprint = confirmation.fingerprint.clone();
+        let worker_owner = params.owner.clone();
+        let worker_record_id = record_id.clone();
+        let worker_run_id = run_id.clone();
+        let (result_tx, result_rx) = oneshot::channel();
+        let worker = task::spawn(async move {
+            let result = confirm_empty_library_cleanup(
+                &library.fsio,
+                &library.main_db,
+                Path::new(&library.media_root),
+                &library.library_sync.record_store(),
+                &fingerprint,
+                || {
+                    !token.is_cancelled()
+                        && params
+                            .node
+                            .capability_library_identity()
+                            .is_ok_and(|current| current == identity)
+                },
+                || {
+                    worker_owner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .begin_empty_cleanup_commit(&worker_record_id, &worker_run_id)
+                },
+            )
+            .await;
+            drop(settings);
+            if matches!(result, Ok(true)) {
+                library.recommend_db.replace(Vec::new());
+                if let Err(error) =
+                    sync_recommendation(&library.main_db, &library.recommend_db).await
+                {
+                    warn!(
+                        "Could not refresh recommendations after empty-folder cleanup: {error:#}"
+                    );
+                }
+                params.broadcaster.broadcast(&LibraryContentChanged {
+                    path: library.media_root.clone(),
+                });
+            }
+            let outcome = match &result {
+                Ok(true) => ScanOutcome::Finished,
+                Ok(false) => ScanOutcome::Cancelled,
+                Err(error) => {
+                    warn!("Empty-folder cleanup failed: {error:#}");
+                    ScanOutcome::Failed(ScanFailure::ScanFailed)
+                }
+            };
+            let terminal = worker_owner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .end(
+                    &worker_record_id,
+                    &worker_run_id,
+                    LibraryTaskEnd::Scan(outcome),
+                    0,
+                    0,
+                );
+            if let Some(state) = terminal {
+                params
+                    .broadcaster
+                    .broadcast(&LibraryTaskStateChanged { state });
+            }
+            let _ = result_tx.send(result);
+        });
+        params
+            .owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attach_worker(&record_id, LibraryTaskKind::Scan, &run_id, worker);
+        response.removed = result_rx.await??;
+        Ok(Some(response))
     }
 }
 
@@ -522,18 +722,15 @@ impl Signal for DeduplicateAudioLibraryRequest {
                     )
                     .await
                     .map_err(|_| DeduplicationFailure::ComparisonFailed)?;
-                    if !token.is_cancelled() {
-                        mark_duplicate_files(
-                            &library.main_db,
-                            similarity_threshold,
-                            move |cur, total| {
-                                progress(66 + (cur as f32 / total as f32 * 34.0) as i32)
-                            },
-                            &record_store,
-                        )
-                        .await
-                        .map_err(|_| DeduplicationFailure::MarkingDuplicatesFailed)?;
-                    }
+                    mark_duplicate_files(
+                        &library.main_db,
+                        similarity_threshold,
+                        move |cur, total| progress(66 + (cur as f32 / total as f32 * 34.0) as i32),
+                        Some(&token),
+                        &record_store,
+                    )
+                    .await
+                    .map_err(|_| DeduplicationFailure::MarkingDuplicatesFailed)?;
                     Ok::<(), DeduplicationFailure>(())
                 })
             })
@@ -585,7 +782,7 @@ impl Signal for CancelTaskRequest {
     async fn handle(
         &self,
         (owner, broadcaster): Self::Params,
-        _session: Option<Session>,
+        session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let request = dart_signal;
@@ -643,7 +840,11 @@ impl Signal for CancelTaskRequest {
             call_id: None,
             record_id: request.record_id.clone(),
             r#type: request.r#type,
-            state: result,
+            state: if session.is_some() {
+                result.remote_scan_failure().unwrap_or(result)
+            } else {
+                result
+            },
         }))
     }
 }
@@ -657,7 +858,12 @@ mod scan_task_tests {
     use crate::utils::RinfRustSignal;
     use database::actions::metadata::{MissingHostFilePolicy, ScanOptions, scan_audio_library};
     use database::library_registry::{LibraryRegistry, create_replica};
+    use futures::poll;
     use sea_orm::ConnectionTrait;
+    use std::fs;
+    use std::sync as std_sync;
+    use std::task::Poll;
+    use tempfile::TempDir;
     use tokio::{
         sync::{Notify, mpsc::unbounded_channel, oneshot},
         time::timeout,
@@ -665,7 +871,7 @@ mod scan_task_tests {
     use uuid::Uuid;
 
     async fn open_test_library() -> Result<(tempfile::TempDir, String, LibraryHandle)> {
-        let config = tempfile::TempDir::new()?;
+        let config = TempDir::new()?;
         let id = Uuid::new_v4();
         let mut registry = LibraryRegistry::load(config.path())?;
         create_replica(config.path(), &mut registry, id, "Replica", "owner").await?;
@@ -681,7 +887,7 @@ mod scan_task_tests {
         let (config, node_id, library) = open_test_library().await?;
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/startup_0.ogg");
         for name in names {
-            std::fs::copy(&source, Path::new(&library.media_root).join(name))?;
+            fs::copy(&source, Path::new(&library.media_root).join(name))?;
         }
         let store = library.library_sync.record_store();
         scan_audio_library(
@@ -704,7 +910,7 @@ mod scan_task_tests {
 
     #[derive(Default)]
     struct Capture {
-        states: std::sync::Mutex<Vec<LibraryTaskState>>,
+        states: std_sync::Mutex<Vec<LibraryTaskState>>,
         changed: Notify,
     }
 
@@ -781,6 +987,129 @@ mod scan_task_tests {
     }
 
     #[tokio::test]
+    async fn changed_audio_evicts_recommendations_even_when_analysis_fails() -> Result<()> {
+        use database::actions::analysis::analysis_audio_library;
+        use database::actions::recommendation::get_recommendation_by_file_id;
+        use database::entities::{media_analysis, media_files};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let (_config, node_id, library) =
+            open_test_library_with_audio_files(&["track.ogg"]).await?;
+        assert_eq!(
+            analysis_audio_library(
+                Arc::clone(&library.fsio),
+                &library.main_db,
+                Path::new(&library.media_root),
+                1,
+                ComputingDevice::Cpu,
+                |_, _| {},
+                None,
+            )
+            .await?,
+            1
+        );
+        sync_recommendation(&library.main_db, &library.recommend_db).await?;
+        let file = media_files::Entity::find()
+            .filter(media_files::Column::FileName.eq("track.ogg"))
+            .one(library.main_db.as_ref())
+            .await?
+            .expect("scanned track");
+        assert!(get_recommendation_by_file_id(&library.recommend_db, file.id, 1).is_ok());
+
+        // Replace the audio and rescan. The scan must drop the loaded vector
+        // before it deletes the analysis row.
+        let path = Path::new(&library.media_root).join("track.ogg");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/startup_1.ogg"),
+            &path,
+        )?;
+        let changed = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_times(std::fs::FileTimes::new().set_modified(changed))?;
+        let capture = Arc::new(Capture::default());
+        let request = ScanAudioLibraryRequest {
+            call_id: None,
+            force: false,
+        };
+        request
+            .handle(
+                (
+                    Some(library.clone()),
+                    Arc::new(node_id),
+                    capture.clone(),
+                    Arc::new(RwLock::new(SyncSettings::default())),
+                    Arc::new(StdMutex::new(LibraryTaskOwner::default())),
+                ),
+                None,
+                &request,
+            )
+            .await?;
+        assert_eq!(
+            wait_for_task_outcome(&capture, LibraryTaskKind::Scan)
+                .await?
+                .0,
+            LibraryTaskEnd::Scan(ScanOutcome::Finished)
+        );
+        assert!(
+            library
+                .recommend_db
+                .vectors()
+                .iter()
+                .all(|(id, _)| *id != file.id as u32),
+            "the scan must evict the changed track's old features"
+        );
+        assert!(get_recommendation_by_file_id(&library.recommend_db, file.id, 1).is_err());
+
+        // A failing analysis must not bring the old features back.
+        library
+            .main_db
+            .execute_unprepared(
+                "CREATE TRIGGER reject_analysis BEFORE INSERT ON media_analysis BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+            )
+            .await?;
+        let capture = Arc::new(Capture::default());
+        let request = AnalyzeAudioLibraryRequest {
+            call_id: None,
+            computing_device: ComputingDeviceRequest::Cpu,
+            workload_factor: 1.0,
+        };
+        request
+            .handle(
+                (
+                    Some(library.clone()),
+                    Arc::new(StdMutex::new(LibraryTaskOwner::default())),
+                    capture.clone(),
+                ),
+                None,
+                &request,
+            )
+            .await?;
+        assert_eq!(
+            wait_for_task_outcome(&capture, LibraryTaskKind::Analyze)
+                .await?
+                .0,
+            LibraryTaskEnd::Analysis(AnalysisOutcome::Failed(AnalysisFailure::AnalysisFailed))
+        );
+        assert!(
+            library
+                .recommend_db
+                .vectors()
+                .iter()
+                .all(|(id, _)| *id != file.id as u32),
+            "a failed analysis must not leave stale features behind"
+        );
+        assert!(
+            media_analysis::Entity::find()
+                .all(library.main_db.as_ref())
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn fingerprint_write_failure_ends_failed_with_fingerprinting_error() -> Result<()> {
         let (_config, _node_id, library) =
             open_test_library_with_audio_files(&["track.ogg"]).await?;
@@ -819,7 +1148,7 @@ mod scan_task_tests {
 
         let (_config, _node_id, library) =
             open_test_library_with_audio_files(&["bad.ogg", "good.ogg"]).await?;
-        std::fs::write(
+        fs::write(
             Path::new(&library.media_root).join("bad.ogg"),
             b"not an audio file",
         )?;
@@ -1052,7 +1381,7 @@ mod scan_task_tests {
     async fn scan_lifecycle_scanning_an_open_replica_scans_its_folder() -> Result<()> {
         let (_config, node_id, library) = open_test_library().await?;
         let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/startup_0.ogg");
-        std::fs::copy(audio, Path::new(&library.media_root).join("track.ogg"))?;
+        fs::copy(audio, Path::new(&library.media_root).join("track.ogg"))?;
         let record_id = library.descriptor.record_id.0.to_string();
         let owner = Arc::new(StdMutex::new(LibraryTaskOwner::default()));
         let capture = Arc::new(Capture::default());
@@ -1126,7 +1455,7 @@ mod scan_task_tests {
         let library = pool
             .acquire_ui(record.catalog_library_id().unwrap())
             .await?;
-        std::fs::rename(media, config.path().join("offline"))?;
+        fs::rename(media, config.path().join("offline"))?;
         let capture = Arc::new(Capture::default());
         let request = ScanAudioLibraryRequest {
             call_id: None,
@@ -1159,7 +1488,7 @@ mod scan_task_tests {
     async fn a_scan_reports_its_phases_and_ends_in_the_phase_it_reached() -> Result<()> {
         let (_config, node_id, library) = open_test_library().await?;
         let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/startup_0.ogg");
-        std::fs::copy(audio, Path::new(&library.media_root).join("track.ogg"))?;
+        fs::copy(audio, Path::new(&library.media_root).join("track.ogg"))?;
         let capture = Arc::new(Capture::default());
         let request = ScanAudioLibraryRequest {
             call_id: None,
@@ -1210,6 +1539,59 @@ mod scan_task_tests {
                 | LibraryTaskState::DeduplicationRunning { .. }
                 | LibraryTaskState::DeduplicationEnded { .. }
         )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_controller_receives_a_scan_failure_after_an_android_folder_becomes_unavailable()
+    -> Result<()> {
+        use crate::{backends::remote::decode_message, server::WebSocketService};
+
+        let mut owner = LibraryTaskOwner::default();
+        let (running, _) = owner.start("library", LibraryTaskKind::Scan)?;
+        let run = running.run_id().unwrap();
+        owner.attach_worker("library", LibraryTaskKind::Scan, run, task::spawn(async {}));
+        owner
+            .end(
+                "library",
+                run,
+                LibraryTaskEnd::Scan(ScanOutcome::Failed(ScanFailure::DocumentFolderUnavailable)),
+                0,
+                0,
+            )
+            .unwrap();
+        let service = Arc::new(WebSocketService::new());
+        let mut broadcasts = service.broadcast_tx.subscribe();
+        let request = CancelTaskRequest {
+            record_id: "library".into(),
+            r#type: CancelTaskType::ScanAudioLibrary,
+            call_id: None,
+        };
+        let peer = Session {
+            fingerprint: "peer".into(),
+            public_key: "key".into(),
+            base_url: "https://localhost".parse()?,
+        };
+        let response = timeout(
+            TEST_DEADLINE,
+            request.handle(
+                (Arc::new(StdMutex::new(owner)), service),
+                Some(peer),
+                &request,
+            ),
+        )
+        .await??
+        .expect("cancel response");
+        let (_, bytes, _) = decode_message(&broadcasts.try_recv()?).expect("broadcast");
+        let event = rinf::deserialize::<LibraryTaskStateChanged>(&bytes)?;
+        assert_eq!(event.state, response.state);
+        assert!(matches!(
+            response.state,
+            LibraryTaskState::ScanEnded {
+                outcome: ScanOutcome::Failed(ScanFailure::ScanFailed),
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -1265,6 +1647,107 @@ mod scan_task_tests {
             }
         ));
         cancel.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancel_of_an_old_run_does_not_replace_the_restarted_run() -> Result<()> {
+        let owner = Arc::new(StdMutex::new(LibraryTaskOwner::default()));
+        let capture = Arc::new(Capture::default());
+        let (old_running, old_token) = owner
+            .lock()
+            .unwrap()
+            .start("library", LibraryTaskKind::Scan)?;
+        let LibraryTaskState::ScanRunning {
+            run_id: old_run, ..
+        } = old_running.clone()
+        else {
+            anyhow::bail!("expected a running scan");
+        };
+        capture.broadcast(&LibraryTaskStateChanged {
+            state: old_running.clone(),
+        });
+        let (stopped_tx, stopped_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let worker = task::spawn(async move {
+            old_token.cancelled().await;
+            let _ = stopped_tx.send(());
+            let _ = release_rx.await;
+        });
+        owner
+            .lock()
+            .unwrap()
+            .attach_worker("library", LibraryTaskKind::Scan, &old_run, worker);
+
+        // Two independently admitted request sources both capture the old
+        // run's cancelled state before they wait for its worker to stop.
+        let first = CancelTaskRequest {
+            call_id: None,
+            record_id: "library".into(),
+            r#type: CancelTaskType::ScanAudioLibrary,
+        };
+        let second = CancelTaskRequest {
+            call_id: None,
+            record_id: "library".into(),
+            r#type: CancelTaskType::ScanAudioLibrary,
+        };
+        let mut first_cancel =
+            Box::pin(first.handle((owner.clone(), capture.clone()), None, &first));
+        let mut second_cancel =
+            Box::pin(second.handle((owner.clone(), capture.clone()), None, &second));
+        assert!(matches!(poll!(first_cancel.as_mut()), Poll::Pending));
+        assert!(matches!(poll!(second_cancel.as_mut()), Poll::Pending));
+        timeout(TEST_DEADLINE, stopped_rx).await??;
+
+        let _ = release_tx.send(());
+        let first_response = first_cancel.await?.unwrap();
+        assert!(matches!(
+            first_response.state,
+            LibraryTaskState::ScanEnded {
+                outcome: ScanOutcome::Cancelled,
+                ..
+            }
+        ));
+
+        // The old worker has stopped, so a new run can start while the second
+        // cancel is still waiting to resume.
+        let (restarted, restarted_token) = owner
+            .lock()
+            .unwrap()
+            .start("library", LibraryTaskKind::Scan)?;
+        let LibraryTaskState::ScanRunning {
+            run_id: new_run, ..
+        } = restarted.clone()
+        else {
+            anyhow::bail!("expected a running scan");
+        };
+        capture.broadcast(&LibraryTaskStateChanged {
+            state: restarted.clone(),
+        });
+
+        let second_response = second_cancel.await?.unwrap();
+
+        assert_eq!(second_response.state, restarted);
+        assert_eq!(
+            owner
+                .lock()
+                .unwrap()
+                .current("library", LibraryTaskKind::Scan),
+            restarted
+        );
+        assert!(!restarted_token.is_cancelled());
+        let states = capture.states();
+        let restarted_at = states
+            .iter()
+            .position(|state| state.run_id() == Some(new_run.as_str()))
+            .expect("the restarted run was broadcast");
+        assert!(
+            states[restarted_at..]
+                .iter()
+                .all(|state| state.run_id() != Some(old_run.as_str())),
+            "a late cancel broadcast the old run after the restart: {states:?}"
+        );
+        assert_ne!(old_run, new_run);
         Ok(())
     }
 }

@@ -1,4 +1,14 @@
+use anyhow::Error;
 use database::sync::LibrarySyncStore;
+use fsio::ObjectStoreCapabilities;
+use reqwest::Client;
+use std::cmp;
+use std::fmt;
+use std::fs;
+use std::result;
+use std::sync as std_sync;
+use tokio::task;
+use tokio::time as tokio_time;
 use tokio::{
     runtime::Handle,
     time::{Duration, timeout},
@@ -6,6 +16,7 @@ use tokio::{
 use uuid::Uuid;
 pub mod broadcastable;
 pub mod diagnostics;
+pub mod file_dialog;
 pub mod nid;
 pub mod player;
 pub mod sync_settings;
@@ -28,7 +39,7 @@ use std::{
 use crate::handlers::local_libraries::publish_library_records_changed;
 use crate::node::{NodeContext, NodeSlot};
 use anyhow::{Context, Result};
-use fsio::{FileIoError, FsIo, OpenDalConfig, OpenDalObjectStore};
+use fsio::{FileIoError, FsIo, OpenDalConfig, OpenDalObjectStore, is_document_root_unavailable};
 use log::info;
 use scrobbling::manager::ScrobblingServiceManager;
 use tokio::sync::{Mutex, RwLock};
@@ -47,9 +58,11 @@ use ::database::{
     },
     credentials::{Credential, CredentialRef, CredentialStore, Secret},
     entities::media_files,
+    error::NewerLibraryDatabase,
     library_registry::{
         CatalogPlacement, FsAdapter, InvalidRecord, LibraryRecord, LibraryRecordId,
-        LibraryRegistry, ProtocolAdapter, RuneForwardMode, SubsonicOpenMode, resolve_library,
+        LibraryRegistry, ProtocolAdapter, RuneForwardMode, ServiceKind, SubsonicOpenMode,
+        resolve_library_with_db_root,
     },
     playing_item::{MediaFileHandle, PlayingItemMetadataSummary},
 };
@@ -73,6 +86,9 @@ use crate::messages::*;
 use crate::request_error::ExpectedRequestError;
 use crate::request_owner::Implementation;
 use crate::server::ServerManager;
+use crate::service::ServiceBinding;
+use crate::service::lists::delete_kept_lists;
+use crate::service::registry::VerifiedSignIn;
 use crate::subsonic_binding::SubsonicBinding;
 use subsonic::{SubsonicClient, SubsonicCredentials, SubsonicError, SubsonicServerError};
 use url::Url;
@@ -140,6 +156,34 @@ pub fn require_library(library: Option<LibraryHandle>) -> Result<LibraryHandle> 
     })
 }
 
+/// The local library a request about this device's own data works on, as the UI has it open. A
+/// streaming service library keeps no such data on this device, so while one is open there is
+/// none, and such a request answers as if there were nothing to read or change.
+#[derive(Clone)]
+pub struct LocalLibrary {
+    library: Option<LibraryHandle>,
+    service_open: bool,
+}
+
+impl LocalLibrary {
+    pub fn from_global(params: &GlobalParams) -> Self {
+        Self {
+            library: params.library.clone(),
+            service_open: params.node.service_library_open(),
+        }
+    }
+
+    /// The local library, or none while a service library is open. Without any open library it
+    /// is the expected `Unavailable` error that `require_library` gives.
+    pub fn or_service(self) -> Result<Option<LibraryHandle>> {
+        match (self.library, self.service_open) {
+            (Some(library), _) => Ok(Some(library)),
+            (None, true) => Ok(None),
+            (None, false) => require_library(None).map(Some),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GlobalParams {
     pub node: Arc<NodeContext>,
@@ -152,8 +196,10 @@ pub struct GlobalParams {
     pub config_path: Arc<String>,
     pub sync_settings: Arc<RwLock<sync_settings::SyncSettings>>,
     pub node_id: Arc<String>,
+    /// Stops admission before the UI listener token is retired.
+    pub handoff_token: Arc<CancellationToken>,
     pub main_token: Arc<CancellationToken>,
-    pub library_tasks: Arc<std::sync::Mutex<LibraryTaskOwner>>,
+    pub library_tasks: Arc<std_sync::Mutex<LibraryTaskOwner>>,
     pub player: Arc<Mutex<dyn Playable>>,
     pub sfx_player: Arc<Mutex<SfxPlayer>>,
     pub scrobbler: Arc<Mutex<dyn ScrobblingServiceManager>>,
@@ -185,18 +231,17 @@ pub async fn initialize_library_replica(
 ) -> Result<LibrarySyncStore> {
     let device_id = Uuid::parse_str(device_id)?;
     let token_dir = config_dir.join("causal-writer-identities");
-    std::fs::create_dir_all(&token_dir).context("Create causal writer identity directory")?;
+    fs::create_dir_all(&token_dir).context("Create causal writer identity directory")?;
     let token_path = token_dir.join(format!("{library_id}.token"));
-    let file_token = match std::fs::read_to_string(&token_path) {
+    let file_token = match fs::read_to_string(&token_path) {
         Ok(value) => Uuid::parse_str(value.trim()).context("Read causal writer identity")?,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let token = Uuid::new_v4();
             let temporary = token_dir.join(format!("{library_id}.{}.tmp", Uuid::new_v4()));
-            std::fs::write(&temporary, token.to_string())
-                .context("Write causal writer identity")?;
-            std::fs::rename(&temporary, &token_path).context("Install causal writer identity")?;
+            fs::write(&temporary, token.to_string()).context("Write causal writer identity")?;
+            fs::rename(&temporary, &token_path).context("Install causal writer identity")?;
             Uuid::parse_str(
-                std::fs::read_to_string(&token_path)
+                fs::read_to_string(&token_path)
                     .context("Read installed causal writer identity")?
                     .trim(),
             )?
@@ -215,7 +260,7 @@ pub async fn initialize_library_replica(
 }
 
 impl Debug for GlobalParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GlobalParams")
             .field("library_id", &self.library_id)
             .finish()
@@ -350,11 +395,22 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
-    fn handle_set_library_background_sync_request(
+    fn handle_sync_share_library_request(
         &self,
         node: &NodeSlot,
-        request: &SetLibraryBackgroundSyncRequest,
-    ) -> impl Future<Output = Result<Option<SetLibraryBackgroundSyncResponse>>> + Send {
+        request: &SyncShareLibraryRequest,
+    ) -> impl Future<Output = Result<Option<SyncShareLibraryResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
+    fn handle_set_online_lyrics_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetOnlineLyricsRequest,
+    ) -> impl Future<Output = Result<Option<SetOnlineLyricsResponse>>> + Send {
         async move {
             let node = node.current().await?;
             request.handle(node, None, request).await
@@ -446,78 +502,6 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
-    fn handle_start_server_request(
-        &self,
-        node: &NodeSlot,
-        request: &StartServerRequest,
-    ) -> impl Future<Output = Result<Option<StartServerResponse>>> + Send {
-        async move {
-            let node = node.current().await?;
-            let manager = node
-                .server_manager
-                .get()
-                .cloned()
-                .context("Server manager is not initialized")?;
-            request
-                .handle(
-                    (node.config_path.clone(), manager, node.run_mode),
-                    None,
-                    request,
-                )
-                .await
-        }
-    }
-
-    fn handle_stop_server_request(
-        &self,
-        node: &NodeSlot,
-        request: &StopServerRequest,
-    ) -> impl Future<Output = Result<Option<StopServerResponse>>> + Send {
-        async move {
-            let node = node.current().await?;
-            let manager = node
-                .server_manager
-                .get()
-                .cloned()
-                .context("Server manager is not initialized")?;
-            request.handle(manager, None, request).await
-        }
-    }
-
-    fn handle_start_broadcast_request(
-        &self,
-        node: &NodeSlot,
-        request: &StartBroadcastRequest,
-    ) -> impl Future<Output = Result<Option<StartBroadcastResponse>>> + Send {
-        async move {
-            let node = node.current().await?;
-            request
-                .handle(
-                    (
-                        Arc::clone(&node.device_scanner),
-                        node.config_path.clone(),
-                        node.run_mode,
-                    ),
-                    None,
-                    request,
-                )
-                .await
-        }
-    }
-
-    fn handle_stop_broadcast_request(
-        &self,
-        node: &NodeSlot,
-        request: &StopBroadcastRequest,
-    ) -> impl Future<Output = Result<Option<StopBroadcastResponse>>> + Send {
-        async move {
-            let node = node.current().await?;
-            request
-                .handle((Arc::clone(&node.device_scanner),), None, request)
-                .await
-        }
-    }
-
     fn handle_start_listening_request(
         &self,
         node: &NodeSlot,
@@ -556,7 +540,7 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         async move {
             let node = node.current().await?;
             request
-                .handle(Arc::clone(&node.gui_broadcaster), None, request)
+                .handle((Arc::clone(&node.gui_broadcaster), node), None, request)
                 .await
         }
     }
@@ -567,8 +551,8 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &SetVisualizerScenesRequest,
     ) -> impl Future<Output = Result<Option<()>>> + Send {
         async move {
-            node.current().await?;
-            request.handle((), None, request).await
+            let node = node.current().await?;
+            request.handle(node, None, request).await
         }
     }
 
@@ -591,8 +575,8 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &VisualizerSupportRequest,
     ) -> impl Future<Output = Result<Option<VisualizerSupportResponse>>> + Send {
         async move {
-            node.current().await?;
-            request.handle((), None, request).await
+            let node = node.current().await?;
+            request.handle(node, None, request).await
         }
     }
 
@@ -602,8 +586,8 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         request: &ListVisualizerPresetsRequest,
     ) -> impl Future<Output = Result<Option<ListVisualizerPresetsResponse>>> + Send {
         async move {
-            node.current().await?;
-            request.handle((), None, request).await
+            let node = node.current().await?;
+            request.handle(node, None, request).await
         }
     }
 
@@ -652,18 +636,7 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
     ) -> impl Future<Output = Result<Option<SetSyncSettingsResponse>>> + Send {
         async move {
             let node = node.current().await?;
-            request
-                .handle(
-                    (
-                        Arc::clone(&node.sync_settings),
-                        node.config_path.clone(),
-                        node.server_manager.get().cloned(),
-                        node.run_mode,
-                    ),
-                    None,
-                    request,
-                )
-                .await
+            request.handle(node, None, request).await
         }
     }
 
@@ -862,6 +835,62 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_register_service_library_request(
+        &self,
+        node: &NodeSlot,
+        request: &RegisterServiceLibraryRequest,
+    ) -> impl Future<Output = Result<Option<RegisterLibraryResponse>>> + Send {
+        async move {
+            let node = node.current().await.map_err(|_| {
+                registration_failure(
+                    RegisterLibraryFailureKind::Storage,
+                    "Could not access library storage",
+                )
+            })?;
+            register_service_library_on_node(request, &node)
+                .await
+                .map(Some)
+        }
+    }
+
+    fn handle_sign_in_service_library_request(
+        &self,
+        node: &NodeSlot,
+        request: &SignInServiceLibraryRequest,
+    ) -> impl Future<Output = Result<Option<SignInServiceLibraryResponse>>> + Send {
+        async move {
+            let node = node.current().await.map_err(|_| {
+                registration_failure(
+                    RegisterLibraryFailureKind::Storage,
+                    "Could not access library storage",
+                )
+            })?;
+            sign_in_service_library_on_node(request, &node).await?;
+            Ok(Some(SignInServiceLibraryResponse {
+                call_id: request.call_id,
+            }))
+        }
+    }
+
+    fn handle_sign_out_service_library_request(
+        &self,
+        node: &NodeSlot,
+        request: &SignOutServiceLibraryRequest,
+    ) -> impl Future<Output = Result<Option<SignOutServiceLibraryResponse>>> + Send {
+        async move {
+            let node = node.current().await.map_err(|_| {
+                registration_failure(
+                    RegisterLibraryFailureKind::Storage,
+                    "Could not access library storage",
+                )
+            })?;
+            sign_out_service_library_on_node(request, &node).await?;
+            Ok(Some(SignOutServiceLibraryResponse {
+                call_id: request.call_id,
+            }))
+        }
+    }
+
     fn handle_register_open_dal_library_request(
         &self,
         node: &NodeSlot,
@@ -957,7 +986,7 @@ pub(crate) async fn detect_opendal_share_data(
         let prefix = format!("devices/{}.1", Uuid::new_v4());
         store.probe(&prefix).await
     } else {
-        Ok(fsio::ObjectStoreCapabilities::default())
+        Ok(ObjectStoreCapabilities::default())
     };
     classify_opendal_share_data(library, probe)
 }
@@ -1063,7 +1092,7 @@ pub(crate) async fn register_opendal_library_on_node(
     let is_webdav = matches!(&request.service, OpenDalLibraryService::WebDav { .. });
     let fs_config = config.clone();
     let handle = Handle::current();
-    let probe = tokio::task::spawn_blocking(move || {
+    let probe = task::spawn_blocking(move || {
         catch_unwind(AssertUnwindSafe(|| -> Result<usize, FileIoError> {
             let fsio = FsIo::new_opendal(fs_config, handle)?;
             let nodes = fsio.walk_dir(Path::new(""), false)?.nodes;
@@ -1329,7 +1358,6 @@ pub(crate) async fn register_opendal_library_on_node(
             },
         }],
         catalog,
-        background_sync: true,
     };
     let stored = if record.validate().is_err() {
         Err(anyhow::anyhow!("invalid record"))
@@ -1363,9 +1391,9 @@ pub(crate) async fn register_opendal_library_on_node(
 /// A failed library registration of `kind`; the detail goes to the logs.
 fn registration_failure(
     kind: RegisterLibraryFailureKind,
-    detail: impl std::fmt::Display + Send + Sync + 'static,
+    detail: impl fmt::Display + Send + Sync + 'static,
 ) -> anyhow::Error {
-    anyhow::Error::new(ExpectedRequestError::LibraryRegistrationFailed { kind }).context(detail)
+    Error::new(ExpectedRequestError::LibraryRegistrationFailed { kind }).context(detail)
 }
 
 async fn register_local_library(
@@ -1404,12 +1432,22 @@ pub(crate) async fn register_local_library_on_node(
         });
     }
     let result = async {
-        if request.mode == Some(LibraryInitializeMode::Redirected) {
+        if matches!(state, LibraryState::Uninitialized)
+            && request.mode == Some(LibraryInitializeMode::Redirected)
+        {
             create_redirect(&fsio, path).await?;
         }
         let mode = check_storage_mode(&fsio, path)?;
         let mut registry = LibraryRegistry::load(Path::new(&*config))?;
-        resolve_library(&fsio, &mut registry, path, &request.alias, mode).await
+        resolve_library_with_db_root(
+            &fsio,
+            &mut registry,
+            node.library_pool.db_root(),
+            path,
+            &request.alias,
+            mode,
+        )
+        .await
     }
     .await;
     match result {
@@ -1517,7 +1555,7 @@ pub(crate) async fn register_subsonic_library_on_node(
             ));
         }
     };
-    let http = match reqwest::Client::builder()
+    let http = match Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
         .build()
@@ -1538,7 +1576,7 @@ pub(crate) async fn register_subsonic_library_on_node(
         },
         http,
     );
-    let probe = match tokio::time::timeout(Duration::from_secs(5), client.probe()).await {
+    let probe = match tokio_time::timeout(Duration::from_secs(5), client.probe()).await {
         Err(_) => {
             return Err(registration_failure(
                 RegisterLibraryFailureKind::SubsonicUnreachable,
@@ -1638,7 +1676,6 @@ pub(crate) async fn register_subsonic_library_on_node(
         },
         fs: Vec::new(),
         catalog: CatalogPlacement::None,
-        background_sync: false,
     };
     if record.validate().is_err() {
         let _ = node.credentials.remove(credential).await;
@@ -1698,7 +1735,7 @@ pub(crate) async fn replace_subsonic_credential_on_node(
         Ok(endpoint) => endpoint,
         Err(()) => return Err(credential_failure(Kind::InvalidRecord)),
     };
-    let http = match reqwest::Client::builder()
+    let http = match Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
         .build()
@@ -1706,15 +1743,12 @@ pub(crate) async fn replace_subsonic_credential_on_node(
         Ok(http) => http,
         Err(_) => return Err(credential_failure(Kind::Storage)),
     };
-    let client = SubsonicClient::new(
-        endpoint,
-        SubsonicCredentials::Password {
-            user: request.username.clone(),
-            password: request.password.clone(),
-        },
-        http,
-    );
-    match timeout(Duration::from_secs(5), client.probe()).await {
+    let replacement = SubsonicCredentials::Password {
+        user: request.username.clone(),
+        password: request.password.clone(),
+    };
+    let client = SubsonicClient::new(endpoint, replacement, http);
+    let probe = match timeout(Duration::from_secs(5), client.probe()).await {
         Err(_) => return Err(credential_failure(Kind::SubsonicUnreachable)),
         Ok(Err(SubsonicError::Transport(_) | SubsonicError::HttpStatus(_))) => {
             return Err(credential_failure(Kind::SubsonicUnreachable));
@@ -1727,27 +1761,45 @@ pub(crate) async fn replace_subsonic_credential_on_node(
             ..
         })) => return Err(credential_failure(Kind::SubsonicWrongCredentials)),
         Ok(Err(_)) => return Err(credential_failure(Kind::SubsonicWrongCredentials)),
-        Ok(Ok(_)) => {}
-    }
-    match node
-        .credentials
-        .replace(
-            *credential,
-            Credential {
-                username: request.username.clone(),
-                secret: Secret::new(request.password.as_bytes().to_vec()),
-            },
-        )
-        .await
+        Ok(Ok(probe)) => probe,
+    };
     {
-        Ok(()) => {
-            if let Err(error) = publish_library_records_changed(node).await {
-                log::warn!("Could not publish library record change: {error:#}");
+        let _commit = node.subsonic_credential_commit.lock().await;
+        let verified = Credential {
+            username: request.username.clone(),
+            secret: Secret::new(request.password.as_bytes().to_vec()),
+        };
+        let previous = node
+            .credentials
+            .get(*credential)
+            .await
+            .ok()
+            .map(|previous| previous.username);
+        node.credentials
+            .replace(*credential, &verified)
+            .await
+            .map_err(|_| credential_failure(Kind::Storage))?;
+        let config_dir = Path::new(&*node.config_path);
+        let library_id = record.catalog_library_id().unwrap_or(record_id.0);
+        match node.service_binding(record_id.0)? {
+            Some(binding) => binding.renew_sign_in(&verified),
+            // Another username is another account, whose lists the closed library's kept ones
+            // are not. They are never given to it, so a deletion that fails leaves only files
+            // nothing reads.
+            None if previous.is_some_and(|previous| previous != verified.username) => {
+                if let Err(error) = delete_kept_lists(config_dir, library_id).await {
+                    log::warn!("Could not delete the lists of another account: {error}");
+                }
             }
-            Ok(())
+            None => {}
         }
-        Err(_) => Err(credential_failure(Kind::Storage)),
+        // The library opens next time with the roles the server gives the new sign-in.
+        SubsonicBinding::keep_verified_probe(config_dir, library_id, &verified.username, probe);
     }
+    if let Err(error) = publish_library_records_changed(node).await {
+        log::warn!("Could not publish library record change: {error:#}");
+    }
+    Ok(())
 }
 
 /// A failed credential replacement, typed like a failed Subsonic registration.
@@ -1833,6 +1885,218 @@ fn subsonic_probe_failure(error: SubsonicError) -> anyhow::Error {
     registration_failure(kind, detail)
 }
 
+/// Registers the library of a streaming service that signs in on this device, once the service
+/// accepts the platform's sign-in. The sign-in stays in memory: neither the record nor the
+/// credential store gets it. The service has one account on this device, so registering again
+/// signs the library registered before in.
+pub(crate) async fn register_service_library_on_node(
+    request: &RegisterServiceLibraryRequest,
+    node: &Arc<NodeContext>,
+) -> Result<RegisterLibraryResponse> {
+    let protocol = ProtocolAdapter::from(request.service);
+    let Some(service) = protocol.service() else {
+        return Err(registration_failure(
+            RegisterLibraryFailureKind::InvalidSource,
+            "The record is not a streaming service's",
+        ));
+    };
+    // A sign-out of the library registered already that comes while its service checks the
+    // sign-in stands (see `sign_in_service_record`).
+    let registered = LibraryRegistry::load(Path::new(&*node.config_path))
+        .ok()
+        .and_then(|registry| {
+            registry
+                .libraries
+                .iter()
+                .find(|record| record.protocol.service() == Some(service))
+                .map(|record| record.record_id)
+        })
+        .map(|record_id| (record_id, node.services.sign_outs(record_id)));
+    let sign_in = verified_service_sign_in(node, service, &request.sign_in).await?;
+    let new_record = LibraryRecord {
+        record_id: LibraryRecordId(Uuid::new_v4()),
+        alias: request.alias.clone(),
+        library_id: None,
+        protocol,
+        fs: Vec::new(),
+        catalog: CatalogPlacement::None,
+    };
+    // No other device may reach the library, from the moment its record exists.
+    if service.signs_in_on_this_device() {
+        node.access_policy
+            .keep_on_this_device(new_record.record_id.0);
+    }
+    let (record, created) = LibraryRegistry::update(Path::new(&*node.config_path), |registry| {
+        if let Some(existing) = registry
+            .libraries
+            .iter()
+            .find(|record| record.protocol.service() == Some(service))
+        {
+            return Ok((existing.clone(), false));
+        }
+        registry.libraries.push(new_record.clone());
+        Ok((new_record, true))
+    })
+    .await
+    .map_err(|error| {
+        registration_failure(
+            RegisterLibraryFailureKind::Storage,
+            format!("Could not write library storage: {error:#}"),
+        )
+    })?;
+    let sign_outs = registered
+        .filter(|(record_id, _)| !created && *record_id == record.record_id)
+        .map(|(_, sign_outs)| sign_outs);
+    let signed_in = sign_in_service_record(node, record.record_id, sign_in, sign_outs).await;
+    // A record written here changes the list even when its sign-in then fails. A sign-in that
+    // worked has told the list itself.
+    if created
+        && signed_in.is_err()
+        && let Err(error) = publish_library_records_changed(node).await
+    {
+        log::warn!("Could not publish library record change: {error:#}");
+    }
+    signed_in?;
+    Ok(RegisterLibraryResponse {
+        call_id: None,
+        record: Some((&record).into()),
+        outcome: RegisterLibraryOutcome::Registered,
+    })
+}
+
+/// The service of the registered library of `record_id`, when its sign-in lives on this device.
+/// Failures are typed like a failed registration.
+fn service_signing_in_here(
+    node: &NodeContext,
+    record_id: &str,
+) -> Result<(LibraryRecordId, ServiceKind)> {
+    use RegisterLibraryFailureKind as Kind;
+    let Ok(record_id) = Uuid::parse_str(record_id).map(LibraryRecordId) else {
+        return Err(registration_failure(
+            Kind::InvalidRecord,
+            "The record id is invalid",
+        ));
+    };
+    let registry = LibraryRegistry::load(Path::new(&*node.config_path)).map_err(|error| {
+        registration_failure(
+            Kind::Storage,
+            format!("Could not read library storage: {error:#}"),
+        )
+    })?;
+    match registry
+        .record(record_id)
+        .ok()
+        .and_then(|record| record.protocol.service())
+    {
+        Some(service) if service.signs_in_on_this_device() => Ok((record_id, service)),
+        _ => Err(registration_failure(
+            Kind::InvalidRecord,
+            "The record is not a registered library that signs in on this device",
+        )),
+    }
+}
+
+/// Signs the registered service library of the request's record in. Failures are typed like
+/// a failed registration.
+pub(crate) async fn sign_in_service_library_on_node(
+    request: &SignInServiceLibraryRequest,
+    node: &Arc<NodeContext>,
+) -> Result<()> {
+    let (record_id, service) = service_signing_in_here(node, &request.record_id)?;
+    // A sign-out that comes while the service checks the sign-in stands.
+    let sign_outs = node.services.sign_outs(record_id);
+    let sign_in = verified_service_sign_in(node, service, &request.sign_in).await?;
+    sign_in_service_record(node, record_id, sign_in, Some(sign_outs)).await
+}
+
+/// Forgets the sign-in of the registered service library of the request's record. A library
+/// without a binding has no sign-in to forget.
+pub(crate) async fn sign_out_service_library_on_node(
+    request: &SignOutServiceLibraryRequest,
+    node: &Arc<NodeContext>,
+) -> Result<()> {
+    let (record_id, _) = service_signing_in_here(node, &request.record_id)?;
+    node.services.sign_out(record_id);
+    node.item_capabilities_changed();
+    publish_records_changed(node).await;
+    Ok(())
+}
+
+/// Tells the UI the list of records changed. The change itself is done, so a failure only
+/// leaves the UI to catch up with the next refresh.
+async fn publish_records_changed(node: &NodeContext) {
+    if let Err(error) = publish_library_records_changed(node).await {
+        log::warn!("Could not publish library record change: {error:#}");
+    }
+}
+
+/// Signs the service library of `record_id` in with a sign-in its service accepted, unless it
+/// was signed out since `sign_outs` were taken (see `ServiceRegistry::sign_in_since`). A removal
+/// writes the registry before it retires the binding, so the record is looked up again
+/// afterwards: a binding made for a record removed meanwhile must not stay signed in.
+async fn sign_in_service_record(
+    node: &NodeContext,
+    record_id: LibraryRecordId,
+    sign_in: VerifiedSignIn,
+    sign_outs: Option<u64>,
+) -> Result<()> {
+    let binding = match sign_outs {
+        Some(sign_outs) => node
+            .services
+            .sign_in_since(record_id, sign_in, sign_outs)
+            .ok_or_else(|| {
+                registration_failure(
+                    RegisterLibraryFailureKind::InvalidRecord,
+                    "The library was signed out during the sign-in",
+                )
+            })?,
+        None => node.services.sign_in(record_id, sign_in),
+    };
+    node.item_capabilities_changed();
+    // A registry that cannot be read proves nothing, so the binding stays as it is.
+    let registry = LibraryRegistry::load(Path::new(&*node.config_path)).map_err(|error| {
+        registration_failure(
+            RegisterLibraryFailureKind::Storage,
+            format!("Could not read library storage: {error:#}"),
+        )
+    })?;
+    if registry.record(record_id).is_ok() {
+        // The session may hold tracks of the library from before the sign-in, as after a
+        // restart. Now they can be named. Those the binding does not hold are read together
+        // first, off the session's event loop.
+        if let Ok(session) = node.session() {
+            tokio::spawn(async move {
+                let tracks = session.queued_tracks(record_id.0).await;
+                binding.read_tracks(tracks).await;
+                session.rename_queue();
+            });
+        }
+        publish_records_changed(node).await;
+        return Ok(());
+    }
+    node.services.retire(record_id).await;
+    node.item_capabilities_changed();
+    Err(registration_failure(
+        RegisterLibraryFailureKind::InvalidRecord,
+        "The record was removed during the sign-in",
+    ))
+}
+
+/// A platform sign-in to `service`, once the service accepted it.
+async fn verified_service_sign_in(
+    node: &NodeContext,
+    service: ServiceKind,
+    sign_in: &ServiceSignIn,
+) -> Result<VerifiedSignIn> {
+    node.services
+        .verify_sign_in(service, sign_in)
+        .await
+        .map_err(|failure| {
+            let (kind, detail) = failure.registration_failure();
+            registration_failure(kind, detail)
+        })
+}
+
 async fn open_library_by_record(
     node_slot: &NodeSlot,
     request: &OpenLibraryRequest,
@@ -1847,8 +2111,7 @@ async fn open_library_by_record(
 
 /// A library that could not be opened, of `kind`; the error goes to the logs.
 fn open_failure(kind: OpenLibraryFailureKind, error: anyhow::Error) -> anyhow::Error {
-    anyhow::Error::new(ExpectedRequestError::LibraryOpenFailed { kind })
-        .context(format!("{error:#}"))
+    Error::new(ExpectedRequestError::LibraryOpenFailed { kind }).context(format!("{error:#}"))
 }
 
 pub(crate) async fn open_library_by_record_on_node(
@@ -1967,16 +2230,35 @@ pub(crate) async fn open_library_by_record_on_node(
             )
             .await
         }
+        protocol @ ProtocolAdapter::AppleMusic => {
+            open_held_service_record(&node, record.record_id, protocol).await
+        }
     };
     match result {
         Ok(generation) => {
+            // The binding this open installed is the current one until another open replaces
+            // it, and its token is what `close_ui` matches, so the rollback below closes only
+            // this open's binding, never the one a later open installed meanwhile.
+            let installed_token = node
+                .current_ui()
+                .await
+                .ok()
+                .map(|params| params.main_token.clone());
             if let Err(error) = LibraryRegistry::update(Path::new(&*node.config_path), |registry| {
                 registry.last_open_record = Some(record_id);
                 Ok(())
             })
             .await
             {
-                log::error!("Could not persist last open library record: {error:#}");
+                // An open that its selection does not survive is not the open it reports, so
+                // the binding this one installed closes with it, matching the reported failure.
+                if let Some(token) = installed_token {
+                    node.close_ui(&token).await;
+                }
+                return failed(
+                    OpenLibraryFailureKind::Storage,
+                    error.context("Could not save the library as the last selection"),
+                );
             }
             Ok(OpenLibraryResponse {
                 call_id: request.call_id,
@@ -1996,33 +2278,59 @@ async fn open_subsonic_record(
     credential_ref: CredentialRef,
     play_on_this_device: bool,
 ) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
-    let credential = node
-        .credentials
-        .get(credential_ref)
-        .await
-        .map_err(|error| (OpenLibraryFailureKind::Storage, anyhow::Error::new(error)))?;
-    let password = String::from_utf8(credential.secret.as_bytes().to_vec())
-        .map_err(|error| (OpenLibraryFailureKind::Storage, error.into()))?;
+    let read_credential = || async {
+        node.credentials
+            .get(credential_ref)
+            .await
+            .map_err(|error| (OpenLibraryFailureKind::Storage, Error::new(error)))
+    };
     let endpoint = Url::parse(endpoint)
         .map_err(|error| (OpenLibraryFailureKind::RemoteProtocol, error.into()))?;
-    let client = SubsonicClient::new(
-        endpoint,
-        SubsonicCredentials::Password {
-            user: credential.username,
-            password,
-        },
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| {
-                (
-                    OpenLibraryFailureKind::Storage,
-                    anyhow::anyhow!("Could not create Subsonic client"),
-                )
-            })?,
-    );
-    let probe = match timeout(Duration::from_secs(10), client.probe()).await {
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| {
+            (
+                OpenLibraryFailureKind::Storage,
+                anyhow::anyhow!("Could not create Subsonic client"),
+            )
+        })?;
+    let config_dir = Path::new(&*node.config_path);
+    let mut credential = read_credential().await?;
+    let (client, kept_probe, result, commit) = loop {
+        let password = std::str::from_utf8(credential.secret.as_bytes())
+            .map_err(|error| (OpenLibraryFailureKind::Storage, error.into()))?;
+        let client = SubsonicClient::new(
+            endpoint.clone(),
+            SubsonicCredentials::Password {
+                user: credential.username.clone(),
+                password: password.to_owned(),
+            },
+            http.clone(),
+        );
+        // What the last check of the server found for this account, when the library was opened
+        // before with it. It opens from that and from its kept lists without waiting for the
+        // server, which it checks in the background. Opened for the first time, it keeps nothing
+        // to show, so it waits for the probe as before, and fails as before when the server
+        // cannot be reached or rejects the sign-in.
+        let kept_probe = SubsonicBinding::kept_probe(config_dir, library_id, &credential.username);
+        let result = match &kept_probe {
+            Some(probe) => Ok(Ok(probe.clone())),
+            None => timeout(Duration::from_secs(10), client.probe()).await,
+        };
+        let commit = node.subsonic_credential_commit.lock().await;
+        let current = read_credential().await?;
+        if credential.username == current.username
+            && credential.secret.as_bytes() == current.secret.as_bytes()
+        {
+            break (client, kept_probe, result, commit);
+        }
+        // Re-login won while the probe was in flight. Both the client and
+        // the roles returned by getUser must come from the saved credential.
+        credential = current;
+    };
+    let probe = match result {
         Err(_) => {
             return Err((
                 OpenLibraryFailureKind::RemoteUnreachable,
@@ -2052,15 +2360,22 @@ async fn open_subsonic_record(
             return Err((kind, anyhow::anyhow!(detail)));
         }
     };
-    let binding = Arc::new(SubsonicBinding::new(
-        client,
-        probe,
-        Path::new(&*node.config_path).to_path_buf(),
-        library_id,
-        play_on_this_device,
-        Arc::clone(&node.gui_broadcaster),
-        Arc::clone(node.visualizer()),
-    ));
+    let binding = Arc::<SubsonicBinding>::new_cyclic(|binding| {
+        SubsonicBinding::new(
+            client,
+            probe,
+            config_dir.to_path_buf(),
+            library_id,
+            play_on_this_device,
+            node.service_player_broadcaster(binding.clone()),
+            Arc::clone(node.visualizer()),
+        )
+    });
+    if kept_probe.is_none() {
+        binding.keep_probe();
+    }
+    // Register the cover cache so it can be cancelled when the library is removed
+    node.register_cover_cache(library_id, &binding.covers);
     // Like the local and remote paths, the opened library gets its own UI and GUI
     // listeners; attaching it releases the previous library's.
     let mut params = node
@@ -2070,59 +2385,182 @@ async fn open_subsonic_record(
     let params = Arc::new(params);
     node.attach_ui(&params).await;
     let generation = node
-        .set_open_subsonic_catalog(Some(record_id), binding)
+        .set_open_service_catalog(
+            Some(record_id),
+            Arc::clone(&binding) as Arc<dyn ServiceBinding>,
+        )
         .await
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
+    drop(commit);
     listen_local_gui(&params, &params.main_token);
+    if kept_probe.is_some() {
+        check_subsonic_server(node, &binding);
+    }
     Ok(generation)
 }
 
-pub(crate) async fn subsonic_binding_for_playback(
+/// Checks the server of a Subsonic library opened from what it kept, in the background. The
+/// probe the server gives replaces the kept one, and the UI hears the request slots it gives. A
+/// server that rejects the sign-in asks the UI for a new one, as a request it rejects does. A
+/// server that cannot be reached leaves the library as it is: the kept lists still show, and the
+/// requests that need the server fail as they do while it is down.
+fn check_subsonic_server(node: &Arc<NodeContext>, binding: &Arc<SubsonicBinding>) {
+    let node = Arc::downgrade(node);
+    let client = Arc::clone(&binding.client);
+    let check_over = binding.check_over();
+    let binding = Arc::downgrade(binding);
+    tokio::spawn(async move {
+        let probed = tokio::select! {
+            // A sign-in renewed meanwhile is the one the library keeps now, and what the server
+            // answers to the one before says nothing of it. A library closed meanwhile takes
+            // nothing from it.
+            _ = check_over.cancelled() => return,
+            probed = timeout(Duration::from_secs(10), client.probe()) => probed,
+        };
+        let Some(binding) = binding.upgrade() else {
+            return;
+        };
+        let Ok(probed) = probed else {
+            log::info!("The Subsonic server did not answer its check in time");
+            return;
+        };
+        if binding.take_check(probed)
+            && let Some(node) = node.upgrade()
+            && let Err(error) = node.publish_capabilities()
+        {
+            log::warn!("Could not publish the capabilities the server gives: {error:#}");
+        }
+    });
+}
+
+/// Opens the service library of `record_id`, whose sign-in lives in its binding, with the
+/// binding this device holds for it: the one its sign-in made, or else one made now, which
+/// answers from what it kept on disk until the platform signs it in, so the library opens
+/// offline too. A removal writes the registry before it retires the binding, so the record is
+/// looked up again once the binding is held: a binding made for a record removed meanwhile must
+/// not stay.
+async fn open_held_service_record(
+    node: &Arc<NodeContext>,
+    record_id: LibraryRecordId,
+    protocol: &ProtocolAdapter,
+) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+    let binding = protocol
+        .service()
+        .and_then(|service| node.services.hold(record_id, service));
+    let Some(binding) = binding else {
+        return Err((
+            OpenLibraryFailureKind::NotSupportedYet,
+            anyhow::anyhow!("The service's library is not opened by its binding"),
+        ));
+    };
+    // A registry that cannot be read proves nothing, so the binding stays as it is.
+    if let Ok(registry) = LibraryRegistry::load(Path::new(&*node.config_path))
+        && registry.record(record_id).is_err()
+    {
+        node.services.retire(record_id).await;
+        node.item_capabilities_changed();
+        return Err((
+            OpenLibraryFailureKind::RecordNotFound,
+            anyhow::anyhow!("The record was removed while it opened"),
+        ));
+    }
+    node.open_service_catalog(Some(record_id), binding)
+        .await
+        .map_err(|error| (OpenLibraryFailureKind::Storage, error))
+}
+
+/// The binding of the service library `library_id`: the open one, the one the node keeps, or one
+/// made from its record for this use.
+pub(crate) async fn service_binding_for_library(
     node: &NodeContext,
     library_id: Uuid,
-) -> Result<Arc<SubsonicBinding>> {
-    if let Some(binding) = node.subsonic_binding(library_id)? {
+) -> Result<Arc<dyn ServiceBinding>> {
+    if let Some(binding) = held_service_binding(node, library_id)? {
         return Ok(binding);
     }
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
     let record = registry
         .record(LibraryRecordId(library_id))
-        .map_err(|_| anyhow::Error::new(RemoteAudioError::LibraryUnavailable))?;
-    let ProtocolAdapter::SubsonicTranslate {
-        endpoint,
-        credential,
-        mode,
-    } = &record.protocol
-    else {
-        return Err(anyhow::Error::new(RemoteAudioError::LibraryUnavailable));
-    };
+        .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+    // A library whose sign-in lives in its binding, neither opened nor signed in since the app
+    // started, has none: a request about one of its items waits for the sign-in the platform
+    // makes, a typed failure the UI takes as such, never an internal one.
+    if record
+        .protocol
+        .service()
+        .is_some_and(ServiceKind::signs_in_on_this_device)
+    {
+        return Err(ExpectedRequestError::ServiceSignInRequired {
+            record_id: record.record_id.0.to_string(),
+        }
+        .into());
+    }
+    match &record.protocol {
+        ProtocolAdapter::SubsonicTranslate {
+            endpoint,
+            credential,
+            mode,
+        } => Ok(
+            subsonic_binding_from_record(node, library_id, endpoint, *credential, *mode).await?,
+        ),
+        ProtocolAdapter::Native
+        | ProtocolAdapter::RuneForward { .. }
+        | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)),
+    }
+}
+
+/// The library records of this node, as they are on disk now.
+pub(crate) fn load_registry(node: &NodeContext) -> Result<LibraryRegistry> {
+    LibraryRegistry::load(Path::new(&*node.config_path))
+}
+
+/// The binding this device holds for the service library `library_id`: the open one, or the one
+/// the node keeps, signed in or not yet. None when it holds none, as for a library neither
+/// opened nor signed in since the app started.
+pub(crate) fn held_service_binding(
+    node: &NodeContext,
+    library_id: Uuid,
+) -> Result<Option<Arc<dyn ServiceBinding>>> {
+    Ok(node
+        .service_binding(library_id)?
+        .or_else(|| node.services.held(LibraryRecordId(library_id))))
+}
+
+/// A new binding for the Subsonic library `library_id`, made from its record's fields.
+async fn subsonic_binding_from_record(
+    node: &NodeContext,
+    library_id: Uuid,
+    endpoint: &str,
+    credential: CredentialRef,
+    mode: SubsonicOpenMode,
+) -> Result<Arc<SubsonicBinding>> {
     let credential = node
         .credentials
-        .get(*credential)
+        .get(credential)
         .await
-        .map_err(|_| anyhow::Error::new(RemoteAudioError::CredentialsRejected))?;
+        .map_err(|_| Error::new(RemoteAudioError::CredentialsRejected))?;
     let password = String::from_utf8(credential.secret.as_bytes().to_vec())
-        .map_err(|_| anyhow::Error::new(RemoteAudioError::CredentialsRejected))?;
-    let endpoint = Url::parse(endpoint)
-        .map_err(|_| anyhow::Error::new(RemoteAudioError::LibraryUnavailable))?;
+        .map_err(|_| Error::new(RemoteAudioError::CredentialsRejected))?;
+    let endpoint =
+        Url::parse(endpoint).map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
     let client = SubsonicClient::new(
         endpoint,
         SubsonicCredentials::Password {
             user: credential.username,
             password,
         },
-        reqwest::Client::builder()
+        Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
-            .map_err(|_| anyhow::Error::new(RemoteAudioError::LibraryUnavailable))?,
+            .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?,
     );
-    let probe = tokio::time::timeout(Duration::from_secs(10), client.probe())
+    let probe = tokio_time::timeout(Duration::from_secs(10), client.probe())
         .await
-        .map_err(|_| anyhow::Error::new(RemoteAudioError::unreachable("Subsonic server timeout")))?
+        .map_err(|_| Error::new(RemoteAudioError::unreachable("Subsonic server timeout")))?
         .map_err(|error| match error {
             SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
-                anyhow::Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
+                Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
             }
             SubsonicError::Server {
                 kind:
@@ -2130,29 +2568,33 @@ pub(crate) async fn subsonic_binding_for_playback(
                     | SubsonicServerError::NotAuthorized
                     | SubsonicServerError::InvalidApiKey,
                 ..
-            } => anyhow::Error::new(RemoteAudioError::CredentialsRejected),
-            _ => anyhow::Error::new(RemoteAudioError::LibraryUnavailable),
+            } => Error::new(RemoteAudioError::CredentialsRejected),
+            _ => Error::new(RemoteAudioError::LibraryUnavailable),
         })?;
-    Ok(Arc::new(SubsonicBinding::new(
+    let binding = Arc::new(SubsonicBinding::new(
         client,
         probe,
         Path::new(&*node.config_path).to_path_buf(),
         library_id,
-        *mode == SubsonicOpenMode::PlayOnThisDevice,
+        mode == SubsonicOpenMode::PlayOnThisDevice,
         Arc::clone(&node.gui_broadcaster),
         Arc::clone(node.visualizer()),
-    )))
+    ));
+    // Register the cover cache so it can be cancelled when the library is removed
+    node.register_cover_cache(library_id, &binding.covers);
+    Ok(binding)
 }
 
 pub(crate) async fn playback_implementation_for_library(
     node: &NodeContext,
     library: &LibraryHandle,
 ) -> Result<Implementation> {
-    match &library.descriptor.protocol {
-        ProtocolAdapter::SubsonicTranslate { .. } => Ok(Implementation::Subsonic(
-            subsonic_binding_for_playback(node, library.library_id).await?,
-        )),
-        _ => Ok(Implementation::Local),
+    if library.descriptor.protocol.service().is_some() {
+        Ok(Implementation::Service(
+            service_binding_for_library(node, library.library_id).await?,
+        ))
+    } else {
+        Ok(Implementation::Local)
     }
 }
 
@@ -2160,15 +2602,15 @@ pub(crate) async fn playback_implementation_for_item(
     node: &NodeContext,
     library_id: Uuid,
 ) -> Result<Implementation> {
-    if let Some(binding) = node.subsonic_binding(library_id)? {
-        return Ok(Implementation::Subsonic(binding));
+    if let Some(binding) = node.service_binding(library_id)? {
+        return Ok(Implementation::Service(binding));
     }
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
     if let Ok(record) = registry.record(LibraryRecordId(library_id))
-        && matches!(&record.protocol, ProtocolAdapter::SubsonicTranslate { .. })
+        && record.protocol.service().is_some()
     {
-        return Ok(Implementation::Subsonic(
-            subsonic_binding_for_playback(node, library_id).await?,
+        return Ok(Implementation::Service(
+            service_binding_for_library(node, library_id).await?,
         ));
     }
     let library = node.library_pool.acquire(library_id).await?;
@@ -2197,6 +2639,15 @@ pub(crate) async fn record_library_item_played(
     let PlayingItem::LibraryTrack { library_id, .. } = item else {
         return Ok(());
     };
+    // A service counts the plays of its own tracks, which have no local statistics, and its
+    // library has no catalog on this device to look them up in.
+    let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
+    if registry
+        .record(LibraryRecordId(*library_id))
+        .is_ok_and(|record| record.protocol.service().is_some())
+    {
+        return Ok(());
+    }
     let library = node.library_pool.acquire(*library_id).await?;
     let implementation = playback_implementation_for_library(node, &library).await?;
     implementation.record_played(item, &library).await
@@ -2221,18 +2672,18 @@ async fn open_catalog_record(
     library_id: Uuid,
     path: Option<&str>,
     scrobbler: Arc<Mutex<ScrobblingManager>>,
-) -> std::result::Result<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+) -> result::Result<u64, (OpenLibraryFailureKind, anyhow::Error)> {
     if let Some(path) = path {
         #[cfg(not(target_os = "android"))]
         let fsio = FsIo::new();
         #[cfg(target_os = "android")]
         let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), path)
-            .map_err(|error| (OpenLibraryFailureKind::Storage, error.into()))?;
+            .map_err(Error::new)
+            .map_err(|error| (local_open_failure(&error), error))?;
         if let Some(missing) = MediaFolderMissing::of(record) {
             return Err((OpenLibraryFailureKind::MediaFolderMissing, missing.into()));
         }
-        check_library_state(&fsio, path)
-            .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
+        check_library_state(&fsio, path).map_err(|error| (local_open_failure(&error), error))?;
     }
     let opened = node
         .library_pool
@@ -2246,9 +2697,13 @@ async fn open_catalog_record(
 }
 
 /// Why the pool did not open a library on this device.
-fn local_open_failure(error: &anyhow::Error) -> OpenLibraryFailureKind {
+pub(crate) fn local_open_failure(error: &anyhow::Error) -> OpenLibraryFailureKind {
     if error.downcast_ref::<MediaFolderMissing>().is_some() {
         OpenLibraryFailureKind::MediaFolderMissing
+    } else if is_document_root_unavailable(error) {
+        OpenLibraryFailureKind::DocumentFolderUnavailable
+    } else if error.downcast_ref::<NewerLibraryDatabase>().is_some() {
+        OpenLibraryFailureKind::NewerVersion
     } else {
         OpenLibraryFailureKind::Storage
     }
@@ -2377,7 +2832,7 @@ pub fn determine_batch_size(workload_factor: f32) -> usize {
     let min_batch_size = 1;
     let max_batch_size = 1000;
 
-    std::cmp::min(std::cmp::max(batch_size, min_batch_size), max_batch_size)
+    cmp::min(cmp::max(batch_size, min_batch_size), max_batch_size)
 }
 
 pub fn process_cover_art_path(
@@ -2433,7 +2888,7 @@ pub async fn parse_media_files(
             let path = Path::new(lib_path.as_ref())
                 .join(&file.directory)
                 .join(&file.file_name);
-            tokio::task::spawn_blocking(move || fsio.canonicalize_path(&path))
+            task::spawn_blocking(move || fsio.canonicalize_path(&path))
                 .await
                 .context("media path task failed")?
         };
@@ -2511,13 +2966,20 @@ pub async fn files_to_playback_request<P: AsRef<Path>>(
     let fsio_for_paths = fsio.clone();
     let root = lib_path.as_ref().to_path_buf();
     let files_for_paths = files.to_vec();
-    let local_paths = tokio::task::spawn_blocking(move || {
+    let local_paths = task::spawn_blocking(move || {
         files_for_paths
             .iter()
             .map(|file| match file.file_id {
-                Some(_) => fsio_for_paths
-                    .canonicalize_path(&root.join(&file.directory).join(&file.file_name))
-                    .ok(),
+                Some(_) => {
+                    let relative = Path::new(&file.directory).join(&file.file_name);
+                    match fsio_for_paths.library_path_prefix(&root) {
+                        Some(prefix) => fsio_for_paths
+                            .canonicalize_path(&prefix.join(relative))
+                            .ok(),
+                        // The decoder opens the file through the granted document tree.
+                        None => Some(relative),
+                    }
+                }
                 None if let PlayingItem::IndependentFile(path) = &file.item => {
                     fsio_for_paths.canonicalize_path_str(path).ok()
                 }
@@ -2704,7 +3166,6 @@ mod moved_node_request_tests {
                 protocol: ProtocolAdapter::Native,
                 fs: vec![FsAdapter::Local { path: path.clone() }],
                 catalog: CatalogPlacement::InMediaRoot,
-                background_sync: true,
             });
             Ok(())
         })
@@ -2720,7 +3181,7 @@ mod moved_node_request_tests {
             .await?
             .expect("sync settings response with a UI library");
         assert_eq!(open_response.request_id, closed_response.request_id);
-        assert_eq!(open_response.listen, closed_response.listen);
+        assert_eq!(open_response.media_server, closed_response.media_server);
         assert!(matches!(
             (
                 open_response.missing_host_file,
@@ -2746,10 +3207,11 @@ mod local_open_failure_tests {
     use super::local_open_failure;
     use crate::{library_pool::MediaFolderMissing, messages::OpenLibraryFailureKind};
     use anyhow::Context;
+    use anyhow::Error;
 
     #[test]
     fn a_missing_folder_is_told_apart_from_other_storage_failures() {
-        let missing = anyhow::Error::new(MediaFolderMissing("/music".into()));
+        let missing = Error::new(MediaFolderMissing("/music".into()));
         assert_eq!(
             local_open_failure(&missing),
             OpenLibraryFailureKind::MediaFolderMissing
@@ -2766,12 +3228,32 @@ mod local_open_failure_tests {
             OpenLibraryFailureKind::Storage
         );
     }
+
+    #[test]
+    fn only_an_unavailable_document_root_prompts_to_reselect_the_folder() {
+        use fsio::FileIoError;
+        let error = Error::new(FileIoError::DocumentRootUnavailable("grant revoked".into()))
+            .context("Could not open library");
+        assert_eq!(
+            local_open_failure(&error),
+            OpenLibraryFailureKind::DocumentFolderUnavailable
+        );
+        for error in [
+            FileIoError::Saf("file unavailable".into()),
+            FileIoError::DocumentListingIncomplete("listing unavailable".into()),
+            FileIoError::DocumentRuntime("JNI unavailable".into()),
+        ] {
+            let error = Error::new(error).context("Could not open library");
+            assert_eq!(local_open_failure(&error), OpenLibraryFailureKind::Storage);
+        }
+    }
 }
 
 #[cfg(test)]
 mod cover_art_url_tests {
     use super::process_cover_art_path;
     use crate::Session;
+    use url::Url;
     use uuid::Uuid;
 
     #[test]
@@ -2781,7 +3263,7 @@ mod cover_art_url_tests {
         let remote_session = Session {
             public_key: "key".to_string(),
             fingerprint: "fingerprint".to_string(),
-            base_url: url::Url::parse("https://peer.example").unwrap(),
+            base_url: Url::parse("https://peer.example").unwrap(),
         };
 
         assert_eq!(process_cover_art_path(path, library_id, None), path);

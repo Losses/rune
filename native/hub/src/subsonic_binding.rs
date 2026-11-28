@@ -1,45 +1,61 @@
 use crate::{
+    macros::RequestSlots,
     messages::{
         LibraryContentChanged, PlaybackMode, PlaybackState, PlaybackStatus, PlayingItemRef,
         PlaylistItem, PlaylistUpdate, RequestErrorKind, RequestFailedResponse, RequestFailureCause,
         SetRealtimeFFTEnabledRequest,
     },
     node::ReconnectConfig,
+    service::{
+        ServiceBinding, ServiceFuture, ServicePlayer,
+        covers::{CoverSource, ServiceCoverCache, cover_cache_root},
+        folder::prepare_service_library_folder,
+        ids::RemoteIdMap,
+        lists::{KeptList, ListSpec, ServiceLists, keep_value, kept_value, lists_folder},
+    },
     utils::Broadcaster,
     visualizer::RANDOM_COVERS,
 };
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
-use tokio::sync::{Semaphore, watch};
+use std::str;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use visualizer::{Visualizer, VisualizerInputs};
 
 use anyhow::Result;
+use database::credentials::Credential;
+use database::library_registry::ServiceKind;
 use database::playing_item::PlayingItemMetadataSummary;
-use futures::{SinkExt, StreamExt, future::BoxFuture};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 use playback::player::{
     AudioPlaybackNote, AudioRequest, AudioSourceMode, PlayingItem, RemoteAudioError,
-    RemoteAudioSource, SubsonicItem, UnavailableReason,
+    RemoteAudioSource, ServiceTarget, UnavailableReason,
 };
-use subsonic::{SubsonicAlbum, SubsonicArtist, SubsonicClient, SubsonicJukebox, SubsonicSong};
+use subsonic::{
+    SubsonicAlbum, SubsonicArtist, SubsonicClient, SubsonicCredentials, SubsonicJukebox,
+    SubsonicProbe, SubsonicSong,
+};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::backends::remote::{deliver_visualizer_feed_frame, encode_message};
-use crate::request_error::ExpectedRequestError;
-use crate::subsonic_translate::jukebox_error_for_refresh;
-
-/// Opaque catalog IDs are scoped to the lifetime of the open Subsonic binding.
-#[derive(Default)]
-pub(crate) struct SubsonicIdMap {
-    forward: HashMap<SubsonicIdKind, HashMap<String, i32>>,
-    reverse: HashMap<SubsonicIdKind, HashMap<i32, String>>,
-    next: HashMap<SubsonicIdKind, i32>,
-}
+use crate::subsonic_translate::{
+    jukebox_error_for_refresh, read_albums_by_name, read_newest_albums, read_song_list,
+};
+use anyhow::Error;
+use reqwest::{StatusCode, header};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::iter;
+use std::sync as std_sync;
+use subsonic::StreamError;
+use subsonic::SubsonicError;
+use subsonic::SubsonicServerError;
+use tokio::time as tokio_time;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum SubsonicIdKind {
@@ -50,53 +66,69 @@ pub(crate) enum SubsonicIdKind {
     CoverArt,
 }
 
-impl SubsonicIdMap {
-    pub(crate) fn intern(&mut self, kind: SubsonicIdKind, remote_id: &str) -> Result<i32> {
-        if let Some(id) = self.forward.get(&kind).and_then(|ids| ids.get(remote_id)) {
-            return Ok(*id);
-        }
-        let next = self.next.entry(kind).or_default();
-        *next = next
-            .checked_add(1)
-            .ok_or_else(|| ExpectedRequestError::invalid_input("Subsonic ID map is full"))?;
-        let id = *next;
-        self.forward
-            .entry(kind)
-            .or_default()
-            .insert(remote_id.to_owned(), id);
-        self.reverse
-            .entry(kind)
-            .or_default()
-            .insert(id, remote_id.to_owned());
-        Ok(id)
-    }
+/// How many fetched songs a binding keeps at most.
+const MAX_FETCHED_SONGS: usize = 2000;
 
-    pub(crate) fn resolve(&self, kind: SubsonicIdKind, id: i32) -> Result<&str> {
-        self.reverse
-            .get(&kind)
-            .and_then(|ids| ids.get(&id))
-            .map(String::as_str)
-            .ok_or_else(|| {
-                ExpectedRequestError::invalid_input("Unknown Subsonic catalog ID").into()
-            })
-    }
-}
+/// How long a list read from the server stays current. Past it, the kept list is still given, and
+/// read again in the background.
+const LIST_TTL: Duration = Duration::from_secs(60);
+
+/// The first songs of the song list, at most `mixes::MAX_COVER_POOL`, each once.
+const SONGS: ListSpec = ListSpec {
+    name: "songs",
+    max_age: LIST_TTL,
+};
+
+/// Every album, by name.
+const ALBUMS: ListSpec = ListSpec {
+    name: "albums",
+    max_age: LIST_TTL,
+};
+
+/// Every album, newest added first.
+const NEWEST_ALBUMS: ListSpec = ListSpec {
+    name: "newest-albums",
+    max_age: LIST_TTL,
+};
+
+/// Every artist, in the order the server lists them.
+const ARTISTS: ListSpec = ListSpec {
+    name: "artists",
+    max_age: LIST_TTL,
+};
+
+/// The name the probe is kept beside the lists under.
+const PROBE: &str = "probe";
 
 pub(crate) struct SubsonicBinding {
     pub(crate) library_id: Uuid,
     pub(crate) play_on_this_device: bool,
     pub(crate) client: Arc<SubsonicClient>,
-    pub(crate) probe: subsonic::SubsonicProbe,
-    pub(crate) catalog: Mutex<SubsonicCatalog>,
-    pub(crate) covers: Arc<SubsonicCoverCache>,
+    /// What the last check of the server found. A library opened from what it kept checks the
+    /// server in the background, and the probe it gets replaces this one.
+    pub(crate) probe: Mutex<SubsonicProbe>,
+    /// Cancelled once the sign-in is renewed, as what a check of the server found under the
+    /// sign-in before says nothing of the new one, or the library closes, which takes nothing
+    /// from a check any more.
+    check_over: CancellationToken,
+    pub(crate) catalog: Arc<Mutex<SubsonicCatalog>>,
+    pub(crate) lists: SubsonicLists,
+    pub(crate) covers: Arc<ServiceCoverCache>,
     jukebox_poll: Mutex<Option<CancellationToken>>,
+    /// Whether the jukebox is followed, as the UI's player, until the library closes.
+    followed: AtomicBool,
     jukebox_state: Arc<Mutex<Option<JukeboxPollState>>>,
     playback_starts: Mutex<HashMap<String, u64>>,
+    /// Songs fetched by id, kept so that what is asked about a song right after it was fetched,
+    /// such as the cover of the track that just started, needs no second request.
+    fetched_songs: Mutex<HashMap<String, SubsonicSong>>,
     visualizer_feed: Mutex<Option<ActiveFeed>>,
     /// Counts feed link changes, so the node can republish the visualizer inputs.
     feed_link_changes: watch::Sender<u64>,
     /// The visualizer of the node this jukebox plays for, which its feed writes.
     visualizer: Arc<Visualizer>,
+    /// What the random groups of the home are drawn with, rotated over time.
+    pub(crate) home_seed: u64,
 }
 
 /// The running visualizer feed connection loop.
@@ -394,215 +426,157 @@ async fn run_feed_session(
     }
 }
 
-pub(crate) struct SubsonicCoverCache {
-    pub(crate) root: PathBuf,
-    pending: Mutex<HashMap<String, watch::Receiver<Option<CoverFetchResult>>>>,
-    pub(crate) concurrency: Arc<Semaphore>,
-    pub(crate) cancellation: CancellationToken,
-    pub(crate) broadcaster: Arc<dyn Broadcaster>,
-}
-
-#[derive(Clone)]
-struct CoverFetchResult(std::result::Result<Option<String>, Arc<anyhow::Error>>);
-
-struct SharedCoverFetchError(Arc<anyhow::Error>);
-
-impl std::fmt::Display for SharedCoverFetchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "shared Subsonic cover fetch failed: {}", self.0)
-    }
-}
-
-impl std::fmt::Debug for SharedCoverFetchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_tuple("SharedCoverFetchError")
-            .field(&self.0)
-            .finish()
-    }
-}
-
-impl std::error::Error for SharedCoverFetchError {}
-
-pub(crate) async fn delete_subsonic_cover_cache(
-    config_dir: &Path,
-    library_id: Uuid,
-) -> std::io::Result<()> {
-    let path = config_dir
-        .join("subsonic-covers")
-        .join(library_id.to_string());
-    match tokio::fs::remove_dir_all(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-impl SubsonicCoverCache {
-    pub(crate) fn path_for(&self, cover_id: &str) -> PathBuf {
-        let key = blake3::hash(cover_id.as_bytes()).to_hex();
-        self.root.join(format!("{key}.img"))
-    }
-
-    pub(crate) async fn cached_path(&self, cover_id: &str) -> Result<Option<String>> {
-        let path = self.path_for(cover_id);
-        tokio::task::spawn_blocking(move || -> Result<Option<String>> {
-            let Ok(metadata) = fs::metadata(&path) else {
-                return Ok(None);
-            };
-            if !metadata.is_file() || metadata.len() == 0 {
-                return Ok(None);
-            }
-            if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
-                let _ = file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()));
-            }
-            Ok(path.to_str().map(str::to_owned))
-        })
-        .await?
-    }
-
-    pub(crate) fn schedule(self: &Arc<Self>, client: Arc<SubsonicClient>, cover_id: String) {
-        let cache = Arc::clone(self);
-        tokio::spawn(async move {
-            let _ = cache.ensure_cached(client, &cover_id).await;
-        });
-    }
-
-    pub(crate) async fn ensure_cached(
-        self: &Arc<Self>,
-        client: Arc<SubsonicClient>,
-        cover_id: &str,
-    ) -> Result<Option<String>> {
-        if let Some(path) = self.cached_path(cover_id).await? {
-            return Ok(Some(path));
-        }
-        let mut receiver = {
-            let mut pending = self
-                .pending
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Subsonic cover cache lock poisoned"))?;
-            if let Some(receiver) = pending.get(cover_id) {
-                receiver.clone()
-            } else {
-                let (sender, receiver) = watch::channel(None);
-                pending.insert(cover_id.to_owned(), receiver.clone());
-                let cache = Arc::clone(self);
-                let fetch_client = Arc::clone(&client);
-                let id = cover_id.to_owned();
-                tokio::spawn(async move {
-                    let result = cache.fetch_uncached(fetch_client, &id).await;
-                    if let Ok(mut pending) = cache.pending.lock() {
-                        pending.remove(&id);
-                    }
-                    let _ = sender.send(Some(CoverFetchResult(result.map_err(Arc::new))));
-                });
-                receiver
-            }
-        };
-        loop {
-            if let Some(CoverFetchResult(result)) = receiver.borrow().clone() {
-                return result.map_err(|error| anyhow::Error::new(SharedCoverFetchError(error)));
-            }
-            receiver
-                .changed()
-                .await
-                .map_err(|_| anyhow::anyhow!("Subsonic cover fetch task ended without a result"))?;
-        }
-    }
-
-    async fn fetch_uncached(
-        &self,
-        client: Arc<SubsonicClient>,
-        cover_id: &str,
-    ) -> Result<Option<String>> {
-        // A request that missed the cache just before an earlier fetch for this cover stored
-        // its file, and found no fetch in flight just after that fetch finished, starts this
-        // one: the file is there now, so it must not be fetched twice.
-        if let Some(path) = self.cached_path(cover_id).await? {
-            return Ok(Some(path));
-        }
-        let permit = tokio::select! {
-            _ = self.cancellation.cancelled() => return Ok(None),
-            permit = self.concurrency.acquire() => permit?,
-        };
-        let bytes = tokio::select! {
-            _ = self.cancellation.cancelled() => return Ok(None),
-            result = client.cover_art(cover_id, None) => result?,
-        };
-        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-            return Ok(None);
-        }
-        let path = self.path_for(cover_id);
-        tokio::fs::create_dir_all(&self.root).await?;
-        let temporary = path.with_extension("tmp");
-        tokio::fs::write(&temporary, bytes).await?;
-        tokio::fs::rename(&temporary, &path).await?;
-        let root = self.root.clone();
-        let newest = path.clone();
-        tokio::task::spawn_blocking(move || evict_cover_cache(&root, &newest, COVER_CACHE_LIMITS))
-            .await??;
-        self.broadcaster.broadcast(&LibraryContentChanged {
-            path: String::new(),
-        });
-        drop(permit);
-        self.cached_path(cover_id).await
-    }
-}
-
-/// Bounds of one Subsonic library's cover cache. A cover wall or album list shows
-/// hundreds of covers, so the cache must hold several pages of them.
-#[derive(Clone, Copy)]
-struct CoverCacheLimits {
-    max_files: usize,
-    max_bytes: u64,
-}
-
-const COVER_CACHE_LIMITS: CoverCacheLimits = CoverCacheLimits {
-    max_files: 4096,
-    max_bytes: 256 * 1024 * 1024,
-};
-
-fn evict_cover_cache(root: &Path, newest: &Path, limits: CoverCacheLimits) -> std::io::Result<()> {
-    let mut entries = fs::read_dir(root)?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            (metadata.is_file() && entry.path().extension().is_some_and(|ext| ext == "img")).then(
-                || {
-                    (
-                        entry.path(),
-                        metadata.len(),
-                        metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    )
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut bytes = entries.iter().map(|(_, size, _)| *size).sum::<u64>();
-    while entries.len() > limits.max_files || bytes > limits.max_bytes {
-        let Some((oldest_index, _)) = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, (path, _, _))| path != newest)
-            .min_by_key(|(_, (_, _, modified))| *modified)
-        else {
-            break;
-        };
-        let (path, size, _) = entries.swap_remove(oldest_index);
-        fs::remove_file(path)?;
-        bytes = bytes.saturating_sub(size);
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 pub(crate) struct SubsonicCatalog {
-    pub(crate) ids: SubsonicIdMap,
+    /// Opaque catalog IDs are scoped to the lifetime of the open Subsonic binding.
+    pub(crate) ids: RemoteIdMap<SubsonicIdKind>,
     pub(crate) artists: HashMap<i32, SubsonicArtist>,
     pub(crate) albums: HashMap<i32, SubsonicAlbum>,
     pub(crate) songs: HashMap<i32, SubsonicSong>,
-    pub(crate) artists_loaded: bool,
-    pub(crate) albums_loaded: bool,
+}
+
+impl SubsonicCatalog {
+    fn keep_songs(&mut self, songs: &[SubsonicSong]) {
+        keep_read(
+            &mut self.ids,
+            &mut self.songs,
+            SubsonicIdKind::Track,
+            songs,
+            |song| song.id.as_str(),
+        );
+    }
+
+    fn keep_albums(&mut self, albums: &[SubsonicAlbum]) {
+        keep_read(
+            &mut self.ids,
+            &mut self.albums,
+            SubsonicIdKind::Album,
+            albums,
+            |album| album.id.as_str(),
+        );
+    }
+
+    /// Forgets what the server told of the items, which another account may not be let see. The
+    /// ids stay, so an id the UI holds names the same item, which the server is asked about.
+    fn forget_metadata(&mut self) {
+        self.artists.clear();
+        self.albums.clear();
+        self.songs.clear();
+    }
+
+    fn keep_artists(&mut self, artists: &[SubsonicArtist]) {
+        keep_read(
+            &mut self.ids,
+            &mut self.artists,
+            SubsonicIdKind::Artist,
+            artists,
+            |artist| artist.id.as_str(),
+        );
+    }
+}
+
+/// Keeps the items of a list read from the server, under the ids this library gives them, in
+/// place of what was kept of them. An item no id can be given to any more is left out here: the
+/// request that shows it numbers it, and tells of it.
+fn keep_read<T: Clone>(
+    ids: &mut RemoteIdMap<SubsonicIdKind>,
+    held: &mut HashMap<i32, T>,
+    kind: SubsonicIdKind,
+    items: &[T],
+    remote_id: fn(&T) -> &str,
+) {
+    for item in items {
+        if let Ok(id) = ids.intern(kind, remote_id(item)) {
+            held.insert(id, item.clone());
+        }
+    }
+}
+
+/// The lists a Subsonic library keeps, each read as the server lists it. A read keeps what it
+/// brings in the catalog too, in place of what was kept of the same items.
+pub(crate) struct SubsonicLists {
+    kept: ServiceLists,
+    pub(crate) songs: KeptList<Vec<SubsonicSong>, SubsonicError>,
+    pub(crate) albums: KeptList<Vec<SubsonicAlbum>, SubsonicError>,
+    pub(crate) newest_albums: KeptList<Vec<SubsonicAlbum>, SubsonicError>,
+    pub(crate) artists: KeptList<Vec<SubsonicArtist>, SubsonicError>,
+}
+
+/// Reads a list with the client.
+type ReadList<T> = fn(Arc<SubsonicClient>) -> BoxFuture<'static, Result<Vec<T>, SubsonicError>>;
+
+impl SubsonicLists {
+    fn new(
+        dir: PathBuf,
+        client: &Arc<SubsonicClient>,
+        catalog: &Arc<Mutex<SubsonicCatalog>>,
+        broadcaster: Arc<dyn Broadcaster>,
+    ) -> Self {
+        // The lists are the account's that signs in, which the username names on a server. A page
+        // that shows a list reads it again once a read brings another.
+        let kept = ServiceLists::new(dir, client.user().as_deref(), move || {
+            broadcaster.broadcast(&LibraryContentChanged {
+                path: String::new(),
+            });
+        });
+        Self {
+            songs: declare_list(
+                &kept,
+                SONGS,
+                (client, catalog),
+                |client| async move { read_song_list(&client).await }.boxed(),
+                SubsonicCatalog::keep_songs,
+            ),
+            albums: declare_list(
+                &kept,
+                ALBUMS,
+                (client, catalog),
+                |client| async move { read_albums_by_name(&client).await }.boxed(),
+                SubsonicCatalog::keep_albums,
+            ),
+            newest_albums: declare_list(
+                &kept,
+                NEWEST_ALBUMS,
+                (client, catalog),
+                |client| async move { read_newest_albums(&client, usize::MAX).await }.boxed(),
+                SubsonicCatalog::keep_albums,
+            ),
+            artists: declare_list(
+                &kept,
+                ARTISTS,
+                (client, catalog),
+                |client| async move { client.artists().await }.boxed(),
+                SubsonicCatalog::keep_artists,
+            ),
+            kept,
+        }
+    }
+}
+
+/// Declares the list `spec` names on `lists`, which `read` reads with the client, and whose items
+/// the catalog keeps with `keep` once the list keeps them.
+fn declare_list<T>(
+    lists: &ServiceLists,
+    spec: ListSpec,
+    (client, catalog): (&Arc<SubsonicClient>, &Arc<Mutex<SubsonicCatalog>>),
+    read: ReadList<T>,
+    keep: fn(&mut SubsonicCatalog, &[T]),
+) -> KeptList<Vec<T>, SubsonicError>
+where
+    T: Serialize + DeserializeOwned + PartialEq + Send + Sync + 'static,
+{
+    let (client, catalog) = (Arc::clone(client), Arc::clone(catalog));
+    lists.declare(
+        spec,
+        move || read(Arc::clone(&client)),
+        // Only a list the list keeps, so never one read for the account signed in before.
+        move |list: &Vec<T>| {
+            keep(
+                &mut catalog.lock().unwrap_or_else(PoisonError::into_inner),
+                list,
+            )
+        },
+    )
 }
 
 impl SubsonicBinding {
@@ -615,35 +589,157 @@ impl SubsonicBinding {
         broadcaster: Arc<dyn Broadcaster>,
         visualizer: Arc<Visualizer>,
     ) -> Self {
+        prepare_service_library_folder(&config_dir, library_id);
+        let client = Arc::new(client);
+        let catalog = Arc::new(Mutex::new(SubsonicCatalog::default()));
         Self {
             library_id,
             play_on_this_device,
-            client: Arc::new(client),
-            probe,
-            catalog: Mutex::new(SubsonicCatalog::default()),
-            covers: Arc::new(SubsonicCoverCache {
-                root: config_dir
-                    .join("subsonic-covers")
-                    .join(library_id.to_string()),
-                pending: Mutex::new(HashMap::new()),
-                concurrency: Arc::new(Semaphore::new(4)),
-                cancellation: CancellationToken::new(),
+            lists: SubsonicLists::new(
+                lists_folder(&config_dir, library_id),
+                &client,
+                &catalog,
+                Arc::clone(&broadcaster),
+            ),
+            client,
+            probe: Mutex::new(probe),
+            check_over: CancellationToken::new(),
+            catalog,
+            covers: Arc::new(ServiceCoverCache::new(
+                cover_cache_root(&config_dir, library_id),
                 broadcaster,
-            }),
+            )),
             jukebox_poll: Mutex::new(None),
+            followed: AtomicBool::new(false),
             jukebox_state: Arc::new(Mutex::new(None)),
             playback_starts: Mutex::new(HashMap::new()),
+            fetched_songs: Mutex::new(HashMap::new()),
             visualizer_feed: Mutex::new(None),
             feed_link_changes: watch::channel(0).0,
             visualizer,
+            home_seed: rand::random(),
         }
+    }
+
+    /// What the last check of the server of the library `library_id` found for the account
+    /// `user`, kept when the library was opened before with that account. It reads the file, so
+    /// it blocks.
+    pub(crate) fn kept_probe(
+        config_dir: &Path,
+        library_id: Uuid,
+        user: &str,
+    ) -> Option<SubsonicProbe> {
+        kept_value(config_dir, library_id, Some(user), PROBE)
+    }
+
+    /// Keeps `probe`, what the check of a new sign-in to the server of the library `library_id` as
+    /// `user` found, so the library opens with it next time.
+    pub(crate) fn keep_verified_probe(
+        config_dir: &Path,
+        library_id: Uuid,
+        user: &str,
+        probe: SubsonicProbe,
+    ) {
+        keep_value(config_dir, library_id, Some(user), PROBE, probe);
+    }
+
+    /// What the last check of the server found: the roles of the account and what the server
+    /// declares.
+    pub(crate) fn probe(&self) -> SubsonicProbe {
+        self.probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keeps the probe on disk, so the library opens from it next time.
+    pub(crate) fn keep_probe(&self) {
+        self.lists.kept.keep(PROBE, self.probe());
+    }
+
+    /// Takes what the check of the server, made under the sign-in the library opened with,
+    /// found, unless the sign-in was renewed or the library closed since: a probe replaces the
+    /// kept one, on disk too, and a sign-in the server rejects asks for a new one. A jukebox that
+    /// is followed is followed again as the probe has it now. Says whether the probe changed.
+    pub(crate) fn take_check(
+        self: &Arc<Self>,
+        probed: Result<SubsonicProbe, SubsonicError>,
+    ) -> bool {
+        // A renewal and a close cancel under this lock, so each comes wholly before the check is
+        // taken, which it then ends, or wholly after.
+        let mut kept = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.check_over.is_cancelled() {
+            return false;
+        }
+        match probed {
+            Ok(probe) => {
+                let changed = *kept != probe;
+                let follow_again = probe.roles.jukebox_role != kept.roles.jukebox_role
+                    || probe.supports_rune_visualizer_feed()
+                        != kept.supports_rune_visualizer_feed();
+                *kept = probe.clone();
+                // Kept on disk under the lock, so a renewal to another account clears it after.
+                self.lists.kept.keep(PROBE, probe);
+                drop(kept);
+                if follow_again && self.followed.load(Ordering::Acquire) {
+                    // Followed again as the probe has it now: polled, with the feed the server
+                    // declares, while the account has the role, and not at all without it.
+                    self.stop_jukebox_polling();
+                    self.start_jukebox_polling();
+                    // A close meanwhile stops what this started.
+                    if !self.followed.load(Ordering::Acquire) {
+                        self.stop_jukebox_polling();
+                    }
+                }
+                changed
+            }
+            // A server in front of Subsonic may refuse the sign-in by its HTTP status, as the
+            // stream treats it.
+            Err(
+                SubsonicError::Server {
+                    kind:
+                        SubsonicServerError::WrongCredentials
+                        | SubsonicServerError::NotAuthorized
+                        | SubsonicServerError::InvalidApiKey,
+                    ..
+                }
+                | SubsonicError::HttpStatus(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            ) => {
+                self.ask_for_sign_in("Subsonic server check");
+                false
+            }
+            Err(error) => {
+                log::info!("Could not check the Subsonic server: {error}");
+                false
+            }
+        }
+    }
+
+    /// Cancelled once the sign-in is renewed or the library closes, after which the check of the
+    /// server under the sign-in it opened with is over.
+    pub(crate) fn check_over(&self) -> CancellationToken {
+        self.check_over.clone()
+    }
+
+    /// Asks the UI for a new sign-in, as the server rejects the one the library keeps, which
+    /// `request` found.
+    pub(crate) fn ask_for_sign_in(&self, request: &str) {
+        self.covers.broadcaster.broadcast(&RequestFailedResponse {
+            request: request.into(),
+            call_id: None,
+            kind: RequestErrorKind::PermissionDenied,
+            detail: "Subsonic account is not authorized for this request".into(),
+            cause: Some(RequestFailureCause::ServiceSignInRequired {
+                record_id: self.library_id.to_string(),
+            }),
+        });
     }
 
     pub(crate) fn start_jukebox_polling(self: &Arc<Self>) {
         if self.play_on_this_device {
             return;
         }
-        if !self.probe.roles.jukebox_role {
+        if !self.probe().roles.jukebox_role {
             return;
         }
         let Ok(mut poll) = self.jukebox_poll.lock() else {
@@ -661,7 +757,7 @@ impl SubsonicBinding {
         let covers = Arc::clone(&self.covers);
         let binding_state = Arc::clone(&self.jukebox_state);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            let mut interval = tokio_time::interval(Duration::from_secs(3));
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => break,
@@ -687,11 +783,12 @@ impl SubsonicBinding {
                                 else {
                                     continue;
                                 };
-                                if change == JukeboxChange::Queue
-                                    && cover.is_none()
-                                    && let Some(id) = cover_id
-                                {
-                                    covers.schedule(Arc::clone(&client), id.to_owned());
+                                if change == JukeboxChange::Queue {
+                                    let uncached = cover_id.filter(|_| cover.is_none());
+                                    covers.schedule_playing(
+                                        Arc::clone(&client),
+                                        uncached.map(str::to_owned),
+                                    );
                                 }
                                 broadcast_jukebox(
                                     &*broadcaster,
@@ -723,31 +820,6 @@ impl SubsonicBinding {
         }
     }
 
-    /// Wakes once for every change of what the visualizer can use from this jukebox.
-    pub(crate) fn subscribe_feed_link_changes(&self) -> watch::Receiver<u64> {
-        self.feed_link_changes.subscribe()
-    }
-
-    /// What the visualizer can use from this jukebox right now.
-    pub(crate) fn visualizer_inputs(&self) -> VisualizerInputs {
-        if !self.probe.supports_rune_visualizer_feed() {
-            return VisualizerInputs::None;
-        }
-        let lost = self.visualizer_feed.lock().is_ok_and(|feed| {
-            feed.as_ref().is_some_and(|active| {
-                active
-                    .link
-                    .lock()
-                    .map_or(true, |link| *link == FeedLink::Lost)
-            })
-        });
-        if lost {
-            VisualizerInputs::None
-        } else {
-            VisualizerInputs::Full
-        }
-    }
-
     fn broadcast_visualizer_feed_status(&self, status: &PlaybackStatus) {
         let polled = self
             .jukebox_state
@@ -776,7 +848,8 @@ impl SubsonicBinding {
     }
 
     fn start_visualizer_feed(self: &Arc<Self>) {
-        if !self.probe.supports_rune_visualizer_feed() {
+        let probe = self.probe();
+        if !probe.supports_rune_visualizer_feed() {
             return;
         }
         let Ok(mut feed) = self.visualizer_feed.lock() else {
@@ -792,7 +865,6 @@ impl SubsonicBinding {
             link: Arc::clone(&link),
         });
         let client = Arc::clone(&self.client);
-        let probe = self.probe.clone();
         let broadcaster = Arc::clone(&self.covers.broadcaster);
         let visualizer = Arc::clone(&self.visualizer);
         let binding = Arc::downgrade(self);
@@ -804,7 +876,7 @@ impl SubsonicBinding {
                 config
                     .delays
                     .into_iter()
-                    .chain(std::iter::repeat(config.interval))
+                    .chain(iter::repeat(config.interval))
             };
             let mut delays = backoff();
             loop {
@@ -827,7 +899,7 @@ impl SubsonicBinding {
                 let delay = delays.next().unwrap_or(config.interval);
                 tokio::select! {
                     _ = cancellation.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = tokio_time::sleep(delay) => {}
                 }
             }
         });
@@ -864,85 +936,6 @@ impl SubsonicBinding {
         }
     }
 
-    pub(crate) async fn item_metadata(
-        &self,
-        library_id: Uuid,
-        track_id: &str,
-        with_cover: bool,
-    ) -> Result<(PlayingItemMetadataSummary, Option<String>)> {
-        let (summary, cover_id) = self.item_summary(library_id, track_id).await?;
-        let cover = if with_cover {
-            self.cover_path(cover_id.as_deref()).await
-        } else {
-            None
-        };
-        Ok((summary, cover))
-    }
-
-    /// A track's summary and the ID of its cover.
-    pub(crate) async fn item_summary(
-        &self,
-        library_id: Uuid,
-        track_id: &str,
-    ) -> Result<(PlayingItemMetadataSummary, Option<String>)> {
-        let song = self.song(track_id).await?;
-        let summary = PlayingItemMetadataSummary {
-            item: PlayingItem::LibraryTrack {
-                library_id,
-                track: track_id.to_owned(),
-            },
-            artist: song.artist.unwrap_or_else(|| "Unknown Artist".to_owned()),
-            album: song.album.unwrap_or_else(|| "Unknown Album".to_owned()),
-            title: if song.title.is_empty() {
-                "Unknown Title".to_owned()
-            } else {
-                song.title
-            },
-            track_number: song
-                .track
-                .and_then(|number| i32::try_from(number).ok())
-                .unwrap_or_default(),
-            duration: f64::from(song.duration.unwrap_or_default()),
-        };
-        Ok((summary, song.cover_art))
-    }
-
-    pub(crate) async fn visualizer_covers(
-        &self,
-        item: &PlayingItem,
-    ) -> Result<(Option<String>, Vec<String>)> {
-        let PlayingItem::LibraryTrack { track, .. } = item else {
-            anyhow::bail!("Subsonic visualizer item is not a library track");
-        };
-        let wall_covers = RANDOM_COVERS;
-        let song = self.song(track).await?;
-        let playing = match song.cover_art.as_deref() {
-            Some(id) => {
-                self.covers
-                    .ensure_cached(Arc::clone(&self.client), id)
-                    .await?
-            }
-            None => None,
-        };
-        let albums = self.client.album_list(wall_covers as u32, 0).await?;
-        let mut wall = Vec::with_capacity(wall_covers);
-        let mut seen = HashSet::new();
-        for album in albums.into_iter().take(wall_covers) {
-            let Some(id) = album.cover_art else { continue };
-            if song.cover_art.as_ref() == Some(&id) || !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(path) = self
-                .covers
-                .ensure_cached(Arc::clone(&self.client), &id)
-                .await?
-            {
-                wall.push(path);
-            }
-        }
-        Ok((playing, wall))
-    }
-
     async fn report_scrobble(&self, track_id: &str, time: Option<u64>, submission: bool) {
         if !self.play_on_this_device {
             return;
@@ -951,20 +944,14 @@ impl SubsonicBinding {
             log::warn!("Subsonic scrobble failed: {error:?}");
             if matches!(
                 error,
-                subsonic::SubsonicError::Server {
-                    kind: subsonic::SubsonicServerError::WrongCredentials
-                        | subsonic::SubsonicServerError::NotAuthorized
-                        | subsonic::SubsonicServerError::InvalidApiKey,
+                SubsonicError::Server {
+                    kind: SubsonicServerError::WrongCredentials
+                        | SubsonicServerError::NotAuthorized
+                        | SubsonicServerError::InvalidApiKey,
                     ..
                 }
             ) {
-                self.covers.broadcaster.broadcast(&RequestFailedResponse {
-                    request: "Subsonic scrobble".into(),
-                    call_id: None,
-                    kind: RequestErrorKind::PermissionDenied,
-                    detail: "Subsonic account is not authorized for this request".into(),
-                    cause: Some(RequestFailureCause::SubsonicNotAuthorized),
-                });
+                self.ask_for_sign_in("Subsonic scrobble");
             }
         }
     }
@@ -974,7 +961,7 @@ impl SubsonicBinding {
             .client
             .jukebox_get()
             .await
-            .map_err(jukebox_error_for_refresh)?;
+            .map_err(|error| jukebox_error_for_refresh(self, error))?;
         let cover_id = current_cover_id(&jukebox);
         let cover = match cover_id {
             Some(id) => self.covers.cached_path(id).await.ok().flatten(),
@@ -983,12 +970,10 @@ impl SubsonicBinding {
         let (revision, change) = record_jukebox(&self.jukebox_state, &jukebox, cover.clone())
             .ok_or_else(|| anyhow::anyhow!("Subsonic jukebox state lock poisoned"))?;
         if let Some(change) = change {
-            if change == JukeboxChange::Queue
-                && cover.is_none()
-                && let Some(id) = cover_id
-            {
+            if change == JukeboxChange::Queue {
+                let uncached = cover_id.filter(|_| cover.is_none());
                 self.covers
-                    .schedule(Arc::clone(&self.client), id.to_owned());
+                    .schedule_playing(Arc::clone(&self.client), uncached.map(str::to_owned));
             }
             broadcast_jukebox(
                 &*self.covers.broadcaster,
@@ -1006,42 +991,58 @@ impl SubsonicBinding {
         self.jukebox_snapshot().await.map(|_| ())
     }
 
-    pub(crate) async fn playback_source(
-        self: &Arc<Self>,
-        item: SubsonicItem,
-    ) -> Result<RemoteAudioSource> {
+    pub(crate) async fn song(&self, track_id: &str) -> Result<SubsonicSong> {
         let song = self
             .client
-            .song(&item.track_id)
-            .await
-            .map_err(subsonic_playback_error)?;
-        let extension = song
-            .suffix
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "audio".to_owned());
-        let cancellation = CancellationToken::new();
-        let failure_reason = Arc::new(Mutex::new(None));
-        Ok(RemoteAudioSource {
-            request: Arc::new(SubsonicAudioRequest {
-                client: Arc::clone(&self.client),
-                track_id: item.track_id,
-                failure_reason: failure_reason.clone(),
-            }),
-            // The request capability owns the authenticated URL. This parse-only URL has no
-            // query, credentials, or server identity and is never requested directly.
-            url: "https://subsonic.invalid/rest/stream".to_owned(),
-            extension,
-            size: song.size.unwrap_or_default(),
-            cancellation,
-            failure_reason,
-        })
-    }
-
-    pub(crate) async fn song(&self, track_id: &str) -> Result<SubsonicSong> {
-        self.client
             .song(track_id)
             .await
-            .map_err(subsonic_playback_error)
+            .map_err(subsonic_playback_error)?;
+        let mut fetched = self
+            .fetched_songs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // The songs kept only spare the server a repeat, so a full set starts over.
+        if fetched.len() >= MAX_FETCHED_SONGS {
+            fetched.clear();
+        }
+        fetched.insert(track_id.to_owned(), song.clone());
+        Ok(song)
+    }
+
+    /// A song this binding holds already, from an earlier fetch or from the catalog.
+    fn known_song(&self, track_id: &str) -> Option<SubsonicSong> {
+        if let Some(song) = self
+            .fetched_songs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(track_id)
+        {
+            return Some(song.clone());
+        }
+        let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = catalog.ids.lookup(SubsonicIdKind::Track, track_id)?;
+        catalog.songs.get(&id).cloned()
+    }
+
+    fn song_summary(&self, track_id: &str, song: SubsonicSong) -> PlayingItemMetadataSummary {
+        PlayingItemMetadataSummary {
+            item: PlayingItem::LibraryTrack {
+                library_id: self.library_id,
+                track: track_id.to_owned(),
+            },
+            artist: song.artist.unwrap_or_else(|| "Unknown Artist".to_owned()),
+            album: song.album.unwrap_or_else(|| "Unknown Album".to_owned()),
+            title: if song.title.is_empty() {
+                "Unknown Title".to_owned()
+            } else {
+                song.title
+            },
+            track_number: song
+                .track
+                .and_then(|number| i32::try_from(number).ok())
+                .unwrap_or_default(),
+            duration: f64::from(song.duration.unwrap_or_default()),
+        }
     }
 
     pub(crate) async fn cover_path(&self, cover_id: Option<&str>) -> Option<String> {
@@ -1059,10 +1060,219 @@ impl SubsonicBinding {
     }
 }
 
+impl ServiceBinding for SubsonicBinding {
+    fn library_id(&self) -> Uuid {
+        self.library_id
+    }
+
+    fn slots(&self) -> RequestSlots {
+        RequestSlots::subsonic(&self.probe())
+    }
+
+    fn service(&self) -> ServiceKind {
+        ServiceKind::Subsonic
+    }
+
+    fn item_metadata<'a>(
+        &'a self,
+        track: &'a str,
+        with_cover: bool,
+    ) -> ServiceFuture<'a, (PlayingItemMetadataSummary, Option<String>)> {
+        Box::pin(async move {
+            let song = self.song(track).await?;
+            let cover = if with_cover {
+                self.cover_path(song.cover_art.as_deref()).await
+            } else {
+                None
+            };
+            Ok((self.song_summary(track, song), cover))
+        })
+    }
+
+    fn cached_summary(&self, track: &str) -> Option<PlayingItemMetadataSummary> {
+        self.known_song(track)
+            .map(|song| self.song_summary(track, song))
+    }
+
+    fn cover_when_cached<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let song = match self.known_song(track) {
+                Some(song) => song,
+                None => self.song(track).await?,
+            };
+            match song.cover_art {
+                Some(cover_id) => self.cached_cover(&cover_id).await,
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn visualizer_covers<'a>(
+        &'a self,
+        track: &'a str,
+    ) -> ServiceFuture<'a, (Option<String>, Vec<String>)> {
+        Box::pin(async move {
+            let wall_covers = RANDOM_COVERS;
+            let song = self.song(track).await?;
+            let playing = match song.cover_art.as_deref() {
+                Some(id) => {
+                    self.covers
+                        .ensure_cached(Arc::clone(&self.client), id)
+                        .await?
+                }
+                None => None,
+            };
+            let albums = self.client.album_list(wall_covers as u32, 0).await?;
+            let mut wall = Vec::with_capacity(wall_covers);
+            let mut seen = HashSet::new();
+            for album in albums.into_iter().take(wall_covers) {
+                let Some(id) = album.cover_art else { continue };
+                if song.cover_art.as_ref() == Some(&id) || !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(path) = self
+                    .covers
+                    .ensure_cached(Arc::clone(&self.client), &id)
+                    .await?
+                {
+                    wall.push(path);
+                }
+            }
+            Ok((playing, wall))
+        })
+    }
+
+    fn playback_source<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, ServiceTarget> {
+        Box::pin(async move {
+            let song = self
+                .client
+                .song(track)
+                .await
+                .map_err(subsonic_playback_error)?;
+            let extension = song
+                .suffix
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "audio".to_owned());
+            let cancellation = CancellationToken::new();
+            let failure_reason = Arc::new(Mutex::new(None));
+            Ok(ServiceTarget::Stream(RemoteAudioSource {
+                request: Arc::new(SubsonicAudioRequest {
+                    client: Arc::clone(&self.client),
+                    track_id: track.to_owned(),
+                    failure_reason: failure_reason.clone(),
+                }),
+                // The request capability owns the authenticated URL. This parse-only URL has no
+                // query, credentials, or server identity and is never requested directly.
+                url: "https://subsonic.invalid/rest/stream".to_owned(),
+                extension,
+                size: song.size.unwrap_or_default(),
+                cancellation,
+                failure_reason,
+            }))
+        })
+    }
+
+    fn track_started<'a>(&'a self, track: &'a str, start_time: u64) -> BoxFuture<'a, ()> {
+        Box::pin(self.report_track_started_at(track, start_time))
+    }
+
+    fn track_played_through<'a>(&'a self, track: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(self.report_track_played(track))
+    }
+
+    fn own_player(self: Arc<Self>) -> Option<Arc<dyn ServicePlayer>> {
+        if self.play_on_this_device {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    fn renew_sign_in(&self, credential: &Credential) {
+        // The kept credential holds the password a sign-in was verified with.
+        let Ok(password) = str::from_utf8(credential.secret.as_bytes()) else {
+            return;
+        };
+        // Another username is another account, whose lists the kept ones are not. A new
+        // password for the same account keeps them.
+        let other_account = self.client.user().as_deref() != Some(credential.username.as_str());
+        {
+            // Under the probe lock, so a check of the server under the sign-in before is taken
+            // wholly before this or not at all.
+            let _probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+            self.client
+                .replace_credentials(SubsonicCredentials::Password {
+                    user: credential.username.clone(),
+                    password: password.to_owned(),
+                });
+            self.check_over.cancel();
+        }
+        if other_account {
+            // The lists first, so no read of the account before keeps what it brings after.
+            self.lists.kept.clear(Some(&credential.username));
+            self.catalog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_metadata();
+            self.fetched_songs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+
+    fn close(&self) {
+        {
+            // Under the probe lock, so a check of the server is taken wholly before this or not at
+            // all, and asks for no sign-in for a library that is closed.
+            let _probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+            self.check_over.cancel();
+        }
+        self.followed.store(false, Ordering::Release);
+        self.stop_jukebox_polling();
+    }
+}
+
+impl ServicePlayer for SubsonicBinding {
+    fn visualizer_inputs(&self) -> VisualizerInputs {
+        if !self.probe().supports_rune_visualizer_feed() {
+            return VisualizerInputs::None;
+        }
+        let lost = self.visualizer_feed.lock().is_ok_and(|feed| {
+            feed.as_ref().is_some_and(|active| {
+                active
+                    .link
+                    .lock()
+                    .map_or(true, |link| *link == FeedLink::Lost)
+            })
+        });
+        if lost {
+            VisualizerInputs::None
+        } else {
+            VisualizerInputs::Full
+        }
+    }
+
+    fn visualizer_input_changes(&self) -> watch::Receiver<u64> {
+        self.feed_link_changes.subscribe()
+    }
+
+    fn follow(self: Arc<Self>) {
+        self.followed.store(true, Ordering::Release);
+        self.start_jukebox_polling();
+    }
+}
+
+impl CoverSource for SubsonicClient {
+    fn cover_bytes<'a>(&'a self, cover_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { Ok(self.cover_art(cover_id, None).await?) })
+    }
+}
+
 struct SubsonicAudioRequest {
     client: Arc<SubsonicClient>,
     track_id: String,
-    failure_reason: Arc<std::sync::Mutex<Option<UnavailableReason>>>,
+    failure_reason: Arc<std_sync::Mutex<Option<UnavailableReason>>>,
 }
 
 impl AudioRequest for SubsonicAudioRequest {
@@ -1077,7 +1287,7 @@ impl AudioRequest for SubsonicAudioRequest {
                 .map_err(|error| stream_playback_error(error, &failure_reason))?;
             let supports_range = response
                 .headers()
-                .get(reqwest::header::ACCEPT_RANGES)
+                .get(header::ACCEPT_RANGES)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
             if supports_range {
@@ -1087,7 +1297,7 @@ impl AudioRequest for SubsonicAudioRequest {
                 if let Ok(mut reason) = failure_reason.lock() {
                     *reason = Some(UnavailableReason::SourceUnreachable);
                 }
-                anyhow::Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
+                Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
             })?;
             Ok(AudioSourceMode::Buffered {
                 bytes: bytes.to_vec(),
@@ -1114,21 +1324,19 @@ impl AudioRequest for SubsonicAudioRequest {
 
 fn stream_playback_error(
     error: subsonic::StreamError,
-    failure_reason: &std::sync::Mutex<Option<UnavailableReason>>,
+    failure_reason: &std_sync::Mutex<Option<UnavailableReason>>,
 ) -> anyhow::Error {
     let (reason, failure) = match error {
-        subsonic::StreamError::Unreachable => (
+        StreamError::Unreachable => (
             UnavailableReason::SourceUnreachable,
             RemoteAudioError::unreachable("Subsonic server unreachable"),
         ),
-        subsonic::StreamError::CredentialsRejected => (
+        StreamError::CredentialsRejected => (
             UnavailableReason::CredentialsRejected,
             RemoteAudioError::CredentialsRejected,
         ),
-        subsonic::StreamError::TrackGone => {
-            (UnavailableReason::TrackGone, RemoteAudioError::TrackGone)
-        }
-        subsonic::StreamError::Rejected => (
+        StreamError::TrackGone => (UnavailableReason::TrackGone, RemoteAudioError::TrackGone),
+        StreamError::Rejected => (
             UnavailableReason::SourceUnreachable,
             RemoteAudioError::unreachable("Subsonic stream rejected"),
         ),
@@ -1136,26 +1344,26 @@ fn stream_playback_error(
     if let Ok(mut stored) = failure_reason.lock() {
         *stored = Some(reason);
     }
-    anyhow::Error::new(failure)
+    Error::new(failure)
 }
 
 fn subsonic_playback_error(error: subsonic::SubsonicError) -> anyhow::Error {
     match error {
-        subsonic::SubsonicError::Transport(_) | subsonic::SubsonicError::HttpStatus(_) => {
-            anyhow::Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
+        SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
+            Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
         }
-        subsonic::SubsonicError::Server {
+        SubsonicError::Server {
             kind:
-                subsonic::SubsonicServerError::WrongCredentials
-                | subsonic::SubsonicServerError::NotAuthorized
-                | subsonic::SubsonicServerError::InvalidApiKey,
+                SubsonicServerError::WrongCredentials
+                | SubsonicServerError::NotAuthorized
+                | SubsonicServerError::InvalidApiKey,
             ..
-        } => anyhow::Error::new(RemoteAudioError::CredentialsRejected),
-        subsonic::SubsonicError::Server {
-            kind: subsonic::SubsonicServerError::NotFound,
+        } => Error::new(RemoteAudioError::CredentialsRejected),
+        SubsonicError::Server {
+            kind: SubsonicServerError::NotFound,
             ..
-        } => anyhow::Error::new(RemoteAudioError::TrackGone),
-        _ => anyhow::Error::new(RemoteAudioError::TrackGone),
+        } => Error::new(RemoteAudioError::TrackGone),
+        _ => Error::new(RemoteAudioError::TrackGone),
     }
 }
 
@@ -1167,96 +1375,20 @@ impl Drop for SubsonicBinding {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        fs::{self, OpenOptions},
-        time::{Duration, SystemTime},
-    };
-
-    use tempfile::TempDir;
-    use uuid::Uuid;
-
-    use super::{
-        CoverCacheLimits, SubsonicIdKind, SubsonicIdMap, delete_subsonic_cover_cache,
-        evict_cover_cache,
-    };
-    use crate::request_error::ExpectedRequestError;
-
-    #[test]
-    fn ids_are_stable_per_kind_and_unknown_ids_are_typed() {
-        let mut ids = SubsonicIdMap::default();
-        let artist = ids.intern(SubsonicIdKind::Artist, "artist-opaque").unwrap();
-        assert_eq!(artist, 1);
-        assert_eq!(
-            ids.intern(SubsonicIdKind::Artist, "artist-opaque").unwrap(),
-            artist
-        );
-        assert_eq!(
-            ids.intern(SubsonicIdKind::Album, "album-opaque").unwrap(),
-            1
-        );
-        assert_eq!(
-            ids.resolve(SubsonicIdKind::Artist, artist).unwrap(),
-            "artist-opaque"
-        );
-        let error = ids.resolve(SubsonicIdKind::Track, 999).unwrap_err();
-        assert!(error.downcast_ref::<ExpectedRequestError>().is_some());
-    }
-
-    #[test]
-    fn cover_cache_evicts_oldest_files_to_its_entry_limit() {
-        let root = TempDir::new().unwrap();
-        let newest = root.path().join("cover-128.img");
-        for index in 0..129 {
-            let path = root.path().join(format!("cover-{index}.img"));
-            fs::write(&path, [index as u8]).unwrap();
-            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index + 1);
-            OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(modified))
-                .unwrap();
-        }
-        evict_cover_cache(
-            root.path(),
-            &newest,
-            CoverCacheLimits {
-                max_files: 128,
-                max_bytes: u64::MAX,
-            },
-        )
-        .unwrap();
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 128);
-        assert!(!root.path().join("cover-0.img").exists());
-        assert!(newest.exists());
-    }
-
-    #[tokio::test]
-    async fn removing_subsonic_record_deletes_its_cover_cache_directory() {
-        let root = TempDir::new().unwrap();
-        let library_id = Uuid::new_v4();
-        let cache = root
-            .path()
-            .join("subsonic-covers")
-            .join(library_id.to_string());
-        fs::create_dir_all(&cache).unwrap();
-        fs::write(cache.join("cover.img"), b"cover").unwrap();
-        delete_subsonic_cover_cache(root.path(), library_id)
-            .await
-            .unwrap();
-        assert!(!cache.exists());
-    }
-}
-
-#[cfg(test)]
 mod visualizer_feed_tests {
+    use bincode::config;
+    use bincode::serde as bincode_serde;
+    use reqwest::Client;
     use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path as StdPath;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::time::Duration;
+    use tokio::task;
+    use tokio::time as tokio_time;
 
     use crate::request_owner::CurrentPlayer;
     use axum::{
@@ -1283,7 +1415,8 @@ mod visualizer_feed_tests {
         backends::remote::{decode_message, encode_message},
         messages::{
             PlaybackMode, PlaybackState, PlaybackStatus, PlayingItemRef, RealtimeFFT,
-            VisualizerFeedChart, VisualizerFeedCovers,
+            VisualizerFeedChart, VisualizerFeedCovers, VisualizerInputs as PushedInputs,
+            VisualizerInputsChanged,
         },
         utils::{Broadcaster, RinfRustSignal},
     };
@@ -1341,6 +1474,7 @@ mod visualizer_feed_tests {
         names: Mutex<Vec<String>>,
         playback_states: Mutex<Vec<PlaybackState>>,
         playback_statuses: Mutex<Vec<PlaybackStatus>>,
+        pushed_inputs: Mutex<Vec<PushedInputs>>,
     }
 
     #[derive(Serialize)]
@@ -1401,7 +1535,7 @@ mod visualizer_feed_tests {
     }
 
     fn empty_feed_chart() -> Vec<u8> {
-        bincode::serde::encode_to_vec(
+        bincode_serde::encode_to_vec(
             FeedChart {
                 beats: Vec::new(),
                 beats_per_bar: 4.0,
@@ -1420,7 +1554,7 @@ mod visualizer_feed_tests {
                 },
                 song_feel: 0.0,
             },
-            bincode::config::standard(),
+            config::standard(),
         )
         .unwrap()
     }
@@ -1431,6 +1565,9 @@ mod visualizer_feed_tests {
             if let Some(status) = message.as_any().downcast_ref::<PlaybackStatus>() {
                 self.playback_states.lock().unwrap().push(status.state);
                 self.playback_statuses.lock().unwrap().push(status.clone());
+            }
+            if let Some(changed) = message.as_any().downcast_ref::<VisualizerInputsChanged>() {
+                self.pushed_inputs.lock().unwrap().push(changed.inputs);
             }
         }
     }
@@ -1466,7 +1603,7 @@ mod visualizer_feed_tests {
         Arc<SubsonicBinding>,
         Arc<Signals>,
         TempDir,
-        tokio::task::JoinHandle<()>,
+        task::JoinHandle<()>,
     ) {
         let (url, state, server) = server(true, true).await;
         *state.jukebox.lock().unwrap() = jukebox;
@@ -1488,10 +1625,7 @@ mod visualizer_feed_tests {
         (state, binding, signals, root, server)
     }
 
-    async fn server(
-        open: bool,
-        declares_feed: bool,
-    ) -> (Url, MockState, tokio::task::JoinHandle<()>) {
+    async fn server(open: bool, declares_feed: bool) -> (Url, MockState, task::JoinHandle<()>) {
         let state = MockState {
             open,
             declares_feed,
@@ -1681,7 +1815,7 @@ mod visualizer_feed_tests {
                 user: "alice".into(),
                 password: "secret".into(),
             },
-            reqwest::Client::new(),
+            Client::new(),
         );
         let probe = client.probe().await.unwrap();
         Arc::new(SubsonicBinding::new(
@@ -1828,8 +1962,8 @@ mod visualizer_feed_tests {
         })
         .await
         .unwrap();
-        assert_eq!(std::path::Path::new(&path), expected);
-        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        assert_eq!(StdPath::new(&path), expected);
+        assert!(fs::metadata(&path).unwrap().len() > 0);
         assert_eq!(state.cover_calls.load(Ordering::SeqCst), 1);
 
         binding.stop_jukebox_polling();
@@ -1846,7 +1980,7 @@ mod visualizer_feed_tests {
             let (url, _, server) = server(true, declares_feed).await;
             let root = TempDir::new().unwrap();
             let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
-            let player = CurrentPlayer::SubsonicJukebox(binding.clone());
+            let player = CurrentPlayer::ServicePlayer(binding.clone());
             assert_eq!(player.visualizer_inputs(), expected);
             binding.stop_jukebox_polling();
             server.abort();
@@ -2151,7 +2285,7 @@ mod visualizer_feed_tests {
         let (url, state, server) = server(true, true).await;
         let root = TempDir::new().unwrap();
         let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
-        let player = CurrentPlayer::SubsonicJukebox(binding.clone());
+        let player = CurrentPlayer::ServicePlayer(binding.clone());
         binding.start_jukebox_polling();
         wait_until("the feed connection", || async {
             Ok((state.connections.load(Ordering::SeqCst) == 1).then_some(()))
@@ -2191,14 +2325,14 @@ mod visualizer_feed_tests {
         let (url, state, server) = server(true, true).await;
         let node_dir = TempDir::new().unwrap();
         let path = node_dir.path().to_string_lossy().into_owned();
-        crate::test_node::disable_sync_listener(node_dir.path()).unwrap();
+        crate::test_node::disable_media_server(node_dir.path()).unwrap();
         let node = NodeContext::new(
             &path,
             &path,
             Arc::new(Signals::default()),
             false,
             RunMode::App,
-            Arc::new(::visualizer::Visualizer::new()),
+            Arc::new(Visualizer::new()),
         )
         .await
         .unwrap();
@@ -2210,12 +2344,12 @@ mod visualizer_feed_tests {
             Arc::clone(node.visualizer()),
         )
         .await;
-        node.set_open_subsonic_catalog(None, binding.clone())
+        node.set_open_service_catalog(None, binding.clone())
             .await
             .unwrap();
         assert!(matches!(
             node.current_player().unwrap(),
-            CurrentPlayer::SubsonicJukebox(_)
+            CurrentPlayer::ServicePlayer(_)
         ));
         wait_until("the feed connection", || async {
             Ok((state.connections.load(Ordering::SeqCst) == 1).then_some(()))
@@ -2248,13 +2382,86 @@ mod visualizer_feed_tests {
         server.abort();
     }
 
+    /// The UI follows what the jukebox's feed gives the visualizer, as the node tells it each
+    /// time that changes, also while no visualizer runs to be asked.
+    #[tokio::test]
+    async fn the_ui_hears_the_jukebox_inputs_as_the_feed_drops_and_returns() {
+        use crate::node::NodeContext;
+        use crate::server::utils::device::RunMode;
+
+        let (url, state, server) = server(true, true).await;
+        let node_dir = TempDir::new().unwrap();
+        let path = node_dir.path().to_string_lossy().into_owned();
+        crate::test_node::disable_media_server(node_dir.path()).unwrap();
+        let signals = Arc::new(Signals::default());
+        let node = NodeContext::new(
+            &path,
+            &path,
+            signals.clone(),
+            false,
+            RunMode::App,
+            Arc::new(Visualizer::new()),
+        )
+        .await
+        .unwrap();
+        let root = TempDir::new().unwrap();
+        let binding = open_binding_for(
+            url,
+            &root,
+            Arc::new(Signals::default()),
+            Arc::clone(node.visualizer()),
+        )
+        .await;
+        node.set_open_service_catalog(None, binding.clone())
+            .await
+            .unwrap();
+        let last_pushed = || signals.pushed_inputs.lock().unwrap().last().copied();
+        // The feed that drops is one the server took.
+        wait_until("the feed connection", || async {
+            Ok((state.connections.load(Ordering::SeqCst) == 1).then_some(()))
+        })
+        .await
+        .unwrap();
+        wait_until("the UI to hear the live feed", || async {
+            Ok((last_pushed() == Some(PushedInputs::Full)).then_some(()))
+        })
+        .await
+        .unwrap();
+
+        state.refuse_feed.store(true, Ordering::SeqCst);
+        state.feed_drop.notify_one();
+        wait_until("the UI to hear that the feed is gone", || async {
+            Ok((last_pushed() == Some(PushedInputs::None)).then_some(()))
+        })
+        .await
+        .unwrap();
+
+        state.refuse_feed.store(false, Ordering::SeqCst);
+        wait_until("the UI to hear that the feed is back", || async {
+            Ok((last_pushed() == Some(PushedInputs::Full)).then_some(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+        // Each change is told once, however often the inputs were published again.
+        let pushed = signals.pushed_inputs.lock().unwrap().clone();
+        assert!(
+            pushed.windows(2).all(|pair| pair[0] != pair[1]),
+            "{pushed:?}"
+        );
+
+        node.close_ui(&node.token).await;
+        node.shutdown().await.unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn feed_connect_failure_is_retried() {
         let (url, state, server) = server(true, true).await;
         state.refuse_feed.store(true, Ordering::SeqCst);
         let root = TempDir::new().unwrap();
         let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
-        let player = CurrentPlayer::SubsonicJukebox(binding.clone());
+        let player = CurrentPlayer::ServicePlayer(binding.clone());
         binding.start_jukebox_polling();
         wait_until("inputs to leave Full after the failed connect", || async {
             Ok((player.visualizer_inputs() == VisualizerInputs::None).then_some(()))
@@ -2287,11 +2494,202 @@ mod visualizer_feed_tests {
             let root = TempDir::new().unwrap();
             let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
             binding.start_jukebox_polling();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio_time::sleep(Duration::from_millis(100)).await;
             assert_eq!(state.connections.load(Ordering::SeqCst), 0);
             binding.stop_jukebox_polling();
             binding.covers.cancellation.cancel();
             server.abort();
         }
+    }
+
+    /// A rejection of the sign-in the server check found, as the server answers it.
+    fn rejected() -> subsonic::SubsonicError {
+        subsonic::SubsonicError::Server {
+            kind: subsonic::SubsonicServerError::WrongCredentials,
+            message: "Wrong username or password".into(),
+        }
+    }
+
+    fn asked_for_sign_in(signals: &Signals) -> bool {
+        signals
+            .names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| name == "RequestFailedResponse")
+    }
+
+    #[tokio::test]
+    async fn a_library_closed_before_its_server_check_ends_takes_nothing_from_it() {
+        use crate::service::ServiceBinding;
+
+        let (url, _state, server) = server(true, false).await;
+        let root = TempDir::new().unwrap();
+        let signals = Arc::new(Signals::default());
+        let binding = open_binding(url, &root, signals.clone()).await;
+        binding.close();
+        assert!(!binding.take_check(Err(rejected())));
+        assert!(!asked_for_sign_in(&signals));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_server_check_refused_with_http_401_or_403_asks_for_a_sign_in() {
+        use reqwest::StatusCode as HttpStatus;
+
+        for status in [HttpStatus::UNAUTHORIZED, HttpStatus::FORBIDDEN] {
+            let (url, _state, server) = server(true, false).await;
+            let root = TempDir::new().unwrap();
+            let signals = Arc::new(Signals::default());
+            let binding = open_binding(url, &root, signals.clone()).await;
+            binding.take_check(Err(subsonic::SubsonicError::HttpStatus(status)));
+            assert!(asked_for_sign_in(&signals), "{status} asked for no sign-in");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feed_the_server_check_finds_declared_starts_for_the_followed_jukebox() {
+        use crate::service::ServicePlayer;
+
+        let (url, state, server) = server(true, true).await;
+        let root = TempDir::new().unwrap();
+        let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
+        let declared = binding.client.probe().await.unwrap();
+        // The library opens from a probe kept before the server declared the feed.
+        binding
+            .probe
+            .lock()
+            .unwrap()
+            .extensions
+            .retain(|(name, _)| name != "runeVisualizerFeed");
+        Arc::clone(&binding).follow();
+        tokio_time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state.connections.load(Ordering::SeqCst), 0);
+
+        binding.take_check(Ok(declared));
+        wait_until("the feed of the followed jukebox", || async {
+            Ok((state.connections.load(Ordering::SeqCst) == 1).then_some(()))
+        })
+        .await
+        .unwrap();
+        binding.stop_jukebox_polling();
+        server.abort();
+    }
+
+    /// #895: a cover whose download ends after its library's record is removed must not bring
+    /// the library's folder back.
+    #[tokio::test]
+    async fn a_cover_download_that_ends_after_its_record_is_removed_leaves_no_folder() {
+        use crate::Signal;
+        use crate::messages::RemoveLibraryRecordRequest;
+        use crate::node::NodeContext;
+        use crate::server::utils::device::RunMode;
+        use crate::service::folder::service_library_folder;
+        use database::credentials::{Credential, Secret};
+        use database::library_registry::{
+            CatalogPlacement, LibraryRecord, LibraryRecordId, LibraryRegistry, ProtocolAdapter,
+            SubsonicOpenMode,
+        };
+
+        let (url, state, server) = server(true, false).await;
+        let root = TempDir::new().unwrap();
+        let config = root.path().to_string_lossy().into_owned();
+        crate::test_node::disable_media_server(root.path()).unwrap();
+        let node = NodeContext::new(
+            &config,
+            &config,
+            Arc::new(Signals::default()),
+            false,
+            RunMode::App,
+            Arc::new(Visualizer::new()),
+        )
+        .await
+        .unwrap();
+        let binding = open_binding(url.clone(), &root, Arc::new(Signals::default())).await;
+        let library_id = binding.library_id;
+        node.register_cover_cache(library_id, &binding.covers);
+        let credential = node
+            .credentials
+            .put(Credential {
+                username: "alice".into(),
+                secret: Secret::new(b"secret".to_vec()),
+            })
+            .await
+            .unwrap();
+        LibraryRegistry::update(root.path(), |registry| {
+            registry.libraries.push(LibraryRecord {
+                record_id: LibraryRecordId(library_id),
+                alias: "Subsonic".into(),
+                library_id: None,
+                protocol: ProtocolAdapter::SubsonicTranslate {
+                    endpoint: url.to_string(),
+                    credential,
+                    mode: SubsonicOpenMode::PlayOnThisDevice,
+                },
+                fs: Vec::new(),
+                catalog: CatalogPlacement::None,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // The mock holds the cover's response while the record is removed.
+        state.delay_cover.store(true, Ordering::SeqCst);
+        let download = tokio::spawn({
+            let (covers, client) = (Arc::clone(&binding.covers), Arc::clone(&binding.client));
+            async move { covers.ensure_cached(client, "cover").await }
+        });
+        timeout(TEST_DEADLINE, state.cover_started.notified())
+            .await
+            .expect("the cover request reaches the server");
+        let request = RemoveLibraryRecordRequest {
+            call_id: None,
+            record_id: library_id.to_string(),
+            delete_device_data: false,
+        };
+        let removed = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { request.handle(node, None, &request).await }
+        });
+        // The server answers only now, after the removal began.
+        state.release_cover.notify_one();
+        timeout(TEST_DEADLINE, removed)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let _ = timeout(TEST_DEADLINE, download).await.unwrap().unwrap();
+
+        assert!(!service_library_folder(root.path(), library_id).exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_jukebox_whose_role_the_server_check_finds_taken_stops_being_followed() {
+        use crate::service::ServicePlayer;
+
+        let (url, state, server) = server(true, true).await;
+        let root = TempDir::new().unwrap();
+        let binding = open_binding(url, &root, Arc::new(Signals::default())).await;
+        Arc::clone(&binding).follow();
+        wait_until("the feed of the followed jukebox", || async {
+            Ok((state.connections.load(Ordering::SeqCst) == 1).then_some(()))
+        })
+        .await
+        .unwrap();
+        state.feed_release.notify_one();
+
+        let mut taken = binding.probe();
+        taken.roles.jukebox_role = false;
+        binding.take_check(Ok(taken));
+        wait_until("the feed closed", || async {
+            Ok(state.closed.load(Ordering::SeqCst).then_some(()))
+        })
+        .await
+        .unwrap();
+        assert!(binding.jukebox_poll.lock().unwrap().is_none());
+        server.abort();
     }
 }

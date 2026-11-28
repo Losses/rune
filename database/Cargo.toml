@@ -36,6 +36,7 @@ async-channel = "2.3.1"
 deunicode = "1.6.0"
 paste = "1.0.15"
 chrono = "0.4.38"
+jiff = "0.2"
 tokio-util = "0.7.11"
 anyhow = { version = "1.0.98", features = ["backtrace"] }
 rayon = "1.10.0"
@@ -64,9 +65,10 @@ reqwest = { version = "0.12.18", features = ["json", "rustls-tls"], optional = t
 hyper = "1.6.0"
 portpicker = "0.1.1"
 env_logger = "0.11.8"
-rand = "0.8.5"
+rand = "0.10.3"
 database = { path = ".", features = ["test-fixtures"] }
 fsio = { path = "../fsio", features = ["test-fixtures"] }
+migration = { path = "../migration", features = ["test-fixtures"] }
 
 [lints]
 workspace = true

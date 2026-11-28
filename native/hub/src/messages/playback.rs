@@ -1,9 +1,10 @@
 use crate::request_error::ExpectedRequestError;
+use playback::player;
 use playback::{
     PlaybackMode as PlayerPlaybackMode,
     player::{
-        HandoffBlockId as PlaybackHandoffBlockId, PlaybackState as PlayerPlaybackState,
-        UnavailableReason,
+        HandoffBlockId as PlaybackHandoffBlockId, PausedPlayback,
+        PlaybackState as PlayerPlaybackState, UnavailableReason,
     },
 };
 use requests::NamedLibraries;
@@ -45,6 +46,39 @@ pub struct PlayRequest {
 
 #[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PauseRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Pauses, and answers what the pause stopped: playback that was playing or about to start,
+/// as a track reopening to play is, or nothing.
+#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct PauseReportingRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// What a pause stopped.
+#[derive(
+    Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq, NamedLibraries,
+)]
+pub enum PauseReport {
+    Playing,
+    NotPlaying,
+}
+
+impl From<PausedPlayback> for PauseReport {
+    fn from(paused: PausedPlayback) -> Self {
+        match paused {
+            PausedPlayback::Playing => Self::Playing,
+            PausedPlayback::NotPlaying => Self::NotPlaying,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct PauseReportingResponse {
+    pub paused: PauseReport,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -277,11 +311,22 @@ pub enum CastLibraryState {
     Unreachable,
 }
 
-#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+#[derive(Serialize, Deserialize, DartSignal)]
 pub struct CastPreflightRequest {
     pub library_ids: Vec<String>,
     #[serde(default)]
     pub call_id: Option<u64>,
+}
+
+/// Every entry of `library_ids` names a library the preflight reports.
+impl crate::rpc::NamedLibraries for CastPreflightRequest {
+    const NAMES_LIBRARY: bool = true;
+
+    fn visit_libraries<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
+        for library_id in &self.library_ids {
+            visit(library_id);
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, SignalPiece)]
@@ -322,8 +367,37 @@ pub struct SessionSnapshotResponse {
     pub call_id: Option<u64>,
 }
 
+/// The device a control request was made by when another device relays it. A relay names the
+/// controller it authenticated; the target checks that this device itself holds Control, so a
+/// controller cannot reach a target through an intermediary it does not control.
+#[derive(Debug, Clone, Serialize, Deserialize, SignalPiece)]
+pub struct ControllingDevice {
+    pub fingerprint: String,
+    pub public_key: String,
+}
+
+/// The controlling device carries identities, not library references.
+impl crate::rpc::NamedLibraries for ControllingDevice {
+    const NAMES_LIBRARY: bool = false;
+
+    fn visit_libraries<'a>(&'a self, _visit: &mut dyn FnMut(&'a str)) {}
+}
+
 #[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct PlaylistRevisionRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// A playlist revision read that one device relays for a controller it authenticated. A relay
+/// answers only after it checks the named controller holds Control on the target itself, so
+/// control cannot pass through an intermediary. Devices older than this request's protocol
+/// minor do not know it and never answer it, so relaying to them fails closed.
+#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct RelayedPlaylistRevisionRequest {
+    /// The controller the relay authenticated for this call, or no one when the relayed call
+    /// is the relay's own.
+    pub controlling_device: Option<ControllingDevice>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -350,8 +424,36 @@ pub struct PlaylistRevisionResponse {
 }
 
 #[derive(Serialize, Deserialize, DartSignal)]
+pub struct PrepareHandoffRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct PrepareHandoffResponse {
+    pub ticket: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct CancelHandoffRequest {
+    pub ticket: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct CancelHandoffResponse {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, DartSignal)]
 pub struct HandoffRequest {
     pub target: Option<String>,
+    #[serde(default)]
+    pub ticket: Option<String>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -381,8 +483,8 @@ impl crate::rpc::NamedLibraries for PlayingItemRef {
     }
 }
 
-impl From<playback::player::LibraryItem> for PlayingItemRef {
-    fn from(item: playback::player::LibraryItem) -> Self {
+impl From<player::LibraryItem> for PlayingItemRef {
+    fn from(item: player::LibraryItem) -> Self {
         Self::LibraryTrack {
             library_id: item.library_id.to_string(),
             track: item.file_uuid.to_string(),
@@ -390,11 +492,11 @@ impl From<playback::player::LibraryItem> for PlayingItemRef {
     }
 }
 
-impl From<playback::player::SubsonicItem> for PlayingItemRef {
-    fn from(item: playback::player::SubsonicItem) -> Self {
+impl From<player::ServiceItem> for PlayingItemRef {
+    fn from(item: player::ServiceItem) -> Self {
         Self::LibraryTrack {
             library_id: item.library_id.to_string(),
-            track: item.track_id,
+            track: item.track,
         }
     }
 }
@@ -412,6 +514,20 @@ pub struct LoadResolvedItemsRequest {
     pub position_seconds: Option<f64>,
     #[serde(default)]
     pub play: LoadPlay,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// A resolved-items load that one device relays for a controller it authenticated. A relay
+/// answers only after it checks the named controller holds Control on the target itself, so
+/// control cannot pass through an intermediary. Devices older than this request's protocol
+/// minor do not know it and never answer it, so relaying to them fails closed.
+#[derive(Debug, Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct RelayedLoadResolvedItemsRequest {
+    /// The controller the relay authenticated for this call, or no one when the relayed call
+    /// is the relay's own.
+    pub controlling_device: Option<ControllingDevice>,
+    pub load: LoadResolvedItemsRequest,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -488,6 +604,11 @@ pub struct HandoffLoadRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct TakeBackHandoffBlockRequest {
     pub block: HandoffBlockId,
+    /// The take-back rolls a failed handoff back rather than handing playback back: the target
+    /// restores the playback mode and playing state the handoff interrupted instead of pausing
+    /// where its own track stood. A device that does not send it hands back, as before.
+    #[serde(default)]
+    pub resume: bool,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

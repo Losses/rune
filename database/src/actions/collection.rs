@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::connection::MainDbConnection;
+use std::error;
+use std::marker;
 
 #[derive(Debug, Clone)]
 pub enum ParseCollectionTypeError {
@@ -17,7 +19,7 @@ impl fmt::Display for ParseCollectionTypeError {
     }
 }
 
-impl std::error::Error for ParseCollectionTypeError {}
+impl error::Error for ParseCollectionTypeError {}
 
 #[derive(Eq, Hash, PartialEq, Clone, Debug)]
 pub enum CollectionQueryType {
@@ -142,17 +144,17 @@ pub trait CollectionQuery: Send + Sync + 'static {
         group_titles: Vec<String>,
     ) -> Result<Vec<(String, Vec<(Self, HashSet<i32>)>)>>
     where
-        Self: std::marker::Sized;
+        Self: marker::Sized;
     async fn get_by_ids(main_db: &MainDbConnection, ids: &[i32]) -> Result<Vec<Self>>
     where
-        Self: std::marker::Sized;
+        Self: marker::Sized;
     async fn list(
         main_db: &MainDbConnection,
         limit: u64,
         mode: CollectionQueryListMode,
     ) -> Result<Vec<Self>>
     where
-        Self: std::marker::Sized;
+        Self: marker::Sized;
     fn id(&self) -> i32;
     fn name(&self) -> &str;
     fn readonly(&self) -> bool;
@@ -182,6 +184,7 @@ macro_rules! collection_query {
 
             // Step 1: Fetch entities belonging to the specified groups
             let entities: Vec<$item_entity::Model> = $item_entity::Entity::find()
+                .filter(<$item_entity::Entity>::visible())
                 .filter($item_entity::Column::Group.is_in(groups.clone()))
                 .order_by_asc(<$item_entity::Column>::Name)
                 .all(db)
@@ -244,11 +247,12 @@ macro_rules! collection_query {
                 main_db: &MainDbConnection,
             ) -> Result<Vec<(String, i32)>> {
                 use anyhow::Context;
-                use sea_orm::QuerySelect;
+                use sea_orm::{QueryFilter, QuerySelect};
 
                 let group_column = <$item_entity::Entity>::group_column();
 
                 let results = $item_entity::Entity::find()
+                    .filter(<$item_entity::Entity>::visible())
                     .select_only()
                     .column::<$item_entity::Column>(group_column)
                     .column_as(<$item_entity::Entity>::id_column().count(), "count")
@@ -287,24 +291,24 @@ macro_rules! collection_query {
             ) -> Result<Vec<Self>> {
                 use anyhow::Context;
                 use sea_orm::{
-                    FromQueryResult, Order, QueryOrder, QuerySelect, QueryTrait, sea_query::Func,
-                    sea_query::SimpleExpr,
+                    FromQueryResult, Order, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+                    sea_query::Func, sea_query::SimpleExpr,
                 };
                 use $crate::actions::collection::CollectionQueryListMode;
 
+                let visible =
+                    $item_entity::Entity::find().filter(<$item_entity::Entity>::visible());
                 match mode {
                     CollectionQueryListMode::Name => {
-                        $item_entity::Entity::find()
+                        visible
                             .order_by_asc(<$item_entity::Column>::Name)
                             .limit(limit)
                             .all(main_db)
                             .await
                     }
-                    CollectionQueryListMode::Forward => {
-                        $item_entity::Entity::find().limit(limit).all(main_db).await
-                    }
+                    CollectionQueryListMode::Forward => visible.limit(limit).all(main_db).await,
                     CollectionQueryListMode::Reverse => {
-                        $item_entity::Entity::find()
+                        visible
                             .order_by_desc(<$item_entity::Column>::Id)
                             .limit(limit)
                             .all(main_db)
@@ -312,7 +316,7 @@ macro_rules! collection_query {
                     }
                     CollectionQueryListMode::Random => {
                         let mut query: sea_orm::sea_query::SelectStatement =
-                            $item_entity::Entity::find().as_query().to_owned();
+                            visible.as_query().to_owned();
 
                         let select = query
                             .order_by_expr(SimpleExpr::FunctionCall(Func::random()), Order::Asc)

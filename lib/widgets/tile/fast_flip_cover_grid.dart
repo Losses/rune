@@ -2,6 +2,8 @@ import 'dart:math';
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
@@ -11,6 +13,18 @@ import 'utils/flip_grid_painter.dart';
 import 'constants/image_memory_manager.dart';
 
 const flipInterval = 8;
+
+/// A cover of [paths] that is not in [inUse], picked by [r] between 0 and 1,
+/// or null when every cover is in use.
+@visibleForTesting
+String? freeCover(List<String> paths, Set<String> inUse, double r) {
+  final free = [
+    for (final path in paths)
+      if (!inUse.contains(path)) path,
+  ];
+  if (free.isEmpty) return null;
+  return free[(free.length * r).floor().clamp(0, free.length - 1)];
+}
 
 class FastFlipCoverGrid extends StatefulWidget {
   final List<String> paths;
@@ -62,6 +76,12 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     super.initState();
     _imageProxy = widget.imageProxy ?? imageMemoryManager.requireProxy();
     _initializeGrid();
+    _startCheckTimer();
+  }
+
+  void _startCheckTimer() {
+    _checkTimer?.cancel();
+    _checkTimer = null;
     if (widget.paths.length > 1) {
       _checkTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
         if (!mounted) {
@@ -81,7 +101,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     i += 1;
     return hash13(
       x + i,
-      (DateTime.now().millisecondsSinceEpoch / 100000).floor().toDouble(),
+      (clock.now().millisecondsSinceEpoch / 100000).floor().toDouble(),
       widget.name.hashCode.toDouble(),
     );
   }
@@ -97,7 +117,18 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   @override
   void didUpdateWidget(covariant FastFlipCoverGrid oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.size != widget.size) _updateTargetSize();
+    // A list kept on screen while it reloads can give this grid another
+    // collection's covers, so the tiles, their images and the flip timer
+    // follow the current paths.
+    if (!listEquals(oldWidget.paths, widget.paths)) {
+      _ticker?.stop();
+      _initializeGrid();
+      _targetSize = null;
+      _updateTargetSize();
+      _startCheckTimer();
+    } else if (oldWidget.size != widget.size) {
+      _updateTargetSize();
+    }
   }
 
   void _updateTargetSize() {
@@ -141,7 +172,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   }
 
   void _initializeGrid() {
-    _lastFlipTime = DateTime.now();
+    _lastFlipTime = clock.now();
     _gridCount = _determineGridSize();
     _frontPaths = List.from(widget.paths);
     _backPaths = List.from(widget.paths);
@@ -168,9 +199,9 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   }
 
   void _check() {
-    if (DateTime.now().difference(_lastFlipTime).inSeconds >= flipInterval) {
+    if (clock.now().difference(_lastFlipTime).inSeconds >= flipInterval) {
       _isExecuting = true;
-      _lastFlipTime = DateTime.now();
+      _lastFlipTime = clock.now();
       _prepareFlip();
       _updateCache().then((_) {
         _isExecuting = false;
@@ -217,32 +248,28 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     setState(() {});
   }
 
-  void _stageFlipGridData(int index) {
-    const int maxAttempts = 10;
-    int attempts = 0;
-    String newPath;
-
-    do {
-      newPath = pickRandom(widget.paths, index);
-      attempts++;
-    } while ((_frontPaths.contains(newPath) ||
-            _backPaths.contains(newPath) ||
-            _frontPaths[index] == newPath ||
-            _backPaths[index] == newPath) &&
-        attempts < maxAttempts);
-
-    if (attempts < maxAttempts) {
-      _backPaths[index] = newPath;
-    }
+  /// Puts a cover that no cell shows, and no cell before [index] turns to in
+  /// this round, on the face the cell at [index] turns to. A cell at rest
+  /// shows its back path and turns to its front one. Returns false when every
+  /// cover is in use, and the cell then stays as it is.
+  bool _stageFlipGridData(int index) {
+    final inUse = {
+      ..._backPaths.take(_gridCount * _gridCount),
+      for (int k = 0; k < index; k++)
+        if (_isFlipping[k]) _frontPaths[k],
+    };
+    final next = freeCover(widget.paths, inUse, rand(index.toDouble()));
+    if (next == null) return false;
+    _frontPaths[index] = next;
+    return true;
   }
 
   void _prepareFlip() {
     bool isGoingToFlip = false;
     for (int k = 0; k < _gridCount * _gridCount; k++) {
-      if (rand(k.toDouble()) > 0.64) {
+      if (rand(k.toDouble()) > 0.64 && _stageFlipGridData(k)) {
         _isFlipping[k] = true;
-        _flipStartTimes[k] = DateTime.now();
-        _stageFlipGridData(k);
+        _flipStartTimes[k] = clock.now();
         isGoingToFlip = true;
       } else {
         _isFlipping[k] = false;
@@ -262,7 +289,8 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     bool needsUpdate = false;
     for (int k = 0; k < _gridCount * _gridCount; k++) {
       if (_isFlipping[k] && _flipStartTimes[k] != null) {
-        final elapsedTime = DateTime.now()
+        final elapsedTime = clock
+            .now()
             .difference(_flipStartTimes[k]!)
             .inMilliseconds;
         _rotates[k] = (elapsedTime / widget.speed) * pi;

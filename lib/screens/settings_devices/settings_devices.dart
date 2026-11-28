@@ -27,13 +27,18 @@ import 'remote_destinations_list.dart';
 
 import '../settings_server/utils/show_confirm_remove_device_dialog.dart';
 import '../settings_server/utils/show_review_connection_dialog.dart';
-import '../settings_server/widgets/server_control_setting_button.dart';
-import '../settings_server/widgets/enable_broadcast_setting_button.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/dialogs/information/error.dart';
 
 class SettingsDevicesPage extends StatefulWidget {
-  const SettingsDevicesPage({super.key});
+  const SettingsDevicesPage({
+    super.key,
+    this.loadSyncSettings = getSyncSettings,
+    this.saveSyncSettings = setSyncSettings,
+  });
+
+  final Future<GetSyncSettingsResponse> Function() loadSyncSettings;
+  final Future<void> Function(SyncSettingsChange change) saveSyncSettings;
 
   @override
   State<SettingsDevicesPage> createState() => _SettingsDevicesPageState();
@@ -42,6 +47,7 @@ class SettingsDevicesPage extends StatefulWidget {
 class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
   String selectedUserId = '';
   GetSyncSettingsResponse? syncSettings;
+  bool savingSyncSettings = false;
   bool offlineCleanupDefault = true;
   final Map<String, DeviceGrantsInfo> grants = {};
   BroadcastProvider? broadcast;
@@ -108,7 +114,8 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
     $settingsManager.getValue<bool>(kOfflineCleanupDefaultKey).then((value) {
       if (mounted) setState(() => offlineCleanupDefault = value ?? true);
     });
-    getSyncSettings()
+    widget
+        .loadSyncSettings()
         .then((value) {
           if (mounted) setState(() => syncSettings = value);
         })
@@ -116,11 +123,93 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
           if (mounted) {
             showErrorDialog(
               context: context,
-              title: S.of(context).allowPairedSync,
+              title: S.of(context).mediaServer,
               errorMessage: requestErrorText(S.of(context), error),
             );
           }
         });
+  }
+
+  /// Saves [change] and shows it applied to the settings shown here. Only the
+  /// changed fields are sent, so a setting changed elsewhere since this page
+  /// loaded is not written back. A failed save throws, which leaves the
+  /// switches at the values still in effect. The switches stay disabled until
+  /// this finishes, so that edits are made one at a time.
+  Future<void> _saveSyncSettings(
+    String title,
+    SyncSettingsChange change,
+  ) async {
+    setState(() => savingSyncSettings = true);
+    try {
+      try {
+        await widget.saveSyncSettings(change);
+        final shown = syncSettings;
+        if (mounted && shown != null) {
+          setState(() => syncSettings = change.applyTo(shown));
+        }
+      } finally {
+        if (mounted) setState(() => savingSyncSettings = false);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      await showErrorDialog(
+        context: context,
+        title: title,
+        errorMessage: requestErrorText(S.of(context), error),
+      );
+    }
+  }
+
+  List<Widget> _mediaServerSettings(
+    BuildContext context,
+    GetSyncSettingsResponse settings,
+  ) {
+    final s = S.of(context);
+    Widget permission(
+      String title,
+      String subtitle,
+      bool value,
+      SyncSettingsChange Function(bool value) change,
+    ) => SettingsBoxToggle(
+      title: title,
+      subtitle: subtitle,
+      value: value,
+      onChanged: settings.mediaServer && !savingSyncSettings
+          ? (value) => _saveSyncSettings(title, change(value))
+          : null,
+    );
+
+    return [
+      SettingsBoxToggle(
+        title: s.mediaServer,
+        subtitle: s.mediaServerSubtitle,
+        value: settings.mediaServer,
+        onChanged: savingSyncSettings
+            ? null
+            : (value) => _saveSyncSettings(
+                s.mediaServer,
+                SyncSettingsChange(mediaServer: value),
+              ),
+      ),
+      permission(
+        s.enableBroadcast,
+        s.enableBroadcastSubtitle,
+        settings.broadcast,
+        (value) => SyncSettingsChange(broadcast: value),
+      ),
+      permission(
+        s.allowRemoteControl,
+        s.allowRemoteControlDescription,
+        settings.acceptRemoteControl,
+        (value) => SyncSettingsChange(acceptRemoteControl: value),
+      ),
+      permission(
+        s.allowPairedSync,
+        s.allowPairedSyncDescription,
+        settings.acceptSync,
+        (value) => SyncSettingsChange(acceptSync: value),
+      ),
+    ];
   }
 
   @override
@@ -138,35 +227,23 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _sectionTitle(context, S.of(context).thisDevice),
-                  const ServerControlSetting(),
-                  const EnableBroadcastSetting(),
-                  const EditDeviceInformationSettingButton(),
-                  if (syncSettings case final settings?)
+                  if (syncSettings case final settings?) ...[
+                    ..._mediaServerSettings(context, settings),
+                    // Not a Media Server permission: it is about this device
+                    // reaching out, which needs no server.
                     SettingsBoxToggle(
-                      title: S.of(context).allowPairedSync,
-                      subtitle: S.of(context).allowPairedSyncDescription,
-                      value: settings.listen,
-                      onChanged: (value) async {
-                        try {
-                          await setSyncSettings(
-                            value,
-                            settings.missingHostFile,
-                          );
-                          final updated = await getSyncSettings();
-                          if (mounted) setState(() => syncSettings = updated);
-                        } catch (error) {
-                          if (!context.mounted) return;
-                          await showErrorDialog(
-                            context: context,
-                            title: S.of(context).allowPairedSync,
-                            errorMessage: requestErrorText(
-                              S.of(context),
-                              error,
+                      title: S.of(context).autoDeviceSync,
+                      subtitle: S.of(context).autoDeviceSyncDescription,
+                      value: settings.autoDeviceSync,
+                      onChanged: savingSyncSettings
+                          ? null
+                          : (value) => _saveSyncSettings(
+                              S.of(context).autoDeviceSync,
+                              SyncSettingsChange(autoDeviceSync: value),
                             ),
-                          );
-                        }
-                      },
                     ),
+                  ],
+                  const EditDeviceInformationSettingButton(),
                   SettingsBoxToggle(
                     title: S.of(context).offlineCleanupDefault,
                     subtitle: S.of(context).offlineCleanupDefaultDescription,

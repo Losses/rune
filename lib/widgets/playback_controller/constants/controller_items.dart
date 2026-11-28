@@ -24,6 +24,7 @@ import '../../../providers/responsive_providers.dart';
 import '../../../providers/visualizer_lab.dart';
 import '../../../providers/renderer_attachment.dart';
 import '../../../providers/request_capabilities.dart';
+import '../../../providers/playing_item_capabilities.dart';
 import '../../../providers/library_open_state.dart';
 import '../../../utils/visualizer_supported.dart';
 
@@ -363,28 +364,42 @@ List<ControllerEntry> controllerItems = [
               ? Symbols.volume_down
               : Symbols.volume_mute,
         ),
-        text: SizedBox(
-          width: 100,
-          height: 20,
-          child: Stack(
-            alignment: Alignment.centerLeft,
-            clipBehavior: Clip.none,
-            children: [
-              Positioned(
-                top: 0,
-                left: -24.0,
-                right: -28.0,
-                child: Transform.scale(
-                  scale: 0.8,
-                  child: const VolumeController(
-                    width: 120,
-                    height: 20,
+        text: Consumer<VolumeProvider>(
+          builder: (context, volumeProvider, _) =>
+              volumeProvider.showsSystemVolumeView
+              // The system's volume view, as it is: scaling a platform view is not safe.
+              ? const SizedBox(
+                  width: 100,
+                  height: 32,
+                  child: VolumeController(
+                    width: 100,
+                    height: 32,
                     vertical: false,
                   ),
+                )
+              : SizedBox(
+                  width: 100,
+                  height: 20,
+                  child: Stack(
+                    alignment: Alignment.centerLeft,
+                    clipBehavior: Clip.none,
+                    children: [
+                      Positioned(
+                        top: 0,
+                        left: -24.0,
+                        right: -28.0,
+                        child: Transform.scale(
+                          scale: 0.8,
+                          child: const VolumeController(
+                            width: 120,
+                            height: 20,
+                            vertical: false,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
-          ),
         ),
         onPressed: () {},
       );
@@ -602,6 +617,12 @@ List<ControllerEntry> controllerItems = [
   ),
   ControllerEntry(
     id: 'lyric',
+    // An item whose library has no lyrics for it offers none.
+    capability: (context, listen) => playingItemCapability(
+      context,
+      (capabilities) => capabilities.getLyricByTrackIdRequest,
+      listen: listen,
+    ),
     icon: (context) => Symbols.lyrics,
     titleBuilder: (context) => S.of(context).lyrics,
     subtitleBuilder: (context) => S.of(context).lyricsSubtitle,

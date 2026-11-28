@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::persistent::{PersistenceError, PersistentDataManager};
 use crate::utils::DeviceType;
+use std::collections;
 
 /// Defines the status of a user within the permission system.
 ///
@@ -197,7 +198,7 @@ impl PermissionManager {
                     .keys()
                     .chain(next.users.keys())
                     .cloned()
-                    .collect::<std::collections::HashSet<_>>();
+                    .collect::<collections::HashSet<_>>();
                 let mut status_changed = false;
                 for fingerprint in fingerprints {
                     let old_status = known.get(&fingerprint).map(|user| &user.status);
@@ -443,25 +444,30 @@ impl PermissionManager {
         fingerprint: &str,
         new_status: UserStatus,
     ) -> Result<(), PermissionError> {
+        let status = new_status.clone();
+        // The trust hooks run only once the new status is saved; a failed save leaves
+        // grants untouched, and a failed hook restores the previous trust file.
         self.storage
-            .update(|mut permissions| async move {
-                // Update operation on persistent storage
-                let user = permissions
-                    .users
-                    .get_mut(fingerprint) // Get mutable reference to user by fingerprint
-                    .ok_or(PermissionError::UserNotFound)?; // Return error if user not found
-                self.notify_trust_change(fingerprint, Some(&new_status))?;
-                user.status = new_status.clone(); // Update user status
-                if new_status != UserStatus::Pending {
-                    // A decided request must not keep a pending slot or be
-                    // evicted by later requests from the same address.
-                    let mut ip_apps = self.ip_applications.write().await;
-                    for queue in ip_apps.values_mut() {
-                        queue.retain(|queued| queued != fingerprint);
+            .update_with_commit(
+                |mut permissions| async move {
+                    // Update operation on persistent storage
+                    let user = permissions
+                        .users
+                        .get_mut(fingerprint) // Get mutable reference to user by fingerprint
+                        .ok_or(PermissionError::UserNotFound)?; // Return error if user not found
+                    user.status = status.clone(); // Update user status
+                    if status != UserStatus::Pending {
+                        // A decided request must not keep a pending slot or be
+                        // evicted by later requests from the same address.
+                        let mut ip_apps = self.ip_applications.write().await;
+                        for queue in ip_apps.values_mut() {
+                            queue.retain(|queued| queued != fingerprint);
+                        }
                     }
-                }
-                Ok::<_, PermissionError>((permissions, ())) // Return updated permissions and success result
-            })
+                    Ok::<_, PermissionError>((permissions, ())) // Return updated permissions and success result
+                },
+                || self.notify_trust_change(fingerprint, Some(&new_status)),
+            )
             .await?;
         self.change_sender
             .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -482,19 +488,21 @@ impl PermissionManager {
     /// Returns `PermissionError::UserNotFound` if no user with the given fingerprint is found.
     /// Returns `PermissionError::Persistence` if there is an issue updating the persistent storage.
     pub async fn remove_user(&self, fingerprint: &str) -> Result<(), PermissionError> {
+        // The trust hooks run only once the removal is saved; a failed save leaves
+        // grants untouched, and a failed hook restores the previous trust file.
         self.storage
-            .update(|mut permissions| async move {
-                // Update operation on persistent storage
-                if permissions.users.contains_key(fingerprint) {
-                    self.notify_trust_change(fingerprint, None)?;
-                }
-                if permissions.users.remove(fingerprint).is_none() {
-                    // Try to remove user by fingerprint
-                    Err(PermissionError::UserNotFound) // Return error if user was not found (remove returned None)
-                } else {
-                    Ok::<_, PermissionError>((permissions, ())) // Return updated permissions and success result
-                }
-            })
+            .update_with_commit(
+                |mut permissions| async move {
+                    // Update operation on persistent storage
+                    if permissions.users.remove(fingerprint).is_none() {
+                        // Try to remove user by fingerprint
+                        Err(PermissionError::UserNotFound) // Return error if user was not found (remove returned None)
+                    } else {
+                        Ok::<_, PermissionError>((permissions, ())) // Return updated permissions and success result
+                    }
+                },
+                || self.notify_trust_change(fingerprint, None),
+            )
             .await?;
         self.change_sender
             .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -565,8 +573,13 @@ impl PermissionManager {
 mod change_tests {
     use super::{PermissionError, PermissionManager, UserStatus};
     use crate::utils::DeviceType;
+    use std::env;
+    use std::error;
+    use std::fs;
+    use std::process as std_process;
     use std::sync::{Arc, Mutex};
     use tokio::time::{Duration, timeout};
+    use uuid::Uuid;
     const TEST_DEADLINE: Duration = Duration::from_secs(60);
     use tokio_util::sync::CancellationToken;
 
@@ -603,9 +616,10 @@ mod change_tests {
             .await
     }
 
-    fn record_trust_changes(
-        manager: &mut PermissionManager,
-    ) -> Arc<Mutex<Vec<(String, Option<UserStatus>)>>> {
+    /// Trust changes observed through the hook, recorded as (fingerprint, new status).
+    type ObservedTrustChanges = Arc<Mutex<Vec<(String, Option<UserStatus>)>>>;
+
+    fn record_trust_changes(manager: &mut PermissionManager) -> ObservedTrustChanges {
         let changes = Arc::new(Mutex::new(Vec::new()));
         let observed = changes.clone();
         manager.set_trust_change_hook(Arc::new(move |fingerprint, status| {
@@ -618,11 +632,70 @@ mod change_tests {
         changes
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn separate_managers_merge_updates_to_the_same_file()
+    async fn failed_trust_save_changes_nothing_and_can_be_retried()
     -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir =
-            std::env::temp_dir().join(format!("permission-manager-merge-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("permission-failed-save-{}", uuid::Uuid::new_v4()));
+        let mut manager = PermissionManager::new(&dir)?;
+        let changes = record_trust_changes(&mut manager);
+        add_permission_user(&manager, "device").await?;
+        manager
+            .change_user_status("device", UserStatus::Approved)
+            .await?;
+        let notified_before = changes.lock().unwrap().len();
+
+        // A process that may write anyway (such as root) would let this pass without a failed write.
+        let trust_file = dir.join(".known-clients");
+        std::fs::set_permissions(&trust_file, std::fs::Permissions::from_mode(0o444))?;
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&trust_file)
+                .is_err(),
+            "trust file is still writable; run this test as an unprivileged user"
+        );
+        assert!(
+            manager
+                .change_user_status("device", UserStatus::Blocked)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .verify_by_fingerprint("device")
+                .await
+                .map(|user| user.status),
+            Some(UserStatus::Approved)
+        );
+        assert_eq!(changes.lock().unwrap().len(), notified_before);
+
+        std::fs::set_permissions(&trust_file, std::fs::Permissions::from_mode(0o644))?;
+        manager
+            .change_user_status("device", UserStatus::Blocked)
+            .await?;
+        assert_eq!(
+            manager
+                .verify_by_fingerprint("device")
+                .await
+                .map(|user| user.status),
+            Some(UserStatus::Blocked)
+        );
+        assert_eq!(
+            changes.lock().unwrap().last(),
+            Some(&("device".to_owned(), Some(UserStatus::Blocked)))
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn separate_managers_merge_updates_to_the_same_file() -> Result<(), Box<dyn error::Error>>
+    {
+        let dir = env::temp_dir().join(format!("permission-manager-merge-{}", Uuid::new_v4()));
         let first = PermissionManager::new(&dir)?;
         let second = PermissionManager::new(&dir)?;
 
@@ -642,17 +715,14 @@ mod change_tests {
                 .await
                 .is_some()
         );
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_updates_and_watcher_reloads_do_not_deadlock()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "permission-manager-concurrent-{}",
-            uuid::Uuid::new_v4()
-        ));
+    -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-manager-concurrent-{}", Uuid::new_v4()));
         let first = Arc::new(PermissionManager::new(&dir)?);
         let second = Arc::new(PermissionManager::new(&dir)?);
         let writers = [first.clone(), second.clone()].map(|manager| {
@@ -668,20 +738,19 @@ mod change_tests {
             for writer in writers {
                 writer.await??;
             }
-            Ok::<_, Box<dyn std::error::Error>>(())
+            Ok::<_, Box<dyn error::Error>>(())
         })
         .await??;
         let latest = PermissionManager::new(&dir)?;
         assert_eq!(latest.list_users().await.len(), 80);
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn generation_tracks_mutations_not_reads() -> Result<(), Box<dyn std::error::Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("permission-generation-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    async fn generation_tracks_mutations_not_reads() -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-generation-{}", std_process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let manager = PermissionManager::new(&dir)?;
         manager
             .add_user(
@@ -703,15 +772,15 @@ mod change_tests {
         assert_eq!(*changes.borrow_and_update(), initial + 1);
         manager.remove_user("fingerprint").await?;
         assert_eq!(*changes.borrow_and_update(), initial + 2);
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[tokio::test]
     async fn existing_fingerprint_with_another_key_is_a_conflict()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("permission-conflict-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-conflict-{}", std_process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let manager = PermissionManager::new(&dir)?;
         manager
             .add_user(
@@ -745,16 +814,14 @@ mod change_tests {
             )
             .await;
         assert!(duplicate.is_ok());
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn file_reload_notifies_once_and_runs_trust_hook()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("permission-file-reload-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    async fn file_reload_notifies_once_and_runs_trust_hook() -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-file-reload-{}", std_process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let mut manager = PermissionManager::new(&dir)?;
         manager
             .add_user(
@@ -795,21 +862,19 @@ mod change_tests {
             *hook_calls.lock().unwrap(),
             vec![("fingerprint".to_owned(), Some(UserStatus::Blocked))]
         );
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[tokio::test]
     async fn approved_and_blocked_requests_survive_later_registrations()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> Result<(), Box<dyn error::Error>> {
         for (label, status) in [
             ("approved", UserStatus::Approved),
             ("blocked", UserStatus::Blocked),
         ] {
-            let dir = std::env::temp_dir().join(format!(
-                "permission-decided-{label}-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let dir =
+                env::temp_dir().join(format!("permission-decided-{label}-{}", Uuid::new_v4()));
             let mut manager = PermissionManager::new(&dir)?;
             let changes = record_trust_changes(&mut manager);
 
@@ -868,18 +933,15 @@ mod change_tests {
                 vec![("victim".to_owned(), Some(status.clone()))],
                 "{label} request produced an unexpected trust change"
             );
-            std::fs::remove_dir_all(dir)?;
+            fs::remove_dir_all(dir)?;
         }
         Ok(())
     }
 
     #[tokio::test]
     async fn pending_requests_stay_bounded_and_release_decided_entries()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "permission-pending-bounded-{}",
-            uuid::Uuid::new_v4()
-        ));
+    -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-pending-bounded-{}", Uuid::new_v4()));
         let mut manager = PermissionManager::new(&dir)?;
         let changes = record_trust_changes(&mut manager);
 
@@ -957,17 +1019,14 @@ mod change_tests {
                 ("three".to_owned(), None),
             ]
         );
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[tokio::test]
     async fn externally_approved_request_is_not_evicted_from_the_queue()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "permission-external-decision-{}",
-            uuid::Uuid::new_v4()
-        ));
+    -> Result<(), Box<dyn error::Error>> {
+        let dir = env::temp_dir().join(format!("permission-external-decision-{}", Uuid::new_v4()));
         let mut manager = PermissionManager::new(&dir)?;
         let changes = record_trust_changes(&mut manager);
         add_user_from(&manager, "victim", "127.0.0.1").await?;
@@ -1008,7 +1067,7 @@ mod change_tests {
                 .all(|(fingerprint, status)| fingerprint != "victim" || status.is_some()),
             "evicting a decided request reported a trust removal"
         );
-        std::fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

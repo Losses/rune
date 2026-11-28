@@ -32,6 +32,36 @@ Calls that are neither, such as pairing and this device's settings, always run o
 
 Each app process has one node, created at start. It owns the library pool, trust, discovery, grants, the server, the sync worker and the player session. Sharing and sync therefore keep running on the welcome screen, across library switches and while this device controls another one.
 
+### The Media Server
+
+A node has one server, the Media Server, and one way of starting it. It serves pairing, device information, the file and media routes, library sync, remote control over the WebSocket and the headless panel, all on one port. There is no reduced mode: every route is always mounted, and settings decide at request time what is answered.
+
+| Setting (`sync_settings.json`) | Default | Meaning |
+|---|---|---|
+| `media_server` (files written by earlier versions call it `listen`) | on | Whether this device listens for other devices at all. Off stops the server and its announcements; on starts it at the device port. |
+| `broadcast` | on | While the server runs, announce this device on the local network. |
+| `accept_remote_control` | off | While the server runs, accept remote-control connections. When off, `/ws` answers 404, as a device without that route would. |
+| `accept_sync` | on | While the server runs, accept library sync requests from other devices. When off, the sync routes of every library answer 403. Listing libraries, access checks, cast preflight, files and media are not affected. |
+
+- Changing `broadcast`, `accept_remote_control` or `accept_sync` never restarts the server, so connections that the change does not concern stay open. Switching remote control off closes the open remote-control sessions with close code 1001, after new ones are already refused.
+- These settings are permissions under the server, checked before the grants of the asking device. They do not replace grants: a device still needs Control to drive playback and a sync grant on the library it asks for.
+- Every writer of the settings (the Devices page, the Library page and the panel's broadcast switch) goes through one function and names only the settings it changes; the others stay as they are, so two writers never overwrite each other's settings. The function brings the server to the requested state first and saves afterwards, so a failed change leaves the saved and shown settings equal to what is actually served; when the save itself fails, the server is put back.
+- The sync worker, which reaches out to paired devices, does not depend on the server and keeps running while it is off.
+
+Two more settings in the same file say what this device does on its own. They have nothing to do with the server and are never disabled by it:
+
+| Setting (`sync_settings.json`) | Default | Meaning |
+|---|---|---|
+| `auto_device_sync` | on | Sync libraries that are not open in the UI with paired devices. |
+| `auto_share_sync` | on | Sync libraries stored in a shared folder that are not open in the UI with that folder. |
+
+- The library open in the UI always syncs in the ways that apply to it, whatever the two switches say: with paired devices, and with its shared folder when it is stored in one.
+- The switches are about work this device starts. A paired device with a sync grant can still sync any library this device holds, open or not; that is decided by `accept_sync` and the grants.
+- A library stored in a shared folder can also be synced on request (Sync Now). The request runs one pass that pulls and pushes, in the share worker's own loop so it never overlaps a scheduled pass, ignores a retry backoff, works for a library that is closed and with `auto_share_sync` off, and answers when the pass has ended. A failure is the answer of the request and is not also reported as the library's sync state. A library that is not stored in a shared folder is refused.
+- The worker reads both switches on every pass. Switching one off stops the passes of the libraries it no longer covers; the share worker keeps its store sessions.
+- Earlier versions had a background sync switch on every library, and a library with it off was also refused to devices that asked to sync it. On the first start after the upgrade such a library gets a sync grant of None for every paired device, so it is still not served to them. The registry keeps writing a `background_sync` value on every record, true for a record with a catalog, because those versions cannot read a record without it.
+- The headless server exists to serve: it runs with the server, remote control and sync accepted whatever the saved settings say, and keeps the saved `broadcast`.
+
 ### Requests
 
 - Every call is listed once in the request catalogue: its request and response, whether it is a library, player or this-device call, the access rule for calls from other devices, and the protocol version that introduced it.
@@ -85,6 +115,8 @@ Handoff moves the queue to another player.
 - **The target keeps its own queue.** The handed-off queue is inserted after the target's current track, and playback continues from the handed-off current track at the handed-off position. Example: the target holds A B C D E and plays C; handing off 1 2 3 4 5 while playing 3 gives A B C 1 2 3 4 5 D E, playing 3 from its position. A target with no current track appends the handed-off queue at the end; an empty target simply takes it.
 - **This device pauses first.** Pressing handoff pauses this device at once and records the position; the target starts from that position. There may be a short silence while the target loads, but nothing is heard twice. If the target fails to load, this device resumes from where it paused and nothing changes on the target.
 - **A handoff completes when the target plays.** If the target accepts the queue but then cannot play the handed-off track, the handoff is rolled back the same way: the inserted block is taken back and this device resumes. The source waits for the target's status for the handed-off track, bounded by the request timeout.
+- **Close cancels a pending move to another player.** The dialog reserves a local ticket before starting. Closing it releases that ticket. If the target has already been asked to load, the source waits for the reply and takes back the inserted block before resuming. A retry waits for that cleanup. If the target does not confirm the rollback, the source reports the unresolved outcome and tries to reconcile the block on reconnect. Closing after confirmation leaves the completed move alone. A return to This Device can be cancelled before it begins taking back the previous block.
+- **Closing or replacing the source library settles its handoff before retiring the UI listeners.** Rune cancels an unconfirmed handoff and restores the source through the same rollback as Play On. A committed handoff is allowed to finish. A request from the retired library cannot start another handoff.
 - **A handoff overtaken by another fails** with a typed conflict.
 - **Handing back takes back only what was handed in.** The inserted block is tagged with the handoff it came from. Handing back takes that block only, including edits made to it while controlling, and leaves the target with its own queue (A B C D E):
     - If the target is playing inside the block, this device continues from that track and position, and the target is paused where its own track (C) was interrupted.
@@ -136,9 +168,10 @@ Each implementation reports what it can do, and the UI is gated on that rather t
 - The endpoint URL grammar: the scheme names the implementation and `+` the transport.
     - `rune://<fingerprint>?v=1&addr=192.168.1.5:7863` for Rune devices: identity first, addresses as hints. The fingerprint is the SHA-256 of the public key in lowercase base32.
     - `subsonic+https://music.example.com/navidrome?v=1&user=alice` for Subsonic servers.
-    - `opendal+s3://bucket/prefix?v=1&region=…` and `opendal+webdav://…` for OpenDAL storage.
+    - `opendal+s3://bucket/prefix?v=1&region=…` for S3, with an optional `endpoint` for S3-compatible servers.
+    - `opendal+webdav://files.example.com/dav?v=1&root=music` for WebDAV, with HTTPS by default and `transport=http` for an HTTP server.
     - `file://` and Android `content://` for local libraries.
-- `v` is required, and a newer `v` reports that a newer Rune is needed. Every parameter must be understood: an unknown parameter is an error that names it, except parameters starting with `opt-`, which a reader may ignore. Parse errors are typed.
+- `v` is required, and a newer `v` reports that a newer Rune is needed. The parser rejects reserved secret names and unknown required Rune or Subsonic parameters. It ignores `opt-` hints and passes storage parameters to the OpenDAL storage adapter. The adapter validates the settings for the named service and reports unknown or invalid parameters by name. Parse and storage configuration errors are typed.
 - A device address is one type: a host or IP and a port, with one parser, one printer, one default port and one way to build a device's URLs. A discovered device is added from the fingerprint and addresses it announces, a manually added one from a host and port typed into a form; both are confirmed with the fingerprint quiz. Pairing trusts a device only when the certificate the user verified is the one the device presented. Connections between devices always use TLS.
 
 ### Secrets
@@ -239,7 +272,7 @@ Push publishes this device's stream.
 ### Pull
 
 - List `devices/` every 10 minutes, or when a head names an unknown prefix. Ignore heads of another library. Poll heads with a conditional GET: every 60 s in the foreground, every 15 min in the desktop background.
-- For each stream, the sync coordinator reads the segments after this device's checkpoint. A stream below its floor, or met for the first time, reconciles against a base: first contact starts with the base whose coverage is largest, and a stream whose floor base is gone reconciles against the best live base in the current heads. If an object of a base is missing or fails its digest, the pull moves on to the next live base, and later pulls try that base again. Only chunks whose summaries differ are downloaded.
+- For each stream, the sync coordinator reads the segments after this device's checkpoint. A stream below its floor, or met for the first time, reconciles against a base: first contact starts with the base whose coverage is largest, and a stream whose floor base is gone reconciles against the best live base in the current heads. If an object of a base is missing or fails its digest, the pull moves on to the next live base, and later pulls try that base again. A base that the stream's floor passes while the pull reconciles against it, because the stream has cut a newer base, is passed over the same way. Only chunks whose summaries differ are downloaded.
 - A stream with its whole chain present (floor at 0) is adopted without reconciliation. After reconciling against a base, the checkpoints it covers are adopted (raise only).
 
 ### Garbage collection and retirement
@@ -287,7 +320,7 @@ The registry holds one record per library, as independent fields:
 - Protocol: `Native` (this device owns the library), `RuneForward` (another Rune device owns it, as a replica or in remote control), or `SubsonicTranslate`.
 - FS adapters: where audio bytes are read from: local folder, Android SAF, WebDAV, S3, or fetching from the owning Rune device.
 - Catalog placement: where the catalog DB lives.
-- Background sync, and a credential reference (never the secret).
+- A credential reference (never the secret).
 
 One function validates a record when it is registered and when the registry is loaded, and returns a typed error that the UI shows. The add-library guide offers only legal combinations. Examples of illegal records: remote control with an FS adapter; a native record without one; a replica reading through WebDAV. A replica syncs the owner's database and fetches songs from the owner on demand; it never knows or uses the owner's storage.
 
@@ -312,7 +345,9 @@ An OpenDAL library never keeps its live DB in the bucket.
 
 ### Library pool
 
-Each library DB is opened once and shared by the UI, sync and background work. A library nobody uses is closed after an idle timeout. Background work holds a library for its pass without counting as use, so a library that only background work touches is released and reopened by the next pass.
+Each library DB is opened once and shared by the UI, sync and background work. A library nobody uses is closed after an idle timeout. Background work holds a library for its pass without counting as use. A sync pass, with a paired device or with a shared folder, opens the library it needs, so a library that only such passes touch is released and reopened by the next one. Metadata maintenance and audio verification never open a library: they work on the libraries that are open and skip the others, and keep their progress for a library across its closing.
+
+This device serves every library in its registry that has a catalog, and the library open in the UI.
 
 Sync addresses a library by its `library_id`. A device answers "not served" for a library it does not hold, and lists to another device only the libraries that device may read.
 
@@ -354,8 +389,9 @@ Before a cast the controller checks the player (reachable, accepts any granted l
 ### Enforcement
 
 - Every library call from another device names its library. A call without a `library_id` is rejected; it is never served from the library open in the UI.
-- Every call in the request catalogue has an access rule for calls from other devices. This-device calls (trust management, scrobbling sign-in, server control, logs, licences) are refused when they come from another device.
+- Every call in the request catalogue has an access rule for calls from other devices. This-device calls (trust management, scrobbling sign-in, the Media Server's settings, logs, licences) are refused when they come from another device.
 - A call whose body names libraries, through its items, also declares in the catalogue what they mean: the call acts on each of them, so each is authorized with the call's access rule and must be the library the call names; or the player reads them under its own grants (load, cast, handoff). The libraries are found from the body's types and checked where the call is authorized, before any handler runs.
+- A call from another device that edits a library (View and edit) is authorized again once its write holds the library's write lock, after anything it waited for, such as the library opening or another write. An edit that waited past a revocation is refused and changes nothing; an edit committed before the revocation stays. Approving or blocking a device and changing its grants wait for an edit that has passed this check.
 - Short-lived tokens, issued only to approved devices after a signature challenge, authenticate the WebSocket, the file and media routes and sync.
 - The capability snapshot sent to a controller marks every call its grants do not allow as unavailable.
 
@@ -389,7 +425,7 @@ The UI uses the existing settings components (`SettingsTileTitle` rows, `Content
 
 Three sections:
 
-- This device: its name, "Visible to nearby devices" and "Allow other devices to connect".
+- This device: the Media Server switch, then the three permissions under it, which are disabled while the server is off ("Enable Broadcast", "Allow Remote Control", "Allow Paired Sync"), and its name.
 - Devices that can connect to this one: name and a short summary of what the device may do. Only "Waiting for approval" and "Blocked" carry a coloured badge. A device that is controlling this one can be disconnected from its row.
 - Other devices: search nearby and add manually.
 
@@ -406,7 +442,7 @@ One guide:
     - a WebDAV or S3 folder: a folder that already holds a library's data is joined; a writable empty folder asks whether the library's data is kept in the shared folder or on this device, as two choices with no default; a read-only folder keeps the data on this device;
     - another Rune device or a Subsonic server: play on this device, or control that device.
 
-The library list marks replicas with the device they come from and "Read only", and has a background-sync switch per library. On a read-only replica the like button and playlist and mix editing are hidden.
+The library list marks replicas with the device they come from and "Read only". A library stored in a shared folder has a Sync Now action, and when there is such a library the page has one switch for syncing shared libraries automatically; the switch for syncing with paired devices automatically is on the Devices page. On a read-only replica the like button and playlist and mix editing are hidden.
 
 ### Choosing where to play
 
@@ -449,5 +485,5 @@ Each scenario is covered by an automated test that drives the real components ac
 - A Guest controlling a player can queue songs but sees no like action.
 - The device page offers one Not shared / Read only / Read and write choice per library and sets both levels from it; a combination set through the API is shown unchanged.
 - A forwarded `UpdateClientStatusRequest` from another device is refused.
-- An endpoint URL with an unknown parameter is rejected with that parameter named; an unknown `opt-` parameter is ignored; a newer `v` asks for a newer version.
+- A Rune or Subsonic endpoint with an unknown required parameter is rejected by the parser. The storage adapter accepts known service settings and rejects unknown or invalid settings by name. An `opt-` parameter is ignored, and a newer `v` asks for a newer version.
 - While a scan runs, starting analysis on the same library from any device is refused with the running task named, and every device shows the scan's progress.

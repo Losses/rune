@@ -1,5 +1,6 @@
 use rinf::{RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 #[derive(Deserialize, Serialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LibraryTaskKind {
@@ -14,8 +15,8 @@ pub enum ScanTaskPhase {
     ScanCoverArts,
 }
 
-impl std::fmt::Display for LibraryTaskKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LibraryTaskKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Scan => "scan",
             Self::Analyze => "analysis",
@@ -29,6 +30,7 @@ impl std::fmt::Display for LibraryTaskKind {
 pub enum ScanFailure {
     ScanFailed,
     WorkerFailed,
+    DocumentFolderUnavailable,
 }
 
 /// Why an analysis ended without finishing.
@@ -139,6 +141,42 @@ pub enum LibraryTaskState {
 }
 
 impl LibraryTaskState {
+    /// A controller cannot renew this device's Android folder grant. Keep the existing
+    /// scan failure on the wire, which older controllers can also read.
+    pub(crate) fn remote_scan_failure(&self) -> Option<Self> {
+        match self {
+            Self::ScanEnded {
+                record_id,
+                run_id,
+                progress,
+                total,
+                phase,
+                outcome: ScanOutcome::Failed(ScanFailure::DocumentFolderUnavailable),
+            } => Some(Self::ScanEnded {
+                record_id: record_id.clone(),
+                run_id: run_id.clone(),
+                progress: *progress,
+                total: *total,
+                phase: *phase,
+                outcome: ScanOutcome::Failed(ScanFailure::ScanFailed),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The library record the task belongs to.
+    pub fn record_id(&self) -> &str {
+        match self {
+            Self::NotRunning { record_id, .. }
+            | Self::ScanRunning { record_id, .. }
+            | Self::ScanEnded { record_id, .. }
+            | Self::AnalysisRunning { record_id, .. }
+            | Self::AnalysisEnded { record_id, .. }
+            | Self::DeduplicationRunning { record_id, .. }
+            | Self::DeduplicationEnded { record_id, .. } => record_id,
+        }
+    }
+
     /// The run this state belongs to, for a task that has started.
     pub fn run_id(&self) -> Option<&str> {
         match self {

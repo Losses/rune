@@ -173,6 +173,8 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (failure?.request == 'CreateM3u8PlaylistRequest')
+                Text(S.of(context).importM3u8Failed),
               if (failure != null)
                 Text(requestFailureMessage(S.of(context), failure!))
               else if (!isLoading && !canSave())
@@ -223,12 +225,7 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
                             CollectionCache().clearType(
                               CollectionType.playlist,
                             );
-                            if (result.notFoundPaths.isNotEmpty) {
-                              showCreateImportM3u8SuccessDialog(
-                                context,
-                                result.notFoundPaths,
-                              );
-                            }
+                            showM3u8ImportResultDialog(context, result);
                             return;
                           } else if (widget.playlistId != null) {
                             response = await updatePlaylist(

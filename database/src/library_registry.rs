@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
-use crate::connection::StorageMode;
+use crate::connection::{MAIN_DATABASE_FILE, StorageMode, redirected_db_dir};
 use crate::credentials::{CredentialRef, CredentialStore, CredentialStoreError};
+use anyhow::Error;
 
 static REGISTRY_WRITE: Mutex<()> = Mutex::const_new(());
 
@@ -31,7 +32,6 @@ pub struct LibraryRecord {
     pub protocol: ProtocolAdapter,
     pub fs: Vec<FsAdapter>,
     pub catalog: CatalogPlacement,
-    pub background_sync: bool,
 }
 
 /// How this node talks to the library owner.
@@ -48,6 +48,53 @@ pub enum ProtocolAdapter {
         credential: CredentialRef,
         mode: SubsonicOpenMode,
     },
+    /// The user's Apple Music library. Its sign-in lives in memory only, so the record
+    /// carries no credential.
+    AppleMusic,
+}
+
+impl ProtocolAdapter {
+    /// The streaming service the library belongs to, which knows its tracks by the service's
+    /// own ids and keeps no Rune catalogue on this node. None for a Rune library.
+    pub fn service(&self) -> Option<ServiceKind> {
+        match self {
+            Self::SubsonicTranslate { .. } => Some(ServiceKind::Subsonic),
+            Self::AppleMusic => Some(ServiceKind::AppleMusic),
+            Self::Native | Self::RuneForward { .. } => None,
+        }
+    }
+}
+
+/// A streaming service a library can belong to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceKind {
+    AppleMusic,
+    Subsonic,
+}
+
+impl ServiceKind {
+    /// Every service.
+    pub const ALL: [Self; 2] = [Self::AppleMusic, Self::Subsonic];
+
+    /// Whether a library of the service signs in on this device with what the platform hands
+    /// over, kept in memory, rather than with a credential its record keeps. Such a sign-in
+    /// cannot be used from another device, so the library stays on this one, out of every
+    /// other device's reach, and it is signed in only while this device holds its binding.
+    pub fn signs_in_on_this_device(self) -> bool {
+        match self {
+            Self::AppleMusic => true,
+            Self::Subsonic => false,
+        }
+    }
+
+    /// Whether the service counts the plays of its tracks itself, so Rune's own scrobblers
+    /// leave them to it.
+    pub fn counts_its_own_plays(self) -> bool {
+        match self {
+            Self::AppleMusic => true,
+            Self::Subsonic => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,6 +171,7 @@ fn replica_root(config_dir: &Path, library_id: Uuid) -> PathBuf {
 fn record_credential(record: &LibraryRecord) -> Option<CredentialRef> {
     match &record.protocol {
         ProtocolAdapter::SubsonicTranslate { credential, .. } => Some(*credential),
+        ProtocolAdapter::AppleMusic => None,
         _ => record.fs.iter().find_map(|adapter| match adapter {
             FsAdapter::WebDav { credential, .. } | FsAdapter::S3 { credential, .. } => {
                 Some(*credential)
@@ -186,10 +234,6 @@ impl LibraryRecord {
                 .or_else(|| Some(self.alias.clone())),
             _ => None,
         }
-    }
-
-    pub fn background_sync(&self) -> bool {
-        self.background_sync
     }
 
     pub fn owner_fingerprint(&self) -> Option<&str> {
@@ -312,7 +356,6 @@ impl LibraryRecord {
                 if self.library_id.is_some()
                     || !self.fs.is_empty()
                     || self.catalog != CatalogPlacement::None
-                    || self.background_sync
                 {
                     return Err(InvalidRecord::RemoteControlInvalid);
                 }
@@ -325,9 +368,14 @@ impl LibraryRecord {
                     return Err(InvalidRecord::SubsonicInvalid);
                 }
             }
-        }
-        if self.background_sync && self.catalog == CatalogPlacement::None {
-            return Err(InvalidRecord::BackgroundSyncWithoutCatalog);
+            ProtocolAdapter::AppleMusic => {
+                if self.library_id.is_some()
+                    || !self.fs.is_empty()
+                    || self.catalog != CatalogPlacement::None
+                {
+                    return Err(InvalidRecord::ServiceInvalid);
+                }
+            }
         }
         Ok(())
     }
@@ -343,12 +391,12 @@ pub enum InvalidRecord {
     RemoteControlInvalid,
     #[error("Subsonic record fields are invalid")]
     SubsonicInvalid,
-    #[error("Background sync requires a catalog")]
-    BackgroundSyncWithoutCatalog,
     #[error("OpenDAL libraries require a redirected catalog and a single filesystem adapter")]
     OpenDalInvalid,
     #[error("Two records share a catalog library id")]
     DuplicateLibraryId,
+    #[error("Streaming service record fields are invalid")]
+    ServiceInvalid,
 }
 /// The location of the database relative to the library.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -358,12 +406,88 @@ pub enum DbPlacement {
     Redirected { storage_key: Uuid },
 }
 
-#[derive(Serialize, Deserialize)]
-struct RegistryFile {
-    version: u32,
-    libraries: Vec<LibraryRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+/// The current registry format as read from disk. Records stay raw JSON so that one
+/// record this build cannot parse does not fail the whole file.
+#[derive(Deserialize)]
+struct RawRegistryFile {
+    libraries: Vec<serde_json::Value>,
+    #[serde(default)]
     last_open_record: Option<LibraryRecordId>,
+    #[serde(default)]
+    removed_redirected_catalogs: BTreeMap<Uuid, RemovedRedirectedCatalog>,
+}
+
+/// The registry file as written, with hidden records mixed in untouched.
+/// Serializing borrowed records keeps the key order of known records unchanged.
+#[derive(Serialize)]
+struct SavedRegistryFile<'a> {
+    version: u32,
+    libraries: Vec<SavedRecord<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_open_record: Option<LibraryRecordId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_redirected_catalogs: Option<&'a BTreeMap<Uuid, RemovedRedirectedCatalog>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SavedRecord<'a> {
+    Known(SavedLibraryRecord<'a>),
+    Hidden(&'a serde_json::Value),
+}
+
+/// A record this build understands, as written to disk.
+#[derive(Serialize)]
+struct SavedLibraryRecord<'a> {
+    #[serde(flatten)]
+    record: &'a LibraryRecord,
+    // Builds from before the automatic sync switches became global read this file too. They
+    // require this key on every record, treat a record without it as unreadable, and reject
+    // `true` on a record that has no catalog. This build ignores the key when reading.
+    background_sync: bool,
+}
+
+impl<'a> SavedLibraryRecord<'a> {
+    fn new(record: &'a LibraryRecord) -> Self {
+        Self {
+            record,
+            background_sync: record.catalog != CatalogPlacement::None,
+        }
+    }
+}
+
+/// The library of a record whose per-library background sync switch is off, in a file written
+/// before the automatic sync switches became global. Version 3 keeps the switch and the library
+/// id at the top of the record and version 2 inside its `kind`.
+fn legacy_background_sync_disabled_library(
+    version: u64,
+    record: &serde_json::Value,
+) -> Option<Uuid> {
+    let holder = match version {
+        // Only these kinds carried the switch; another kind's stray keys are not one.
+        2 => record.get("kind").filter(|kind| {
+            matches!(
+                kind.get("type").and_then(serde_json::Value::as_str),
+                Some("owned" | "rune_replica")
+            )
+        })?,
+        3 => {
+            // Only a record that is written back with a flag derived from its catalog stops
+            // being reported after the rewrite. A hidden record keeps the flag it has.
+            LibraryRecord::deserialize(record)
+                .ok()
+                .filter(|record| record.catalog != CatalogPlacement::None)?;
+            record
+        }
+        _ => return None,
+    };
+    let enabled = holder.get("background_sync")?.as_bool()?;
+    let library_id = Uuid::deserialize(holder.get("library_id")?).ok()?;
+    (!enabled).then_some(library_id)
+}
+
+fn hidden_record_id(value: &serde_json::Value) -> Option<LibraryRecordId> {
+    LibraryRecordId::deserialize(value.get("record_id")?).ok()
 }
 
 mod v2 {
@@ -395,8 +519,6 @@ mod v2 {
         Owned {
             library_id: Uuid,
             storage: OwnedStorage,
-            #[serde(default = "background_sync_default")]
-            background_sync: bool,
         },
         RuneReplica {
             library_id: Uuid,
@@ -405,8 +527,6 @@ mod v2 {
             access_level: Option<LibraryAccess>,
             #[serde(default)]
             connection_access: Option<LibraryConnectionAccess>,
-            #[serde(default = "background_sync_default")]
-            background_sync: bool,
             storage: ReplicaStorage,
         },
         RuneRemoteControl {
@@ -438,10 +558,6 @@ mod v2 {
         Replica,
     }
 
-    fn background_sync_default() -> bool {
-        true
-    }
-
     pub(super) struct ConvertedRegistry {
         pub libraries: Vec<super::LibraryRecord>,
         pub last_open_record: Option<LibraryRecordId>,
@@ -463,24 +579,21 @@ mod v2 {
             .libraries
             .into_iter()
             .map(|record| {
-                let (library_id, protocol, fs, catalog, background_sync) = match record.kind {
+                let (library_id, protocol, fs, catalog) = match record.kind {
                     Kind::Owned {
                         library_id,
                         storage: OwnedStorage::Local { path, placement },
-                        background_sync,
                     } => (
                         Some(library_id),
                         ProtocolAdapter::Native,
                         vec![FsAdapter::Local { path }],
                         catalog(placement),
-                        background_sync,
                     ),
                     Kind::RuneReplica {
                         library_id,
                         owner_fingerprint,
                         access_level,
                         connection_access,
-                        background_sync,
                         storage,
                     } => {
                         let (fs, catalog) = match storage {
@@ -511,7 +624,6 @@ mod v2 {
                             },
                             fs,
                             catalog,
-                            background_sync,
                         )
                     }
                     Kind::RuneRemoteControl { fingerprint } => (
@@ -522,7 +634,6 @@ mod v2 {
                         },
                         Vec::new(),
                         CatalogPlacement::None,
-                        false,
                     ),
                     Kind::Subsonic {
                         endpoint,
@@ -537,7 +648,6 @@ mod v2 {
                         },
                         Vec::new(),
                         CatalogPlacement::None,
-                        false,
                     ),
                 };
                 LibraryRecord {
@@ -547,7 +657,6 @@ mod v2 {
                     protocol,
                     fs,
                     catalog,
-                    background_sync,
                 }
             })
             .collect();
@@ -577,10 +686,15 @@ fn write_v2_conversion(path: &Path, original: &[u8], file: &v2::ConvertedRegistr
         Err(error) => return Err(error).context("Failed to create v2 registry backup"),
     }
     let temp = dir.join(format!(".libraries-{}.tmp", Uuid::new_v4()));
-    let data = serde_json::to_vec_pretty(&RegistryFile {
+    let data = serde_json::to_vec_pretty(&SavedRegistryFile {
         version: 3,
-        libraries: file.libraries.clone(),
+        libraries: file
+            .libraries
+            .iter()
+            .map(|record| SavedRecord::Known(SavedLibraryRecord::new(record)))
+            .collect(),
         last_open_record: file.last_open_record,
+        removed_redirected_catalogs: None,
     })?;
     let result = (|| -> Result<()> {
         fs::write(&temp, data).context("Failed to write converted registry")?;
@@ -607,6 +721,12 @@ enum LegacyAuthority {
     Owned,
     Hosted { fingerprint: String },
 }
+
+#[derive(Serialize, Deserialize)]
+struct RemovedRedirectedCatalog {
+    library_id: Uuid,
+    authority: LegacyAuthority,
+}
 #[derive(Deserialize)]
 struct Version {
     version: u32,
@@ -625,7 +745,15 @@ pub struct LibraryRegistry {
     pub libraries: Vec<LibraryRecord>,
     pub invalid: Vec<(LibraryRecordId, InvalidRecord)>,
     pub last_open_record: Option<LibraryRecordId>,
+    // Removed local catalogs keep their identity outside the list of active registrations.
+    removed_redirected_catalogs: BTreeMap<Uuid, RemovedRedirectedCatalog>,
     invalid_records: Vec<LibraryRecord>,
+    /// Records this build cannot deserialize, kept as raw JSON and written back unchanged.
+    /// Each is paired with the number of understood records that preceded it in the file.
+    hidden_records: Vec<(usize, serde_json::Value)>,
+    /// A last-open record that points at a hidden record, kept so a save does not drop it.
+    /// If this build clears `last_open_record`, this value is written back.
+    hidden_last_open_id: Option<LibraryRecordId>,
     path: PathBuf,
 }
 
@@ -658,6 +786,7 @@ impl LibraryRegistry {
 
     fn load_inner(config_dir: &Path, persist_conversion: bool) -> Result<Self> {
         let path = config_dir.join("libraries.json");
+        let mut hidden_records = Vec::new();
         let loaded = match fs::read(&path) {
             Ok(data) => match validate_registry_version(&data) {
                 Ok(()) => {
@@ -667,11 +796,31 @@ impl LibraryRegistry {
                         if persist_conversion {
                             write_v2_conversion(&path, &data, &file)?;
                         }
-                        (file.libraries, file.last_open_record)
+                        (file.libraries, file.last_open_record, BTreeMap::new())
                     } else {
-                        let file: RegistryFile =
+                        let file: RawRegistryFile =
                             serde_json::from_slice(&data).context("Invalid library registry")?;
-                        (file.libraries, file.last_open_record)
+                        let mut records = Vec::new();
+                        for value in file.libraries {
+                            match LibraryRecord::deserialize(&value) {
+                                Ok(record) => records.push(record),
+                                Err(error) => {
+                                    warn!(
+                                        "Hiding library record {} that this build cannot read: {error}",
+                                        hidden_record_id(&value)
+                                            .map_or("<unknown id>".to_owned(), |id| id
+                                                .0
+                                                .to_string())
+                                    );
+                                    hidden_records.push((records.len(), value));
+                                }
+                            }
+                        }
+                        (
+                            records,
+                            file.last_open_record,
+                            file.removed_redirected_catalogs,
+                        )
                     }
                 }
                 Err(error)
@@ -691,14 +840,23 @@ impl LibraryRegistry {
                         "Old library registry moved to {}; the registry was reset",
                         old_path.display()
                     );
-                    (Vec::new(), None)
+                    (Vec::new(), None, BTreeMap::new())
                 }
                 Err(error) => return Err(error),
             },
-            Err(e) if e.kind() == ErrorKind::NotFound => (Vec::new(), None),
+            Err(e) if e.kind() == ErrorKind::NotFound => (Vec::new(), None, BTreeMap::new()),
             Err(e) => return Err(e).context("Failed to read library registry"),
         };
-        let (records, last_open_record) = loaded;
+        let (records, mut last_open_record, removed_redirected_catalogs) = loaded;
+        let mut hidden_last_open_id = None;
+        if let Some(id) = last_open_record
+            && !records.iter().any(|record| record.record_id == id)
+            && hidden_records
+                .iter()
+                .any(|(_, value)| hidden_record_id(value) == Some(id))
+        {
+            hidden_last_open_id = last_open_record.take();
+        }
         let mut counts = HashMap::new();
         for record in &records {
             if let Some(id) = record.library_id {
@@ -731,13 +889,16 @@ impl LibraryRegistry {
             libraries,
             invalid,
             invalid_records,
+            hidden_records,
+            hidden_last_open_id,
             last_open_record,
+            removed_redirected_catalogs,
             path,
         })
     }
     pub fn record(&self, record_id: LibraryRecordId) -> Result<&LibraryRecord> {
         if let Some((_, invalid)) = self.invalid.iter().find(|(id, _)| *id == record_id) {
-            return Err(anyhow::Error::new(*invalid));
+            return Err(Error::new(*invalid));
         }
         self.libraries
             .iter()
@@ -781,13 +942,6 @@ impl LibraryRegistry {
         Ok(())
     }
 
-    fn catalog_mut(&mut self, library_id: Uuid) -> Result<&mut LibraryRecord> {
-        self.libraries
-            .iter_mut()
-            .find(|record| record.catalog_library_id() == Some(library_id))
-            .context("Library is not registered on this node")
-    }
-
     /// Resolve a config-local replica by its catalog identity.
     pub fn replica(&self, library_id: Uuid) -> Result<&LibraryRecord> {
         let record = self.catalog(library_id)?;
@@ -818,7 +972,7 @@ impl LibraryRegistry {
             || registry.invalid_records != before_invalid_records
             || registry.last_open_record != before_last_open_record
         {
-            registry.validate().map_err(anyhow::Error::new)?;
+            registry.validate().map_err(Error::new)?;
             for record in &registry.libraries {
                 let changed =
                     before.iter().find(|old| old.record_id == record.record_id) != Some(record);
@@ -830,7 +984,7 @@ impl LibraryRegistry {
                             .any(|invalid| invalid.library_id == Some(id))
                     })
                 {
-                    return Err(anyhow::Error::new(InvalidRecord::DuplicateLibraryId));
+                    return Err(Error::new(InvalidRecord::DuplicateLibraryId));
                 }
             }
             registry.save()?;
@@ -838,18 +992,37 @@ impl LibraryRegistry {
         Ok(result)
     }
 
-    /// Persist a library's device-local background sync preference.
-    pub async fn set_background_sync(
-        config_dir: &Path,
-        library_id: Uuid,
-        enabled: bool,
-    ) -> Result<()> {
-        Self::update(config_dir, |registry| {
-            let record = registry.catalog_mut(library_id)?;
-            record.background_sync = enabled;
-            Ok(())
-        })
-        .await
+    /// The libraries whose per-library background sync switch was off in a file written before
+    /// the automatic sync switches became global. Such a library was also refused to other
+    /// devices, so the caller has to keep refusing it by other means and then call `rewrite`,
+    /// after which the library is no longer reported. Call this before the first registry
+    /// write: a write converts a version 2 file, which drops the switches.
+    ///
+    /// This reads the file without the writer lock and changes nothing.
+    pub fn legacy_background_sync_disabled(config_dir: &Path) -> Result<Vec<Uuid>> {
+        let data = match fs::read(config_dir.join("libraries.json")) {
+            Ok(data) => data,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("Failed to read library registry"),
+        };
+        let file: serde_json::Value =
+            serde_json::from_slice(&data).context("Invalid library registry")?;
+        let Some(version) = file.get("version").and_then(serde_json::Value::as_u64) else {
+            return Ok(Vec::new());
+        };
+        let Some(records) = file.get("libraries").and_then(serde_json::Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        Ok(records
+            .iter()
+            .filter_map(|record| legacy_background_sync_disabled_library(version, record))
+            .collect())
+    }
+
+    /// Write the registry back in this build's format without changing a record.
+    pub async fn rewrite(config_dir: &Path) -> Result<()> {
+        let _guard = REGISTRY_WRITE.lock().await;
+        Self::load_locked(config_dir)?.save()
     }
 
     /// Remove one node-local record without changing its catalog or storage files.
@@ -877,6 +1050,19 @@ impl LibraryRegistry {
                 return Ok((true, credential));
             };
             let record = registry.libraries.remove(index);
+            if let CatalogPlacement::Redirected(storage_key) = record.catalog
+                && record.local_folder_path().is_some()
+                && let Some(library_id) = record.catalog_library_id()
+            {
+                let authority = local_authority(&record);
+                registry.removed_redirected_catalogs.insert(
+                    storage_key,
+                    RemovedRedirectedCatalog {
+                        library_id,
+                        authority,
+                    },
+                );
+            }
             let credential = record_credential(&record);
             if registry.last_open_record == Some(record_id) {
                 registry.last_open_record = None;
@@ -952,7 +1138,7 @@ impl LibraryRegistry {
                 alias: alias.to_owned(),
                 library_id: None,
                 protocol: ProtocolAdapter::RuneForward { owner_fingerprint: fingerprint.to_owned(), mode: RuneForwardMode::RemoteControl },
-                fs: Vec::new(), catalog: CatalogPlacement::None, background_sync: false,
+                fs: Vec::new(), catalog: CatalogPlacement::None,
             };
             record.validate()?;
             registry.libraries.push(record.clone());
@@ -960,8 +1146,9 @@ impl LibraryRegistry {
         }).await
     }
 
+    /// Reload for a writer that already holds `REGISTRY_WRITE`; persists a v2 conversion.
     fn reload(&mut self) -> Result<()> {
-        *self = Self::load(
+        *self = Self::load_locked(
             self.path
                 .parent()
                 .context("Registry has no parent directory")?,
@@ -971,7 +1158,7 @@ impl LibraryRegistry {
 
     // Callers hold REGISTRY_WRITE across load, modification and atomic replacement.
     fn save(&self) -> Result<()> {
-        self.validate().map_err(anyhow::Error::new)?;
+        self.validate().map_err(Error::new)?;
         let dir = self
             .path
             .parent()
@@ -994,15 +1181,26 @@ impl LibraryRegistry {
             Err(e) => return Err(e).context("Failed to read library registry before saving"),
         }
         let temp = dir.join(format!(".libraries-{}.tmp", Uuid::new_v4()));
-        let data = serde_json::to_vec_pretty(&RegistryFile {
+        let mut libraries: Vec<SavedRecord> = self
+            .libraries
+            .iter()
+            .chain(self.invalid_records.iter())
+            .map(|record| SavedRecord::Known(SavedLibraryRecord::new(record)))
+            .collect();
+        // Put each hidden record back after the same number of understood records
+        // that preceded it when loaded, or at the end if some were removed since.
+        for (offset, (anchor, value)) in self.hidden_records.iter().enumerate() {
+            libraries.insert(
+                (anchor + offset).min(libraries.len()),
+                SavedRecord::Hidden(value),
+            );
+        }
+        let data = serde_json::to_vec_pretty(&SavedRegistryFile {
             version: 3,
-            libraries: self
-                .libraries
-                .iter()
-                .chain(self.invalid_records.iter())
-                .cloned()
-                .collect(),
-            last_open_record: self.last_open_record,
+            libraries,
+            last_open_record: self.last_open_record.or(self.hidden_last_open_id),
+            removed_redirected_catalogs: (!self.removed_redirected_catalogs.is_empty())
+                .then_some(&self.removed_redirected_catalogs),
         })?;
         let result = (|| -> Result<()> {
             fs::write(&temp, data).context("Failed to write temporary registry")?;
@@ -1016,14 +1214,40 @@ impl LibraryRegistry {
     }
 }
 
+fn local_authority(record: &LibraryRecord) -> LegacyAuthority {
+    match record.owner_fingerprint() {
+        Some(fingerprint) => LegacyAuthority::Hosted {
+            fingerprint: fingerprint.to_owned(),
+        },
+        None => LegacyAuthority::Owned,
+    }
+}
+
 pub(crate) async fn registry_write_guard() -> MutexGuard<'static, ()> {
     REGISTRY_WRITE.lock().await
 }
 
-/// Resolve a local library's identity and update the node registry.
+/// Resolve a local library when redirected catalogs use the registry directory as their root.
 pub async fn resolve_library(
     fsio: &FsIo,
     registry: &mut LibraryRegistry,
+    root: &str,
+    alias: &str,
+    mode: StorageMode,
+) -> Result<LibraryRecord> {
+    let db_root = registry
+        .path
+        .parent()
+        .context("Library registry has no directory")?
+        .to_owned();
+    resolve_library_with_db_root(fsio, registry, &db_root, root, alias, mode).await
+}
+
+/// Resolve a local library when redirected catalogs are stored outside the registry directory.
+pub async fn resolve_library_with_db_root(
+    fsio: &FsIo,
+    registry: &mut LibraryRegistry,
+    db_root: &Path,
     root: &str,
     alias: &str,
     mode: StorageMode,
@@ -1037,6 +1261,7 @@ pub async fn resolve_library(
     };
     let descriptor_path = rune_dir.join("library.json");
     let mut portable = None;
+    let mut restored_authority = None;
     let (id, placement) = match mode {
         StorageMode::Portable => {
             let file = if fsio.exists(&descriptor_path)? {
@@ -1059,35 +1284,52 @@ pub async fn resolve_library(
             (id, DbPlacement::Portable)
         }
         StorageMode::Redirected(key) => {
-            let id = registry
+            let registered_id = registry
                 .libraries
                 .iter()
                 .find(|entry| {
                     entry.db_placement() == Some(DbPlacement::Redirected { storage_key: key })
                 })
-                .and_then(LibraryRecord::catalog_library_id)
-                .unwrap_or_else(Uuid::new_v4);
+                .and_then(LibraryRecord::catalog_library_id);
+            let id = match registered_id {
+                Some(id) => id,
+                None => match registry.removed_redirected_catalogs.get(&key) {
+                    Some(removed) => {
+                        let id = removed.library_id;
+                        ensure!(
+                            !registry
+                                .libraries
+                                .iter()
+                                .any(|entry| entry.catalog_library_id() == Some(id)),
+                            "Catalog {id} is already registered at another storage location"
+                        );
+                        restored_authority = Some(removed.authority.clone());
+                        id
+                    }
+                    None => {
+                        let path = redirected_db_dir(db_root, key).join(MAIN_DATABASE_FILE);
+                        ensure!(
+                            !path.try_exists()?,
+                            "Redirected catalog at {} has no recorded authority",
+                            path.display()
+                        );
+                        Uuid::new_v4()
+                    }
+                },
+            };
             (id, DbPlacement::Redirected { storage_key: key })
         }
     };
     let authority = portable
         .as_ref()
         .map(|file| file.authority.clone().unwrap_or(LegacyAuthority::Owned))
+        .or(restored_authority)
         .or_else(|| {
             registry
                 .libraries
                 .iter()
                 .find(|entry| entry.catalog_library_id() == Some(id))
-                .map(|entry| match &entry.protocol {
-                    ProtocolAdapter::Native => LegacyAuthority::Owned,
-                    ProtocolAdapter::RuneForward {
-                        owner_fingerprint,
-                        mode: RuneForwardMode::Replica { .. },
-                    } => LegacyAuthority::Hosted {
-                        fingerprint: owner_fingerprint.clone(),
-                    },
-                    _ => LegacyAuthority::Owned,
-                })
+                .map(local_authority)
         })
         .unwrap_or(LegacyAuthority::Owned);
     let stored_alias = registry
@@ -1121,7 +1363,6 @@ pub async fn resolve_library(
         existing.map(|record| &record.catalog),
         Some(CatalogPlacement::ConfigReplica)
     );
-    let background_sync = existing.is_none_or(LibraryRecord::background_sync);
     let record_id = existing
         .map(|record| record.record_id)
         .unwrap_or(LibraryRecordId(Uuid::new_v4()));
@@ -1173,15 +1414,14 @@ pub async fn resolve_library(
         protocol,
         fs,
         catalog,
-        background_sync,
     };
-    record.validate().map_err(anyhow::Error::new)?;
+    record.validate().map_err(Error::new)?;
     if registry
         .invalid_records
         .iter()
         .any(|invalid| invalid.library_id == Some(id))
     {
-        return Err(anyhow::Error::new(InvalidRecord::DuplicateLibraryId));
+        return Err(Error::new(InvalidRecord::DuplicateLibraryId));
     }
     registry.libraries.retain(|entry| {
         let collision = entry.catalog_library_id() != Some(id)
@@ -1196,7 +1436,10 @@ pub async fn resolve_library(
         entry.catalog_library_id() != Some(id) && !collision
     });
     registry.libraries.push(record.clone());
-    registry.validate().map_err(anyhow::Error::new)?;
+    if let CatalogPlacement::Redirected(key) = record.catalog {
+        registry.removed_redirected_catalogs.remove(&key);
+    }
+    registry.validate().map_err(Error::new)?;
     registry.save()?;
     Ok(record)
 }
@@ -1230,7 +1473,7 @@ pub async fn create_replica(
         .iter()
         .any(|record| record.library_id == Some(library_id))
     {
-        return Err(anyhow::Error::new(InvalidRecord::DuplicateLibraryId));
+        return Err(Error::new(InvalidRecord::DuplicateLibraryId));
     }
     let root = replica_root(config_dir, library_id);
     let rune_dir = root.join(".rune");
@@ -1277,11 +1520,10 @@ pub async fn create_replica(
             fingerprint: authority_fingerprint.to_owned(),
         }],
         catalog: CatalogPlacement::ConfigReplica,
-        background_sync: true,
     };
-    record.validate().map_err(anyhow::Error::new)?;
+    record.validate().map_err(Error::new)?;
     registry.libraries.push(record.clone());
-    registry.validate().map_err(anyhow::Error::new)?;
+    registry.validate().map_err(Error::new)?;
     if let Err(error) = registry.save() {
         registry.libraries.pop();
         return Err(error);
@@ -1333,7 +1575,6 @@ mod tests {
             protocol: ProtocolAdapter::Native,
             fs: vec![FsAdapter::Local { path: path.into() }],
             catalog: CatalogPlacement::InMediaRoot,
-            background_sync: true,
         }
     }
 
@@ -1353,7 +1594,6 @@ mod tests {
                 fingerprint: fingerprint.into(),
             }],
             catalog: CatalogPlacement::ConfigReplica,
-            background_sync: true,
         }
     }
 
@@ -1368,7 +1608,6 @@ mod tests {
             },
             fs: Vec::new(),
             catalog: CatalogPlacement::None,
-            background_sync: false,
         }
     }
 
@@ -1384,7 +1623,17 @@ mod tests {
             },
             fs: Vec::new(),
             catalog: CatalogPlacement::None,
-            background_sync: false,
+        }
+    }
+
+    fn apple_music_record() -> LibraryRecord {
+        LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "Apple Music".into(),
+            library_id: None,
+            protocol: ProtocolAdapter::AppleMusic,
+            fs: Vec::new(),
+            catalog: CatalogPlacement::None,
         }
     }
 
@@ -1437,14 +1686,12 @@ mod tests {
             }]
         );
         assert_eq!(registry.libraries[0].catalog, CatalogPlacement::InMediaRoot);
-        assert!(registry.libraries[0].background_sync);
         assert_eq!(
             registry.libraries[1].catalog,
             CatalogPlacement::Redirected(
                 Uuid::parse_str("20000000-0000-0000-0000-000000000002").unwrap()
             )
         );
-        assert!(!registry.libraries[1].background_sync);
         assert_eq!(
             registry.libraries[2].fs,
             vec![FsAdapter::RunePeer {
@@ -1488,7 +1735,6 @@ mod tests {
             }
         ));
         assert_eq!(registry.libraries[4].catalog, CatalogPlacement::None);
-        assert!(!registry.libraries[4].background_sync);
         assert!(
             matches!(&registry.libraries[5].protocol, ProtocolAdapter::SubsonicTranslate { endpoint, mode: SubsonicOpenMode::PlayOnThisDevice, .. } if endpoint == "https://music.example")
         );
@@ -1594,7 +1840,7 @@ mod tests {
                 let library = create_replica(&config, &mut registry, id, "Replica", "owner")
                     .await
                     .unwrap();
-                LibraryRegistry::set_background_sync(&config, id, false)
+                LibraryRegistry::set_access_level(&config, id, "owner", LibraryAccess::Read)
                     .await
                     .unwrap();
                 let path = library.root(&config).unwrap().to_str().unwrap().to_owned();
@@ -1622,7 +1868,7 @@ mod tests {
                     .libraries
                     .iter()
                     .any(|library| library.catalog_library_id() == Some(id)
-                        && !library.background_sync())
+                        && library.access_level() == Some(LibraryAccess::Read))
             );
         }
     }
@@ -1696,6 +1942,136 @@ mod tests {
         );
         assert_eq!(f.registry.libraries, vec![owned]);
         assert!(!f.dir.path().join("replicas").exists());
+    }
+
+    #[tokio::test]
+    async fn removed_redirected_library_reopens_with_its_retained_catalog() -> Result<()> {
+        assert_redirected_readd_preserves_authority(None).await
+    }
+
+    #[tokio::test]
+    async fn removed_legacy_redirected_replica_reopens_with_its_hosted_authority() -> Result<()> {
+        assert_redirected_readd_preserves_authority(Some("legacy-host")).await
+    }
+
+    #[tokio::test]
+    async fn an_old_redirected_catalog_without_authority_is_not_registered() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let db_root = fixture.dir.path().join("catalogs");
+        let root = fixture.root("media");
+        crate::connection::create_redirect(&fixture.fsio, &root).await?;
+        let mode = crate::connection::check_storage_mode(&fixture.fsio, &root)?;
+        let node = Uuid::new_v4();
+        let db = crate::connection::connect_main_db(
+            &fixture.fsio,
+            &root,
+            db_root.to_str(),
+            &node.to_string(),
+        )
+        .await?;
+        let library_id = Uuid::new_v4();
+        crate::sync::LibrarySyncStore::open(db.clone(), node, Some(library_id)).await?;
+        db.close().await?;
+
+        let error = resolve_library_with_db_root(
+            &fixture.fsio,
+            &mut fixture.registry,
+            &db_root,
+            &root,
+            "",
+            mode,
+        )
+        .await
+        .expect_err("a catalog without recorded authority must not be registered");
+        assert!(
+            error.to_string().contains("recorded authority"),
+            "{error:#}"
+        );
+        assert!(
+            LibraryRegistry::load(fixture.dir.path())?
+                .libraries
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    async fn assert_redirected_readd_preserves_authority(owner: Option<&str>) -> Result<()> {
+        let mut fixture = Fixture::new();
+        let db_root = fixture.dir.path().join("catalogs");
+        let root = fixture.root("media");
+        crate::connection::create_redirect(&fixture.fsio, &root).await?;
+        let mode = crate::connection::check_storage_mode(&fixture.fsio, &root)?;
+        if let Some(owner) = owner {
+            let StorageMode::Redirected(storage_key) = mode else {
+                bail!("fixture is not redirected");
+            };
+            let legacy = serde_json::json!({
+                "version": 2,
+                "libraries": [{
+                    "record_id": Uuid::new_v4(),
+                    "alias": "Legacy replica",
+                    "kind": {
+                        "type": "rune_replica",
+                        "library_id": Uuid::new_v4(),
+                        "owner_fingerprint": owner,
+                        "access_level": "Read",
+                        "connection_access": "View",
+                        "storage": {
+                            "type": "local",
+                            "path": root,
+                            "placement": {"type": "redirected", "storage_key": storage_key},
+                        },
+                    },
+                }],
+            });
+            fs::write(
+                fixture.dir.path().join("libraries.json"),
+                serde_json::to_vec(&legacy)?,
+            )?;
+        }
+        let original = fixture.resolve(&root, "Original", mode.clone()).await;
+        assert_eq!(original.owner_fingerprint(), owner);
+        let node = Uuid::new_v4();
+        let node_string = node.to_string();
+        let connect = || {
+            crate::connection::connect_main_db(&fixture.fsio, &root, db_root.to_str(), &node_string)
+        };
+        let db = connect().await?;
+        crate::sync::LibrarySyncStore::open(db.clone(), node, original.catalog_library_id())
+            .await?;
+        db.close().await?;
+
+        let credentials = CredentialStore::open(fixture.dir.path());
+        assert!(
+            LibraryRegistry::remove_record(fixture.dir.path(), original.record_id, &credentials)
+                .await?
+        );
+        assert!(
+            LibraryRegistry::load(fixture.dir.path())?
+                .libraries
+                .is_empty()
+        );
+        let restored = resolve_library_with_db_root(
+            &fixture.fsio,
+            &mut fixture.registry,
+            &db_root,
+            &root,
+            "Restored",
+            mode.clone(),
+        )
+        .await?;
+        let db = connect().await?;
+        crate::sync::LibrarySyncStore::open(db.clone(), node, restored.catalog_library_id())
+            .await?;
+        db.close().await?;
+        assert_eq!(restored.catalog_library_id(), original.catalog_library_id());
+        assert_ne!(restored.record_id, original.record_id);
+        assert_eq!(restored.owner_fingerprint(), owner);
+        assert_eq!(restored.access_level(), None);
+        assert_eq!(restored.connection_access(), None);
+        let retry = fixture.resolve(&root, "", mode).await;
+        assert_eq!(retry, restored);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1917,6 +2293,7 @@ mod tests {
                 CredentialRef(Uuid::new_v4()),
                 SubsonicOpenMode::PlayOnThisDevice,
             ),
+            apple_music_record(),
         ];
         for record in records {
             assert_eq!(record.validate(), Ok(()));
@@ -1951,7 +2328,8 @@ mod tests {
             CredentialRef(Uuid::new_v4()),
             SubsonicOpenMode::RemoteControl,
         );
-        for record in [&native, &replica, &remote, &subsonic] {
+        let apple_music = apple_music_record();
+        for record in [&native, &replica, &remote, &subsonic, &apple_music] {
             assert_eq!(record.validate(), Ok(()));
         }
 
@@ -1984,6 +2362,13 @@ mod tests {
             Err(InvalidRecord::SubsonicInvalid)
         );
 
+        let mut invalid_apple_music = apple_music.clone();
+        invalid_apple_music.library_id = Some(Uuid::new_v4());
+        assert_eq!(
+            invalid_apple_music.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        );
+
         let opendal = LibraryRecord {
             record_id: LibraryRecordId(Uuid::new_v4()),
             alias: "OpenDAL".into(),
@@ -1996,7 +2381,6 @@ mod tests {
                 credential: CredentialRef(Uuid::new_v4()),
             }],
             catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
-            background_sync: true,
         };
         assert_eq!(opendal.validate(), Ok(()));
         assert_eq!(opendal.root(Path::new("/config")), Some(PathBuf::new()));
@@ -2034,13 +2418,6 @@ mod tests {
         assert_eq!(
             replica_with_opendal.validate(),
             Err(InvalidRecord::OpenDalInvalid)
-        );
-
-        let mut invalid_background = subsonic;
-        invalid_background.background_sync = true;
-        assert_eq!(
-            invalid_background.validate(),
-            Err(InvalidRecord::BackgroundSyncWithoutCatalog)
         );
 
         let mut duplicate = LibraryRegistry::load(Path::new("/unused")).unwrap();
@@ -2100,7 +2477,6 @@ mod tests {
                 credential,
             }],
             catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
-            background_sync: true,
         };
         LibraryRegistry::update(dir.path(), |registry| {
             registry.libraries.push(record.clone());
@@ -2130,12 +2506,7 @@ mod tests {
         invalid.alias = "Invalid".into();
         fs::write(
             dir.path().join("libraries.json"),
-            serde_json::to_vec(&RegistryFile {
-                version: 3,
-                libraries: vec![valid.clone(), invalid.clone()],
-                last_open_record: None,
-            })
-            .unwrap(),
+            serde_json::to_vec(&saved_registry(&[valid.clone(), invalid.clone()])).unwrap(),
         )
         .unwrap();
         let loaded = LibraryRegistry::load(dir.path()).unwrap();
@@ -2195,7 +2566,10 @@ mod tests {
             ],
             invalid: Vec::new(),
             invalid_records: Vec::new(),
+            hidden_records: Vec::new(),
+            hidden_last_open_id: None,
             last_open_record: None,
+            removed_redirected_catalogs: BTreeMap::new(),
             path: PathBuf::new(),
         };
         assert_eq!(registry.catalogs().count(), 0);
@@ -2204,5 +2578,527 @@ mod tests {
             assert_eq!(record.root(Path::new("/config")), None);
             assert_eq!(record.display_name(), None);
         }
+    }
+
+    fn unknown_protocol_record() -> serde_json::Value {
+        serde_json::json!({
+            "record_id": Uuid::new_v4(),
+            "alias": "From a newer build",
+            "library_id": null,
+            "protocol": { "type": "something_new", "extra": [1, 2, 3] },
+            "fs": [],
+            "catalog": { "type": "none" },
+            "background_sync": false,
+            "future_field": { "kept": true }
+        })
+    }
+
+    /// A record as this build writes it to the registry file.
+    fn to_value(record: &LibraryRecord) -> serde_json::Value {
+        serde_json::to_value(SavedLibraryRecord::new(record)).unwrap()
+    }
+
+    fn saved_registry(libraries: &[LibraryRecord]) -> SavedRegistryFile<'_> {
+        SavedRegistryFile {
+            version: 3,
+            libraries: libraries
+                .iter()
+                .map(|record| SavedRecord::Known(SavedLibraryRecord::new(record)))
+                .collect(),
+            last_open_record: None,
+            removed_redirected_catalogs: None,
+        }
+    }
+
+    /// `LibraryRecord` as builds from before the automatic sync switches became global
+    /// declared it: `background_sync` is a required key.
+    #[derive(Deserialize)]
+    struct OldLibraryRecord {
+        record_id: LibraryRecordId,
+        alias: String,
+        library_id: Option<Uuid>,
+        protocol: ProtocolAdapter,
+        fs: Vec<FsAdapter>,
+        catalog: CatalogPlacement,
+        background_sync: bool,
+    }
+
+    /// What such a build makes of one record of the file: `None` when it cannot parse the
+    /// record, which it then hides, and otherwise the result of its validation. Its rules were
+    /// today's plus two on the flag: a remote-control record must not have it, and no record
+    /// without a catalog may have it.
+    fn old_build_reads(record: &serde_json::Value) -> Option<Result<(), String>> {
+        let old = OldLibraryRecord::deserialize(record).ok()?;
+        let flag_without_catalog = old.background_sync && old.catalog == CatalogPlacement::None;
+        let record = LibraryRecord {
+            record_id: old.record_id,
+            alias: old.alias,
+            library_id: old.library_id,
+            protocol: old.protocol,
+            fs: old.fs,
+            catalog: old.catalog,
+        };
+        Some(match record.validate() {
+            Err(error) => Err(error.to_string()),
+            Ok(()) if flag_without_catalog => Err("background sync without a catalog".into()),
+            Ok(()) => Ok(()),
+        })
+    }
+
+    fn in_share_record(credential: CredentialRef) -> LibraryRecord {
+        LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "Share".into(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: vec![FsAdapter::WebDav {
+                endpoint: "http://example.test".into(),
+                root: "/music/".into(),
+                username: "user".into(),
+                credential,
+            }],
+            catalog: CatalogPlacement::InShare(Uuid::new_v4()),
+        }
+    }
+
+    #[test]
+    fn record_without_the_background_sync_key_parses() {
+        let record = native_record(Uuid::new_v4(), "/music");
+        let value = serde_json::to_value(&record).unwrap();
+        assert!(value.get("background_sync").is_none());
+        assert_eq!(LibraryRecord::deserialize(&value).unwrap(), record);
+
+        let dir = TempDir::new().unwrap();
+        write_registry_values(dir.path(), vec![value], None);
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert!(loaded.invalid.is_empty());
+        assert_eq!(loaded.libraries, vec![record]);
+    }
+
+    #[tokio::test]
+    async fn saved_file_is_readable_by_builds_that_require_the_background_sync_key() {
+        let dir = TempDir::new().unwrap();
+        let credential = CredentialRef(Uuid::new_v4());
+        let records = vec![
+            native_record(Uuid::new_v4(), "/music"),
+            replica_record(Uuid::new_v4(), "owner"),
+            in_share_record(credential),
+            remote_control_record("peer"),
+            subsonic_record(credential, SubsonicOpenMode::PlayOnThisDevice),
+        ];
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries.extend(records.iter().cloned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let saved = registry_libraries(dir.path());
+        assert_eq!(saved.len(), records.len());
+        for (value, record) in saved.iter().zip(&records) {
+            // The exact value matters: an old build hides a record without the key and
+            // rejects `true` on a record without a catalog.
+            assert_eq!(
+                value["background_sync"],
+                serde_json::Value::Bool(record.catalog != CatalogPlacement::None),
+                "{}",
+                record.alias
+            );
+            assert_eq!(old_build_reads(value), Some(Ok(())), "{}", record.alias);
+        }
+        // The old reader is strict about the key, so the loop above is not vacuous.
+        let mut without_key = saved[0].clone();
+        without_key
+            .as_object_mut()
+            .unwrap()
+            .remove("background_sync");
+        assert_eq!(old_build_reads(&without_key), None);
+        let mut flag_on_remote_control = saved[3].clone();
+        flag_on_remote_control["background_sync"] = true.into();
+        assert!(matches!(
+            old_build_reads(&flag_on_remote_control),
+            Some(Err(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn converted_v2_file_is_readable_by_builds_that_require_the_background_sync_key() {
+        let dir = TempDir::new().unwrap();
+        write_v2_registry_fixture(dir.path());
+        LibraryRegistry::rewrite(dir.path()).await.unwrap();
+
+        let file = read_registry_file(dir.path());
+        assert_eq!(file["version"], 3);
+        let saved = registry_libraries(dir.path());
+        assert_eq!(saved.len(), 6);
+        for value in &saved {
+            assert_eq!(old_build_reads(value), Some(Ok(())), "{}", value["alias"]);
+        }
+        let flags: Vec<_> = saved
+            .iter()
+            .map(|value| value["background_sync"].as_bool().unwrap())
+            .collect();
+        assert_eq!(flags, [true, true, true, true, false, false]);
+    }
+
+    #[tokio::test]
+    async fn legacy_scan_reports_disabled_libraries_of_a_v2_file_until_it_is_rewritten() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(
+            LibraryRegistry::legacy_background_sync_disabled(dir.path()).unwrap(),
+            Vec::<Uuid>::new()
+        );
+        let original = write_v2_registry_fixture(dir.path());
+        let disabled = vec![
+            Uuid::parse_str("10000000-0000-0000-0000-000000000002").unwrap(),
+            Uuid::parse_str("10000000-0000-0000-0000-000000000004").unwrap(),
+        ];
+        assert_eq!(
+            LibraryRegistry::legacy_background_sync_disabled(dir.path()).unwrap(),
+            disabled
+        );
+        // The scan reads only.
+        assert_eq!(
+            fs::read(dir.path().join("libraries.json")).unwrap(),
+            original
+        );
+
+        // A write that changes nothing leaves the file alone, so the explicit rewrite exists.
+        LibraryRegistry::rewrite(dir.path()).await.unwrap();
+        assert_eq!(
+            LibraryRegistry::legacy_background_sync_disabled(dir.path()).unwrap(),
+            Vec::<Uuid>::new()
+        );
+    }
+
+    #[test]
+    fn legacy_scan_reads_the_switch_only_from_the_kinds_that_had_one() {
+        let dir = TempDir::new().unwrap();
+        let catalog = Uuid::new_v4();
+        // A remote-control record never had the switch; keys a hand edit left on it must not
+        // deny the catalog they name.
+        let file = serde_json::json!({
+            "version": 2,
+            "libraries": [{
+                "record_id": Uuid::new_v4(),
+                "alias": "Controlled",
+                "kind": {
+                    "type": "rune_remote_control",
+                    "fingerprint": "peer",
+                    "library_id": catalog,
+                    "background_sync": false,
+                },
+            }],
+        });
+        fs::write(
+            dir.path().join("libraries.json"),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            LibraryRegistry::legacy_background_sync_disabled(dir.path()).unwrap(),
+            Vec::<Uuid>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn old_v3_file_with_disabled_libraries_loads_valid_and_is_reported_until_rewritten() {
+        let dir = TempDir::new().unwrap();
+        let on = native_record(Uuid::new_v4(), "/on");
+        let off = native_record(Uuid::new_v4(), "/off");
+        let off_replica = replica_record(Uuid::new_v4(), "owner");
+        let control = remote_control_record("peer");
+        let old_value = |record: &LibraryRecord, enabled: bool| {
+            let mut value = serde_json::to_value(record).unwrap();
+            value["background_sync"] = enabled.into();
+            value
+        };
+        let mut hidden = unknown_protocol_record();
+        hidden["library_id"] = serde_json::to_value(Uuid::new_v4()).unwrap();
+        write_registry_values(
+            dir.path(),
+            vec![
+                old_value(&on, true),
+                old_value(&off, false),
+                old_value(&off_replica, false),
+                old_value(&control, false),
+                hidden.clone(),
+            ],
+            None,
+        );
+
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert!(loaded.invalid.is_empty());
+        assert_eq!(
+            loaded.libraries,
+            vec![
+                on.clone(),
+                off.clone(),
+                off_replica.clone(),
+                control.clone()
+            ]
+        );
+        // Neither the record without a library nor the one this build cannot read and
+        // therefore writes back unchanged is reported.
+        assert_eq!(
+            LibraryRegistry::legacy_background_sync_disabled(dir.path()).unwrap(),
+            vec![off.library_id.unwrap(), off_replica.library_id.unwrap()]
+        );
+
+        // A write that changes nothing does not touch the file.
+        let before = fs::read(dir.path().join("libraries.json")).unwrap();
+        LibraryRegistry::update(dir.path(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(dir.path().join("libraries.json")).unwrap(), before);
+
+        LibraryRegistry::rewrite(dir.path()).await.unwrap();
+        assert_eq!(
+            registry_libraries(dir.path()),
+            vec![
+                to_value(&on),
+                to_value(&off),
+                to_value(&off_replica),
+                to_value(&control),
+                hidden
+            ]
+        );
+        assert_eq!(to_value(&off)["background_sync"], true);
+        assert_eq!(to_value(&control)["background_sync"], false);
+        assert_eq!(
+            LibraryRegistry::legacy_background_sync_disabled(dir.path()).unwrap(),
+            Vec::<Uuid>::new()
+        );
+        let reloaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert!(reloaded.invalid.is_empty());
+        assert_eq!(reloaded.libraries, vec![on, off, off_replica, control]);
+    }
+
+    fn write_registry_values(
+        dir: &Path,
+        libraries: Vec<serde_json::Value>,
+        last_open_record: Option<LibraryRecordId>,
+    ) {
+        let mut file = serde_json::json!({ "version": 3, "libraries": libraries });
+        if let Some(id) = last_open_record {
+            file["last_open_record"] = serde_json::to_value(id).unwrap();
+        }
+        fs::write(
+            dir.join("libraries.json"),
+            serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_registry_file(dir: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join("libraries.json")).unwrap()).unwrap()
+    }
+
+    fn registry_libraries(dir: &Path) -> Vec<serde_json::Value> {
+        read_registry_file(dir)["libraries"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn record_id_of(value: &serde_json::Value) -> LibraryRecordId {
+        serde_json::from_value(value["record_id"].clone()).unwrap()
+    }
+
+    #[test]
+    fn apple_music_record_has_the_shape_an_older_build_keeps() {
+        let record = apple_music_record();
+        let value = to_value(&record);
+        assert_eq!(
+            value["protocol"],
+            serde_json::json!({ "type": "apple_music" })
+        );
+        // A build without the variant hides the record by its id and writes it back as is.
+        assert_eq!(hidden_record_id(&value), Some(record.record_id));
+    }
+
+    #[test]
+    fn invalid_apple_music_record_is_reported_invalid() {
+        let dir = TempDir::new().unwrap();
+        let mut record = apple_music_record();
+        record.fs.push(FsAdapter::Local {
+            path: "/music".into(),
+        });
+        write_registry_values(dir.path(), vec![to_value(&record)], None);
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert!(loaded.libraries.is_empty());
+        assert_eq!(
+            loaded.invalid,
+            vec![(record.record_id, InvalidRecord::ServiceInvalid)]
+        );
+    }
+
+    #[test]
+    fn unknown_protocol_record_is_hidden_and_the_rest_loads() {
+        let dir = TempDir::new().unwrap();
+        let valid = native_record(Uuid::new_v4(), "/music");
+        write_registry_values(
+            dir.path(),
+            vec![to_value(&valid), unknown_protocol_record()],
+            None,
+        );
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.libraries, vec![valid]);
+        assert!(loaded.invalid.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saving_without_hidden_records_keeps_the_previous_bytes() {
+        let dir = TempDir::new().unwrap();
+        let first = native_record(Uuid::new_v4(), "/first");
+        let second = replica_record(Uuid::new_v4(), "owner");
+        let write = |libraries: Vec<LibraryRecord>| {
+            serde_json::to_vec_pretty(&saved_registry(&libraries)).unwrap()
+        };
+        fs::write(
+            dir.path().join("libraries.json"),
+            write(vec![first.clone(), second.clone()]),
+        )
+        .unwrap();
+        let added = LibraryRegistry::register_remote_control(dir.path(), "peer", "Peer")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("libraries.json")).unwrap(),
+            write(vec![first, second, added])
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_records_keep_their_place_across_saves() {
+        let dir = TempDir::new().unwrap();
+        let first = to_value(&native_record(Uuid::new_v4(), "/first"));
+        let second = to_value(&native_record(Uuid::new_v4(), "/second"));
+        let mut broken = native_record(Uuid::new_v4(), "/broken");
+        broken.fs.clear();
+        let broken = to_value(&broken);
+        let (a, b, c) = (
+            unknown_protocol_record(),
+            unknown_protocol_record(),
+            unknown_protocol_record(),
+        );
+        write_registry_values(
+            dir.path(),
+            vec![
+                first.clone(),
+                a.clone(),
+                b.clone(),
+                second.clone(),
+                broken.clone(),
+                c.clone(),
+            ],
+            None,
+        );
+        let added = LibraryRegistry::register_remote_control(dir.path(), "peer", "Peer")
+            .await
+            .unwrap();
+        let added = to_value(&added);
+        // Known-invalid records are written after the valid ones, as before.
+        assert_eq!(
+            registry_libraries(dir.path()),
+            vec![
+                first.clone(),
+                a.clone(),
+                b.clone(),
+                second.clone(),
+                added.clone(),
+                c.clone(),
+                broken.clone()
+            ]
+        );
+
+        let first_id = record_id_of(&first);
+        let credentials = CredentialStore::open(dir.path());
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), first_id, &credentials)
+                .await
+                .unwrap()
+        );
+        let libraries = registry_libraries(dir.path());
+        // Hidden records stay at their recorded index, capped at the end of the list.
+        assert_eq!(libraries, vec![second, a, b, added, broken, c]);
+    }
+
+    #[tokio::test]
+    async fn malformed_record_is_hidden_like_an_unknown_one() {
+        let dir = TempDir::new().unwrap();
+        let valid = native_record(Uuid::new_v4(), "/music");
+        let mut malformed = to_value(&native_record(Uuid::new_v4(), "/other"));
+        malformed.as_object_mut().unwrap().remove("alias");
+        write_registry_values(dir.path(), vec![to_value(&valid), malformed.clone()], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![valid]
+        );
+        LibraryRegistry::register_remote_control(dir.path(), "peer", "Peer")
+            .await
+            .unwrap();
+        assert_eq!(registry_libraries(dir.path())[1], malformed);
+    }
+
+    #[tokio::test]
+    async fn last_open_record_at_a_hidden_record_loads_and_is_preserved() {
+        let dir = TempDir::new().unwrap();
+        let valid = native_record(Uuid::new_v4(), "/music");
+        let unknown = unknown_protocol_record();
+        let unknown_id = record_id_of(&unknown);
+        write_registry_values(
+            dir.path(),
+            vec![to_value(&valid), unknown],
+            Some(unknown_id),
+        );
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.libraries, vec![valid]);
+        assert_eq!(loaded.last_open_record, None);
+
+        LibraryRegistry::register_remote_control(dir.path(), "peer", "Peer")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_registry_file(dir.path())["last_open_record"],
+            serde_json::to_value(unknown_id).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_another_library_replaces_a_hidden_last_open_record() {
+        let dir = TempDir::new().unwrap();
+        let valid = native_record(Uuid::new_v4(), "/music");
+        let unknown = unknown_protocol_record();
+        write_registry_values(
+            dir.path(),
+            vec![to_value(&valid), unknown.clone()],
+            Some(record_id_of(&unknown)),
+        );
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.last_open_record = Some(valid.record_id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().last_open_record,
+            Some(valid.record_id)
+        );
+        assert!(registry_libraries(dir.path()).contains(&unknown));
+    }
+
+    #[test]
+    fn last_open_record_at_an_understood_record_is_kept_with_hidden_records() {
+        let dir = TempDir::new().unwrap();
+        let valid = native_record(Uuid::new_v4(), "/music");
+        write_registry_values(
+            dir.path(),
+            vec![to_value(&valid), unknown_protocol_record()],
+            Some(valid.record_id),
+        );
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.last_open_record, Some(valid.record_id));
     }
 }

@@ -1,5 +1,6 @@
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
+use visualizer::Transport;
 use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, ShotSize, Strength, Tier};
 
 #[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,16 @@ pub enum VisualizerInputs {
     None,
     SpectrumOnly,
     Full,
+}
+
+impl From<visualizer::VisualizerInputs> for VisualizerInputs {
+    fn from(value: visualizer::VisualizerInputs) -> Self {
+        match value {
+            visualizer::VisualizerInputs::None => Self::None,
+            visualizer::VisualizerInputs::SpectrumOnly => Self::SpectrumOnly,
+            visualizer::VisualizerInputs::Full => Self::Full,
+        }
+    }
 }
 
 /// Inputs required by a scene to produce the picture it was designed for.
@@ -345,11 +356,11 @@ pub enum VisualizerTransport {
 impl From<visualizer::Transport> for VisualizerTransport {
     fn from(value: visualizer::Transport) -> Self {
         match value {
-            visualizer::Transport::Readback => Self::Readback,
-            visualizer::Transport::IoSurface => Self::IoSurface,
-            visualizer::Transport::DxgiShared => Self::DxgiShared,
-            visualizer::Transport::VulkanShared => Self::VulkanShared,
-            visualizer::Transport::Surface => Self::Surface,
+            Transport::Readback => Self::Readback,
+            Transport::IoSurface => Self::IoSurface,
+            Transport::DxgiShared => Self::DxgiShared,
+            Transport::VulkanShared => Self::VulkanShared,
+            Transport::Surface => Self::Surface,
         }
     }
 }
@@ -426,6 +437,14 @@ pub struct ListVisualizerPresetsResponse {
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct VisualizerScenesChanged {
     pub presets: Vec<VisualizerPresetEntry>,
+}
+
+/// What the current source gives the visualizer, sent whenever that changes, as when a
+/// jukebox's visualizer feed drops or returns, or the current player changes. The UI follows
+/// it without asking, also while no visualizer runs.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct VisualizerInputsChanged {
+    pub inputs: VisualizerInputs,
 }
 
 /// Whether the visualizer copies what it sees in each frame for the in-app lab

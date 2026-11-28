@@ -4,14 +4,16 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../utils/apple_music_sign_in.dart';
 import '../../utils/dialogs/failed_to_initialize_library.dart';
-import '../../utils/dialogs/subsonic/subsonic_relogin_dialog.dart';
+import '../../utils/library_sign_in.dart';
 import '../../utils/l10n.dart';
 import '../../utils/settings_page_padding.dart';
 import '../../utils/settings_body_padding.dart';
 import '../../utils/router/navigation.dart';
 import '../../widgets/library_task_button.dart';
 import '../../widgets/settings/settings_button.dart';
+import '../../widgets/settings/settings_box_toggle.dart';
 import '../../widgets/settings/settings_tile_title.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
@@ -21,16 +23,28 @@ import '../../providers/library_manager.dart';
 import '../../providers/broadcast.dart';
 import '../../bindings/bindings.dart';
 import '../../utils/api/library_registry.dart';
+import '../../utils/api/get_sync_settings.dart';
+import '../../utils/api/set_sync_settings.dart';
 import '../../utils/api/request_failure.dart';
+import '../../utils/share_sync_messages.dart';
 import '../../utils/library_ui/library_ui_state.dart';
 import '../../utils/dialogs/information/error.dart';
 
+import 'utils/show_online_lyrics_dialog.dart';
 import 'utils/show_reset_library_dialog.dart';
+import 'widgets/share_sync_button.dart';
 
 class SettingsLibraryPage extends StatefulWidget {
-  const SettingsLibraryPage({super.key, this.loadLibraries});
+  const SettingsLibraryPage({
+    super.key,
+    this.loadLibraries,
+    this.loadSyncSettings = getSyncSettings,
+    this.saveSyncSettings = setSyncSettings,
+  });
 
   final Future<ListLocalLibrariesResponse> Function()? loadLibraries;
+  final Future<GetSyncSettingsResponse> Function() loadSyncSettings;
+  final Future<void> Function(SyncSettingsChange change) saveSyncSettings;
 
   @override
   State<SettingsLibraryPage> createState() => _SettingsLibraryPageState();
@@ -40,7 +54,9 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
   String selectedItem = '';
 
   List<LocalLibrary> registeredLibraries = [];
-  final Set<String> updatingLibraries = {};
+  GetSyncSettingsResponse? syncSettings;
+  bool savingAutoShareSync = false;
+  bool syncSettingsRequested = false;
   StreamSubscription? _contentSubscription;
 
   @override
@@ -73,43 +89,80 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
     super.dispose();
   }
 
-  Future<void> _setBackgroundSync(LocalLibrary library, bool enabled) async {
-    setState(() {
-      updatingLibraries.add(library.libraryId);
-      registeredLibraries = registeredLibraries
-          .map(
-            (entry) => entry.libraryId == library.libraryId
-                ? entry.copyWith(backgroundSync: enabled)
-                : entry,
-          )
-          .toList();
-    });
-    Object? error;
-    try {
-      await setLibraryBackgroundSync(library.libraryId, enabled);
-    } catch (exception) {
-      error = exception;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // The sync settings are only shown beside a library stored in a shared
+    // folder, so they are loaded when the first such library is listed.
+    final hasShareLibrary = Provider.of<LibraryRegistryProvider>(
+      context,
+    ).records.any((record) => record.shareSync);
+    if (hasShareLibrary && !syncSettingsRequested) {
+      syncSettingsRequested = true;
+      _loadSyncSettings();
     }
-    if (!mounted) return;
-    setState(() {
-      updatingLibraries.remove(library.libraryId);
-      if (error != null) {
-        registeredLibraries = registeredLibraries
-            .map(
-              (entry) => entry.libraryId == library.libraryId
-                  ? entry.copyWith(backgroundSync: library.backgroundSync)
-                  : entry,
-            )
-            .toList();
-      }
-    });
-    if (error != null) {
+  }
+
+  Future<void> _loadSyncSettings() async {
+    try {
+      final settings = await widget.loadSyncSettings();
+      if (mounted) setState(() => syncSettings = settings);
+    } catch (error) {
+      if (!mounted) return;
       await showErrorDialog(
         context: context,
-        title: S.of(context).unknownError,
+        title: S.of(context).autoShareSync,
         errorMessage: requestErrorText(S.of(context), error),
       );
     }
+  }
+
+  Future<void> _setAutoShareSync(bool enabled) async {
+    setState(() => savingAutoShareSync = true);
+    try {
+      try {
+        // The other settings are changed on the Devices page, so only this
+        // one is sent and only this one is replaced in what is shown.
+        final change = SyncSettingsChange(autoShareSync: enabled);
+        await widget.saveSyncSettings(change);
+        final shown = syncSettings;
+        if (mounted && shown != null) {
+          setState(() => syncSettings = change.applyTo(shown));
+        }
+      } finally {
+        if (mounted) setState(() => savingAutoShareSync = false);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      await showErrorDialog(
+        context: context,
+        title: S.of(context).autoShareSync,
+        errorMessage: requestErrorText(S.of(context), error),
+      );
+    }
+  }
+
+  /// Syncs a library with its shared folder and reports a failure here: the
+  /// hub announces a failed sync it was asked for to nobody else.
+  Future<void> _syncShareLibrary(String libraryId) async {
+    final libraryManager = Provider.of<LibraryManagerProvider>(
+      context,
+      listen: false,
+    );
+    String? message;
+    try {
+      final failure = await libraryManager.syncShareLibrary(libraryId);
+      if (!mounted || failure == null) return;
+      message = requestedShareSyncFailureMessage(S.of(context), failure);
+    } catch (error) {
+      if (!mounted) return;
+      message = requestErrorText(S.of(context), error);
+    }
+    await showErrorDialog(
+      context: context,
+      title: S.of(context).syncNow,
+      errorMessage: message,
+    );
   }
 
   @override
@@ -119,7 +172,10 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
         .where(
           (record) => switch (record.kind) {
             LibraryRecordKindSummaryLocal() ||
-            LibraryRecordKindSummaryReplica() => true,
+            LibraryRecordKindSummaryReplica() ||
+            LibraryRecordKindSummarySubsonic() ||
+            LibraryRecordKindSummaryOpenDal() ||
+            LibraryRecordKindSummaryAppleMusic() => true,
             _ => false,
           },
         )
@@ -154,11 +210,24 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                       if (result != true) return;
 
                       for (final record in registry.records.toList()) {
-                        await registry.remove(record.recordId);
+                        await registry.remove(
+                          record.recordId,
+                          deleteDeviceData: true,
+                        );
                       }
                       $$replace("/");
                     },
                   ),
+                  if (syncSettings case final settings?
+                      when allRecords.any((record) => record.shareSync))
+                    SettingsBoxToggle(
+                      title: S.of(context).autoShareSync,
+                      subtitle: S.of(context).autoShareSyncDescription,
+                      value: settings.autoShareSync,
+                      // Two saves in flight could finish out of order and
+                      // leave the earlier value shown.
+                      onChanged: savingAutoShareSync ? null : _setAutoShareSync,
+                    ),
                   const SizedBox(height: 2),
                   SizedBox(
                     width: double.maxFinite,
@@ -238,15 +307,33 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                             if (user.status == ClientStatus.approved)
                               user.fingerprint: user.alias,
                         };
-                        final row = libraryRowState(
-                          itemPath,
-                          registeredLibraries,
-                          aliases,
-                          S.of(context).libraryFromDevice,
-                          S.of(context).readOnly,
-                          describePath: (path) =>
-                              describeLibraryPath(S.of(context), path),
-                        );
+                        final row = switch (record.kind) {
+                          // A Subsonic library keeps no catalog on this
+                          // device, so no local library belongs to its row.
+                          LibraryRecordKindSummarySubsonic(:final endpoint) =>
+                            LibraryRowState(null, endpoint),
+                          // A WebDAV or S3 library has no folder on this
+                          // device, so its local library cannot be found by
+                          // path.
+                          LibraryRecordKindSummaryOpenDal(:final endpoint) =>
+                            LibraryRowState(null, endpoint),
+                          // An Apple Music library keeps no catalog on this
+                          // device either. Its row says where it plays.
+                          LibraryRecordKindSummaryAppleMusic() =>
+                            LibraryRowState(
+                              null,
+                              appleMusicSubtitleText(S.of(context)),
+                            ),
+                          _ => libraryRowState(
+                            itemPath,
+                            registeredLibraries,
+                            aliases,
+                            S.of(context).libraryFromDevice,
+                            S.of(context).readOnly,
+                            describePath: (path) =>
+                                describeLibraryPath(S.of(context), path),
+                          ),
+                        };
                         final owner = row.library?.ownerFingerprint;
                         final shared = owner != null && owner.isNotEmpty;
                         final isCurrentLibrary =
@@ -270,7 +357,10 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                             (analyzeProgress?.isInitializeTask ?? false);
 
                         String fileName = switch (record.kind) {
-                          LibraryRecordKindSummaryReplica() => record.alias,
+                          LibraryRecordKindSummaryReplica() ||
+                          LibraryRecordKindSummarySubsonic() ||
+                          LibraryRecordKindSummaryOpenDal() ||
+                          LibraryRecordKindSummaryAppleMusic() => record.alias,
                           _ => localFolderName(itemPath),
                         };
 
@@ -286,7 +376,15 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
 
                         return ListTile.selectable(
                           title: SettingsTileTitle(
-                            icon: shared ? Symbols.cloud_sync : Symbols.folder,
+                            icon: switch (record.kind) {
+                              LibraryRecordKindSummarySubsonic() ||
+                              LibraryRecordKindSummaryAppleMusic() =>
+                                Symbols.music_note,
+                              LibraryRecordKindSummaryOpenDal() =>
+                                Symbols.cloud,
+                              _ when shared => Symbols.cloud_sync,
+                              _ => Symbols.folder,
+                            },
                             title: shared ? row.library!.alias : fileName,
                             subtitle: subtitle,
                             showActions: isSelectedLibrary,
@@ -297,11 +395,15 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                 Button(
                                   onPressed: whileWorking(() async {
                                     try {
-                                      await openLibraryWithSubsonicRelogin(
+                                      // A sign-in the user was told about
+                                      // and closed leaves them here.
+                                      if (!await openLibraryWithSignIn(
                                         context,
                                         registry,
                                         record.recordId,
-                                      );
+                                      )) {
+                                        return;
+                                      }
                                     } catch (error) {
                                       if (!context.mounted) return;
                                       await showFailedToInitializeLibrary(
@@ -320,6 +422,23 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                   }),
                                   child: Text(S.of(context).switchTo),
                                 ),
+                                // A library whose lyrics come from online
+                                // says whether the user allowed it to look
+                                // them up, which the user changes here.
+                                if (record.onlineLyrics
+                                    case final onlineLyrics?)
+                                  Button(
+                                    onPressed: () => showOnlineLyricsDialog(
+                                      context,
+                                      enabled: onlineLyrics,
+                                      onChanged: (enabled) =>
+                                          registry.setOnlineLyrics(
+                                            record.recordId,
+                                            enabled,
+                                          ),
+                                    ),
+                                    child: Text(S.of(context).lyrics),
+                                  ),
                                 Button(
                                   onPressed:
                                       (initializing &&
@@ -349,24 +468,17 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                         },
                                   child: Text(S.of(context).removeLibrary),
                                 ),
-                                if (row.library case final library?) ...[
-                                  Button(
-                                    onPressed:
-                                        updatingLibraries.contains(
-                                          library.libraryId,
-                                        )
-                                        ? null
-                                        : () => _setBackgroundSync(
-                                            library,
-                                            !library.backgroundSync,
-                                          ),
-                                    child: Text(
-                                      library.backgroundSync
-                                          ? S.of(context).turnOffBackgroundSync
-                                          : S.of(context).turnOnBackgroundSync,
-                                    ),
+                                if (record case LibraryRecordSummary(
+                                  shareSync: true,
+                                  kind: LibraryRecordKindSummaryOpenDal(
+                                    :final libraryId,
                                   ),
-                                ],
+                                ))
+                                  ShareSyncButton(
+                                    libraryId: libraryId,
+                                    onPressed: () =>
+                                        _syncShareLibrary(libraryId),
+                                  ),
                                 if (isCurrentLibrary) ...[
                                   const ScanLibraryButton(),
                                   const AnalyzeLibraryButton(),

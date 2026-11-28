@@ -9,6 +9,7 @@ import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/library_manager.dart';
 import 'package:rune/providers/library_open_state.dart';
 import 'package:rune/providers/library_registry.dart';
+import 'package:rune/providers/local_folder_picker.dart';
 import 'package:rune/utils/api/request_failure.dart';
 import 'package:rune/widgets/library_task_button.dart';
 
@@ -17,6 +18,9 @@ class _LibraryManager extends ChangeNotifier implements LibraryManagerProvider {
       StreamController<RequestFailure>.broadcast();
   final scanForces = <bool>[];
   Completer<TaskStatus>? scanCompletion;
+  ScanTaskProgress? scanProgress;
+  final cleanupConfirmations = <EmptyLibraryCleanupProposal?>[];
+  final cleanupResponses = <Completer<EmptyLibraryCleanupResponse>>[];
   final taskStarts = <String>[];
   bool analysisRunning = false;
   // The progress and total each running task reports.
@@ -27,7 +31,18 @@ class _LibraryManager extends ChangeNotifier implements LibraryManagerProvider {
   Stream<RequestFailure> get failureFeedback => _failures.stream;
 
   @override
-  ScanTaskProgress? getScanTaskProgress(String? recordId) => null;
+  ScanTaskProgress? getScanTaskProgress(String? recordId) => scanProgress;
+
+  @override
+  Future<EmptyLibraryCleanupResponse> requestEmptyLibraryCleanup(
+    String recordId, {
+    EmptyLibraryCleanupProposal? confirmation,
+  }) {
+    cleanupConfirmations.add(confirmation);
+    final response = Completer<EmptyLibraryCleanupResponse>();
+    cleanupResponses.add(response);
+    return response.future;
+  }
 
   @override
   AnalyzeTaskProgress? getAnalyzeTaskProgress(String recordId) =>
@@ -114,6 +129,7 @@ Future<(LibraryOpenStateProvider, LibraryRegistryProvider)> _openState(
 }
 
 const _replica = LibraryRecordSummary(
+  shareSync: false,
   recordId: 'replica-record',
   alias: 'Replica',
   kind: LibraryRecordKindSummaryReplica(
@@ -121,6 +137,13 @@ const _replica = LibraryRecordSummary(
     ownerFingerprint: 'owner',
   ),
   syncAccess: LibraryAccessSummary.read,
+);
+
+const _local = LibraryRecordSummary(
+  shareSync: false,
+  recordId: 'local-record',
+  alias: 'Local',
+  kind: LibraryRecordKindSummaryLocal(libraryId: 'library', path: '/library'),
 );
 
 Future<_LibraryManager> _pumpTaskButtons(
@@ -147,6 +170,7 @@ Future<_LibraryManager> _pumpTaskButtons(
           value: openState,
         ),
         ChangeNotifierProvider<LibraryManagerProvider>.value(value: manager),
+        Provider(create: (_) => LocalFolderPickerProvider()),
       ],
       child: FluentApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -166,6 +190,153 @@ Future<_LibraryManager> _pumpTaskButtons(
 }
 
 void main() {
+  const folder = 'content://documents/tree/music';
+  const safRecord = LibraryRecordSummary(
+    shareSync: false,
+    recordId: 'android-library',
+    alias: 'Music',
+    kind: LibraryRecordKindSummaryLocal(libraryId: 'library', path: folder),
+  );
+  for (final (selected, retry) in [
+    (null, false),
+    ('content://documents/tree/other', false),
+    ('content://elsewhere/tree/music', false),
+    ('$folder/document/child', false),
+    ('$folder/document/music', true),
+    (folder, true),
+  ]) {
+    testWidgets(
+      'a failed document scan retries only the original folder ($selected)',
+      (tester) async {
+        var picks = 0;
+        var persisted = 0;
+        final manager = await _pumpTaskButtons(tester, record: safRecord);
+        final context = tester.element(find.byType(ScanLibraryButton));
+        context
+            .read<LocalFolderPickerProvider>()
+            .pickRecoveryFolder = (_, uri) async {
+          expect(uri, folder);
+          picks++;
+          return selected == null
+              ? null
+              : RecoveryFolder(
+                  selected,
+                  persistAccess: () async {
+                    persisted++;
+                  },
+                );
+        };
+        manager.scanProgress = ScanTaskProgress(recordId: safRecord.recordId)
+          ..scanFailure = ScanFailure.documentFolderUnavailable;
+        final firstScan = Completer<TaskStatus>();
+        manager.scanCompletion = firstScan;
+        await tester.tap(find.text('Scan'));
+        firstScan.complete(TaskStatus.failed);
+        await tester.pumpAndSettle();
+        manager.scanCompletion = null;
+        await tester.tap(find.text('Pick Directory'));
+        await tester.pumpAndSettle();
+        expect(picks, 1);
+        expect(persisted, retry ? 1 : 0);
+        expect(manager.scanForces, retry ? [false, false] : [false]);
+        expect(manager.cleanupConfirmations, isEmpty);
+        if (selected != null && !retry) {
+          expect(
+            find.textContaining('You selected a different folder'),
+            findsOneWidget,
+          );
+        }
+      },
+    );
+  }
+
+  testWidgets('closing the library during the picker leaves access temporary', (
+    tester,
+  ) async {
+    var persisted = false;
+    final selection = Completer<RecoveryFolder?>();
+    final manager = await _pumpTaskButtons(tester, record: safRecord);
+    final context = tester.element(find.byType(ScanLibraryButton));
+    context.read<LocalFolderPickerProvider>().pickRecoveryFolder = (_, _) =>
+        selection.future;
+    manager.scanProgress = ScanTaskProgress(recordId: safRecord.recordId)
+      ..scanFailure = ScanFailure.documentFolderUnavailable;
+    manager.scanCompletion = Completer<TaskStatus>();
+    await tester.tap(find.text('Scan'));
+    manager.scanCompletion!.complete(TaskStatus.failed);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pick Directory'));
+    await tester.pumpAndSettle();
+    context.read<LibraryOpenStateProvider>().registry.onClosed();
+    selection.complete(
+      RecoveryFolder(
+        folder,
+        persistAccess: () async {
+          persisted = true;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(persisted, isFalse);
+    expect(manager.scanForces, [false]);
+  });
+
+  for (final confirmationTimedOut in [false, true]) {
+    testWidgets(
+      confirmationTimedOut
+          ? 'cleanup confirmation timeout reports an unknown result without retrying'
+          : 'cleanup preview timeout displays the original scan failure',
+      (tester) async {
+        final manager = await _pumpTaskButtons(tester, record: _local);
+        const scanError = 'The scan could not finish.';
+        manager.scanProgress = ScanTaskProgress(
+          recordId: _local.recordId,
+          status: TaskStatus.failed,
+        )..error = scanError;
+        manager.scanCompletion = Completer<TaskStatus>();
+        await tester.tap(find.text('Scan'));
+        manager.scanCompletion!.complete(TaskStatus.failed);
+        await tester.pumpAndSettle();
+        expect(manager.cleanupConfirmations, [null]);
+
+        if (confirmationTimedOut) {
+          final proposal = EmptyLibraryCleanupProposal(
+            generation: Uint64.fromBigInt(BigInt.one),
+            scanRunId: 'scan',
+            count: 1,
+            fingerprint: 'fingerprint',
+          );
+          manager.cleanupResponses.single.complete(
+            EmptyLibraryCleanupResponse(proposal: proposal, removed: false),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Remove Missing Tracks'));
+          await tester.pumpAndSettle();
+          expect(manager.cleanupConfirmations, [null, proposal]);
+        }
+
+        manager.cleanupResponses.last.completeError(
+          TimeoutException('timeout'),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            confirmationTimedOut
+                ? 'Rune did not receive the cleanup result in time. Check your library before trying again.'
+                : scanError,
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
+        expect(
+          manager.cleanupConfirmations,
+          hasLength(confirmationTimedOut ? 2 : 1),
+        );
+      },
+    );
+  }
+
   for (final force in [false, true]) {
     testWidgets(
       '${force ? 'force' : 'normal'} scan refreshes only its mounted caller',
@@ -284,6 +455,7 @@ void main() {
     await _pumpTaskButtons(
       tester,
       record: const LibraryRecordSummary(
+        shareSync: false,
         recordId: 'remote-record',
         alias: 'Remote control',
         kind: LibraryRecordKindSummaryRemoteControl(fingerprint: 'renderer'),
@@ -293,4 +465,37 @@ void main() {
       expect(find.text(task), findsNothing);
     }
   });
+
+  for (final service in OpenDalServiceKind.values) {
+    testWidgets(
+      'catalog task buttons start tasks for a ${service.name} library',
+      (tester) async {
+        final record = LibraryRecordSummary(
+          shareSync: false,
+          recordId: '${service.name}-record',
+          alias: 'music',
+          kind: LibraryRecordKindSummaryOpenDal(
+            libraryId: '${service.name}-library',
+            service: service,
+            endpoint: 'https://storage.example',
+            root: 'music',
+          ),
+        );
+        final manager = await _pumpTaskButtons(tester, record: record);
+        await tester.tap(find.text('Scan'));
+        await tester.pumpAndSettle();
+        expect(manager.scanForces, [false]);
+        await tester.tap(find.text('Analyze'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Deduplicate'));
+        await tester.pumpAndSettle();
+        expect(manager.taskStarts, ['Analyze', 'Deduplicate']);
+
+        final (openState, registry) = await _openState(record);
+        addTearDown(openState.dispose);
+        addTearDown(registry.dispose);
+        expect(openState.catalogLibraryId, '${service.name}-library');
+      },
+    );
+  }
 }

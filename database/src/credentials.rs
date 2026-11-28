@@ -21,6 +21,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::library_registry::registry_write_guard;
+use std::mem;
 
 const VERSION: u8 = 1;
 const KEY_LENGTH: usize = 32;
@@ -48,7 +49,7 @@ impl Secret {
     }
 
     fn take_bytes(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.0)
+        mem::take(&mut self.0)
     }
 }
 
@@ -176,7 +177,7 @@ impl CredentialStore {
     pub async fn replace(
         &self,
         reference: CredentialRef,
-        mut credential: Credential,
+        credential: &Credential,
     ) -> Result<(), CredentialStoreError> {
         let _writer = registry_write_guard().await;
         let mut key = Zeroizing::new(self.load_key_for_reference(reference)?);
@@ -187,8 +188,8 @@ impl CredentialStore {
         entries.0.insert(
             reference,
             Entry {
-                username: credential.username,
-                secret: credential.secret.take_bytes(),
+                username: credential.username.clone(),
+                secret: credential.secret.as_bytes().to_vec(),
             },
         );
         self.write_entries(key.as_mut_slice(), &entries)
@@ -262,7 +263,7 @@ impl CredentialStore {
         // Android app storage can deny hard links. persist_noclobber uses a
         // no-replace rename there, so no creator can overwrite the winning key.
         match temp.persist_noclobber(self.key_file()) {
-            Ok(_) => Ok(std::mem::take(&mut *key)),
+            Ok(_) => Ok(mem::take(&mut *key)),
             Err(error) if error.error.kind() == ErrorKind::AlreadyExists => self.load_key(),
             Err(error) => Err(CredentialStoreError::CredentialStoreIo(error.error)),
         }
@@ -359,7 +360,7 @@ mod tests {
         assert_eq!(found.username, "alice");
         assert_eq!(found.secret.as_bytes(), b"secret-one");
         store
-            .replace(reference, credential("bob", "secret-two"))
+            .replace(reference, &credential("bob", "secret-two"))
             .await
             .unwrap();
         let found = store.get(reference).await.unwrap();
@@ -391,7 +392,6 @@ mod tests {
             },
             fs: Vec::new(),
             catalog: CatalogPlacement::None,
-            background_sync: false,
         };
         LibraryRegistry::update(dir.path(), |registry| {
             registry.libraries.push(record);
@@ -493,7 +493,6 @@ mod tests {
                 },
                 fs: Vec::new(),
                 catalog: CatalogPlacement::None,
-                background_sync: false,
             });
             Ok(())
         })

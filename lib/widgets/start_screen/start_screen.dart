@@ -19,9 +19,9 @@ import '../../utils/dialogs/playlist/create_edit_playlist.dart';
 import '../../config/animation.dart';
 import '../../widgets/no_items.dart';
 import '../../widgets/context_menu_wrapper.dart';
-import '../../widgets/start_screen/constants/default_gap_size.dart';
 import '../../screens/collection/utils/is_user_generated.dart';
 import '../../screens/collection/utils/collection_item_builder.dart';
+import '../../screens/collection/utils/group_title.dart';
 import '../../screens/collection/utils/collection_data_provider.dart';
 import '../../bindings/bindings.dart';
 
@@ -34,7 +34,7 @@ import 'utils/internal_collection.dart';
 import 'providers/start_screen_layout_manager.dart';
 
 import 'start_group.dart';
-import 'start_group_implementation.dart';
+import '../../utils/dialogs/file_dialog/pick_files.dart';
 
 class StartScreen extends StatelessWidget {
   const StartScreen({super.key});
@@ -77,28 +77,52 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
     super.dispose();
   }
 
+  BoxConstraints _constraintsWithin(EdgeInsets padding) {
+    final c = widget.constraints;
+    return BoxConstraints(
+      maxWidth: c.maxWidth - padding.left - padding.right,
+      maxHeight: c.maxHeight - padding.top - padding.bottom,
+    );
+  }
+
+  StartGroup<InternalCollection> _buildGroup(
+    BuildContext context,
+    CollectionDataProvider data,
+    int index,
+    BoxConstraints constraints,
+  ) {
+    final item = data.items[index];
+    final isUserGenerated = userGenerated(data.collectionType);
+    return StartGroup<InternalCollection>(
+      key: ValueKey(item.groupTitle),
+      groupIndex: index,
+      groupTitle: collectionGroupTitle(context, item),
+      items: item.items,
+      constraints: constraints,
+      onTitleTap: () {
+        if (!isUserGenerated) {
+          showGroupListDialog(context, scrollToGroup);
+        }
+      },
+      itemBuilder: (context, item) => collectionItemBuilder(context, item),
+      direction: Axis.vertical,
+    );
+  }
+
   @override
   void scrollToGroupIndex(CollectionDataProvider data, int index) {
-    final padding = getScrollContainerPadding(context, listen: false);
+    final trueConstraints = _constraintsWithin(
+      getScrollContainerPadding(context, listen: false),
+    );
     double scrollPosition = 0.0;
 
     for (int i = 0; i < index; i++) {
-      final group = data.items[i];
-      final dimensions =
-          StartGroupImplementation.defaultDimensionCalculator(
-            widget.constraints.maxHeight - padding.top - padding.bottom,
-            defaultCellSize,
-            4,
-            group.items,
-          );
-
-      final (groupWidth, _) = StartGroupImplementation.finalSizeCalculator(
-        dimensions,
-        defaultCellSize,
-        4,
-      );
-
-      scrollPosition += groupWidth + defaultGapSize + 16;
+      scrollPosition += _buildGroup(
+        context,
+        data,
+        i,
+        trueConstraints,
+      ).widthIn(context);
     }
 
     _scrollController.scrollTo(scrollPosition);
@@ -139,16 +163,12 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
               leading: const Icon(Symbols.refresh),
               text: Text(S.of(context).refresh),
               onPressed: () async {
-                _layoutManager.resetAnimations();
-                await data.reloadData();
-                Timer(
-                  Duration(milliseconds: gridAnimationDelay),
-                  () => _layoutManager.playAnimations(),
-                );
+                await _layoutManager.replayAfter(data.reloadData());
               },
             ),
             if (!context.read<LibraryOpenStateProvider>().isReadOnlyReplica &&
-                data.collectionType == CollectionType.mix)
+                data.collectionType == CollectionType.mix &&
+                canCreateCollection(context, data.collectionType))
               MenuFlyoutItem(
                 leading: const Icon(Symbols.add),
                 text: Text(S.of(context).newMix),
@@ -170,7 +190,8 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
                 },
               ),
             if (!context.read<LibraryOpenStateProvider>().isReadOnlyReplica &&
-                data.collectionType == CollectionType.playlist)
+                data.collectionType == CollectionType.playlist &&
+                canImportM3u8Playlist(context))
               MenuFlyoutItem(
                 leading: const Icon(Symbols.download),
                 text: Text(S.of(context).importM3u8),
@@ -179,10 +200,10 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
                     label: 'playlist',
                     extensions: <String>['m3u', 'm3u8'],
                   );
-                  final FastFilePickerPath? file =
-                      await FastFilePicker.pickFile(
-                        acceptedTypeGroups: <XTypeGroup>[typeGroup],
-                      );
+                  final FastFilePickerPath? file = await pickFile(
+                    context,
+                    acceptedTypeGroups: <XTypeGroup>[typeGroup],
+                  );
 
                   if (file == null) return;
                   if (!mounted) return;
@@ -204,14 +225,11 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
   @override
   Widget build(BuildContext context) {
     final padding = getScrollContainerPadding(context);
-    final c = widget.constraints;
-    final trueConstraints = BoxConstraints(
-      maxWidth: c.maxWidth - padding.left - padding.right,
-      maxHeight: c.maxHeight - padding.top - padding.bottom,
-    );
+    final trueConstraints = _constraintsWithin(padding);
 
     final data = Provider.of<CollectionDataProvider>(context);
     final isUserGenerated = userGenerated(data.collectionType);
+    final showEmptyDetail = emptyPageShowsDetail(context, data.collectionType);
     final pageError = data.pageError;
 
     return ChangeNotifierProvider<StartScreenLayoutManager>.value(
@@ -219,9 +237,15 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
       child: FutureBuilder<List<Group<InternalCollection>>>(
         future: data.summary,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          // A failed summary keeps its error while the next one loads, so the
+          // spinner also waits for the items: those that stayed are shown.
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              !snapshot.hasData &&
+              data.items.isEmpty) {
             return const Center(child: ProgressRing());
-          } else if (snapshot.hasError) {
+          } else if (snapshot.hasError && data.items.isEmpty) {
+            // Only with nothing on screen: a reload whose summary fails keeps
+            // its items.
             return Center(child: Text(requestErrorText(S.of(context), snapshot.error!)));
           } else {
             return ContextMenuWrapper(
@@ -238,7 +262,11 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
                     itemCount: data.items.length,
                     scrollDirection: Axis.horizontal,
                     scrollController: smoothScrollController,
-                    loadingBuilder: (context) => const InfiniteListLoading(),
+                    // Nothing is drawn at the end while the next page loads.
+                    loadingBuilder: (context) => data.items.isEmpty
+                        ? const InfiniteListLoading()
+                        : const SizedBox.shrink(),
+                    cacheExtent: lazyLoadCacheExtent(context, Axis.horizontal),
                     centerLoading: true,
                     centerEmpty: true,
                     isLoading: data.isLoading,
@@ -256,27 +284,18 @@ class StartScreenImplementationState extends State<StartScreenImplementation>
                               hasRecommendation: false,
                               reloadData: data.reloadData,
                               userGenerated: isUserGenerated,
+                              showDetail: showEmptyDetail,
                             )
                           : Container(),
                     ),
                     onFetchData: _fetchData,
                     hasReachedMax: data.isLastPage,
                     itemBuilder: (context, index) {
-                      final item = data.items[index];
-                      return StartGroup<InternalCollection>(
-                        key: ValueKey(item.groupTitle),
-                        groupIndex: index,
-                        groupTitle: item.groupTitle,
-                        items: item.items,
-                        constraints: trueConstraints,
-                        onTitleTap: () {
-                          if (!isUserGenerated) {
-                            showGroupListDialog(context, scrollToGroup);
-                          }
-                        },
-                        itemBuilder: (context, item) =>
-                            collectionItemBuilder(context, item),
-                        direction: Axis.vertical,
+                      return _buildGroup(
+                        context,
+                        data,
+                        index,
+                        trueConstraints,
                       );
                     },
                   );

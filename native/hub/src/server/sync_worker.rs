@@ -8,15 +8,19 @@ use super::sync::downloads::{
 use super::sync::{library_base, library_notification};
 use super::sync_auth::{Authorization, Challenge, TOKEN_TTL, Token, message};
 use crate::access_policy::{Action, ConnectionLevel, SyncLevel};
-use crate::messages::{LibrarySyncStatusUpdated, ShareSyncFailure};
+use crate::messages::{LibrarySyncStatusUpdated, PeerMetadataSyncStatusUpdated, ShareSyncFailure};
+use crate::request_error::ExpectedRequestError;
+use crate::service::playback_source_without_binding;
 #[cfg(test)]
 use crate::utils::GlobalParams;
-use crate::utils::subsonic_binding_for_playback;
+use crate::utils::{held_service_binding, load_registry, service_binding_for_library};
 use crate::{library_pool::LibraryHandle, node::NodeContext};
+use anyhow::Error;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use database::actions::file::{ManagedAudioVerifier, file_ids_by_uuid, materialized_path};
 use database::actions::library::clean_local_orphans;
+use database::actions::logging::{LogLevel, insert_log};
 use database::credentials::CredentialStore;
 use database::library_registry::{
     CatalogPlacement, FsAdapter, LibraryAccess, LibraryConnectionAccess, LibraryRecord,
@@ -27,23 +31,37 @@ use database::sync::model::RuneModel;
 use database::sync::share::{ShareCapabilities, SharePullError, SharePushError};
 use database::sync::{LibrarySyncStore, replica::PendingShareChange};
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
+use discovery::client;
 use discovery::endpoint::{DeviceAddress, DeviceScheme, device_url};
 use discovery::server::UserStatus;
+use discovery::ssl;
 use fsio::{OpenDalConfig, OpenDalObjectStore};
+use futures::future;
 use futures::future::BoxFuture;
 use futures::future::{AbortHandle, Abortable, Aborted};
+use http_request::sync as http_request_sync;
 use http_request::sync::PageCursor;
+use playback::player;
 use playback::player::{
     LibraryPlaybackSource, LibraryTrackKey, PlaybackSourceResolver, RemoteAudioError,
-    RemoteAudioSource, SubsonicItem,
+    RemoteAudioSource, ServiceItem, ServiceTarget, validate_audio_response,
 };
-use rand::rngs::OsRng;
+use reqwest::Client;
+use reqwest::StatusCode as ReqwestStatusCode;
+use reqwest::header;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
+use rsa::rand_core::OsRng;
 use rsa::{Pss, RsaPrivateKey, pkcs8::DecodePrivateKey};
+use rustls::ClientConfig;
+use rustls::Error as RustlsError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types;
+use serde::de;
 use sha2::{Digest, Sha256};
+use std::future as std_future;
 use std::path::PathBuf;
+use std::result;
 use std::time as std_time;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -56,12 +74,17 @@ use std::{
     time::Duration,
 };
 use sync::SyncPeer;
+use sync::protocol;
 use sync::protocol::SyncError;
 use sync::share::{ObjectStore, StoreError};
+use tokio::sync as tokio_sync;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task;
 use tokio::time as tokio_time;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio::{sync::Mutex, task::JoinSet};
+use tokio_util::sync as tokio_util_sync;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -107,7 +130,7 @@ trait ShareStoreFactory: Send + Sync {
         record: &'a LibraryRecord,
         prefix: &'a str,
         credentials: &'a CredentialStore,
-    ) -> futures::future::BoxFuture<'a, Result<ShareStoreSession, ShareSyncFailure>>;
+    ) -> future::BoxFuture<'a, Result<ShareStoreSession, ShareSyncFailure>>;
 }
 
 struct OpenDalShareStoreFactory;
@@ -118,7 +141,7 @@ impl ShareStoreFactory for OpenDalShareStoreFactory {
         record: &'a LibraryRecord,
         prefix: &'a str,
         credentials: &'a CredentialStore,
-    ) -> futures::future::BoxFuture<'a, Result<ShareStoreSession, ShareSyncFailure>> {
+    ) -> future::BoxFuture<'a, Result<ShareStoreSession, ShareSyncFailure>> {
         Box::pin(async move {
             let config = match record.fs.as_slice() {
                 [
@@ -356,7 +379,7 @@ pub(super) struct PeerEndpoint {
 }
 
 pub(crate) async fn trusted_fingerprint(
-    validator: &discovery::client::CertValidator,
+    validator: &client::CertValidator,
     host: &str,
     port: u16,
 ) -> Result<String> {
@@ -430,8 +453,8 @@ struct PeerSession {
     library: Option<LibraryHandle>,
     client: Option<(String, reqwest::Client)>,
     identity: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>,
-    artwork_cursor: http_request::sync::PageCursor,
-    last_used: std::time::Instant,
+    artwork_cursor: http_request_sync::PageCursor,
+    last_used: std_time::Instant,
     advertised_level: Option<SyncLevel>,
     push_forbidden: bool,
     direction: SessionDirection,
@@ -502,6 +525,207 @@ pub async fn run(
     );
 }
 
+/// A request to sync one share library now, with where its answer goes. The outer error is a
+/// request that could not be run at all; the inner one is the pass failing.
+type ShareSyncRequest = (Uuid, oneshot::Sender<Result<Result<(), ShareSyncFailure>>>);
+
+/// Requests for a manual share sync. They are queued on the node and not on the worker, so a
+/// request made while the worker restarts is run by the next worker.
+pub struct ShareSyncRequests {
+    sender: mpsc::UnboundedSender<ShareSyncRequest>,
+    receiver: Arc<Mutex<mpsc::UnboundedReceiver<ShareSyncRequest>>>,
+}
+
+impl Default for ShareSyncRequests {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        Self {
+            sender,
+            receiver: Arc::new(Mutex::new(receiver)),
+        }
+    }
+}
+
+impl ShareSyncRequests {
+    /// Sync a library with its shared folder and wait for the pass to end, or for `shutdown`:
+    /// a request still queued when the node stops is never taken by a worker.
+    pub async fn sync(
+        &self,
+        library_id: Uuid,
+        shutdown: &CancellationToken,
+    ) -> Result<Result<(), ShareSyncFailure>> {
+        let (reply, answer) = oneshot::channel();
+        self.sender
+            .send((library_id, reply))
+            .map_err(|_| anyhow::anyhow!("The share sync request queue is closed"))?;
+        tokio::select! {
+            answer = answer => {
+                answer.context("The sync worker stopped before the share sync ended")?
+            }
+            _ = shutdown.cancelled() => {
+                Err(anyhow::anyhow!("The node stopped before the share sync ended"))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ShareWorkerState {
+    sessions: HashMap<Uuid, ShareStoreSession>,
+    retry: HashMap<Uuid, (Duration, Instant)>,
+    schedules: HashMap<Uuid, ShareSchedule>,
+}
+
+impl ShareWorkerState {
+    fn forget(&mut self, id: Uuid) {
+        self.sessions.remove(&id);
+        self.retry.remove(&id);
+        self.schedules.remove(&id);
+    }
+
+    fn retain(&mut self, ids: &[Uuid]) {
+        self.sessions.retain(|id, _| ids.contains(id));
+        self.retry.retain(|id, _| ids.contains(id));
+        self.schedules.retain(|id, _| ids.contains(id));
+    }
+
+    fn in_backoff(&self, id: Uuid) -> bool {
+        self.retry
+            .get(&id)
+            .is_some_and(|(_, due)| *due > Instant::now())
+    }
+
+    fn record_failure(&mut self, id: Uuid) {
+        let previous = self.retry.get(&id).map(|(delay, _)| *delay);
+        let (wait, next_delay) = next_share_backoff(previous);
+        self.retry.insert(id, (next_delay, Instant::now() + wait));
+    }
+}
+
+/// One pass over one library. `None` means it is not a library stored in a shared folder on
+/// this node; otherwise whether the pass pulled or pushed anything.
+///
+/// With `force`, the pass pulls and pushes whatever the schedule says. The caller decides
+/// whether a backoff holds the pass back.
+async fn share_library_pass(
+    global: &Arc<NodeContext>,
+    id: Uuid,
+    state: &mut ShareWorkerState,
+    factory: &dyn ShareStoreFactory,
+    timers: &ShareWorkerTimers,
+    notify: &Arc<dyn Fn() + Send + Sync>,
+    force: bool,
+) -> Result<Option<bool>, ShareSyncFailure> {
+    // Asked of the registry before acquiring, so that this worker never opens a library that
+    // is not stored in a shared folder.
+    let in_share = LibraryRegistry::load(Path::new(global.config_path.as_str()))
+        .map_err(|_| ShareSyncFailure::StoreUnavailable)?
+        .catalog(id)
+        .is_ok_and(|record| matches!(record.catalog, CatalogPlacement::InShare(_)));
+    if !in_share {
+        state.forget(id);
+        return Ok(None);
+    }
+    let Some(library) = global
+        .library_pool
+        .acquire_served_background(id)
+        .await
+        .map_err(|_| ShareSyncFailure::StoreUnavailable)?
+    else {
+        state.forget(id);
+        return Ok(None);
+    };
+    let cache_path = PathBuf::from(global.config_path.as_str())
+        .join("share-cache")
+        .join(id.to_string());
+    let prefix = library
+        .library_sync
+        .share_prefix(cache_path.clone())
+        .await
+        .map_err(|_| ShareSyncFailure::ProbeFailed)?;
+    if let Entry::Vacant(entry) = state.sessions.entry(id) {
+        let session = factory
+            .open(&library.descriptor, &prefix, &global.credentials)
+            .await?;
+        entry.insert(session);
+    }
+    let session = state
+        .sessions
+        .get(&id)
+        .cloned()
+        .ok_or(ShareSyncFailure::ProbeFailed)?;
+    let pending = library
+        .library_sync
+        .share_pending_changes(cache_path.clone())
+        .await
+        .map_err(|_| ShareSyncFailure::StoreUnavailable)?;
+    let schedule = state.schedules.entry(id).or_default();
+    let now = Instant::now();
+    if let Some(pending) = pending {
+        if schedule.observed_head != Some(pending.journal_head) {
+            schedule.observed_head = Some(pending.journal_head);
+            schedule.last_change = Some(now);
+        }
+        schedule.pending_change = Some(pending.change);
+    }
+    let foreground = global
+        .current_ui()
+        .await
+        .ok()
+        .and_then(|params| params.library_id)
+        == Some(id);
+    let poll_interval = if foreground {
+        timers.foreground_pull
+    } else {
+        timers.background_pull
+    };
+    let pull_due = force
+        || schedule
+            .last_pull
+            .is_none_or(|last| last.elapsed() >= poll_interval);
+    let push_due = force
+        || schedule.last_pull.is_none()
+        || schedule.last_push.elapsed() >= timers.idle_push
+        || pending.is_some_and(|_| match schedule.pending_change {
+            Some(PendingShareChange::StatisticsOnly) => {
+                schedule.last_push.elapsed() >= timers.statistics_push
+            }
+            Some(PendingShareChange::Content) => schedule
+                .last_change
+                .is_some_and(|last| last.elapsed() >= timers.push_debounce),
+            None => false,
+        });
+    if !pull_due && !push_due {
+        return Ok(Some(false));
+    }
+    let pass_notify = pass_notification(global, &library, notify).await;
+    let pulled = share_sync_pass(
+        &library.library_sync,
+        library.library_id,
+        cache_path,
+        &session,
+        if push_due {
+            SharePass::PullAndPush
+        } else {
+            SharePass::PullOnly
+        },
+        || pass_notify(),
+    )
+    .await?;
+    schedule.last_pull = Some(now);
+    if push_due {
+        schedule.last_push = now;
+    }
+    Ok(Some(pulled || push_due))
+}
+
+fn report_share_sync_success(global: &NodeContext, id: Uuid) {
+    global.gui_broadcaster.broadcast(&LibrarySyncStatusUpdated {
+        library_id: id.to_string(),
+        share_failure: None,
+    });
+}
+
 async fn run_share_worker(
     global: Weak<NodeContext>,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -509,151 +733,97 @@ async fn run_share_worker(
     factory: Arc<dyn ShareStoreFactory>,
     timers: ShareWorkerTimers,
 ) {
-    let mut sessions = HashMap::<Uuid, ShareStoreSession>::new();
-    let mut retry = HashMap::<Uuid, (Duration, Instant)>::new();
-    let mut schedules = HashMap::<Uuid, ShareSchedule>::new();
-    let mut interval = tokio::time::interval(timers.tick);
+    let Some(requests) = global
+        .upgrade()
+        .map(|global| global.share_sync_requests.receiver.clone())
+    else {
+        return;
+    };
+    // Held for as long as this worker runs: a restarted worker takes the queue over only when
+    // this one has ended.
+    let mut requests = tokio::select! {
+        _ = cancel.cancelled() => return,
+        requests = requests.lock_owned() => requests,
+    };
+    let mut state = ShareWorkerState::default();
+    let mut interval = tokio_time::interval(timers.tick);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        tokio::select! {
+        // Manual and scheduled passes are both run from this loop, one at a time, so they
+        // never work on the same library at once.
+        let request = tokio::select! {
+            // A stop wins over a request that is ready at the same moment, so the worker
+            // never starts opening a library for a pass it is about to abandon. A request
+            // comes before the tick: when passes take longer than a tick, a tick is always
+            // ready, and a request behind it would never be taken.
+            biased;
             _ = cancel.cancelled() => {
-                flush_share_worker(&global, &sessions, &notify).await;
+                flush_share_worker(&global, &state.sessions, &notify).await;
                 return;
             },
-            _ = interval.tick() => (),
-        }
+            Some(request) = requests.recv() => Some(request),
+            _ = interval.tick() => None,
+        };
         let Some(global) = global.upgrade() else {
             return;
         };
-        let ids = match global.library_pool.served_library_ids().await {
+        if let Some((id, reply)) = request {
+            let operation =
+                share_library_pass(&global, id, &mut state, &*factory, &timers, &notify, true);
+            let Some(result) = select_share_cancellation(cancel.clone(), operation).await else {
+                return;
+            };
+            let answer = match result {
+                Ok(Some(did_work)) => {
+                    state.retry.remove(&id);
+                    if did_work {
+                        report_share_sync_success(&global, id);
+                    }
+                    Ok(Ok(()))
+                }
+                Ok(None) => Err(ExpectedRequestError::invalid_input(
+                    "the library is not stored in a shared folder",
+                )
+                .into()),
+                // The answer is the report, so the failure is not broadcast as well: the UI
+                // would show it twice.
+                Err(failure) => {
+                    state.record_failure(id);
+                    Ok(Err(failure))
+                }
+            };
+            // The requester may have stopped waiting.
+            let _ = reply.send(answer);
+            continue;
+        }
+        let served = match global.library_pool.served_library_ids().await {
             Ok(ids) => ids,
             Err(error) => {
                 log::warn!("Could not discover share libraries: {error:#}");
                 continue;
             }
         };
-        sessions.retain(|id, _| ids.contains(id));
-        retry.retain(|id, _| ids.contains(id));
-        schedules.retain(|id, _| ids.contains(id));
-        for id in ids {
-            if retry.get(&id).is_some_and(|(_, due)| *due > Instant::now()) {
+        // State is kept for every served library, not only the scheduled ones, so that
+        // switching automatic sync off does not drop open store sessions.
+        state.retain(&served);
+        for id in scheduled_share_libraries(&global, served).await {
+            if state.in_backoff(id) {
                 continue;
             }
-            let operation = async {
-                let Some(library) = global
-                    .library_pool
-                    .acquire_served(id)
-                    .await
-                    .map_err(|_| ShareSyncFailure::StoreUnavailable)?
-                else {
-                    sessions.remove(&id);
-                    retry.remove(&id);
-                    schedules.remove(&id);
-                    return Ok::<_, ShareSyncFailure>(false);
-                };
-                if !matches!(library.descriptor.catalog, CatalogPlacement::InShare(_)) {
-                    sessions.remove(&id);
-                    retry.remove(&id);
-                    schedules.remove(&id);
-                    return Ok(false);
-                }
-                let cache_path = PathBuf::from(global.config_path.as_str())
-                    .join("share-cache")
-                    .join(id.to_string());
-                let prefix = library
-                    .library_sync
-                    .share_prefix(cache_path.clone())
-                    .await
-                    .map_err(|_| ShareSyncFailure::ProbeFailed)?;
-                if let Entry::Vacant(entry) = sessions.entry(id) {
-                    let session = factory
-                        .open(&library.descriptor, &prefix, &global.credentials)
-                        .await?;
-                    entry.insert(session);
-                }
-                let session = sessions
-                    .get(&id)
-                    .cloned()
-                    .ok_or(ShareSyncFailure::ProbeFailed)?;
-                let pending = library
-                    .library_sync
-                    .share_pending_changes(cache_path.clone())
-                    .await
-                    .map_err(|_| ShareSyncFailure::StoreUnavailable)?;
-                let schedule = schedules.entry(id).or_default();
-                let now = Instant::now();
-                if let Some(pending) = pending {
-                    if schedule.observed_head != Some(pending.journal_head) {
-                        schedule.observed_head = Some(pending.journal_head);
-                        schedule.last_change = Some(now);
-                    }
-                    schedule.pending_change = Some(pending.change);
-                }
-                let foreground = global
-                    .current_ui()
-                    .await
-                    .ok()
-                    .and_then(|params| params.library_id)
-                    == Some(id);
-                let poll_interval = if foreground {
-                    timers.foreground_pull
-                } else {
-                    timers.background_pull
-                };
-                let pull_due = schedule
-                    .last_pull
-                    .is_none_or(|last| last.elapsed() >= poll_interval);
-                let push_due = schedule.last_pull.is_none()
-                    || schedule.last_push.elapsed() >= timers.idle_push
-                    || pending.is_some_and(|_| match schedule.pending_change {
-                        Some(PendingShareChange::StatisticsOnly) => {
-                            schedule.last_push.elapsed() >= timers.statistics_push
-                        }
-                        Some(PendingShareChange::Content) => schedule
-                            .last_change
-                            .is_some_and(|last| last.elapsed() >= timers.push_debounce),
-                        None => false,
-                    });
-                if !pull_due && !push_due {
-                    return Ok(false);
-                }
-                let pass_notify = pass_notification(&global, &library, &notify).await;
-                let pulled = share_sync_pass(
-                    &library.library_sync,
-                    library.library_id,
-                    cache_path,
-                    &session,
-                    if push_due {
-                        SharePass::PullAndPush
-                    } else {
-                        SharePass::PullOnly
-                    },
-                    || pass_notify(),
-                )
-                .await?;
-                schedule.last_pull = Some(now);
-                if push_due {
-                    schedule.last_push = now;
-                }
-                Ok(pulled || push_due)
-            };
+            let operation =
+                share_library_pass(&global, id, &mut state, &*factory, &timers, &notify, false);
             let Some(result) = select_share_cancellation(cancel.clone(), operation).await else {
                 return;
             };
             match result {
                 Ok(did_work) => {
-                    retry.remove(&id);
-                    if did_work {
-                        global.gui_broadcaster.broadcast(&LibrarySyncStatusUpdated {
-                            library_id: id.to_string(),
-                            share_failure: None,
-                        });
+                    state.retry.remove(&id);
+                    if did_work == Some(true) {
+                        report_share_sync_success(&global, id);
                     }
                 }
                 Err(failure) => {
-                    let previous = retry.get(&id).map(|(delay, _)| *delay);
-                    let (wait, next_delay) = next_share_backoff(previous);
-                    retry.insert(id, (next_delay, Instant::now() + wait));
+                    state.record_failure(id);
                     global.gui_broadcaster.broadcast(&LibrarySyncStatusUpdated {
                         library_id: id.to_string(),
                         share_failure: Some(failure),
@@ -661,6 +831,16 @@ async fn run_share_worker(
                 }
             }
         }
+    }
+}
+
+/// The libraries a scheduled share pass works on: every served one while automatic share sync
+/// is on, and only the ones open in the UI while it is off.
+async fn scheduled_share_libraries(global: &NodeContext, served: Vec<Uuid>) -> Vec<Uuid> {
+    if global.sync_settings.read().await.auto_share_sync {
+        served
+    } else {
+        global.library_pool.ui_library_ids().await
     }
 }
 
@@ -672,14 +852,16 @@ async fn flush_share_worker(
     let Some(global) = global.upgrade() else {
         return;
     };
-    let Ok(ids) = global.library_pool.served_library_ids().await else {
+    let Ok(served) = global.library_pool.served_library_ids().await else {
         return;
     };
-    for id in ids {
+    // The last publication is a scheduled pass like any other: a library that was only synced
+    // on request keeps its store session, and must not be published without one.
+    for id in scheduled_share_libraries(&global, served).await {
         let Some(session) = sessions.get(&id) else {
             continue;
         };
-        let Ok(Some(library)) = global.library_pool.acquire_served(id).await else {
+        let Ok(Some(library)) = global.library_pool.acquire_served_background(id).await else {
             continue;
         };
         if !matches!(library.descriptor.catalog, CatalogPlacement::InShare(_)) {
@@ -733,41 +915,48 @@ fn share_push_failure(error: SharePushError) -> ShareSyncFailure {
 #[path = "sync_worker_tests.rs"]
 pub(super) mod share_worker_tests;
 
-async fn eligible_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
+async fn served_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
     match global.library_pool.served_library_ids().await {
         Ok(ids) => Some(ids),
         Err(error) => {
-            log::warn!("Could not load background libraries: {error:#}");
+            log::warn!("Could not load the served libraries: {error:#}");
             None
         }
     }
 }
 
-async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util::sync::CancellationToken) {
+/// The libraries this node syncs with paired devices on its own: every served library, or
+/// only the ones open in the UI while automatic device sync is off.
+async fn device_sync_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
+    if global.sync_settings.read().await.auto_device_sync {
+        served_libraries(global).await
+    } else {
+        Some(global.library_pool.ui_library_ids().await)
+    }
+}
+
+async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::CancellationToken) {
     let mut maintenance = HashMap::<Uuid, Maintenance>::new();
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let mut interval = tokio_time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => () }
         let Some(global) = global.upgrade() else {
             return;
         };
-        let Some(ids) = eligible_libraries(&global).await else {
+        let Some(ids) = served_libraries(&global).await else {
             continue;
         };
+        // Kept for every served library, so that a library closing does not reset its pass.
         maintenance.retain(|id, _| ids.contains(id));
         for id in ids {
+            // Maintenance alone is no reason to open a library, or to keep one open.
             let library = tokio::select! {
                 _ = cancel.cancelled() => return,
-                library = global.library_pool.acquire_served_background(id) => library,
+                library = global.library_pool.acquire_open_background(id) => library,
             };
-            let library = match library {
-                Ok(Some(library)) => library,
-                Ok(None) => continue,
-                Err(error) => {
-                    log::warn!("Could not acquire library for maintenance: {error:#}");
-                    continue;
-                }
+            let Some(library) = library else {
+                continue;
             };
             let state = maintenance.entry(id).or_default();
             for _ in 0..32 {
@@ -783,7 +972,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util::sync::
                     log::warn!("Local metadata cleanup failed: {error:#}");
                     break;
                 }
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         }
     }
@@ -810,23 +999,25 @@ async fn pass_notification(
 async fn verify_managed_audio(
     global: Weak<NodeContext>,
     notify: Arc<dyn Fn() + Send + Sync>,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: tokio_util_sync::CancellationToken,
 ) {
     let mut verifiers = HashMap::<Uuid, ManagedAudioVerifier>::new();
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio_time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => {} }
         let Some(global) = global.upgrade() else {
             return;
         };
-        let Some(ids) = eligible_libraries(&global).await else {
+        let Some(ids) = served_libraries(&global).await else {
             continue;
         };
+        // Kept for every served library, so that a library closing does not reset its pass.
         verifiers.retain(|id, _| ids.contains(id));
         for id in ids {
             let result = async {
-                let Some(library) = global.library_pool.acquire_served_background(id).await? else {
+                // Verification alone is no reason to open a library, or to keep one open.
+                let Some(library) = global.library_pool.acquire_open_background(id).await else {
                     return Ok(());
                 };
                 let step = verifiers
@@ -857,17 +1048,27 @@ async fn verify_managed_audio(
 
 async fn join_workers<M, A>(metadata: M, audio: A)
 where
-    M: std::future::Future<Output = ()>,
-    A: std::future::Future<Output = ()>,
+    M: std_future::Future<Output = ()>,
+    A: std_future::Future<Output = ()>,
 {
     tokio::join!(metadata, audio);
+}
+
+fn publish_peer_metadata_status(global: &NodeContext, key: &PeerLibraryKey, retrying: bool) {
+    global
+        .gui_broadcaster
+        .broadcast(&PeerMetadataSyncStatusUpdated {
+            library_id: key.1.to_string(),
+            owner_fingerprint: key.0.clone(),
+            retrying,
+        });
 }
 
 async fn run_loop(
     global: Weak<NodeContext>,
     notify: Arc<dyn Fn() + Send + Sync>,
     credentials: LocalCredentials,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: tokio_util_sync::CancellationToken,
     metadata: bool,
     locks: ReplicaLocks,
 ) {
@@ -875,13 +1076,23 @@ async fn run_loop(
         PeerLibraryKey,
         Arc<Mutex<DownloadProgress>>,
     >::new()));
+    let retrying = Arc::new(StdMutex::new(HashSet::<PeerLibraryKey>::new()));
     let discover = || async {
         let Some(global) = global.upgrade() else {
             return Some(Vec::new());
         };
-        let ids = eligible_libraries(&global).await?;
+        let ids = device_sync_libraries(&global).await?;
         let peers = peer_endpoints(&global, &credentials.fingerprint).await;
-        if !metadata {
+        if metadata {
+            let owners: HashSet<_> = peers.iter().map(|hosts| &hosts[0].fingerprint).collect();
+            retrying.lock().unwrap().retain(|key| {
+                let eligible = owners.contains(&key.0) && ids.contains(&key.1);
+                if !eligible {
+                    publish_peer_metadata_status(&global, key, false);
+                }
+                eligible
+            });
+        } else {
             let fingerprints: HashSet<_> =
                 peers.iter().map(|hosts| &hosts[0].fingerprint).collect();
             downloads.lock().await.retain(|(fingerprint, id), _| {
@@ -901,6 +1112,7 @@ async fn run_loop(
         let cancel = cancel.clone();
         let locks = locks.clone();
         let downloads = downloads.clone();
+        let retrying = retrying.clone();
         async move {
             let key = (hosts[0].fingerprint.clone(), id);
             let Some(global) = global.upgrade() else {
@@ -934,7 +1146,17 @@ async fn run_loop(
                     .clone()
             };
             let mut download_progress = progress.lock().await;
+            let replica_metadata = metadata
+                && matches!(
+                    &library.descriptor.protocol,
+                    ProtocolAdapter::RuneForward {
+                        owner_fingerprint,
+                        mode: RuneForwardMode::Replica { .. },
+                    } if owner_fingerprint == &key.0
+                );
+            let mut failed = false;
             for endpoint in hosts {
+                let mut revoked = false;
                 let result = tokio::select! {
                     _ = cancel.cancelled() => return (key, Duration::from_secs(30), false),
                     _ = library_cancel.cancelled() => {
@@ -944,7 +1166,10 @@ async fn run_loop(
                         }
                         return (key, Duration::from_secs(30), false);
                     },
-                    _ = wait_for_revocation(Arc::downgrade(&global), &endpoint.fingerprint, &endpoint.trusted_host) => Err(anyhow::anyhow!("peer permission revoked")),
+                    _ = wait_for_revocation(Arc::downgrade(&global), &endpoint.fingerprint, &endpoint.trusted_host) => {
+                        revoked = true;
+                        Err(anyhow::anyhow!("peer permission revoked"))
+                    },
                     result = async {
                         let options = PassOptions {
                             credentials: &credentials,
@@ -955,7 +1180,7 @@ async fn run_loop(
                         };
                         let operation = sync_one(&global, &library, &notify, &endpoint, options);
                         if metadata {
-                            tokio::time::timeout(Duration::from_secs(60), operation).await.map_err(|_| anyhow::anyhow!("peer operation timed out"))?
+                            tokio_time::timeout(Duration::from_secs(60), operation).await.map_err(|_| anyhow::anyhow!("peer operation timed out"))?
                         } else {
                             operation.await
                         }
@@ -966,16 +1191,47 @@ async fn run_loop(
                         if !metadata && complete == PeerPass::Complete {
                             downloads.lock().await.remove(&key);
                         }
+                        if replica_metadata && complete == PeerPass::Complete {
+                            let mut retrying = retrying.lock().unwrap();
+                            if retrying.remove(&key) {
+                                publish_peer_metadata_status(&global, &key, false);
+                            }
+                        }
                         return (key, complete.retry_delay(), false);
                     }
-                    Err(error) => log::warn!(
-                        "Background {} with paired device failed: {error:#}",
-                        if metadata {
-                            "metadata synchronization"
-                        } else {
-                            "audio download"
-                        }
-                    ),
+                    Err(error) => {
+                        failed |= !revoked;
+                        log::warn!(
+                            "Background {} with paired device failed: {error:#}",
+                            if metadata {
+                                "metadata synchronization"
+                            } else {
+                                "audio download"
+                            }
+                        );
+                    }
+                }
+            }
+            if replica_metadata && failed {
+                let first_failure = {
+                    let mut retrying = retrying.lock().unwrap();
+                    let inserted = retrying.insert(key.clone());
+                    if inserted {
+                        publish_peer_metadata_status(&global, &key, true);
+                    }
+                    inserted
+                };
+                if first_failure
+                    && let Err(error) = insert_log(
+                        &*library.main_db,
+                        LogLevel::Warning,
+                        "Peer library synchronization".to_owned(),
+                        "Metadata synchronization with the paired device failed. Rune will retry."
+                            .to_owned(),
+                    )
+                    .await
+                {
+                    log::warn!("Could not log the paired library metadata retry: {error:#}");
                 }
             }
             (key, Duration::from_secs(30), true)
@@ -992,7 +1248,7 @@ async fn run_loop(
                 let Some(global) = global.upgrade() else {
                     return;
                 };
-                let Some(ids) = eligible_libraries(&global).await else {
+                let Some(ids) = device_sync_libraries(&global).await else {
                     return;
                 };
                 locks.lock().await.retain(|(_, id), entry| {
@@ -1006,6 +1262,11 @@ async fn run_loop(
         },
     )
     .await;
+    if let Some(global) = global.upgrade() {
+        for key in retrying.lock().unwrap().drain() {
+            publish_peer_metadata_status(&global, &key, false);
+        }
+    }
 }
 
 type PeerWorkResult<Q> = (Q, Duration, bool);
@@ -1016,7 +1277,7 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
     work: W,
     key: K,
     limit: usize,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: tokio_util_sync::CancellationToken,
     cleanup: C,
 ) where
     D: Fn() -> DF,
@@ -1033,7 +1294,7 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
     let mut running = HashMap::<Q, AbortHandle>::new();
     // Discovery and cleanup may await locks held by an in-flight peer pass.
     let mut tasks: JoinSet<PeerTaskResult<Q>> = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio_time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_due = None;
     loop {
@@ -1043,7 +1304,7 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
                 return;
             },
             _ = tick.tick() => {},
-            _ = async { match next_due { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {},
+            _ = async { match next_due { Some(deadline) => tokio_time::sleep_until(deadline).await, None => std_future::pending().await } } => {},
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 let (key, result) = match result {
                     Ok(result) => result,
@@ -1237,7 +1498,7 @@ struct PassOptions<'a> {
     credentials: &'a LocalCredentials,
     metadata: bool,
     locks: &'a ReplicaLocks,
-    cancel: &'a tokio_util::sync::CancellationToken,
+    cancel: &'a tokio_util_sync::CancellationToken,
     download_progress: &'a mut DownloadProgress,
 }
 
@@ -1352,7 +1613,9 @@ async fn sync_one(
         unreachable!()
     } else {
         let local = library.library_sync.identity().await?;
-        let playback_queue = global.session_queue_for_library(library.library_id).await?;
+        let playback_queue = global
+            .own_player_queue_for_library(library.library_id)
+            .await?;
         for attempt in 0..2 {
             let (base, client) = authenticated_client(
                 global,
@@ -1364,7 +1627,7 @@ async fn sync_one(
             )
             .await?;
             let base = library_base(&base, local.namespace);
-            let peer = http_request::sync::MetadataPeer::<RuneModel>::new(&base, client);
+            let peer = http_request_sync::MetadataPeer::<RuneModel>::new(&base, client);
             let result = async {
                 let remote = peer.identity().await?;
                 ensure!(
@@ -1377,6 +1640,7 @@ async fn sync_one(
                     library.fsio.clone(),
                     library.media_root.clone().into(),
                     DownloadAudioContext {
+                        rules: &library.download_rules,
                         node_id: global.node_id.parse()?,
                         remote: &peer,
                         notify: notify.clone(),
@@ -1413,11 +1677,11 @@ async fn sync_one(
 fn metadata_unauthorized(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
-            .downcast_ref::<sync::protocol::SyncError>()
+            .downcast_ref::<protocol::SyncError>()
             .is_some_and(|error| matches!(error, SyncError::Unauthorized))
             || cause
                 .downcast_ref::<reqwest::Error>()
-                .is_some_and(|error| error.status() == Some(reqwest::StatusCode::UNAUTHORIZED))
+                .is_some_and(|error| error.status() == Some(ReqwestStatusCode::UNAUTHORIZED))
     })
 }
 
@@ -1426,7 +1690,7 @@ struct MetadataTarget<'a> {
     fingerprint: &'a str,
     may_receive: bool,
     may_send: bool,
-    cancel: &'a tokio_util::sync::CancellationToken,
+    cancel: &'a tokio_util_sync::CancellationToken,
 }
 
 async fn metadata_pass(
@@ -1544,7 +1808,7 @@ async fn metadata_pass(
     }
 
     let base = library_base(base, local.namespace);
-    let peer = http_request::sync::MetadataPeer::<RuneModel>::new(&base, client.clone());
+    let peer = http_request_sync::MetadataPeer::<RuneModel>::new(&base, client.clone());
     let remote = peer.identity().await?;
     ensure!(
         local.namespace == remote.namespace,
@@ -1644,7 +1908,7 @@ pub(super) async fn authenticated_client(
     );
     let tls = tls_config(validator, fingerprint);
     let base = peer_base(host, peer_port)?;
-    let client = reqwest::Client::builder()
+    let client = Client::builder()
         .use_preconfigured_tls(tls)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
@@ -1660,12 +1924,9 @@ pub(super) async fn authenticated_client(
     )
     .await?;
     let mut headers = HeaderMap::new();
-    headers.insert(
-        reqwest::header::AUTHORIZATION,
-        format!("Bearer {token}").parse()?,
-    );
+    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
     let validator = global.cert_validator.read().await.clone();
-    let client = reqwest::Client::builder()
+    let client = Client::builder()
         .use_preconfigured_tls(tls_config(validator, fingerprint))
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(10))
@@ -1692,7 +1953,7 @@ where
     let (base, client) =
         authenticated_client(global, own, private_key, fingerprint, host, peer_port).await?;
     let response = request(&base, &client).send().await?;
-    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+    if response.status() != ReqwestStatusCode::UNAUTHORIZED {
         return Ok(response);
     }
 
@@ -1741,7 +2002,7 @@ pub(crate) fn invalidate_sync_token(
 
 /// The base URL of a peer's HTTPS server, bracketing IPv6 hosts.
 pub(crate) fn peer_base(host: &str, port: u16) -> Result<String> {
-    let url = device_url(host, port, DeviceScheme::Https, "/").map_err(anyhow::Error::msg)?;
+    let url = device_url(host, port, DeviceScheme::Https, "/").map_err(Error::msg)?;
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
@@ -1800,7 +2061,7 @@ fn is_too_many_requests(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|error| error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
+            .is_some_and(|error| error.status() == Some(ReqwestStatusCode::TOO_MANY_REQUESTS))
     })
 }
 
@@ -1809,7 +2070,7 @@ fn is_authentication_denied(error: &anyhow::Error) -> bool {
         cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
             matches!(
                 error.status(),
-                Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+                Some(ReqwestStatusCode::UNAUTHORIZED | ReqwestStatusCode::FORBIDDEN)
             )
         })
     })
@@ -1829,8 +2090,12 @@ pub(super) struct RenewableAudio {
     pub url: String,
     pub access_url: String,
     pub size: u64,
-    pub client: Arc<tokio::sync::Mutex<AudioCredentials>>,
-    pub cancel: tokio_util::sync::CancellationToken,
+    pub client: Arc<tokio_sync::Mutex<AudioCredentials>>,
+    pub cancel: tokio_util_sync::CancellationToken,
+    /// The playback failure slot of the track this audio serves: an error boxed into the
+    /// transport's io errors loses its typed cause, so validation failures reach the player
+    /// through this channel instead.
+    pub failure_reason: Option<Arc<std::sync::Mutex<Option<player::UnavailableReason>>>>,
 }
 
 impl RenewableAudio {
@@ -1874,9 +2139,9 @@ impl RenewableAudio {
         };
         let response = if matches!(
             response.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
+            ReqwestStatusCode::UNAUTHORIZED
+                | ReqwestStatusCode::FORBIDDEN
+                | ReqwestStatusCode::NOT_FOUND
         ) {
             self.refresh_if_current(generation).await?;
             let client = self.client.lock().await.client.clone();
@@ -1889,14 +2154,14 @@ impl RenewableAudio {
         };
         if matches!(
             response.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
+            ReqwestStatusCode::UNAUTHORIZED
+                | ReqwestStatusCode::FORBIDDEN
+                | ReqwestStatusCode::NOT_FOUND
         ) {
             self.cancel.cancel();
             anyhow::bail!(RemoteAudioError::AccessRevoked);
         }
-        if response.status() != reqwest::StatusCode::OK {
+        if response.status() != ReqwestStatusCode::OK {
             anyhow::bail!(RemoteAudioError::unreachable(format!(
                 "unexpected status {}",
                 response.status()
@@ -1965,7 +2230,7 @@ impl RenewableAudio {
             let mut request = client.get(&self.url);
             if let Some((start, end)) = range {
                 request = request.header(
-                    reqwest::header::RANGE,
+                    header::RANGE,
                     format!(
                         "bytes={start}-{}",
                         end.map(|v| v.to_string()).unwrap_or_default()
@@ -1977,9 +2242,9 @@ impl RenewableAudio {
         let response = tokio::select! { _ = self.cancel.cancelled() => anyhow::bail!(RemoteAudioError::AccessRevoked), result = send(client.clone()) => result.map_err(RemoteAudioError::unreachable)? };
         let response = if matches!(
             response.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
+            ReqwestStatusCode::UNAUTHORIZED
+                | ReqwestStatusCode::FORBIDDEN
+                | ReqwestStatusCode::NOT_FOUND
         ) {
             let renewed = {
                 let mut credentials = tokio::select! {
@@ -1997,65 +2262,33 @@ impl RenewableAudio {
         };
         if matches!(
             response.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
+            ReqwestStatusCode::UNAUTHORIZED
+                | ReqwestStatusCode::FORBIDDEN
+                | ReqwestStatusCode::NOT_FOUND
         ) {
             self.cancel.cancel();
             anyhow::bail!(RemoteAudioError::AccessRevoked);
         }
-        validate_audio_response(&response, self.size, range)?;
+        if let Err(error) = validate_audio_response(&response, self.size, range) {
+            // The answer of the peer is wrong in a way playback cannot accept. Nothing downstream
+            // of this error keeps its typed cause: the transport boxes it into an io error, so
+            // the failure slot of the track is what tells the player why its audio ended.
+            if let Some(failure) = &self.failure_reason
+                && let Ok(mut reason) = failure.lock()
+            {
+                reason.get_or_insert(player::UnavailableReason::classify(&error));
+            }
+            return Err(error);
+        }
         Ok(response)
     }
 }
 
-fn validate_audio_response(
-    response: &reqwest::Response,
-    size: u64,
-    range: Option<(u64, Option<u64>)>,
-) -> Result<()> {
-    let expected_length = if let Some((start, end)) = range {
-        ensure!(start < size, "audio range starts beyond content");
-        let last = end.unwrap_or(size - 1).min(size - 1);
-        ensure!(last >= start, "invalid audio range");
-        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            anyhow::bail!(RemoteAudioError::unreachable(format!(
-                "unexpected status {}",
-                response.status()
-            )));
-        }
-        let expected = format!("bytes {start}-{last}/{size}");
-        if response
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|h| h.to_str().ok())
-            != Some(expected.as_str())
-        {
-            anyhow::bail!(RemoteAudioError::unreachable(format!(
-                "content range does not match {expected}"
-            )));
-        }
-        last - start + 1
-    } else {
-        if response.status() != reqwest::StatusCode::OK {
-            anyhow::bail!(RemoteAudioError::unreachable(format!(
-                "unexpected status {}",
-                response.status()
-            )));
-        }
-        size
-    };
-    if response.content_length() != Some(expected_length) {
-        anyhow::bail!(RemoteAudioError::Incomplete);
-    }
-    Ok(())
-}
-
-impl playback::player::AudioRequest for RenewableAudio {
+impl player::AudioRequest for RenewableAudio {
     fn get(
         &self,
         range: Option<(u64, Option<u64>)>,
-    ) -> futures::future::BoxFuture<'static, Result<reqwest::Response>> {
+    ) -> future::BoxFuture<'static, Result<reqwest::Response>> {
         let this = self.clone();
         Box::pin(async move { this.request(range).await })
     }
@@ -2063,6 +2296,13 @@ impl playback::player::AudioRequest for RenewableAudio {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Error;
+    use axum::Router;
+    use axum::routing;
+    use http_request::sync as http_request_sync;
+    use reqwest::Client;
+    use std::future;
+    use tokio::time as tokio_time_2;
 
     use super::*;
     use crate::test_wait::TEST_DEADLINE;
@@ -2266,7 +2506,7 @@ mod tests {
                         async move {
                             if peer == "first" {
                                 started.notify_one();
-                                std::future::pending::<()>().await;
+                                future::pending::<()>().await;
                             }
                             second.notify_one();
                             (peer, Duration::from_secs(30), false)
@@ -2282,7 +2522,7 @@ mod tests {
         });
         started.notified().await;
         available.store(true, Ordering::SeqCst);
-        let result = tokio::time::timeout(TEST_DEADLINE, second.notified()).await;
+        let result = tokio_time_2::timeout(TEST_DEADLINE, second.notified()).await;
         cancel.cancel();
         worker.await.unwrap();
         assert!(
@@ -2293,16 +2533,16 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_unauthorized_is_distinct_from_other_failures() {
-        let app = axum::Router::new().route(
+        let app = Router::new().route(
             "/sync/metadata",
-            axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
+            routing::post(|| async { StatusCode::UNAUTHORIZED }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let peer = http_request::sync::MetadataPeer::<RuneModel>::new(&base, client);
-        let error = anyhow::Error::new(peer.identity().await.unwrap_err());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let peer = http_request_sync::MetadataPeer::<RuneModel>::new(&base, client);
+        let error = Error::new(peer.identity().await.unwrap_err());
         assert!(metadata_unauthorized(&error), "{error:#}");
         assert!(!metadata_unauthorized(&anyhow::anyhow!("network failure")));
         server.abort();
@@ -2367,7 +2607,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
         for (path, should_accept) in [
             ("/wrong-status", false),
             ("/wrong-range", false),
@@ -2420,14 +2660,14 @@ mod tests {
         };
         let workers = tokio::spawn(join_workers(metadata, audio));
         assert_eq!(
-            tokio::time::timeout(TEST_DEADLINE, done_rx)
+            tokio_time_2::timeout(TEST_DEADLINE, done_rx)
                 .await
                 .unwrap()
                 .unwrap(),
             *b"ok"
         );
         cancel.cancel();
-        tokio::time::timeout(TEST_DEADLINE, workers)
+        tokio_time_2::timeout(TEST_DEADLINE, workers)
             .await
             .unwrap()
             .unwrap();
@@ -2443,7 +2683,7 @@ mod tests {
     }
 }
 
-async fn bounded_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+async fn bounded_json<T: de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let mut response = response.error_for_status()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -2458,24 +2698,24 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(response: reqwest::Respons
 
 #[derive(Debug)]
 struct PinnedPeer {
-    validator: Arc<discovery::client::CertValidator>,
+    validator: Arc<client::CertValidator>,
     fingerprint: String,
 }
 impl ServerCertVerifier for PinnedPeer {
     fn verify_server_cert(
         &self,
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        name: &rustls::pki_types::ServerName<'_>,
+        cert: &pki_types::CertificateDer<'_>,
+        intermediates: &[pki_types::CertificateDer<'_>],
+        name: &pki_types::ServerName<'_>,
         ocsp: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        now: pki_types::UnixTime,
+    ) -> result::Result<ServerCertVerified, rustls::Error> {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
-            .map_err(|_| rustls::Error::General("invalid peer certificate".into()))?;
-        let actual = discovery::ssl::calculate_base85_fingerprint(parsed.public_key().raw)
-            .map_err(|_| rustls::Error::General("invalid peer key".into()))?;
+            .map_err(|_| RustlsError::General("invalid peer certificate".into()))?;
+        let actual = ssl::calculate_base85_fingerprint(parsed.public_key().raw)
+            .map_err(|_| RustlsError::General("invalid peer key".into()))?;
         if actual != self.fingerprint {
-            return Err(rustls::Error::General("peer fingerprint mismatch".into()));
+            return Err(RustlsError::General("peer fingerprint mismatch".into()));
         }
         let _ = (intermediates, name, ocsp, now);
         Ok(ServerCertVerified::assertion())
@@ -2483,18 +2723,18 @@ impl ServerCertVerifier for PinnedPeer {
     fn verify_tls12_signature(
         &self,
         message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
+        cert: &pki_types::CertificateDer<'_>,
         signature: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    ) -> result::Result<HandshakeSignatureValid, rustls::Error> {
         self.validator
             .verify_tls12_signature(message, cert, signature)
     }
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
+        cert: &pki_types::CertificateDer<'_>,
         signature: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    ) -> result::Result<HandshakeSignatureValid, rustls::Error> {
         self.validator
             .verify_tls13_signature(message, cert, signature)
     }
@@ -2503,10 +2743,10 @@ impl ServerCertVerifier for PinnedPeer {
     }
 }
 pub(crate) fn tls_config(
-    validator: discovery::client::CertValidator,
+    validator: client::CertValidator,
     fingerprint: &str,
 ) -> rustls::ClientConfig {
-    rustls::ClientConfig::builder()
+    ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedPeer {
             validator: Arc::new(validator),
@@ -2531,9 +2771,9 @@ impl PlaybackSourceResolver for PairedAudioResolver {
             let record = registry
                 .record(LibraryRecordId(library_id))
                 .or_else(|_| registry.catalog(library_id))
-                .map_err(|_| anyhow::Error::new(RemoteAudioError::LibraryUnavailable))?;
-            if matches!(&record.protocol, ProtocolAdapter::SubsonicTranslate { .. }) {
-                Ok(LibraryTrackKey::Subsonic(track))
+                .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+            if record.protocol.service().is_some() {
+                Ok(LibraryTrackKey::Service(track))
             } else {
                 Ok(LibraryTrackKey::Rune(
                     Uuid::parse_str(&track).context("Invalid Rune library track UUID")?,
@@ -2607,15 +2847,25 @@ impl PlaybackSourceResolver for PairedAudioResolver {
         })
     }
 
-    fn resolve_subsonic(
-        &self,
-        item: SubsonicItem,
-    ) -> BoxFuture<'static, Result<RemoteAudioSource>> {
+    fn resolve_service(&self, item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
         let node = self.0.clone();
         Box::pin(async move {
             let owner = node.upgrade().context("Node stopped")?;
-            let binding = subsonic_binding_for_playback(&owner, item.library_id).await?;
-            binding.playback_source(item).await
+            if let Some(binding) = held_service_binding(&owner, item.library_id)? {
+                return binding.playback_source(&item.track).await;
+            }
+            // A service whose platform host plays its tracks by their keys alone needs no
+            // binding, so a queue restored before its library signs in keeps its place.
+            let unbound = load_registry(&owner)?
+                .record(LibraryRecordId(item.library_id))
+                .ok()
+                .and_then(|record| record.protocol.service())
+                .and_then(|service| playback_source_without_binding(service, &item.track));
+            if let Some(source) = unbound {
+                return source;
+            }
+            let binding = service_binding_for_library(&owner, item.library_id).await?;
+            binding.playback_source(&item.track).await
         })
     }
 }

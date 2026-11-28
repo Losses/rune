@@ -12,6 +12,8 @@
 //! itself at the rate it was given, so a report is only written when the rate changes, when the
 //! position jumps away from where the center has moved it, as after a seek, or when new metadata
 //! came. [`ShownPlayback`] decides that in plain Rust, built on every platform for its tests.
+//! Android's media session moves its position on the same way, and decides its writes with it
+//! too.
 //!
 //! Threads. Every MediaPlayer call happens on the main thread: registering and removing the
 //! command targets, enabling and disabling the commands, making the artwork object and setting
@@ -44,7 +46,7 @@ const JUMP: Duration = Duration::from_secs(1);
 /// The playback the center shows: the rate, and the elapsed time at the moment it was written,
 /// from which the center moves it on at that rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ShownPlayback {
+pub(crate) struct ShownPlayback {
     rate: f64,
     elapsed: Duration,
     at: Instant,
@@ -54,7 +56,7 @@ struct ShownPlayback {
 }
 
 impl ShownPlayback {
-    fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             rate: 0.0,
             elapsed: Duration::ZERO,
@@ -71,7 +73,7 @@ impl ShownPlayback {
     /// Takes a report of the player's playback at `now`, and returns whether the center needs it.
     /// One that it needs becomes what the center shows. A report without a position, or one of a
     /// stopped player, keeps the elapsed time where the center has it.
-    fn report(&mut self, playback: &MediaPlayback, now: Instant) -> bool {
+    pub(crate) fn report(&mut self, playback: &MediaPlayback, now: Instant) -> bool {
         let (rate, progress) = match playback {
             MediaPlayback::Playing { progress } => (1.0, progress.map(|p| p.0)),
             MediaPlayback::Paused { progress } => (0.0, progress.map(|p| p.0)),
@@ -93,7 +95,7 @@ impl ShownPlayback {
 
     /// A new item starts from its beginning, at the same rate, until the player reports
     /// otherwise.
-    fn new_item(&mut self, now: Instant) {
+    pub(crate) fn new_item(&mut self, now: Instant) {
         *self = Self {
             rate: self.rate,
             elapsed: Duration::ZERO,
@@ -104,8 +106,7 @@ impl ShownPlayback {
 
     /// The rate and elapsed time for a write at `now`. The center measures the elapsed time from
     /// the write on, so it is moved on to `now` first.
-    #[cfg(target_os = "ios")]
-    fn write_at(&mut self, now: Instant) -> (f64, Duration) {
+    pub(crate) fn write_at(&mut self, now: Instant) -> (f64, Duration) {
         self.elapsed = self.elapsed_at(now);
         self.at = now;
         (self.rate, self.elapsed)
@@ -118,12 +119,17 @@ pub(crate) use ios::MediaControls;
 #[cfg(target_os = "ios")]
 mod ios {
     use std::cell::RefCell;
+    use std::fs;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::ptr;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::dummy_souvlaki::{
+        Error, MediaControlEvent, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+    };
     use block2::RcBlock;
     use dispatch2::DispatchQueue;
     use log::{debug, error, warn};
@@ -140,9 +146,6 @@ mod ios {
         MPRemoteCommand, MPRemoteCommandCenter, MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
     };
     use objc2_ui_kit::UIImage;
-    use souvlaki::{
-        Error, MediaControlEvent, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
-    };
 
     use super::ShownPlayback;
 
@@ -156,6 +159,8 @@ mod ios {
         // Counts the metadata, so that artwork that loads after newer metadata came is dropped.
         generation: u64,
         playback: ShownPlayback,
+        // A platform host holds Now Playing for the track it plays, so nothing is written.
+        yielded: bool,
     }
 
     /// The contents of the center's dictionary at one moment, for a write on the main thread.
@@ -250,11 +255,17 @@ mod ios {
         });
     }
 
+    /// What the remote commands are sent to.
+    type Handler = Arc<Mutex<dyn Fn(MediaControlEvent) + Send>>;
+
     /// A handle to the lock screen's Now Playing info and remote commands, with the API of
     /// souvlaki's `MediaControls`.
     pub struct MediaControls {
         state: Arc<Mutex<State>>,
         main: Arc<OnMain>,
+        // The handler that `attach` was given, for the targets to come back with once a host
+        // that held Now Playing lets go.
+        handler: Option<Handler>,
     }
 
     impl MediaControls {
@@ -267,10 +278,12 @@ mod ios {
                 image: None,
                 generation: 0,
                 playback: ShownPlayback::new(Instant::now()),
+                yielded: false,
             };
             Ok(Self {
                 state: Arc::new(Mutex::new(state)),
                 main: Arc::new(MainThreadOnly::new(RefCell::new(MainState::default()))),
+                handler: None,
             })
         }
 
@@ -281,14 +294,62 @@ mod ios {
             F: Fn(MediaControlEvent) + Send + 'static,
         {
             self.detach()?;
-            let handler = Arc::new(Mutex::new(event_handler));
+            let handler: Handler = Arc::new(Mutex::new(event_handler));
+            self.handler = Some(Arc::clone(&handler));
             let main = Arc::clone(&self.main);
             on_main(move |mtm| main.get(mtm).borrow_mut().attach(&handler));
             Ok(())
         }
 
-        /// Removes the targets that `attach` added and disables their commands.
+        /// A platform host plays the current track and shows Now Playing for it itself, in the
+        /// app's own place. Rune's command targets go, so that a command from the lock screen
+        /// reaches the host alone rather than acting twice, and so does what Rune showed, so that
+        /// the lock screen never shows Rune's earlier track over the host's, nor again once the
+        /// host lets go: the next metadata Rune sets is shown then, and a report without any, as
+        /// of a stop, shows no track. The commands stay enabled, as the host may use the same
+        /// ones. Nothing is shown until `reclaim_commands`. Yielding again does it all again,
+        /// which costs nothing when it is done already and finishes it when the main thread did
+        /// not get through it the first time.
+        pub fn yield_commands(&mut self) -> Result<(), Error> {
+            {
+                let mut state = lock(&self.state);
+                state.yielded = true;
+                state.title = None;
+                state.artist = None;
+                state.album = None;
+                state.duration = None;
+                state.image = None;
+                // Artwork still loading for what was shown is dropped when it lands.
+                state.generation = state.generation.wrapping_add(1);
+            }
+            let main = Arc::clone(&self.main);
+            on_main(move |mtm| main.get(mtm).borrow_mut().yield_commands());
+            Ok(())
+        }
+
+        /// The host let go of Now Playing. Rune's command targets come back, and the next report
+        /// is shown whatever it says.
+        pub fn reclaim_commands(&mut self) -> Result<(), Error> {
+            {
+                let mut state = lock(&self.state);
+                if !state.yielded {
+                    return Ok(());
+                }
+                state.yielded = false;
+                state.playback.stale = true;
+            }
+            if let Some(handler) = &self.handler {
+                let handler = Arc::clone(handler);
+                let main = Arc::clone(&self.main);
+                on_main(move |mtm| main.get(mtm).borrow_mut().attach(&handler));
+            }
+            Ok(())
+        }
+
+        /// Removes the targets that `attach` added and disables their commands. The handler goes
+        /// too, so that a host letting go of Now Playing later brings no targets back.
         pub fn detach(&mut self) -> Result<(), Error> {
+            self.handler = None;
             let main = Arc::clone(&self.main);
             on_main(move |mtm| main.get(mtm).borrow_mut().detach());
             Ok(())
@@ -342,16 +403,17 @@ mod ios {
     /// lock, so writes are queued in the order they were decided, and the main queue runs them in
     /// that order.
     fn write(main: &Arc<OnMain>, state: &mut State, now: Instant) {
+        // While a host holds Now Playing, Rune shows nothing over it.
+        if state.yielded {
+            return;
+        }
         let info = state.info(now);
         let main = Arc::clone(main);
         on_main(move |mtm| main.get(mtm).borrow_mut().write(info));
     }
 
     impl MainState {
-        fn attach<F>(&mut self, handler: &Arc<Mutex<F>>)
-        where
-            F: Fn(MediaControlEvent) + Send + 'static,
-        {
+        fn attach(&mut self, handler: &Handler) {
             // SAFETY: `sharedCommandCenter` returns the process's command center, and its command
             // getters only read.
             let (center, commands) = unsafe {
@@ -427,6 +489,19 @@ mod ios {
             }
         }
 
+        /// Removes the targets that `attach` added, leaving their commands enabled, and clears
+        /// the center's dictionary.
+        fn yield_commands(&mut self) {
+            for (command, target) in self.targets.drain(..) {
+                // SAFETY: the target is the one this command returned from
+                // `addTargetWithHandler:`.
+                unsafe { command.removeTarget(Some(&target)) };
+            }
+            self.artwork = None;
+            // SAFETY: `defaultCenter` returns the process's center, and no dictionary clears it.
+            unsafe { MPNowPlayingInfoCenter::defaultCenter().setNowPlayingInfo(None) };
+        }
+
         /// Sets the whole dictionary on the center.
         fn write(&mut self, info: Info) {
             let artwork = match info.image {
@@ -477,7 +552,7 @@ mod ios {
         /// The artwork object for `image`, made by the first write that shows it.
         fn artwork(&mut self, image: Retained<UIImage>) -> Retained<MPMediaItemArtwork> {
             if let Some((shown, artwork)) = &self.artwork
-                && std::ptr::eq(Retained::as_ptr(shown), Retained::as_ptr(&image))
+                && ptr::eq(Retained::as_ptr(shown), Retained::as_ptr(&image))
             {
                 return artwork.clone();
             }
@@ -506,7 +581,7 @@ mod ios {
         state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn send<F: Fn(MediaControlEvent)>(handler: &Mutex<F>, event: MediaControlEvent) {
+    fn send<F: Fn(MediaControlEvent) + ?Sized>(handler: &Mutex<F>, event: MediaControlEvent) {
         let handler = handler.lock().unwrap_or_else(PoisonError::into_inner);
         handler(event);
     }
@@ -533,7 +608,7 @@ mod ios {
 
     /// The image in the file at `path`, or none if the file cannot be read as an image.
     fn image(path: &str) -> Option<Retained<UIImage>> {
-        let bytes = match std::fs::read(path) {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) => {
                 warn!("Failed to read the Now Playing artwork {path:?}: {e}");

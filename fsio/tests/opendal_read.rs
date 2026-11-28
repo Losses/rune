@@ -2,9 +2,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
-use fsio::{FileIoError, FsIo, OpenDalConfig, OpenMode, StorageLocation};
+use discovery::endpoint::{EndpointUrl, EndpointUrlError};
+use fsio::{FileIoError, FsIo, OpenDalConfig, OpenDalEndpointError, OpenMode, StorageLocation};
 use tokio::runtime::Handle;
 use tokio::task::spawn_blocking;
+use tokio::time as tokio_time;
 
 #[path = "../src/test_fixtures.rs"]
 mod test_fixtures;
@@ -86,7 +88,7 @@ async fn assert_read_contract(config: OpenDalConfig) {
 
 #[tokio::test]
 async fn webdav_read_and_seek_contract() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let server = WebDavFixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
             .await
             .unwrap();
@@ -98,8 +100,33 @@ async fn webdav_read_and_seek_contract() {
 }
 
 #[tokio::test]
+async fn webdav_endpoint_parameters_reach_the_storage_adapter() {
+    tokio_time::timeout(DEADLINE, async {
+        let server = WebDavFixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
+            .await
+            .unwrap();
+        let authority = server.endpoint.strip_prefix("http://").unwrap();
+        for location in ["/dav", "/dav/"] {
+            let endpoint =
+                format!("opendal+webdav://{authority}{location}?v=1&transport=http&root=library")
+                    .parse()
+                    .unwrap();
+            let config =
+                OpenDalConfig::from_endpoint(&endpoint, "user".into(), "pass".into()).unwrap();
+            let OpenDalConfig::WebDav { endpoint, .. } = &config else {
+                panic!("expected a WebDAV configuration");
+            };
+            assert_eq!(endpoint, &format!("http://{authority}/dav"));
+            assert_read_contract(config).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn s3_change_token_is_absent_only_when_the_server_reports_nothing() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let files = vec![("audio.mp3".to_owned(), AUDIO.to_vec())];
         let with_metadata = S3Fixture::start(files.clone()).await.unwrap();
         let without_metadata = S3Fixture::start_without_object_metadata(files)
@@ -121,7 +148,7 @@ async fn s3_change_token_is_absent_only_when_the_server_reports_nothing() {
 
 #[tokio::test]
 async fn s3_read_and_seek_contract() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let server = S3Fixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
             .await
             .unwrap();
@@ -132,8 +159,89 @@ async fn s3_read_and_seek_contract() {
 }
 
 #[tokio::test]
+async fn s3_endpoint_parameters_reach_the_storage_adapter() {
+    tokio_time::timeout(DEADLINE, async {
+        let server = S3Fixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
+            .await
+            .unwrap();
+        let service_endpoint = server.endpoint.replacen("http://", "HTTP://", 1);
+        let endpoint = |query: &str| -> EndpointUrl {
+            format!(
+                "opendal+s3://%62ucket/%6Cibrary?v=1&endpoint={}&{query}",
+                service_endpoint
+            )
+            .parse()
+            .unwrap()
+        };
+        let config = OpenDalConfig::from_endpoint(
+            &endpoint("region=us-west-2&opt-future=1"),
+            "access".into(),
+            "secret".into(),
+        )
+        .unwrap();
+        let OpenDalConfig::S3 {
+            endpoint: base,
+            region,
+            ..
+        } = &config
+        else {
+            panic!("expected an S3 configuration");
+        };
+        assert_eq!(base, &server.endpoint);
+        assert_eq!(region, "us-west-2");
+        assert_read_contract(config).await;
+
+        let aws_endpoint = "opendal+s3://bucket?v=1&region=us-west-2".parse().unwrap();
+        let aws =
+            OpenDalConfig::from_endpoint(&aws_endpoint, "access".into(), "secret".into()).unwrap();
+        FsIo::new_opendal(aws, Handle::current()).unwrap();
+
+        let error =
+            OpenDalConfig::from_endpoint(&endpoint("region="), "access".into(), "secret".into())
+                .unwrap_err();
+        assert_eq!(
+            error,
+            OpenDalEndpointError::InvalidParameter {
+                service: "s3",
+                parameter: "region",
+            }
+        );
+        assert_eq!(error.to_string(), "invalid s3 parameter: region");
+        assert_eq!(
+            OpenDalConfig::from_endpoint(
+                &endpoint("region=us-west-2&unexpected=1"),
+                "access".into(),
+                "secret".into(),
+            )
+            .unwrap_err(),
+            OpenDalEndpointError::UnknownParameter {
+                service: "s3",
+                parameter: "unexpected".into(),
+            }
+        );
+
+        assert_eq!(
+            "subsonic+https://music.example.com?v=1&region=us-west-2".parse::<EndpointUrl>(),
+            Err(EndpointUrlError::UnknownParameter("region".into()))
+        );
+        assert_eq!(
+            "opendal+s3://bucket?v=1&secret_key=secret".parse::<EndpointUrl>(),
+            Err(EndpointUrlError::SecretNotAllowed("secret_key".into()))
+        );
+        assert_eq!(
+            "opendal+s3://bucket?v=1&SeCrEt_AcCeSs_KeY=fixture".parse::<EndpointUrl>(),
+            Err(EndpointUrlError::SecretNotAllowed(
+                "SeCrEt_AcCeSs_KeY".into()
+            ))
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn wrong_webdav_password_is_redacted_permission_error() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let server = WebDavFixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
             .await
             .unwrap();
@@ -154,7 +262,7 @@ async fn wrong_webdav_password_is_redacted_permission_error() {
 
 #[tokio::test]
 async fn write_attempts_return_not_supported() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let server = S3Fixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
             .await
             .unwrap();
@@ -198,7 +306,7 @@ async fn write_attempts_return_not_supported() {
 
 #[tokio::test]
 async fn config_debug_redacts_both_secrets() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let webdav = format!(
             "{:?}",
             OpenDalConfig::WebDav {
@@ -230,7 +338,7 @@ async fn config_debug_redacts_both_secrets() {
 
 #[tokio::test]
 async fn sync_read_from_spawn_blocking_completes() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let server = S3Fixture::start(vec![("nested/audio.mp3".into(), AUDIO.to_vec())])
             .await
             .unwrap();
@@ -246,7 +354,7 @@ async fn sync_read_from_spawn_blocking_completes() {
 
 #[tokio::test]
 async fn remote_stream_can_be_dropped_on_a_runtime_thread() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let files = vec![("audio.mp3".to_owned(), AUDIO.to_vec())];
         let webdav = WebDavFixture::start(files.clone()).await.unwrap();
         let s3 = S3Fixture::start(files).await.unwrap();
@@ -274,7 +382,7 @@ async fn remote_stream_can_be_dropped_on_a_runtime_thread() {
 
 #[tokio::test]
 async fn large_remote_reads_and_end_seek_use_ranges() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let bytes = vec![0x5a; 64 * 1024 * 1024];
         let webdav = WebDavFixture::start(vec![("large.bin".into(), bytes.clone())])
             .await
@@ -320,7 +428,7 @@ async fn large_remote_reads_and_end_seek_use_ranges() {
 
 #[tokio::test]
 async fn paged_directory_listing_returns_every_entry() {
-    tokio::time::timeout(DEADLINE, async {
+    tokio_time::timeout(DEADLINE, async {
         let files: Vec<_> = (0..11)
             .map(|index| (format!("track-{index:02}.ogg"), vec![index]))
             .collect();

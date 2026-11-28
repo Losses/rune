@@ -1,35 +1,39 @@
 use crate::stream_utils::ManagedStream;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Debug,
     future::Future,
     io::{BufReader, Cursor, Error, ErrorKind},
     ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use fsio::{FileIoError, FileStream, FsIo, OpenMode, StorageLocation};
 use log::{debug, error, info, warn};
-use rodio::{PlayError, Sink, Source, source::SeekError};
+use rodio::{ChannelCount, PlayError, Player, Sample, SampleRate, Source, cpal, source::SeekError};
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, interval, sleep_until},
+    time::{Instant, MissedTickBehavior, interval, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::buffered::{RuneBuffered, rune_buffered};
 use crate::decoder::RuneDecoder;
-use crate::output_stream::{Outputs, RuneOutputStream, RuneOutputStreamHandle};
+use crate::hosted::{
+    FROZEN_GAP, HostAction, HostBridge, HostCommand, HostEvent, HostedTrack, RUN_LIMIT,
+};
+use crate::listen::ListenProgress;
+use crate::output_stream::{Outputs, RuneOutputStream, RuneOutputStreamHandle, ends_the_output};
 use crate::pcm_tap::PcmTap;
 use crate::player::{
     AudioPlaybackNote, AudioSourceMode, ClearHandoffBlocksResult, HandoffBlockId,
     HandoffLoadResult, InterruptedItem, LibraryTrackKey, PausedPlayback, PlaybackSource,
     PlaybackSourceResolver, PlayerCommandError, PlayerStatus, PlayingItem, PlaylistEdit,
-    PlaylistPlacement, QueueEntry, RemoteAudioError, SubsonicItem, TakeBackBlockResult,
-    UnavailableReason,
+    PlaylistPlacement, QueueEntry, RemoteAudioError, RemoteAudioSource, ServiceItem, ServiceTarget,
+    TakeBackBlockResult, UnavailableReason,
 };
 use crate::realtime_fft::RealTimeFFT;
 use crate::shared_source::SharedSource;
@@ -38,14 +42,33 @@ use crate::strategies::{
     ShuffleStrategy, UpdateReason,
 };
 use crate::stream_utils::create_stream_with_authorizer;
+use std::fmt;
+use std::io;
+use std::mem;
+use std::result;
+use tokio::task;
+use tokio::time as tokio_time;
 
 const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a host that was told to play a track may take to report on it, before the track counts
+/// as unreachable.
+const HOST_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a host that plays a track may go without reporting, before the track counts as
+/// unreachable.
+const HOST_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long finding out whether a host plays the next track may take. A track that takes longer
+/// is not given to the host in advance, and is handed over as usual once it is current.
+const HOST_NEXT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the player reports where the current track stands. Its loop runs at least that
+/// often while the process runs, so more than [`FROZEN_GAP`] since the loop last ran means that
+/// the process did not run meanwhile.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 async fn bound_source_start<T>(
     limit: Duration,
     source: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    match tokio::time::timeout(limit, source).await {
+    match tokio_time::timeout(limit, source).await {
         Ok(result) => result,
         Err(_) => Err(anyhow!(RemoteAudioError::unreachable(Error::new(
             ErrorKind::TimedOut,
@@ -60,9 +83,9 @@ async fn probe_decoder<R>(
     known_len: Option<u64>,
 ) -> Result<RuneDecoder<R>>
 where
-    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+    R: io::Read + io::Seek + Send + Sync + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    task::spawn_blocking(move || {
         RuneDecoder::new_with_length(reader, extension.as_deref(), known_len)
     })
     .await
@@ -72,7 +95,7 @@ where
 async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> {
     let remote = fsio.storage() == StorageLocation::Remote;
     let open_path = path.clone();
-    let stream = tokio::task::spawn_blocking(move || fsio.open(&open_path, OpenMode::Read))
+    let stream = task::spawn_blocking(move || fsio.open(&open_path, OpenMode::Read))
         .await
         .context("audio file open task failed")?
         .map_err(|error| {
@@ -87,47 +110,43 @@ async fn open_local_source(fsio: Arc<FsIo>, path: PathBuf) -> Result<AnySource> 
             }
             anyhow::Error::new(error)
         })?;
-    let (stream, failure) = if remote {
-        let failure = Arc::new(Mutex::new(None));
-        (
-            Box::new(FailureTrackingFile {
-                inner: stream,
-                failure: failure.clone(),
-            }) as Box<dyn FileStream>,
-            Some(failure),
-        )
+    let failure = Arc::new(Mutex::new(None));
+    let stream = if remote {
+        Box::new(FailureTrackingFile {
+            inner: stream,
+            failure: failure.clone(),
+        }) as Box<dyn FileStream>
     } else {
-        (stream, None)
+        stream
     };
     let extension = path.extension().and_then(|value| value.to_str());
-    let decoder = match probe_decoder(BufReader::new(stream), extension.map(str::to_owned), None)
-        .await
-    {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            if let Some(reason) = failure
-                .as_ref()
-                .and_then(|failure| failure.lock().ok().and_then(|value| *value))
-            {
-                return Err(match reason {
-                    UnavailableReason::AccessRevoked => anyhow!(RemoteAudioError::AccessRevoked),
-                    UnavailableReason::SourceUnreachable => {
-                        anyhow!(RemoteAudioError::unreachable(error))
-                    }
-                    UnavailableReason::LibraryUnavailable => {
-                        anyhow!(RemoteAudioError::LibraryUnavailable)
-                    }
-                    UnavailableReason::Unreadable => error,
-                    UnavailableReason::CredentialsRejected => {
-                        anyhow!(RemoteAudioError::CredentialsRejected)
-                    }
-                    UnavailableReason::TrackGone => anyhow!(RemoteAudioError::TrackGone),
-                });
+    let mut decoder =
+        match probe_decoder(BufReader::new(stream), extension.map(str::to_owned), None).await {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                if let Some(reason) = failure.lock().ok().and_then(|value| *value) {
+                    return Err(match reason {
+                        UnavailableReason::AccessRevoked => {
+                            anyhow!(RemoteAudioError::AccessRevoked)
+                        }
+                        UnavailableReason::SourceUnreachable => {
+                            anyhow!(RemoteAudioError::unreachable(error))
+                        }
+                        UnavailableReason::LibraryUnavailable => {
+                            anyhow!(RemoteAudioError::LibraryUnavailable)
+                        }
+                        UnavailableReason::Unreadable => error,
+                        UnavailableReason::CredentialsRejected => {
+                            anyhow!(RemoteAudioError::CredentialsRejected)
+                        }
+                        UnavailableReason::TrackGone => anyhow!(RemoteAudioError::TrackGone),
+                    });
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
-    Ok(AnySource::Local(rune_buffered(decoder), failure))
+        };
+    decoder.set_failure_sink(failure.clone());
+    Ok(AnySource::Local(rune_buffered(decoder), Some(failure)))
 }
 
 struct FailureTrackingFile {
@@ -136,7 +155,7 @@ struct FailureTrackingFile {
 }
 
 impl FailureTrackingFile {
-    fn record(&self, error: &std::io::Error) {
+    fn record(&self, error: &io::Error) {
         let reason = match error.kind() {
             ErrorKind::PermissionDenied => UnavailableReason::AccessRevoked,
             ErrorKind::NotFound => UnavailableReason::SourceUnreachable,
@@ -148,8 +167,8 @@ impl FailureTrackingFile {
     }
 }
 
-impl std::io::Read for FailureTrackingFile {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl io::Read for FailureTrackingFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let result = self.inner.read(buf);
         if let Err(error) = &result {
             self.record(error);
@@ -158,8 +177,8 @@ impl std::io::Read for FailureTrackingFile {
     }
 }
 
-impl std::io::Seek for FailureTrackingFile {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+impl io::Seek for FailureTrackingFile {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
         let result = self.inner.seek(pos);
         if let Err(error) = &result {
             self.record(error);
@@ -168,12 +187,12 @@ impl std::io::Seek for FailureTrackingFile {
     }
 }
 
-impl std::io::Write for FailureTrackingFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+impl io::Write for FailureTrackingFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.inner.write(buf)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
 }
@@ -196,6 +215,7 @@ pub enum AnySource {
     Buffered(
         RuneBuffered<RuneDecoder<Cursor<Vec<u8>>>>,
         AudioPlaybackNote,
+        Arc<Mutex<Option<UnavailableReason>>>,
     ),
 }
 
@@ -213,7 +233,33 @@ async fn open_library_stream(
     let failed = remote.failure_reason;
     let reader = ManagedStream::new_with_failure(reader, remote.cancellation, failed.clone());
     debug!("Probing decoder for library track {id}");
-    let decoder = probe_decoder(reader, Some(remote.extension), Some(size)).await?;
+    // A transport failure boxes its typed cause away, so the failure slot of the source is what
+    // keeps why the audio ended; the probe error is retyped from it before it is classified.
+    let probed = probe_decoder(reader, Some(remote.extension), Some(size)).await;
+    let probed = match probed {
+        Err(error) => {
+            let reason = failed.lock().ok().and_then(|reason| *reason);
+            Err(match reason {
+                Some(UnavailableReason::AccessRevoked) => {
+                    anyhow!(RemoteAudioError::AccessRevoked)
+                }
+                Some(UnavailableReason::CredentialsRejected) => {
+                    anyhow!(RemoteAudioError::CredentialsRejected)
+                }
+                Some(UnavailableReason::SourceUnreachable) => {
+                    anyhow!(RemoteAudioError::unreachable(error))
+                }
+                Some(UnavailableReason::LibraryUnavailable) => {
+                    anyhow!(RemoteAudioError::LibraryUnavailable)
+                }
+                Some(UnavailableReason::TrackGone) => anyhow!(RemoteAudioError::TrackGone),
+                _ => error,
+            })
+        }
+        probed => probed,
+    };
+    let mut decoder = probed?;
+    decoder.set_failure_sink(failed.clone());
     guard.disarm();
     debug!("Decoder ready for library track {id}");
     Ok((
@@ -222,21 +268,19 @@ async fn open_library_stream(
     ))
 }
 
-async fn open_subsonic_stream(
-    resolver: &Arc<dyn PlaybackSourceResolver>,
-    item: crate::player::SubsonicItem,
-) -> Result<(AnySource, PathBuf)> {
-    let remote = resolver.resolve_subsonic(item).await?;
+async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, PathBuf)> {
     let size = remote.size;
     let guard = remote.cancellation.clone().drop_guard();
     let failed = remote.failure_reason;
     match remote.request.prepare().await? {
         AudioSourceMode::Buffered { bytes, note } => {
             let size = u64::try_from(bytes.len()).ok();
-            let decoder = probe_decoder(Cursor::new(bytes), Some(remote.extension), size).await?;
+            let mut decoder =
+                probe_decoder(Cursor::new(bytes), Some(remote.extension), size).await?;
+            decoder.set_failure_sink(failed.clone());
             guard.disarm();
             return Ok((
-                AnySource::Buffered(rune_buffered(decoder), note),
+                AnySource::Buffered(rune_buffered(decoder), note, failed),
                 PathBuf::new(),
             ));
         }
@@ -261,8 +305,9 @@ async fn open_subsonic_stream(
         }
     };
     let reader = ManagedStream::new_with_failure(reader, remote.cancellation, failed.clone());
-    let decoder =
+    let mut decoder =
         probe_decoder(reader, Some(remote.extension), (size != 0).then_some(size)).await?;
+    decoder.set_failure_sink(failed.clone());
     guard.disarm();
     Ok((
         AnySource::Online(rune_buffered(decoder), failed),
@@ -270,12 +315,69 @@ async fn open_subsonic_stream(
     ))
 }
 
+/// What a load brings: audio this player decodes, or a track that a platform host plays.
+#[derive(Debug)]
+pub enum LoadedSource {
+    Audio(AnySource),
+    Hosted(HostedTrack),
+}
+
+impl From<AnySource> for LoadedSource {
+    fn from(source: AnySource) -> Self {
+        Self::Audio(source)
+    }
+}
+
+// The id under which `host` plays `item`, if it does. A track the resolver fails on, or takes
+// too long with, counts as one that `host` does not play.
+async fn hosted_by(
+    resolver: &Arc<dyn PlaybackSourceResolver>,
+    item: &PlayingItem,
+    host: &str,
+) -> Option<HostedTrack> {
+    let PlayingItem::LibraryTrack { library_id, track } = item else {
+        return None;
+    };
+    let target = async {
+        match resolver
+            .resolve_track(library_id.to_string(), track.clone())
+            .await?
+        {
+            LibraryTrackKey::Service(track) => resolver
+                .resolve_service(ServiceItem {
+                    library_id: *library_id,
+                    track,
+                })
+                .await
+                .map(Some),
+            LibraryTrackKey::Rune(_) => Ok(None),
+        }
+    };
+    match tokio::time::timeout(HOST_NEXT_TIMEOUT, target).await {
+        Ok(Ok(Some(ServiceTarget::Hosted(track)))) if track.host == host => Some(track),
+        // A stream that is not opened is not watched either.
+        Ok(Ok(Some(ServiceTarget::Stream(remote)))) => {
+            remote.cancellation.cancel();
+            None
+        }
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => {
+            debug!("Could not tell whether host {host} plays {item}: {error:?}");
+            None
+        }
+        Err(_) => {
+            warn!("Finding out whether host {host} plays {item} took too long");
+            None
+        }
+    }
+}
+
 impl Debug for AnySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AnySource::Local(_, _) => f.debug_struct("AnySource::Local").finish(),
             AnySource::Online(_, _) => f.debug_struct("AnySource::Online").finish(),
-            AnySource::Buffered(_, note) => {
+            AnySource::Buffered(_, note, _) => {
                 f.debug_tuple("AnySource::Buffered").field(note).finish()
             }
         }
@@ -283,49 +385,49 @@ impl Debug for AnySource {
 }
 
 impl AnySource {
-    fn current_samples(&self) -> Option<Vec<i16>> {
+    fn current_samples(&self) -> Option<Vec<Sample>> {
         match self {
             AnySource::Local(s, _) => s.current_samples(),
             AnySource::Online(s, _) => s.current_samples(),
-            AnySource::Buffered(s, _) => s.current_samples(),
+            AnySource::Buffered(s, _, _) => s.current_samples(),
         }
     }
 }
 
 impl Iterator for AnySource {
-    type Item = i16;
+    type Item = Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             AnySource::Local(s, _) => s.next(),
             AnySource::Online(s, _) => s.next(),
-            AnySource::Buffered(s, _) => s.next(),
+            AnySource::Buffered(s, _, _) => s.next(),
         }
     }
 }
 
 impl Source for AnySource {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         match self {
-            AnySource::Local(s, _) => s.current_frame_len(),
-            AnySource::Online(s, _) => s.current_frame_len(),
-            AnySource::Buffered(s, _) => s.current_frame_len(),
+            AnySource::Local(s, _) => s.current_span_len(),
+            AnySource::Online(s, _) => s.current_span_len(),
+            AnySource::Buffered(s, _, _) => s.current_span_len(),
         }
     }
 
-    fn channels(&self) -> u16 {
+    fn channels(&self) -> ChannelCount {
         match self {
             AnySource::Local(s, _) => s.channels(),
             AnySource::Online(s, _) => s.channels(),
-            AnySource::Buffered(s, _) => s.channels(),
+            AnySource::Buffered(s, _, _) => s.channels(),
         }
     }
 
-    fn sample_rate(&self) -> u32 {
+    fn sample_rate(&self) -> SampleRate {
         match self {
             AnySource::Local(s, _) => s.sample_rate(),
             AnySource::Online(s, _) => s.sample_rate(),
-            AnySource::Buffered(s, _) => s.sample_rate(),
+            AnySource::Buffered(s, _, _) => s.sample_rate(),
         }
     }
 
@@ -333,7 +435,7 @@ impl Source for AnySource {
         match self {
             AnySource::Local(s, _) => s.total_duration(),
             AnySource::Online(s, _) => s.total_duration(),
-            AnySource::Buffered(s, _) => s.total_duration(),
+            AnySource::Buffered(s, _, _) => s.total_duration(),
         }
     }
 
@@ -341,7 +443,7 @@ impl Source for AnySource {
         match self {
             AnySource::Local(s, _) => s.try_seek(pos),
             AnySource::Online(s, _) => s.try_seek(pos),
-            AnySource::Buffered(s, _) => s.try_seek(pos),
+            AnySource::Buffered(s, _, _) => s.try_seek(pos),
         }
     }
 }
@@ -351,12 +453,12 @@ impl AnySource {
         match self {
             AnySource::Local(_, failed) => failed.clone(),
             AnySource::Online(_, failed) => Some(failed.clone()),
-            AnySource::Buffered(_, _) => None,
+            AnySource::Buffered(_, _, failed) => Some(failed.clone()),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackMode {
     Sequential,
     RepeatOne,
@@ -368,7 +470,7 @@ pub enum PlaybackMode {
 pub enum PlayerCommand {
     WithCompletion {
         command: Box<PlayerCommand>,
-        response: oneshot::Sender<std::result::Result<(), PlayerCommandError>>,
+        response: oneshot::Sender<result::Result<(), PlayerCommandError>>,
     },
     Restore {
         tracks: Vec<(PlayingItem, PlaybackSource)>,
@@ -381,6 +483,10 @@ pub enum PlayerCommand {
         index: Option<usize>,
         position: Duration,
         mode: PlaybackMode,
+        /// The revision the persisted queue carries: restore is no edit, so it does not bump,
+        /// but the snapshots of the restored queue must pair with the revision edits continue
+        /// from.
+        revision: u64,
     },
     Load {
         index: usize,
@@ -392,7 +498,7 @@ pub enum PlayerCommand {
     },
     LoadComplete {
         generation: u64,
-        result: Box<Result<AnySource>>,
+        result: Box<Result<LoadedSource>>,
         item: PlayingItem,
         original_item: PlayingItem,
         path: PathBuf,
@@ -411,8 +517,9 @@ pub enum PlayerCommand {
     AddToPlaylist {
         tracks: Vec<(PlayingItem, PlaybackSource)>,
         mode: AddMode,
+        revision: Option<u64>,
     },
-    EditPlaylist(PlaylistEdit),
+    EditPlaylist(PlaylistEdit, Option<u64>),
     HandoffLoad {
         tracks: Vec<(PlayingItem, PlaybackSource)>,
         block: HandoffBlockId,
@@ -420,23 +527,31 @@ pub enum PlayerCommand {
         position: Duration,
         play: bool,
         playback_mode: Option<PlaybackMode>,
+        revision: Option<u64>,
         response: oneshot::Sender<HandoffLoadResult>,
     },
     TakeBackBlock {
         block: HandoffBlockId,
         interrupted: InterruptedItem,
+        revision: Option<u64>,
+        resume: bool,
         response: oneshot::Sender<Option<TakeBackBlockResult>>,
     },
     ClearHandoffBlocks {
+        revision: Option<u64>,
         response: oneshot::Sender<ClearHandoffBlocksResult>,
     },
     RemoveFromPlaylist {
         index: usize,
+        revision: Option<u64>,
     },
-    ClearPlaylist,
+    ClearPlaylist {
+        revision: Option<u64>,
+    },
     MovePlayListItem {
         old_index: usize,
         new_index: usize,
+        revision: Option<u64>,
     },
     SetPlaybackMode(PlaybackMode),
     SetVolume(f32),
@@ -445,6 +560,47 @@ pub enum PlayerCommand {
     SetMixWithOthers(bool),
     StatusAfterPending(oneshot::Sender<PlayerStatus>),
     Output(OutputEvent),
+    Hosted(HostEvent),
+    // Whether the host of the current track plays the track after the last one it holds, as
+    // asked in `request`.
+    HostRunResolved {
+        request: u64,
+        track: Option<HostedTrack>,
+    },
+}
+
+impl PlayerCommand {
+    /// The revision the session editing the queue gave this command, for the commands that can
+    /// change the queue. The player stamps it where the command is applied, so that the playlist
+    /// snapshot the edit produces carries the revision that edit bumped.
+    fn queue_tag(&self) -> Option<u64> {
+        match self {
+            PlayerCommand::AddToPlaylist { revision, .. }
+            | PlayerCommand::EditPlaylist(_, revision)
+            | PlayerCommand::HandoffLoad { revision, .. }
+            | PlayerCommand::TakeBackBlock { revision, .. }
+            | PlayerCommand::ClearHandoffBlocks { revision, .. }
+            | PlayerCommand::RemoveFromPlaylist { revision, .. }
+            | PlayerCommand::ClearPlaylist { revision }
+            | PlayerCommand::MovePlayListItem { revision, .. } => *revision,
+            _ => None,
+        }
+    }
+
+    /// Tags the queue edit this command makes, for the commands that can change the queue.
+    pub(crate) fn tag_queue_edit(&mut self, tag: u64) {
+        match self {
+            PlayerCommand::AddToPlaylist { revision, .. }
+            | PlayerCommand::HandoffLoad { revision, .. }
+            | PlayerCommand::TakeBackBlock { revision, .. }
+            | PlayerCommand::ClearHandoffBlocks { revision, .. }
+            | PlayerCommand::RemoveFromPlaylist { revision, .. }
+            | PlayerCommand::ClearPlaylist { revision }
+            | PlayerCommand::MovePlayListItem { revision, .. } => *revision = Some(tag),
+            PlayerCommand::EditPlaylist(_, revision) => *revision = Some(tag),
+            _ => {}
+        }
+    }
 }
 
 /// What happened to this device's audio output. The player decides from its own state whether to
@@ -498,6 +654,8 @@ pub enum PlayerEvent {
         index: usize,
         path: PathBuf,
         playback_mode: PlaybackMode,
+        listened: Duration,
+        started_at: Option<SystemTime>,
     },
     Error {
         item: PlayingItem,
@@ -512,9 +670,21 @@ pub enum PlayerEvent {
         position: Duration,
         playback_mode: PlaybackMode,
         ready: bool,
+        // The current track is a platform host's, which is to play but does not move on yet,
+        // as its host said: `position` stands still.
+        buffering: bool,
     },
     VolumeUpdate(f32),
-    PlaylistUpdated(Vec<PlaylistItem>),
+    // The host that plays the current track, from when a hosted track becomes current until no
+    // hosted track is.
+    HostedChanged(Option<String>),
+    // Whether a host's platform player shows itself in the system's media controls, as the host
+    // said when it started, each time that changes. A host that says nothing of it does.
+    HostMediaControls {
+        host: String,
+        shows_in_media_controls: bool,
+    },
+    PlaylistUpdated(Vec<PlaylistItem>, u64),
     RealtimeFFT(Vec<f32>),
     Log(InternalLog),
 }
@@ -528,6 +698,7 @@ struct ProgressReport {
     position: Duration,
     playback_mode: PlaybackMode,
     ready: bool,
+    buffering: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -570,7 +741,7 @@ struct PendingLoad {
 
 #[derive(Debug)]
 struct CommandCompletion {
-    response: oneshot::Sender<std::result::Result<(), PlayerCommandError>>,
+    response: oneshot::Sender<result::Result<(), PlayerCommandError>>,
     requires_playing: bool,
 }
 
@@ -593,6 +764,196 @@ struct LoadedTrack {
     path: PathBuf,
 }
 
+/// The current track once it was handed to a platform host, which plays it. The host contract is
+/// in [`crate::hosted`].
+///
+/// The host's queue follows the player's play order from the current track on, a run of tracks
+/// ahead: the tracks that Next goes to one after another, as long as the same host plays them,
+/// up to the run limit. The host plays on through them by itself, so playback goes on while the
+/// player cannot run, as in an app that the system suspended. A hand-over `set`s the current
+/// track at index 0. The tracks of the run follow with an `add` each, in order, once the resolver
+/// said that the host plays them; the hand-over itself never waits for that. After every command
+/// the player works out the run again. When a queue edit or a change of the playback mode changed
+/// it, the host loses the tracks it holds from the first one that no longer follows on, at once
+/// and from the tail, and gets the tracks that follow now with an `add` each once they are known.
+/// The current track plays on throughout.
+///
+/// At the end of the current track the host moves on to the next one by itself, without a gap,
+/// and reports a status one index higher with that track's id. The player then counts the current
+/// track as played through and makes the next one current where Next would have gone, without a
+/// new hand-over. A host that could not report for a while reports a status several indexes
+/// higher, and the tracks between count as played through too. A report at a higher index with
+/// an id that the player does not hold there, or while the player holds nothing there, is about a
+/// track the player had taken out of the host's queue as the host moved on to it: the current
+/// track counts as played through just the same, and the track that comes next loads and is
+/// handed over anew, which replaces the host's queue.
+///
+/// Entries before the current one stay in the host's queue until the next `set`, and only the
+/// last entry is ever removed, so a host index names the same track until then. The current track
+/// stands at `index`, and the tracks of the run that the host holds at the indexes after it.
+///
+/// Next, while the host holds the track that Next goes to, is a `skip` to it. Previous, Switch
+/// and any other load hand the track they bring over with a new `set`, as does Next to anything
+/// else. A seek is a `skip` within the current track, and leaves the run where it is.
+struct HostedPlayback {
+    track: HostedTrack,
+    // Where the current track stands in the host's queue.
+    index: u32,
+    // The batch that gave the host the current track: the `set`, or the `add` that queued it as
+    // the next one. An end or a failure counts from it on, up to the latest batch.
+    since_revision: u64,
+    // The latest batch that moved the host: one that changed which entry is current, where it
+    // stands or whether it plays. A status from before it may undo what it did, so a status
+    // counts from it on. Batches that only add or remove the next entry or set the gain move
+    // nothing, so that a volume drag or a queue edit does not make the host's reports stale.
+    status_revision: u64,
+    latest_revision: u64,
+    run: HostRun,
+    playing: bool,
+    // Where the track stood when the host last reported, or when it was last told to move, and
+    // when that was.
+    position: Duration,
+    reported_at: Instant,
+    // The host's last status said that the track is told to play but does not move on yet.
+    buffering: bool,
+    // When the host was last told to play the track, and when it last reported on it since it
+    // was handed over.
+    started_at: Instant,
+    heard_at: Option<Instant>,
+    // The host lost the track once and was given it again.
+    recovered: bool,
+    ended: bool,
+}
+
+/// The tracks after the current hosted one in play order, as far as its host is concerned: those
+/// it holds, in the order it plays them, and what is known of the track after the last of them.
+#[derive(Default)]
+struct HostRun {
+    // The host holds these right after the current track, at the indexes that follow it.
+    queued: Vec<QueuedTrack>,
+    tail: RunTail,
+}
+
+/// A track that the host holds after the current one, given to it in `revision`.
+struct QueuedTrack {
+    item: PlayingItem,
+    track: HostedTrack,
+    revision: u64,
+}
+
+/// The track after the last one that the host holds in advance.
+#[derive(Default)]
+enum RunTail {
+    /// No more tracks are wanted: none follows that the host could be given, as the playlist
+    /// ends, the playback mode is repeat-one, or the next track is of another library or marked
+    /// unavailable, or the run is as long as it may be.
+    #[default]
+    Nothing,
+    /// The resolver is asked whether the host plays `item`. `request` tells its answer from the
+    /// answers to earlier questions, and the lookup stops when this is dropped.
+    Resolving {
+        request: u64,
+        item: PlayingItem,
+        _lookup: Lookup,
+    },
+    /// `item` follows, but the host does not get it in advance, and the run ends before it:
+    /// another player plays it, the resolver could not tell in time, or the host failed it. It is
+    /// loaded as usual once it is current.
+    Declined { item: PlayingItem },
+}
+
+impl HostRun {
+    // How many of the tracks at the start of the run the host held as of `revision`: an event the
+    // host sent then cannot be about a track given to it in a later batch, as one that replaced
+    // a track it had played on into.
+    fn held_at(&self, revision: u64) -> usize {
+        self.queued
+            .iter()
+            .take_while(|queued| queued.revision <= revision)
+            .count()
+    }
+
+    // Takes the tracks from `offset` on out of the run, and returns the batch that takes them out
+    // of the host's queue, where the current track stands at `current`. The host only ever loses
+    // its last entry, so they go from the tail. What follows the run is no longer known.
+    fn cut_from(&mut self, offset: usize, current: u32) -> Vec<HostAction> {
+        let stale = (offset..self.queued.len())
+            .rev()
+            .map(|position| HostAction::Remove {
+                index: host_index(current, position + 1),
+            })
+            .collect();
+        self.queued.truncate(offset);
+        self.tail = RunTail::Nothing;
+        stale
+    }
+}
+
+impl RunTail {
+    fn item(&self) -> Option<&PlayingItem> {
+        match self {
+            Self::Nothing => None,
+            Self::Resolving { item, .. } | Self::Declined { item } => Some(item),
+        }
+    }
+}
+
+// The host index of the entry `offset` places after the one at `index`.
+fn host_index(index: u32, offset: usize) -> u32 {
+    index.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX))
+}
+
+/// A lookup of the next track, which stops once nothing waits for its answer.
+struct Lookup(tokio::task::JoinHandle<()>);
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl HostedPlayback {
+    // Where the track stands now: it moves on from the last report while it plays, unless the
+    // host said that it buffers.
+    fn position(&self) -> Duration {
+        if self.playing && !self.buffering {
+            self.position + self.reported_at.elapsed()
+        } else {
+            self.position
+        }
+    }
+
+    // The track stands at `position` now. Whether it buffers there is for the host's next status
+    // to say.
+    fn report(&mut self, position: Duration, playing: bool) {
+        self.position = position;
+        self.playing = playing;
+        self.reported_at = Instant::now();
+        self.buffering = false;
+    }
+
+    // Whether an end or a failure that the host reported in `revision` for the entry at `index`
+    // is about the current track.
+    fn is_current(&self, revision: u64, index: u32) -> bool {
+        index == self.index && (self.since_revision..=self.latest_revision).contains(&revision)
+    }
+
+    // Whether `actions` move the host: change which entry is current, where it stands or
+    // whether it plays.
+    fn moves(actions: &[HostAction]) -> bool {
+        actions.iter().any(|action| {
+            !matches!(
+                action,
+                HostAction::Add { .. } | HostAction::Remove { .. } | HostAction::SetGain { .. }
+            )
+        })
+    }
+}
+
+fn offset_ms(position: Duration) -> u64 {
+    u64::try_from(position.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The place a seek asks for, in seconds. A place before the start is the start, and a value
 /// that names no place, such as NaN or infinity, is none.
 fn seek_position(seconds: f64) -> Option<Duration> {
@@ -602,32 +963,50 @@ fn seek_position(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds.max(0.0)).ok()
 }
 
-fn try_new_sink(stream: &RuneOutputStreamHandle) -> Result<Sink, PlayError> {
-    let (sink, queue_rx) = Sink::new_idle();
+/// A frame of samples on the 16-bit scale that the spectrum is computed on.
+fn spectrum_frame(frame: Vec<Sample>) -> Vec<i16> {
+    frame.into_iter().map(cpal::Sample::from_sample).collect()
+}
+
+fn try_new_sink(stream: &RuneOutputStreamHandle) -> Result<Player, PlayError> {
+    let (sink, queue_rx) = Player::new();
     stream.play_raw(queue_rx)?;
     Ok(sink)
 }
 
+/// A failure the player reports to the application log: what failed, why, and whether a request
+/// was already answered with this failure. When no request was, the hub tells the user, since
+/// nothing else does.
 #[derive(Debug, Clone)]
 pub struct InternalLog {
     pub domain: String,
     pub error: String,
+    /// The track whose playback failed, when the failure names one: after it stops the player,
+    /// the player's status no longer names it.
+    pub item: Option<PlayingItem>,
+    /// The typed reason the queue was given, for the user-facing failure report.
+    pub failure: Option<UnavailableReason>,
+    /// Whether the answer of a pending request already carried this failure to its requester.
+    pub answered: bool,
+    /// Whether the failure of one track advances playback to another, continuing the chain that
+    /// tells the user once. A chain continuation is already told by the failure that started it:
+    /// one user-facing failure report per track skipped would bury the one that matters.
+    pub chain_continuation: bool,
 }
 
 impl<S> Source for SharedSource<S>
 where
     S: Source,
-    S::Item: rodio::Sample,
 {
-    fn current_frame_len(&self) -> Option<usize> {
-        self.inner.lock().unwrap().current_frame_len()
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.lock().unwrap().current_span_len()
     }
 
-    fn channels(&self) -> u16 {
+    fn channels(&self) -> ChannelCount {
         self.inner.lock().unwrap().channels()
     }
 
-    fn sample_rate(&self) -> u32 {
+    fn sample_rate(&self) -> SampleRate {
         self.inner.lock().unwrap().sample_rate()
     }
 
@@ -650,6 +1029,8 @@ pub(crate) struct PlayerInternal {
     fft_enabled: Arc<Mutex<bool>>,
     pcm_tap: Arc<PcmTap>,
     playlist: Vec<PlaylistItem>,
+    // Playlist positions of the occurrences interrupted by live handoff blocks.
+    interrupted_occurrences: HashMap<HandoffBlockId, usize>,
     current_item: Option<PlayingItem>,
     current_track_index: Option<usize>,
     // Whether `current_track_index` is an index the playback mode maps to a playlist position, as
@@ -658,7 +1039,7 @@ pub(crate) struct PlayerInternal {
     current_track_mapped: bool,
     current_track_path: Option<PathBuf>,
     active_stream_failure: Option<Arc<Mutex<Option<UnavailableReason>>>>,
-    sink: Option<Sink>,
+    sink: Option<Player>,
     _stream: Option<RuneOutputStream>,
     state: InternalPlaybackState,
     pending_load: Option<PendingLoad>,
@@ -675,8 +1056,12 @@ pub(crate) struct PlayerInternal {
     playback_mode: PlaybackMode,
     playback_strategy: Box<dyn PlaybackStrategy>,
     volume: f32,
-    stream_error_sender: mpsc::UnboundedSender<String>,
-    stream_error_receiver: mpsc::UnboundedReceiver<String>,
+    stream_error_sender: mpsc::UnboundedSender<(u64, cpal::Error)>,
+    stream_error_receiver: mpsc::UnboundedReceiver<(u64, cpal::Error)>,
+    // The number of the output that opened last, which `_stream` holds while it is open. Each
+    // output reports its errors with its own number, since a stream that failed can go on
+    // reporting long after another output replaced it.
+    output_generation: u64,
     adaptive_switching: bool,
     // iOS: other apps keep playing while this one does. The audio session reads it; elsewhere it
     // is only kept.
@@ -696,12 +1081,50 @@ pub(crate) struct PlayerInternal {
     // The last progress report sent. A paused track does not send the same one again: it would
     // tell no one anything, ten times a second, and each report wakes the app.
     last_progress: Option<ProgressReport>,
+    // How much of the current track actually played. Seeks move its baseline and a new track
+    // starts it again.
+    listen: ListenProgress,
+    // The load in flight reopens the output for the current track instead of starting a new
+    // listen, so the time heard before the output went away is kept.
+    listen_continues: bool,
     // An interruption paused playback, so playback goes on when the interruption ends. A play,
     // or a track that starts playing, settles it first.
     resume_after_interruption: bool,
+    // A failure advancing through the queue already told the user once, so the failures that
+    // follow it in the same chain are chain continuations. A load that reaches its track ends
+    // the chain, as does one that does not advance it.
+    failure_chain_signaled: bool,
+    // What the last reporting pause answered. A caller that lost the answer pauses again, and
+    // a fresh answer would read the pause the first one applied instead of what it stopped, so
+    // the retry answers the remembered one as long as the player has not moved since: a play,
+    // a plain pause, or a stop settles it.
+    last_pause_report: Option<PausedPlayback>,
     unavailable: HashMap<PlayingItem, UnavailableReason>,
     // Where outputs come from, and how they stop and start again.
     outputs: Arc<dyn Outputs>,
+    host_bridge: Arc<RwLock<Option<Arc<dyn HostBridge>>>>,
+    hosted: Option<HostedPlayback>,
+    // The revision of the last batch sent to a host.
+    host_revision: u64,
+    // Hosts that said they cannot play, and why, until they say they can.
+    hosts_unable: HashMap<String, UnavailableReason>,
+    // Hosts that said their platform player does not show itself in the system's media controls,
+    // until they say otherwise.
+    hosts_unshown: HashSet<String>,
+    // The tracks marked unavailable because their host said it cannot play, with that host, so
+    // that they become available again once it can. A track leaves it once its mark goes, or
+    // once another cause marks it.
+    host_refused: HashMap<PlayingItem, String>,
+    // The last question about a track of the host's run.
+    host_run_request: u64,
+    // How many tracks after the current hosted one its host holds at most: the run limit of the
+    // host contract, which the host plays on through while the player cannot run, so that an
+    // album goes to it whole.
+    host_run_limit: usize,
+    // The revision the session gave the last queue edit, set where the edit is applied so that
+    // the playlist snapshot it produces carries it. Mutations without one, such as the tracks a
+    // session was restored with, leave it.
+    queue_revision: u64,
 }
 
 impl PlayerInternal {
@@ -724,6 +1147,7 @@ impl PlayerInternal {
             fsio,
             source_resolver,
             playlist: Vec::new(),
+            interrupted_occurrences: HashMap::new(),
             current_item: None,
             current_track_index: None,
             current_track_mapped: false,
@@ -748,20 +1172,46 @@ impl PlayerInternal {
             pcm_tap,
             stream_error_sender,
             stream_error_receiver,
+            output_generation: 0,
             adaptive_switching: false,
             mix_with_others: false,
             restore_position: None,
             pending_seek: None,
             output_stale: false,
             last_progress: None,
+            listen: ListenProgress::default(),
+            listen_continues: false,
             resume_after_interruption: false,
+            failure_chain_signaled: false,
+            last_pause_report: None,
             unavailable: HashMap::new(),
             outputs,
+            host_bridge: Arc::new(RwLock::new(None)),
+            hosted: None,
+            host_revision: 0,
+            hosts_unable: HashMap::new(),
+            hosts_unshown: HashSet::new(),
+            host_refused: HashMap::new(),
+            host_run_request: 0,
+            host_run_limit: RUN_LIMIT,
+            queue_revision: 0,
         }
     }
 
+    pub fn with_host_bridge(
+        mut self,
+        host_bridge: Arc<RwLock<Option<Arc<dyn HostBridge>>>>,
+    ) -> Self {
+        self.host_bridge = host_bridge;
+        self
+    }
+
     pub async fn run(&mut self) -> Result<()> {
-        let mut progress_interval = interval(Duration::from_millis(100));
+        let mut progress_interval = interval(PROGRESS_INTERVAL);
+        // After a time that the process did not run, one report comes rather than every one that
+        // was missed.
+        progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_run = Instant::now();
 
         let fft_receiver = match self.realtime_fft.lock() {
             Ok(fft) => fft.subscribe(),
@@ -779,6 +1229,9 @@ impl PlayerInternal {
                         break;
                     }
 
+                    // After a time that the process did not run, a command can come before the
+                    // tick, and must not read the hosted track's place across that time.
+                    self.note_run(&mut last_run);
                     debug!("Received command: {cmd:?}");
                     let (cmd, completion) = match cmd {
                         PlayerCommand::WithCompletion { command, response } => {
@@ -788,7 +1241,7 @@ impl PlayerInternal {
                                 | PlayerCommand::Previous
                                 | PlayerCommand::Switch(_) => true,
                                 PlayerCommand::LoadAtPosition { play, .. } => *play,
-                                PlayerCommand::EditPlaylist(edit) => {
+                                PlayerCommand::EditPlaylist(edit, _) => {
                                     edit.load.as_ref().is_some_and(|load| load.play)
                                         || (edit.load.is_none()
                                             && !edit.tracks.is_empty()
@@ -808,18 +1261,35 @@ impl PlayerInternal {
                         command => (command, None),
                     };
                     self.current_completion = completion;
+                    // The session's revision travels with the command and is stamped where the
+                    // command is applied, so a snapshot any emission after this point carries
+                    // pairs its items with the revision of the edit that produced them. A tagged
+                    // command that leaves the playlist as it is stamps nothing: its edit bumps
+                    // no revision either.
+                    let queue_tag = cmd.queue_tag();
+                    let playlist_before = queue_tag.map(|_| {
+                        self.playlist
+                            .iter()
+                            .map(|entry| (entry.item.clone(), entry.block))
+                            .collect::<Vec<_>>()
+                    });
                     match cmd {
                         PlayerCommand::WithCompletion { .. } => unreachable!(),
                         PlayerCommand::Restore { tracks, index, position, mode } => {
+                            self.last_pause_report = None;
                             self.clear_unavailable(None)?;
                             self.add_to_playlist(tracks, AddMode::AppendToEnd);
                             self.debounce_timer = None;
                             self.send_playlist_updated()?;
                             self.set_playback_mode(mode)?;
+                            self.failure_chain_signaled = false;
                             self.load_at(index, false, false, Some(position))?;
                         },
-                        PlayerCommand::RestoreTagged { entries, index, position, mode } => {
+                        PlayerCommand::RestoreTagged { entries, index, position, mode, revision } => {
+                            self.last_pause_report = None;
+                            self.queue_revision = revision;
                             self.clear_unavailable(None)?;
+                            self.interrupted_occurrences.clear();
                             self.playlist = entries
                                 .into_iter()
                                 .map(|entry| PlaylistItem {
@@ -833,9 +1303,11 @@ impl PlayerInternal {
                             self.playback_strategy.on_playlist_updated(self.playlist.len(), UpdateReason::AddToPlaylist { mode: AddMode::AppendToEnd, index: None, count: self.playlist.len() });
                             self.send_playlist_updated()?;
                             self.set_playback_mode(mode)?;
+                            self.failure_chain_signaled = false;
                             self.load_at(index, false, false, Some(position))?;
                         },
                         PlayerCommand::Load { index } => {
+                            self.last_pause_report = None;
                             if index < self.playlist.len() {
                                 let mapped = self.get_mapped_track_index(index);
                                 self.clear_unavailable(Some(self.playlist[mapped].item.clone()))?;
@@ -843,9 +1315,11 @@ impl PlayerInternal {
                             self.load(Some(index), false, true)?;
                         },
                         PlayerCommand::LoadAtPosition { index, position, play } => {
+                            self.last_pause_report = None;
                             if index < self.playlist.len() {
                                 self.clear_unavailable(Some(self.playlist[index].item.clone()))?;
                             }
+                            self.failure_chain_signaled = false;
                             self.load_at(Some(index), play, false, Some(position))?;
                         },
                         PlayerCommand::LoadComplete { generation, result, item, original_item, path } => {
@@ -862,11 +1336,28 @@ impl PlayerInternal {
                                 self.complete_load_completions(Err(PlayerCommandError::Superseded));
                                 self.active_load_completions = pending.completions;
                                 let (index, mapped) = self.cursor_for_position(pending.position.playlist_index, pending.position.mapped);
+                                // The pending load answers a newer request the user made, so it
+                                // starts over rather than continue the chain it interrupts.
+                                self.failure_chain_signaled = false;
                                 self.load_at(Some(index), pending.play, mapped, pending.restore_position)?;
                                 continue;
                             }
-                            match *result {
+                            let mut refused_by = None;
+                            let result = match *result {
+                                Ok(LoadedSource::Hosted(track)) => match self.check_host(&track) {
+                                    Ok(()) => Ok(LoadedSource::Hosted(track)),
+                                    Err(error) => {
+                                        if self.hosts_unable.contains_key(&track.host) {
+                                            refused_by = Some(track.host);
+                                        }
+                                        Err(error)
+                                    }
+                                },
+                                result => result,
+                            };
+                            match result {
                                 Ok(source) => {
+                                    self.failure_chain_signaled = false;
                                     if let Some(entry) = self.playlist.get_mut(playlist_index)
                                         && entry.item == original_item && entry.item != item
                                     {
@@ -876,23 +1367,69 @@ impl PlayerInternal {
                                     let start = self.restore_position.take();
                                     let (index, mapped) = self.cursor_for_position(playlist_index, position.mapped);
                                     let track = LoadedTrack { item, index, mapped, playlist_index, path };
-                                    if play {
-                                        self.setup_sink(source, track, start)?;
-                                    } else {
-                                        self.loaded_paused(track, start.unwrap_or_default())?;
-                                        self.complete_ready_loads();
+                                    match source {
+                                        LoadedSource::Hosted(hosted) if play => {
+                                            self.start_hosted(hosted, track, start.unwrap_or_default())?;
+                                        }
+                                        // A hosted track that comes up paused waits as a local one
+                                        // does, and the first play loads it again for its host.
+                                        source => {
+                                            self.release_host()?;
+                                            match source {
+                                                LoadedSource::Audio(source) if play => self.setup_sink(source, track, start)?,
+                                                _ => {
+                                                    self.loaded_paused(track, start.unwrap_or_default())?;
+                                                    self.complete_ready_loads();
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 Err(e) => {
                                     error!("Failed to load track: {e:?}");
                                     self.restore_position = None;
                                     let reason = UnavailableReason::classify(&e);
-                                    self.unavailable.insert(item.clone(), reason);
-                                    self.event_sender.send(PlayerEvent::Unavailable(item, reason))?;
-                                    self.complete_load_completions(Err(PlayerCommandError::SourceUnavailable));
-                                    // Advance from the failed load, including when no track has loaded yet.
+                                    // The failed track leaves the scan first, or a wrap of RepeatAll
+                                    // or Shuffle can name it as its own successor.
+                                    self.mark_unavailable(&item, reason, refused_by);
+                                    // The failure of one track of a queue advances playback to
+                                    // the next, so the scan answers whether playback still stops.
                                     let next = self.find_available_after(playlist_index);
-                                    if let Some(next) = next { self.load(Some(next), play, true)?; }
+                                    // Discarded completions (restore at startup) count as
+                                    // unanswered: nobody waits on them, so their failure must
+                                    // still reach the listeners. One chain of failures tells the
+                                    // user once, at its first failure, and the failure the chain
+                                    // stops at belongs to it as much as the ones it skips past.
+                                    let answered = self
+                                        .active_load_completions
+                                        .iter()
+                                        .any(|completion| !completion.response.is_closed());
+                                    let chain_continuation = self.failure_chain_signaled;
+                                    // Whether or not a request answer carries this failure, the
+                                    // user is told: the chain is told once, by either route.
+                                    self.failure_chain_signaled = next.is_some();
+                                    self.event_sender.send(PlayerEvent::Log(InternalLog {
+                                        domain: "playback".into(),
+                                        error: format!("failed to load the track: {e:#}"),
+                                        item: Some(item.clone()),
+                                        failure: Some(reason),
+                                        answered,
+                                        chain_continuation,
+                                    }))?;
+                                    self.flush_playlist_update()?;
+                                    self.event_sender.send(PlayerEvent::Unavailable(item, reason))?;
+                                    // A chain continuation must not answer a pending request with
+                                    // the failure: the chain was already told once, at its first
+                                    // failure, and a request answer carrying it again is a second
+                                    // user-facing report of the same chain. The request is still
+                                    // answered, as playback did advance to the track it names.
+                                    if chain_continuation {
+                                        self.complete_load_completions(Ok(()));
+                                    } else {
+                                        self.complete_load_completions(Err(PlayerCommandError::SourceUnavailable));
+                                    }
+                                    // Advance from the failed load, including when no track has loaded yet.
+                                    if let Some(next) = next { self.load_chain(Some(next), play)?; }
                                     else { self.stop()?; self.event_sender.send(PlayerEvent::EndOfPlaylist)?; }
                                 }
                             }
@@ -901,6 +1438,7 @@ impl PlayerInternal {
                             // A play asked for during an interruption settles it: a late end of
                             // the interruption must not start playback again on its own.
                             self.resume_after_interruption = false;
+                            self.last_pause_report = None;
                             let was_loading = self.state == InternalPlaybackState::Loading;
                             self.play()?;
                             if was_loading {
@@ -910,22 +1448,42 @@ impl PlayerInternal {
                         PlayerCommand::Pause => {
                             // A pause asked for during an interruption holds after it ends.
                             self.resume_after_interruption = false;
+                            self.last_pause_report = None;
                             self.pause()?;
                         },
                         PlayerCommand::PauseReporting { response } => {
-                            let paused = if self.plays_or_starts_playing() {
+                            // A retry of a reporting pause whose answer was lost finds the
+                            // player already paused by the first one, so it answers what the
+                            // first reported while nothing has moved since. Any other pause
+                            // reads the state fresh.
+                            let fresh = if self.plays_or_starts_playing() {
                                 PausedPlayback::Playing
                             } else {
                                 PausedPlayback::NotPlaying
                             };
+                            let paused = match (fresh, self.last_pause_report) {
+                                (PausedPlayback::NotPlaying, Some(remembered)) => remembered,
+                                _ => fresh,
+                            };
                             self.resume_after_interruption = false;
                             self.pause()?;
+                            self.last_pause_report = Some(paused);
                             let _ = response.send(paused);
                         },
-                        PlayerCommand::Stop => self.stop()?,
-                        PlayerCommand::Next => self.next()?,
-                        PlayerCommand::Previous => self.previous()?,
+                        PlayerCommand::Stop => {
+                            self.last_pause_report = None;
+                            self.stop()?
+                        },
+                        PlayerCommand::Next => {
+                            self.last_pause_report = None;
+                            self.next()?
+                        },
+                        PlayerCommand::Previous => {
+                            self.last_pause_report = None;
+                            self.previous()?
+                        },
                         PlayerCommand::Switch(index) => {
+                            self.last_pause_report = None;
                             if index >= self.playlist.len() {
                                 self.complete_current(Err(PlayerCommandError::CannotApply));
                             } else {
@@ -941,10 +1499,10 @@ impl PlayerInternal {
                                 }
                             }
                         }
-                        PlayerCommand::AddToPlaylist { tracks, mode } => {
+                        PlayerCommand::AddToPlaylist { tracks, mode, .. } => {
                             self.add_to_playlist(tracks, mode);
                         },
-                        PlayerCommand::EditPlaylist(edit) => {
+                        PlayerCommand::EditPlaylist(edit, _) => {
                             let add_mode = match edit.placement {
                                 PlaylistPlacement::Replace | PlaylistPlacement::AppendToEnd => {
                                     AddMode::AppendToEnd
@@ -967,22 +1525,45 @@ impl PlayerInternal {
                             if let Some(mode) = edit.playback_mode {
                                 self.set_playback_mode(mode)?;
                             }
+                            let mut started = false;
                             if let Some(load) = edit.load {
+                                self.failure_chain_signaled = false;
+                                // An edit that loads takes playback over, paused or playing, as
+                                // a session handed back does, so the report an older handoff
+                                // left must not answer a pause that follows.
+                                self.last_pause_report = None;
                                 self.load_at(
                                     Some(insertion + load.start_index),
                                     load.play,
                                     false,
                                     Some(load.position),
                                 )?;
+                                started = load.play;
                             } else if added
                                 && edit.placement == PlaylistPlacement::PlayNext
                                 && self.current_queue_edit_index().is_none()
                             {
+                                self.failure_chain_signaled = false;
+                                self.last_pause_report = None;
                                 self.load_at(Some(insertion), true, false, Some(Duration::ZERO))?;
+                                started = true;
+                            }
+                            if let Some(report) = edit.started_playback {
+                                let _ = report.send(started);
                             }
                         },
-                        PlayerCommand::HandoffLoad { tracks, block, start_index, position, play, playback_mode, response } => {
+                        PlayerCommand::HandoffLoad { tracks, block, start_index, position, play, playback_mode, response, .. } => {
+                            // A session handed back replaces what an older handoff of this
+                            // player stopped, paused or playing, so the report it left must
+                            // not answer a pause that follows.
+                            self.last_pause_report = None;
                             let interrupted = self.interrupted_item();
+                            if let InterruptedItem::Item { index_hint, item, .. } = &interrupted
+                                && !tracks.is_empty()
+                                && self.playlist.get(*index_hint).is_some_and(|entry| &entry.item == item)
+                            {
+                                self.interrupted_occurrences.insert(block, *index_hint);
+                            }
                             let current_index = self.current_queue_edit_index()
                                 .and_then(|_| self.current_playlist_index());
                             let insertion = current_index.map_or(self.playlist.len(), |index| index + 1);
@@ -995,6 +1576,7 @@ impl PlayerInternal {
                                 self.set_playback_mode(mode)?;
                             }
                             if let Some(start_index) = start_index {
+                                self.failure_chain_signaled = false;
                                 self.load_at(Some(insertion + start_index), play, false, Some(position))?;
                             }
                             let _ = response.send(HandoffLoadResult {
@@ -1002,16 +1584,16 @@ impl PlayerInternal {
                                 items: self.playlist.iter().map(queue_entry).collect(),
                             });
                         },
-                        PlayerCommand::TakeBackBlock { block, interrupted, response } => {
+                        PlayerCommand::TakeBackBlock { block, interrupted, resume, response, .. } => {
+                            self.last_pause_report = None;
                             if !self.playlist.iter().any(|item| item.block == Some(block)) {
                                 let _ = response.send(None);
                                 continue;
                             }
                             let current_index = self.current_playlist_index();
-                            let current_item = self.current_item.clone();
                             let was_playing = self.plays_or_starts_playing();
                             let was_inside = self.state != InternalPlaybackState::Stopped
-                                && current_item.is_some()
+                                && self.current_item.is_some()
                                 && current_index
                                 .and_then(|index| self.playlist.get(index))
                                 .is_some_and(|item| item.block == Some(block));
@@ -1029,26 +1611,58 @@ impl PlayerInternal {
                             let indices = self.playlist.iter().enumerate()
                                 .filter_map(|(index, item)| (item.block == Some(block)).then_some(index))
                                 .collect::<Vec<_>>();
-                            for index in indices.into_iter().rev() {
+                            let interrupted_occurrence = self.interrupted_occurrences.remove(&block)
+                                .and_then(|index| {
+                                    let removed_before = indices.partition_point(|&removed| removed < index);
+                                    (indices.get(removed_before) != Some(&index)).then_some(index - removed_before)
+                                });
+                            for index in indices.iter().copied().rev() {
                                 self.remove_from_playlist(index)?;
                             }
-                            if was_inside {
-                                match interrupted {
-                                    InterruptedItem::Nothing => self.stop()?,
-                                    InterruptedItem::Item { index_hint, item, position } => {
-                                        let index = self.playlist.iter().position(|entry| entry.item == item)
-                                            .unwrap_or_else(|| index_hint.min(self.playlist.len().saturating_sub(1)));
+                            // A rollback undoes the handoff wherever the failure recovery left
+                            // the player: the interrupted state replaces whatever plays now. An
+                            // ordinary handback restores it only while the player is still
+                            // inside the block, and keeps a track outside it.
+                            if resume || was_inside {
+                                let (interrupted_item, playback_mode, playing) = match interrupted {
+                                    InterruptedItem::Nothing { playback_mode } => (None, playback_mode, false),
+                                    InterruptedItem::Item { index_hint, item, position, playback_mode, playing } =>
+                                        (Some((index_hint, item, position)), playback_mode, playing),
+                                };
+                                // The mode the load replaced and the state the interruption
+                                // stopped come back with the rollback.
+                                if resume && let Some(mode) = playback_mode {
+                                    self.set_playback_mode(mode)?;
+                                }
+                                match interrupted_item {
+                                    None => self.stop()?,
+                                    Some((index_hint, item, position)) => {
                                         if self.playlist.is_empty() {
                                             self.stop()?;
                                         } else {
+                                            // Restored sessions and removed occurrences still use
+                                            // the hint to find the closest surviving copy.
+                                            let index = interrupted_occurrence
+                                                .filter(|&index| self.playlist.get(index).is_some_and(|entry| entry.item == item))
+                                                .or_else(|| self.playlist.iter().enumerate()
+                                                    .filter(|(_, entry)| entry.item == item)
+                                                    .min_by_key(|(index, _)| index.abs_diff(index_hint))
+                                                    .map(|(index, _)| index))
+                                                .unwrap_or_else(|| index_hint.min(self.playlist.len() - 1));
+                                            // A rollback load is no part of the failure chain that
+                                            // led here, so its failure is told on its own.
+                                            self.failure_chain_signaled = false;
                                             self.load_at(Some(index), false, false, Some(position))?;
+                                            if resume && playing {
+                                                self.play()?;
+                                            }
                                         }
                                     }
                                 }
-                            } else if let Some(item) = current_item {
-                                self.current_track_index = self.playlist.iter()
-                                    .position(|entry| entry.item == item);
-                                self.current_track_mapped = false;
+                            } else if self.current_item.is_some() {
+                                let current = self.current_track_request();
+                                self.current_track_index = current.map(|(index, _)| index);
+                                self.current_track_mapped = current.is_some_and(|(_, mapped)| mapped);
                             }
                             let _ = response.send(Some(TakeBackBlockResult {
                                 items: block_items,
@@ -1059,11 +1673,12 @@ impl PlayerInternal {
                                 playing: was_playing,
                             }));
                         },
-                        PlayerCommand::ClearHandoffBlocks { response } => {
+                        PlayerCommand::ClearHandoffBlocks { response, .. } => {
                             let mut changed = false;
                             for item in &mut self.playlist {
                                 changed |= item.block.take().is_some();
                             }
+                            self.interrupted_occurrences.clear();
                             if changed {
                                 self.schedule_playlist_update();
                             }
@@ -1072,9 +1687,9 @@ impl PlayerInternal {
                                 items: self.playlist.iter().map(queue_entry).collect(),
                             });
                         },
-                        PlayerCommand::RemoveFromPlaylist { index } => self.remove_from_playlist(index)?,
-                        PlayerCommand::ClearPlaylist => self.clear_playlist()?,
-                        PlayerCommand::MovePlayListItem {old_index, new_index} => {
+                        PlayerCommand::RemoveFromPlaylist { index, .. } => self.remove_from_playlist(index)?,
+                        PlayerCommand::ClearPlaylist { .. } => self.clear_playlist()?,
+                        PlayerCommand::MovePlayListItem { old_index, new_index, .. } => {
                             self.move_playlist_item(old_index, new_index);
                         },
                         PlayerCommand::SetPlaybackMode(mode) => self.set_playback_mode(mode)?,
@@ -1091,7 +1706,23 @@ impl PlayerInternal {
                                 .context("Failed to send player status barrier")?;
                         },
                         PlayerCommand::Output(event) => self.output_event(event)?,
+                        PlayerCommand::Hosted(event) => self.host_event(event)?,
+                        PlayerCommand::HostRunResolved { request, track } => {
+                            self.host_run_resolved(request, track);
+                        }
                     };
+                    if let (Some(revision), Some(before)) = (queue_tag, playlist_before) {
+                        let after = self
+                            .playlist
+                            .iter()
+                            .map(|entry| (entry.item.clone(), entry.block))
+                            .collect::<Vec<_>>();
+                        if after != before {
+                            self.queue_revision = revision;
+                        }
+                    }
+                    // Whatever the command changed, the host holds the tracks that follow.
+                    self.sync_host_run();
                     self.complete_current(Ok(()));
                 },
                 Ok(fft_data) = fft_receiver.recv() => {
@@ -1100,7 +1731,10 @@ impl PlayerInternal {
                     }
                 },
                 _ = progress_interval.tick() => {
-                    if self.state != InternalPlaybackState::Stopped {
+                    self.note_run(&mut last_run);
+                    // Only the tick judges a host's deadline, once it left out a time the process
+                    // did not run: a command taken before it may report progress too.
+                    if self.state != InternalPlaybackState::Stopped && !self.fail_overdue_host()? {
                         self.send_progress()?;
                     }
                 },
@@ -1115,8 +1749,8 @@ impl PlayerInternal {
                     self.debounce_timer = None;
                     self.send_playlist_updated()?;
                 },
-                Some(error_message) = self.stream_error_receiver.recv() => {
-                    self.stream_failed(&error_message)?;
+                Some((generation, error)) = self.stream_error_receiver.recv() => {
+                    self.stream_failed(generation, &error)?;
                 },
                 _ = self.cancellation_token.cancelled() => {
                     debug!("Cancellation token triggered, exiting run loop");
@@ -1130,13 +1764,38 @@ impl PlayerInternal {
     }
 
     fn load(&mut self, index: Option<usize>, play: bool, mapped: bool) -> Result<()> {
+        // A load that does not continue a failure chain starts over: the chain is told once, so
+        // it ends wherever playback leaves it.
+        self.failure_chain_signaled = false;
         self.load_at(index, play, mapped, None)
     }
 
-    // Whether playback plays, or starts once the track that is loading is ready.
+    // A load that advances the chain of failures playback already told the user once. Only the
+    // first failure of the chain is told again when no request answers carry it: each track the
+    // chain skips would tell the user otherwise, one report per skipped track.
+    fn load_chain(&mut self, index: Option<usize>, play: bool) -> Result<()> {
+        self.load_chained(index, play)
+    }
+
+    fn load_chained(&mut self, index: Option<usize>, play: bool) -> Result<()> {
+        // `load_at` ends the failure chain for every load that does not continue it, so this
+        // raises the chain again around the one call that does.
+        let chain = self.failure_chain_signaled;
+        let result = self.load_at(index, play, true, None);
+        self.failure_chain_signaled = chain;
+        result
+    }
+
+    // Whether playback plays, or starts once the track that is loading is ready. A load
+    // queued behind the one in flight takes over once that completes, so its answer stands
+    // over the one of the active load.
     fn plays_or_starts_playing(&self) -> bool {
         self.state == InternalPlaybackState::Playing
-            || (self.state == InternalPlaybackState::Loading && self.play_when_loaded)
+            || (self.state == InternalPlaybackState::Loading
+                && self
+                    .pending_load
+                    .as_ref()
+                    .map_or(self.play_when_loaded, |pending| pending.play))
     }
 
     // Loads a track that seeks to `restore_position` once it is ready. The position belongs to
@@ -1148,6 +1807,11 @@ impl PlayerInternal {
         mapped: bool,
         restore_position: Option<Duration>,
     ) -> Result<()> {
+        if index.is_some() {
+            // A load starts a new listen unless its caller reopens the output for the current
+            // track and marks the load as a continuation.
+            self.listen_continues = false;
+        }
         if self.state == InternalPlaybackState::Loading {
             if let Some(index) = index {
                 debug!("Load {index} queued while another track is loading; newest request wins");
@@ -1188,6 +1852,7 @@ impl PlayerInternal {
                 return Ok(());
             }
 
+            self.cut_host_run();
             self.load_generation = self.load_generation.wrapping_add(1);
             let generation = self.load_generation;
             self.play_when_loaded = play;
@@ -1261,7 +1926,7 @@ impl PlayerInternal {
                             let source = open_local_source(fsio, path.clone())
                                 .await
                                 .with_context(|| format!("Failed to open file: {path:?}"))?;
-                            Ok((source, path, resolved_item.clone()))
+                            Ok((source.into(), path, resolved_item.clone()))
                         }
                         PlayingItem::LibraryTrack { .. }
                             if matches!(library_track_key, Some(LibraryTrackKey::Rune(_))) =>
@@ -1278,7 +1943,7 @@ impl PlayerInternal {
                                 );
                                 if requires_stream {
                                     let (source, path) = open_library_stream(resolver, id).await?;
-                                    return Ok((source, path, resolved_item.clone()));
+                                    return Ok((source.into(), path, resolved_item.clone()));
                                 }
                                 resolver
                                     .local_path(id)
@@ -1295,23 +1960,31 @@ impl PlayerInternal {
                             let source = open_local_source(fsio, path.clone())
                                 .await
                                 .with_context(|| format!("Failed to open file: {path:?}"))?;
-                            Ok((source, path, resolved_item.clone()))
+                            Ok((source.into(), path, resolved_item.clone()))
                         }
                         PlayingItem::LibraryTrack { library_id, .. }
-                            if matches!(library_track_key, Some(LibraryTrackKey::Subsonic(_))) =>
+                            if matches!(library_track_key, Some(LibraryTrackKey::Service(_))) =>
                         {
                             let resolver = resolver
                                 .as_ref()
-                                .context("Subsonic playback resolver unavailable")?;
-                            let item = SubsonicItem {
+                                .context("Service playback resolver unavailable")?;
+                            let item = ServiceItem {
                                 library_id: *library_id,
-                                track_id: match library_track_key.as_ref() {
-                                    Some(LibraryTrackKey::Subsonic(track)) => track.clone(),
-                                    _ => bail!("Subsonic track key unavailable"),
+                                track: match library_track_key.as_ref() {
+                                    Some(LibraryTrackKey::Service(track)) => track.clone(),
+                                    _ => bail!("Service track key unavailable"),
                                 },
                             };
-                            let (source, path) = open_subsonic_stream(resolver, item).await?;
-                            Ok((source, path, resolved_item.clone()))
+                            match resolver.resolve_service(item).await? {
+                                ServiceTarget::Stream(remote) => {
+                                    let (source, path) = open_service_stream(remote).await?;
+                                    Ok((source.into(), path, resolved_item.clone()))
+                                }
+                                ServiceTarget::Hosted(track) => {
+                                    let path = track.path();
+                                    Ok((LoadedSource::Hosted(track), path, resolved_item.clone()))
+                                }
+                            }
                         }
                         PlayingItem::LibraryTrack { .. } => {
                             bail!("library track resolver unavailable")
@@ -1326,10 +1999,11 @@ impl PlayerInternal {
                                 CancellationToken::new(),
                                 failed.clone(),
                             );
-                            let decoder =
+                            let mut decoder =
                                 probe_decoder(reader, ext.map(str::to_owned), None).await?;
+                            decoder.set_failure_sink(failed.clone());
                             Ok((
-                                AnySource::Online(rune_buffered(decoder), failed),
+                                AnySource::Online(rune_buffered(decoder), failed).into(),
                                 PathBuf::new(),
                                 resolved_item.clone(),
                             ))
@@ -1372,18 +2046,18 @@ impl PlayerInternal {
         Ok(())
     }
 
-    fn complete_current(&mut self, result: std::result::Result<(), PlayerCommandError>) {
+    fn complete_current(&mut self, result: result::Result<(), PlayerCommandError>) {
         if let Some(completion) = self.current_completion.take() {
             let _ = completion.response.send(result);
         }
     }
 
-    fn complete_load_completions(&mut self, result: std::result::Result<(), PlayerCommandError>) {
-        Self::complete_completions(std::mem::take(&mut self.active_load_completions), result);
+    fn complete_load_completions(&mut self, result: result::Result<(), PlayerCommandError>) {
+        Self::complete_completions(mem::take(&mut self.active_load_completions), result);
     }
 
     fn complete_ready_loads(&mut self) {
-        let completions = std::mem::take(&mut self.active_load_completions);
+        let completions = mem::take(&mut self.active_load_completions);
         for completion in completions {
             let result = if completion.requires_playing {
                 Err(PlayerCommandError::Superseded)
@@ -1395,7 +2069,7 @@ impl PlayerInternal {
     }
 
     fn complete_output_failure(&mut self) {
-        let completions = std::mem::take(&mut self.active_load_completions);
+        let completions = mem::take(&mut self.active_load_completions);
         for completion in completions {
             let result = if completion.requires_playing {
                 Err(PlayerCommandError::OutputUnavailable)
@@ -1408,7 +2082,7 @@ impl PlayerInternal {
 
     fn complete_completions(
         completions: Vec<CommandCompletion>,
-        result: std::result::Result<(), PlayerCommandError>,
+        result: result::Result<(), PlayerCommandError>,
     ) {
         for completion in completions {
             let _ = completion.response.send(result);
@@ -1421,7 +2095,7 @@ impl PlayerInternal {
         }
     }
 
-    fn open_output(&self) -> Result<(RuneOutputStream, RuneOutputStreamHandle)> {
+    fn open_output(&mut self) -> Result<(RuneOutputStream, RuneOutputStreamHandle)> {
         // Whatever asked to play, the session is set up and active again before a stream starts:
         // an interruption or a reset of the media services leaves it inactive. A session that
         // cannot be activated, as during a call, fails the open, and the track waits paused for
@@ -1430,10 +2104,12 @@ impl PlayerInternal {
         if !crate::ios_session::activate(self.mix_with_others) {
             bail!("the audio session could not be activated");
         }
+        self.output_generation = self.output_generation.wrapping_add(1);
+        let generation = self.output_generation;
         let error_sender = self.stream_error_sender.clone();
         self.outputs
             .open(Arc::new(move |error| {
-                let _ = error_sender.send(error.to_string());
+                let _ = error_sender.send((generation, error));
             }))
             .context("Failed to create output stream")
     }
@@ -1489,7 +2165,7 @@ impl PlayerInternal {
             Duration::from_millis(12),
             move |_sample: &mut SharedSource<_>| {
                 if let Ok(guard) = source_for_fft.lock() {
-                    let data: Option<Vec<i16>> = guard.current_samples();
+                    let data: Option<Vec<i16>> = guard.current_samples().map(spectrum_frame);
                     if let Some(data) = data
                         && fft_tx.send(data).is_err()
                     {
@@ -1534,9 +2210,20 @@ impl PlayerInternal {
             })
             .context("Failed to send Playing event")?;
         self.state = InternalPlaybackState::Playing;
+        self.start_listen(position, true, Instant::now());
         self.complete_load_completions(Ok(()));
 
         Ok(())
+    }
+
+    // Starts a new listen, or keeps the one that an output reopen carries on. A seek that moved
+    // the baseline has already counted the segment before it.
+    fn start_listen(&mut self, position: Duration, playing: bool, observed_at: Instant) {
+        if std::mem::take(&mut self.listen_continues) {
+            self.listen.rebase(position, playing, observed_at);
+        } else {
+            self.listen.reset(position, playing, observed_at);
+        }
     }
 
     // A track that came up paused stays current without an output, as `Loaded` at `position`.
@@ -1562,6 +2249,7 @@ impl PlayerInternal {
                 position,
             })
             .context("Failed to send Loaded event")?;
+        self.start_listen(position, false, Instant::now());
         Ok(())
     }
 
@@ -1594,6 +2282,9 @@ impl PlayerInternal {
         let loading = self.state == InternalPlaybackState::Loading;
         if loading {
             self.set_play_when_loaded(true);
+        }
+        if self.hosted.is_some() {
+            return self.set_hosted_playing(true, loading);
         }
 
         if !loading && self.output_stale && self.current_track_index.is_some() {
@@ -1635,6 +2326,14 @@ impl PlayerInternal {
 
         if self.current_track_index.is_some() {
             let position = self.current_position().unwrap_or_default();
+            // Count the segment that ended here before moving the baseline. A repeated Play at
+            // the same position keeps the interval it already has; a paused track adds nothing.
+            let was_playing = self.state == InternalPlaybackState::Playing;
+            let observed_at = Instant::now();
+            self.listen.update(position, was_playing, observed_at);
+            if !was_playing {
+                self.listen.rebase(position, !loading, observed_at);
+            }
             self.send_track_state(true, position)?;
             if !loading {
                 self.state = InternalPlaybackState::Playing;
@@ -1649,6 +2348,9 @@ impl PlayerInternal {
         if loading {
             self.set_play_when_loaded(false);
         }
+        if self.hosted.is_some() {
+            return self.set_hosted_playing(false, loading);
+        }
 
         if let Some(sink) = &self.sink {
             sink.pause();
@@ -1657,6 +2359,7 @@ impl PlayerInternal {
 
             if self.current_track_index.is_some() {
                 let position = self.current_position().unwrap_or_default();
+                self.listen.update(position, false, Instant::now());
                 self.send_track_state(false, position)?;
                 if !loading {
                     self.state = InternalPlaybackState::Paused;
@@ -1712,6 +2415,10 @@ impl PlayerInternal {
 
     fn output_event(&mut self, event: OutputEvent) -> Result<()> {
         info!("Audio output event: {event:?}");
+        // The host of a hosted track owns its audio session, unless a track that loads takes over.
+        if self.hosted.is_some() && self.state != InternalPlaybackState::Loading {
+            return Ok(());
+        }
         match event {
             OutputEvent::Interrupted => {
                 // The system stopped the output, and pausing stops it on this side too. The same
@@ -1741,7 +2448,7 @@ impl PlayerInternal {
                 }
             }
             OutputEvent::InterruptionEnded { resume } => {
-                if std::mem::take(&mut self.resume_after_interruption) && resume {
+                if mem::take(&mut self.resume_after_interruption) && resume {
                     self.play()?;
                 }
             }
@@ -1768,14 +2475,26 @@ impl PlayerInternal {
     }
 
     // The output stream reported an error, such as headphones that were disconnected. The track
-    // pauses in place rather than playing on through another device. A stream that fails tends
-    // to report it more than once, and a stale stream is done with already.
-    fn stream_failed(&mut self, error: &str) -> Result<()> {
-        error!("The audio output failed: {error}");
-        if self.sink.is_none() || self.output_stale {
+    // pauses in place rather than playing on through another device. The stream plays nothing
+    // more, so it is closed at once: as long as it is open, a failed stream goes on reporting, on
+    // Linux as fast as it can. A stale stream is done with already, and a stream that was
+    // replaced, whose reports can come long after it, says nothing about the output that plays.
+    // An error that does not end the output, such as an underrun, changes nothing: the stream plays
+    // on.
+    fn stream_failed(&mut self, generation: u64, error: &cpal::Error) -> Result<()> {
+        if !ends_the_output(error) {
+            debug!("The audio output plays on after an error: {error}");
             return Ok(());
         }
-        self.output_lost()
+        error!("The audio output failed: {error}");
+        if generation != self.output_generation {
+            return Ok(());
+        }
+        if self.sink.is_some() && !self.output_stale {
+            self.output_lost()?;
+        }
+        self._stream = None;
+        Ok(())
     }
 
     fn mark_output_stale(&mut self) {
@@ -1833,6 +2552,9 @@ impl PlayerInternal {
             return Ok(());
         }
         let position = self.current_position().unwrap_or_default();
+        // Count what played up to here, then keep the total across the load that opens the new
+        // output. The old sink plays nothing more.
+        self.listen.update(position, false, Instant::now());
         // The load starts at the place, so the old sink no longer keeps a seek of its own.
         self.pending_seek = None;
         if let Some(sink) = &self.sink {
@@ -1844,7 +2566,12 @@ impl PlayerInternal {
             return self.stop();
         };
         info!("Opening the audio output again at {position:?}");
-        self.load_at(Some(index), true, mapped, Some(position))
+        self.failure_chain_signaled = false;
+        let result = self.load_at(Some(index), true, mapped, Some(position));
+        if result.is_ok() {
+            self.listen_continues = true;
+        }
+        result
     }
 
     // How to load the current track again: the way it was loaded, while that still leads to it,
@@ -1913,6 +2640,7 @@ impl PlayerInternal {
         self.state = InternalPlaybackState::Stopped;
         // The output plays nothing more: the next track opens one of its own.
         self.suspend_output();
+        let hosted = self.release_host()?;
         if let Some(sink) = self.sink.take() {
             sink.stop();
             info!("Playback stopped");
@@ -1920,8 +2648,9 @@ impl PlayerInternal {
                 .send(PlayerEvent::Stopped)
                 .with_context(|| "Failed to send Stopped event")?;
             self.state = InternalPlaybackState::Stopped;
-        } else if self.output_stale {
-            // A track whose output failed to open still shows as paused.
+        } else if self.output_stale || hosted {
+            // A track whose output failed to open still shows as paused, and a hosted track has
+            // no sink.
             self.event_sender
                 .send(PlayerEvent::Stopped)
                 .with_context(|| "Failed to send Stopped event")?;
@@ -1933,13 +2662,23 @@ impl PlayerInternal {
         self.resume_after_interruption = false;
         self.restore_position = None;
         self.pending_seek = None;
+        self.listen_continues = false;
+        self.listen.reset(Duration::ZERO, false, Instant::now());
         Ok(())
     }
 
     fn next(&mut self) -> Result<()> {
+        if self.skip_to_host_next()? {
+            return Ok(());
+        }
+        self.next_with(true)
+    }
+
+    // Loads the next track, playing or paused.
+    fn next_with(&mut self, play: bool) -> Result<()> {
         if let Some(index) = self.current_track_index {
             if let Some(next_index) = self.playback_strategy.next(index, self.playlist.len()) {
-                self.load(Some(next_index), true, true)?;
+                self.load(Some(next_index), play, true)?;
             } else {
                 info!("End of playlist reached");
                 self.event_sender
@@ -1992,6 +2731,9 @@ impl PlayerInternal {
     // Where the current track stands: where a seek put it while its output was stopped, where it
     // starts once an output opens while it has none that plays, or else where its sink is.
     fn current_position(&self) -> Option<Duration> {
+        if let Some(hosted) = &self.hosted {
+            return Some(hosted.position());
+        }
         if let Some(position) = self.pending_seek {
             return Some(position);
         }
@@ -2024,6 +2766,9 @@ impl PlayerInternal {
             warn!("Seek to {seconds} s ignored: it is no place in a track");
             return Ok(SeekOutcome::CannotApply);
         };
+        if self.hosted.is_some() {
+            return self.seek_hosted(position);
+        }
 
         if self.output_stale {
             // A stale stream never takes the seek, and waiting for it would stall the player.
@@ -2037,9 +2782,17 @@ impl PlayerInternal {
                 return Ok(SeekOutcome::Deferred);
             }
             // Keep the place instead, and the next play opens a new stream there.
+            let current = self.current_position().unwrap_or_default();
             self.pending_seek = None;
             if self.current_track_index.is_some() {
+                let observed_at = Instant::now();
+                self.listen.update(
+                    current,
+                    self.state == InternalPlaybackState::Playing,
+                    observed_at,
+                );
                 self.restore_position = Some(position);
+                self.listen.rebase(position, false, observed_at);
                 self.send_track_state(false, position)?;
                 return Ok(SeekOutcome::Applied);
             }
@@ -2049,7 +2802,15 @@ impl PlayerInternal {
         if self.output_suspended() {
             // Seeking on a stopped output would wait forever. The track keeps the place, and the
             // next play seeks there once the output runs again.
+            let current = self.current_position().unwrap_or_default();
+            let observed_at = Instant::now();
+            self.listen.update(
+                current,
+                self.state == InternalPlaybackState::Playing,
+                observed_at,
+            );
             self.pending_seek = Some(position);
+            self.listen.rebase(position, false, observed_at);
             self.send_track_state(false, position)?;
             return Ok(SeekOutcome::Applied);
         }
@@ -2058,13 +2819,21 @@ impl PlayerInternal {
             warn!("Seek command received but no track is loaded");
             return Ok(SeekOutcome::CannotApply);
         };
+        let before = sink.get_pos();
+        let playing = self.state == InternalPlaybackState::Playing;
+        let observed_at = Instant::now();
+        self.listen.update(before, playing, observed_at);
         if let Err(e) = sink.try_seek(position) {
             error!("Failed to seek: {e:#?}");
+            // The failed seek leaves the track where it was; start the interval again from
+            // there so the time spent trying is not counted as listening.
+            self.listen.rebase(before, playing, Instant::now());
             return Ok(SeekOutcome::CannotApply);
         }
         info!("Seeking to position: {seconds} s");
         let position = sink.get_pos();
-        self.send_track_state(self.state == InternalPlaybackState::Playing, position)?;
+        self.listen.rebase(position, playing, Instant::now());
+        self.send_track_state(playing, position)?;
         Ok(SeekOutcome::Applied)
     }
 
@@ -2158,15 +2927,20 @@ impl PlayerInternal {
     }
 
     fn interrupted_item(&self) -> InterruptedItem {
+        let playback_mode = Some(self.playback_mode);
+        // A track that shows as paused without output keeps its selection inside as Stopped;
+        // it is interrupted the same as any paused track. A genuinely stopped target, whose
+        // stop cleared the stale output, interrupts nothing.
+        let interrupted = self.state != InternalPlaybackState::Stopped || self.output_stale;
         match (self.current_track_index, self.current_item.as_ref()) {
-            (Some(index_hint), Some(item)) if self.state != InternalPlaybackState::Stopped => {
-                InterruptedItem::Item {
-                    index_hint: self.current_playlist_index().unwrap_or(index_hint),
-                    item: item.clone(),
-                    position: self.current_position().unwrap_or_default(),
-                }
-            }
-            _ => InterruptedItem::Nothing,
+            (Some(index_hint), Some(item)) if interrupted => InterruptedItem::Item {
+                index_hint: self.current_playlist_index().unwrap_or(index_hint),
+                item: item.clone(),
+                position: self.current_position().unwrap_or_default(),
+                playback_mode,
+                playing: self.plays_or_starts_playing(),
+            },
+            _ => InterruptedItem::Nothing { playback_mode },
         }
     }
 
@@ -2183,6 +2957,12 @@ impl PlayerInternal {
             // the surviving occurrence before the old map is replaced.
             let current_position = self.resolved_current_position();
             let removed = self.playlist.remove(index);
+            if let Some(block) = removed.block
+                && self.interrupted_occurrences.contains_key(&block)
+                && !self.playlist.iter().any(|entry| entry.block == Some(block))
+            {
+                self.interrupted_occurrences.remove(&block);
+            }
             self.clear_unavailable(Some(removed.item))?;
             self.playback_strategy.on_playlist_updated(
                 self.playlist.len(),
@@ -2232,6 +3012,13 @@ impl PlayerInternal {
         shuffle_order_changed: bool,
         relocate: impl Fn(usize) -> Option<usize>,
     ) {
+        self.interrupted_occurrences.retain(|_, position| {
+            let Some(relocated) = relocate(*position) else {
+                return false;
+            };
+            *position = relocated;
+            true
+        });
         if let Some(position) = current_position.and_then(&relocate) {
             self.set_current_position(position, self.current_track_mapped || shuffle_order_changed);
         }
@@ -2256,6 +3043,7 @@ impl PlayerInternal {
         }
         self.clear_unavailable(None)?;
         self.playlist.clear();
+        self.interrupted_occurrences.clear();
         self.playback_strategy
             .on_playlist_updated(0, UpdateReason::ClearPlaylist);
         self.current_track_index = None;
@@ -2267,12 +3055,14 @@ impl PlayerInternal {
         self.resume_after_interruption = false;
         self.sink = None;
         self._stream = None;
+        self.release_host()?;
         info!("Playlist cleared");
         self.event_sender
             .send(PlayerEvent::Stopped)
             .with_context(|| "Failed to send Stopped event")?;
         self.schedule_playlist_update();
         self.state = InternalPlaybackState::Stopped;
+        self.listen.reset(Duration::ZERO, false, Instant::now());
 
         Ok(())
     }
@@ -2302,7 +3092,7 @@ impl PlayerInternal {
     // Next and Previous use a strategy cursor, while a queue edit and a track
     // that is loading refer to the occurrence's physical playlist position.
     fn cursor_for_position(&self, position: usize, mapped: bool) -> (usize, bool) {
-        if !mapped || self.playback_mode != PlaybackMode::Shuffle {
+        if self.playback_mode != PlaybackMode::Shuffle {
             return (position, mapped);
         }
         if let Some(cursor) =
@@ -2310,7 +3100,7 @@ impl PlayerInternal {
         {
             (cursor, true)
         } else {
-            (position, false)
+            (position, mapped)
         }
     }
 
@@ -2349,16 +3139,48 @@ impl PlayerInternal {
         None
     }
 
+    // The Unavailable reports make listeners resend their playlist snapshot, and a pending
+    // debounced update still describes the queue from before the edit that raised them. That
+    // stale snapshot must not arrive after the resend, or a listener that tracks edits — such
+    // as the session store's handoff records — applies them in the wrong order.
+    fn flush_playlist_update(&mut self) -> Result<()> {
+        if self.debounce_timer.take().is_some() {
+            self.send_playlist_updated()?;
+        }
+        Ok(())
+    }
+
+    // Marks `item` unavailable. `refused_by` names the host whose saying that it cannot play is
+    // the cause, so that the mark goes once that host can play. A mark of any other cause stays
+    // then, even where it replaces such a mark.
+    fn mark_unavailable(
+        &mut self,
+        item: &PlayingItem,
+        reason: UnavailableReason,
+        refused_by: Option<String>,
+    ) {
+        self.unavailable.insert(item.clone(), reason);
+        match refused_by {
+            Some(host) => self.host_refused.insert(item.clone(), host),
+            None => self.host_refused.remove(item),
+        };
+    }
+
     fn clear_unavailable(&mut self, item: Option<PlayingItem>) -> Result<()> {
         let changed = match &item {
-            Some(item) => self.unavailable.remove(item).is_some(),
+            Some(item) => {
+                self.host_refused.remove(item);
+                self.unavailable.remove(item).is_some()
+            }
             None => {
+                self.host_refused.clear();
                 let changed = !self.unavailable.is_empty();
                 self.unavailable.clear();
                 changed
             }
         };
         if changed {
+            self.flush_playlist_update()?;
             self.event_sender
                 .send(PlayerEvent::UnavailableCleared(item))
                 .context("Failed to clear unavailable status")?;
@@ -2374,6 +3196,25 @@ impl PlayerInternal {
         // A track reports where a seek put it even while its output does not run, so the
         // reports do not take the slider back.
         let position = self.current_position().unwrap_or_default();
+        self.listen.update(
+            position,
+            self.state == InternalPlaybackState::Playing,
+            Instant::now(),
+        );
+
+        if let Some(hosted) = &self.hosted {
+            // The host reports the end of the track, so its position stands for the sink's.
+            let buffering = hosted.playing && hosted.buffering;
+            return self.report_progress(ProgressReport {
+                item: id,
+                index,
+                path,
+                position,
+                playback_mode,
+                ready: true,
+                buffering,
+            });
+        }
 
         if let Some(sink) = &self.sink {
             // While a track loads, the previous one keeps the sink and may still run out. Its end
@@ -2392,12 +3233,31 @@ impl PlayerInternal {
                         .unwrap_or(UnavailableReason::SourceUnreachable);
                     let item = id.context("failed stream has no current item")?;
                     let failed_index = index.context("failed stream has no current index")?;
+                    // No pending request carries this failure: playback was already underway, so
+                    // the log is what keeps it visible. It must precede the stop, after which the
+                    // player no longer names the track.
+                    // The failure of one track of a queue advances playback to the next, so the
+                    // scan answers whether playback still stops.
+                    // The failed track leaves the scan first, or a wrap of RepeatAll or Shuffle
+                    // can name it as its own successor.
+                    self.mark_unavailable(&item, reason, None);
+                    let next = self.find_available_after(failed_index);
+                    let chain_continuation = self.failure_chain_signaled;
+                    self.failure_chain_signaled = next.is_some();
+                    self.event_sender.send(PlayerEvent::Log(InternalLog {
+                        domain: "playback".into(),
+                        error: "the audio stream failed during playback".into(),
+                        item: Some(item.clone()),
+                        failure: Some(reason),
+                        answered: false,
+                        chain_continuation,
+                    }))?;
                     self.stop()?;
-                    self.unavailable.insert(item.clone(), reason);
+                    self.flush_playlist_update()?;
                     self.event_sender
                         .send(PlayerEvent::Unavailable(item, reason))?;
-                    if let Some(next) = self.find_available_after(failed_index) {
-                        self.load(Some(next), true, true)?;
+                    if let Some(next) = next {
+                        self.load_chain(Some(next), true)?;
                     } else {
                         self.event_sender.send(PlayerEvent::EndOfPlaylist)?;
                     }
@@ -2409,6 +3269,8 @@ impl PlayerInternal {
                         index: index.unwrap(),
                         path: path.unwrap(),
                         playback_mode,
+                        listened: self.listen.heard(),
+                        started_at: self.listen.started_at(),
                     })
                     .with_context(|| "Failed to send EndOfTrack event")?;
 
@@ -2423,6 +3285,7 @@ impl PlayerInternal {
                     position,
                     playback_mode,
                     ready: true,
+                    buffering: false,
                 })?;
             }
         } else {
@@ -2435,6 +3298,7 @@ impl PlayerInternal {
                 position,
                 playback_mode,
                 ready,
+                buffering: false,
             })?;
         }
 
@@ -2454,6 +3318,7 @@ impl PlayerInternal {
             position,
             playback_mode,
             ready,
+            buffering,
         } = report.clone();
         self.event_sender
             .send(PlayerEvent::Progress {
@@ -2463,6 +3328,7 @@ impl PlayerInternal {
                 playback_mode,
                 position,
                 ready,
+                buffering,
             })
             .with_context(|| "Failed to send Progress event")?;
         self.last_progress = Some(report);
@@ -2517,7 +3383,10 @@ impl PlayerInternal {
     fn send_playlist_updated(&self) -> Result<()> {
         let playlist_items: Vec<PlaylistItem> = self.playlist.clone();
         self.event_sender
-            .send(PlayerEvent::PlaylistUpdated(playlist_items))
+            .send(PlayerEvent::PlaylistUpdated(
+                playlist_items,
+                self.queue_revision,
+            ))
             .with_context(|| "Failed to send PlaylistUpdated event")?;
 
         Ok(())
@@ -2528,6 +3397,7 @@ impl PlayerInternal {
         if let Some(sink) = &self.sink {
             sink.set_volume(volume);
         }
+        self.command_host(vec![HostAction::SetGain { gain: volume }]);
         self.event_sender
             .send(PlayerEvent::VolumeUpdate(volume))
             .with_context(|| "Failed to send VolumeUpdate event")?;
@@ -2589,6 +3459,1014 @@ impl PlayerInternal {
 
         Ok(())
     }
+
+    fn host_bridge(&self) -> Option<Arc<dyn HostBridge>> {
+        match self.host_bridge.read() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    // Sends a batch to a host under a new revision, and returns that revision.
+    fn send_to_host(&mut self, host: &str, actions: Vec<HostAction>) -> u64 {
+        self.host_revision += 1;
+        let revision = self.host_revision;
+        match self.host_bridge() {
+            Some(bridge) => bridge.send(HostCommand {
+                host: host.to_owned(),
+                revision,
+                actions,
+            }),
+            None => warn!("No host bridge, so {actions:?} for host {host} is dropped"),
+        }
+        revision
+    }
+
+    // Sends a batch to the host of the current track, if a host plays it, and returns its
+    // revision.
+    fn command_host(&mut self, actions: Vec<HostAction>) -> Option<u64> {
+        let host = self.hosted.as_ref()?.track.host.clone();
+        let moves = HostedPlayback::moves(&actions);
+        let revision = self.send_to_host(&host, actions);
+        if let Some(hosted) = &mut self.hosted {
+            hosted.latest_revision = revision;
+            if moves {
+                hosted.status_revision = revision;
+            }
+        }
+        Some(revision)
+    }
+
+    // The batch that hands tracks over: the host's queue becomes `ids`, and the first of them
+    // plays from `position`, or waits paused there.
+    fn hand_over_actions(
+        &self,
+        ids: Vec<String>,
+        position: Duration,
+        play: bool,
+    ) -> Vec<HostAction> {
+        vec![
+            HostAction::Set { ids },
+            HostAction::Skip {
+                index: 0,
+                offset_ms: offset_ms(position),
+            },
+            HostAction::SetGain { gain: self.volume },
+            if play {
+                HostAction::Start
+            } else {
+                HostAction::Stop
+            },
+        ]
+    }
+
+    // Whether a hosted track can be handed to its host. Without a bridge, or with a host that
+    // said it cannot play, it fails as a load does.
+    fn check_host(&self, track: &HostedTrack) -> Result<()> {
+        let (error, problem) = if self.host_bridge().is_none() {
+            (
+                RemoteAudioError::LibraryUnavailable,
+                "no host bridge is set",
+            )
+        } else {
+            match self.hosts_unable.get(&track.host) {
+                None => return Ok(()),
+                Some(UnavailableReason::AccessRevoked) => (
+                    RemoteAudioError::AccessRevoked,
+                    "the host is not authorized",
+                ),
+                Some(_) => (RemoteAudioError::LibraryUnavailable, "the host cannot play"),
+            }
+        };
+        Err(anyhow::Error::new(error).context(format!(
+            "Hosted track {} of {}: {problem}",
+            track.key, track.host
+        )))
+    }
+
+    // The track that Next goes to from the track at `index`, and the index it goes to, when the
+    // host that plays `current` may get it in advance. Only a track of the same library is asked
+    // about, so that telling costs no request to another library's service, and not one marked
+    // unavailable. Under repeat-one the same track plays again, which its host is given anew at
+    // its end.
+    fn host_next_after(&self, index: usize, current: &PlayingItem) -> Option<(usize, PlayingItem)> {
+        if self.playback_mode == PlaybackMode::RepeatOne || self.playlist.is_empty() {
+            return None;
+        }
+        let PlayingItem::LibraryTrack { library_id, .. } = current else {
+            return None;
+        };
+        let next = self.playback_strategy.next(index, self.playlist.len())?;
+        let entry = self.playlist.get(self.resolve_index(next, true)?)?;
+        match &entry.item {
+            PlayingItem::LibraryTrack {
+                library_id: next_library,
+                ..
+            } if next_library == library_id && !self.unavailable.contains_key(&entry.item) => {
+                Some((next, entry.item.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    // The tracks that the host of the current track holds after it, as the play order stands:
+    // those that Next goes to one after another, up to the first that the host may not get in
+    // advance, and no more than the run limit. A play order that comes back to the current track
+    // ends the run there.
+    fn wanted_host_run(&self) -> Vec<PlayingItem> {
+        let (Some(start), Some(current)) = (self.current_track_index, self.current_item.as_ref())
+        else {
+            return Vec::new();
+        };
+        let mut run = Vec::new();
+        let mut index = start;
+        while run.len() < self.host_run_limit {
+            let Some((next, item)) = self.host_next_after(index, current) else {
+                break;
+            };
+            if next == start {
+                break;
+            }
+            run.push(item);
+            index = next;
+        }
+        run
+    }
+
+    // Hands a hosted track to its host, which plays it from `position` in place of any output
+    // here. The new `set` replaces whatever the host held. The track after it follows with an
+    // `add`, once the resolver says that the same host plays it.
+    fn start_hosted(
+        &mut self,
+        track: HostedTrack,
+        loaded: LoadedTrack,
+        position: Duration,
+    ) -> Result<()> {
+        self.suspend_output();
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        self._stream = None;
+        self.active_stream_failure = None;
+        self.output_stale = false;
+        self.restore_position = None;
+        self.pending_seek = None;
+        self.resume_after_interruption = false;
+        let previous_host = match self.hosted.take() {
+            // Another host takes over, so the one that played stops and forgets its tracks.
+            Some(previous) if previous.track.host != track.host => {
+                self.send_to_host(
+                    &previous.track.host,
+                    vec![HostAction::Stop, HostAction::Clear],
+                );
+                Some(previous.track.host)
+            }
+            previous => previous.map(|previous| previous.track.host),
+        };
+
+        let host = track.host.clone();
+        let actions = self.hand_over_actions(vec![track.key.clone()], position, true);
+        let revision = self.send_to_host(&host, actions);
+        info!("Track handed to host {host}: {}", track.key);
+        let now = Instant::now();
+        self.hosted = Some(HostedPlayback {
+            track,
+            index: 0,
+            since_revision: revision,
+            status_revision: revision,
+            latest_revision: revision,
+            run: HostRun::default(),
+            playing: true,
+            position,
+            reported_at: now,
+            buffering: false,
+            started_at: now,
+            heard_at: None,
+            recovered: false,
+            ended: false,
+        });
+        if previous_host.as_ref() != Some(&host) {
+            self.event_sender
+                .send(PlayerEvent::HostedChanged(Some(host)))
+                .context("Failed to send HostedChanged event")?;
+        }
+
+        let LoadedTrack {
+            item,
+            index,
+            mapped,
+            playlist_index,
+            path,
+        } = loaded;
+        self.current_track_index = Some(index);
+        self.current_track_mapped = mapped;
+        self.current_item = Some(item.clone());
+        self.current_track_path = Some(path.clone());
+        self.state = InternalPlaybackState::Playing;
+        self.event_sender
+            .send(PlayerEvent::Playing {
+                item,
+                index: playlist_index,
+                path,
+                playback_mode: self.playback_mode,
+                position,
+            })
+            .context("Failed to send the state of the hosted track")?;
+        self.start_listen(position, true, Instant::now());
+        self.complete_load_completions(Ok(()));
+        Ok(())
+    }
+
+    // Hands the current track to its host again where it stands, playing or paused as it was,
+    // after the host lost it, together with the tracks of the run that the host held. Not once
+    // the track ended or while another track loads.
+    fn hand_over_again(&mut self) {
+        if self.state == InternalPlaybackState::Loading {
+            return;
+        }
+        let Some(hosted) = &self.hosted else {
+            return;
+        };
+        if hosted.ended {
+            return;
+        }
+        let mut ids = vec![hosted.track.key.clone()];
+        ids.extend(
+            hosted
+                .run
+                .queued
+                .iter()
+                .map(|queued| queued.track.key.clone()),
+        );
+        let (host, position, playing) =
+            (hosted.track.host.clone(), hosted.position(), hosted.playing);
+        info!("Handing the track to host {host} again at {position:?}");
+        let actions = self.hand_over_actions(ids, position, playing);
+        let revision = self.send_to_host(&host, actions);
+        if let Some(hosted) = &mut self.hosted {
+            hosted.index = 0;
+            hosted.since_revision = revision;
+            hosted.status_revision = revision;
+            hosted.latest_revision = revision;
+            for queued in &mut hosted.run.queued {
+                queued.revision = revision;
+            }
+            hosted.report(position, playing);
+            hosted.started_at = Instant::now();
+            hosted.heard_at = None;
+        }
+    }
+
+    // The host no longer holds the current track where the player put it: it reported no current
+    // entry, as after a restart, or another track at the current track's index. The track goes
+    // to the host again once, and fails if the host loses it again.
+    fn host_lost_track(&mut self) -> Result<()> {
+        let Some(hosted) = &mut self.hosted else {
+            return Ok(());
+        };
+        if hosted.ended || self.state == InternalPlaybackState::Loading {
+            return Ok(());
+        }
+        if hosted.recovered {
+            warn!("Host {} lost its track again", hosted.track.host);
+            return self.hosted_failed(UnavailableReason::SourceUnreachable, None);
+        }
+        hosted.recovered = true;
+        self.hand_over_again();
+        Ok(())
+    }
+
+    // The current track stops being hosted, so its host stops and forgets what it held. Returns
+    // whether a hosted track was current.
+    fn release_host(&mut self) -> Result<bool> {
+        let Some(hosted) = self.hosted.take() else {
+            return Ok(false);
+        };
+        self.send_to_host(
+            &hosted.track.host,
+            vec![HostAction::Stop, HostAction::Clear],
+        );
+        self.event_sender
+            .send(PlayerEvent::HostedChanged(None))
+            .context("Failed to send HostedChanged event")?;
+        Ok(true)
+    }
+
+    // A track starts to load while the host plays the current one. The host loses the tracks it
+    // holds after the current one, from the tail, so that it stops at the end of the current
+    // track rather than play on into its run until the new track takes over. A load that fails
+    // leaves the run to the next command, which fills it again.
+    fn cut_host_run(&mut self) {
+        let Some(hosted) = &mut self.hosted else {
+            return;
+        };
+        if hosted.ended {
+            return;
+        }
+        let stale = hosted.run.cut_from(0, hosted.index);
+        if !stale.is_empty() {
+            self.command_host(stale);
+        }
+    }
+
+    // Keeps the tracks that the host holds after the current one in step with the play order. It
+    // runs after every command and acts only where the run that follows changed: the host loses
+    // the tracks it holds from the first one that no longer follows on, at once and from the
+    // tail, so that it does not move on to them, and gets the tracks that follow now one after
+    // another, each once the resolver says that it plays that one too. A lookup still running for
+    // a track that no longer follows stops.
+    fn sync_host_run(&mut self) {
+        let Some(hosted) = &self.hosted else {
+            return;
+        };
+        // A track that loads replaces what the host holds.
+        if hosted.ended || self.state == InternalPlaybackState::Loading {
+            return;
+        }
+        let wanted = self.wanted_host_run();
+        let Some(hosted) = &mut self.hosted else {
+            return;
+        };
+        let run = &mut hosted.run;
+        let kept = run
+            .queued
+            .iter()
+            .zip(&wanted)
+            .take_while(|(queued, item)| queued.item == **item)
+            .count();
+        let settled = kept == run.queued.len()
+            && match run.tail.item() {
+                Some(item) => wanted.get(kept) == Some(item),
+                None => wanted.len() == kept,
+            };
+        if settled {
+            return;
+        }
+        let stale = run.cut_from(kept, hosted.index);
+        let host = hosted.track.host.clone();
+        if !stale.is_empty() {
+            self.command_host(stale);
+        }
+        let Some(item) = wanted.into_iter().nth(kept) else {
+            return;
+        };
+        self.host_run_request += 1;
+        let request = self.host_run_request;
+        let resolver = match self.source_resolver.read() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let commands = self.commands_sender.clone();
+        let asked = item.clone();
+        let lookup = tokio::spawn(async move {
+            let track = match resolver {
+                Some(resolver) => hosted_by(&resolver, &asked, &host).await,
+                None => None,
+            };
+            if commands
+                .send(PlayerCommand::HostRunResolved { request, track })
+                .is_err()
+            {
+                debug!("The player stopped before it heard whether host {host} plays {asked}");
+            }
+        });
+        if let Some(hosted) = &mut self.hosted {
+            hosted.run.tail = RunTail::Resolving {
+                request,
+                item,
+                _lookup: Lookup(lookup),
+            };
+        }
+    }
+
+    // The resolver said whether the host of the current track plays the track after the last
+    // one it holds. A track it plays joins the tail of the host's queue, and the next command
+    // goes on with the track after it. An answer to an older question, or one that comes while
+    // another track loads, is dropped.
+    fn host_run_resolved(&mut self, request: u64, track: Option<HostedTrack>) {
+        let loading = self.state == InternalPlaybackState::Loading;
+        let Some(hosted) = &mut self.hosted else {
+            return;
+        };
+        let RunTail::Resolving {
+            request: asked,
+            item,
+            ..
+        } = &hosted.run.tail
+        else {
+            return;
+        };
+        if *asked != request {
+            return;
+        }
+        let item = item.clone();
+        if loading || hosted.ended {
+            hosted.run.tail = RunTail::Nothing;
+            return;
+        }
+        let Some(track) = track else {
+            hosted.run.tail = RunTail::Declined { item };
+            return;
+        };
+        hosted.run.tail = RunTail::Nothing;
+        let add = HostAction::Add {
+            ids: vec![track.key.clone()],
+        };
+        let Some(revision) = self.command_host(vec![add]) else {
+            return;
+        };
+        info!("Host {} holds a track ahead: {}", track.host, track.key);
+        if let Some(hosted) = &mut self.hosted {
+            hosted.run.queued.push(QueuedTrack {
+                item,
+                track,
+                revision,
+            });
+        }
+    }
+
+    // Makes the track that the host holds `steps` entries after the current one current, without
+    // handing it over again, as long as Next goes from the current track through the tracks that
+    // the host holds before it to it. Those between count as played through, as the host played
+    // them; the current one is the caller's to count. Returns whether it moved.
+    fn move_along_run(&mut self, steps: usize, playing: bool, position: Duration) -> Result<bool> {
+        let (Some(hosted), Some(mut index)) = (&self.hosted, self.current_track_index) else {
+            return Ok(false);
+        };
+        if steps == 0 || steps > hosted.run.queued.len() || self.playlist.is_empty() {
+            return Ok(false);
+        }
+        // Where Next goes, step by step, as long as it brings the tracks that the host holds.
+        let mut passed = Vec::with_capacity(steps);
+        for queued in &hosted.run.queued[..steps] {
+            let Some(next) = self.playback_strategy.next(index, self.playlist.len()) else {
+                return Ok(false);
+            };
+            let Some(at) = self.resolve_index(next, true).filter(|at| {
+                self.playlist
+                    .get(*at)
+                    .is_some_and(|entry| entry.item == queued.item)
+            }) else {
+                return Ok(false);
+            };
+            passed.push((next, at));
+            index = next;
+        }
+        let Some(hosted) = &mut self.hosted else {
+            return Ok(false);
+        };
+        let mut moved = hosted.run.queued.drain(..steps).collect::<Vec<_>>();
+        let Some(arrived) = moved.pop() else {
+            return Ok(false);
+        };
+        let path = arrived.track.path();
+        hosted.track = arrived.track;
+        hosted.index = host_index(hosted.index, steps);
+        hosted.since_revision = arrived.revision;
+        hosted.report(position, playing);
+        hosted.started_at = Instant::now();
+        hosted.heard_at = None;
+        hosted.recovered = false;
+        // The host played the tracks between while the player did not hear it, so none of their
+        // time counts as listened here.
+        for (between, (_, at)) in moved.into_iter().zip(&passed) {
+            self.end_of_track(
+                between.item,
+                *at,
+                between.track.path(),
+                Duration::ZERO,
+                None,
+            )?;
+        }
+        self.current_track_index = Some(index);
+        self.current_track_mapped = true;
+        self.current_item = Some(arrived.item);
+        self.current_track_path = Some(path);
+        self.state = if playing {
+            InternalPlaybackState::Playing
+        } else {
+            InternalPlaybackState::Paused
+        };
+        self.listen_continues = false;
+        self.listen.reset(position, playing, Instant::now());
+        self.send_track_state(playing, position)?;
+        Ok(true)
+    }
+
+    // Counts the track `item` at playlist position `index` as played through, with the time
+    // that was heard of it and when that began.
+    fn end_of_track(
+        &self,
+        item: PlayingItem,
+        index: usize,
+        path: PathBuf,
+        listened: Duration,
+        started_at: Option<SystemTime>,
+    ) -> Result<()> {
+        self.event_sender
+            .send(PlayerEvent::EndOfTrack {
+                item,
+                index,
+                path,
+                playback_mode: self.playback_mode,
+                listened,
+                started_at,
+            })
+            .with_context(|| "Failed to send EndOfTrack event")
+    }
+
+    // Counts the current track as played through, with the time heard of it up to now: a host
+    // reports where its track stands only now and then. Returns whether there was a track.
+    fn end_current_track(&mut self) -> Result<bool> {
+        let (Some(item), Some(index), Some(path)) = (
+            self.current_item.clone(),
+            self.current_playlist_index(),
+            self.current_track_path.clone(),
+        ) else {
+            return Ok(false);
+        };
+        if let Some(hosted) = &self.hosted {
+            self.listen
+                .update(hosted.position(), hosted.playing, Instant::now());
+        }
+        self.end_of_track(
+            item,
+            index,
+            path,
+            self.listen.heard(),
+            self.listen.started_at(),
+        )?;
+        Ok(true)
+    }
+
+    // The host moved past the tracks it holds up to the entry `steps` after the current one, but
+    // the player does not hold that entry, or its run no longer follows on to it, as when an edit
+    // took tracks out as the host played on. The tracks it holds where the host passed them, the
+    // longest stretch from the start of the run that still follows on, count as played through,
+    // as the host played them, and the track after them loads and is handed over anew, which
+    // replaces the host's queue. None that the host played plays again.
+    fn host_moved_past_run(&mut self, steps: usize, playing: bool, revision: u64) -> Result<()> {
+        let held = self
+            .hosted
+            .as_ref()
+            .map_or(0, |hosted| hosted.run.held_at(revision));
+        for passed in (1..steps.min(held + 1)).rev() {
+            if self.move_along_run(passed, playing, Duration::ZERO)? {
+                if !self.end_current_track()? {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        if let Some(hosted) = &mut self.hosted {
+            hosted.ended = true;
+        }
+        self.next_with(playing)
+    }
+
+    // The host moved on by itself to the entry `steps` after the current one, playing the track
+    // `id`, which counts the current track as played through, and those between. When that is the
+    // track the player queued there, and Next still goes to it, it becomes current without a new
+    // hand-over. Otherwise the host moved on to a track that the player had taken out of its
+    // queue as it did: the current track ends once, and the track that comes next loads and is
+    // handed over anew, which replaces the host's queue.
+    fn host_moved_on(
+        &mut self,
+        steps: usize,
+        id: Option<&str>,
+        playing: bool,
+        position: Duration,
+        buffering: bool,
+        revision: u64,
+    ) -> Result<()> {
+        if !self.end_current_track()? {
+            return Ok(());
+        }
+        let queued = self.hosted.as_ref().is_some_and(|hosted| {
+            steps <= hosted.run.held_at(revision)
+                && steps
+                    .checked_sub(1)
+                    .and_then(|last| hosted.run.queued.get(last))
+                    .is_some_and(|queued| Some(queued.track.key.as_str()) == id)
+        });
+        if queued && self.move_along_run(steps, playing, position)? {
+            if let Some(hosted) = &mut self.hosted {
+                hosted.buffering = buffering;
+                hosted.heard_at = Some(Instant::now());
+            }
+            return Ok(());
+        }
+        warn!("The host moved on to a track that does not come next: {id:?}");
+        self.host_moved_past_run(steps, playing, revision)
+    }
+
+    // Next while the host holds the track that Next goes to: the host skips to it, as it would
+    // move on by itself at the end of the current track, and nothing is handed over again.
+    // Returns whether it did.
+    fn skip_to_host_next(&mut self) -> Result<bool> {
+        let Some(hosted) = &self.hosted else {
+            return Ok(false);
+        };
+        if hosted.ended || self.state == InternalPlaybackState::Loading {
+            return Ok(false);
+        }
+        let skip = HostAction::Skip {
+            index: hosted.index + 1,
+            offset_ms: 0,
+        };
+        if !self.move_along_run(1, true, Duration::ZERO)? {
+            return Ok(false);
+        }
+        self.command_host(vec![skip, HostAction::Start]);
+        info!("Skipped to the track that the host holds next");
+        Ok(true)
+    }
+
+    // Notes that the loop runs now, after it last ran at `last_run`. A time that the process did
+    // not run meanwhile is left out of the hosted track's place and its host's deadlines, by
+    // whichever of a command and the tick comes first after it.
+    fn note_run(&mut self, last_run: &mut Instant) {
+        let now = Instant::now();
+        let gap = now.saturating_duration_since(*last_run);
+        *last_run = now;
+        if gap > FROZEN_GAP {
+            self.resume_after_freeze(gap.saturating_sub(PROGRESS_INTERVAL));
+        }
+    }
+
+    // The process did not run for `gap`, as in an app that the system suspended, and no report
+    // of the host could reach the player meanwhile. That time does not count against the host of
+    // the current track, which may well have played on: it has as long to report as it had when
+    // the player stopped. Nor does the track's place run on through it, as the player cannot tell
+    // what the host did meanwhile until it reports.
+    fn resume_after_freeze(&mut self, gap: Duration) {
+        let Some(hosted) = &mut self.hosted else {
+            return;
+        };
+        info!("The player did not run for {gap:?}, so the host's deadlines leave that out");
+        let now = Instant::now();
+        hosted.started_at = (hosted.started_at + gap).min(now);
+        hosted.reported_at = (hosted.reported_at + gap).min(now);
+        if let Some(heard) = &mut hosted.heard_at {
+            *heard = (*heard + gap).min(now);
+        }
+    }
+
+    // Whether the host of a track that is to play went quiet for too long: it did not report in
+    // time after it was told to play, or it stopped reporting. A track that loads takes over
+    // anyway.
+    fn host_overdue(&self, hosted: &HostedPlayback) -> bool {
+        if !hosted.playing || hosted.ended || self.state == InternalPlaybackState::Loading {
+            return false;
+        }
+        let (since, limit) = match hosted.heard_at {
+            None => (hosted.started_at, HOST_STATUS_TIMEOUT),
+            Some(heard) => (heard.max(hosted.started_at), HOST_SILENCE_TIMEOUT),
+        };
+        since.elapsed() >= limit
+    }
+
+    // The host can play again, so the tracks it refused are no longer unavailable for that.
+    fn clear_host_refusals(&mut self, host: &str) -> Result<()> {
+        let refused = self
+            .host_refused
+            .iter()
+            .filter(|(_, by)| by.as_str() == host)
+            .map(|(item, _)| item.clone())
+            .collect::<Vec<_>>();
+        for item in refused {
+            self.clear_unavailable(Some(item))?;
+        }
+        Ok(())
+    }
+
+    // Fails the current hosted track when its host went quiet for too long. Returns whether it did.
+    fn fail_overdue_host(&mut self) -> Result<bool> {
+        let Some(hosted) = self
+            .hosted
+            .as_ref()
+            .filter(|hosted| self.host_overdue(hosted))
+        else {
+            return Ok(false);
+        };
+        warn!(
+            "Host {} did not report on its track in time",
+            hosted.track.host
+        );
+        self.hosted_failed(UnavailableReason::SourceUnreachable, None)?;
+        Ok(true)
+    }
+
+    // Play and Pause of a hosted track go to its host. While another track loads, the hosted one
+    // follows them as an older track's sink does.
+    fn set_hosted_playing(&mut self, playing: bool, loading: bool) -> Result<()> {
+        let Some(hosted) = &mut self.hosted else {
+            return Ok(());
+        };
+        let position = hosted.position();
+        hosted.report(position, playing);
+        if playing {
+            hosted.started_at = Instant::now();
+        }
+        // Counts the segment that ended here, as play and pause of a track this player plays do.
+        let observed_at = Instant::now();
+        if playing {
+            let was_playing = self.state == InternalPlaybackState::Playing;
+            self.listen.update(position, was_playing, observed_at);
+            if !was_playing {
+                self.listen.rebase(position, !loading, observed_at);
+            }
+        } else {
+            self.listen.update(position, false, observed_at);
+        }
+        self.command_host(vec![if playing {
+            HostAction::Start
+        } else {
+            HostAction::Stop
+        }]);
+        self.send_track_state(playing, position)?;
+        if !loading {
+            self.state = if playing {
+                InternalPlaybackState::Playing
+            } else {
+                InternalPlaybackState::Paused
+            };
+        }
+        Ok(())
+    }
+
+    // A seek moves the current track only: the track the host holds next stays.
+    fn seek_hosted(&mut self, position: Duration) -> Result<SeekOutcome> {
+        let Some(hosted) = &mut self.hosted else {
+            return Ok(SeekOutcome::CannotApply);
+        };
+        let playing = hosted.playing;
+        let before = hosted.position();
+        hosted.report(position, playing);
+        // The move itself is not listening.
+        let observed_at = Instant::now();
+        self.listen.update(before, playing, observed_at);
+        self.listen.rebase(position, playing, observed_at);
+        let skip = HostAction::Skip {
+            index: hosted.index,
+            offset_ms: offset_ms(position),
+        };
+        self.command_host(vec![skip]);
+        info!("Seeking the hosted track to {position:?}");
+        self.send_track_state(playing, position)?;
+        Ok(SeekOutcome::Applied)
+    }
+
+    fn host_event(&mut self, event: HostEvent) -> Result<()> {
+        let loading = self.state == InternalPlaybackState::Loading;
+        match event {
+            HostEvent::HostReady {
+                host,
+                authorized,
+                can_play,
+                shows_in_media_controls,
+            } => {
+                let changed = if shows_in_media_controls {
+                    self.hosts_unshown.remove(&host)
+                } else {
+                    self.hosts_unshown.insert(host.clone())
+                };
+                if changed {
+                    self.event_sender
+                        .send(PlayerEvent::HostMediaControls {
+                            host: host.clone(),
+                            shows_in_media_controls,
+                        })
+                        .context("Failed to send HostMediaControls event")?;
+                }
+                let current = self
+                    .hosted
+                    .as_ref()
+                    .is_some_and(|hosted| hosted.track.host == host);
+                let refusal = if !authorized {
+                    Some(UnavailableReason::AccessRevoked)
+                } else if !can_play {
+                    Some(UnavailableReason::LibraryUnavailable)
+                } else {
+                    None
+                };
+                match refusal {
+                    Some(reason) => {
+                        warn!("Host {host} cannot play: {reason:?}");
+                        self.hosts_unable.insert(host.clone(), reason);
+                        if current {
+                            return self.hosted_failed(reason, Some(host));
+                        }
+                    }
+                    None => {
+                        self.hosts_unable.remove(&host);
+                        self.clear_host_refusals(&host)?;
+                        // A host that comes up again lost what it held.
+                        if current {
+                            self.hand_over_again();
+                        }
+                    }
+                }
+            }
+            HostEvent::JukeboxStatus {
+                host,
+                revision,
+                current_index,
+                current_id,
+                playing,
+                position_ms,
+                buffering,
+            } => {
+                let Some(hosted) = self.hosted.as_mut().filter(|hosted| {
+                    hosted.track.host == host
+                        && (hosted.status_revision..=hosted.latest_revision).contains(&revision)
+                }) else {
+                    return Ok(());
+                };
+                let position = Duration::from_millis(position_ms);
+                match current_index {
+                    Some(index)
+                        if index == hosted.index
+                            && current_id.as_deref() == Some(hosted.track.key.as_str()) =>
+                    {
+                        let changed = hosted.playing != playing;
+                        hosted.report(position, playing);
+                        hosted.buffering = buffering;
+                        hosted.heard_at = Some(Instant::now());
+                        if changed {
+                            self.send_track_state(playing, position)?;
+                            if !loading {
+                                self.state = if playing {
+                                    InternalPlaybackState::Playing
+                                } else {
+                                    InternalPlaybackState::Paused
+                                };
+                            }
+                        }
+                    }
+                    // The host holds no track, as after a restart, or another one where the
+                    // current track should be.
+                    None => return self.host_lost_track(),
+                    Some(index) if index == hosted.index => {
+                        warn!("Host {host} holds {current_id:?} where the current track should be");
+                        return self.host_lost_track();
+                    }
+                    Some(index) if index > hosted.index => {
+                        // As with a track that ends while another loads, the load takes over.
+                        if hosted.ended || loading {
+                            return Ok(());
+                        }
+                        let steps = usize::try_from(index - hosted.index).unwrap_or(usize::MAX);
+                        return self.host_moved_on(
+                            steps,
+                            current_id.as_deref(),
+                            playing,
+                            position,
+                            buffering,
+                            revision,
+                        );
+                    }
+                    Some(index) => {
+                        debug!("Ignoring a status of host {host} about entry {index}");
+                    }
+                }
+            }
+            HostEvent::JukeboxItemFailed {
+                host,
+                revision,
+                index,
+                reason,
+            } => {
+                let Some(hosted) = self
+                    .hosted
+                    .as_mut()
+                    .filter(|hosted| hosted.track.host == host)
+                else {
+                    return Ok(());
+                };
+                if hosted.is_current(revision, index) {
+                    warn!("Host {host} failed to play its track: {reason:?}");
+                    return self.hosted_failed(reason.into(), None);
+                }
+                // The host failed a track it holds after the current one, and does not move on
+                // to it. That track and those after it leave the host's queue, from the tail, and
+                // the run ends before it. It is handed over as usual once it is current, failing
+                // then if it still does.
+                let failed = index
+                    .checked_sub(hosted.index + 1)
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .filter(|offset| {
+                        hosted.run.queued.get(*offset).is_some_and(|queued| {
+                            (queued.revision..=hosted.latest_revision).contains(&revision)
+                        })
+                    });
+                if let Some(offset) = failed {
+                    warn!("Host {host} cannot play the track it holds at {index}: {reason:?}");
+                    let item = hosted.run.queued[offset].item.clone();
+                    let stale = hosted.run.cut_from(offset, hosted.index);
+                    hosted.run.tail = RunTail::Declined { item };
+                    self.command_host(stale);
+                }
+            }
+            HostEvent::JukeboxEnded {
+                host,
+                revision,
+                index,
+            } => {
+                let Some(hosted) = self.hosted.as_ref().filter(|hosted| {
+                    hosted.track.host == host
+                        && (hosted.since_revision..=hosted.latest_revision).contains(&revision)
+                        && !hosted.ended
+                }) else {
+                    return Ok(());
+                };
+                // An entry before the current one ended before the host moved on to the current
+                // one, which plays on.
+                if index.is_some_and(|index| index < hosted.index) {
+                    debug!("Ignoring an end of host {host} about entry {index:?}");
+                    return Ok(());
+                }
+                // A track the user paused just as it ended leaves the next one paused.
+                let play = hosted.playing;
+                // The host played on through the tracks it held after the current one while it
+                // could not report, and the last of them ended. They all played through.
+                let ahead = index
+                    .and_then(|index| index.checked_sub(hosted.index))
+                    .filter(|steps| *steps > 0);
+                if let Some(steps) = ahead
+                    && !loading
+                {
+                    let held = hosted.run.held_at(revision);
+                    if !self.end_current_track()? {
+                        return Ok(());
+                    }
+                    let steps = usize::try_from(steps).unwrap_or(usize::MAX);
+                    if steps > held || !self.move_along_run(steps, play, Duration::ZERO)? {
+                        warn!("Host {host} ended an entry that the player does not hold there");
+                        return self.host_moved_past_run(steps, play, revision);
+                    }
+                }
+                let Some(hosted) = &mut self.hosted else {
+                    return Ok(());
+                };
+                let position = hosted.position();
+                hosted.report(position, false);
+                hosted.ended = true;
+                // As with an older track's sink that runs out while a track loads, the end
+                // either started this load or was skipped by the listener.
+                if loading {
+                    return Ok(());
+                }
+                if !self.end_current_track()? {
+                    return Ok(());
+                }
+                if self.state != InternalPlaybackState::Stopped {
+                    self.next_with(play)?;
+                }
+            }
+            HostEvent::Unknown => {}
+        }
+        Ok(())
+    }
+
+    // The host cannot play the current track. It is marked unavailable and playback moves on, as
+    // after a stream that fails. While another track loads, that track takes over instead.
+    // `refused_by` is the host, when the cause is that it said it cannot play.
+    fn hosted_failed(
+        &mut self,
+        reason: UnavailableReason,
+        refused_by: Option<String>,
+    ) -> Result<()> {
+        let (Some(item), Some(failed_index)) =
+            (self.current_item.clone(), self.current_playlist_index())
+        else {
+            return Ok(());
+        };
+        let Some(play) = self.hosted.as_ref().map(|hosted| hosted.playing) else {
+            return Ok(());
+        };
+        let loading = self.state == InternalPlaybackState::Loading;
+        if loading {
+            // The host lets go of the track it failed, so that Play and Pause meanwhile wait for
+            // the track that loads rather than go to it.
+            self.release_host()?;
+        } else {
+            self.stop()?;
+        }
+        self.mark_unavailable(&item, reason, refused_by);
+        self.flush_playlist_update()?;
+        self.event_sender
+            .send(PlayerEvent::Unavailable(item, reason))?;
+        if loading {
+            return Ok(());
+        }
+        if let Some(next) = self.find_available_after(failed_index) {
+            self.load_chain(Some(next), play)?;
+        } else {
+            self.event_sender.send(PlayerEvent::EndOfPlaylist)?;
+        }
+        Ok(())
+    }
 }
 
 fn inherited_block_for_insert(
@@ -2621,9 +4499,15 @@ mod stream_open_tests {
     use crate::player::{AudioRequest, LibraryPlaybackSource, RemoteAudioSource};
     use futures::future::BoxFuture;
     use std::collections::{HashMap, HashSet};
+    use std::env;
+    use std::fs;
+    use std::future;
+    use std::io;
     use std::io::{Read, Seek, SeekFrom};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, channel};
+    use tokio::task;
+    use tokio::time as tokio_time;
     const TEST_DEADLINE: Duration = Duration::from_secs(60);
     use tokio::runtime::Handle;
 
@@ -2637,7 +4521,7 @@ mod stream_open_tests {
             .total_duration()
             .context("decoded duration missing")?;
         anyhow::ensure!(duration > Duration::from_secs(1));
-        let samples = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let samples = task::spawn_blocking(move || -> Result<usize> {
             let mut source = source;
             source
                 .try_seek(duration.saturating_sub(Duration::from_millis(500)))
@@ -2657,7 +4541,7 @@ mod stream_open_tests {
     async fn opendal_track_decodes_seeks_and_finishes_on_current_thread() -> Result<()> {
         use fsio::{OpenDalConfig, test_fixtures::WebDavFixture};
 
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             let asset = include_bytes!("../../assets/startup_0.ogg").to_vec();
             let fixture = WebDavFixture::start(vec![("startup_0.ogg".into(), asset)]).await?;
             let fsio = opendal_fsio(OpenDalConfig::WebDav {
@@ -2679,7 +4563,7 @@ mod stream_open_tests {
     async fn opendal_s3_track_decodes_seeks_and_finishes_on_current_thread() -> Result<()> {
         use fsio::{OpenDalConfig, test_fixtures::S3Fixture};
 
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             let fixture = S3Fixture::start(vec![(
                 "startup_0.ogg".into(),
                 include_bytes!("../../assets/startup_0.ogg").to_vec(),
@@ -2719,7 +4603,7 @@ mod stream_open_tests {
     async fn rejected_opendal_credentials_are_a_typed_source_failure() -> Result<()> {
         use fsio::{OpenDalConfig, test_fixtures::WebDavFixture};
 
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             let fixture = WebDavFixture::start(vec![(
                 "startup_0.ogg".into(),
                 include_bytes!("../../assets/startup_0.ogg").to_vec(),
@@ -2784,7 +4668,7 @@ mod stream_open_tests {
     #[tokio::test]
     async fn source_start_timeout_uses_unavailable_network_reason() {
         let error = bound_source_start(Duration::from_millis(1), async {
-            std::future::pending::<Result<()>>().await
+            future::pending::<Result<()>>().await
         })
         .await
         .expect_err("a source that never starts must time out");
@@ -2801,7 +4685,7 @@ mod stream_open_tests {
     }
 
     impl Read for StalledReader {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             if !self.released.swap(true, Ordering::SeqCst) {
                 self.release.lock().unwrap().recv().unwrap();
             }
@@ -2811,7 +4695,7 @@ mod stream_open_tests {
     }
 
     impl Seek for StalledReader {
-        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
             Ok(0)
         }
     }
@@ -2826,7 +4710,7 @@ mod stream_open_tests {
             released: Arc::new(AtomicBool::new(false)),
             probe_finished: probe_finished.clone(),
         };
-        let result = tokio::time::timeout(
+        let result = tokio_time::timeout(
             TEST_DEADLINE,
             bound_source_start(
                 Duration::from_millis(25),
@@ -2843,7 +4727,7 @@ mod stream_open_tests {
             UnavailableReason::SourceUnreachable
         );
         release_sender.send(()).unwrap();
-        tokio::time::timeout(TEST_DEADLINE, probe_finished.notified()).await?;
+        tokio_time::timeout(TEST_DEADLINE, probe_finished.notified()).await?;
         Ok(())
     }
 
@@ -2946,7 +4830,7 @@ mod stream_open_tests {
         blocked_ids: &[i32],
         samples: u32,
     ) -> (Arc<DelayedResolver>, PathBuf) {
-        let wav_path = std::env::temp_dir().join(format!("playback-{}.wav", Uuid::new_v4()));
+        let wav_path = env::temp_dir().join(format!("playback-{}.wav", Uuid::new_v4()));
         let data_len = samples * 2;
         let mut wav = Vec::with_capacity(44 + data_len as usize);
         wav.extend_from_slice(b"RIFF");
@@ -2962,7 +4846,7 @@ mod stream_open_tests {
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.resize(wav.len() + data_len as usize, 0);
-        std::fs::write(&wav_path, wav).unwrap();
+        fs::write(&wav_path, wav).unwrap();
         let resolver = Arc::new(DelayedResolver {
             ids,
             started,
@@ -3008,7 +4892,7 @@ mod stream_open_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     commands_sender.send(PlayerCommand::AddToPlaylist {
@@ -3025,25 +4909,26 @@ mod stream_open_tests {
                             })
                             .collect(),
                         mode: AddMode::AppendToEnd,
+                        revision: None,
                     })?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Switch(2))?;
                     release.notify_one();
 
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             if ids.lock().unwrap().len() >= 2 {
                                 break;
                             }
-                            tokio::task::yield_now().await;
+                            task::yield_now().await;
                         }
                     })
                     .await?;
                     assert_eq!(&*ids.lock().unwrap(), &[1, 3]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3080,7 +4965,7 @@ mod stream_open_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = |file_uuid: Uuid| {
@@ -3095,22 +4980,24 @@ mod stream_open_tests {
                     commands_sender.send(PlayerCommand::AddToPlaylist {
                         tracks: vec![track(file_uuids[0])],
                         mode: AddMode::AppendToEnd,
+                        revision: None,
                     })?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
-                    commands_sender.send(PlayerCommand::ClearPlaylist)?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    commands_sender.send(PlayerCommand::ClearPlaylist { revision: None })?;
                     commands_sender.send(PlayerCommand::AddToPlaylist {
                         tracks: vec![track(file_uuids[1]), track(file_uuids[2])],
                         mode: AddMode::AppendToEnd,
+                        revision: None,
                     })?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
                     commands_sender.send(PlayerCommand::Play)?;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             if ids.lock().unwrap().len() >= 2 {
                                 break;
                             }
-                            tokio::task::yield_now().await;
+                            task::yield_now().await;
                         }
                     })
                     .await?;
@@ -3121,7 +5008,7 @@ mod stream_open_tests {
                         library_id,
                         track: file_uuids[1].to_string(),
                     };
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             if let Some(PlayerEvent::Playing { item, .. }) = events.recv().await
                                 && item == expected
@@ -3134,7 +5021,7 @@ mod stream_open_tests {
                     assert_eq!(&*ids.lock().unwrap(), &[1, 2]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3166,7 +5053,7 @@ mod stream_open_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = PlayingItem::LibraryTrack {
@@ -3176,13 +5063,14 @@ mod stream_open_tests {
                     commands_sender.send(PlayerCommand::AddToPlaylist {
                         tracks: vec![(expected.clone(), PlaybackSource::LibraryStream)],
                         mode: AddMode::AppendToEnd,
+                        revision: None,
                     })?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Stop)?;
                     release.notify_one();
                     commands_sender.send(PlayerCommand::SetVolume(0.5))?;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             match events.recv().await {
                                 Some(PlayerEvent::VolumeUpdate(_)) => break,
@@ -3192,7 +5080,7 @@ mod stream_open_tests {
                         }
                     })
                     .await?;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio_time::sleep(Duration::from_millis(250)).await;
                     while let Ok(event) = events.try_recv() {
                         assert!(!matches!(
                             event,
@@ -3202,7 +5090,7 @@ mod stream_open_tests {
                     }
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3221,11 +5109,18 @@ mod playback_state_tests {
     use super::*;
     use crate::output_stream::FakeSuspend;
     use crate::player::PlaylistLoad;
-    use rodio::StreamError;
+    use rodio::DeviceSinkError;
+    use std::any;
+    use std::fs;
+    use std::result;
+    use std::thread;
+    use tokio::task;
+    use tokio::time as tokio_time;
 
     /// The outputs of these tests: fake ones that stop when suspended, as on iOS. They count how
     /// often the player opens, stops and starts an output again, and fail as many of the next
-    /// opens and restarts as they are told to.
+    /// opens and restarts as they are told to. They keep every output they open, so that a test
+    /// can make one of them report a failure and see whether it is still open.
     #[derive(Default)]
     struct TestOutputs {
         failing_opens: Arc<AtomicUsize>,
@@ -3233,28 +5128,63 @@ mod playback_state_tests {
         suspends: Arc<AtomicUsize>,
         resumes: Arc<AtomicUsize>,
         failing_resumes: Arc<AtomicUsize>,
+        opened: OpenedOutputs,
+    }
+
+    /// The outputs a [`TestOutputs`] opened, in the order they opened.
+    #[derive(Clone, Default)]
+    struct OpenedOutputs(Arc<Mutex<Vec<OpenedOutput>>>);
+
+    struct OpenedOutput {
+        on_error: Arc<dyn Fn(cpal::Error) + Send + Sync>,
+        handle: RuneOutputStreamHandle,
+    }
+
+    impl OpenedOutputs {
+        /// Makes the output that opened `nth`, from 0, report that its device went away, as a
+        /// device stream does whether or not the player still uses it.
+        fn fail(&self, nth: usize) {
+            self.report(nth, cpal::ErrorKind::DeviceNotAvailable);
+        }
+
+        /// Makes the output that opened `nth`, from 0, report an error of `kind`.
+        fn report(&self, nth: usize, kind: cpal::ErrorKind) {
+            let on_error = self.0.lock().unwrap()[nth].on_error.clone();
+            on_error(kind.into());
+        }
+
+        /// Whether the output that opened `nth`, from 0, is still open, that is, still takes
+        /// something to play.
+        fn is_open(&self, nth: usize) -> bool {
+            self.0.lock().unwrap()[nth]
+                .handle
+                .play_raw(rodio::source::Empty::new())
+                .is_ok()
+        }
     }
 
     impl Outputs for TestOutputs {
         fn open(
             &self,
-            _: Arc<dyn Fn(rodio::cpal::StreamError) + Send + Sync>,
-        ) -> std::result::Result<(RuneOutputStream, RuneOutputStreamHandle), StreamError> {
+            on_error: Arc<dyn Fn(cpal::Error) + Send + Sync>,
+        ) -> result::Result<(RuneOutputStream, RuneOutputStreamHandle), DeviceSinkError> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             if self
                 .failing_opens
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
-                return Err(StreamError::NoDevice);
+                return Err(DeviceSinkError::NoDevice);
             }
-            RuneOutputStream::fake(FakeSuspend::Stops)
+            let (stream, handle) = RuneOutputStream::fake(FakeSuspend::Stops)?;
+            self.opened.0.lock().unwrap().push(OpenedOutput {
+                on_error,
+                handle: handle.clone(),
+            });
+            Ok((stream, handle))
         }
 
-        fn suspend(
-            &self,
-            stream: &RuneOutputStream,
-        ) -> std::result::Result<(), rodio::cpal::PauseStreamError> {
+        fn suspend(&self, stream: &RuneOutputStream) -> result::Result<(), cpal::Error> {
             let stopped = stream.suspend();
             if stream.is_suspended() {
                 self.suspends.fetch_add(1, Ordering::SeqCst);
@@ -3278,9 +5208,15 @@ mod playback_state_tests {
     impl PlayerInternal {
         /// The outputs this player was made with.
         fn test_outputs(&self) -> &TestOutputs {
-            (&*self.outputs as &dyn std::any::Any)
+            (&*self.outputs as &dyn any::Any)
                 .downcast_ref()
                 .expect("the player of these tests has test outputs")
+        }
+
+        /// Lets the host hold at most `limit` tracks after the current hosted one.
+        fn with_host_run_limit(mut self, limit: usize) -> Self {
+            self.host_run_limit = limit;
+            self
         }
     }
 
@@ -3338,13 +5274,14 @@ mod playback_state_tests {
         PlayerCommand::AddToPlaylist {
             tracks: library_tracks(library_id, file_uuids),
             mode: AddMode::AppendToEnd,
+            revision: None,
         }
     }
 
     fn completed_command(
         commands_sender: &mpsc::UnboundedSender<PlayerCommand>,
         command: PlayerCommand,
-    ) -> oneshot::Receiver<std::result::Result<(), PlayerCommandError>> {
+    ) -> oneshot::Receiver<result::Result<(), PlayerCommandError>> {
         let (response, receiver) = oneshot::channel();
         commands_sender
             .send(PlayerCommand::WithCompletion {
@@ -3422,11 +5359,59 @@ mod playback_state_tests {
         Ok(())
     }
 
+    #[test]
+    fn an_unsupported_stream_failure_is_reported_once_without_end_of_track() -> Result<()> {
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        let (event_sender, mut events) = mpsc::unbounded_channel();
+        let outputs = Arc::new(TestOutputs::default());
+        let mut internal = PlayerInternal::new(
+            commands,
+            event_sender,
+            CancellationToken::new(),
+            commands_sender,
+            Arc::new(FsIo::new_noop()),
+            PcmTap::new(),
+            Arc::new(RwLock::new(None)),
+            outputs.clone(),
+        );
+        let (stream, handle) = outputs.open(Arc::new(|_| {})).expect("fake output");
+        internal.sink = Some(try_new_sink(&handle)?);
+        internal._stream = Some(stream);
+        internal.state = InternalPlaybackState::Playing;
+        let item = library_item(Uuid::new_v4(), Uuid::new_v4());
+        internal.current_item = Some(item.clone());
+        internal.current_track_index = Some(0);
+        internal.current_track_path = Some(PathBuf::from("chained.ogg"));
+        internal.active_stream_failure =
+            Some(Arc::new(Mutex::new(Some(UnavailableReason::Unreadable))));
+
+        internal.send_progress()?;
+
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            received.push(event);
+        }
+        assert!(
+            received.iter().any(|event| matches!(
+                event,
+                PlayerEvent::Unavailable(found, UnavailableReason::Unreadable) if found == &item
+            )),
+            "the decoder failure was not reported as unavailable: {received:?}"
+        );
+        assert!(
+            !received
+                .iter()
+                .any(|event| matches!(event, PlayerEvent::EndOfTrack { .. })),
+            "an unsupported stream must not advance as an ordinary end of track: {received:?}"
+        );
+        Ok(())
+    }
+
     // Waits for the next event that brings a track up, plays it or pauses it.
     async fn next_track_state(
         events: &mut mpsc::UnboundedReceiver<PlayerEvent>,
     ) -> Result<PlayerEvent> {
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             loop {
                 match events.recv().await {
                     Some(
@@ -3489,7 +5474,7 @@ mod playback_state_tests {
 
     // Waits for the next progress report of a loaded track and returns its position.
     async fn next_progress(events: &mut mpsc::UnboundedReceiver<PlayerEvent>) -> Result<Duration> {
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             loop {
                 match events.recv().await {
                     Some(PlayerEvent::Progress {
@@ -3518,9 +5503,9 @@ mod playback_state_tests {
     }
 
     async fn wait_for_output_reopen(suspends: &AtomicUsize, resumes: &AtomicUsize) -> Result<()> {
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             while suspends.load(Ordering::SeqCst) == 0 || resumes.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await?;
@@ -3570,13 +5555,14 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let original = library_tracks(library_id, &file_uuids[..5]);
                     commands_sender.send(PlayerCommand::AddToPlaylist {
                         tracks: original,
                         mode: AddMode::AppendToEnd,
+                        revision: None,
                     })?;
                     commands_sender.send(PlayerCommand::Switch(2))?;
                     let target_c = library_item(library_id, file_uuids[2]);
@@ -3588,17 +5574,21 @@ mod playback_state_tests {
                     expect_playing(&mut events, &target_d).await?;
                     assert_ne!(snapshot_index, 3);
 
-                    commands_sender.send(PlayerCommand::EditPlaylist(PlaylistEdit {
-                        tracks: library_tracks(library_id, &file_uuids[5..8]),
-                        placement: PlaylistPlacement::PlayNext,
-                        playback_mode: None,
-                        block: None,
-                        load: Some(PlaylistLoad {
-                            start_index: 1,
-                            position: Duration::from_secs(1),
-                            play: false,
-                        }),
-                    }))?;
+                    commands_sender.send(PlayerCommand::EditPlaylist(
+                        PlaylistEdit {
+                            tracks: library_tracks(library_id, &file_uuids[5..8]),
+                            placement: PlaylistPlacement::PlayNext,
+                            playback_mode: None,
+                            block: None,
+                            load: Some(PlaylistLoad {
+                                start_index: 1,
+                                position: Duration::from_secs(1),
+                                play: false,
+                            }),
+                            started_playback: None,
+                        },
+                        None,
+                    ))?;
                     let loaded = next_track_state(&mut events).await?;
                     assert!(
                         matches!(
@@ -3610,7 +5600,7 @@ mod playback_state_tests {
                     );
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3626,24 +5616,29 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     commands_sender.send(PlayerCommand::AddToPlaylist {
                         tracks: library_tracks(library_id, &file_uuids[..3]),
                         mode: AddMode::AppendToEnd,
+                        revision: None,
                     })?;
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     expect_playing(&mut events, &library_item(library_id, file_uuids[1])).await?;
                     commands_sender.send(PlayerCommand::Stop)?;
 
-                    commands_sender.send(PlayerCommand::EditPlaylist(PlaylistEdit {
-                        tracks: library_tracks(library_id, &file_uuids[3..]),
-                        placement: PlaylistPlacement::PlayNext,
-                        playback_mode: None,
-                        block: None,
-                        load: None,
-                    }))?;
+                    commands_sender.send(PlayerCommand::EditPlaylist(
+                        PlaylistEdit {
+                            tracks: library_tracks(library_id, &file_uuids[3..]),
+                            placement: PlaylistPlacement::PlayNext,
+                            playback_mode: None,
+                            block: None,
+                            load: None,
+                            started_playback: None,
+                        },
+                        None,
+                    ))?;
                     let started = next_track_state(&mut events).await?;
                     assert!(
                         matches!(started, PlayerEvent::Playing { ref item, index: 3, .. }
@@ -3652,7 +5647,85 @@ mod playback_state_tests {
                     );
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    // Play Next puts the whole selection directly after the track that plays, in its own order,
+    // and leaves the rest of the queue behind it.
+    #[tokio::test]
+    async fn play_next_places_the_selection_after_the_playing_track() -> Result<()> {
+        let file_uuids = (0..5).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let mut runner = Some(task::spawn_local(async move { internal.run().await }));
+                async {
+                    let library_id = Uuid::new_v4();
+                    commands_sender.send(add_library_tracks(library_id, &file_uuids[..3]))?;
+                    commands_sender.send(PlayerCommand::Switch(1))?;
+                    expect_playing(&mut events, &library_item(library_id, file_uuids[1])).await?;
+
+                    commands_sender.send(PlayerCommand::EditPlaylist(PlaylistEdit {
+                        tracks: library_tracks(library_id, &file_uuids[3..]),
+                        placement: PlaylistPlacement::PlayNext,
+                        playback_mode: None,
+                        block: None,
+                        load: None,
+                        started_playback: None,
+                    }, None))?;
+                    let updated = tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::PlaylistUpdated(items, _))
+                                    if items.len() == file_uuids.len() =>
+                                {
+                                    return Ok(items);
+                                }
+                                Some(_) => {}
+                                None => {
+                                    let failure = runner
+                                        .take()
+                                        .expect("the player task is still running")
+                                        .await;
+                                    bail!(
+                                        "player events closed before the playlist update: {failure:?}"
+                                    );
+                                }
+                            }
+                        }
+                    })
+                    .await??;
+                    assert_eq!(
+                        updated
+                            .iter()
+                            .map(|entry| entry.item.clone())
+                            .collect::<Vec<_>>(),
+                        [0, 1, 3, 4, 2].map(|index| library_item(library_id, file_uuids[index]))
+                    );
+
+                    for (index, file_uuid) in
+                        [(2, file_uuids[3]), (3, file_uuids[4]), (4, file_uuids[2])]
+                    {
+                        commands_sender.send(PlayerCommand::Next)?;
+                        let event = next_track_state(&mut events).await?;
+                        assert!(
+                            matches!(event, PlayerEvent::Playing { index: actual, ref item, .. }
+                                if actual == index && *item == library_item(library_id, file_uuid)),
+                            "{event:?}"
+                        );
+                    }
+
+                    if let Some(runner) = runner.take() {
+                        runner.abort();
+                    }
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3666,7 +5739,7 @@ mod playback_state_tests {
         events: &mut mpsc::UnboundedReceiver<PlayerEvent>,
     ) -> Result<()> {
         commands_sender.send(PlayerCommand::SetVolume(0.5))?;
-        tokio::time::timeout(TEST_DEADLINE, async {
+        tokio_time::timeout(TEST_DEADLINE, async {
             loop {
                 match events.recv().await {
                     Some(PlayerEvent::VolumeUpdate(_)) => break,
@@ -3677,7 +5750,7 @@ mod playback_state_tests {
             }
         })
         .await?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio_time::sleep(Duration::from_millis(150)).await;
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, PlayerEvent::Playing { .. }), "{event:?}");
         }
@@ -3700,13 +5773,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[0]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     release.notify_one();
 
@@ -3727,7 +5800,7 @@ mod playback_state_tests {
                     );
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3753,13 +5826,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[1]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     release.notify_one();
@@ -3773,7 +5846,7 @@ mod playback_state_tests {
                     assert_eq!(&*ids.lock().unwrap(), &[1, 2]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3799,7 +5872,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let current = library_item(library_id, file_uuids[0]);
@@ -3809,7 +5882,7 @@ mod playback_state_tests {
                     expect_playing(&mut events, &current).await?;
 
                     commands_sender.send(PlayerCommand::Switch(1))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     let event = next_track_state(&mut events).await?;
                     assert!(
@@ -3826,7 +5899,7 @@ mod playback_state_tests {
                     assert_nothing_plays(&commands_sender, &mut events).await?;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3852,13 +5925,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[1]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(1))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     commands_sender.send(PlayerCommand::Play)?;
                     release.notify_one();
@@ -3871,7 +5944,7 @@ mod playback_state_tests {
                     assert_eq!(&*ids.lock().unwrap(), &[2]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3897,14 +5970,14 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[1]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(1))?;
                     commands_sender.send(PlayerCommand::Play)?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     release.notify_one();
 
                     let event = next_track_state(&mut events).await?;
@@ -3915,7 +5988,7 @@ mod playback_state_tests {
                     assert_eq!(&*ids.lock().unwrap(), &[2]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3940,13 +6013,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[0]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     release.notify_one();
 
                     let event = next_track_state(&mut events).await?;
@@ -3956,7 +6029,7 @@ mod playback_state_tests {
                     );
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -3983,7 +6056,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let current = library_item(library_id, file_uuids[0]);
@@ -3994,7 +6067,7 @@ mod playback_state_tests {
 
                     // The old track plays on while the chosen one loads, and runs out first.
                     commands_sender.send(PlayerCommand::Switch(2))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Seek(4.9))?;
                     progress_at_or_after(&mut events, Duration::from_secs(5)).await?;
                     release.notify_one();
@@ -4007,7 +6080,7 @@ mod playback_state_tests {
                     assert_eq!(&*ids.lock().unwrap(), &[1, 3]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4033,18 +6106,18 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let first = library_item(library_id, file_uuids[0]);
                     let second = library_item(library_id, file_uuids[1]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     release.notify_one();
 
                     let mut ends = 0;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             match events.recv().await {
                                 Some(PlayerEvent::EndOfTrack { item, .. }) if item == first => {
@@ -4060,6 +6133,117 @@ mod playback_state_tests {
                     .await??;
                     assert_eq!(ends, 1);
                     assert_eq!(&*ids.lock().unwrap(), &[1, 2]);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn end_of_track_reports_only_time_played_across_a_seek() -> Result<()> {
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &first).await?;
+                    progress_at_or_after(&mut events, Duration::from_secs(1)).await?;
+
+                    commands_sender.send(PlayerCommand::Seek(4.0))?;
+                    let listened = tokio::time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::EndOfTrack { item, listened, .. })
+                                    if item == first =>
+                                {
+                                    return Ok(listened);
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+
+                    assert!(
+                        listened >= Duration::from_secs(1),
+                        "the played second before the seek was lost: {listened:?}"
+                    );
+                    assert!(
+                        listened < Duration::from_secs(3),
+                        "the seek was counted as listening: {listened:?}"
+                    );
+
+                    runner.abort();
+                    let _ = std::fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn end_of_track_reports_when_the_track_started_playing() -> Result<()> {
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let first = library_item(library_id, file_uuids[0]);
+                    commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
+                    let before = SystemTime::now();
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &first).await?;
+                    let playing_by = SystemTime::now();
+                    progress_at_or_after(&mut events, Duration::from_secs(1)).await?;
+
+                    commands_sender.send(PlayerCommand::Seek(4.0))?;
+                    let started_at = tokio::time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::EndOfTrack {
+                                    item, started_at, ..
+                                }) if item == first => {
+                                    return Ok(started_at);
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+                    let ended = SystemTime::now();
+
+                    let started_at = started_at.context("the track ended without a start time")?;
+                    assert!(
+                        before <= started_at,
+                        "the start {started_at:?} precedes the switch at {before:?}"
+                    );
+                    assert!(
+                        started_at <= playing_by,
+                        "the start {started_at:?} follows the playing report at {playing_by:?}"
+                    );
+                    let elapsed = ended.duration_since(started_at)?;
+                    assert!(
+                        elapsed >= Duration::from_secs(1),
+                        "the end was reported as the start: {elapsed:?} before the end"
+                    );
 
                     runner.abort();
                     let _ = std::fs::remove_file(wav_path);
@@ -4088,7 +6272,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[1]);
@@ -4098,7 +6282,7 @@ mod playback_state_tests {
                         position: Duration::from_secs(1),
                         mode: PlaybackMode::Sequential,
                     })?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Load { index: 1 })?;
                     release.notify_one();
 
@@ -4110,7 +6294,7 @@ mod playback_state_tests {
                     );
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4136,13 +6320,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let expected = library_item(library_id, file_uuids[1]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids[..1]))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Restore {
                         tracks: library_tracks(library_id, &file_uuids[1..]),
                         index: Some(1),
@@ -4159,7 +6343,7 @@ mod playback_state_tests {
                     assert_about(position_of(&event), Duration::from_secs(1));
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4177,7 +6361,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::Interrupted))?;
@@ -4193,7 +6377,7 @@ mod playback_state_tests {
                     assert_eq!(resumes.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4210,7 +6394,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::Interrupted))?;
@@ -4226,7 +6410,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4244,7 +6428,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
@@ -4262,7 +6446,7 @@ mod playback_state_tests {
                     assert_eq!(resumes.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4279,7 +6463,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceLost))?;
@@ -4297,7 +6481,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4324,13 +6508,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[0]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceLost))?;
                     release.notify_one();
 
@@ -4350,7 +6534,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4367,13 +6551,60 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     let playing_at = next_progress(&mut events).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceAdded))?;
                     assert_about(expect_playing(&mut events, &track).await?, playing_at);
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_added_while_playing_keeps_the_listened_time() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                async {
+                    let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
+                    progress_at_or_after(&mut events, Duration::from_secs(1)).await?;
+                    commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceAdded))?;
+                    expect_playing(&mut events, &track).await?;
+
+                    // The reopen kept the second heard before it; this seek leaves only the
+                    // short tail after the reopen to add to that total.
+                    commands_sender.send(PlayerCommand::Seek(4.0))?;
+                    let listened = tokio::time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::EndOfTrack { item, listened, .. })
+                                    if item == track =>
+                                {
+                                    return Ok(listened);
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+
+                    assert!(
+                        listened >= Duration::from_millis(1_500),
+                        "the time heard before the reopen was lost: {listened:?}"
+                    );
 
                     runner.abort();
                     let _ = std::fs::remove_file(wav_path);
@@ -4393,7 +6624,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
@@ -4407,7 +6638,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4423,14 +6654,14 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     expect_paused(&mut events, &track).await?;
 
                     // Ten progress ticks pass while nothing moves.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio_time::sleep(Duration::from_secs(1)).await;
                     let mut reports = 0;
                     while let Ok(event) = events.try_recv() {
                         if matches!(event, PlayerEvent::Progress { .. }) {
@@ -4448,7 +6679,7 @@ mod playback_state_tests {
                     assert_about(next_progress(&mut events).await?, Duration::from_secs(2));
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4466,7 +6697,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     let playing_at = next_progress(&mut events).await?;
@@ -4477,7 +6708,7 @@ mod playback_state_tests {
 
                     // The player still answers, and reports no progress without an output.
                     commands_sender.send(PlayerCommand::SetVolume(0.5))?;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             match events.recv().await {
                                 Some(PlayerEvent::VolumeUpdate(_)) => break,
@@ -4487,7 +6718,7 @@ mod playback_state_tests {
                         }
                     })
                     .await?;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio_time::sleep(Duration::from_millis(250)).await;
                     while let Ok(event) = events.try_recv() {
                         assert!(!matches!(event, PlayerEvent::Progress { .. }), "{event:?}");
                     }
@@ -4495,6 +6726,55 @@ mod playback_state_tests {
                     commands_sender.send(PlayerCommand::Play)?;
                     assert_about(expect_playing(&mut events, &track).await?, paused_at);
                     assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_reopen_keeps_the_listened_time() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let failing_opens = internal.test_outputs().failing_opens.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                async {
+                    let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
+                    progress_at_or_after(&mut events, Duration::from_secs(1)).await?;
+                    failing_opens.store(1, Ordering::SeqCst);
+                    commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceAdded))?;
+                    expect_loaded(&mut events, &track).await?;
+
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::Seek(4.0))?;
+                    let listened = tokio::time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::EndOfTrack { item, listened, .. })
+                                    if item == track =>
+                                {
+                                    return Ok(listened);
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+
+                    assert!(
+                        listened >= Duration::from_millis(1_500),
+                        "the time heard before the failed reopen was lost: {listened:?}"
+                    );
 
                     runner.abort();
                     let _ = std::fs::remove_file(wav_path);
@@ -4511,20 +6791,20 @@ mod playback_state_tests {
         let file_uuid = Uuid::new_v4();
         let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
         let opens = internal.test_outputs().opens.clone();
-        let stream_errors = internal.stream_error_sender.clone();
+        let outputs = internal.test_outputs().opened.clone();
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     let playing_at = next_progress(&mut events).await?;
                     // A failing stream tends to say so more than once.
-                    stream_errors.send("the device is no longer available".into())?;
-                    stream_errors.send("the device is no longer available".into())?;
+                    outputs.fail(0);
+                    outputs.fail(0);
                     let paused_at = expect_paused(&mut events, &track).await?;
                     assert_about(paused_at, playing_at);
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio_time::sleep(Duration::from_millis(150)).await;
                     while let Ok(event) = events.try_recv() {
                         assert!(
                             !matches!(
@@ -4541,7 +6821,231 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_underrun_while_playing_leaves_the_track_playing() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let opens = internal.test_outputs().opens.clone();
+        let outputs = internal.test_outputs().opened.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
+                    let playing_at = next_progress(&mut events).await?;
+                    // A stream that underran has recovered by itself: only a gap was heard, and
+                    // the track plays on through the same output.
+                    outputs.report(0, cpal::ErrorKind::Xrun);
+                    outputs.report(0, cpal::ErrorKind::Xrun);
+                    plays_on_to(&mut events, playing_at + Duration::from_millis(500)).await?;
+                    assert!(outputs.is_open(0), "the output that underran was closed");
+                    assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+                    // A failure of the same output still pauses the track there.
+                    outputs.fail(0);
+                    expect_paused(&mut events, &track).await?;
+                    output_closes(&outputs, 0).await?;
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    // Waits until the track that plays has played to `target`, and fails as soon as it stops
+    // playing before that: it pauses, comes up paused or stops.
+    async fn plays_on_to(
+        events: &mut mpsc::UnboundedReceiver<PlayerEvent>,
+        target: Duration,
+    ) -> Result<Duration> {
+        tokio_time::timeout(TEST_DEADLINE, async {
+            loop {
+                match events.recv().await {
+                    Some(PlayerEvent::Progress {
+                        position,
+                        ready: true,
+                        ..
+                    }) if position >= target => return Ok(position),
+                    Some(
+                        event @ (PlayerEvent::Paused { .. }
+                        | PlayerEvent::Loaded { .. }
+                        | PlayerEvent::Stopped),
+                    ) => panic!("the track stopped playing before {target:?}: {event:?}"),
+                    Some(_) => {}
+                    None => bail!("player events closed"),
+                }
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn late_errors_of_a_failed_output_stop_neither_its_replacement_nor_the_next_track()
+    -> Result<()> {
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let opens = internal.test_outputs().opens.clone();
+        let outputs = internal.test_outputs().opened.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let tracks = file_uuids.map(|file_uuid| library_item(library_id, file_uuid));
+                    commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &tracks[0]).await?;
+                    let playing_at =
+                        progress_at_or_after(&mut events, Duration::from_millis(300)).await?;
+
+                    // The device goes away while the track plays, and the track pauses there.
+                    outputs.fail(0);
+                    let paused_at = expect_paused(&mut events, &tracks[0]).await?;
+                    assert_about(paused_at, playing_at);
+
+                    // Once the device is back, play opens a new output where the track stood. The
+                    // failed stream reported its failure over and over, and those reports still
+                    // arrive after the new output plays. They stop neither it nor the output of
+                    // the next track.
+                    commands_sender.send(PlayerCommand::Play)?;
+                    assert_about(expect_playing(&mut events, &tracks[0]).await?, paused_at);
+                    assert_eq!(opens.load(Ordering::SeqCst), 2);
+                    outputs.fail(0);
+                    plays_on_to(&mut events, paused_at + Duration::from_millis(500)).await?;
+
+                    commands_sender.send(PlayerCommand::Switch(1))?;
+                    expect_playing(&mut events, &tracks[1]).await?;
+                    outputs.fail(0);
+                    outputs.fail(1);
+                    plays_on_to(&mut events, Duration::from_millis(500)).await?;
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn play_without_an_output_fails_and_a_later_play_plays_where_the_track_was_paused()
+    -> Result<()> {
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let failing_opens = internal.test_outputs().failing_opens.clone();
+        let outputs = internal.test_outputs().opened.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let tracks = file_uuids.map(|file_uuid| library_item(library_id, file_uuid));
+                    commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &tracks[0]).await?;
+                    progress_at_or_after(&mut events, Duration::from_millis(300)).await?;
+                    commands_sender.send(PlayerCommand::Pause)?;
+                    let paused_at = expect_paused(&mut events, &tracks[0]).await?;
+
+                    // The device goes away while the track is paused, and the track stays there.
+                    outputs.fail(0);
+                    assert_about(expect_paused(&mut events, &tracks[0]).await?, paused_at);
+
+                    // Play while there is no device fails with the reason, and the track waits
+                    // where it was.
+                    failing_opens.store(1, Ordering::SeqCst);
+                    let play = completed_command(&commands_sender, PlayerCommand::Play);
+                    assert_about(expect_loaded(&mut events, &tracks[0]).await?, paused_at);
+                    assert_eq!(
+                        tokio_time::timeout(TEST_DEADLINE, play).await??,
+                        Err(PlayerCommandError::OutputUnavailable)
+                    );
+
+                    // Once the device is back, play opens an output there. The late reports of
+                    // the failed stream stop neither it nor the output of the next track.
+                    let play = completed_command(&commands_sender, PlayerCommand::Play);
+                    assert_about(expect_playing(&mut events, &tracks[0]).await?, paused_at);
+                    assert_eq!(tokio_time::timeout(TEST_DEADLINE, play).await??, Ok(()));
+                    outputs.fail(0);
+                    plays_on_to(&mut events, paused_at + Duration::from_millis(500)).await?;
+
+                    commands_sender.send(PlayerCommand::Switch(1))?;
+                    expect_playing(&mut events, &tracks[1]).await?;
+                    outputs.fail(0);
+                    outputs.fail(1);
+                    plays_on_to(&mut events, Duration::from_millis(500)).await?;
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    // Waits until the output that opened `nth`, from 0, has closed. A fake output closes on a
+    // thread of its own, which this polls.
+    async fn output_closes(outputs: &OpenedOutputs, nth: usize) -> Result<()> {
+        tokio_time::timeout(TEST_DEADLINE, async {
+            while outputs.is_open(nth) {
+                tokio_time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("the output that opened {nth} failed and is still open"))
+    }
+
+    #[tokio::test]
+    async fn an_output_that_failed_is_closed_at_once() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let outputs = internal.test_outputs().opened.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    // A device stream that failed plays nothing more, and goes on reporting its
+                    // failure for as long as it is open, on Linux a million times a second. So
+                    // it is not kept while its track waits paused for the next play...
+                    let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
+                    outputs.fail(0);
+                    expect_paused(&mut events, &track).await?;
+                    output_closes(&outputs, 0).await?;
+
+                    // ...nor once playback stopped, until a track plays again.
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::Stop)?;
+                    tokio_time::timeout(TEST_DEADLINE, async {
+                        while !matches!(events.recv().await, Some(PlayerEvent::Stopped) | None) {}
+                    })
+                    .await?;
+                    outputs.fail(1);
+                    output_closes(&outputs, 1).await?;
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4558,7 +7062,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceLost))?;
@@ -4577,7 +7081,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4594,7 +7098,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::Interrupted))?;
@@ -4615,7 +7119,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4634,7 +7138,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::Interrupted))?;
@@ -4649,7 +7153,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4675,7 +7179,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let current = library_item(library_id, file_uuids[0]);
@@ -4686,7 +7190,7 @@ mod playback_state_tests {
 
                     // The old track plays on while the next one loads paused.
                     commands_sender.send(PlayerCommand::Load { index: 1 })?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::Interrupted))?;
                     expect_paused(&mut events, &current).await?;
 
@@ -4700,7 +7204,7 @@ mod playback_state_tests {
                     assert_nothing_plays(&commands_sender, &mut events).await?;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4717,7 +7221,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuid);
@@ -4740,7 +7244,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4757,7 +7261,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::Interrupted))?;
@@ -4778,7 +7282,7 @@ mod playback_state_tests {
                     assert_nothing_plays(&commands_sender, &mut events).await?;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4794,7 +7298,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let first = library_item(library_id, file_uuids[0]);
@@ -4816,7 +7320,7 @@ mod playback_state_tests {
                     assert_nothing_plays(&commands_sender, &mut events).await?;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4860,7 +7364,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuid);
@@ -4886,7 +7390,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4902,7 +7406,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuid);
@@ -4935,10 +7439,255 @@ mod playback_state_tests {
                     expect_playing(&mut events, &track).await?;
                     assert_eq!(pause_reporting()?.await?, PausedPlayback::Playing);
                     expect_paused(&mut events, &track).await?;
+                    // A plain pause settles what the reporting pause remembered, so the next
+                    // one reads the player as it stands.
+                    commands_sender.send(PlayerCommand::Pause)?;
                     assert_eq!(pause_reporting()?.await?, PausedPlayback::NotPlaying);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_reporting_retries_after_a_lost_answer_replay_it() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let track = library_item(library_id, file_uuid);
+                    let pause_reporting = || {
+                        let (response, paused) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                        Ok::<_, anyhow::Error>(paused)
+                    };
+                    commands_sender.send(restore(
+                        library_id,
+                        &[file_uuid],
+                        0,
+                        1.5,
+                        PlaybackMode::Sequential,
+                    ))?;
+                    expect_loaded(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+
+                    // The first reporting pause applies, but its answer is lost: the pause is
+                    // sent, and nothing listens. A retry finds the player already paused, yet
+                    // must answer what the first pause stopped, not the pause it applied.
+                    {
+                        let (response, _lost) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                    }
+                    expect_paused(&mut events, &track).await?;
+                    assert_eq!(pause_reporting()?.await?, PausedPlayback::Playing);
+
+                    // A pause the user asked for settles the memory: what follows reads the
+                    // player as it stands, not the handoff pause before it.
+                    commands_sender.send(PlayerCommand::Pause)?;
+                    assert_eq!(pause_reporting()?.await?, PausedPlayback::NotPlaying);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_reporting_does_not_survive_a_session_handed_back_paused() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let track = library_item(library_id, file_uuid);
+                    let pause_reporting = || {
+                        let (response, paused) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                        Ok::<_, anyhow::Error>(paused)
+                    };
+                    commands_sender.send(restore(
+                        library_id,
+                        &[file_uuid],
+                        0,
+                        1.5,
+                        PlaybackMode::Sequential,
+                    ))?;
+                    expect_loaded(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+
+                    // A handoff pauses the player playing, and the answer is lost: the report
+                    // it remembers is Playing.
+                    {
+                        let (response, _lost) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                    }
+                    expect_paused(&mut events, &track).await?;
+
+                    // The session comes back paused, as a handback of audio paused on the
+                    // device it went to loads it. What a pause answers starts there: it must
+                    // not replay what the older handoff stopped.
+                    let (response, loaded) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::HandoffLoad {
+                        tracks: vec![(track.clone(), PlaybackSource::LibraryStream)],
+                        block: HandoffBlockId(Uuid::new_v4()),
+                        start_index: Some(0),
+                        position: Duration::from_millis(1500),
+                        play: false,
+                        playback_mode: None,
+                        revision: None,
+                        response,
+                    })?;
+                    loaded.await?;
+                    assert_eq!(pause_reporting()?.await?, PausedPlayback::NotPlaying);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_reporting_does_not_survive_a_local_session_handed_back_paused() -> Result<()> {
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let track = library_item(library_id, file_uuid);
+                    let pause_reporting = || {
+                        let (response, paused) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                        Ok::<_, anyhow::Error>(paused)
+                    };
+                    commands_sender.send(restore(
+                        library_id,
+                        &[file_uuid],
+                        0,
+                        1.5,
+                        PlaybackMode::Sequential,
+                    ))?;
+                    expect_loaded(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+
+                    // A handoff pauses the player playing, and the answer is lost: the report
+                    // it remembers is Playing.
+                    {
+                        let (response, _lost) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                    }
+                    expect_paused(&mut events, &track).await?;
+
+                    // The session comes back to this player paused, the way a handoff back to
+                    // the local player loads it: an edit replacing the queue with a paused
+                    // load. What a pause answers starts there, not at the older handoff.
+                    commands_sender.send(PlayerCommand::EditPlaylist(
+                        PlaylistEdit {
+                            placement: PlaylistPlacement::Replace,
+                            tracks: vec![(track.clone(), PlaybackSource::LibraryStream)],
+                            block: None,
+                            started_playback: None,
+                            playback_mode: None,
+                            load: Some(PlaylistLoad {
+                                start_index: 0,
+                                position: Duration::from_millis(1500),
+                                play: false,
+                            }),
+                        },
+                        None,
+                    ))?;
+                    assert_eq!(pause_reporting()?.await?, PausedPlayback::NotPlaying);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_reporting_answers_the_intent_of_a_queued_load() -> Result<()> {
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (resolver, wav_path) = delayed_resolver_fixture_with_samples(
+            &file_uuids,
+            ids.clone(),
+            started.clone(),
+            release.clone(),
+            &[1],
+            LONG_TRACK_SAMPLES,
+        );
+        let (mut internal, commands_sender, mut events) = library_engine(resolver);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let track = library_item(library_id, file_uuids[1]);
+                    let pause_reporting = || {
+                        let (response, paused) = oneshot::channel();
+                        commands_sender.send(PlayerCommand::PauseReporting { response })?;
+                        Ok::<_, anyhow::Error>(paused)
+                    };
+
+                    // The restore loads the first track paused, and the resolver stalls it, so
+                    // the play of the second track queues behind it. Player commands run in
+                    // order, so the reporting pause is answered after the queue is set: the
+                    // queued load would start playing once the stalled one finishes, and that
+                    // is its answer.
+                    commands_sender.send(restore(
+                        library_id,
+                        &file_uuids,
+                        0,
+                        1.5,
+                        PlaybackMode::Sequential,
+                    ))?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    commands_sender.send(PlayerCommand::Switch(1))?;
+                    assert_eq!(pause_reporting()?.await?, PausedPlayback::Playing);
+
+                    // The queue settles on the switched track once the stalled load is
+                    // released, and the pause that reported it holds there.
+                    release.notify_one();
+                    assert_eq!(
+                        expect_loaded(&mut events, &track).await?.as_secs(),
+                        0,
+                        "the queued load starts the track it asked for"
+                    );
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4955,7 +7704,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuid);
@@ -4982,7 +7731,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -4998,7 +7747,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuid);
@@ -5016,7 +7765,7 @@ mod playback_state_tests {
                     assert_about(next_progress(&mut events).await?, Duration::from_secs(2));
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5033,7 +7782,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     commands_sender.send(restore(
@@ -5053,7 +7802,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5069,7 +7818,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[1]);
@@ -5086,7 +7835,7 @@ mod playback_state_tests {
                     assert_about(expect_playing(&mut events, &track).await?, Duration::ZERO);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5107,11 +7856,11 @@ mod playback_state_tests {
         let local = LocalSet::new();
         let internal = local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move {
+                let runner = task::spawn_local(async move {
                     internal.run().await?;
                     Ok::<_, anyhow::Error>(internal)
                 });
-                tokio::time::timeout(TEST_DEADLINE, async {
+                tokio_time::timeout(TEST_DEADLINE, async {
                     loop {
                         match events.recv().await {
                             Some(PlayerEvent::VolumeUpdate(_)) => break,
@@ -5130,7 +7879,7 @@ mod playback_state_tests {
         let mut internal = internal;
         internal.set_mix_with_others(false)?;
         assert!(!internal.mix_with_others);
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         Ok(())
     }
 
@@ -5144,7 +7893,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::SetMixWithOthers(true))?;
@@ -5161,7 +7910,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5190,8 +7939,8 @@ mod playback_state_tests {
             result = internal.run() => bail!("the player stopped: {result:?}"),
             result = script => result?,
         }
-        assert_eq!(internal.sink.as_ref().map(Sink::volume), Some(0.25));
-        let _ = std::fs::remove_file(wav_path);
+        assert_eq!(internal.sink.as_ref().map(Player::volume), Some(0.25));
+        let _ = fs::remove_file(wav_path);
         Ok(())
     }
 
@@ -5205,7 +7954,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     assert_eq!(suspends.load(Ordering::SeqCst), 0);
@@ -5226,7 +7975,7 @@ mod playback_state_tests {
                     assert!(later >= paused_at + Duration::from_millis(300), "{later:?}");
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5241,7 +7990,7 @@ mod playback_state_tests {
         // The player runs on a thread of its own, so that a seek that waits on a stopped output
         // fails the test on a timeout instead of hanging it.
         let (setup_sender, setup) = channel();
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let (mut internal, commands_sender, events, wav_path) = long_track_engine(&[file_uuid]);
             let hooks = (
                 internal.cancellation_token.clone(),
@@ -5282,7 +8031,7 @@ mod playback_state_tests {
         assert_eq!(opens.load(Ordering::SeqCst), 1);
 
         cancel.cancel();
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         Ok(())
     }
 
@@ -5296,7 +8045,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
@@ -5309,7 +8058,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5338,7 +8087,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let current = library_item(library_id, file_uuids[0]);
@@ -5349,7 +8098,7 @@ mod playback_state_tests {
 
                     // The old track keeps its output while the new one loads.
                     commands_sender.send(PlayerCommand::Switch(1))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     expect_paused(&mut events, &current).await?;
                     assert_eq!(suspends.load(Ordering::SeqCst), 1);
@@ -5362,7 +8111,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5390,7 +8139,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let current = library_item(library_id, file_uuids[0]);
@@ -5400,7 +8149,7 @@ mod playback_state_tests {
                     expect_playing(&mut events, &current).await?;
 
                     commands_sender.send(PlayerCommand::Switch(1))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Pause)?;
                     expect_paused(&mut events, &current).await?;
                     failing_resumes.store(1, Ordering::SeqCst);
@@ -5412,7 +8161,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5429,18 +8178,18 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Stop)?;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         while !matches!(events.recv().await, Some(PlayerEvent::Stopped) | None) {}
                     })
                     .await?;
                     assert_eq!(suspends.load(Ordering::SeqCst), 1);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -5506,18 +8255,18 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 let library_id = Uuid::new_v4();
                 commands_sender.send(add_library_tracks(library_id, &[file_uuid]))?;
                 let play = completed_command(&commands_sender, PlayerCommand::Play);
                 assert_eq!(
-                    tokio::time::timeout(TEST_DEADLINE, play).await??,
+                    tokio_time::timeout(TEST_DEADLINE, play).await??,
                     Err(PlayerCommandError::OutputUnavailable)
                 );
                 let pause = completed_command(&commands_sender, PlayerCommand::Pause);
-                assert_eq!(tokio::time::timeout(TEST_DEADLINE, pause).await??, Ok(()));
+                assert_eq!(tokio_time::timeout(TEST_DEADLINE, pause).await??, Ok(()));
                 runner.abort();
-                let _ = std::fs::remove_file(wav_path);
+                let _ = fs::remove_file(wav_path);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -5535,7 +8284,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 let library_id = Uuid::new_v4();
                 let edit = PlaylistEdit {
                     tracks: library_tracks(library_id, &[file_uuid]),
@@ -5543,15 +8292,16 @@ mod playback_state_tests {
                     playback_mode: None,
                     load: None,
                     block: None,
+                    started_playback: None,
                 };
                 let completion =
-                    completed_command(&commands_sender, PlayerCommand::EditPlaylist(edit));
+                    completed_command(&commands_sender, PlayerCommand::EditPlaylist(edit, None));
                 assert_eq!(
-                    tokio::time::timeout(TEST_DEADLINE, completion).await??,
+                    tokio_time::timeout(TEST_DEADLINE, completion).await??,
                     Err(PlayerCommandError::OutputUnavailable)
                 );
                 runner.abort();
-                let _ = std::fs::remove_file(wav_path);
+                let _ = fs::remove_file(wav_path);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -5570,19 +8320,19 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 let library_id = Uuid::new_v4();
                 commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                 let play = completed_command(&commands_sender, PlayerCommand::Play);
-                tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                 let pause = completed_command(&commands_sender, PlayerCommand::Pause);
-                assert_eq!(tokio::time::timeout(TEST_DEADLINE, pause).await??, Ok(()));
+                assert_eq!(tokio_time::timeout(TEST_DEADLINE, pause).await??, Ok(()));
                 assert_eq!(
-                    tokio::time::timeout(TEST_DEADLINE, play).await??,
+                    tokio_time::timeout(TEST_DEADLINE, play).await??,
                     Err(PlayerCommandError::SourceUnavailable)
                 );
                 runner.abort();
-                let _ = std::fs::remove_file(wav_path);
+                let _ = fs::remove_file(wav_path);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -5601,20 +8351,20 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 let library_id = Uuid::new_v4();
                 commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                 let play = completed_command(&commands_sender, PlayerCommand::Play);
-                tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                 let seek = completed_command(&commands_sender, PlayerCommand::Seek(3.0));
                 assert_eq!(
-                    tokio::time::timeout(TEST_DEADLINE, seek).await??,
+                    tokio_time::timeout(TEST_DEADLINE, seek).await??,
                     Err(PlayerCommandError::CannotApply)
                 );
                 release.notify_one();
-                assert_eq!(tokio::time::timeout(TEST_DEADLINE, play).await??, Ok(()));
+                assert_eq!(tokio_time::timeout(TEST_DEADLINE, play).await??, Ok(()));
                 runner.abort();
-                let _ = std::fs::remove_file(wav_path);
+                let _ = fs::remove_file(wav_path);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -5633,24 +8383,21 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 let library_id = Uuid::new_v4();
                 commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                 let old_load =
                     completed_command(&commands_sender, PlayerCommand::Load { index: 0 });
-                tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                 let new_load =
                     completed_command(&commands_sender, PlayerCommand::Load { index: 1 });
                 assert_eq!(
-                    tokio::time::timeout(TEST_DEADLINE, old_load).await??,
+                    tokio_time::timeout(TEST_DEADLINE, old_load).await??,
                     Err(PlayerCommandError::Superseded)
                 );
                 release.notify_one();
-                assert_eq!(
-                    tokio::time::timeout(TEST_DEADLINE, new_load).await??,
-                    Ok(())
-                );
-                tokio::time::timeout(TEST_DEADLINE, async {
+                assert_eq!(tokio_time::timeout(TEST_DEADLINE, new_load).await??, Ok(()));
+                tokio_time::timeout(TEST_DEADLINE, async {
                     while !matches!(
                         events.recv().await,
                         Some(PlayerEvent::Loaded { index: 1, .. })
@@ -5658,7 +8405,7 @@ mod playback_state_tests {
                 })
                 .await?;
                 runner.abort();
-                let _ = std::fs::remove_file(wav_path);
+                let _ = fs::remove_file(wav_path);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -5693,7 +8440,7 @@ mod playback_state_tests {
             "{event:?}"
         );
         assert_about(position_of(&event), Duration::from_secs(1));
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         Ok(())
     }
 
@@ -5708,10 +8455,10 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
-                tokio::time::timeout(TEST_DEADLINE, async {
-                    while !matches!(events.recv().await, Some(PlayerEvent::PlaylistUpdated(_))) {}
+                tokio_time::timeout(TEST_DEADLINE, async {
+                    while !matches!(events.recv().await, Some(PlayerEvent::PlaylistUpdated(..))) {}
                 })
                 .await?;
 
@@ -5727,7 +8474,7 @@ mod playback_state_tests {
                 );
 
                 runner.abort();
-                let _ = std::fs::remove_file(wav_path);
+                let _ = fs::remove_file(wav_path);
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
@@ -5766,7 +8513,7 @@ mod playback_state_tests {
             } else {
                 None
             };
-            let _ = std::fs::remove_file(wav_path);
+            let _ = fs::remove_file(wav_path);
             assert_eq!(
                 (cursor, successor),
                 (
@@ -5806,14 +8553,17 @@ mod playback_state_tests {
                     );
                 }
                 sender.send(if clear {
-                    PlayerCommand::ClearPlaylist
+                    PlayerCommand::ClearPlaylist { revision: None }
                 } else {
-                    PlayerCommand::RemoveFromPlaylist { index: 0 }
+                    PlayerCommand::RemoveFromPlaylist {
+                        index: 0,
+                        revision: None,
+                    }
                 })?;
                 tokio::select! {
                     result = internal.run() => bail!("the player stopped before the edit: {result:?}"),
-                    result = tokio::time::timeout(TEST_DEADLINE, async {
-                        while !matches!(events.recv().await, Some(PlayerEvent::PlaylistUpdated(ref items)) if items.is_empty()) {}
+                    result = tokio_time::timeout(TEST_DEADLINE, async {
+                        while !matches!(events.recv().await, Some(PlayerEvent::PlaylistUpdated(ref items, _)) if items.is_empty()) {}
                     }) => { result?; }
                 }
                 assert!(
@@ -5824,11 +8574,11 @@ mod playback_state_tests {
                 let local = LocalSet::new();
                 local
                     .run_until(async move {
-                        let runner = tokio::task::spawn_local(async move { internal.run().await });
+                        let runner = task::spawn_local(async move { internal.run().await });
                         for command in [PlayerCommand::Next, PlayerCommand::Previous] {
                             let completion = completed_command(&sender, command);
                             assert_eq!(
-                                tokio::time::timeout(TEST_DEADLINE, completion).await??,
+                                tokio_time::timeout(TEST_DEADLINE, completion).await??,
                                 Ok(())
                             );
                             assert!(!runner.is_finished(), "clear={clear} paused={paused}");
@@ -5846,7 +8596,7 @@ mod playback_state_tests {
                         Ok::<(), anyhow::Error>(())
                     })
                     .await?;
-                let _ = std::fs::remove_file(path);
+                let _ = fs::remove_file(path);
             }
         }
         Ok(())
@@ -5873,7 +8623,10 @@ mod playback_state_tests {
                 },
             );
             // Both commands are already in the player's FIFO before a resolver can answer.
-            commands.send(PlayerCommand::RemoveFromPlaylist { index: 0 })?;
+            commands.send(PlayerCommand::RemoveFromPlaylist {
+                index: 0,
+                revision: None,
+            })?;
             let event = run_until_track_state(&mut player, &mut events).await?;
             assert!(
                 matches!(&event, PlayerEvent::Playing { index: 1, item, .. }
@@ -5884,7 +8637,7 @@ mod playback_state_tests {
             assert_eq!(completion.await?, Ok(()));
             player.next()?;
             let successor = run_until_track_state(&mut player, &mut events).await?;
-            let _ = std::fs::remove_file(wav_path);
+            let _ = fs::remove_file(wav_path);
             assert!(
                 matches!(successor, PlayerEvent::Playing { index: 2, ref item, .. }
                 if *item == library_item(library, c)),
@@ -5918,7 +8671,7 @@ mod playback_state_tests {
         let cursor = player.current_playlist_index();
         player.next()?;
         let event = run_until_track_state(&mut player, &mut events).await?;
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         assert_eq!(cursor, Some(1));
         assert!(
             matches!(event, PlayerEvent::Playing { index: 2, ref item, .. }
@@ -5949,7 +8702,7 @@ mod playback_state_tests {
             player.load(Some(1), true, true)?;
             player.add_to_playlist(library_tracks(library, &ids[5..]), AddMode::PlayNext);
             let event = run_until_track_state(&mut player, &mut events).await?;
-            let _ = std::fs::remove_file(wav_path);
+            let _ = fs::remove_file(wav_path);
             let PlayerEvent::Playing { index, item, .. } = event else {
                 bail!("unexpected event for queued={queued}: {event:?}");
             };
@@ -5975,7 +8728,7 @@ mod playback_state_tests {
         let current_position = player.current_playlist_index();
         player.next()?;
         let event = run_until_track_state(&mut player, &mut events).await?;
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         assert_eq!(current_position, Some(1), "{event:?}");
         assert!(
             matches!(&event, PlayerEvent::Loaded { index: 0, item, .. }
@@ -5983,6 +8736,153 @@ mod playback_state_tests {
             "{event:?}"
         );
         Ok(())
+    }
+
+    // The move of the track that is loading, or of the same track loaded at another
+    // occurrence: the published index and the successor of `next` follow the moved
+    // occurrence, so Next never selects it again. `paused` decides whether the track
+    // comes up paused, `move_duplicate` whether the move carries the loading occurrence
+    // itself or a duplicate of it.
+    async fn check_move_during_delayed_load(paused: bool, move_duplicate: bool) -> Result<()> {
+        let file_uuids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let resolved_ids = Arc::new(Mutex::new(Vec::new()));
+        let (resolver, wav_path) = delayed_resolver_fixture_with_samples(
+            &file_uuids,
+            resolved_ids.clone(),
+            started.clone(),
+            release.clone(),
+            &[2],
+            LONG_TRACK_SAMPLES,
+        );
+        let (mut internal, commands_sender, mut events) = library_engine(resolver);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    // The second occurrence of track B loads: [A, B, B, D], and the move
+                    // carries that occurrence across its twin to the head of the queue.
+                    // Without a duplicate the queue is [A, B, C, D] and the loading track
+                    // moves from 1 to 2.
+                    let order = if move_duplicate {
+                        [file_uuids[0], file_uuids[1], file_uuids[1], file_uuids[3]]
+                    } else {
+                        file_uuids
+                    };
+                    let moved = library_item(library_id, order[1]);
+                    // Without a duplicate the move lands B at index 2 and D follows at 3.
+                    // With a duplicate the move lands the loading occurrence at index 0,
+                    // where A follows at 1; the twin stays at index 2, and its track is
+                    // the one the resolver blocks, so it must never become the successor.
+                    let successor =
+                        library_item(library_id, if move_duplicate { order[0] } else { order[3] });
+                    let successor_index = if move_duplicate { 1 } else { 3 };
+                    commands_sender.send(add_library_tracks(library_id, &order))?;
+                    commands_sender.send(PlayerCommand::Switch(if move_duplicate {
+                        2
+                    } else {
+                        1
+                    }))?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    if paused {
+                        commands_sender.send(PlayerCommand::Pause)?;
+                    }
+                    commands_sender.send(PlayerCommand::MovePlayListItem {
+                        old_index: if move_duplicate { 2 } else { 1 },
+                        new_index: if move_duplicate { 0 } else { 2 },
+                        revision: None,
+                    })?;
+                    release.notify_one();
+
+                    let event = next_track_state(&mut events).await?;
+                    let expected_index = if move_duplicate { 0 } else { 2 };
+                    if paused {
+                        assert!(
+                            matches!(&event, PlayerEvent::Loaded { index, item, .. }
+                                if *index == expected_index && *item == moved),
+                            "{event:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(&event, PlayerEvent::Playing { index, item, .. }
+                                if *index == expected_index && *item == moved),
+                            "{event:?}"
+                        );
+                    }
+
+                    commands_sender.send(PlayerCommand::Next)?;
+                    // Wait for the successor's state directly instead of next_track_state:
+                    // failure events mean Next did not go straight to the successor and the
+                    // state arrived through failure recovery, which is exactly the regression
+                    // this test guards against. The resolver id log confirms no re-resolution.
+                    let event = tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(
+                                    event @ (PlayerEvent::Loaded { .. }
+                                    | PlayerEvent::Playing { .. }
+                                    | PlayerEvent::Paused { .. }),
+                                ) => break Ok::<PlayerEvent, anyhow::Error>(event),
+                                Some(
+                                    event @ (PlayerEvent::Error { .. }
+                                    | PlayerEvent::Unavailable(..)),
+                                ) => {
+                                    bail!(
+                                        "the successor must load without failure events: {event:?}"
+                                    )
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+                    assert!(
+                        matches!(&event, PlayerEvent::Playing { index, item, .. }
+                            if *index == successor_index && *item == successor),
+                        "Next after the move must select the successor: {event:?}"
+                    );
+                    // Resolver ids are track positions in `file_uuids` plus one: the loading
+                    // B is 2, and the successor must be the only other resolution. A replay
+                    // of the moved track would resolve 2 again.
+                    let successor_id = if move_duplicate { 1 } else { 4 };
+                    assert_eq!(
+                        &*resolved_ids.lock().unwrap(),
+                        &[2, successor_id],
+                        "Next must resolve the successor, not the moved track again"
+                    );
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moving_the_loading_track_publishes_it_at_the_new_index() -> Result<()> {
+        check_move_during_delayed_load(false, false).await
+    }
+
+    #[tokio::test]
+    async fn moving_a_loading_paused_track_publishes_it_at_the_new_index() -> Result<()> {
+        check_move_during_delayed_load(true, false).await
+    }
+
+    #[tokio::test]
+    async fn moving_a_duplicate_of_the_loading_track_keeps_its_occurrence() -> Result<()> {
+        check_move_during_delayed_load(false, true).await
     }
 
     async fn check_move_during_load(queued: bool) -> Result<()> {
@@ -6007,6 +8907,7 @@ mod playback_state_tests {
         commands.send(PlayerCommand::MovePlayListItem {
             old_index: 3,
             new_index: 1,
+            revision: None,
         })?;
 
         let event = run_until_track_state(&mut player, &mut events).await?;
@@ -6017,7 +8918,7 @@ mod playback_state_tests {
             _ => bail!("unexpected queued={queued} event: {event:?}"),
         };
         assert_eq!(
-            tokio::time::timeout(TEST_DEADLINE, completion).await??,
+            tokio_time::timeout(TEST_DEADLINE, completion).await??,
             Ok(())
         );
         assert_about(position, restore);
@@ -6029,7 +8930,7 @@ mod playback_state_tests {
 
         player.next()?;
         let next = run_until_track_state(&mut player, &mut events).await?;
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         assert!(
             matches!(&next, PlayerEvent::Playing { index: 2, item, .. }
                 if *item == library_item(library, ids[1])),
@@ -6069,7 +8970,7 @@ mod playback_state_tests {
         let position = player.current_playlist_index();
         player.next()?;
         let next = run_until_track_state(&mut player, &mut events).await?;
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
 
         assert_eq!(position, Some(1), "{next:?}");
         assert!(
@@ -6110,7 +9011,7 @@ mod playback_state_tests {
         );
 
         player.remove_from_playlist(2)?;
-        let _ = std::fs::remove_file(wav_path);
+        let _ = fs::remove_file(wav_path);
         assert_eq!(player.current_playlist_index(), Some(0));
         assert_eq!(player.current_track_index, Some(2));
         Ok(())
@@ -6128,7 +9029,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[2]);
@@ -6140,7 +9041,7 @@ mod playback_state_tests {
                     let paused_at = expect_paused(&mut events, &track).await?;
 
                     // The track moves up one place, and the next play opens a new output for it.
-                    commands_sender.send(PlayerCommand::RemoveFromPlaylist { index: 0 })?;
+                    commands_sender.send(PlayerCommand::RemoveFromPlaylist { index: 0, revision: None })?;
                     commands_sender.send(PlayerCommand::Play)?;
                     let event = next_track_state(&mut events).await?;
                     assert!(
@@ -6150,7 +9051,7 @@ mod playback_state_tests {
                     assert_about(position_of(&event), paused_at);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6166,7 +9067,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[1]);
@@ -6176,9 +9077,12 @@ mod playback_state_tests {
                     commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceLost))?;
                     expect_paused(&mut events, &track).await?;
 
-                    commands_sender.send(PlayerCommand::RemoveFromPlaylist { index: 1 })?;
+                    commands_sender.send(PlayerCommand::RemoveFromPlaylist {
+                        index: 1,
+                        revision: None,
+                    })?;
                     commands_sender.send(PlayerCommand::Play)?;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             match events.recv().await {
                                 Some(PlayerEvent::Stopped) => return Ok(()),
@@ -6195,7 +9099,7 @@ mod playback_state_tests {
                     assert_nothing_plays(&commands_sender, &mut events).await?;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6216,7 +9120,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuid);
@@ -6232,7 +9136,7 @@ mod playback_state_tests {
                     assert_eq!(opens.load(Ordering::SeqCst), 2);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6258,13 +9162,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[0]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     release.notify_one();
                     expect_playing(&mut events, &track).await?;
                     commands_sender.send(PlayerCommand::Output(OutputEvent::DeviceLost))?;
@@ -6272,7 +9176,7 @@ mod playback_state_tests {
 
                     // Play loads the track again for a new output, and the resolver holds it.
                     commands_sender.send(PlayerCommand::Play)?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::Seek(3.0))?;
                     release.notify_one();
                     assert_about(
@@ -6281,7 +9185,7 @@ mod playback_state_tests {
                     );
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6309,7 +9213,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let current = library_item(library_id, file_uuids[0]);
@@ -6321,7 +9225,7 @@ mod playback_state_tests {
                     // The old track keeps its output while the new one loads. The session only
                     // changes while no output runs, and the old track plays on afterwards.
                     commands_sender.send(PlayerCommand::Switch(1))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(PlayerCommand::SetMixWithOthers(true))?;
                     wait_for_output_reopen(&suspends, &resumes).await?;
                     let before = next_progress(&mut events).await?;
@@ -6336,7 +9240,7 @@ mod playback_state_tests {
                     expect_playing(&mut events, &expected).await?;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6354,6 +9258,21 @@ mod playback_state_tests {
         assert_eq!(seek_position(f64::INFINITY), None);
     }
 
+    #[test]
+    fn the_spectrum_takes_samples_on_the_16_bit_scale() {
+        assert_eq!(
+            spectrum_frame(vec![-1.0, -0.5, 0.0, 0.5, 1.0]),
+            vec![i16::MIN, -16384, 0, 16384, i16::MAX]
+        );
+        // A 16-bit track reaches the spectrum with the values it was decoded from.
+        let sixteen_bit = vec![i16::MIN, -1000, -1, 0, 1, 1000, i16::MAX];
+        let decoded = sixteen_bit
+            .iter()
+            .map(|&sample| f32::from(sample) / 32768.0)
+            .collect();
+        assert_eq!(spectrum_frame(decoded), sixteen_bit);
+    }
+
     #[tokio::test]
     async fn seek_before_the_start_plays_from_the_start() -> Result<()> {
         let file_uuid = Uuid::new_v4();
@@ -6361,7 +9280,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let track = start_playing(&commands_sender, &mut events, file_uuid).await?;
                     commands_sender.send(PlayerCommand::Seek(-3.0))?;
@@ -6370,7 +9289,7 @@ mod playback_state_tests {
                     // A seek to no place is dropped, and the player still answers.
                     commands_sender.send(PlayerCommand::Seek(f64::NAN))?;
                     commands_sender.send(PlayerCommand::SetVolume(0.5))?;
-                    tokio::time::timeout(TEST_DEADLINE, async {
+                    tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             match events.recv().await {
                                 Some(PlayerEvent::VolumeUpdate(_)) => return Ok(()),
@@ -6383,7 +9302,7 @@ mod playback_state_tests {
                     .await??;
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6409,7 +9328,7 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[1]);
@@ -6431,7 +9350,7 @@ mod playback_state_tests {
                     }
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6468,13 +9387,13 @@ mod playback_state_tests {
         let local = LocalSet::new();
         local
             .run_until(async move {
-                let runner = tokio::task::spawn_local(async move { internal.run().await });
+                let runner = task::spawn_local(async move { internal.run().await });
                 async {
                     let library_id = Uuid::new_v4();
                     let track = library_item(library_id, file_uuids[1]);
                     commands_sender.send(add_library_tracks(library_id, &file_uuids))?;
                     commands_sender.send(PlayerCommand::Switch(0))?;
-                    tokio::time::timeout(TEST_DEADLINE, started.notified()).await?;
+                    tokio_time::timeout(TEST_DEADLINE, started.notified()).await?;
                     commands_sender.send(load_at_position(1, 2.0, play))?;
                     release.notify_one();
 
@@ -6487,7 +9406,7 @@ mod playback_state_tests {
                     assert_eq!(&*ids.lock().unwrap(), &[1, 2]);
 
                     runner.abort();
-                    let _ = std::fs::remove_file(wav_path);
+                    let _ = fs::remove_file(wav_path);
                     Ok::<(), anyhow::Error>(())
                 }
                 .await
@@ -6504,4 +9423,576 @@ mod playback_state_tests {
     async fn load_at_a_position_during_a_load_comes_up_paused_there() -> Result<()> {
         check_load_at_position_during_a_load(false).await
     }
+
+    // A shuffled order with the first rank pinned at the queue's first track, as the
+    // production shuffle draws it, and the rest reversed, so that an index taken as a queue
+    // position names another track.
+    const PINNED_ORDER: TestShuffleOrder =
+        TestShuffleOrder(|index, len| if index == 0 { 0 } else { len - index });
+
+    // Switching the playback mode reinterprets the cursor the mode is replaced with. Next must
+    // continue the track the mode change left playing, in a shuffled order as much as in the
+    // queue's own.
+    #[tokio::test]
+    async fn switching_to_repeat_one_keeps_the_playing_track() -> Result<()> {
+        for mode in [PlaybackMode::Sequential, PlaybackMode::Shuffle] {
+            let library = Uuid::new_v4();
+            let ids = [(); 4].map(|_| Uuid::new_v4());
+            let (mut player, _, mut events, wav_path) = long_track_engine(&ids);
+            player.add_to_playlist(library_tracks(library, &ids), AddMode::AppendToEnd);
+            player.playback_mode = mode;
+            if mode == PlaybackMode::Shuffle {
+                player.playback_strategy = Box::new(PINNED_ORDER);
+            }
+            player.load(Some(0), true, false)?;
+            let started = run_until_track_state(&mut player, &mut events).await?;
+            assert!(
+                matches!(started, PlayerEvent::Playing { index: 0, ref item, .. }
+                if *item == library_item(library, ids[0])),
+                "{mode:?} {started:?}"
+            );
+
+            player.next()?;
+            let successor = run_until_track_state(&mut player, &mut events).await?;
+            let PlayerEvent::Playing { index, item, .. } = successor else {
+                bail!("unexpected successor event for {mode:?}: {successor:?}");
+            };
+            // A nonidentity shuffle order moves the cursor away from the position it plays:
+            // position 0 is the order's first rank, so Next plays its second rank, the last
+            // track, while a cursor read as a queue position would name the second.
+            let expected = if mode == PlaybackMode::Shuffle {
+                ids[3]
+            } else {
+                ids[1]
+            };
+            assert_eq!(item, library_item(library, expected), "{mode:?} {index}");
+            if mode == PlaybackMode::Shuffle {
+                assert_ne!(item, library_item(library, ids[1]), "{mode:?} precondition");
+                assert_eq!(index, 3, "{mode:?}");
+            }
+
+            player.set_playback_mode(PlaybackMode::RepeatOne)?;
+            player.next()?;
+            let repeated = run_until_track_state(&mut player, &mut events).await?;
+            let _ = fs::remove_file(wav_path);
+            assert!(
+                matches!(&repeated, PlayerEvent::Playing { item: repeated_item, index: repeated_index, .. }
+                    if *repeated_item == item && *repeated_index == index),
+                "{mode:?} expected {item:?} at {index}: {repeated:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // A track can stand in the queue more than once. Repeat one must repeat the occurrence that
+    // is playing, not another queue position that holds the same track.
+    #[tokio::test]
+    async fn switching_to_repeat_one_keeps_the_playing_occurrence() -> Result<()> {
+        let library = Uuid::new_v4();
+        let [a, b, c] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let (mut player, _, mut events, wav_path) = long_track_engine(&[a, b, a, c]);
+        player.add_to_playlist(library_tracks(library, &[a, b, a, c]), AddMode::AppendToEnd);
+        player.playback_mode = PlaybackMode::Shuffle;
+        player.playback_strategy = Box::new(SHIFTED_ORDER);
+        player.load(Some(2), true, false)?;
+        let started = run_until_track_state(&mut player, &mut events).await?;
+        assert!(
+            matches!(started, PlayerEvent::Playing { index: 2, ref item, .. }
+            if *item == library_item(library, a)),
+            "{started:?}"
+        );
+
+        player.set_playback_mode(PlaybackMode::RepeatOne)?;
+        player.next()?;
+        let repeated = run_until_track_state(&mut player, &mut events).await?;
+        let _ = fs::remove_file(wav_path);
+        assert!(
+            matches!(&repeated, PlayerEvent::Playing { index: 2, item, .. }
+                if *item == library_item(library, a)),
+            "{repeated:?}"
+        );
+        Ok(())
+    }
+
+    // A track picked by its queue position keeps a position cursor. In a shuffled order Next
+    // must go on from where the track stands, not from the rank the position would name.
+    #[tokio::test]
+    async fn next_after_a_direct_selection_follows_the_shuffled_order() -> Result<()> {
+        let library = Uuid::new_v4();
+        let ids = [(); 4].map(|_| Uuid::new_v4());
+        let (mut player, _, mut events, wav_path) = long_track_engine(&ids);
+        player.add_to_playlist(library_tracks(library, &ids), AddMode::AppendToEnd);
+        player.playback_mode = PlaybackMode::Shuffle;
+        player.playback_strategy = Box::new(PINNED_ORDER);
+        player.load(Some(3), true, false)?;
+        let started = run_until_track_state(&mut player, &mut events).await?;
+        assert!(
+            matches!(started, PlayerEvent::Playing { index: 3, ref item, .. }
+            if *item == library_item(library, ids[3])),
+            "{started:?}"
+        );
+
+        // Position 3 is the order's rank 1, so Next plays rank 2: the track at position 2.
+        player.next()?;
+        let successor = run_until_track_state(&mut player, &mut events).await?;
+        let _ = fs::remove_file(wav_path);
+        assert!(
+            matches!(successor, PlayerEvent::Playing { index: 2, ref item, .. }
+            if *item == library_item(library, ids[2])),
+            "{successor:?}"
+        );
+        Ok(())
+    }
+
+    // A track that ends on its own follows the same cursor as Next: repeat one started during a
+    // shuffled playback replays it, and progress keeps reporting its queue position.
+    #[tokio::test]
+    async fn natural_end_after_switching_to_repeat_one_replays_the_track() -> Result<()> {
+        let ids = [(); 4].map(|_| Uuid::new_v4());
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&ids);
+        internal.playback_mode = PlaybackMode::Shuffle;
+        internal.playback_strategy = Box::new(PINNED_ORDER);
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library = Uuid::new_v4();
+                    commands_sender.send(add_library_tracks(library, &ids))?;
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &library_item(library, ids[0])).await?;
+
+                    commands_sender.send(PlayerCommand::Next)?;
+                    expect_playing(&mut events, &library_item(library, ids[3])).await?;
+                    commands_sender
+                        .send(PlayerCommand::SetPlaybackMode(PlaybackMode::RepeatOne))?;
+                    commands_sender.send(PlayerCommand::Seek(4.9))?;
+
+                    // Progress and the end of the track report a queue position. Before the
+                    // track repeats they must all name position 3, where the track stands.
+                    let mut wrong_positions = Vec::new();
+                    // A successful seek also emits a Playing event for the current track, so a
+                    // Playing event only counts as the repeat after the track actually ended.
+                    let mut ended = false;
+                    let repeated = tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::Progress {
+                                    index: Some(index),
+                                    item,
+                                    ..
+                                }) => {
+                                    if item.as_ref() == Some(&library_item(library, ids[3]))
+                                        && index != 3
+                                    {
+                                        wrong_positions.push(index);
+                                    }
+                                }
+                                Some(PlayerEvent::EndOfTrack { index, item, .. }) => {
+                                    if item == library_item(library, ids[3]) {
+                                        if index != 3 {
+                                            wrong_positions.push(index);
+                                        }
+                                        ended = true;
+                                    }
+                                }
+                                Some(event @ PlayerEvent::Playing { .. }) if ended => break event,
+                                Some(_) => {}
+                                None => panic!("player events closed"),
+                            }
+                        }
+                    })
+                    .await?;
+                    runner.abort();
+                    let _ = fs::remove_file(&wav_path);
+                    assert!(
+                        matches!(&repeated, PlayerEvent::Playing { index: 3, item, .. }
+                            if *item == library_item(library, ids[3])),
+                        "{repeated:?}"
+                    );
+                    assert!(
+                        wrong_positions.is_empty(),
+                        "wrong positions: {wrong_positions:?}"
+                    );
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    // Hosted tracks, which a platform host plays. The fake host records the batches it is sent
+    // and applies them to a model of a host's queue, which checks them against the host
+    // contract: every index the player sends names an entry, an `add` carries one id, and only
+    // the entry after the current one is ever removed. The tests report the host's events,
+    // written out or taken from the model.
+
+    #[derive(Clone, Copy)]
+    enum HandbackQueue {
+        Unchanged,
+        MovedDuplicate,
+        RemovedInterrupted,
+        PlayingOutside,
+        UniqueTrack,
+    }
+
+    #[tokio::test]
+    async fn handback_from_inside_restores_the_second_occurrence() -> Result<()> {
+        check_handback_occurrence(HandbackQueue::Unchanged).await
+    }
+
+    #[tokio::test]
+    async fn handback_follows_the_interrupted_occurrence_after_a_queue_move() -> Result<()> {
+        check_handback_occurrence(HandbackQueue::MovedDuplicate).await
+    }
+
+    #[tokio::test]
+    async fn handback_falls_back_when_the_interrupted_occurrence_is_removed() -> Result<()> {
+        check_handback_occurrence(HandbackQueue::RemovedInterrupted).await
+    }
+
+    #[tokio::test]
+    async fn handback_keeps_the_playing_occurrence_outside_the_block() -> Result<()> {
+        check_handback_occurrence(HandbackQueue::PlayingOutside).await
+    }
+
+    #[tokio::test]
+    async fn handback_restores_an_interrupted_unique_track() -> Result<()> {
+        check_handback_occurrence(HandbackQueue::UniqueTrack).await
+    }
+
+    #[tokio::test]
+    async fn clearing_handoff_blocks_discards_their_interrupted_occurrences() -> Result<()> {
+        let library_id = Uuid::new_v4();
+        let ids = [(); 2].map(|_| Uuid::new_v4());
+        let (mut player, commands, mut events, wav_path) = long_track_engine(&ids);
+        let cancel = player.cancellation_token.clone();
+        LocalSet::new()
+            .run_until(async move {
+                let runner = task::spawn_local(async move {
+                    player.run().await?;
+                    Ok::<_, anyhow::Error>(player)
+                });
+                commands.send(add_library_tracks(library_id, &ids[..1]))?;
+                commands.send(PlayerCommand::Switch(0))?;
+                expect_playing(&mut events, &library_item(library_id, ids[0])).await?;
+
+                let block = HandoffBlockId(Uuid::new_v4());
+                let (response, loaded) = oneshot::channel();
+                commands.send(PlayerCommand::HandoffLoad {
+                    tracks: library_tracks(library_id, &ids[1..]),
+                    block,
+                    start_index: None,
+                    position: Duration::ZERO,
+                    play: false,
+                    playback_mode: None,
+                    revision: None,
+                    response,
+                })?;
+                let loaded = tokio_time::timeout(TEST_DEADLINE, loaded).await??;
+                assert!(matches!(
+                    loaded.interrupted,
+                    InterruptedItem::Item { index_hint: 0, .. }
+                ));
+                assert_eq!(loaded.items[1].block, Some(block));
+
+                let (response, cleared) = oneshot::channel();
+                commands.send(PlayerCommand::ClearHandoffBlocks {
+                    revision: None,
+                    response,
+                })?;
+                let cleared = tokio_time::timeout(TEST_DEADLINE, cleared).await??;
+                assert!(cleared.changed);
+                assert_eq!(cleared.items.len(), 2);
+                assert!(cleared.items.iter().all(|item| item.block.is_none()));
+
+                cancel.cancel();
+                let player = tokio_time::timeout(TEST_DEADLINE, runner).await???;
+                assert!(player.interrupted_occurrences.is_empty());
+                let _ = fs::remove_file(wav_path);
+                Ok(())
+            })
+            .await
+    }
+
+    async fn check_handback_occurrence(queue_case: HandbackQueue) -> Result<()> {
+        let library_id = Uuid::new_v4();
+        let ids = [(); 5].map(|_| Uuid::new_v4());
+        let [x, y, z, handoff, unique] = ids;
+        let interrupted = match queue_case {
+            HandbackQueue::UniqueTrack => unique,
+            _ => x,
+        };
+        let interrupted_item = library_item(library_id, interrupted);
+        let handoff_item = library_item(library_id, handoff);
+        let (mut internal, commands, mut events, wav_path) = long_track_engine(&ids);
+        LocalSet::new()
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                commands.send(add_library_tracks(library_id, &[x, y, interrupted, z]))?;
+                commands.send(PlayerCommand::Switch(2))?;
+                let event = next_track_state(&mut events).await?;
+                assert!(
+                    matches!(&event, PlayerEvent::Playing { item, index: 2, .. } if *item == interrupted_item),
+                    "the second occurrence must be playing before handoff: {event:?}"
+                );
+
+                let block = HandoffBlockId(Uuid::new_v4());
+                let (response, handed) = oneshot::channel();
+                commands.send(PlayerCommand::HandoffLoad {
+                    tracks: library_tracks(library_id, &[handoff]),
+                    block,
+                    start_index: Some(0),
+                    position: Duration::ZERO,
+                    play: true,
+                    playback_mode: None,
+                    revision: None,
+                    response,
+                })?;
+                let handed = tokio_time::timeout(TEST_DEADLINE, handed).await??;
+                let event = next_track_state(&mut events).await?;
+                assert!(
+                    matches!(&event, PlayerEvent::Playing { item, index: 3, .. } if *item == handoff_item),
+                    "the transferred track must play immediately after the interrupted item: {event:?}"
+                );
+                assert!(matches!(
+                    &handed.interrupted,
+                    InterruptedItem::Item { item, index_hint: 2, .. } if *item == interrupted_item
+                ));
+
+                let (expected_queue, restore_index, successor, successor_index) = match queue_case {
+                    HandbackQueue::MovedDuplicate => {
+                        commands.send(PlayerCommand::MovePlayListItem {
+                            old_index: 0,
+                            new_index: 2,
+                            revision: None,
+                        })?;
+                        (vec![y, x, x, z], Some(1), x, 2)
+                    }
+                    HandbackQueue::RemovedInterrupted => {
+                        commands.send(PlayerCommand::RemoveFromPlaylist {
+                            index: 2,
+                            revision: None,
+                        })?;
+                        (vec![x, y, z], Some(0), y, 1)
+                    }
+                    HandbackQueue::PlayingOutside => {
+                        commands.send(PlayerCommand::Switch(2))?;
+                        let event = next_track_state(&mut events).await?;
+                        assert!(
+                            matches!(&event, PlayerEvent::Playing { item, index: 2, .. } if *item == interrupted_item),
+                            "the second occurrence must be playing outside the block: {event:?}"
+                        );
+                        (vec![x, y, x, z], None, z, 3)
+                    }
+                    HandbackQueue::Unchanged | HandbackQueue::UniqueTrack => {
+                        (vec![x, y, interrupted, z], Some(2), z, 3)
+                    }
+                };
+                let (response, taken) = oneshot::channel();
+                commands.send(PlayerCommand::TakeBackBlock {
+                    block,
+                    interrupted: handed.interrupted,
+                    revision: None,
+                    resume: false,
+                    response,
+                })?;
+                let taken = tokio_time::timeout(TEST_DEADLINE, taken)
+                    .await??
+                    .context("the transferred block must be taken back")?;
+                assert_eq!(taken.items.len(), 1);
+                assert_eq!(taken.items[0].item, handoff_item);
+                let expected_items = expected_queue
+                    .into_iter()
+                    .map(|id| library_item(library_id, id))
+                    .collect::<Vec<_>>();
+                assert!(
+                    taken.remaining.iter().map(|entry| &entry.item).eq(&expected_items),
+                    "handback changed the target queue: {:?}", taken.remaining
+                );
+                if let Some(expected_index) = restore_index {
+                    let event = next_track_state(&mut events).await?;
+                    let (PlayerEvent::Loaded { item, index, .. } | PlayerEvent::Paused { item, index, .. }) = event else {
+                        bail!("the interrupted track must come back paused: {event:?}");
+                    };
+                    assert_eq!(item, interrupted_item);
+                    assert_eq!(index, expected_index, "handback restored the wrong queue occurrence");
+                }
+                commands.send(PlayerCommand::Next)?;
+                let event = next_track_state(&mut events).await?;
+                let expected = library_item(library_id, successor);
+                assert!(
+                    matches!(&event, PlayerEvent::Playing { item, index, .. } if *item == expected && *index == successor_index),
+                    "Next must play index {successor_index} after handback, got {event:?}"
+                );
+                runner.abort();
+                let _ = fs::remove_file(wav_path);
+                Ok(())
+            })
+            .await
+    }
+
+    // A handoff that is rolled back restores what it interrupted: the same occurrence of a
+    // repeated track, the playback mode it replaced and the playing state. A target that was
+    // playing in RepeatAll goes on playing the second copy of its track, not the first copy
+    // paused in RepeatOne, and a paused target comes back paused.
+    async fn check_rolled_back_handoff(playing_target: bool) -> Result<()> {
+        let file_uuids = [Uuid::new_v4(), Uuid::new_v4()];
+        let (internal, commands_sender, mut events, wav_path) = long_track_engine(&file_uuids);
+        let mut internal = internal;
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let [a, b] = file_uuids;
+                    let a_item = library_item(library_id, a);
+                    // The target plays the second copy of a repeated track in RepeatAll.
+                    commands_sender.send(add_library_tracks(library_id, &[a, b, a, b]))?;
+                    commands_sender
+                        .send(PlayerCommand::SetPlaybackMode(PlaybackMode::RepeatAll))?;
+                    commands_sender.send(PlayerCommand::Switch(2))?;
+                    let event = next_track_state(&mut events).await?;
+                    assert!(
+                        matches!(&event, PlayerEvent::Playing { item, index: 2, playback_mode: PlaybackMode::RepeatAll, .. } if *item == a_item),
+                        "{event:?}"
+                    );
+                    if !playing_target {
+                        commands_sender.send(PlayerCommand::Pause)?;
+                        let event = next_track_state(&mut events).await?;
+                        assert!(
+                            matches!(&event, PlayerEvent::Paused { item, index: 2, playback_mode: PlaybackMode::RepeatAll, .. } if *item == a_item),
+                            "{event:?}"
+                        );
+                    }
+                    // The handoff inserts its block after the current track, starts it playing
+                    // and brings its own playback mode along.
+                    let block = HandoffBlockId(Uuid::new_v4());
+                    let (handed, handed_receiver) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::HandoffLoad {
+                        tracks: library_tracks(library_id, &[b]),
+                        block,
+                        start_index: Some(0),
+                        position: Duration::ZERO,
+                        play: true,
+                        playback_mode: Some(PlaybackMode::RepeatOne),
+                        revision: None,
+                        response: handed,
+                    })?;
+                    let result = tokio_time::timeout(TEST_DEADLINE, handed_receiver).await??;
+                    let event = next_track_state(&mut events).await?;
+                    assert!(
+                        matches!(&event, PlayerEvent::Playing { index: 3, playback_mode: PlaybackMode::RepeatOne, .. }),
+                        "{event:?}"
+                    );
+                    let InterruptedItem::Item {
+                        index_hint,
+                        item,
+                        position,
+                        playback_mode,
+                        playing,
+                    } = result.interrupted.clone()
+                    else {
+                        bail!("a playing target has an interrupted item: {:?}", result.interrupted)
+                    };
+                    assert_eq!(index_hint, 2);
+                    assert_eq!(item, a_item);
+                    assert_eq!(playback_mode, Some(PlaybackMode::RepeatAll));
+                    assert_eq!(playing, playing_target);
+
+                    // The handoff never confirms, so the block is taken back to roll it back.
+                    let (taken, taken_receiver) = oneshot::channel();
+                    commands_sender.send(PlayerCommand::TakeBackBlock {
+                        block,
+                        interrupted: result.interrupted.clone(),
+                        revision: None,
+                        resume: true,
+                        response: taken,
+                    })?;
+                    let taken_back = tokio_time::timeout(TEST_DEADLINE, taken_receiver)
+                        .await??
+                        .context("the block is there to take back")?;
+                    assert_eq!(taken_back.items.len(), 1);
+                    // The play that follows the load reports the track that is giving way
+                    // first, like every play during a load; the restored track settles it.
+                    let event = tokio_time::timeout(TEST_DEADLINE, async {
+                        let mut last = None;
+                        loop {
+                            match next_track_state(&mut events).await {
+                                Ok(event) => {
+                                    let settled = matches!(&event, PlayerEvent::Loaded { item, index: 2, .. } | PlayerEvent::Playing { item, index: 2, .. } | PlayerEvent::Paused { item, index: 2, .. } if *item == a_item);
+                                    if settled {
+                                        break Ok::<PlayerEvent, anyhow::Error>(event);
+                                    }
+                                    last = Some(event);
+                                }
+                                Err(error) => break Err(error.context(format!("before settling, last track state: {last:?}"))),
+                            }
+                        }
+                    })
+                    .await??;
+                    if playing_target {
+                        assert!(
+                            matches!(&event, PlayerEvent::Playing {
+                                item,
+                                index: 2,
+                                playback_mode: PlaybackMode::RepeatAll,
+                                ..
+                            } if *item == a_item),
+                            "the rollback restores the second copy in RepeatAll playing: {event:?}"
+                        );
+                        assert!(
+                            position_of(&event) + Duration::from_millis(500) >= position
+                                && position_of(&event) <= position + Duration::from_secs(2),
+                            "restored {:?} vs interrupted {position:?}",
+                            position_of(&event)
+                        );
+                    } else {
+                        assert!(
+                            matches!(&event, PlayerEvent::Paused {
+                                item,
+                                index: 2,
+                                playback_mode: PlaybackMode::RepeatAll,
+                                ..
+                            } | PlayerEvent::Loaded {
+                                item,
+                                index: 2,
+                                playback_mode: PlaybackMode::RepeatAll,
+                                ..
+                            } if *item == a_item),
+                            "the rollback restores the second copy in RepeatAll, not playing: {event:?}"
+                        );
+                        assert_about(position_of(&event), position);
+                    }
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_handoff_restores_the_interrupted_state() -> Result<()> {
+        check_rolled_back_handoff(true).await
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_handoff_restores_the_interrupted_paused_state() -> Result<()> {
+        check_rolled_back_handoff(false).await
+    }
+
+    // Hosted tracks, which a platform host plays. The fake host records the batches it is sent
+    // and applies them to a model of a host's queue, which checks them against the host
+    // contract: every index the player sends names an entry, an `add` carries one id, and only
+    // the entry after the current one is ever removed. The tests report the host's events,
+    // written out or taken from the model.
+    mod hosted;
+    // Corrupt ranged audio responses of a faulty peer, which validation refuses: playback must
+    // fail typed and logged instead of stopping silently.
+    mod range_failures;
 }

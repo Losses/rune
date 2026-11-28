@@ -24,10 +24,18 @@ import 'utils/display_blank_option.dart';
 import 'utils/l10n.dart';
 import 'utils/api/close_library.dart';
 import 'utils/api/request_failure.dart';
+import 'utils/device_sign_in.dart';
+import 'utils/library_sign_in.dart';
 import 'utils/dialogs/failed_to_initialize_library.dart';
+import 'utils/dialogs/information/error.dart';
+import 'utils/dialogs/information/information.dart';
+import 'utils/dialogs/notice_queue.dart';
+import 'utils/dialogs/remote_reconnecting_dialog.dart';
+import 'utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import 'utils/remote_connection_messages.dart';
 import 'utils/share_sync_messages.dart';
 import 'utils/router/navigation.dart';
+import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
 import 'utils/rune_log.dart';
 import 'utils/scene_files.dart';
@@ -43,6 +51,7 @@ import 'utils/api/set_adaptive_switching_enabled.dart';
 import 'utils/api/set_mix_with_others.dart';
 import 'utils/api/operate_playback_with_mix_query.dart';
 import 'utils/start_cafe_playback_after_open.dart';
+import 'utils/recover_failed_startup_open.dart';
 import 'utils/file_storage/mac_secure_manager.dart';
 import 'utils/macos_window_control_button_manager.dart';
 
@@ -84,6 +93,8 @@ import 'providers/router_path.dart';
 import 'providers/library_open_state.dart';
 import 'providers/library_registry.dart';
 import 'utils/dialogs/subsonic/subsonic_relogin_dialog.dart';
+import 'utils/hosted_player/hosted_player.dart';
+import 'utils/hosted_player/platform_hosts.dart';
 import 'providers/library_home.dart';
 import 'providers/library_manager.dart';
 import 'providers/local_folder_picker.dart';
@@ -92,6 +103,7 @@ import 'providers/playback_controller.dart';
 import 'providers/controllers.dart';
 import 'providers/renderer_attachment.dart';
 import 'providers/request_capabilities.dart';
+import 'providers/playing_item_capabilities.dart';
 import 'providers/renderer_link_loss.dart';
 import 'providers/library_share_sync.dart';
 import 'providers/remote_library_reconnect.dart';
@@ -111,16 +123,11 @@ void main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
   PlatformDispatcher.instance.onError = (error, stack) {
     if (error is! RequestFailure) return false;
-    if (error.cause is RequestFailureCauseSubsonicNotAuthorized) return true;
-    if (error.kind != RequestErrorKind.internal) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        final context = _noticeContext();
-        if (context != null && context.mounted) {
-          showRequestFailureInfoBar(context, error);
-        }
-      });
-      WidgetsBinding.instance.ensureVisualUpdate();
-    }
+    if (error.needsServiceSignIn) return true;
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _noticeRequestFailure(error),
+    );
+    WidgetsBinding.instance.ensureVisualUpdate();
     return true;
   };
   if (Platform.isLinux) {
@@ -286,6 +293,7 @@ void main(List<String> arguments) async {
 
   initialPath = await getInitialPath();
   libraryRegistry = LibraryRegistryProvider();
+  await registerPlatformHosts();
   try {
     await libraryRegistry.ready;
   } on Object catch (error) {
@@ -393,16 +401,26 @@ void mainLoop(
       providers: [
         ChangeNotifierProvider.value(value: appScale),
         ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
-        ChangeNotifierProvider(lazy: false, create: (_) => VolumeProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
         ChangeNotifierProvider(
           lazy: false,
           create: (_) => RendererAttachmentProvider(),
         ),
+        // After the renderer attachment: the system volume stands in only without a renderer.
+        ChangeNotifierProvider(
+          lazy: false,
+          create: (context) => VolumeProvider(
+            renderers: context.read<RendererAttachmentProvider>(),
+          ),
+        ),
         ChangeNotifierProvider(
           lazy: false,
           create: (_) => RequestCapabilitiesProvider(),
+        ),
+        ChangeNotifierProvider(
+          lazy: false,
+          create: (_) => PlayingItemCapabilitiesProvider(),
         ),
         ChangeNotifierProvider(
           lazy: false,
@@ -415,15 +433,37 @@ void mainLoop(
         ),
         ChangeNotifierProvider(
           lazy: false,
-          create: (_) => PlaybackStatusProvider(),
+          // The theme follows the cover only of an item whose library gives
+          // its color.
+          create: (context) {
+            final capabilities = context
+                .read<PlayingItemCapabilitiesProvider>();
+            return PlaybackStatusProvider(
+              colorCapability: (item) => capabilities.capabilityFor(
+                item,
+                (c) => c.getPrimaryColorByTrackIdRequest,
+              ),
+            );
+          },
         ),
         ChangeNotifierProvider.value(value: libraryRegistry),
         Provider(create: (_) => LocalFolderPickerProvider()),
+        // The hub keeps the sign-ins made on this device in memory only, so
+        // they are made again at every start, before the library open last is
+        // opened again.
+        Provider(
+          lazy: false,
+          create: (context) => DeviceSignIns(
+            context.read<LibraryRegistryProvider>(),
+            methods: platformSignInMethods,
+          )..signInAtStartup(),
+        ),
         ChangeNotifierProvider(
           lazy: false,
           create: (context) => LibraryOpenStateProvider(
             initialPath,
             context.read<LibraryRegistryProvider>(),
+            beforeOpen: context.read<DeviceSignIns>().readyForStartup,
           ),
         ),
         ChangeNotifierProxyProvider<ScreenSizeProvider, ResponsiveProvider>(
@@ -465,20 +505,19 @@ void mainLoop(
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();
 
-/// A context inside the root navigator's overlay, for the notices shown over
-/// every page. [Overlay.of] finds an overlay only from inside one of its
-/// entries, so the overlay's own context will not do. The context belongs to
-/// the bottom page, which can close while the notice is up, so a notice
-/// builds from its own context instead of this one.
-BuildContext? _noticeContext() {
-  final overlay = rootNavigatorKey.currentState?.overlay;
-  var context = overlay?.context;
-  while (context != null && Overlay.maybeOf(context) != overlay) {
-    BuildContext? child;
-    context.visitChildElements((element) => child ??= element);
-    context = child;
-  }
-  return context;
+/// The notices of the running app, for the failures caught outside the widget
+/// tree. [RuneLifecycle] owns them.
+NoticeQueue? _notices;
+
+/// Shows a failure nobody waits for. Failures that read the same are shown
+/// once.
+void _noticeRequestFailure(RequestFailure failure) {
+  final context = rootNavigatorKey.currentContext;
+  if (context == null) return;
+  _notices?.add(
+    requestFailureMessage(S.of(context), failure),
+    (context) => showRequestFailureDialog(context, failure),
+  );
 }
 
 Locale getLocaleFromPlatform() {
@@ -523,6 +562,9 @@ class Rune extends StatefulWidget {
 }
 
 class _RuneState extends State<Rune> {
+  /// Hands the menus shown on the app's own navigator their routes.
+  final _flyoutRoutes = FlyoutRouteObserver();
+
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider.value(
@@ -538,6 +580,7 @@ class _RuneState extends State<Rune> {
               ? '/cover_wall'
               : "/library",
           navigatorKey: rootNavigatorKey,
+          navigatorObservers: [_flyoutRoutes],
           onGenerateRoute: (settings) {
             final routeName = settings.name!;
 
@@ -620,27 +663,54 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   late final RemoteConnectionLossHandler _remoteLoss;
   late final RendererLinkLossHandler _rendererLinkLoss;
   late final LibraryShareSyncNotice _shareSyncNotice;
+  final _retryingPeerMetadata = <(String, String)>{};
+  final _peerMetadataRetry = ValueNotifier<String?>(null);
+  late final StreamSubscription<RustSignalPack<PeerMetadataSyncStatusUpdated>>
+  _peerMetadataSyncSubscription;
   late final RemoteLibraryReconnectNotice _remoteReconnect;
+  late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
   String? _noticeOpenRecordId;
   StreamSubscription<RustSignalPack<RequestFailedResponse>>?
   _requestFailureSubscription;
   bool _subsonicReloginOpen = false;
-  bool _startupReloginChecked = false;
+  bool _reconnectingOpen = false;
+  late final AutomaticDeviceSignIn _automaticSignIn;
+  final _hostSubscriptions = <StreamSubscription<void>>[];
+  bool _startupOpenChecked = false;
 
   @override
   void initState() {
     super.initState();
 
+    _notices = NoticeQueue(
+      () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
+    );
     final registry = context.read<LibraryRegistryProvider>();
+    _automaticSignIn = AutomaticDeviceSignIn(
+      signIns: context.read<DeviceSignIns>(),
+      dialogContext: () =>
+          mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
+      leaveLibrary: () async {
+        if (!mounted) return;
+        await closeLibrary(context);
+        $$replace('/');
+        // The library chooser is there once the current frame is out.
+        await WidgetsBinding.instance.endOfFrame;
+      },
+      showLibrary: () => $$replace(cafeMode ? '/cover_wall' : '/library'),
+    );
     _requestFailureSubscription = RequestFailedResponse.rustSignalStream.listen(
       (signal) {
         final failure = signal.message;
-        if (failure.cause is RequestFailureCauseSubsonicNotAuthorized) {
+        if (failure.cause case RequestFailureCauseServiceSignInRequired(
+          :final recordId,
+        )) {
+          // A library whose sign-in lives on this device signs in by itself.
+          if (_automaticSignIn.needsSignIn(recordId)) return;
           if (_subsonicReloginOpen) return;
-          final recordId = registry.openRecordId;
           final dialogContext = rootNavigatorKey.currentState?.overlay?.context;
-          if (recordId == null ||
+          if (!signsInWithKeptCredential(registry.records, recordId) ||
               dialogContext == null ||
               !mounted ||
               !dialogContext.mounted) {
@@ -654,14 +724,10 @@ class RuneLifecycleState extends State<RuneLifecycle> {
           ).whenComplete(() => _subsonicReloginOpen = false);
           return;
         }
-        if (failure.callId != null ||
-            failure.kind == RequestErrorKind.internal) {
+        if (failure.callId != null) {
           return;
         }
-        final noticeContext = _noticeContext();
-        if (noticeContext == null || !mounted || !noticeContext.mounted) return;
-        showRequestFailureInfoBar(
-          noticeContext,
+        _noticeRequestFailure(
           RequestFailure(
             failure.request,
             failure.kind,
@@ -671,6 +737,20 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         );
       },
     );
+
+    _hostedPlayer = HostedPlayerBridge.attached();
+    for (final MapEntry(key: family, value: host) in platformHosts.entries) {
+      if (host is AuthorizingHost) {
+        _hostSubscriptions.add(
+          host.accessLost.listen((_) => _automaticSignIn.accessLost(family)),
+        );
+      }
+      if (host is NetworkReportingHost) {
+        _hostSubscriptions.add(
+          host.networkBack.listen((_) => _automaticSignIn.networkBack()),
+        );
+      }
+    }
 
     _remoteReconnect = RemoteLibraryReconnectNotice(
       reconnecting: RemoteLibraryReconnecting.rustSignalStream.map(
@@ -683,6 +763,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         (signal) => signal.message,
       ),
     );
+    _remoteReconnect.addListener(_reconnectChanged);
     _remoteLoss = RemoteConnectionLossHandler(
       losses: RemoteConnectionLost.rustSignalStream.map(
         (signal) => signal.message,
@@ -705,31 +786,41 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         (signal) => signal.message,
       ),
       showNotice: (failure) {
-        final context = _noticeContext();
-        if (context == null || !context.mounted) return;
-        final message = shareSyncFailureMessage(S.of(context), failure);
-        if (message == null) return;
-        displayInfoBar(
-          context,
-          builder: (_, close) => InfoBar(
-            title: Text(message),
-            severity: InfoBarSeverity.warning,
-            onClose: close,
+        if (!mounted) return;
+        final s = S.of(context);
+        final message = shareSyncFailureMessage(s, failure);
+        _notices?.add(
+          message,
+          (context) => showErrorDialog(
+            context: context,
+            title: s.unknownError,
+            errorMessage: message,
           ),
         );
       },
     );
+    _peerMetadataSyncSubscription = PeerMetadataSyncStatusUpdated
+        .rustSignalStream
+        .listen((signal) {
+          final status = signal.message;
+          final key = (status.libraryId, status.ownerFingerprint);
+          final changed = status.retrying
+              ? _retryingPeerMetadata.add(key)
+              : _retryingPeerMetadata.remove(key);
+          if (changed && mounted) _updatePeerMetadataRetry();
+        });
     _rendererLinkLoss = RendererLinkLossHandler(
       losses: RendererLinkLost.rustSignalStream.map((signal) => signal.message),
       showNotice: (alias) {
-        final context = _noticeContext();
-        if (context == null || !context.mounted) return;
-        displayInfoBar(
-          context,
-          builder: (context, close) => InfoBar(
-            title: Text(S.of(context).rendererLinkLost(alias)),
-            severity: InfoBarSeverity.warning,
-            onClose: close,
+        if (!mounted) return;
+        final s = S.of(context);
+        final message = s.rendererLinkLost(alias);
+        _notices?.add(
+          message,
+          (context) => showInformationDialog(
+            context: context,
+            title: s.playOn,
+            subtitle: message,
           ),
         );
       },
@@ -739,22 +830,78 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       unawaited(
         startCafePlaybackAfterOpen(
           libraryOpened: context.read<LibraryOpenStateProvider>().initialOpen,
-          play: () => operatePlaybackWithMixQuery(
-            queries: const QueryList([
-              ("lib::random", "1"),
-              ("filter::analyzed", "true"),
-              ("pipe::recommend", "-1"),
-            ]),
-            playbackMode: null,
-            hintPosition: -1,
-            initialPlaybackId: null,
-            instantlyPlay: true,
-            operateMode: PlaylistOperateMode.replace,
-            fallbackPlayingItems: [],
-          ).then((_) {}),
+          play: () async {
+            // A library without analysis data cannot roam.
+            if (!mounted || !canStartRoaming(context)) return;
+            await operatePlaybackWithMixQuery(
+              queries: const QueryList([
+                ("lib::random", "1"),
+                ("filter::analyzed", "true"),
+                ("pipe::recommend", "-1"),
+              ]),
+              playbackMode: null,
+              hintPosition: -1,
+              initialPlaybackId: null,
+              instantlyPlay: true,
+              operateMode: PlaylistOperateMode.replace,
+              fallbackPlayingItems: [],
+            );
+          },
         ),
       );
     }
+  }
+
+  Future<void> _recoverFailedStartupOpen(LibraryOpenStateProvider libraryPath) {
+    final registry = libraryPath.registry;
+    return recoverFailedStartupOpen(
+      libraryOpened: libraryPath.initialOpen,
+      failure: () => libraryPath.initialOpenFailure,
+      libraryIsOpen: () => libraryPath.hasOpenLibrary,
+      signInAgain: () async {
+        await WidgetsBinding.instance.endOfFrame;
+        final recordId = registry.lastOpenRecordId;
+        final dialogContext = rootNavigatorKey.currentState?.overlay?.context;
+        if (recordId == null ||
+            dialogContext == null ||
+            !dialogContext.mounted) {
+          return false;
+        }
+        final updated = await showSubsonicReloginDialog(
+          dialogContext,
+          registry,
+          recordId,
+        );
+        if (!updated) return false;
+        await registry.open(recordId);
+        return true;
+      },
+      showChooser: (failure) {
+        if (!mounted) return;
+        final message = failure == null
+            ? null
+            : libraryFailureMessage(S.of(context), failure);
+        $$replace('/');
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final rootContext = rootNavigatorKey.currentContext;
+          if (rootContext == null) return;
+          final recordId = registry.lastOpenRecordId;
+          if (failure is DeviceSignInFailure && recordId != null) {
+            // The sign-in needs the user, who can try it again from here.
+            reopenAfterDeviceSignIn(
+              rootContext,
+              _automaticSignIn.signIns,
+              recordId,
+              failure,
+              showLibrary: () =>
+                  $$replace(cafeMode ? '/cover_wall' : '/library'),
+            );
+            return;
+          }
+          showFailedToInitializeLibrary(rootContext, message);
+        });
+      },
+    );
   }
 
   @override
@@ -762,27 +909,11 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     super.didChangeDependencies();
 
     final libraryPath = context.read<LibraryOpenStateProvider>();
-    if (!_startupReloginChecked) {
-      _startupReloginChecked = true;
-      libraryPath.initialOpen.then((_) {
-        if (!mounted || !needsLibraryRelogin(libraryPath.initialOpenFailure)) {
-          return;
-        }
-        final recordId = libraryPath.registry.lastOpenRecordId;
-        if (recordId == null) return;
-        WidgetsBinding.instance.addPostFrameCallback((_) async {
-          final dialogContext = rootNavigatorKey.currentState?.overlay?.context;
-          if (!mounted || dialogContext == null) return;
-          final updated = await showSubsonicReloginDialog(
-            dialogContext,
-            libraryPath.registry,
-            recordId,
-          );
-          if (updated && mounted) {
-            await libraryPath.registry.open(recordId);
-          }
-        });
-      });
+    if (!_startupOpenChecked) {
+      _startupOpenChecked = true;
+      if (hasStartupLibrary) {
+        unawaited(_recoverFailedStartupOpen(libraryPath));
+      }
     }
     if (_libraryState != libraryPath) {
       _libraryState?.removeListener(_libraryChanged);
@@ -807,10 +938,17 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   dispose() {
     super.dispose();
 
+    _notices = null;
     _remoteLoss.dispose();
     _rendererLinkLoss.dispose();
     _shareSyncNotice.dispose();
+    _peerMetadataSyncSubscription.cancel();
+    _peerMetadataRetry.dispose();
+    _hostedPlayer.dispose();
     _requestFailureSubscription?.cancel();
+    for (final subscription in _hostSubscriptions) {
+      subscription.cancel();
+    }
     _libraryState?.removeListener(_libraryChanged);
     _remoteReconnect.dispose();
     license.removeListener(_updateLicense);
@@ -826,6 +964,40 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       _noticeOpenRecordId = recordId;
       _remoteReconnect.clear();
     }
+    _updatePeerMetadataRetry();
+  }
+
+  void _updatePeerMetadataRetry() {
+    final record = context.read<LibraryRegistryProvider>().openRecord;
+    final replica = record?.kind;
+    final retrying =
+        replica is LibraryRecordKindSummaryReplica &&
+        _retryingPeerMetadata.contains((
+          replica.libraryId,
+          replica.ownerFingerprint,
+        ));
+    final recordId = retrying ? record!.recordId : null;
+    if (_peerMetadataRetry.value == recordId) return;
+    _peerMetadataRetry.value = recordId;
+    if (recordId == null) return;
+
+    final message = S.of(context).peerMetadataSyncRetrying;
+    _notices?.add(message, (dialogContext) async {
+      if (mounted && _peerMetadataRetry.value != null) {
+        await showPeerMetadataRetryDialog(dialogContext, _peerMetadataRetry);
+      }
+    });
+  }
+
+  void _reconnectChanged() {
+    if (_remoteReconnect.value == null || _reconnectingOpen) return;
+    final dialogContext = rootNavigatorKey.currentState?.overlay?.context;
+    if (dialogContext == null || !dialogContext.mounted) return;
+    _reconnectingOpen = true;
+    showRemoteReconnectingDialog(
+      dialogContext,
+      _remoteReconnect,
+    ).whenComplete(() => _reconnectingOpen = false);
   }
 
   void _throttleUpdateTray() {
@@ -861,27 +1033,6 @@ class RuneLifecycleState extends State<RuneLifecycle> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<String?>(
-      valueListenable: _remoteReconnect,
-      child: widget.child,
-      builder: (context, alias, child) => Stack(
-        fit: StackFit.expand,
-        children: [
-          child!,
-          if (alias != null)
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: 24,
-              child: SafeArea(
-                child: InfoBar(
-                  title: Text(S.of(context).remoteLibraryReconnecting(alias)),
-                  severity: InfoBarSeverity.info,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
+    return widget.child;
   }
 }

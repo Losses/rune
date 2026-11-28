@@ -182,7 +182,15 @@ where
             Ok(StreamOutcome::CancelledByUser) => {
                 (Err(cancelled_by_user()), StreamOutcome::CancelledByUser)
             }
-            Err(e) => (Err(e), StreamOutcome::Completed),
+            Err(e) => {
+                // A cancel while the writer waits for ring-buffer space surfaces as the
+                // writer's error, so the outcome is read from the token, not the error.
+                if self.cancellation_token.is_cancelled() {
+                    (Err(e), StreamOutcome::CancelledByUser)
+                } else {
+                    (Err(e), StreamOutcome::Completed)
+                }
+            }
         };
         let res = if res.is_ok() {
             // `on_finish` can wait, for a command to exit, and readers wait for it. A cancel
@@ -207,7 +215,7 @@ where
             if stream_res == StreamOutcome::Completed {
                 error!("download failed: {e:?}");
             }
-            self.download_status.set_failed();
+            self.download_status.set_failed_with(e);
         }
         self.signal_download_complete();
         self.finished = true;
@@ -257,8 +265,11 @@ where
         // The reader can queue a seek just before the writer publishes its range.
         // EOF also has no bytes to download, even while the source is still active.
         if self.content_length == Some(position) || self.downloaded.get(position).is_some() {
-            if self.requested_position.get() == Some(position) {
-                self.requested_position.clear();
+            if let Some((start, end)) = self.requested_position.get_range()
+                && start == position
+                && end == position
+            {
+                self.requested_position.clear(start, end);
                 self.position_reached.notify_position_reached();
             }
             return Ok(());
@@ -458,23 +469,36 @@ where
                 self.downloaded.add(position..new_position);
             }
 
-            if let Some(requested) = self.requested_position.get() {
+            if let Some((start, end)) = self.requested_position.get_range() {
                 debug!(
-                    requested_position = requested,
+                    requested_position = end,
                     current_position = new_position,
                     "received requested position"
                 );
 
-                if new_position >= requested {
+                // The reader is woken once the whole range it asked for is in storage,
+                // not when the writer passes its end: a disjoint write past the end must
+                // not wake it over an unfilled hole, and a write filling the hole wakes it
+                // even when the write ends before the requested position.
+                if self.downloaded.contiguous_end(start) >= end {
                     debug!("notifying position reached");
-                    self.requested_position.clear();
+                    self.requested_position.clear(start, end);
                     self.position_reached.notify_position_reached();
                 }
             }
             if new_written == 0 {
-                // We're not able to write any data, so we need to wait for space to be available
+                // We're not able to write any data, so we need to wait for space to be
+                // available. This wait is inside the write loop the outer select drives,
+                // so a cancellation while the ring is full must be observed here too:
+                // without it the download task stays pending until the next read.
                 debug!("waiting for next read");
-                self.notify_read.wait_for_read().await;
+                tokio::select! {
+                    () = self.cancellation_token.cancelled() => {
+                        debug!("received cancellation request while waiting for space");
+                        return Err(cancelled_by_user());
+                    }
+                    () = self.notify_read.wait_for_read() => {}
+                }
                 debug!("read finished");
             }
 

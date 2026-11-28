@@ -8,6 +8,10 @@ This is stream-download 0.24.5 from crates.io, with its original licenses, used 
   dropped). The `reqwest-middleware` feature still expects reqwest 0.13 and is unused.
   The `reqwest-retry` dev-dependency, used only by doc examples, is dropped.
 
+- `README.md` backticks the project names `OpenDAL` and `YouTube` where they appear bare,
+  so `clippy::doc_markdown` passes on the vendored prose (it is included as the crate
+  documentation). No other README text changes.
+
 - Seeks (`src/source/mod.rs`, `handle_seek`): a queued seek to bytes already downloaded,
   or to the end of the stream, acknowledges the waiting reader instead of looking for a
   missing range (upstream 0.24.5 leaves the reader asleep until another chunk arrives;
@@ -49,6 +53,48 @@ This is stream-download 0.24.5 from crates.io, with its original licenses, used 
   exits. Tests:
   `src/process/exit_status_tests.rs` (`--features process`); on unpatched 0.24.5 the
   nonzero-exit and cancel-after-EOF tests fail.
+- Pipeline children (`src/process/command_builder.rs` and `SpawnedCommand` and `ProcessStream`
+  in `src/process/mod.rs`): the builder keeps every intermediate `Child` it starts instead of
+  dropping the handle after connecting its output. `ProcessStream::on_finish` kills and waits
+  for the intermediate children once the last command exits or the stream is cancelled, and
+  `CommandBuilder::spawn` kills and waits for the children it already started when a later
+  command cannot be spawned. Dropping a spawned command or process stream does the same for
+  any child that has not been reaped yet. The reaper runs on a thread of its own rather than
+  the shared blocking pool, so readers that hold every blocking slot while waiting for
+  completion cannot stall it, and its completion receiver is kept across a cancelled
+  `on_finish` call so completion and stderr cleanup wait for the same reaper next time. Tests:
+  `src/process/pipeline_tests.rs` (`--features process`, which adds `libc` as a dev-dependency
+  to observe reaping with `waitpid`). The failed-spawn test runs in a process of its own and
+  requires `waitpid(-1, WNOHANG)` to report `ECHILD`, so both a running child and a zombie
+  fail it; another test holds the only blocking-pool slot. On unpatched 0.24.5 the completion,
+  cancellation and spawn-failure tests fail because the intermediate child keeps running, and
+  the blocking-pool test times out.
+- Adaptive storage capacity (`src/storage/adaptive.rs`, `src/storage/mod.rs`, and
+  `from_create_stream` in `src/lib.rs`): a stream of unknown length uses a ring of the buffer
+  size, but the provider reported no capacity, so a read or seek larger than the ring was not
+  rejected and waited forever for space the writer could not free. The provider now reports its
+  capacity for the stream's content length (new `StorageProvider::max_capacity_for`, which
+  defaults to `max_capacity`): the buffer size for unknown lengths, otherwise the capacity of the
+  fixed or variable provider that the length selects, so finite streams keep reading buffers
+  larger than the buffer size. Tests: `src/storage/adaptive_tests.rs`; on unpatched 0.24.5 the
+  oversized read and seek tests stall.
+
+- Reads across an undownloaded gap (`impl Read for StreamDownload` in `src/lib.rs`,
+  `Source::write` in `src/source/mod.rs`, and `src/source/handle.rs`): a read whose buffer
+  spans a hole the downloader skipped woke when any write passed the end of its range,
+  including a write to a disjoint later range, and returned the hole as storage zeros. The
+  reader now waits for the uninterrupted run of downloaded bytes at its position to reach
+  the end of the read instead, rechecking it after every wake, and the writer wakes it once
+  the run covers the range it asked for, so a write filling the hole wakes the read even
+  when the write ends before the read's end position. A download that finishes with a hole
+  it never re-downloads, possible for a stream of unknown length, ends the read at the hole
+  instead of returning its zeros, like a short read at the end of the stream. Tests:
+  `read_across_gap_waits_for_the_hole_and_returns_stream_bytes` and
+  `read_at_eof_with_unfilled_hole_stops_at_the_hole` in `src/source/lifecycle_tests.rs`; on
+  unpatched 0.24.5 the first returns while the hole is missing and fails. The second runs
+  over `TempStorageProvider`, so it exercises a sparse file: it fails when the read is not
+  truncated at the hole (memory storage never hands out a hole's bytes, so it cannot guard
+  that).
 - Stream item errors (`src/source/mod.rs`, `Source::handle_bytes`): an error from a stream
   that cannot seek, such as an `AsyncRead` reader, fails the download, so the reader gets an
   I/O error instead of a normal end of stream. The wrapped reader stream ends after an error,
@@ -57,7 +103,8 @@ This is stream-download 0.24.5 from crates.io, with its original licenses, used 
   `src/source/lifecycle_tests.rs`; on unpatched 0.24.5 the reader-error test fails.
 
 Regression tests: `src/source/lifecycle_tests.rs` (on unpatched 0.24.5 the cached-seek,
-zero-prefetch and downloader-panic tests fail; the two gap tests guard the 0.22.4 panic), run from this directory with
+zero-prefetch, downloader-panic and read-across-gap tests fail; the two gap tests guard
+the 0.22.4 panic), run from this directory with
 `cargo test --lib source::lifecycle_tests --target-dir ../target`.
 
 Remove this copy once upstream releases the fixes below and the workspace moves to

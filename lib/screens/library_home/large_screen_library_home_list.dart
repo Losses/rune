@@ -9,7 +9,6 @@ import '../../utils/l10n.dart';
 import '../../utils/api/complex_query.dart';
 import '../../utils/router/navigation.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
-import '../../config/animation.dart';
 import '../../widgets/collection_item.dart';
 import '../../widgets/context_menu_wrapper.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
@@ -23,6 +22,7 @@ import '../../widgets/start_screen/providers/start_screen_layout_manager.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../bindings/bindings.dart';
 import '../../providers/library_home.dart';
+import '../../providers/request_capabilities.dart';
 import '../settings_library_home/constants/library_home_items.dart';
 
 import './constants/first_column.dart';
@@ -31,15 +31,21 @@ const groupTitleLinks = <LibraryHomeDomain, String>{
   LibraryHomeDomain.artists: "artists",
   LibraryHomeDomain.albums: "albums",
   LibraryHomeDomain.playlists: "playlists",
+  LibraryHomeDomain.mixes: "mixes",
   LibraryHomeDomain.tracks: "tracks",
 };
 
 class LargeScreenLibraryHomeListView extends StatefulWidget {
   final StartScreenLayoutManager layoutManager;
 
+  /// Loads the summaries of the home's query sections. Tests replace it.
+  final Future<ComplexQueryResponse?> Function(List<ComplexQuery> queries)
+  loadSummary;
+
   const LargeScreenLibraryHomeListView({
     super.key,
     required this.layoutManager,
+    this.loadSummary = complexQuery,
   });
 
   @override
@@ -50,6 +56,7 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
   Future<List<Group<dynamic>>>? summary;
 
   late LibraryHomeProvider libraryHome;
+  bool _offersSummary = true;
   StreamSubscription? _contentSubscription;
 
   @override
@@ -66,6 +73,12 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
 
     Localizations.localeOf(context);
     libraryHome = Provider.of<LibraryHomeProvider>(context);
+    _offersSummary =
+        capabilityForRequest(
+              context,
+              (capabilities) => capabilities.complexQueryRequest,
+            )
+            is RequestCapabilityAvailable;
 
     updateLibrary(libraryHome);
   }
@@ -128,39 +141,42 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
   Future<List<Group<InternalCollection>>> fetchSummary(
     LibraryHomeProvider libraryHome,
   ) async {
-    widget.layoutManager.resetAnimations();
-    final librarySummary = await complexQuery(
-      libraryHome.entries
-          .where((x) => x.setting is LibraryHomeSettingQuery)
-          .map((x) {
-            final setting = x.setting as LibraryHomeSettingQuery;
-            return ComplexQuery(
-              title: x.definition.titleBuilder(context),
-              query: setting.query,
-            );
-          })
-          .toList(),
-    );
+    var groups = <Group<InternalCollection>>[];
+    if (_offersSummary) {
+      final librarySummary = await widget.layoutManager.replayAfter(
+        widget.loadSummary(
+          libraryHome.entries
+              .where((x) => x.setting is LibraryHomeSettingQuery)
+              .map((x) {
+                final setting = x.setting as LibraryHomeSettingQuery;
+                return ComplexQuery(
+                  title: x.definition.titleBuilder(context),
+                  query: setting.query,
+                );
+              })
+              .toList(),
+        ),
+      );
 
-    if (!mounted) return [];
-    if (librarySummary == null) return [];
+      if (!mounted) return [];
+      if (librarySummary == null) return [];
 
-    final groups = librarySummary.result
-        .map(
-          (x) => Group<InternalCollection>(
-            groupTitle: x.title,
-            groupLink: groupTitleLinks[x.domain],
-            items: x.entries
-                .map(InternalCollection.fromComplexQueryEntry)
-                .toList(),
-          ),
-        )
-        .toList();
-
-    Timer(
-      Duration(milliseconds: gridAnimationDelay),
-      () => widget.layoutManager.playAnimations(),
-    );
+      groups = librarySummary.result
+          .map(
+            (x) => Group<InternalCollection>(
+              groupTitle: x.title,
+              groupLink: groupTitleLinks[x.domain],
+              items: x.entries
+                  .map(InternalCollection.fromComplexQueryEntry)
+                  .toList(),
+            ),
+          )
+          .toList();
+    } else {
+      // The Start group's tiles appear only once the animations play, so a
+      // library without summaries plays them too.
+      await widget.layoutManager.replayAfter(Future<void>.value());
+    }
 
     return groups;
   }
@@ -171,7 +187,8 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
       future: summary,
       builder: (context, snapshot) {
         if (summary == null ||
-            snapshot.connectionState == ConnectionState.waiting) {
+            (snapshot.connectionState == ConnectionState.waiting &&
+                !snapshot.hasData)) {
           return const Center(child: ProgressRing());
         } else if (snapshot.hasError) {
           final error = snapshot.error;
@@ -182,7 +199,8 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
                   : 'Error: $error',
             ),
           );
-        } else if (!snapshot.hasData || snapshot.data!.isEmpty) {
+        } else if (_offersSummary &&
+            (!snapshot.hasData || snapshot.data!.isEmpty)) {
           return Center(child: Text(S.of(context).noDataAvailable));
         } else {
           return ContextMenuWrapper(
@@ -244,7 +262,7 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
                                 },
                                 direction: Axis.horizontal,
                               ),
-                              ...snapshot.data!
+                              ...(snapshot.data ?? const [])
                                   .where((x) => x.items.isNotEmpty)
                                   .map((item) {
                                     if (item is Group<InternalCollection>) {

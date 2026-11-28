@@ -19,13 +19,17 @@ use database::{
 };
 use fsio::{FsIo, OpenDalConfig};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sync_orm::causal_store::CommitPermit;
 use tokio::{runtime::Handle, sync::Mutex, time::Instant};
 use uuid::Uuid;
 
 use crate::{
     request_error::ExpectedRequestError,
+    server::sync::downloads::DownloadRuleState,
     utils::{initialize_databases, initialize_library_replica, initialize_opendal_databases},
 };
+use anyhow::Error;
+use tokio::time as tokio_time;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 static POOLS: OnceLock<StdMutex<HashMap<PathBuf, Weak<LibraryPool>>>> = OnceLock::new();
@@ -55,6 +59,7 @@ impl MediaFolderMissing {
 }
 
 /// Connections and storage belonging to one library. Keep a handle alive while using them.
+#[derive(Clone)]
 pub struct LibraryResources {
     pub library_id: Uuid,
     pub display_name: String,
@@ -75,6 +80,7 @@ impl LibraryResources {
 
 struct Entry {
     resources: Arc<LibraryResources>,
+    download_rules: Arc<Mutex<DownloadRuleState>>,
     ui_users: usize,
     last_released: Arc<StdMutex<Instant>>,
 }
@@ -89,7 +95,11 @@ enum LibraryUse {
 #[derive(Clone)]
 pub struct LibraryHandle {
     resources: Arc<LibraryResources>,
+    /// The pool's own resources when `resources` is one request's copy of them, which keeps
+    /// the library counted as in use.
+    pooled: Option<Arc<LibraryResources>>,
     pool: Arc<LibraryPool>,
+    pub(crate) download_rules: Arc<Mutex<DownloadRuleState>>,
     last_released: Arc<StdMutex<Instant>>,
     library_use: LibraryUse,
 }
@@ -98,6 +108,27 @@ impl LibraryHandle {
     /// The node-level pool owning this connection.
     pub fn pool(&self) -> Arc<LibraryPool> {
         self.pool.clone()
+    }
+
+    /// The same library for one request whose writes need `permit`: each write through its
+    /// sync store confirms the permit once it holds the library's write lock. The library
+    /// stays in use while the handle lives, as with the handle it is made from.
+    pub(crate) fn with_commit_permit(&self, permit: Arc<dyn CommitPermit>) -> Self {
+        Self {
+            resources: Arc::new(LibraryResources {
+                library_sync: self.resources.library_sync.with_commit_permit(permit),
+                ..LibraryResources::clone(&self.resources)
+            }),
+            pooled: Some(
+                self.pooled
+                    .clone()
+                    .unwrap_or_else(|| self.resources.clone()),
+            ),
+            pool: self.pool.clone(),
+            download_rules: self.download_rules.clone(),
+            last_released: self.last_released.clone(),
+            library_use: self.library_use,
+        }
     }
 }
 
@@ -131,6 +162,10 @@ pub struct LibraryPool {
 }
 
 impl LibraryPool {
+    pub(crate) fn db_root(&self) -> &Path {
+        &self.db_path
+    }
+
     async fn opendal_secret(
         &self,
         credential: CredentialRef,
@@ -231,7 +266,7 @@ impl LibraryPool {
         let interval = idle_timeout.clamp(Duration::from_millis(1), Duration::from_secs(30));
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(interval).await;
+                tokio_time::sleep(interval).await;
                 let Some(pool) = weak.upgrade() else { return };
                 if let Err(error) = pool.close_idle().await {
                     log::warn!("Could not close an idle library: {error:#}");
@@ -248,17 +283,19 @@ impl LibraryPool {
     fn handle_with_use(self: &Arc<Self>, entry: &Entry, library_use: LibraryUse) -> LibraryHandle {
         LibraryHandle {
             resources: entry.resources.clone(),
+            pooled: None,
             pool: self.clone(),
+            download_rules: entry.download_rules.clone(),
             last_released: entry.last_released.clone(),
             library_use,
         }
     }
 
-    /// Libraries enabled for background work, including any library registered by the UI.
+    /// The libraries this node serves: every catalog in the registry, and any library
+    /// registered by the UI.
     pub async fn served_library_ids(&self) -> Result<Vec<Uuid>> {
         let mut ids: Vec<_> = LibraryRegistry::load(&self.config_dir)?
             .catalogs()
-            .filter(|library| library.background_sync())
             .filter_map(LibraryRecord::catalog_library_id)
             .collect();
         for (id, entry) in self.entries.lock().await.iter() {
@@ -267,6 +304,30 @@ impl LibraryPool {
             }
         }
         Ok(ids)
+    }
+
+    /// The libraries open in the UI.
+    pub async fn ui_library_ids(&self) -> Vec<Uuid> {
+        self.entries
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.ui_users > 0)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// A handle for background work on a library that is already open, which does not count
+    /// as user activity. Never opens a library.
+    pub async fn acquire_open_background(
+        self: &Arc<Self>,
+        library_id: Uuid,
+    ) -> Option<LibraryHandle> {
+        self.entries
+            .lock()
+            .await
+            .get(&library_id)
+            .map(|entry| self.handle_with_use(entry, LibraryUse::Background))
     }
 
     /// Resolve the current serving policy before acquiring a connection.
@@ -324,7 +385,7 @@ impl LibraryPool {
             return Err(ExpectedError::NotFound { what: "library" }.into());
         }
         self.acquire(library_id).await.map_err(|error| {
-            anyhow::Error::new(ExpectedRequestError::Unavailable {
+            Error::new(ExpectedRequestError::Unavailable {
                 what: "addressed library",
             })
             .context(error)
@@ -463,6 +524,7 @@ impl LibraryPool {
                 media_root: path.clone(),
                 descriptor,
             }),
+            download_rules: Arc::default(),
             ui_users: 0,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };
@@ -523,6 +585,7 @@ impl LibraryPool {
         }
         let entry = Entry {
             resources: Arc::new(resources),
+            download_rules: Arc::default(),
             ui_users: 1,
             last_released: Arc::new(StdMutex::new(Instant::now())),
         };
@@ -616,6 +679,7 @@ async fn checkpoint_wal(db: &sea_orm::DatabaseConnection) -> Result<()> {
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
+    use tokio::time as tokio_time;
 
     impl LibraryPool {
         pub(crate) async fn ui_user_count(&self, library_id: Uuid) -> usize {
@@ -626,9 +690,11 @@ mod tests {
                 .map_or(0, |entry| entry.ui_users)
         }
     }
+    use crate::messages::OpenLibraryFailureKind;
     use crate::test_wait::{TEST_DEADLINE, wait_until};
     use database::{
         connection::create_redirect,
+        error::NewerLibraryDatabase,
         library_registry::{create_replica, resolve_library},
     };
     use sea_orm::{
@@ -777,6 +843,48 @@ mod tests {
         assert_eq!(fs::read(aside.join(".rune/.0.db"))?, database);
         fs::rename(&aside, &f.root)?;
         assert_eq!(f.pool.acquire_ui(id).await?.media_root, f.root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_database_from_a_newer_rune_is_refused_and_left_alone() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        drop(f.pool.acquire(id).await?);
+        *f.pool.entries.lock().await[&id]
+            .last_released
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Instant::now() - f.pool.idle_timeout;
+        f.pool.close_idle().await?;
+        // A newer Rune records a migration this version does not have.
+        let database = Path::new(&f.root).join(".rune/.0.db");
+        let mut newer = SqliteConnectOptions::new()
+            .filename(&database)
+            .connect()
+            .await?;
+        sea_orm::sqlx::query(
+            "INSERT INTO seaql_migrations (version, applied_at) VALUES ('m29991231_000999_from_a_later_version', 0)",
+        )
+        .execute(&mut newer)
+        .await?;
+        newer.close().await?;
+        let before = fs::read(&database)?;
+
+        let error = f
+            .pool
+            .acquire_ui(id)
+            .await
+            .err()
+            .context("a library from a newer Rune opened")?;
+        assert!(
+            error.downcast_ref::<NewerLibraryDatabase>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            crate::utils::local_open_failure(&error),
+            OpenLibraryFailureKind::NewerVersion
+        );
+        assert_eq!(fs::read(&database)?, before);
         Ok(())
     }
 
@@ -931,7 +1039,6 @@ mod tests {
     async fn background_only_activity_does_not_refresh_idle_timeout() -> Result<()> {
         let f = Fixture::new_with_idle_timeout(false, Duration::from_secs(10)).await?;
         let id = f.descriptor.catalog_library_id().unwrap();
-        LibraryRegistry::set_background_sync(f.dir.path(), id, true).await?;
 
         let first = f
             .pool
@@ -990,10 +1097,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_background_handle_never_opens_a_library_and_ui_ids_follow_registration()
+    -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        assert_eq!(f.pool.served_library_ids().await?, [id]);
+        assert!(f.pool.acquire_open_background(id).await.is_none());
+        assert!(
+            !f.pool.entries.lock().await.contains_key(&id),
+            "asking for an open library opened it"
+        );
+        assert!(f.pool.ui_library_ids().await.is_empty());
+
+        let request = f.pool.acquire(id).await?;
+        let background = f
+            .pool
+            .acquire_open_background(id)
+            .await
+            .context("open library")?;
+        assert!(Arc::ptr_eq(&request.main_db, &background.main_db));
+        assert!(
+            f.pool.ui_library_ids().await.is_empty(),
+            "a library open for a request counted as open in the UI"
+        );
+        drop((request, background));
+
+        let ui = f.pool.acquire_ui(id).await?;
+        assert_eq!(f.pool.ui_library_ids().await, [id]);
+        f.pool.unregister_ui(id).await;
+        assert!(f.pool.ui_library_ids().await.is_empty());
+        drop(ui);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn background_pass_holds_library_open_when_idle_timeout_fires() -> Result<()> {
         let f = Fixture::new(false).await?;
         let id = f.descriptor.catalog_library_id().unwrap();
-        LibraryRegistry::set_background_sync(f.dir.path(), id, true).await?;
         let pass = f
             .pool
             .acquire_served_background(id)
@@ -1123,8 +1263,8 @@ mod tests {
         started_rx.await?;
         assert!(!reopening.is_finished());
         transaction.commit().await?;
-        tokio::time::timeout(TEST_DEADLINE, closing).await???;
-        let reopened = tokio::time::timeout(TEST_DEADLINE, reopening).await???;
+        tokio_time::timeout(TEST_DEADLINE, closing).await???;
+        let reopened = tokio_time::timeout(TEST_DEADLINE, reopening).await???;
         assert_eq!(reopened.library_id, id);
         Ok(())
     }

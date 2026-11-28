@@ -59,11 +59,17 @@ class BandScreenState extends State<BandScreen> {
       child: FutureBuilder<List<Group<InternalCollection>>>(
         future: data.summary,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          // A failed summary keeps its error while the next one loads, so the
+          // spinner also waits for the items: those that stayed are shown.
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              !snapshot.hasData &&
+              data.items.isEmpty) {
             return const Center(
               child: ProgressRing(),
             );
-          } else if (snapshot.hasError) {
+          } else if (snapshot.hasError && data.items.isEmpty) {
+            // Only with nothing on screen: a reload whose summary fails keeps
+            // its items.
             return Center(child: Text(requestErrorText(S.of(context), snapshot.error!)));
           } else {
             final List<InternalCollection> flattenItems =
@@ -105,15 +111,22 @@ class BandScreenState extends State<BandScreen> {
     final pageError = data.pageError;
 
     final isUserGenerated = userGenerated(data.collectionType);
+    final showEmptyDetail = emptyPageShowsDetail(context, data.collectionType);
+
+    final direction =
+        deviceType == DeviceType.band || deviceType == DeviceType.belt
+            ? Axis.horizontal
+            : Axis.vertical;
 
     return InfiniteList(
-      scrollDirection:
-          deviceType == DeviceType.band || deviceType == DeviceType.belt
-              ? Axis.horizontal
-              : Axis.vertical,
+      scrollDirection: direction,
       scrollController: scrollController,
       itemCount: flattenItems.length,
-      loadingBuilder: (context) => const InfiniteListLoading(),
+      // Nothing is drawn at the end while the next page loads.
+      loadingBuilder: (context) => flattenItems.isEmpty
+          ? const InfiniteListLoading()
+          : const SizedBox.shrink(),
+      cacheExtent: lazyLoadCacheExtent(context, direction),
       centerLoading: true,
       centerEmpty: true,
       isLoading: data.isLoading,
@@ -131,6 +144,7 @@ class BandScreenState extends State<BandScreen> {
                 hasRecommendation: false,
                 reloadData: data.reloadData,
                 userGenerated: isUserGenerated,
+                showDetail: showEmptyDetail,
               )
             : Container(),
       ),

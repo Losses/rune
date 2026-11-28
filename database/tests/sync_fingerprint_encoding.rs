@@ -10,11 +10,11 @@ use database::{
         model::{Collection, Fingerprint, ObjectKey, Payload, PlaybackStatistics, RuneModel},
     },
 };
-use migration::catalog_identity;
+use migration::{Migrator, MigratorTrait, SchemaManager, catalog_identity};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
     QueryFilter,
-    sea_query::{Alias, Expr, ExprTrait, Query},
+    sea_query::{Alias, Expr, ExprTrait, Query, Table},
 };
 use std::sync::Arc;
 use sync::protocol::{
@@ -447,6 +447,29 @@ async fn schema_1_upgrade_preserves_remote_accepted_statistics_and_forwards_them
 
     // Device B is unavailable while A upgrades and syncs to C.
     drop(b);
+
+    // The fixture projects into the current catalog. Roll the schema back after seeding it.
+    let migrations = Migrator::migrations();
+    let prior = migrations
+        .iter()
+        .position(|m| m.name() == "m20261124_000040_create_sync_export_cursors")
+        .expect("export cursor migration must be registered");
+    Migrator::down(&a.db, Some(u32::try_from(migrations.len() - prior)?)).await?;
+
+    // Model a library that synced statistics before export cursors existed.
+    a.db.execute(
+        &Table::drop()
+            .table(Alias::new("sync_export_cursors"))
+            .to_owned(),
+    )
+    .await?;
+    Migrator::up(&a.db, None).await?;
+    assert!(
+        SchemaManager::new(&a.db)
+            .has_table("sync_export_cursors")
+            .await?,
+        "the Migrator creates export cursors before the legacy namespace is opened"
+    );
 
     let upgraded_a = LibrarySyncStore::open(a.db.clone(), actor_a, Some(namespace)).await?;
     assert_eq!(

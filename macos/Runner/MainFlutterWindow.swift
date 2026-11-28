@@ -46,6 +46,11 @@ class MainFlutterWindow: BitsdojoWindow {
     SceneFiles.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
     (NSApp.delegate as? FlutterAppDelegate)?.addApplicationLifecycleDelegate(SceneFiles.shared)
 
+    // Apple Music plays through MusicKit here. Dart only passes the hub's batches and events on.
+    AppleMusicHost.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
+    // Rune's volume control moves the system volume while a platform host plays.
+    SystemVolume.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
+
     // The Rust hub registers the visualizer's texture with the engine itself. Its symbols live in
     // rinf.framework, which is loaded in-process; resolving at run time avoids a link-time
     // dependency.

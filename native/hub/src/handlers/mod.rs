@@ -1,4 +1,5 @@
 mod analyze;
+pub(crate) mod artist;
 mod collection;
 mod connection;
 mod controllers;
@@ -22,6 +23,6 @@ mod scrobble;
 mod search;
 mod sfx;
 mod stat;
-mod sync;
+pub(crate) mod sync;
 mod system;
 mod visualizer;

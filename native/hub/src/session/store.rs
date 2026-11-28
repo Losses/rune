@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::messages::PlaybackMode as WirePlaybackMode;
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -93,6 +94,16 @@ impl From<&StoredQueueEntry> for QueueEntry {
     }
 }
 
+/// The controller device whose load started the playback the queue continues. It persists
+/// with the queue because the playback it names does: a restart that resumes the queue resumes
+/// that controller's playback, so a revocation still reaches it. Resuming or pausing does not
+/// change it; the next started load does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoredPlaybackOwner {
+    pub fingerprint: String,
+    pub public_key: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionState {
     version: u32,
@@ -103,6 +114,13 @@ pub(crate) struct SessionState {
     pub index: Option<usize>,
     pub position: Duration,
     pub mode: WirePlaybackMode,
+    #[serde(default)]
+    pub playback_owner: Option<StoredPlaybackOwner>,
+    /// Stamps the load that recorded `playback_owner`, so an interrupted load can hand the
+    /// ownership back only while nothing newer has taken it. It lives in memory only: after a
+    /// restart no interrupted load survives to roll anything back.
+    #[serde(skip)]
+    pub playback_owner_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,26 +132,40 @@ pub(crate) struct HandoffBlock {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum StoredInterruptedItem {
-    Nothing,
+    Nothing {
+        // A record written before the mode was captured has none; it restores nothing then.
+        #[serde(default)]
+        playback_mode: Option<WirePlaybackMode>,
+    },
     Item {
         index_hint: usize,
         item: StoredItem,
         position: Duration,
+        #[serde(default)]
+        playback_mode: Option<WirePlaybackMode>,
+        #[serde(default)]
+        playing: bool,
     },
 }
 
 impl From<InterruptedItem> for StoredInterruptedItem {
     fn from(value: InterruptedItem) -> Self {
         match value {
-            InterruptedItem::Nothing => Self::Nothing,
+            InterruptedItem::Nothing { playback_mode } => Self::Nothing {
+                playback_mode: playback_mode.map(Into::into),
+            },
             InterruptedItem::Item {
                 index_hint,
                 item,
                 position,
+                playback_mode,
+                playing,
             } => Self::Item {
                 index_hint,
                 item: item.into(),
                 position,
+                playback_mode: playback_mode.map(Into::into),
+                playing,
             },
         }
     }
@@ -142,15 +174,21 @@ impl From<InterruptedItem> for StoredInterruptedItem {
 impl From<StoredInterruptedItem> for InterruptedItem {
     fn from(value: StoredInterruptedItem) -> Self {
         match value {
-            StoredInterruptedItem::Nothing => Self::Nothing,
+            StoredInterruptedItem::Nothing { playback_mode } => Self::Nothing {
+                playback_mode: playback_mode.map(Into::into),
+            },
             StoredInterruptedItem::Item {
                 index_hint,
                 item,
                 position,
+                playback_mode,
+                playing,
             } => Self::Item {
                 index_hint,
                 item: item.into(),
                 position,
+                playback_mode: playback_mode.map(Into::into),
+                playing,
             },
         }
     }
@@ -166,6 +204,8 @@ impl Default for SessionState {
             index: None,
             position: Duration::ZERO,
             mode: WirePlaybackMode::Sequential,
+            playback_owner: None,
+            playback_owner_generation: 0,
         }
     }
 }
@@ -195,7 +235,7 @@ impl SessionState {
                     serde_json::from_slice(&bytes).context("Read player session")?;
                 let version = value
                     .get("version")
-                    .and_then(serde_json::Value::as_u64)
+                    .and_then(Value::as_u64)
                     .unwrap_or_default();
                 if version == 6 {
                     return serde_json::from_value(value).context("Read player session v6");
@@ -262,9 +302,9 @@ impl SessionState {
 mod tests {
     use super::{HandoffBlock, SessionState, StoredInterruptedItem, StoredItem, Uuid};
     use playback::PlaybackMode;
-    use playback::player::{
-        HandoffBlockId, InterruptedItem, PlayingItem, QueueEntry, SubsonicItem,
-    };
+    use playback::player::{HandoffBlockId, InterruptedItem, PlayingItem, QueueEntry, ServiceItem};
+    use std::fs;
+    use std::slice;
 
     #[test]
     fn the_stored_playback_mode_is_read_back_as_written() {
@@ -287,9 +327,9 @@ mod tests {
 
     #[test]
     fn subsonic_queue_item_roundtrips_as_secret_free_identity() {
-        let item = PlayingItem::from(SubsonicItem {
+        let item = PlayingItem::from(ServiceItem {
             library_id: Uuid::new_v4(),
-            track_id: "remote-track-42".to_owned(),
+            track: "remote-track-42".to_owned(),
         });
         let stored = StoredItem::from(item.clone());
         let encoded = serde_json::to_string(&stored).unwrap();
@@ -315,14 +355,13 @@ mod tests {
             "position": 1,
             "mode": 0,
         });
-        std::fs::write(&path, serde_json::to_vec(&unsupported).unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&unsupported).unwrap()).unwrap();
 
         let state = SessionState::read(&path).unwrap();
 
         assert!(state.queue_entries().is_empty());
         assert_eq!(state.queue_revision, 0);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(saved["version"], 6);
     }
 
@@ -332,17 +371,19 @@ mod tests {
         let mut state = SessionState::default();
         state.handoff_blocks.push(HandoffBlock {
             id: id.0,
-            interrupted: StoredInterruptedItem::Nothing,
+            interrupted: StoredInterruptedItem::Nothing {
+                playback_mode: None,
+            },
         });
-        let item = PlayingItem::from(SubsonicItem {
+        let item = PlayingItem::from(ServiceItem {
             library_id: Uuid::new_v4(),
-            track_id: "block-track".to_owned(),
+            track: "block-track".to_owned(),
         });
         let entry = QueueEntry {
             item: item.clone(),
             block: Some(id),
         };
-        state.update_queue(std::slice::from_ref(&entry));
+        state.update_queue(slice::from_ref(&entry));
         assert_eq!(state.handoff_blocks.len(), 1);
         state.update_queue(&[QueueEntry { item, block: None }]);
         assert!(state.handoff_blocks.is_empty());
@@ -351,16 +392,21 @@ mod tests {
     #[test]
     fn tagged_queue_and_interruption_record_roundtrip_together() {
         let id = HandoffBlockId(Uuid::new_v4());
-        let item = PlayingItem::from(SubsonicItem {
+        let item = PlayingItem::from(ServiceItem {
             library_id: Uuid::new_v4(),
-            track_id: "tagged-track".to_owned(),
+            track: "tagged-track".to_owned(),
         });
         let mut state = SessionState::default();
         state.update_queue(&[QueueEntry {
             item: item.clone(),
             block: Some(id),
         }]);
-        state.add_handoff_block(id, InterruptedItem::Nothing);
+        state.add_handoff_block(
+            id,
+            InterruptedItem::Nothing {
+                playback_mode: None,
+            },
+        );
         let encoded = serde_json::to_vec(&state).unwrap();
         let restored: SessionState = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(restored, state);

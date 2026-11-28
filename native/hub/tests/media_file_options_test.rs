@@ -1,13 +1,16 @@
 use database::test_fixtures::fixtures;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use database::{
     connection::RecommendationDbConnection,
-    entities::{media_cover_art, media_files, media_metadata},
+    entities::{media_cover_art, media_files},
     library_registry::{
         CatalogPlacement, FsAdapter, LibraryRecord, LibraryRecordId, ProtocolAdapter,
     },
-    sync::LibrarySyncStore,
+    sync::{
+        LibrarySyncStore,
+        model::{Collection, MetadataTag, ObjectKey, Payload, RuneModel},
+    },
 };
 use fsio::FsIo;
 use hub::{
@@ -16,6 +19,8 @@ use hub::{
     messages::{FetchMediaFilesRequest, SearchMediaFileSummaryRequest},
 };
 use sea_orm::{Database, EntityTrait, Set};
+use serde_json::Value;
+use std::path as std_path;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -23,7 +28,7 @@ async fn request_library(
     db: sea_orm::DatabaseConnection,
     actor: Uuid,
     root: &str,
-    config_path: &std::path::Path,
+    config_path: &std_path::Path,
 ) -> Result<LibraryHandle> {
     let library_id = Uuid::new_v4();
     let library_sync = LibrarySyncStore::open(db.clone(), actor, Some(library_id)).await?;
@@ -35,7 +40,6 @@ async fn request_library(
         protocol: ProtocolAdapter::Native,
         fs: vec![FsAdapter::Local { path: root.into() }],
         catalog: CatalogPlacement::InMediaRoot,
-        background_sync: false,
     };
     pool.register_ui(LibraryResources {
         library_id,
@@ -92,16 +96,26 @@ async fn media_file_handler_reports_absence_and_real_metadata_as_optional_values
         .await?;
     }
     for (file_id, track_number) in [(2, "7"), (3, "0")] {
-        media_metadata::Entity::insert(media_metadata::ActiveModel {
-            file_id: Set(file_id),
-            position: Set(0),
-            meta_key: Set("track_number".into()),
-            meta_value: Set(track_number.into()),
-            source_uuid: Set(Uuid::new_v4().to_string()),
-            ..Default::default()
-        })
-        .exec(&db)
-        .await?;
+        let file = media_files::Entity::find_by_id(file_id)
+            .one(&db)
+            .await?
+            .context("missing fixture file")?;
+        let key = ObjectKey {
+            collection: Collection::Tracks,
+            id: file.source_uuid.parse()?,
+        };
+        let Some(Payload::Track(mut track)) = RuneModel::encode_on(&db, &key).await? else {
+            anyhow::bail!("missing fixture track {file_id}");
+        };
+
+        // Store the tag and materialize it through the normal sync projection.
+        track.metadata.push(MetadataTag {
+            id: Uuid::new_v4(),
+            position: 0,
+            key: "track_number".into(),
+            value: track_number.into(),
+        });
+        RuneModel::project(&db, &key, Some(&Payload::Track(track))).await?;
     }
 
     let library = request_library(db, actor, dir.path().to_str().unwrap(), dir.path()).await?;
@@ -133,8 +147,8 @@ async fn media_file_handler_reports_absence_and_real_metadata_as_optional_values
             .find(|file| file.id == 2)
             .unwrap(),
     )?;
-    assert_eq!(without["cover_art_id"], serde_json::Value::Null);
-    assert_eq!(without["track_number"], serde_json::Value::Null);
+    assert_eq!(without["cover_art_id"], Value::Null);
+    assert_eq!(without["track_number"], Value::Null);
     assert_eq!(with["cover_art_id"], 91);
     assert_eq!(with["track_number"], 7);
     let zero_track = serde_json::to_value(
@@ -144,7 +158,7 @@ async fn media_file_handler_reports_absence_and_real_metadata_as_optional_values
             .find(|file| file.id == 3)
             .unwrap(),
     )?;
-    assert_eq!(zero_track["cover_art_id"], serde_json::Value::Null);
+    assert_eq!(zero_track["cover_art_id"], Value::Null);
     assert_eq!(zero_track["track_number"], 0);
 
     let summary_request = SearchMediaFileSummaryRequest {
@@ -162,6 +176,6 @@ async fn media_file_handler_reports_absence_and_real_metadata_as_optional_values
             .find(|summary| summary.id == 1)
             .unwrap(),
     )?;
-    assert_eq!(without_cover["cover_art_id"], serde_json::Value::Null);
+    assert_eq!(without_cover["cover_art_id"], Value::Null);
     Ok(())
 }

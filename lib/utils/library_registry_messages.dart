@@ -9,6 +9,8 @@ String libraryRegistryFailureMessage(
   RemoveLibraryRecordFailureKind.recordNotFound => s.libraryRecordNotFound,
   RemoveLibraryRecordFailureKind.recordIsOpen => s.libraryRecordIsOpen,
   OpenLibraryFailureKind.mediaFolderMissing => s.libraryMediaFolderMissing,
+  OpenLibraryFailureKind.documentFolderUnavailable =>
+    s.documentFolderUnavailable,
   RegisterLibraryFailureKind.untrusted ||
   RegisterLibraryFailureKind.remoteUntrusted ||
   OpenLibraryFailureKind.remoteUntrusted => s.libraryUntrusted,
@@ -17,6 +19,7 @@ String libraryRegistryFailureMessage(
   OpenLibraryFailureKind.storage => s.libraryStorageFailure,
   RegisterLibraryFailureKind.remoteNotAuthorized ||
   OpenLibraryFailureKind.remoteNotAuthorized => s.libraryRemoteNotAuthorized,
+  RegisterLibraryFailureKind.syncNotShared => s.libraryNotShared,
   RegisterLibraryFailureKind.remoteUnreachable ||
   OpenLibraryFailureKind.remoteUnreachable => s.libraryRemoteUnreachable,
   RegisterLibraryFailureKind.openDalAuthenticationRejected =>
@@ -39,5 +42,6 @@ String libraryRegistryFailureMessage(
   OpenLibraryFailureKind.remoteProtocol => s.libraryRemoteProtocolFailure,
   OpenLibraryFailureKind.protocolIncompatible => s.libraryProtocolIncompatible,
   OpenLibraryFailureKind.notSupportedYet => s.libraryNotSupportedYet,
+  OpenLibraryFailureKind.newerVersion => s.libraryNewerVersion,
   _ => s.unknownError,
 };

@@ -23,6 +23,16 @@ pub struct LibrarySyncStatusUpdated {
 
 crate::implement_rinf_rust_signal_trait!(LibrarySyncStatusUpdated);
 
+/// Whether a paired-device replica is waiting for its metadata pass to retry.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct PeerMetadataSyncStatusUpdated {
+    pub library_id: String,
+    pub owner_fingerprint: String,
+    pub retrying: bool,
+}
+
+crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncStatusUpdated);
+
 /// A device-local selection for persistent audio downloads.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetDownloadRuleRequest {
@@ -90,22 +100,49 @@ pub struct GetSyncSettingsRequest {
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct GetSyncSettingsResponse {
     pub request_id: String,
-    pub listen: bool,
+    pub media_server: bool,
+    pub broadcast: bool,
+    pub accept_remote_control: bool,
+    pub accept_sync: bool,
+    pub auto_device_sync: bool,
+    pub auto_share_sync: bool,
     pub missing_host_file: MissingHostFilePolicy,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
+/// Changes the named sync settings. An absent field is left as it is, so writers that each
+/// change a different setting do not overwrite one another.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetSyncSettingsRequest {
     pub request_id: String,
-    pub listen: bool,
-    pub missing_host_file: MissingHostFilePolicy,
+    pub media_server: Option<bool>,
+    pub broadcast: Option<bool>,
+    pub accept_remote_control: Option<bool>,
+    pub accept_sync: Option<bool>,
+    pub auto_device_sync: Option<bool>,
+    pub auto_share_sync: Option<bool>,
+    pub missing_host_file: Option<MissingHostFilePolicy>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct SetSyncSettingsResponse {
     pub request_id: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Sync one library stored in a shared folder with that folder now. The answer comes when the
+/// pass has ended.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SyncShareLibraryRequest {
+    pub library_id: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct SyncShareLibraryResponse {
+    pub share_failure: Option<ShareSyncFailure>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }

@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::Result;
 use database::library_registry::{
-    LibraryRecordId, LibraryRegistry, ProtocolAdapter, RuneForwardMode,
+    LibraryRecordId, LibraryRegistry, ProtocolAdapter, RuneForwardMode, ServiceKind,
 };
 use log::warn;
 use uuid::Uuid;
@@ -15,12 +15,14 @@ use crate::{
         LibraryRecordSummary, LibraryRecordsChanged, ListLibraryRecordsRequest,
         ListLibraryRecordsResponse, ListLocalLibrariesRequest, ListLocalLibrariesResponse,
         LocalLibrary, OpenRecord, RemoveLibraryRecordFailureKind, RemoveLibraryRecordRequest,
-        RemoveLibraryRecordResponse, SetLibraryBackgroundSyncRequest,
-        SetLibraryBackgroundSyncResponse,
+        RemoveLibraryRecordResponse, SetOnlineLyricsRequest, SetOnlineLyricsResponse,
     },
     node::NodeContext,
-    subsonic_binding::delete_subsonic_cover_cache,
-    utils::{GlobalParams, ParamsExtractor},
+    service::{
+        folder::{delete_left_service_library_folders, delete_service_library_folder},
+        looks_up_lyrics_online, online_lyrics,
+    },
+    utils::{GlobalParams, ParamsExtractor, held_service_binding},
 };
 
 async fn record_summaries(
@@ -60,6 +62,31 @@ async fn record_summaries(
                     record.record_id.0
                 ),
             }
+        }
+        // A library whose sign-in lives in its binding is signed in only while this device
+        // holds a binding that holds one.
+        if record
+            .protocol
+            .service()
+            .is_some_and(ServiceKind::signs_in_on_this_device)
+        {
+            summary.signed_in = Some(
+                node.services
+                    .held(record.record_id)
+                    .is_some_and(|binding| binding.signed_in()),
+            );
+        }
+        // A library whose lyrics come from online says whether the user allowed it to look them
+        // up, which is kept on this device.
+        if record
+            .protocol
+            .service()
+            .is_some_and(looks_up_lyrics_online)
+        {
+            summary.online_lyrics = Some(online_lyrics::allowed(
+                Path::new(&*node.config_path),
+                record.record_id.0,
+            ));
         }
         match &mut summary.kind {
             LibraryRecordKindSummary::Replica {
@@ -209,9 +236,11 @@ impl Signal for RemoveLibraryRecordRequest {
             ));
         }
         let library_id = record.and_then(|record| record.catalog_library_id());
-        let subsonic_library_id = record.and_then(|record| {
-            matches!(&record.protocol, ProtocolAdapter::SubsonicTranslate { .. })
-                .then(|| record.catalog_library_id().unwrap_or(record.record_id.0))
+        let service_library_id = record.and_then(|record| {
+            record
+                .protocol
+                .service()
+                .map(|_| record.catalog_library_id().unwrap_or(record.record_id.0))
         });
         if !LibraryRegistry::remove_record(config, LibraryRecordId(id), &node.credentials).await? {
             return Err(removal_failure(
@@ -222,11 +251,54 @@ impl Signal for RemoveLibraryRecordRequest {
             node.stop_library_sync(library_id).await;
             node.library_pool.release_background(library_id).await;
         }
-        if let Some(library_id) = subsonic_library_id {
-            delete_subsonic_cover_cache(config, library_id).await?;
+        if let Some(library_id) = service_library_id {
+            // Cancel any active cover downloads before deleting the cache
+            node.cancel_cover_downloads_for_library(library_id).await;
         }
+        // A removed service library's binding and sign-in go with it, before what it kept on
+        // this device is deleted. What the user made in Rune stays, unless the request asks for
+        // it to go too.
+        node.services.retire(LibraryRecordId(id)).await;
+        // The record is gone, so a folder left behind only takes room: the removal still answers,
+        // and the UI hears of it.
+        if let Some(library_id) = service_library_id
+            && let Err(error) =
+                delete_service_library_folder(config, library_id, !request.delete_device_data).await
+        {
+            warn!("Could not delete the folder of service library {library_id}: {error}");
+        }
+        // A reset also deletes what the user made in Rune in the service libraries removed
+        // before, which outlived their library records.
+        if request.delete_device_data {
+            delete_left_device_data(config).await;
+        }
+        // The item playing here may belong to the library that went away.
+        node.item_capabilities_changed();
         publish_library_records_changed(&node).await?;
         Ok(Some(RemoveLibraryRecordResponse { call_id: None }))
+    }
+}
+
+/// Deletes the records the service libraries removed before left, those of no library the
+/// registry in `config` still holds. What cannot be deleted is only logged, as the removal that
+/// asked for it is done.
+async fn delete_left_device_data(config: &Path) {
+    let registry = match LibraryRegistry::load(config) {
+        Ok(registry) => registry,
+        Err(error) => {
+            warn!("Could not read the library registry to delete the records left: {error:#}");
+            return;
+        }
+    };
+    let known = registry
+        .libraries
+        .iter()
+        .chain(registry.invalid_records().map(|(record, _)| record))
+        .flat_map(|record| [Some(record.record_id.0), record.catalog_library_id()])
+        .flatten()
+        .collect();
+    if let Err(error) = delete_left_service_library_folders(config, known).await {
+        warn!("Could not delete the records removed service libraries left: {error}");
     }
 }
 
@@ -263,7 +335,6 @@ impl Signal for ListLocalLibrariesRequest {
                     path: library.local_folder_path().unwrap_or_default().to_owned(),
                     alias: library.alias.clone(),
                     owner_fingerprint: library.owner_fingerprint().map(str::to_owned),
-                    background_sync: library.background_sync(),
                     connection_access: library.connection_access().map(Into::into),
                     sync_access: library.access_level().map(Into::into),
                 })
@@ -276,7 +347,7 @@ impl Signal for ListLocalLibrariesRequest {
     }
 }
 
-impl ParamsExtractor for SetLibraryBackgroundSyncRequest {
+impl ParamsExtractor for SetOnlineLyricsRequest {
     type Params = Arc<NodeContext>;
 
     fn extract_params(&self, params: &GlobalParams) -> Self::Params {
@@ -284,35 +355,54 @@ impl ParamsExtractor for SetLibraryBackgroundSyncRequest {
     }
 }
 
-impl Signal for SetLibraryBackgroundSyncRequest {
+impl Signal for SetOnlineLyricsRequest {
     type Params = Arc<NodeContext>;
-    type Response = SetLibraryBackgroundSyncResponse;
+    type Response = SetOnlineLyricsResponse;
 
+    /// Keeps whether the service library of the record may look its songs' lyrics up online,
+    /// for a library whose lyrics come from there. A binding this device holds for it follows
+    /// at once, and the UI hears what the library's items support now and the records again.
     async fn handle(
         &self,
         node: Self::Params,
         _: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
-        let library_id = Uuid::parse_str(&request.library_id).map_err(|error| {
-            ExpectedRequestError::invalid_input(format!("invalid library UUID: {error}"))
-        })?;
-        LibraryRegistry::set_background_sync(
-            Path::new(&*node.config_path),
-            library_id,
-            request.enabled,
-        )
-        .await?;
+        let record_id = Uuid::parse_str(&request.record_id)
+            .map(LibraryRecordId)
+            .map_err(|error| {
+                ExpectedRequestError::invalid_input(format!("invalid record UUID: {error}"))
+            })?;
+        let config_dir = Path::new(&*node.config_path).to_owned();
+        let registry = LibraryRegistry::load(&config_dir)?;
+        let offered = registry
+            .record(record_id)
+            .ok()
+            .and_then(|record| record.protocol.service())
+            .is_some_and(looks_up_lyrics_online);
+        if !offered {
+            return Err(ExpectedRequestError::invalid_input(
+                "The record is not a library whose lyrics come from online",
+            )
+            .into());
+        }
+        let enabled = request.enabled;
+        tokio::task::spawn_blocking(move || {
+            online_lyrics::set_allowed(&config_dir, record_id.0, enabled)
+        })
+        .await??;
+        if let Some(binding) = held_service_binding(&node, record_id.0)? {
+            binding.set_online_lyrics(enabled);
+        }
+        node.item_capabilities_changed();
         publish_library_records_changed(&node).await?;
-        Ok(Some(SetLibraryBackgroundSyncResponse { call_id: None }))
+        Ok(Some(SetOnlineLyricsResponse { call_id: None }))
     }
 }
 
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
-    use crate::server::utils::device::RunMode;
-    use crate::utils::LocalGuiBroadcaster;
     use database::{
         connection::StorageMode,
         library_registry::{LibraryRecord, create_replica, resolve_library},
@@ -326,19 +416,6 @@ mod tests {
             .await?
             .unwrap()
             .libraries)
-    }
-
-    async fn set(
-        node: &Arc<NodeContext>,
-        library_id: String,
-        enabled: bool,
-    ) -> Result<Option<anyhow::Error>> {
-        let request = SetLibraryBackgroundSyncRequest {
-            call_id: None,
-            library_id,
-            enabled,
-        };
-        Ok(request.handle(node.clone(), None, &request).await.err())
     }
 
     async fn register(config: &Path, replica_id: Uuid) -> Result<(LibraryRecord, LibraryRecord)> {
@@ -357,19 +434,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_and_set_local_library_options() -> Result<()> {
+    async fn lists_every_catalog_library_once_across_repeated_registration() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = Arc::new(dir.path().to_string_lossy().into_owned());
-        crate::test_node::disable_sync_listener(dir.path())?;
-        let node = NodeContext::new(
-            &config,
-            &config,
-            Arc::new(LocalGuiBroadcaster),
-            false,
-            RunMode::App,
-            Arc::new(::visualizer::Visualizer::new()),
-        )
-        .await?;
         assert!(list(&config).await?.is_empty());
         let (owned, replica) = register(dir.path(), Uuid::new_v4()).await?;
         let libraries = list(&config).await?;
@@ -381,7 +448,6 @@ mod tests {
         assert_eq!(local.alias, "Owned");
         assert_eq!(local.path, owned.display_name().unwrap());
         assert_eq!(local.owner_fingerprint, None);
-        assert!(local.background_sync);
         let remote = libraries
             .iter()
             .find(|library| library.library_id == replica.catalog_library_id().unwrap().to_string())
@@ -389,48 +455,20 @@ mod tests {
         assert_eq!(remote.alias, "Replica");
         assert_eq!(remote.path, "");
         assert_eq!(remote.owner_fingerprint.as_deref(), Some("owner"));
-        assert!(remote.background_sync);
-        for id in [
-            owned.catalog_library_id().unwrap(),
-            replica.catalog_library_id().unwrap(),
-        ] {
-            assert!(set(&node, id.to_string(), false).await?.is_none());
-        }
-        // Resolving and adding again must retain this node's disabled preference.
+        // Resolving and adding again keeps one entry per library.
         register(dir.path(), replica.catalog_library_id().unwrap()).await?;
-        assert!(
-            list(&config)
-                .await?
-                .iter()
-                .all(|library| !library.background_sync)
-        );
-        assert!(
-            set(
-                &node,
-                replica.catalog_library_id().unwrap().to_string(),
-                true
-            )
+        let mut again: Vec<_> = list(&config)
             .await?
-            .is_none()
-        );
-        let libraries = list(&config).await?;
-        assert_eq!(
-            libraries
-                .iter()
-                .filter(|library| library.background_sync)
-                .count(),
-            1
-        );
-        let invalid = set(&node, "invalid".into(), false).await?;
-        assert_eq!(
-            crate::request_error::classify(&invalid.expect("a library id that is not a UUID")),
-            crate::messages::RequestErrorKind::InvalidInput
-        );
-        assert!(
-            set(&node, Uuid::new_v4().to_string(), false)
-                .await?
-                .is_some()
-        );
+            .into_iter()
+            .map(|library| library.library_id)
+            .collect();
+        again.sort();
+        let mut expected = vec![
+            owned.catalog_library_id().unwrap().to_string(),
+            replica.catalog_library_id().unwrap().to_string(),
+        ];
+        expected.sort();
+        assert_eq!(again, expected);
         assert_eq!(LibraryRegistry::load(dir.path())?.libraries.len(), 2);
         Ok(())
     }

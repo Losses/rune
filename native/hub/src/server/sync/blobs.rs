@@ -1,15 +1,19 @@
 use anyhow::{Context, Result, ensure};
+use blake3::Hasher;
 use database::{
     actions::file::{MAX_BLOB_BYTES, blob_path, blob_path_for_track, hash_file, validate_digest},
     sync::model::BlobRef,
 };
 use fsio::{FsIo, OpenMode};
+use std::fs;
 use std::time::Duration;
 use std::{
     io::Write,
     path::{Path, PathBuf},
 };
 use tokio::runtime::Handle;
+use tokio::task;
+use tokio::time as tokio_time;
 use uuid::Uuid;
 struct TempFile {
     fsio: FsIo,
@@ -27,6 +31,28 @@ impl Drop for TempFile {
     }
 }
 
+pub(super) struct VerifiedBlob {
+    path: PathBuf,
+    temporary: Option<TempFile>,
+}
+
+impl VerifiedBlob {
+    pub(super) async fn publish(self) -> Result<PathBuf> {
+        if let Some(temp) = self.temporary {
+            if temp.fsio.exists(&self.path)? {
+                temp.fsio.remove_file(&self.path).await?;
+            }
+            temp.fsio
+                .rename_file(&temp.path, &self.path)
+                .await
+                .context("could not publish downloaded blob")?;
+            #[cfg(feature = "sync-crash-probe")]
+            super::fault_hook::stop("published");
+        }
+        Ok(self.path)
+    }
+}
+
 /// Download to a temporary file and publish only after full size and digest verification.
 pub async fn download_blob(
     fsio: &FsIo,
@@ -37,11 +63,14 @@ pub async fn download_blob(
     extension: &str,
 ) -> Result<PathBuf> {
     let final_path = blob_path(fsio, root, &blob.digest, extension)?;
-    download_to_path(fsio, client, base_url, blob, final_path).await
+    fetch_to_path(fsio, client, base_url, blob, final_path)
+        .await?
+        .publish()
+        .await
 }
 
-/// Download audio for one logical track into its own managed location.
-pub async fn download_track_blob(
+/// Verify audio for one track before publishing it into its managed location.
+pub(super) async fn fetch_track_blob(
     fsio: &FsIo,
     client: &reqwest::Client,
     base_url: &str,
@@ -49,18 +78,18 @@ pub async fn download_track_blob(
     track_id: Uuid,
     blob: &BlobRef,
     extension: &str,
-) -> Result<PathBuf> {
+) -> Result<VerifiedBlob> {
     let final_path = blob_path_for_track(fsio, root, track_id, &blob.digest, extension)?;
-    download_to_path(fsio, client, base_url, blob, final_path).await
+    fetch_to_path(fsio, client, base_url, blob, final_path).await
 }
 
-async fn download_to_path(
+async fn fetch_to_path(
     fsio: &FsIo,
     client: &reqwest::Client,
     base_url: &str,
     blob: &BlobRef,
     final_path: PathBuf,
-) -> Result<PathBuf> {
+) -> Result<VerifiedBlob> {
     validate_digest(&blob.digest)?;
     ensure!(blob.size <= MAX_BLOB_BYTES, "blob too large");
     if fsio.exists(&final_path)? {
@@ -70,19 +99,20 @@ async fn download_to_path(
         );
         #[cfg(not(target_os = "android"))]
         ensure!(
-            !std::fs::symlink_metadata(&final_path)?
-                .file_type()
-                .is_symlink(),
+            !fs::symlink_metadata(&final_path)?.file_type().is_symlink(),
             "invalid existing blob path"
         );
         let hash_fsio = fsio.clone();
         let hash_path = final_path.clone();
-        if tokio::task::spawn_blocking(move || hash_file(&hash_fsio, &hash_path))
+        if task::spawn_blocking(move || hash_file(&hash_fsio, &hash_path))
             .await
             .context("existing blob verification task failed")??
             == *blob
         {
-            return Ok(final_path);
+            return Ok(VerifiedBlob {
+                path: final_path,
+                temporary: None,
+            });
         }
     }
     let temp = TempFile {
@@ -90,7 +120,7 @@ async fn download_to_path(
         path: final_path.with_extension(format!("part-{}", Uuid::new_v4())),
     };
     let result = async {
-        let mut response = tokio::time::timeout(
+        let mut response = tokio_time::timeout(
             Duration::from_secs(30),
             client
                 .get(format!(
@@ -108,8 +138,8 @@ async fn download_to_path(
         }
         let mut output = fsio.open(&temp.path, OpenMode::WriteTruncate)?;
         let mut size = 0u64;
-        let mut hash = blake3::Hasher::new();
-        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), response.chunk())
+        let mut hash = Hasher::new();
+        while let Some(chunk) = tokio_time::timeout(Duration::from_secs(30), response.chunk())
             .await
             .context("blob transfer stalled")??
         {
@@ -132,17 +162,12 @@ async fn download_to_path(
             size == blob.size && hash.finalize().to_hex().as_str() == blob.digest,
             "blob verification failed"
         );
-        if fsio.exists(&final_path)? {
-            fsio.remove_file(&final_path).await?;
-        }
-        fsio.rename_file(&temp.path, &final_path)
-            .await
-            .context("could not publish downloaded blob")?;
-        #[cfg(feature = "sync-crash-probe")]
-        super::fault_hook::stop("published");
         Ok::<_, anyhow::Error>(())
     }
     .await;
     result?;
-    Ok(final_path)
+    Ok(VerifiedBlob {
+        path: final_path,
+        temporary: Some(temp),
+    })
 }

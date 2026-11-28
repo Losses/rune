@@ -1,6 +1,8 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::HashSet;
+use syn::Data;
+use syn::Error;
 
 #[derive(Clone, Copy, PartialEq)]
 enum RequestScope {
@@ -23,6 +25,7 @@ enum BodyLibraries {
     NoLibrary,
     Authorized,
     PlayerReads,
+    Views,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -30,6 +33,15 @@ enum RequestReceiver {
     Library,
     NodeLoop,
     Standalone,
+}
+
+/// Which library a device answers a request by.
+#[derive(Clone, Copy, PartialEq)]
+enum RequestRouting {
+    /// The library its UI has open.
+    OpenLibrary,
+    /// The library of the one item the request names, whichever library its UI has open.
+    Item,
 }
 
 struct RequestResponse {
@@ -40,6 +52,7 @@ struct RequestResponse {
     body_libraries: BodyLibraries,
     introduced_minor: Option<u32>,
     receiver: RequestReceiver,
+    routing: RequestRouting,
 }
 
 fn body_libraries_tokens(body_libraries: BodyLibraries) -> proc_macro2::TokenStream {
@@ -47,6 +60,7 @@ fn body_libraries_tokens(body_libraries: BodyLibraries) -> proc_macro2::TokenStr
         BodyLibraries::NoLibrary => quote! { BodyLibraries::NoLibrary },
         BodyLibraries::Authorized => quote! { BodyLibraries::Authorized },
         BodyLibraries::PlayerReads => quote! { BodyLibraries::PlayerReads },
+        BodyLibraries::Views => quote! { BodyLibraries::Views },
     }
 }
 
@@ -72,6 +86,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "DetachRendererRequest".to_string(),
@@ -81,6 +96,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListRenderersRequest".to_string(),
@@ -90,6 +106,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "HandoffRequest".to_string(),
@@ -99,6 +116,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetDeviceGrantsRequest".to_string(),
@@ -108,6 +126,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetDeviceGrantsRequest".to_string(),
@@ -117,6 +136,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListControllersRequest".to_string(),
@@ -126,6 +146,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "DetachControllerRequest".to_string(),
@@ -135,6 +156,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListLocalLibrariesRequest".to_string(),
@@ -144,6 +166,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListLibraryRecordsRequest".to_string(),
@@ -153,6 +176,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveLibraryRecordRequest".to_string(),
@@ -162,15 +186,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
-            request: "SetLibraryBackgroundSyncRequest".to_string(),
-            response: Some("SetLibraryBackgroundSyncResponse".to_string()),
+            request: "SyncShareLibraryRequest".to_string(),
+            response: Some("SyncShareLibraryResponse".to_string()),
             scope: RequestScope::Node,
             access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RegisterLocalLibraryRequest".to_string(),
@@ -180,6 +206,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RegisterRemoteControlRequest".to_string(),
@@ -189,6 +216,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RegisterSubsonicLibraryRequest".to_string(),
@@ -198,6 +226,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RegisterOpenDalLibraryRequest".to_string(),
@@ -207,6 +236,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "DetectOpenDalShareDataRequest".to_string(),
@@ -216,6 +246,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "OpenLibraryRequest".to_string(),
@@ -225,6 +256,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ReplaceSubsonicCredentialRequest".to_string(),
@@ -234,6 +266,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "InitializeNodeRequest".to_string(),
@@ -243,6 +276,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RunFsSelfTestRequest".to_string(),
@@ -252,6 +286,69 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "ListFileDialogPlacesRequest".to_string(),
+            response: Some("ListFileDialogPlacesResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "ResolveFileDialogPathRequest".to_string(),
+            response: Some("ResolveFileDialogPathResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "ListFileDialogFolderRequest".to_string(),
+            response: Some("ListFileDialogFolderResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
+        },
+        // The reply carries pixels as binary, which the catalogue's
+        // responses cannot, so the receiver sends it itself.
+        RequestResponse {
+            request: "FetchFileDialogThumbnailRequest".to_string(),
+            response: None,
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "CreateFileDialogFolderRequest".to_string(),
+            response: Some("CreateFileDialogFolderResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "RenameFileDialogEntryRequest".to_string(),
+            response: Some("RenameFileDialogEntryResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Standalone,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListPeerLibrariesRequest".to_string(),
@@ -261,6 +358,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "AddRemoteLibraryRequest".to_string(),
@@ -270,6 +368,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         // Library
         RequestResponse {
@@ -280,6 +379,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetSyncSettingsRequest".to_string(),
@@ -289,6 +389,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetDownloadRuleRequest".to_string(),
@@ -298,6 +399,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveDownloadRuleRequest".to_string(),
@@ -307,6 +409,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "TestLibraryInitializedRequest".to_string(),
@@ -316,6 +419,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CloseLibraryRequest".to_string(),
@@ -325,6 +429,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CancelTaskRequest".to_string(),
@@ -334,6 +439,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ScanAudioLibraryRequest".to_string(),
@@ -343,6 +449,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "AnalyzeAudioLibraryRequest".to_string(),
@@ -352,6 +459,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "DeduplicateAudioLibraryRequest".to_string(),
@@ -361,6 +469,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Playback
         RequestResponse {
@@ -371,6 +480,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "LoadRequest".to_string(),
@@ -380,6 +490,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "PlayRequest".to_string(),
@@ -389,6 +500,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "PauseRequest".to_string(),
@@ -398,6 +510,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "PauseReportingRequest".to_string(),
+            response: Some("PauseReportingResponse".to_string()),
+            scope: RequestScope::Session,
+            access: RequestAccess::Control,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: Some(1),
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "NextRequest".to_string(),
@@ -407,6 +530,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "PreviousRequest".to_string(),
@@ -416,6 +540,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SwitchRequest".to_string(),
@@ -425,6 +550,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SeekRequest".to_string(),
@@ -434,6 +560,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveRequest".to_string(),
@@ -443,6 +570,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetPlaybackModeRequest".to_string(),
@@ -452,6 +580,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "MovePlaylistItemRequest".to_string(),
@@ -461,6 +590,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetRealtimeFFTEnabledRequest".to_string(),
@@ -470,6 +600,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetAdaptiveSwitchingEnabledRequest".to_string(),
@@ -479,6 +610,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // This device's own audio session, so never forwarded to a renderer.
         RequestResponse {
@@ -489,6 +621,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         // Visualizer (the GPU and the frame buffer live in this process)
         RequestResponse {
@@ -499,6 +632,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "StopVisualizerRequest".to_string(),
@@ -508,6 +642,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ResizeVisualizerRequest".to_string(),
@@ -517,6 +652,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetVisualizerPresetDirsRequest".to_string(),
@@ -526,6 +662,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetVisualizerAccentRequest".to_string(),
@@ -535,6 +672,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetVisualizerVisibleRequest".to_string(),
@@ -544,6 +682,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "LoadVisualizerPresetRequest".to_string(),
@@ -553,6 +692,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "NextVisualizerPresetRequest".to_string(),
@@ -562,6 +702,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "PreviousVisualizerPresetRequest".to_string(),
@@ -571,6 +712,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RandomVisualizerPresetRequest".to_string(),
@@ -580,6 +722,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ImportVisualizerSceneRequest".to_string(),
@@ -589,6 +732,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveVisualizerSceneRequest".to_string(),
@@ -598,6 +742,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetVisualizerScenesRequest".to_string(),
@@ -607,6 +752,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetVisualizerLogRequest".to_string(),
@@ -616,6 +762,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SetVisualizerLabRequest".to_string(),
@@ -625,6 +772,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "VisualizerLabCommandRequest".to_string(),
@@ -634,6 +782,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "VisualizerLabRequest".to_string(),
@@ -643,6 +792,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "VisualizerPlanRequest".to_string(),
@@ -652,6 +802,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "VisualizerSupportRequest".to_string(),
@@ -661,6 +812,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "VisualizerStatusRequest".to_string(),
@@ -670,6 +822,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListVisualizerPresetsRequest".to_string(),
@@ -679,6 +832,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListVisualizerCreditsRequest".to_string(),
@@ -688,6 +842,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "VisualizerTextureShownRequest".to_string(),
@@ -697,6 +852,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // SFX
         RequestResponse {
@@ -707,6 +863,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Analyze
         RequestResponse {
@@ -717,6 +874,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetAnalyzeCountRequest".to_string(),
@@ -726,6 +884,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Media File
         RequestResponse {
@@ -736,6 +895,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchMediaFileByIdsRequest".to_string(),
@@ -745,6 +905,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchParsedMediaFileRequest".to_string(),
@@ -754,6 +915,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SearchMediaFileSummaryRequest".to_string(),
@@ -763,6 +925,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Lyric
         RequestResponse {
@@ -773,6 +936,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetLyricByTrackIdRequest".to_string(),
@@ -782,6 +946,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::Authorized,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::Item,
         },
         // Collection
         RequestResponse {
@@ -792,6 +957,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchCollectionGroupsRequest".to_string(),
@@ -801,6 +967,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchCollectionByIdsRequest".to_string(),
@@ -810,6 +977,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SearchCollectionSummaryRequest".to_string(),
@@ -819,6 +987,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Cover Art
         RequestResponse {
@@ -829,6 +998,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetPrimaryColorByTrackIdRequest".to_string(),
@@ -838,6 +1008,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::Authorized,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::Item,
         },
         // Playlist
         RequestResponse {
@@ -848,6 +1019,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CreatePlaylistRequest".to_string(),
@@ -857,6 +1029,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CreateM3u8PlaylistRequest".to_string(),
@@ -866,6 +1039,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "UpdatePlaylistRequest".to_string(),
@@ -875,6 +1049,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemovePlaylistRequest".to_string(),
@@ -884,6 +1059,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "AddItemToPlaylistRequest".to_string(),
@@ -893,6 +1069,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ReorderPlaylistItemPositionRequest".to_string(),
@@ -902,6 +1079,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchPlaylistOccurrencesRequest".to_string(),
@@ -911,6 +1089,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetPlaylistByIdRequest".to_string(),
@@ -920,6 +1099,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Mix
         RequestResponse {
@@ -930,6 +1110,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CreateMixRequest".to_string(),
@@ -939,6 +1120,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "UpdateMixRequest".to_string(),
@@ -948,6 +1130,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveMixRequest".to_string(),
@@ -957,6 +1140,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "AddItemToMixRequest".to_string(),
@@ -966,6 +1150,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetMixByIdRequest".to_string(),
@@ -975,6 +1160,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "MixQueryRequest".to_string(),
@@ -984,6 +1170,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchMixQueriesRequest".to_string(),
@@ -993,6 +1180,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ResolveMixQueryRequest".to_string(),
@@ -1002,6 +1190,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::Authorized,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CastResolvedItemsRequest".to_string(),
@@ -1011,6 +1200,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::PlayerReads,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemotePlaylistRevisionRequest".to_string(),
@@ -1020,6 +1210,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "LoadResolvedItemsRequest".to_string(),
@@ -1029,6 +1220,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::PlayerReads,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "RelayedLoadResolvedItemsRequest".to_string(),
+            response: Some("LoadResolvedItemsResponse".to_string()),
+            scope: RequestScope::Session,
+            access: RequestAccess::Control,
+            body_libraries: BodyLibraries::PlayerReads,
+            introduced_minor: Some(2),
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "HandoffLoadRequest".to_string(),
@@ -1038,6 +1240,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::PlayerReads,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "TakeBackHandoffBlockRequest".to_string(),
@@ -1047,15 +1250,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CastPreflightRequest".to_string(),
             response: Some("CastPreflightResponse".to_string()),
             scope: RequestScope::Session,
             access: RequestAccess::Control,
-            body_libraries: BodyLibraries::NoLibrary,
+            body_libraries: BodyLibraries::Views,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RefreshSessionRequest".to_string(),
@@ -1065,6 +1270,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SessionSnapshotRequest".to_string(),
@@ -1074,6 +1280,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "PlaylistRevisionRequest".to_string(),
@@ -1083,6 +1290,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "RelayedPlaylistRevisionRequest".to_string(),
+            response: Some("PlaylistRevisionResponse".to_string()),
+            scope: RequestScope::Session,
+            access: RequestAccess::Control,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: Some(2),
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Like
         RequestResponse {
@@ -1093,6 +1311,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::Authorized,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::Item,
         },
         RequestResponse {
             request: "GetLikedRequest".to_string(),
@@ -1102,6 +1321,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::Authorized,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::Item,
         },
         // Query and Search
         RequestResponse {
@@ -1112,6 +1332,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "SearchForRequest".to_string(),
@@ -1121,6 +1342,28 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        // Artist
+        RequestResponse {
+            request: "FetchArtistPageRequest".to_string(),
+            response: Some("FetchArtistPageResponse".to_string()),
+            scope: RequestScope::Library,
+            access: RequestAccess::ConnectionView,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: Some(1),
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "FetchArtistSectionAlbumsRequest".to_string(),
+            response: Some("FetchArtistSectionAlbumsResponse".to_string()),
+            scope: RequestScope::Library,
+            access: RequestAccess::ConnectionView,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: Some(1),
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Directory
         RequestResponse {
@@ -1131,6 +1374,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Scrobbler
         RequestResponse {
@@ -1141,6 +1385,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "AuthenticateMultipleServiceRequest".to_string(),
@@ -1150,6 +1395,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "LogoutSingleServiceRequest".to_string(),
@@ -1159,6 +1405,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // Log
         RequestResponse {
@@ -1169,6 +1416,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ClearLogRequest".to_string(),
@@ -1178,6 +1426,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveLogRequest".to_string(),
@@ -1187,6 +1436,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         // System
         RequestResponse {
@@ -1197,6 +1447,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         // License
         RequestResponse {
@@ -1207,6 +1458,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ValidateLicenseRequest".to_string(),
@@ -1216,26 +1468,9 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         // Neighbors
-        RequestResponse {
-            request: "StartBroadcastRequest".to_string(),
-            response: Some("StartBroadcastResponse".to_string()),
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::NodeLoop,
-        },
-        RequestResponse {
-            request: "StopBroadcastRequest".to_string(),
-            response: Some("StopBroadcastResponse".to_string()),
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::NodeLoop,
-        },
         RequestResponse {
             request: "StartListeningRequest".to_string(),
             response: None,
@@ -1244,6 +1479,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "StopListeningRequest".to_string(),
@@ -1253,6 +1489,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetDiscoveredDeviceRequest".to_string(),
@@ -1262,24 +1499,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
-        },
-        RequestResponse {
-            request: "StartServerRequest".to_string(),
-            response: Some("StartServerResponse".to_string()),
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::NodeLoop,
-        },
-        RequestResponse {
-            request: "StopServerRequest".to_string(),
-            response: Some("StopServerResponse".to_string()),
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListClientsRequest".to_string(),
@@ -1289,6 +1509,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ListPairedServersRequest".to_string(),
@@ -1298,6 +1519,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetOpenLibraryRequest".to_string(),
@@ -1307,6 +1529,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "GetSslCertificateFingerprintRequest".to_string(),
@@ -1316,6 +1539,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "AddTrustedServerRequest".to_string(),
@@ -1325,6 +1549,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveTrustedClientRequest".to_string(),
@@ -1334,6 +1559,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "UpdateClientStatusRequest".to_string(),
@@ -1343,6 +1569,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "EditHostsRequest".to_string(),
@@ -1352,6 +1579,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveTrustedServerRequest".to_string(),
@@ -1361,6 +1589,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ServerAvailabilityTestRequest".to_string(),
@@ -1370,6 +1599,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RegisterDeviceOnServerRequest".to_string(),
@@ -1379,6 +1609,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "CheckDeviceOnServerRequest".to_string(),
@@ -1388,6 +1619,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "ConnectRequest".to_string(),
@@ -1397,6 +1629,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchServerCertificateRequest".to_string(),
@@ -1406,6 +1639,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "FetchRemoteFileRequest".to_string(),
@@ -1415,6 +1649,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
             request: "RemoveItemFromPlaylistRequest".to_string(),
@@ -1424,6 +1659,77 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "RegisterServiceLibraryRequest".to_string(),
+            response: Some("RegisterLibraryResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "SignInServiceLibraryRequest".to_string(),
+            response: Some("SignInServiceLibraryResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "SignOutServiceLibraryRequest".to_string(),
+            response: Some("SignOutServiceLibraryResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "SetOnlineLyricsRequest".to_string(),
+            response: Some("SetOnlineLyricsResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "PrepareHandoffRequest".to_string(),
+            response: Some("PrepareHandoffResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "CancelHandoffRequest".to_string(),
+            response: Some("CancelHandoffResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "EmptyLibraryCleanupRequest".to_string(),
+            response: Some("EmptyLibraryCleanupResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
         },
     ];
 
@@ -1562,16 +1868,36 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             RequestAccess::Administer => quote! { RequestAccess::Administer },
         };
         let body_libraries = body_libraries_tokens(entry.body_libraries);
+        let routed_by_item = entry.routing == RequestRouting::Item;
+        // Only a request another device serves can be forwarded there.
+        let forwarded_libraries = (entry.access != RequestAccess::NodeLocal).then(|| {
+            quote! {
+                fn visit_forwarded_libraries<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
+                    crate::rpc::NamedLibraries::visit_libraries(self, visit)
+                }
+
+                fn forwarded_lists_kept(&self, kept: &dyn Fn(&str) -> bool) -> bool {
+                    crate::rpc::NamedLibraries::lists_kept(self, kept)
+                }
+
+                fn leave_kept_out_of_forwarded(&mut self, kept: &dyn Fn(&str) -> bool) {
+                    crate::rpc::NamedLibraries::leave_out_kept(self, kept)
+                }
+            }
+        });
         quote! {
             impl TargetRequest for #request {
                 const SCOPE: RequestScope = #scope;
                 const ACCESS: RequestAccess = #access;
                 const BODY_LIBRARIES: BodyLibraries = #body_libraries;
                 const INTRODUCED_MINOR: u32 = #introduced_minor;
+                const ROUTED_BY_ITEM: bool = #routed_by_item;
 
                 fn slot(slots: &RequestSlots) -> Slot {
                     slots.#field
                 }
+
+                #forwarded_libraries
 
                 fn set_slot(slots: &mut RequestSlots, slot: Slot) {
                     slots.#field = slot;
@@ -1633,6 +1959,14 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
         let request = format_ident!("{}", entry.request);
         quote! { #field: node.request_slot::<#request>()?.into(), }
     });
+    let item_capability_fields = types
+        .iter()
+        .zip(&slot_fields)
+        .filter(|(entry, _)| entry.routing == RequestRouting::Item)
+        .map(|(entry, field)| {
+            let request = format_ident!("{}", entry.request);
+            quote! { #field: <#request as TargetRequest>::slot(slots).into(), }
+        });
     let scoped_slots = types
         .iter()
         .zip(&slot_fields)
@@ -1906,6 +2240,12 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             Ok(RequestCapabilities { record_id, generation, library_id: library_id.map(|id| id.to_string()), #(#capability_snapshot_fields)* })
         }
 
+        /// What `item` supports of the requests routed by item, read from `slots`: the item
+        /// slots of the implementation of the library it belongs to.
+        pub(crate) fn item_capability_snapshot(item: Option<PlayingItemRef>, slots: &RequestSlots) -> PlayingItemCapabilities {
+            PlayingItemCapabilities { item, #(#item_capability_fields)* }
+        }
+
         impl RequestCapabilities {
             pub(crate) fn for_each_capability_mut(
                 &mut self,
@@ -1940,8 +2280,12 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             /// the request's access rule and must be the library the frame names.
             Authorized,
             /// The body names items for this device's player, which reads them under its own
-            /// standing grants on their libraries; the request's access rule covers naming them.
+            /// standing grants on their libraries; each named library is also checked for the
+            /// calling session before the player reads it.
             PlayerReads,
+            /// The request reports what it knows about every library its body names, so each
+            /// named library is checked for the calling session before any state is returned.
+            Views,
         }
         pub fn request_access(name: &str) -> Option<RequestAccess> {
             match name { #(#accesses)* _ => None }
@@ -1989,46 +2333,65 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
 }
 
 /// Derive `NamedLibraries` from a message's fields: the message names a library when one
-/// of its fields does, and visiting it visits every field.
+/// of its fields does, and visiting it visits every field. The items it lists are those its
+/// fields list.
 #[proc_macro_derive(NamedLibraries)]
 pub fn derive_named_libraries(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
     let name = &input.ident;
     let named_libraries = quote! { crate::rpc::NamedLibraries };
-    let (field_types, visit) = match &input.data {
-        syn::Data::Struct(data) => {
-            let members = data.fields.members();
-            (
-                data.fields
-                    .iter()
-                    .map(|field| &field.ty)
-                    .collect::<Vec<_>>(),
-                quote! { #(#named_libraries::visit_libraries(&self.#members, visit);)* },
-            )
-        }
-        syn::Data::Enum(data) => {
-            let arms = data.variants.iter().map(|variant| {
-                let ident = &variant.ident;
-                let members = variant.fields.members();
-                let bindings: Vec<_> = (0..variant.fields.len())
-                    .map(|index| format_ident!("field_{index}"))
-                    .collect();
-                quote! {
-                    Self::#ident { #(#members: #bindings),* } => {
-                        #(#named_libraries::visit_libraries(#bindings, visit);)*
-                    }
+    // What each field, or each variant's fields, does for `visit`, `lists_kept` and
+    // `leave_out_kept`.
+    let each_field =
+        |mutable: bool, call: &dyn Fn(&proc_macro2::TokenStream) -> proc_macro2::TokenStream| {
+            match &input.data {
+                Data::Struct(data) => {
+                    let calls = data.fields.members().map(|member| {
+                        call(&if mutable {
+                            quote! { &mut self.#member }
+                        } else {
+                            quote! { &self.#member }
+                        })
+                    });
+                    quote! { #(#calls)* }
                 }
-            });
-            (
-                data.variants
-                    .iter()
-                    .flat_map(|variant| variant.fields.iter().map(|field| &field.ty))
-                    .collect(),
-                quote! { match self { #(#arms)* } },
-            )
-        }
-        syn::Data::Union(_) => {
-            return syn::Error::new_spanned(name, "NamedLibraries cannot be derived for a union")
+                Data::Enum(data) => {
+                    let arms = data.variants.iter().map(|variant| {
+                        let ident = &variant.ident;
+                        let members = variant.fields.members();
+                        let bindings: Vec<_> = (0..variant.fields.len())
+                            .map(|index| format_ident!("field_{index}"))
+                            .collect();
+                        let calls = bindings.iter().map(|binding| call(&quote! { #binding }));
+                        quote! { Self::#ident { #(#members: #bindings),* } => { #(#calls)* } }
+                    });
+                    quote! { match self { #(#arms)* } }
+                }
+                Data::Union(_) => quote! {},
+            }
+        };
+    let visit = each_field(false, &|field| {
+        quote! { #named_libraries::visit_libraries(#field, visit); }
+    });
+    let lists_kept = each_field(false, &|field| {
+        quote! { if #named_libraries::lists_kept(#field, kept) { return true; } }
+    });
+    let leave_out_kept = each_field(true, &|field| {
+        quote! { #named_libraries::leave_out_kept(#field, kept); }
+    });
+    let field_types = match &input.data {
+        Data::Struct(data) => data
+            .fields
+            .iter()
+            .map(|field| &field.ty)
+            .collect::<Vec<_>>(),
+        Data::Enum(data) => data
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter().map(|field| &field.ty))
+            .collect(),
+        Data::Union(_) => {
+            return Error::new_spanned(name, "NamedLibraries cannot be derived for a union")
                 .to_compile_error()
                 .into();
         }
@@ -2046,6 +2409,7 @@ pub fn derive_named_libraries(input: TokenStream) -> TokenStream {
         },
     };
     let unused_visit = seen.is_empty().then(|| quote! { let _ = visit; });
+    let unused_kept = seen.is_empty().then(|| quote! { let _ = kept; });
     quote! {
         impl #named_libraries for #name {
             const NAMES_LIBRARY: bool = #names_library;
@@ -2053,6 +2417,17 @@ pub fn derive_named_libraries(input: TokenStream) -> TokenStream {
             fn visit_libraries<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
                 #unused_visit
                 #visit
+            }
+
+            fn lists_kept(&self, kept: &dyn Fn(&str) -> bool) -> bool {
+                #unused_kept
+                #lists_kept
+                false
+            }
+
+            fn leave_out_kept(&mut self, kept: &dyn Fn(&str) -> bool) {
+                #unused_kept
+                #leave_out_kept
             }
         }
     }

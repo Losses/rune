@@ -1,10 +1,11 @@
 use anyhow::Result;
 use futures::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
@@ -15,9 +16,14 @@ use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::hosted::{HostBridge, HostEvent, HostedTrack};
 use crate::internal::{InternalLog, PlaybackMode, PlayerCommand, PlayerEvent, PlayerInternal};
 use crate::pcm_tap::PcmTap;
 use crate::strategies::AddMode;
+use anyhow::Error;
+use std::error as std_error;
+use std::future;
+use std::result;
 
 /// Why a queued item could not be played.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,7 +43,7 @@ pub enum UnavailableReason {
 }
 
 /// Underlying cause kept on [`RemoteAudioError::Unreachable`] for diagnostics.
-pub type RemoteAudioCause = Box<dyn std::error::Error + Send + Sync>;
+pub type RemoteAudioCause = Box<dyn std_error::Error + Send + Sync>;
 
 /// Typed failures reported by remote audio requests and stream readers.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +67,53 @@ impl RemoteAudioError {
     pub fn unreachable(cause: impl Into<RemoteAudioCause>) -> Self {
         Self::Unreachable(cause.into())
     }
+}
+
+/// Validates the answer of a peer's audio endpoint against the range it was asked for. A peer
+/// that answers a ranged request with the wrong status, a content range that does not name the
+/// asked range, or fewer bytes than its headers promise serves audio playback cannot accept, so
+/// the response is rejected before any of it is read.
+pub fn validate_audio_response(
+    response: &reqwest::Response,
+    size: u64,
+    range: Option<(u64, Option<u64>)>,
+) -> Result<()> {
+    use anyhow::ensure;
+    let expected_length = if let Some((start, end)) = range {
+        ensure!(start < size, "audio range starts beyond content");
+        let last = end.unwrap_or(size - 1).min(size - 1);
+        ensure!(last >= start, "invalid audio range");
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            anyhow::bail!(RemoteAudioError::unreachable(format!(
+                "unexpected status {}",
+                response.status()
+            )));
+        }
+        let expected = format!("bytes {start}-{last}/{size}");
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|h| h.to_str().ok())
+            != Some(expected.as_str())
+        {
+            anyhow::bail!(RemoteAudioError::unreachable(format!(
+                "content range does not match {expected}"
+            )));
+        }
+        last - start + 1
+    } else {
+        if response.status() != reqwest::StatusCode::OK {
+            anyhow::bail!(RemoteAudioError::unreachable(format!(
+                "unexpected status {}",
+                response.status()
+            )));
+        }
+        size
+    };
+    if response.content_length() != Some(expected_length) {
+        anyhow::bail!(RemoteAudioError::Incomplete);
+    }
+    Ok(())
 }
 
 impl UnavailableReason {
@@ -95,6 +148,43 @@ pub struct PlayerStatus {
     pub playback_mode: PlaybackMode,
     pub ready: bool,
     pub volume: f32,
+    /// The platform host that plays the current track, when this player does not play it itself.
+    /// Not sent over the network.
+    pub hosted_by: Option<String>,
+    /// Whether the host in `hosted_by` shows itself in the system's media controls, as it said
+    /// when it started. A host that said nothing of it does. False when no host plays the track.
+    /// Not sent over the network.
+    pub host_shows_in_media_controls: bool,
+    /// Whether the track of the host in `hosted_by` is to play but does not move on yet, as
+    /// while the host's player loads the audio, so that `position` stands still. Progress reports
+    /// say so, and any other report of the track's state, or a change of host, makes it false
+    /// until the next one. Not sent over the network.
+    pub host_buffering: bool,
+}
+
+/// A track that reached its end, with the time it actually played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayedThrough {
+    /// The track that reached its end.
+    pub item: PlayingItem,
+    /// Time actually spent playing the track, excluding pauses and seeks.
+    pub listened: Duration,
+    /// When the track began playing, in wall-clock time; `None` if it ended without ever playing.
+    pub started_at: Option<SystemTime>,
+}
+
+/// One report of the player's playback, in the order the player produced it. A status and the
+/// completion of the track it describes answer the same reports to separate subscribers in no
+/// order between the two channels, so a completion that precedes the next occurrence's first
+/// status can arrive after it. This stream keeps both in the order they happened: a status that
+/// follows a completion here was produced after the track ended, and a completion that follows
+/// a status was produced after what the status shows.
+#[derive(Debug, Clone)]
+pub enum PlaybackEvent {
+    /// The player's status changed or repeated.
+    Status(PlayerStatus),
+    /// A track reached its end.
+    Played(PlayedThrough),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -146,13 +236,23 @@ impl From<PlayingItem> for QueueEntry {
     }
 }
 
+/// What a handoff interrupted on its target, captured so that taking the block back can
+/// restore it. `playback_mode` is the mode the target had before the handoff load replaced it;
+/// it is absent only in a record that was written before the mode was captured or that names
+/// no record at all, and then nothing is restored. `playing` is whether the interrupted track
+/// was playing or loading to play, so a rollback resumes it while an ordinary handback pauses
+/// the target where its own track was interrupted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterruptedItem {
-    Nothing,
+    Nothing {
+        playback_mode: Option<PlaybackMode>,
+    },
     Item {
         index_hint: usize,
         item: PlayingItem,
         position: Duration,
+        playback_mode: Option<PlaybackMode>,
+        playing: bool,
     },
 }
 
@@ -202,17 +302,19 @@ pub struct LibraryItem {
     pub file_uuid: Uuid,
 }
 
-/// A track in a Subsonic catalog, addressed without carrying authorization data.
+/// A track of a streaming service's library, addressed by the id that service gives it, without
+/// carrying authorization data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SubsonicItem {
+pub struct ServiceItem {
     pub library_id: Uuid,
-    pub track_id: String,
+    pub track: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibraryTrackKey {
     Rune(Uuid),
-    Subsonic(String),
+    /// A track of a streaming service's library, by its id in that service.
+    Service(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -241,11 +343,11 @@ impl From<LibraryItem> for PlayingItem {
     }
 }
 
-impl From<SubsonicItem> for PlayingItem {
-    fn from(item: SubsonicItem) -> Self {
+impl From<ServiceItem> for PlayingItem {
+    fn from(item: ServiceItem) -> Self {
         Self::LibraryTrack {
             library_id: item.library_id,
-            track: item.track_id,
+            track: item.track,
         }
     }
 }
@@ -338,6 +440,14 @@ pub struct LibraryPlaybackSource {
     pub resolver: Arc<dyn PlaybackSourceResolver>,
 }
 
+/// How a track of a streaming service plays.
+pub enum ServiceTarget {
+    /// From audio that this player decodes.
+    Stream(RemoteAudioSource),
+    /// By a platform host, which never hands over the audio.
+    Hosted(HostedTrack),
+}
+
 pub trait PlaybackSourceResolver: Send + Sync {
     fn resolve_track(
         &self,
@@ -347,7 +457,7 @@ pub trait PlaybackSourceResolver: Send + Sync {
         Box::pin(async move {
             Uuid::parse_str(&track)
                 .map(LibraryTrackKey::Rune)
-                .map_err(anyhow::Error::from)
+                .map_err(Error::from)
         })
     }
     fn for_library(
@@ -371,11 +481,10 @@ pub trait PlaybackSourceResolver: Send + Sync {
     }
     fn resolve(&self, id: i32) -> BoxFuture<'static, Result<RemoteAudioSource>>;
 
-    fn resolve_subsonic(
-        &self,
-        _item: SubsonicItem,
-    ) -> BoxFuture<'static, Result<RemoteAudioSource>> {
-        Box::pin(async { anyhow::bail!("Subsonic playback resolver unavailable") })
+    /// Says how a track of a streaming service plays, for a track that [`Self::resolve_track`]
+    /// gave a [`LibraryTrackKey::Service`] key.
+    fn resolve_service(&self, _item: ServiceItem) -> BoxFuture<'static, Result<ServiceTarget>> {
+        Box::pin(async { anyhow::bail!("Service playback resolver unavailable") })
     }
 }
 
@@ -383,6 +492,7 @@ pub trait PlaybackSourceResolver: Send + Sync {
 pub struct PlaylistStatus {
     pub items: Vec<QueueEntry>,
     pub unavailable: HashMap<PlayingItem, UnavailableReason>,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -407,7 +517,14 @@ pub trait Playable: Send {
     fn command_with_completion(
         &mut self,
         command: PlayerCommand,
-    ) -> BoxFuture<'static, std::result::Result<(), PlayerCommandError>>;
+    ) -> BoxFuture<'static, result::Result<(), PlayerCommandError>>;
+    /// Tags the commands of the queue edit that follows with the revision the edit bumps, so
+    /// that the playlist snapshot the player reports for it pairs with the queue as the edit
+    /// leaves it. The edit's commands must all go out between this and
+    /// [`Self::clear_queue_revision_tag`].
+    fn tag_queue_revision(&mut self, _revision: u64) {}
+    /// Ends the queue edit [`Self::tag_queue_revision`] opened.
+    fn clear_queue_revision_tag(&mut self) {}
     /// Wait until commands already sent to the player have updated its public status.
     fn command_completion(
         &mut self,
@@ -480,10 +597,14 @@ pub trait Playable: Send {
         play: bool,
         playback_mode: Option<PlaybackMode>,
     ) -> oneshot::Receiver<HandoffLoadResult>;
+    /// Takes the block back. `resume` says the take-back rolls a failed handoff back: the
+    /// interrupted track, the playback mode it replaced and the playing state are restored.
+    /// An ordinary handback passes false and pauses the target where its track was interrupted.
     fn take_back_block(
         &self,
         block: HandoffBlockId,
         interrupted: InterruptedItem,
+        resume: bool,
     ) -> oneshot::Receiver<Option<TakeBackBlockResult>>;
     fn clear_handoff_blocks(&self) -> oneshot::Receiver<ClearHandoffBlocksResult>;
     /// Pauses, and answers what the pause stopped.
@@ -508,8 +629,13 @@ pub trait Playable: Send {
         index: Option<usize>,
         position: Duration,
         mode: PlaybackMode,
+        revision: u64,
     );
     fn set_source_resolver(&self, _resolver: Arc<dyn PlaybackSourceResolver>) {}
+    /// Where commands for hosted tracks go. Without one, hosted tracks cannot play.
+    fn set_host_bridge(&self, _bridge: Arc<dyn HostBridge>) {}
+    /// Passes on what a platform host reports about the hosted tracks it plays.
+    fn deliver_host_event(&self, _event: HostEvent) {}
     fn remove_from_playlist(&self, index: usize);
     fn clear_playlist(&self);
     fn move_playlist_item(&self, old_index: usize, new_index: usize);
@@ -527,7 +653,27 @@ pub trait Playable: Send {
     fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus>;
     fn get_playlist(&self) -> Vec<PlayingItem>;
     fn subscribe_status(&self) -> SimpleReceiver<PlayerStatus>;
-    fn subscribe_played_through(&self) -> SimpleReceiver<PlayingItem>;
+    fn subscribe_played_through(&self) -> SimpleReceiver<PlayedThrough>;
+    /// The statuses and completions of the player's playback in the order it produced them.
+    /// The default replays the separate subscriptions, whose order between the channels is not
+    /// the player's; players that report both override it with their causal stream.
+    fn subscribe_playback_events(&self) -> SimpleReceiver<PlaybackEvent> {
+        let (sender, receiver) = SimpleChannel::unbounded();
+        let status = self.subscribe_status();
+        let played = self.subscribe_played_through();
+        let status_events = sender.clone();
+        tokio::spawn(async move {
+            while let Ok(value) = status.recv().await {
+                status_events.send(PlaybackEvent::Status(value));
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok(value) = played.recv().await {
+                sender.send(PlaybackEvent::Played(value));
+            }
+        });
+        receiver
+    }
     fn subscribe_playlist(&self) -> SimpleReceiver<PlaylistStatus>;
     fn subscribe_realtime_fft(&self) -> SimpleReceiver<Vec<f32>>;
     fn subscribe_crash(&self) -> SimpleReceiver<String>;
@@ -541,6 +687,11 @@ pub struct PlaylistEdit {
     pub playback_mode: Option<PlaybackMode>,
     pub load: Option<PlaylistLoad>,
     pub block: Option<HandoffBlockId>,
+    /// When set, the player answers here whether applying the edit started playback — an
+    /// explicit load that plays, or a PlayNext insertion it starts on its own. The answer is
+    /// the player's own decision where the edit applies, not a reading of its state from
+    /// outside, which cannot tell a user-paused track from one loaded paused without output.
+    pub started_playback: Option<oneshot::Sender<bool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,15 +712,22 @@ pub struct PlaylistLoad {
 pub struct Player {
     commands: Arc<Mutex<mpsc::UnboundedSender<PlayerCommand>>>,
     source_resolver: Arc<RwLock<Option<Arc<dyn PlaybackSourceResolver>>>>,
+    host_bridge: Arc<RwLock<Option<Arc<dyn HostBridge>>>>,
     pub current_status: Arc<Mutex<PlayerStatus>>,
     status_sender: SimpleSender<PlayerStatus>,
     playlist_sender: SimpleSender<PlaylistStatus>,
-    played_through_sender: SimpleSender<PlayingItem>,
+    played_through_sender: SimpleSender<PlayedThrough>,
+    /// The statuses and completions of playback in the order the player produced them.
+    playback_events_sender: SimpleSender<PlaybackEvent>,
     log_sender: SimpleSender<InternalLog>,
     realtime_fft_sender: SimpleSender<Vec<f32>>,
     pcm_tap: Arc<PcmTap>,
     crash_sender: SimpleSender<String>,
     cancellation_token: CancellationToken,
+    /// The revision the session editing the queue bumps, set before the edit's commands go out
+    /// and cleared after, so that commands that change the queue carry it with them. Zero means
+    /// no edit is tagging commands.
+    edit_revision: Arc<AtomicU64>,
     /// Tells the player about calls and headphones while it lives.
     #[cfg(target_os = "ios")]
     _audio_session: crate::ios_session::Observers,
@@ -590,8 +748,10 @@ impl Player {
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         // Create a broadcast channel for status updates
         let (status_sender, _) = SimpleChannel::channel(16);
-        // Create a broadcast channel for played through update
-        let (played_through_sender, _) = SimpleChannel::channel(16);
+        // Keep every completed track until the session handles it
+        let (played_through_sender, _) = SimpleChannel::unbounded();
+        // The one stream that keeps statuses and completions in the order they happened
+        let (playback_events_sender, _) = SimpleChannel::unbounded();
         // Create a broadcast channel for playlist updates
         let (playlist_sender, _) = SimpleChannel::channel(16);
         // Create a broadcast channel for realtime FFT updates
@@ -616,6 +776,9 @@ impl Player {
             unavailable_reasons: HashMap::new(),
             ready: false,
             volume: 1.0,
+            hosted_by: None,
+            host_shows_in_media_controls: false,
+            host_buffering: false,
         }));
 
         let pcm_tap = PcmTap::new();
@@ -627,18 +790,22 @@ impl Player {
         crate::ios_session::configure(false);
         // Create the Player instance and wrap the command sender in Arc<Mutex>
         let source_resolver = Arc::new(RwLock::new(None));
+        let host_bridge = Arc::new(RwLock::new(None));
         let player = Player {
             source_resolver: source_resolver.clone(),
+            host_bridge: host_bridge.clone(),
             commands: commands.clone(),
             current_status: current_status.clone(),
             status_sender: status_sender.clone(),
             playlist_sender: playlist_sender.clone(),
             played_through_sender: played_through_sender.clone(),
+            playback_events_sender: playback_events_sender.clone(),
             realtime_fft_sender: realtime_fft_sender.clone(),
             pcm_tap: pcm_tap.clone(),
             crash_sender: crash_sender.clone(),
             log_sender: log_sender.clone(),
             cancellation_token: cancellation_token.clone(),
+            edit_revision: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "ios")]
             _audio_session: crate::ios_session::observe(cmd_tx.clone()),
         };
@@ -656,7 +823,8 @@ impl Player {
                 pcm_tap,
                 source_resolver,
                 Arc::new(crate::output_stream::DeviceOutputs),
-            );
+            )
+            .with_host_bridge(host_bridge);
             // Create a new Tokio runtime for asynchronous tasks
             let runtime = Runtime::new().expect("Failed to create Tokio runtime");
             // Run the main loop of PlayerInternal within the Tokio runtime
@@ -672,7 +840,17 @@ impl Player {
         let status_sender_clone = status_sender.clone();
         let playlist_sender_clone = playlist_sender.clone();
         let realtime_fft_sender_clone = realtime_fft_sender.clone();
+        let playback_events_sender_clone = playback_events_sender.clone();
         thread::spawn(move || {
+            // The revision of the playlist as the events reported it last, so that the
+            // snapshots the Unavailable reports send pair with the queue they describe.
+            let mut queue_revision = 0;
+            // The hosts that said their platform player does not show itself in the system's
+            // media controls.
+            let mut hosts_unshown = HashSet::new();
+            let host_shows = |hosts_unshown: &HashSet<String>, host: Option<&String>| {
+                host.is_some_and(|host| !hosts_unshown.contains(host))
+            };
             while let Some(event) = event_receiver.blocking_recv() {
                 let mut status = status_clone.lock().unwrap();
                 match event {
@@ -690,6 +868,7 @@ impl Player {
                         status.position = position;
                         status.ready = true;
                         status.state = PlaybackState::Paused;
+                        status.host_buffering = false;
                     }
                     PlayerEvent::Playing {
                         item,
@@ -704,6 +883,7 @@ impl Player {
                         status.playback_mode = playback_mode;
                         status.position = position;
                         status.state = PlaybackState::Playing;
+                        status.host_buffering = false;
                     }
                     PlayerEvent::Paused {
                         item,
@@ -718,6 +898,7 @@ impl Player {
                         status.playback_mode = playback_mode;
                         status.position = position;
                         status.state = PlaybackState::Paused;
+                        status.host_buffering = false;
                     }
                     PlayerEvent::Stopped => {
                         status.item = None;
@@ -725,6 +906,7 @@ impl Player {
                         status.path = None;
                         status.position = Duration::new(0, 0);
                         status.state = PlaybackState::Stopped;
+                        status.host_buffering = false;
                     }
                     PlayerEvent::Progress {
                         item,
@@ -733,6 +915,7 @@ impl Player {
                         playback_mode,
                         position,
                         ready,
+                        buffering,
                     } => {
                         status.item = item;
                         status.index = index;
@@ -740,6 +923,7 @@ impl Player {
                         status.playback_mode = playback_mode;
                         status.position = position;
                         status.ready = ready;
+                        status.host_buffering = buffering;
                     }
                     PlayerEvent::EndOfPlaylist => {
                         status.item = None;
@@ -747,18 +931,27 @@ impl Player {
                         status.path = None;
                         status.position = Duration::new(0, 0);
                         status.state = PlaybackState::Stopped;
+                        status.host_buffering = false;
                     }
                     PlayerEvent::EndOfTrack {
                         item,
                         index,
                         path,
                         playback_mode,
+                        listened,
+                        started_at,
                     } => {
                         status.item = Some(item.clone());
                         status.index = Some(index);
                         status.path = Some(path);
                         status.playback_mode = playback_mode;
-                        played_through_sender.send(item);
+                        let played = PlayedThrough {
+                            item,
+                            listened,
+                            started_at,
+                        };
+                        played_through_sender.send(played.clone());
+                        playback_events_sender_clone.send(PlaybackEvent::Played(played));
                     }
                     PlayerEvent::Error {
                         item,
@@ -776,6 +969,7 @@ impl Player {
                         playlist_sender_clone.send(PlaylistStatus {
                             items: status.playlist.clone(),
                             unavailable: status.unavailable_reasons.clone(),
+                            revision: queue_revision,
                         });
                     }
                     PlayerEvent::UnavailableCleared(item) => {
@@ -791,9 +985,11 @@ impl Player {
                         playlist_sender_clone.send(PlaylistStatus {
                             items: status.playlist.clone(),
                             unavailable: status.unavailable_reasons.clone(),
+                            revision: queue_revision,
                         });
                     }
-                    PlayerEvent::PlaylistUpdated(playlist) => {
+                    PlayerEvent::PlaylistUpdated(playlist, revision) => {
+                        queue_revision = revision;
                         let items: Vec<PlayingItem> =
                             playlist.iter().map(|entry| entry.item.clone()).collect();
                         status.unavailable.retain(|item| items.contains(item));
@@ -811,6 +1007,7 @@ impl Player {
                         playlist_sender_clone.send(PlaylistStatus {
                             items: status.playlist.clone(),
                             unavailable: status.unavailable_reasons.clone(),
+                            revision: queue_revision,
                         });
                     }
                     PlayerEvent::RealtimeFFT(data) => {
@@ -818,6 +1015,24 @@ impl Player {
                     }
                     PlayerEvent::VolumeUpdate(value) => {
                         status.volume = value;
+                    }
+                    PlayerEvent::HostedChanged(host) => {
+                        status.host_shows_in_media_controls =
+                            host_shows(&hosts_unshown, host.as_ref());
+                        status.hosted_by = host;
+                        status.host_buffering = false;
+                    }
+                    PlayerEvent::HostMediaControls {
+                        host,
+                        shows_in_media_controls,
+                    } => {
+                        if shows_in_media_controls {
+                            hosts_unshown.remove(&host);
+                        } else {
+                            hosts_unshown.insert(host);
+                        }
+                        status.host_shows_in_media_controls =
+                            host_shows(&hosts_unshown, status.hosted_by.as_ref());
                     }
                     PlayerEvent::StatusAfterPending(response) => {
                         let _ = response.send(status.clone());
@@ -827,6 +1042,7 @@ impl Player {
                     }
                 }
                 status_sender_clone.send(status.clone());
+                playback_events_sender_clone.send(PlaybackEvent::Status(status.clone()));
             }
         });
 
@@ -837,12 +1053,23 @@ impl Player {
     pub fn command(&self, cmd: PlayerCommand) {
         // Acquire the lock and send the command
         if let Ok(commands) = self.commands.lock() {
-            if let Err(e) = commands.send(cmd) {
+            if let Err(e) = commands.send(self.tagged(cmd)) {
                 error!("Failed to send command: {e:?}");
             }
         } else {
             error!("Failed to lock commands for sending");
         }
+    }
+
+    /// The command as the queue edit in progress tags it, unchanged when none is or when the
+    /// command cannot change the queue. The tag travels with the command, so ordering in the
+    /// player's queue keeps the stamp where the edit is applied.
+    fn tagged(&self, mut cmd: PlayerCommand) -> PlayerCommand {
+        let tag = self.edit_revision.load(Ordering::SeqCst);
+        if tag != 0 {
+            cmd.tag_queue_edit(tag);
+        }
+        cmd
     }
 
     fn command_with_discarded_completion(&self, command: PlayerCommand) {
@@ -855,11 +1082,20 @@ impl Player {
 }
 
 impl Playable for Player {
+    fn tag_queue_revision(&mut self, revision: u64) {
+        self.edit_revision.store(revision, Ordering::SeqCst);
+    }
+
+    fn clear_queue_revision_tag(&mut self) {
+        self.edit_revision.store(0, Ordering::SeqCst);
+    }
+
     fn command_with_completion(
         &mut self,
         command: PlayerCommand,
-    ) -> BoxFuture<'static, std::result::Result<(), PlayerCommandError>> {
+    ) -> BoxFuture<'static, result::Result<(), PlayerCommandError>> {
         let (response, result) = oneshot::channel();
+        let command = self.tagged(command);
         let sent = self
             .commands
             .lock()
@@ -960,10 +1196,14 @@ impl Playable for Player {
         tracks: Vec<(PlayingItem, PlaybackSource)>,
         mode: AddMode,
     ) {
-        self.command(PlayerCommand::AddToPlaylist { tracks, mode });
+        self.command(PlayerCommand::AddToPlaylist {
+            tracks,
+            mode,
+            revision: None,
+        });
     }
     fn edit_playlist(&mut self, edit: PlaylistEdit) {
-        self.command(PlayerCommand::EditPlaylist(edit));
+        self.command(PlayerCommand::EditPlaylist(edit, None));
     }
     fn handoff_load(
         &self,
@@ -982,6 +1222,7 @@ impl Playable for Player {
             position,
             play,
             playback_mode,
+            revision: None,
             response,
         });
         receiver
@@ -990,18 +1231,24 @@ impl Playable for Player {
         &self,
         block: HandoffBlockId,
         interrupted: InterruptedItem,
+        resume: bool,
     ) -> oneshot::Receiver<Option<TakeBackBlockResult>> {
         let (response, receiver) = oneshot::channel();
         self.command(PlayerCommand::TakeBackBlock {
             block,
             interrupted,
+            revision: None,
+            resume,
             response,
         });
         receiver
     }
     fn clear_handoff_blocks(&self) -> oneshot::Receiver<ClearHandoffBlocksResult> {
         let (response, receiver) = oneshot::channel();
-        self.command(PlayerCommand::ClearHandoffBlocks { response });
+        self.command(PlayerCommand::ClearHandoffBlocks {
+            revision: None,
+            response,
+        });
         receiver
     }
     fn pause_reporting(&self) -> oneshot::Receiver<PausedPlayback> {
@@ -1029,12 +1276,14 @@ impl Playable for Player {
         index: Option<usize>,
         position: Duration,
         mode: PlaybackMode,
+        revision: u64,
     ) {
         self.command_with_discarded_completion(PlayerCommand::RestoreTagged {
             entries,
             index,
             position,
             mode,
+            revision,
         });
     }
     fn set_source_resolver(&self, resolver: Arc<dyn PlaybackSourceResolver>) {
@@ -1045,18 +1294,34 @@ impl Playable for Player {
         *slot = Some(resolver);
     }
 
+    fn set_host_bridge(&self, bridge: Arc<dyn HostBridge>) {
+        let mut slot = self
+            .host_bridge
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(bridge);
+    }
+
+    fn deliver_host_event(&self, event: HostEvent) {
+        self.command(PlayerCommand::Hosted(event));
+    }
+
     fn remove_from_playlist(&self, index: usize) {
-        self.command(PlayerCommand::RemoveFromPlaylist { index });
+        self.command(PlayerCommand::RemoveFromPlaylist {
+            index,
+            revision: None,
+        });
     }
 
     fn clear_playlist(&self) {
-        self.command(PlayerCommand::ClearPlaylist);
+        self.command(PlayerCommand::ClearPlaylist { revision: None });
     }
 
     fn move_playlist_item(&self, old_index: usize, new_index: usize) {
         self.command(PlayerCommand::MovePlayListItem {
             old_index,
             new_index,
+            revision: None,
         });
     }
 
@@ -1109,7 +1374,7 @@ impl Playable for Player {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            return Box::pin(std::future::ready(status));
+            return Box::pin(future::ready(status));
         }
         Box::pin(async move {
             result.await.unwrap_or_else(|_| {
@@ -1135,8 +1400,12 @@ impl Playable for Player {
         self.status_sender.subscribe()
     }
 
-    fn subscribe_played_through(&self) -> SimpleReceiver<PlayingItem> {
+    fn subscribe_played_through(&self) -> SimpleReceiver<PlayedThrough> {
         self.played_through_sender.subscribe()
+    }
+
+    fn subscribe_playback_events(&self) -> SimpleReceiver<PlaybackEvent> {
+        self.playback_events_sender.subscribe()
     }
 
     fn subscribe_playlist(&self) -> SimpleReceiver<PlaylistStatus> {
@@ -1162,14 +1431,14 @@ impl Playable for MockPlayer {
     fn command_with_completion(
         &mut self,
         _command: PlayerCommand,
-    ) -> BoxFuture<'static, std::result::Result<(), PlayerCommandError>> {
-        Box::pin(std::future::ready(Ok(())))
+    ) -> BoxFuture<'static, result::Result<(), PlayerCommandError>> {
+        Box::pin(future::ready(Ok(())))
     }
 
     fn command_completion(
         &mut self,
     ) -> BoxFuture<'static, Result<PlayerStatus, PlayerCommandError>> {
-        Box::pin(std::future::ready(Ok(self.get_status())))
+        Box::pin(future::ready(Ok(self.get_status())))
     }
     fn load(&self, _index: usize) {}
     fn play(&self) {}
@@ -1191,7 +1460,9 @@ impl Playable for MockPlayer {
     ) -> oneshot::Receiver<HandoffLoadResult> {
         let (sender, receiver) = oneshot::channel();
         let _ = sender.send(HandoffLoadResult {
-            interrupted: InterruptedItem::Nothing,
+            interrupted: InterruptedItem::Nothing {
+                playback_mode: None,
+            },
             items: Vec::new(),
         });
         receiver
@@ -1200,6 +1471,7 @@ impl Playable for MockPlayer {
         &self,
         _block: HandoffBlockId,
         _interrupted: InterruptedItem,
+        _resume: bool,
     ) -> oneshot::Receiver<Option<TakeBackBlockResult>> {
         let (sender, receiver) = oneshot::channel();
         let _ = sender.send(Some(TakeBackBlockResult {
@@ -1232,6 +1504,7 @@ impl Playable for MockPlayer {
         _index: Option<usize>,
         _position: Duration,
         _mode: PlaybackMode,
+        _revision: u64,
     ) {
     }
     fn clear_playlist(&self) {}
@@ -1258,10 +1531,13 @@ impl Playable for MockPlayer {
             playback_mode: PlaybackMode::Sequential,
             ready: false,
             volume: 1.0,
+            hosted_by: None,
+            host_shows_in_media_controls: false,
+            host_buffering: false,
         }
     }
     fn status_after_pending(&self) -> BoxFuture<'static, PlayerStatus> {
-        Box::pin(std::future::ready(self.get_status()))
+        Box::pin(future::ready(self.get_status()))
     }
     fn get_playlist(&self) -> Vec<PlayingItem> {
         Vec::new()
@@ -1269,7 +1545,7 @@ impl Playable for MockPlayer {
     fn subscribe_status(&self) -> SimpleReceiver<PlayerStatus> {
         SimpleChannel::channel(1).1
     }
-    fn subscribe_played_through(&self) -> SimpleReceiver<PlayingItem> {
+    fn subscribe_played_through(&self) -> SimpleReceiver<PlayedThrough> {
         SimpleChannel::channel(1).1
     }
     fn subscribe_playlist(&self) -> SimpleReceiver<PlaylistStatus> {
@@ -1289,6 +1565,7 @@ impl Playable for MockPlayer {
 #[cfg(test)]
 mod unavailable_reason_tests {
     use super::{RemoteAudioError, UnavailableReason};
+    use anyhow::Error;
 
     #[test]
     fn string_only_revocation_is_not_classified_as_access_revoked() {
@@ -1301,7 +1578,7 @@ mod unavailable_reason_tests {
 
     #[test]
     fn typed_remote_failures_map_to_queue_reasons() {
-        let error = anyhow::Error::new(RemoteAudioError::AccessRevoked);
+        let error = Error::new(RemoteAudioError::AccessRevoked);
         assert_eq!(
             UnavailableReason::classify(&error),
             UnavailableReason::AccessRevoked

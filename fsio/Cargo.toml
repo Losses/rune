@@ -7,8 +7,16 @@ edition = "2021"
 name = "fsio"
 path = "src/lib.rs"
 
+[[example]]
+name = "document_provider_jni"
+path = "tests/jni/worker.rs"
+crate-type = ["cdylib"]
+required-features = ["jni-guard-tests"]
+
 [features]
+endpoint-url = ["dep:discovery"]
 test-fixtures = []
+jni-guard-tests = ["dep:jni"]
 
 [dependencies]
 anyhow = "1.0.98"
@@ -20,6 +28,7 @@ async-trait = "0.1"
 futures = "0.3"
 dunce = "1.0.5"
 serde = { version = "1.0", features = ["derive"] }
+discovery = { path = "../discovery", optional = true }
 opendal = { version = "0.59", default-features = false, features = ["services-webdav", "services-s3"] }
 opendal-http-transport-reqwest = { version = "0.59", default-features = false, features = ["rustls-no-provider"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
@@ -34,9 +43,12 @@ jni = "0.21.1"
 rusqlite = { version = "0.32.0", features = ["bundled"] }
 ndk-saf = { git = "https://github.com/Losses/Rust-SAF", version = "0.1.11" }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+jni = { version = "0.21.1", optional = true }
+
 [dev-dependencies]
 tempfile = "3.20.0"
-fsio = { path = ".", features = ["test-fixtures"] }
+fsio = { path = ".", features = ["endpoint-url", "test-fixtures"] }
 
 [lints]
 workspace = true

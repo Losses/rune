@@ -23,6 +23,59 @@ Future<ReplaceSubsonicCredentialResponse> replaceSubsonicCredential(
   return response.message;
 }
 
+/// Registers the library of [service] with [signIn], or signs in again the one
+/// this device already has.
+Future<RegisterLibraryResponse> registerServiceLibrary(
+  StreamingService service,
+  String alias,
+  ServiceSignIn signIn,
+) async {
+  final response = await awaitResponse(
+    'RegisterServiceLibraryRequest',
+    RegisterLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => RegisterServiceLibraryRequest(
+      service: service,
+      alias: alias,
+      signIn: signIn,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message;
+}
+
+/// Signs the streaming service library of [recordId] in with [signIn].
+Future<void> signInServiceLibrary(String recordId, ServiceSignIn signIn) async {
+  await awaitResponse(
+    'SignInServiceLibraryRequest',
+    SignInServiceLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => SignInServiceLibraryRequest(
+      recordId: recordId,
+      signIn: signIn,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+}
+
+/// Allows or stops looking the lyrics of the songs of the streaming service
+/// library of [recordId] up online.
+Future<void> setOnlineLyrics(String recordId, bool enabled) async {
+  await awaitResponse(
+    'SetOnlineLyricsRequest',
+    SetOnlineLyricsResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => SetOnlineLyricsRequest(
+      recordId: recordId,
+      enabled: enabled,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+}
+
 Future<ListPeerLibrariesResponse> listPeerLibraries(String fingerprint) async {
   final response = awaitResponse(
     'ListPeerLibrariesRequest',
@@ -130,16 +183,20 @@ Future<ListLocalLibrariesResponse> listLocalLibraries() async {
   return (await response).message;
 }
 
-Future<void> setLibraryBackgroundSync(String libraryId, bool enabled) async {
-  await awaitResponse(
-    'SetLibraryBackgroundSyncRequest',
-    SetLibraryBackgroundSyncResponse.rustSignalStream,
-    timeout: _timeout,
+/// Syncs a library stored in a shared folder with that folder now, and
+/// returns why the pass failed, or null when it succeeded.
+Future<ShareSyncFailure?> syncShareLibrary(String libraryId) async {
+  final response = await awaitResponse(
+    'SyncShareLibraryRequest',
+    SyncShareLibraryResponse.rustSignalStream,
+    // The reply only comes when the pass has ended, and the first pull of a
+    // large library takes long.
+    timeout: const Duration(minutes: 30),
     responseCallId: (response) => response.message.callId?.toInt(),
-    send: (callId) => SetLibraryBackgroundSyncRequest(
+    send: (callId) => SyncShareLibraryRequest(
       libraryId: libraryId,
-      enabled: enabled,
       callId: callId,
     ).sendSignalToRust(),
   );
+  return response.message.shareFailure;
 }
