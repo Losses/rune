@@ -1,0 +1,4080 @@
+key	vendor	mobile	fps	fps545	tier	conf	imputed
+actions atm7029	other	1	64	72	3	70	1
+actions atm900x	other	1	21	22	1	60	1
+advanced corporation s5 multicore c	other	1	4	4	0	100	1
+allwinner a23	other	1	71	80	3	65	1
+allwinner a31	other	1	38	42	1	45	1
+allwinner ultraocta a80	other	1	10	11	0	75	1
+amazon web services inc. amazon elastic	other	0	6	30	0	100	0
+amazon web services inc. ec2 elastic gpus	other	0	24	42	1	100	0
+amd 0x0a0dad0e000070	amd	0	65	89	3	70	1
+amd 0xbaff0000ad0e0000506400000056005600	amd	0	69	96	3	75	1
+amd 15d8:c8	amd	0	85	122	3	90	1
+amd 15d8:c9	amd	0	73	102	3	100	1
+amd 15d8:ca	amd	0	77	109	3	95	1
+amd 15d8:cb	amd	0	69	95	3	90	1
+amd 15d8:cc	amd	0	46	59	2	100	1
+amd 15d8:d8	amd	0	78	111	3	100	1
+amd 15d8:d9	amd	0	70	98	3	95	1
+amd 15d8:da	amd	0	83	119	3	100	1
+amd 15d8:db	amd	0	85	122	3	100	1
+amd 15dd	amd	0	14	73	0	100	0
+amd 66a0:00	amd	0	338	615	3	100	1
+amd 66af:31	amd	0	257	446	3	100	1
+amd 66af:f0	amd	0	209	349	3	100	1
+amd 66af:f1	amd	0	140	324	3	100	0
+amd 67df:3c	amd	0	201	334	3	100	1
+amd 67df:c0	amd	0	146	229	3	100	1
+amd 67df:c4	amd	0	59	122	2	100	0
+amd 67df:f2	amd	0	114	173	3	100	1
+amd 67e8:00	amd	0	59	85	2	100	0
+amd 67ef:c0	amd	0	97	142	3	100	1
+amd 67ef:c3	amd	0	74	103	3	100	1
+amd 67ef:c5	amd	0	52	63	2	100	0
+amd 67ef:cf	amd	0	49	53	2	100	0
+amd 67ef:e7	amd	0	60	174	3	100	0
+amd 67ff:08	amd	0	31	56	2	100	0
+amd 67ff:c8	amd	0	57	76	2	100	1
+amd 6863:00	amd	0	263	459	3	100	1
+amd 6864:00	amd	0	256	443	3	100	1
+amd 6869:00	amd	0	236	404	3	100	1
+amd 687f:c0	amd	0	172	278	3	100	1
+amd 687f:c1	amd	0	225	381	3	100	1
+amd 687f:c3	amd	0	140	218	3	100	1
+amd 694c:c0	amd	0	28	60	1	100	0
+amd 694e:c0	amd	0	27	67	1	100	0
+amd 6980:00	amd	0	59	82	2	100	0
+amd 699f:c1	amd	0	45	46	2	100	0
+amd 69af:c0	amd	0	138	216	3	100	1
+amd 69b0:71	amd	0	227	385	3	100	1
+amd 7310:00	amd	0	55	260	2	100	0
+amd 731f:c1	amd	0	60	280	3	100	0
+amd 7340:c1	amd	0	125	191	3	100	1
+amd 7340:c5	amd	0	44	155	2	100	0
+amd 7340:c7	amd	0	151	238	3	100	1
+amd 7340:cf	amd	0	101	149	3	100	1
+amd 7341:00	amd	0	134	208	3	100	1
+amd 7360:41	amd	0	155	246	3	100	1
+amd 760g	amd	0	10	10	0	90	1
+amd ???	amd	0	144	431	3	100	0
+amd a6 micro 6500t quad core apu with radeon r4	amd	0	14	14	0	65	1
+amd all in wonder hd	amd	0	34	42	2	45	1
+amd amdradeonaccelerator	amd	0	131	203	3	100	1
+amd aruba	amd	0	7	10	0	100	0
+amd asrock 5500 xt	amd	0	60	560	3	100	0
+amd asrock phantom gaming d rx 6800 xt oc	amd	0	73	102	3	95	1
+amd asrock rx 6650 xt phantom gaming	amd	0	60	1161	3	100	0
+amd asus ares iii	amd	0	200	333	3	100	1
+amd asus ares2	amd	0	83	119	3	100	1
+amd asus eah5450	amd	0	3	11	0	100	0
+amd asus eah5670	amd	0	28	26	1	100	0
+amd asus eah5770	amd	0	42	54	2	100	1
+amd asus eah5870	amd	0	81	115	3	95	1
+amd asus eah6450	amd	0	13	15	0	100	0
+amd asus eah6570	amd	0	40	51	2	80	1
+amd asus eah6670	amd	0	26	30	1	80	1
+amd asus eah6850	amd	0	79	112	3	95	1
+amd asus hd 5450	amd	0	15	16	0	55	1
+amd asus hd 7750	amd	0	105	105	3	100	0
+amd asus hd 7770	amd	0	60	109	3	100	0
+amd asus hd 7850	amd	0	60	161	3	100	0
+amd asus hd 7870	amd	0	93	136	3	95	1
+amd asus hd 7970	amd	0	50	133	2	100	0
+amd asus hd 8760	amd	0	59	58	2	100	0
+amd asus r5 230	amd	0	13	14	0	100	0
+amd asus r7 240	amd	0	30	32	2	100	0
+amd asus r7 250	amd	0	59	60	2	100	0
+amd asus r7 250x	amd	0	69	110	3	100	0
+amd asus r7 265	amd	0	60	185	3	100	0
+amd asus r7 360	amd	0	78	111	3	100	0
+amd asus r7 370	amd	0	105	187	3	100	0
+amd asus r9 270	amd	0	60	231	3	100	0
+amd asus r9 280x	amd	0	103	146	3	100	0
+amd asus r9 290x	amd	0	122	186	3	100	1
+amd asus r9 295x2	amd	0	93	179	3	100	0
+amd asus r9 380	amd	0	60	155	3	100	0
+amd asus r9 380x	amd	0	149	234	3	100	1
+amd asus r9 390	amd	0	217	218	3	100	0
+amd asus r9 fury x	amd	0	258	447	3	100	1
+amd asus radeon r7 250	amd	0	60	105	3	100	0
+amd asus radeon r7 260x	amd	0	65	100	3	100	0
+amd asus radeon r9 270x	amd	0	30	254	2	100	0
+amd asus radeon r9 280	amd	0	60	228	3	100	0
+amd asus radeon r9 290	amd	0	150	237	3	100	1
+amd asus radeon r9 990x	amd	0	60	204	3	100	0
+amd asus radeon rx 460	amd	0	103	92	3	100	0
+amd asus radeon rx 470	amd	0	101	347	3	100	0
+amd asus radeon rx 480	amd	0	291	127	3	100	0
+amd asus radeon rx 550	amd	0	49	145	2	100	0
+amd asus radeon rx 5500 xt	amd	0	325	324	3	100	0
+amd asus radeon rx 560	amd	0	101	198	3	100	0
+amd asus radeon rx 5600 xt	amd	0	254	439	3	100	1
+amd asus radeon rx 570	amd	0	60	319	3	100	0
+amd asus radeon rx 5700	amd	0	327	327	3	100	0
+amd asus radeon rx 5700 xt	amd	0	224	577	3	100	0
+amd asus radeon rx 580	amd	0	271	544	3	100	0
+amd asus radeon rx 590	amd	0	90	130	3	100	1
+amd asus radeon rx 6600	amd	0	60	933	3	100	0
+amd asus radeon rx 6900 xt	amd	0	223	377	3	100	1
+amd asus radeon rx vega	amd	0	289	173	3	100	0
+amd asus rx 6600 xt macos	amd	0	60	1021	3	100	0
+amd baffin	amd	0	97	142	3	100	1
+amd baffin radeon rx 560	amd	0	60	182	3	100	0
+amd barco mxrt 2600	amd	0	22	25	1	90	1
+amd barco mxrt 5600	amd	0	30	52	2	100	0
+amd barco mxrt 7600	amd	0	53	70	2	100	1
+amd barts	amd	0	41	52	2	90	1
+amd bc 250	amd	0	240	411	3	100	1
+amd bonaire	amd	0	60	124	3	100	0
+amd bristol ridge	amd	0	32	38	2	65	1
+amd broadway pro	amd	0	34	41	2	65	1
+amd caicos	amd	0	13	13	0	75	1
+amd capeverde	amd	0	69	95	3	75	1
+amd carrizo	amd	0	55	33	2	100	0
+amd carrizo 9874	amd	0	10	14	0	100	0
+amd cayman	amd	0	33	41	2	75	1
+amd cedar	amd	0	22	13	1	100	0
+amd cezanne	amd	0	158	154	3	100	0
+amd custom 0405	amd	0	174	198	3	100	0
+amd custom 0932	amd	0	89	128	3	100	1
+amd cypress	amd	0	59	111	2	100	0
+amd device	amd	0	100	122	3	100	0
+amd e12 nvme controller	amd	0	59	354	2	100	0
+amd eg madison	amd	0	15	16	1	60	1
+amd ellesmere	amd	0	198	328	3	100	1
+amd ellesmere radeon rx 570	amd	0	60	412	3	100	0
+amd embedded radeon e9170	amd	0	77	109	3	100	1
+amd embedded radeon e9171	amd	0	26	72	1	100	0
+amd embedded radeon e9173	amd	0	16	43	1	100	0
+amd fiji	amd	0	144	148	3	100	0
+amd firegl v3600	amd	0	53	70	2	65	1
+amd firegl v5600	amd	0	52	68	2	75	1
+amd firegl v8650	amd	0	39	48	2	95	1
+amd firepro 2260	amd	0	10	9	0	90	1
+amd firepro 2270	amd	0	9	11	0	100	0
+amd firepro 3800	amd	0	18	23	1	100	0
+amd firepro d300	amd	0	60	154	3	100	0
+amd firepro d500	amd	0	59	151	2	100	0
+amd firepro d700	amd	0	60	191	3	100	0
+amd firepro m tropo xt	amd	0	113	170	3	100	1
+amd firepro m2000	amd	0	24	18	1	100	0
+amd firepro m3900	amd	0	13	14	0	70	1
+amd firepro m4000	amd	0	57	82	2	100	0
+amd firepro m4000 mobility pro	amd	0	57	60	2	100	0
+amd firepro m4100	amd	0	28	33	1	100	0
+amd firepro m4150	amd	0	35	46	2	100	0
+amd firepro m4170	amd	0	39	46	2	100	0
+amd firepro m5100	amd	0	60	80	3	100	0
+amd firepro m5950	amd	0	45	41	2	100	0
+amd firepro m5950 mobility pro	amd	0	26	30	1	80	1
+amd firepro m6000 mobility pro	amd	0	60	57	3	100	0
+amd firepro m6100	amd	0	51	89	2	100	0
+amd firepro m7740	amd	0	46	60	2	85	1
+amd firepro m7820	amd	0	44	38	2	100	0
+amd firepro m8900 mobility pro	amd	0	47	61	2	90	1
+amd firepro r5000	amd	0	85	115	3	100	0
+amd firepro s10000	amd	0	58	109	2	100	0
+amd firepro s4000x mxm	amd	0	53	70	2	80	1
+amd firepro s7000	amd	0	106	107	3	100	0
+amd firepro s7100x	amd	0	100	148	3	100	1
+amd firepro s7150	amd	0	70	103	3	100	0
+amd firepro s7150vf	amd	0	53	70	2	80	1
+amd firepro s9000	amd	0	60	224	3	100	0
+amd firepro s9050	amd	0	101	138	3	100	0
+amd firepro s9150	amd	0	191	315	3	100	1
+amd firepro s9300 x2	amd	0	93	136	3	100	1
+amd firepro v	amd	0	54	47	2	100	0
+amd firepro v3800	amd	0	25	25	1	100	0
+amd firepro v3900	amd	0	29	43	1	100	0
+amd firepro v4800	amd	0	50	56	2	100	0
+amd firepro v4900	amd	0	59	56	2	100	0
+amd firepro v5800	amd	0	57	72	2	100	0
+amd firepro v5900	amd	0	54	66	2	100	0
+amd firepro v7800	amd	0	60	135	3	100	0
+amd firepro v7900	amd	0	71	140	3	100	0
+amd firepro v8700	amd	0	61	82	3	60	1
+amd firepro v8800	amd	0	58	167	2	100	0
+amd firepro v9800	amd	0	59	80	2	65	1
+amd firepro w2100	amd	0	38	37	2	100	0
+amd firepro w4100	amd	0	57	65	2	100	0
+amd firepro w4150m	amd	0	45	54	2	100	0
+amd firepro w4170m	amd	0	45	48	2	100	0
+amd firepro w4190m	amd	0	50	67	2	100	0
+amd firepro w4300	amd	0	99	79	3	100	0
+amd firepro w5000	amd	0	60	123	3	100	0
+amd firepro w5100	amd	0	60	91	3	100	0
+amd firepro w5130m	amd	0	28	52	1	100	0
+amd firepro w5170m	amd	0	70	86	3	100	0
+amd firepro w600	amd	0	25	66	1	100	0
+amd firepro w6150m	amd	0	44	60	2	100	0
+amd firepro w7000	amd	0	60	258	3	100	0
+amd firepro w7100	amd	0	60	217	3	100	0
+amd firepro w7170m	amd	0	92	219	3	100	0
+amd firepro w8000	amd	0	85	235	3	100	0
+amd firepro w8100	amd	0	60	249	3	100	0
+amd firepro w8100 graphic	amd	0	113	141	3	100	0
+amd firepro w9000	amd	0	60	337	3	100	0
+amd firepro w9100	amd	0	60	139	3	100	0
+amd freddyvga	amd	0	766	1603	3	100	1
+amd gfx1010	amd	0	307	548	3	100	1
+amd gfx1010:xnack	amd	0	315	565	3	100	1
+amd gfx1012	amd	0	182	297	3	100	1
+amd gfx1012:xnack	amd	0	162	260	3	100	1
+amd gfx1030	amd	0	516	1008	3	100	1
+amd gfx1031	amd	0	377	700	3	100	1
+amd gfx1032	amd	0	320	576	3	100	1
+amd gfx1034	amd	0	262	455	3	100	1
+amd gfx1035	amd	0	107	159	3	100	1
+amd gfx1036	amd	0	57	77	2	65	1
+amd gfx1100	amd	0	537	1056	3	100	1
+amd gfx1101	amd	0	523	1026	3	100	1
+amd gfx1102	amd	0	366	676	3	100	1
+amd gfx803	amd	0	68	94	3	85	1
+amd gfx804	amd	0	66	90	3	75	1
+amd gfx900	amd	0	293	521	3	100	1
+amd gfx901	amd	0	337	613	3	100	1
+amd gfx902	amd	0	62	84	3	60	1
+amd gfx906	amd	0	338	616	3	100	1
+amd gfx90c	amd	0	85	121	3	100	1
+amd gigabyte gvr928xoc	amd	0	208	348	3	100	1
+amd gigabyte radeon rx 580	amd	0	60	279	3	100	0
+amd gigabyte rx 580 gaming	amd	0	49	65	2	85	1
+amd gigabyte vega 64 macos	amd	0	60	239	3	100	0
+amd gpro e8870	amd	0	64	88	3	85	1
+amd hainan	amd	0	29	23	1	100	0
+amd hawaii	amd	0	60	286	3	100	0
+amd hd 7950 martin rev.	amd	0	101	135	3	100	0
+amd hd 7950 martin ver.	amd	0	86	137	3	100	0
+amd iceland	amd	0	46	63	2	100	0
+amd inc. radeon hd 3850 agp	amd	0	21	24	1	75	1
+amd inc. radeon rx 480	amd	0	243	209	3	100	0
+amd instinct mi100	amd	0	245	421	3	100	1
+amd instinct mi300x	amd	0	276	485	3	100	1
+amd instinct mi50 mi60	amd	0	235	402	3	100	1
+amd instinct mi60 mi50	amd	0	186	305	3	100	1
+amd intel radeon pro vega 16	amd	0	20	72	1	100	0
+amd intel radeong 0.4 on bonaire	amd	0	92	78	3	100	0
+amd intel radeong 0.4 on cape verde	amd	0	73	112	3	100	0
+amd intel radeong 0.4 on polaris10	amd	0	108	361	3	100	0
+amd intel radeong 0.4 on tonga	amd	0	119	123	3	100	0
+amd iris xe	amd	0	73	102	3	95	1
+amd juniper	amd	0	33	40	2	70	1
+amd kabini	amd	0	23	18	1	100	0
+amd kamen rider black rx	amd	0	60	467	3	100	0
+amd kaveri	amd	0	27	30	1	100	0
+amd loop cholesterol rx 480	amd	0	112	168	3	100	1
+amd madison	amd	0	43	32	2	100	0
+amd martin hd 7950 mac	amd	0	121	185	3	100	1
+amd matrox c680 pcie x16	amd	0	49	97	2	100	0
+amd matrox c900 pcie x16	amd	0	9	50	0	100	0
+amd metal	amd	0	120	259	3	100	0
+amd microsoft basic display	amd	0	113	170	3	100	1
+amd microsoft radeon	amd	0	54	71	2	70	1
+amd microsoft radeon rx 550	amd	0	57	77	2	55	1
+amd microsoft radeon rx 560	amd	0	34	41	2	80	1
+amd microsoft radeon rx 5700 xt	amd	0	69	95	3	80	1
+amd microsoft radeon rx 6800	amd	0	67	93	3	80	1
+amd microsoft radeon rx 7800 xt	amd	0	242	415	3	100	1
+amd microsoft radeon rx 7900 xtx	amd	0	357	656	3	100	1
+amd microsoft radeon vega 10	amd	0	33	41	2	65	1
+amd mobility firegl v5200	amd	0	32	39	2	50	1
+amd mobility firegl v5700	amd	0	22	25	1	75	1
+amd mobility radeon 7970 m hd	amd	0	61	82	3	60	1
+amd mobility radeon hd 2400	amd	0	11	11	0	85	1
+amd mobility radeon hd 2400 xt	amd	0	11	11	0	90	1
+amd mobility radeon hd 2600	amd	0	15	16	1	60	1
+amd mobility radeon hd 2600 xt	amd	0	15	16	1	55	1
+amd mobility radeon hd 3200	amd	0	12	12	0	75	1
+amd mobility radeon hd 3400	amd	0	11	11	0	80	1
+amd mobility radeon hd 3650	amd	0	16	17	1	60	1
+amd mobility radeon hd 4200	amd	0	11	11	0	85	1
+amd mobility radeon hd 4200 (xrc	amd	0	26	30	1	60	1
+amd mobility radeon hd 4250	amd	0	13	14	0	100	0
+amd mobility radeon hd 4300	amd	0	14	15	0	65	1
+amd mobility radeon hd 4300 4500	amd	0	14	15	1	50	1
+amd mobility radeon hd 4330	amd	0	15	16	1	55	1
+amd mobility radeon hd 4350 4550	amd	0	17	18	1	80	1
+amd mobility radeon hd 4500	amd	0	14	15	0	55	1
+amd mobility radeon hd 4500 5100	amd	0	13	14	0	80	1
+amd mobility radeon hd 4550	amd	0	15	16	0	55	1
+amd mobility radeon hd 4570	amd	0	44	56	2	60	1
+amd mobility radeon hd 4650	amd	0	22	25	1	100	1
+amd mobility radeon hd 4670	amd	0	20	23	1	95	1
+amd mobility radeon hd 4850	amd	0	32	39	2	70	1
+amd mobility radeon hd 4870	amd	0	41	52	2	95	1
+amd mobility radeon hd 5000	amd	0	34	24	2	100	0
+amd mobility radeon hd 5145	amd	0	50	65	2	55	1
+amd mobility radeon hd 5400	amd	0	24	14	1	100	0
+amd mobility radeon hd 5430	amd	0	60	10	3	100	0
+amd mobility radeon hd 5450	amd	0	12	12	0	85	1
+amd mobility radeon hd 545v	amd	0	20	23	1	85	1
+amd mobility radeon hd 5470	amd	0	22	14	1	100	0
+amd mobility radeon hd 54x0	amd	0	60	81	3	65	1
+amd mobility radeon hd 5570	amd	0	27	36	1	100	0
+amd mobility radeon hd 5650	amd	0	23	26	1	95	1
+amd mobility radeon hd 5730	amd	0	12	12	0	75	1
+amd mobility radeon hd 5730 6570 m	amd	0	58	44	2	100	0
+amd mobility radeon hd 5750	amd	0	27	32	1	65	1
+amd mobility radeon hd 5800	amd	0	35	43	2	85	1
+amd mobility radeon hd 5850	amd	0	45	46	2	100	0
+amd mobility radeon hd 5870	amd	0	20	69	1	100	0
+amd mobility radeon hd 6520g	amd	0	25	29	1	70	1
+amd mobility radeon hd 6750	amd	0	35	43	2	80	1
+amd mobility radeon x1300	amd	0	8	8	0	100	1
+amd mobility radeon x1350	amd	0	10	10	0	85	1
+amd mobility radeon x1400	amd	0	8	8	0	100	1
+amd mobility radeon x1600	amd	0	13	14	0	70	1
+amd mobility radeon x1800	amd	0	15	16	1	55	1
+amd mobility radeon x1900	amd	0	17	19	1	90	1
+amd mobility radeon x2300 hd	amd	0	14	15	1	50	1
+amd msi baffin rx 650	amd	0	230	221	3	100	0
+amd msi radeon rx 580	amd	0	136	251	3	100	0
+amd msi radeon rx 6600 xt gaming x	amd	0	144	318	3	100	0
+amd msi rx 560	amd	0	201	221	3	100	0
+amd msi rx 560 4g	amd	0	60	222	3	100	0
+amd msi rx 650	amd	0	60	222	3	100	0
+amd mullins	amd	0	29	17	1	100	0
+amd mxgpu	amd	0	55	24	2	100	0
+amd name of	amd	0	328	593	3	100	1
+amd navi 10 5700 xt	amd	0	60	947	3	100	0
+amd navi 23 radeon rx 6900 xt	amd	0	75	105	3	100	1
+amd navi10	amd	0	60	472	3	100	0
+amd navi14	amd	0	60	342	3	100	0
+amd navi21 radeon rx 6900 xt	amd	0	287	508	3	100	1
+amd nee device	amd	0	145	143	3	100	0
+amd oland	amd	0	39	48	2	100	0
+amd oland gl	amd	0	23	26	1	90	1
+amd opal xt gl	amd	0	60	50	3	100	0
+amd park	amd	0	11	10	0	100	0
+amd phoenix	amd	1	320	381	3	100	1
+amd picasso	amd	0	48	53	2	100	0
+amd pitcairn	amd	0	55	139	2	100	0
+amd pitcairn pro radeon hd 7850	amd	0	60	228	3	100	0
+amd polaris11	amd	0	60	187	3	100	0
+amd powercolor radeon r9 280	amd	0	60	330	3	100	0
+amd powered by qiongb a9999999999	amd	0	47	158	2	100	0
+amd put your model name here	amd	0	417	787	3	100	1
+amd r9 270x devil	amd	0	90	183	3	100	0
+amd r9 280x dual x	amd	0	90	288	3	100	0
+amd r9 380	amd	0	119	341	3	100	0
+amd r9 xxx	amd	0	60	222	3	100	0
+amd radeo rx 6650 ti	amd	0	60	1170	3	100	0
+amd radeon 3000	amd	0	9	9	0	100	1
+amd radeon 3100	amd	0	10	10	0	85	1
+amd radeon 5	amd	0	90	131	3	100	1
+amd radeon 500	amd	0	58	70	2	100	0
+amd radeon 520	amd	0	40	45	2	100	0
+amd radeon 530	amd	0	46	62	2	100	0
+amd radeon 530x	amd	0	55	64	2	100	0
+amd radeon 535	amd	0	37	50	2	100	0
+amd radeon 535dx	amd	0	32	34	2	100	0
+amd radeon 540	amd	0	58	91	2	100	0
+amd radeon 540 540x 550 550x rx 540x 550 550x	amd	0	88	126	3	100	0
+amd radeon 540x	amd	0	59	95	2	100	0
+amd radeon 550	amd	0	60	150	3	100	0
+amd radeon 550x	amd	0	60	85	3	100	0
+amd radeon 5700 xt	amd	0	238	408	3	100	1
+amd radeon 610	amd	0	31	44	2	100	0
+amd radeon 610 m	amd	0	75	109	3	100	0
+amd radeon 620	amd	0	28	53	1	100	0
+amd radeon 625	amd	0	53	47	2	100	0
+amd radeon 630	amd	0	60	96	3	100	0
+amd radeon 660 m	amd	0	94	137	3	100	1
+amd radeon 6600	amd	0	73	102	3	90	1
+amd radeon 6600 m and 6700 m	amd	0	60	30	3	100	0
+amd radeon 6600 xt	amd	0	222	375	3	100	1
+amd radeon 6650 m	amd	0	27	32	1	70	1
+amd radeon 6650 xt	amd	0	75	1081	3	100	0
+amd radeon 6700	amd	0	232	395	3	100	1
+amd radeon 6750 m	amd	0	27	31	1	60	1
+amd radeon 680 m	amd	0	143	275	3	100	0
+amd radeon 6800	amd	0	100	1122	3	100	0
+amd radeon 6900 xt	amd	0	206	343	3	100	1
+amd radeon 6950 xt	amd	0	288	509	3	100	1
+amd radeon 7	amd	0	106	158	3	100	1
+amd radeon 740 m	amd	0	34	118	2	100	0
+amd radeon 7500 m 7600 m	amd	0	37	22	2	100	0
+amd radeon 760 m	amd	0	199	256	3	100	0
+amd radeon 780 m	amd	0	196	265	3	100	0
+amd radeon 780 m )	amd	0	24	28	1	95	1
+amd radeon 7950 x2	amd	0	130	264	3	100	0
+amd radeon 8040s	amd	0	154	244	3	100	1
+amd radeon 8050s	amd	0	703	714	3	100	0
+amd radeon 8060s	amd	0	199	1061	3	100	0
+amd radeon 8065s	amd	0	196	325	3	100	1
+amd radeon 820 m	amd	0	62	85	3	75	1
+amd radeon 840 m	amd	0	206	223	3	100	0
+amd radeon 860 m	amd	0	59	239	2	100	0
+amd radeon 880 m	amd	0	101	150	3	100	1
+amd radeon 890 m	amd	0	133	355	3	100	0
+amd radeon ai pro r9700	amd	0	356	654	3	100	1
+amd radeon asus hd 7970 dc2t 3gd5	amd	0	140	218	3	100	1
+amd radeon asus r9 270x	amd	0	188	309	3	100	1
+amd radeon barts pro prototype	amd	0	43	55	2	95	1
+amd radeon barts unknown prototype	amd	0	25	29	1	85	1
+amd radeon barts xt prototype	amd	0	27	31	1	70	1
+amd radeon broadway xt prototype	amd	0	24	28	1	90	1
+amd radeon caicos pro prototype	amd	0	12	13	0	80	1
+amd radeon cedar pro prototype	amd	0	10	10	0	90	1
+amd radeon cedar unknown prototype	amd	0	11	11	0	95	1
+amd radeon cypress pro prototype	amd	0	29	35	2	55	1
+amd radeon d700	amd	0	120	337	3	100	0
+amd radeon dual	amd	0	27	32	1	70	1
+amd radeon e	amd	0	23	26	1	95	1
+amd radeon e4690	amd	0	32	39	2	60	1
+amd radeon e6460	amd	0	13	12	0	100	0
+amd radeon e6465	amd	0	36	45	2	85	1
+amd radeon e6760	amd	0	31	32	2	100	0
+amd radeon e8860	amd	0	27	42	1	100	0
+amd radeon e8870	amd	0	81	82	3	100	0
+amd radeon e8870mxm	amd	0	60	90	3	100	0
+amd radeon e8870pcie	amd	0	71	99	3	90	1
+amd radeon e8950	amd	0	128	197	3	100	1
+amd radeon e9260	amd	0	60	159	3	100	0
+amd radeon e9550	amd	0	60	306	3	100	0
+amd radeon embedded e9560	amd	0	60	467	3	100	0
+amd radeon fury	amd	0	60	450	3	100	0
+amd radeon fury x	amd	0	144	434	3	100	0
+amd radeon gfx1013	amd	0	239	410	3	100	1
+amd radeon gfx1036	amd	0	74	104	3	90	1
+amd radeon gfx1100	amd	0	307	550	3	100	1
+amd radeon gfx1101	amd	0	283	500	3	100	1
+amd radeon gfx1102	amd	0	252	435	3	100	1
+amd radeon gfx1103 r1	amd	0	149	235	3	100	1
+amd radeon gfx1150	amd	0	149	236	3	100	1
+amd radeon gfx1151	amd	0	143	225	3	100	1
+amd radeon gfx1152	amd	0	111	166	3	100	1
+amd radeon gfx1200	amd	0	224	380	3	100	1
+amd radeon gfx1201	amd	0	261	454	3	100	1
+amd radeon gigabyte r9 280x	amd	0	79	113	3	95	1
+amd radeon hd 2350	amd	0	8	8	0	95	1
+amd radeon hd 2400	amd	0	13	13	0	70	1
+amd radeon hd 2400 pro	amd	0	10	10	0	90	1
+amd radeon hd 2400 xt	amd	0	12	13	0	70	1
+amd radeon hd 2600	amd	0	19	21	1	90	1
+amd radeon hd 2600 pro	amd	0	15	16	1	50	1
+amd radeon hd 2600 xt	amd	0	60	173	3	100	0
+amd radeon hd 2900 gt	amd	0	55	73	3	55	1
+amd radeon hd 3200	amd	0	10	10	0	85	1
+amd radeon hd 3300	amd	0	14	15	0	60	1
+amd radeon hd 3400	amd	0	12	12	0	90	1
+amd radeon hd 3450	amd	0	11	11	0	95	1
+amd radeon hd 3450 dell optiplex	amd	0	13	13	0	60	1
+amd radeon hd 3470	amd	0	14	14	0	55	1
+amd radeon hd 3600	amd	0	19	21	1	95	1
+amd radeon hd 3650	amd	0	17	18	1	60	1
+amd radeon hd 3800	amd	0	53	71	2	75	1
+amd radeon hd 3850	amd	0	30	37	2	50	1
+amd radeon hd 3850 agp	amd	0	24	28	1	75	1
+amd radeon hd 3870	amd	0	28	33	1	80	1
+amd radeon hd 3870 x2	amd	0	56	75	2	65	1
+amd radeon hd 4200	amd	0	13	14	0	70	1
+amd radeon hd 4250	amd	0	12	12	0	95	1
+amd radeon hd 4290	amd	0	12	13	0	75	1
+amd radeon hd 4300 4500	amd	0	13	13	0	80	1
+amd radeon hd 4350	amd	0	12	12	0	85	1
+amd radeon hd 4550	amd	0	14	15	0	55	1
+amd radeon hd 4600	amd	0	23	27	1	90	1
+amd radeon hd 4650	amd	0	20	22	1	100	1
+amd radeon hd 4670	amd	0	26	30	1	65	1
+amd radeon hd 4700	amd	0	40	51	2	85	1
+amd radeon hd 4730	amd	0	56	75	2	55	1
+amd radeon hd 4770	amd	0	71	99	3	75	1
+amd radeon hd 4800	amd	0	45	57	2	80	1
+amd radeon hd 4830	amd	0	35	42	2	85	1
+amd radeon hd 4850	amd	0	36	44	2	75	1
+amd radeon hd 4860	amd	0	58	78	3	50	1
+amd radeon hd 4870	amd	0	41	52	2	90	1
+amd radeon hd 4870 x2	amd	0	52	69	2	75	1
+amd radeon hd 4890	amd	0	40	50	2	85	1
+amd radeon hd 5000	amd	0	58	78	2	100	0
+amd radeon hd 5000 6000 7350 8350	amd	0	8	3	0	100	0
+amd radeon hd 5400	amd	0	11	12	0	100	0
+amd radeon hd 5450	amd	0	12	13	0	100	0
+amd radeon hd 5470	amd	0	15	12	1	100	0
+amd radeon hd 5500	amd	0	23	28	1	100	0
+amd radeon hd 5570	amd	0	28	36	1	100	0
+amd radeon hd 5600 5700	amd	0	56	61	2	100	0
+amd radeon hd 5650	amd	0	33	29	2	100	0
+amd radeon hd 5670	amd	0	49	52	2	100	0
+amd radeon hd 5700	amd	0	44	49	2	100	0
+amd radeon hd 5700 xt	amd	0	178	290	3	100	1
+amd radeon hd 5700x	amd	0	139	216	3	100	1
+amd radeon hd 5730	amd	0	40	40	2	100	0
+amd radeon hd 5750	amd	0	58	63	2	100	0
+amd radeon hd 5770	amd	0	56	87	2	100	0
+amd radeon hd 5800	amd	0	60	109	3	100	0
+amd radeon hd 5830	amd	0	48	62	2	85	1
+amd radeon hd 5850	amd	0	60	121	3	100	0
+amd radeon hd 5870	amd	0	60	133	3	100	0
+amd radeon hd 5870 m	amd	0	31	57	2	100	0
+amd radeon hd 5900	amd	0	66	91	3	80	1
+amd radeon hd 5970	amd	0	59	132	2	100	0
+amd radeon hd 6230	amd	0	12	8	0	100	0
+amd radeon hd 6250	amd	0	9	5	0	100	0
+amd radeon hd 6290	amd	0	10	6	0	100	0
+amd radeon hd 6300	amd	0	10	10	0	100	1
+amd radeon hd 6300 m	amd	0	21	8	1	100	0
+amd radeon hd 6310	amd	0	13	7	0	100	0
+amd radeon hd 6310 m	amd	0	11	11	0	100	1
+amd radeon hd 6320	amd	0	15	10	1	100	0
+amd radeon hd 6320 m	amd	0	14	15	0	60	1
+amd radeon hd 6350	amd	0	12	14	0	100	0
+amd radeon hd 6370 d	amd	0	14	17	0	100	0
+amd radeon hd 6370 m	amd	0	23	15	1	100	0
+amd radeon hd 6380g	amd	0	19	8	1	100	0
+amd radeon hd 6400	amd	0	13	15	0	100	0
+amd radeon hd 6400 m	amd	0	28	8	1	100	0
+amd radeon hd 6400 m 7400 m	amd	0	28	21	1	100	0
+amd radeon hd 6410 d	amd	0	14	16	0	100	0
+amd radeon hd 6450	amd	0	15	16	1	100	0
+amd radeon hd 6450 7450 8450 r5 230	amd	0	14	14	0	100	0
+amd radeon hd 6470 m	amd	0	23	20	1	100	0
+amd radeon hd 6470 m 7400 m	amd	0	43	29	2	100	0
+amd radeon hd 6480g	amd	0	16	14	1	100	0
+amd radeon hd 6490 m	amd	0	23	16	1	100	0
+amd radeon hd 6500	amd	0	26	37	1	100	0
+amd radeon hd 6500 m 5600 5700	amd	0	27	29	1	100	0
+amd radeon hd 6510	amd	0	36	114	2	100	0
+amd radeon hd 6520g	amd	0	22	17	1	100	0
+amd radeon hd 6520g2 hd 7670 m	amd	0	24	27	1	95	1
+amd radeon hd 6530 d	amd	0	17	22	1	100	0
+amd radeon hd 6540	amd	0	13	14	0	100	0
+amd radeon hd 6550 d	amd	0	30	35	2	100	0
+amd radeon hd 6570	amd	0	32	38	2	100	0
+amd radeon hd 6570 m	amd	0	61	82	3	60	1
+amd radeon hd 6600a	amd	0	42	53	2	95	1
+amd radeon hd 6620g	amd	0	41	25	2	100	0
+amd radeon hd 6630 m	amd	0	10	34	0	100	0
+amd radeon hd 6630 m 6650 m 6750 m 7670 m 7690 m	amd	0	26	28	1	100	0
+amd radeon hd 6650 m	amd	0	34	38	2	100	0
+amd radeon hd 6650a	amd	0	27	32	1	65	1
+amd radeon hd 6670	amd	0	49	55	2	100	0
+amd radeon hd 6670 7670	amd	0	49	63	2	55	1
+amd radeon hd 6700	amd	0	67	88	3	100	0
+amd radeon hd 6700 green	amd	0	89	65	3	100	0
+amd radeon hd 6700 m	amd	0	44	56	2	80	1
+amd radeon hd 6700 m 7700 m 7900 m	amd	0	59	54	2	100	0
+amd radeon hd 6730 m 6770 m	amd	0	44	53	2	100	0
+amd radeon hd 6730 m 6770 m 7690 m xt	amd	0	48	55	2	100	0
+amd radeon hd 6750	amd	0	54	67	2	100	0
+amd radeon hd 6750 m	amd	0	44	46	2	100	0
+amd radeon hd 6770	amd	0	57	84	2	100	0
+amd radeon hd 6770 m	amd	0	56	52	2	100	0
+amd radeon hd 6790	amd	0	61	103	3	100	0
+amd radeon hd 6800	amd	0	60	276	3	100	0
+amd radeon hd 6800 m	amd	0	39	39	2	100	0
+amd radeon hd 6850	amd	0	73	122	3	100	0
+amd radeon hd 6850 m	amd	0	31	38	2	55	1
+amd radeon hd 6850 x2	amd	0	60	82	2	55	1
+amd radeon hd 6870	amd	0	60	133	3	100	0
+amd radeon hd 6900	amd	0	60	144	3	100	0
+amd radeon hd 6900 m	amd	0	72	101	3	100	0
+amd radeon hd 6900 xt	amd	0	256	444	3	100	1
+amd radeon hd 6950	amd	0	60	153	3	100	0
+amd radeon hd 6970	amd	0	68	99	3	100	0
+amd radeon hd 6970 m	amd	0	53	105	2	100	0
+amd radeon hd 6990	amd	0	83	149	3	100	0
+amd radeon hd 6990 m	amd	0	45	57	2	95	1
+amd radeon hd 7000	amd	0	21	21	1	100	0
+amd radeon hd 7290	amd	0	10	6	0	100	0
+amd radeon hd 7300	amd	0	13	13	0	80	1
+amd radeon hd 7310	amd	0	12	6	0	100	0
+amd radeon hd 7310 m	amd	0	8	8	0	100	1
+amd radeon hd 7340	amd	0	10	10	0	100	0
+amd radeon hd 7340 m	amd	0	15	11	1	100	0
+amd radeon hd 7340g	amd	0	15	10	1	100	0
+amd radeon hd 7350	amd	0	20	24	1	100	0
+amd radeon hd 7400	amd	0	15	17	1	100	0
+amd radeon hd 7400 m	amd	0	27	18	1	100	0
+amd radeon hd 7400g	amd	0	31	21	2	100	0
+amd radeon hd 7420g	amd	0	14	16	0	100	0
+amd radeon hd 7450	amd	0	15	15	1	100	0
+amd radeon hd 7450 m	amd	0	30	18	2	100	0
+amd radeon hd 7450a	amd	0	15	18	1	100	0
+amd radeon hd 7470	amd	0	18	20	1	100	0
+amd radeon hd 7470 m	amd	0	22	15	1	100	0
+amd radeon hd 7480 d	amd	0	19	21	1	100	0
+amd radeon hd 7500	amd	0	44	56	2	90	1
+amd radeon hd 7500 7600	amd	0	23	32	1	100	0
+amd radeon hd 7500 m 7600 m	amd	0	25	35	1	100	0
+amd radeon hd 7500g	amd	0	25	15	1	100	0
+amd radeon hd 7500g + hd 7550 m dual	amd	0	20	23	1	95	1
+amd radeon hd 7520g	amd	0	26	23	1	100	0
+amd radeon hd 7520g + 7600 m dual	amd	0	31	37	2	50	1
+amd radeon hd 7520g + 7670 m dual	amd	0	20	23	1	100	1
+amd radeon hd 7520g + hd 7400 m dual	amd	0	34	21	2	100	0
+amd radeon hd 7520g + hd 7600 m dual	amd	0	41	29	2	100	0
+amd radeon hd 7520g + hd 7670 m dual	amd	0	21	24	1	90	1
+amd radeon hd 7520g+7600 m	amd	0	61	83	3	70	1
+amd radeon hd 7540 d	amd	0	19	27	1	100	0
+amd radeon hd 7540 d + hd 6670 dual	amd	0	35	36	2	100	0
+amd radeon hd 7540 d + hd 7570 dual	amd	0	62	84	3	60	1
+amd radeon hd 7550 m	amd	0	16	17	1	70	1
+amd radeon hd 7550 m 7570 m 7650 m	amd	0	16	18	1	65	1
+amd radeon hd 7550 m 7650 m	amd	0	45	34	2	100	0
+amd radeon hd 7560 d	amd	0	31	34	2	100	0
+amd radeon hd 7560 d + hd 6570 dual	amd	0	44	39	2	100	0
+amd radeon hd 7560 d + hd 6670 dual	amd	0	60	42	3	100	0
+amd radeon hd 7560 d + hd 7700 dual	amd	0	44	56	2	100	1
+amd radeon hd 7560 d + r5 235 dual	amd	0	30	36	2	55	1
+amd radeon hd 7570	amd	0	43	47	2	100	0
+amd radeon hd 7570 m	amd	0	37	29	2	100	0
+amd radeon hd 7570 m hd 7670 m	amd	0	29	30	1	100	0
+amd radeon hd 7600	amd	0	45	61	2	100	0
+amd radeon hd 7600 m	amd	0	41	37	2	100	0
+amd radeon hd 7600 m 7700 m	amd	0	31	36	2	100	0
+amd radeon hd 7600a	amd	0	36	40	2	100	0
+amd radeon hd 7600g	amd	0	27	25	1	100	0
+amd radeon hd 7600g + 7500 m 7600 m dual	amd	0	19	12	1	100	0
+amd radeon hd 7600g + hd 8670 m dual	amd	0	29	33	1	100	0
+amd radeon hd 7600g + hd dual	amd	0	20	13	1	100	0
+amd radeon hd 7610 m	amd	0	42	27	2	100	0
+amd radeon hd 7620g	amd	0	19	19	1	100	0
+amd radeon hd 7620g + hd 8600 m dual	amd	0	22	25	1	100	1
+amd radeon hd 7620g + hd 8670 m dual	amd	0	24	28	1	85	1
+amd radeon hd 7640g	amd	0	42	30	2	100	0
+amd radeon hd 7640g + 7470 m dual	amd	0	32	18	2	100	0
+amd radeon hd 7640g + 7600 m dual	amd	0	15	17	1	100	1
+amd radeon hd 7640g + 7670 m dual	amd	0	15	11	1	100	0
+amd radeon hd 7640g + 8500 m dual	amd	0	34	20	2	100	0
+amd radeon hd 7640g + hd 7400 m dual	amd	0	39	31	2	100	0
+amd radeon hd 7640g + hd 7500 7600 dual	amd	0	35	33	2	100	0
+amd radeon hd 7640g + hd 7600 m dual	amd	0	22	25	1	100	1
+amd radeon hd 7640g + hd 7670 m dual	amd	0	34	31	2	100	0
+amd radeon hd 7640g + hd 8500 m dual	amd	0	35	21	2	100	0
+amd radeon hd 7640g + hd 8570 m dual	amd	0	31	19	2	100	0
+amd radeon hd 7640g + hd 8600 8700 m dual	amd	0	23	26	1	95	1
+amd radeon hd 7640g + hd 8750 m dual	amd	0	25	29	1	85	1
+amd radeon hd 7640g + r5 m200 dual	amd	0	23	26	1	85	1
+amd radeon hd 7640g n hd 7640g + hd 7670 m dual	amd	0	23	27	1	95	1
+amd radeon hd 7650 m	amd	0	44	36	2	100	0
+amd radeon hd 7650a	amd	0	21	28	1	100	0
+amd radeon hd 7660 d	amd	0	37	34	2	100	0
+amd radeon hd 7660 d + hd 6570 dual	amd	0	32	39	2	100	0
+amd radeon hd 7660 d + hd 6670 dual	amd	0	53	37	2	100	0
+amd radeon hd 7660g	amd	0	34	31	2	100	0
+amd radeon hd 7660g + 7600 m dual	amd	0	45	37	2	100	0
+amd radeon hd 7660g + 7670 m dual	amd	0	51	30	2	100	0
+amd radeon hd 7660g + 8670 m dual	amd	0	46	35	2	100	0
+amd radeon hd 7660g + hd 7600 m dual	amd	0	43	33	2	100	0
+amd radeon hd 7660g + hd 7670 m dual	amd	0	35	22	2	100	0
+amd radeon hd 7660g + hd 8600 m dual	amd	0	29	23	1	100	0
+amd radeon hd 7670	amd	0	43	57	2	100	0
+amd radeon hd 7670 m	amd	0	35	36	2	100	0
+amd radeon hd 7690 m	amd	0	24	28	1	100	1
+amd radeon hd 7690 m xt	amd	0	24	28	1	80	1
+amd radeon hd 7700	amd	0	60	95	3	100	0
+amd radeon hd 7700 m	amd	0	56	58	2	100	0
+amd radeon hd 7730	amd	0	43	55	2	90	1
+amd radeon hd 7730 m	amd	0	29	39	1	100	0
+amd radeon hd 7750	amd	0	60	106	3	100	0
+amd radeon hd 7750 8740 r7 250e	amd	0	69	44	3	100	0
+amd radeon hd 7750 m	amd	0	57	59	2	100	0
+amd radeon hd 7770	amd	0	60	127	3	100	0
+amd radeon hd 7770 8760 r7 250x	amd	0	77	73	3	100	0
+amd radeon hd 7770 ghz	amd	0	118	103	3	100	0
+amd radeon hd 7790	amd	0	60	93	3	100	0
+amd radeon hd 7790 8770 r7 360 r9 260 360	amd	0	130	99	3	100	0
+amd radeon hd 7800	amd	0	60	121	3	100	0
+amd radeon hd 7800 m	amd	0	55	83	2	100	0
+amd radeon hd 7850	amd	0	60	232	3	100	0
+amd radeon hd 7850 m 8850 m	amd	0	70	96	3	70	1
+amd radeon hd 7850 r7 265 r9 270 1024sp	amd	0	81	81	3	100	0
+amd radeon hd 7870	amd	0	60	238	3	100	0
+amd radeon hd 7870 ghz	amd	0	60	260	3	100	0
+amd radeon hd 7870 m	amd	0	41	92	2	100	0
+amd radeon hd 7870 xt	amd	0	58	221	2	100	0
+amd radeon hd 7900	amd	0	60	322	3	100	0
+amd radeon hd 7950	amd	0	60	245	3	100	0
+amd radeon hd 7950 8950 oem r9 280	amd	0	90	226	3	100	0
+amd radeon hd 7950 8950 r9 280	amd	0	45	220	2	100	0
+amd radeon hd 7970	amd	0	60	339	3	100	0
+amd radeon hd 7970 8970 r9 280x	amd	0	161	198	3	100	0
+amd radeon hd 7970 m	amd	0	60	224	3	100	0
+amd radeon hd 7970 modded	amd	0	168	272	3	100	1
+amd radeon hd 7970 x	amd	0	137	213	3	100	1
+amd radeon hd 7970x 8970 r9 280x	amd	0	90	279	3	100	0
+amd radeon hd 7990	amd	0	60	200	3	100	0
+amd radeon hd 7xxx	amd	0	90	202	3	100	0
+amd radeon hd 8180	amd	0	14	8	0	100	0
+amd radeon hd 8200 r3	amd	0	13	12	0	100	0
+amd radeon hd 8210	amd	0	18	12	1	100	0
+amd radeon hd 8210e	amd	0	14	15	0	55	1
+amd radeon hd 8240	amd	0	15	13	1	100	0
+amd radeon hd 8240 r3	amd	0	12	10	0	100	0
+amd radeon hd 8250	amd	0	10	11	0	100	0
+amd radeon hd 8280	amd	0	60	173	3	100	0
+amd radeon hd 8280 r3	amd	0	22	20	1	100	0
+amd radeon hd 8280e	amd	0	6	12	0	100	0
+amd radeon hd 8310e	amd	0	11	11	0	95	1
+amd radeon hd 8330	amd	0	19	13	1	100	0
+amd radeon hd 8330e	amd	0	25	29	1	80	1
+amd radeon hd 8350	amd	0	57	64	2	100	0
+amd radeon hd 8350g	amd	0	18	12	1	100	0
+amd radeon hd 8370 d	amd	0	22	20	1	100	0
+amd radeon hd 8400	amd	0	14	15	0	100	0
+amd radeon hd 8400 r3	amd	0	14	13	0	100	0
+amd radeon hd 8400e	amd	0	16	15	1	100	0
+amd radeon hd 8410g	amd	0	32	26	2	100	0
+amd radeon hd 8450g	amd	0	27	18	1	100	0
+amd radeon hd 8450g + hd 8600 m dual	amd	0	17	19	1	75	1
+amd radeon hd 8450g + hd 8750 m dual	amd	0	21	12	1	100	0
+amd radeon hd 8470	amd	0	8	21	0	100	0
+amd radeon hd 8470 + 7660 d dual	amd	0	60	201	3	100	0
+amd radeon hd 8470 d	amd	0	23	28	1	100	0
+amd radeon hd 8470 d + hd 6450 dual	amd	0	37	33	2	100	0
+amd radeon hd 8470 d + hd 6570 dual	amd	0	50	66	2	75	1
+amd radeon hd 8490	amd	0	22	22	1	100	0
+amd radeon hd 8500	amd	0	42	49	2	100	0
+amd radeon hd 8500 m	amd	0	21	25	1	100	0
+amd radeon hd 8500 m 8700 m	amd	0	33	40	2	100	0
+amd radeon hd 8510g	amd	0	17	17	1	100	0
+amd radeon hd 8530 m	amd	0	40	27	2	100	0
+amd radeon hd 8550	amd	0	25	40	1	100	0
+amd radeon hd 8550 d	amd	0	22	25	1	85	1
+amd radeon hd 8550g	amd	0	33	25	2	100	0
+amd radeon hd 8550g + 8500 m dual	amd	0	42	29	2	100	0
+amd radeon hd 8550g + 8600 8700 m dual	amd	0	27	35	1	100	0
+amd radeon hd 8550g + 8600 m dual	amd	0	24	28	1	85	1
+amd radeon hd 8550g + 8670 m dual	amd	0	63	85	3	65	1
+amd radeon hd 8550g + 8750 m dual	amd	0	24	28	1	85	1
+amd radeon hd 8550g + hd 8570 m dual	amd	0	32	32	2	100	0
+amd radeon hd 8550g + hd 8600 8700 m dual	amd	0	36	33	2	100	0
+amd radeon hd 8550g + hd 8600 m dual	amd	0	24	28	1	85	1
+amd radeon hd 8550g + hd 8670 m dual	amd	0	23	26	1	85	1
+amd radeon hd 8550g + hd 8750 m dual	amd	0	35	24	2	100	0
+amd radeon hd 8550g + r5 m200 dual	amd	0	25	29	1	85	1
+amd radeon hd 8550g + r5 m230 dual	amd	0	32	23	2	100	0
+amd radeon hd 8570	amd	0	43	59	2	100	0
+amd radeon hd 8570 d	amd	0	35	34	2	100	0
+amd radeon hd 8570 d + hd 6570 dual	amd	0	25	29	1	80	1
+amd radeon hd 8570 d + r7 200 dual	amd	0	31	37	2	60	1
+amd radeon hd 8570 d + r7 240 dual	amd	0	44	45	2	100	0
+amd radeon hd 8570 m	amd	0	30	20	2	100	0
+amd radeon hd 8570 r5 430 r7 240 340 radeon 520	amd	0	25	26	1	100	0
+amd radeon hd 8570 r7 240 340 radeon 520	amd	0	39	49	2	90	1
+amd radeon hd 8600 8700 m	amd	0	40	51	2	100	0
+amd radeon hd 8600 m	amd	0	13	19	0	100	0
+amd radeon hd 8610g	amd	0	16	16	1	100	0
+amd radeon hd 8610g + 8600 m dual	amd	0	37	16	2	100	0
+amd radeon hd 8610g + hd 8500 m dual	amd	0	27	31	1	60	1
+amd radeon hd 8610g + hd 8600 m dual	amd	0	41	28	2	100	0
+amd radeon hd 8610g + hd 8670 m dual	amd	0	41	28	2	100	0
+amd radeon hd 8650 d	amd	0	25	29	1	70	1
+amd radeon hd 8650g	amd	0	37	27	2	100	0
+amd radeon hd 8650g + 7600 m dual	amd	0	33	41	2	85	1
+amd radeon hd 8650g + 8500 m dual	amd	0	35	34	2	100	0
+amd radeon hd 8650g + 8570 m dual	amd	0	23	27	1	85	1
+amd radeon hd 8650g + 8600 8700 m dual	amd	0	37	33	2	100	0
+amd radeon hd 8650g + 8600 m dual	amd	0	21	16	1	100	0
+amd radeon hd 8650g + 8670 m dual	amd	0	66	35	3	100	0
+amd radeon hd 8650g + 8750 m dual	amd	0	31	37	2	100	0
+amd radeon hd 8650g + hd 7600 m dual	amd	0	36	37	2	100	0
+amd radeon hd 8650g + hd 8500 m dual	amd	0	24	16	1	100	0
+amd radeon hd 8650g + hd 8570 m dual	amd	0	36	36	2	100	0
+amd radeon hd 8650g + hd 8600 8700 m dual	amd	0	26	30	1	80	1
+amd radeon hd 8650g + hd 8600 m dual	amd	0	26	27	1	100	0
+amd radeon hd 8650g + hd 8670 m dual	amd	0	22	25	1	100	1
+amd radeon hd 8650g + hd 8750 m dual	amd	0	45	35	2	100	0
+amd radeon hd 8650g + r5 m200 dual	amd	0	35	16	2	100	0
+amd radeon hd 8670 (r7 250	amd	0	24	28	1	80	1
+amd radeon hd 8670 d	amd	0	28	37	1	100	0
+amd radeon hd 8670 d + 7700 dual	amd	0	58	97	2	100	0
+amd radeon hd 8670 d + hd 6670 dual	amd	0	33	46	2	100	0
+amd radeon hd 8670 d + r5 200 dual	amd	0	14	18	0	100	0
+amd radeon hd 8670 d + r5 235 dual	amd	0	19	21	1	100	1
+amd radeon hd 8670 d + r7 200 dual	amd	0	37	58	2	100	0
+amd radeon hd 8670 m	amd	0	32	23	2	100	0
+amd radeon hd 8670 r5 340x r7 250 350 350x	amd	0	41	52	2	95	1
+amd radeon hd 8670 r7 250 350	amd	0	1	50	0	100	0
+amd radeon hd 8670a 8670 m 8690 m	amd	0	37	29	2	100	0
+amd radeon hd 8670a 8670 m 8750 m	amd	0	43	41	2	100	0
+amd radeon hd 8690 m	amd	0	34	37	2	100	0
+amd radeon hd 8690a	amd	0	30	38	2	100	0
+amd radeon hd 8700 m	amd	0	60	51	3	100	0
+amd radeon hd 8730	amd	0	42	36	2	100	0
+amd radeon hd 8730 m	amd	0	42	37	2	100	0
+amd radeon hd 8750 m	amd	0	43	38	2	100	0
+amd radeon hd 8760	amd	0	80	113	3	100	1
+amd radeon hd 8770	amd	0	111	112	3	100	0
+amd radeon hd 8790 m	amd	0	43	55	2	100	0
+amd radeon hd 8800	amd	0	137	247	3	100	0
+amd radeon hd 8800 m	amd	0	28	51	1	100	0
+amd radeon hd 8830 m	amd	0	82	83	3	100	0
+amd radeon hd 8850 m	amd	0	46	60	2	100	0
+amd radeon hd 8870	amd	0	91	132	3	100	1
+amd radeon hd 8870 m	amd	0	60	90	3	100	0
+amd radeon hd 8950	amd	0	60	201	3	100	0
+amd radeon hd 8970	amd	0	58	126	2	100	0
+amd radeon hd 8970 m	amd	0	58	103	2	100	0
+amd radeon hd 8990	amd	0	157	251	3	100	1
+amd radeon hd 8xxx	amd	0	75	303	3	100	0
+amd radeon hd amethyst xt prototype	amd	0	108	162	3	100	1
+amd radeon hd baffin mobile gl pro prototype	amd	0	76	107	3	95	1
+amd radeon hd baffin prototype	amd	0	91	132	3	100	1
+amd radeon hd baffin unknown prototype	amd	0	90	130	3	100	1
+amd radeon hd bonaire pro prototype	amd	0	85	122	3	100	1
+amd radeon hd bonaire unknown prototype	amd	0	81	115	3	90	1
+amd radeon hd bonaire xt prototype	amd	0	78	110	3	100	1
+amd radeon hd chelsea pro prototype	amd	0	71	98	3	90	1
+amd radeon hd chelsea xt prototype	amd	0	74	104	3	85	1
+amd radeon hd ellesmere gl pro prototype	amd	0	87	125	3	95	1
+amd radeon hd ellesmere gl xt prototype	amd	0	136	212	3	100	1
+amd radeon hd ellesmere prototype	amd	0	113	170	3	100	1
+amd radeon hd ellesmere unknown prototype	amd	0	93	135	3	100	1
+amd radeon hd emerald xt prototype	amd	0	86	124	3	100	1
+amd radeon hd fiji xt prototype	amd	0	151	239	3	100	1
+amd radeon hd gfx10 unknown prototype	amd	0	269	469	3	100	1
+amd radeon hd hawaii pro prototype	amd	0	135	210	3	100	1
+amd radeon hd hawaii unknown prototype	amd	0	130	201	3	100	1
+amd radeon hd hawaii xt prototype	amd	0	181	295	3	100	1
+amd radeon hd hhhhm	amd	0	52	69	2	80	1
+amd radeon hd modded 6800	amd	0	78	110	3	95	1
+amd radeon hd pitcairn pro prototype	amd	0	114	172	3	100	1
+amd radeon hd pitcairn unknown prototype	amd	0	98	144	3	100	1
+amd radeon hd pitcairn xt prototype	amd	0	115	174	3	100	1
+amd radeon hd r5 230	amd	0	17	19	1	90	1
+amd radeon hd radeon pro duo	amd	0	178	289	3	100	1
+amd radeon hd rx 6600 xt	amd	0	220	371	3	100	1
+amd radeon hd rx 6650 xt	amd	0	220	372	3	100	1
+amd radeon hd saturn xt prototype	amd	0	84	120	3	100	1
+amd radeon hd tahiti le prototype	amd	0	124	189	3	100	1
+amd radeon hd tahiti unknown prototype	amd	0	121	185	3	100	1
+amd radeon hd tahiti xt prototype	amd	0	152	242	3	100	1
+amd radeon hd tonga pro prototype	amd	0	119	181	3	100	1
+amd radeon hd tonga unknown prototype	amd	0	110	166	3	100	1
+amd radeon hd tonga xt prototype	amd	0	132	204	3	100	1
+amd radeon hd tttt	amd	0	68	94	3	85	1
+amd radeon hd vega10 gl xt prototype	amd	0	199	330	3	100	1
+amd radeon hd vega10 xt prototype	amd	0	162	260	3	100	1
+amd radeon hd verde pro prototype	amd	0	72	100	3	90	1
+amd radeon hd verde unknown prototype	amd	0	40	51	2	100	1
+amd radeon hd verde xt prototype	amd	0	76	107	3	90	1
+amd radeon hd vvvvm	amd	0	62	85	3	55	1
+amd radeon hd w6600x	amd	0	227	385	3	100	1
+amd radeon hd w6800x	amd	0	291	516	3	100	1
+amd radeon hd w6900x	amd	0	338	616	3	100	1
+amd radeon hd wimbledon pro prototype	amd	0	102	151	3	100	1
+amd radeon hd wimbledon xt prototype	amd	0	94	138	3	100	1
+amd radeon hybrid	amd	0	27	20	1	100	0
+amd radeon infoshock rx 460	amd	0	102	86	3	100	0
+amd radeon instinct mi25	amd	0	26	94	1	100	0
+amd radeon instinct mi25 mxgpu	amd	0	20	100	1	100	0
+amd radeon instinct mi60	amd	0	275	483	3	100	1
+amd radeon juniper le prototype	amd	0	26	31	1	75	1
+amd radeon juniper pro prototype	amd	0	21	23	1	85	1
+amd radeon juniper unknown prototype	amd	0	26	30	1	70	1
+amd radeon m535dx	amd	0	58	52	2	100	0
+amd radeon navi 21	amd	0	71	99	3	80	1
+amd radeon navi10	amd	0	60	822	3	100	0
+amd radeon navi14	amd	0	60	533	3	100	0
+amd radeon navi21	amd	0	75	1576	3	100	0
+amd radeon navi22	amd	0	256	444	3	100	1
+amd radeon navi23	amd	0	60	1137	3	100	0
+amd radeon navi24	amd	0	181	295	3	100	1
+amd radeon navi31	amd	0	327	592	3	100	1
+amd radeon navi32	amd	0	272	476	3	100	1
+amd radeon navi33	amd	0	159	254	3	100	1
+amd radeon park lp prototype	amd	0	10	10	0	90	1
+amd radeon phoenix	amd	0	84	121	3	100	1
+amd radeon phoenix2	amd	0	99	146	3	100	1
+amd radeon polaris	amd	0	60	129	3	100	0
+amd radeon polaris 10	amd	0	60	208	3	100	0
+amd radeon polaris10	amd	0	155	246	3	100	1
+amd radeon polaris12	amd	0	87	125	3	100	1
+amd radeon pro	amd	0	65	122	3	100	0
+amd radeon pro 270x	amd	0	74	295	3	100	0
+amd radeon pro 450	amd	0	60	123	3	100	0
+amd radeon pro 450 550	amd	0	39	71	2	100	0
+amd radeon pro 455	amd	0	54	133	2	100	0
+amd radeon pro 460	amd	0	49	138	2	100	0
+amd radeon pro 470 570	amd	0	49	405	2	100	0
+amd radeon pro 480 575	amd	0	74	342	3	100	0
+amd radeon pro 480x	amd	0	127	195	3	100	1
+amd radeon pro 5300	amd	0	55	543	2	100	0
+amd radeon pro 5300 m	amd	0	204	401	3	100	0
+amd radeon pro 550	amd	0	60	178	3	100	0
+amd radeon pro 5500 m	amd	0	71	420	3	100	0
+amd radeon pro 5500 xt	amd	0	49	549	2	100	0
+amd radeon pro 550x	amd	0	63	86	3	75	1
+amd radeon pro 555	amd	0	54	158	2	100	0
+amd radeon pro 555x	amd	0	49	170	2	100	0
+amd radeon pro 560	amd	0	56	187	2	100	0
+amd radeon pro 5600 m	amd	0	100	588	3	100	0
+amd radeon pro 5600 xt	amd	0	159	253	3	100	1
+amd radeon pro 560x	amd	0	58	193	2	100	0
+amd radeon pro 570	amd	0	50	292	2	100	0
+amd radeon pro 5700	amd	0	60	761	3	100	0
+amd radeon pro 5700 m xt	amd	0	162	259	3	100	1
+amd radeon pro 5700 xt	amd	0	60	785	3	100	0
+amd radeon pro 5700x	amd	0	264	459	3	100	1
+amd radeon pro 570x	amd	0	55	365	2	100	0
+amd radeon pro 575	amd	0	50	219	2	100	0
+amd radeon pro 575x	amd	0	56	401	2	100	0
+amd radeon pro 580	amd	0	53	325	2	100	0
+amd radeon pro 580x	amd	0	57	418	2	100	0
+amd radeon pro 6600 xt	amd	0	299	533	3	100	1
+amd radeon pro 6900 xt	amd	0	325	587	3	100	1
+amd radeon pro 6950 xt	amd	0	299	532	3	100	1
+amd radeon pro baffin prototype	amd	0	108	162	3	100	1
+amd radeon pro baffin unknown prototype	amd	0	83	118	3	100	1
+amd radeon pro duo	amd	0	141	157	3	100	0
+amd radeon pro ellesmere prototype	amd	0	175	284	3	100	1
+amd radeon pro gfx10 unknown prototype	amd	0	340	620	3	100	1
+amd radeon pro radeon pro duo	amd	0	164	264	3	100	1
+amd radeon pro radeon rx 5700 xt	amd	0	151	239	3	100	1
+amd radeon pro radeon rx 580	amd	0	143	224	3	100	1
+amd radeon pro radeon rx 6750 gre	amd	0	241	413	3	100	1
+amd radeon pro rx 460	amd	0	60	201	3	100	0
+amd radeon pro rx 550	amd	0	91	133	3	90	1
+amd radeon pro rx 5500 m	amd	0	164	263	3	100	1
+amd radeon pro rx 560	amd	0	60	216	3	100	0
+amd radeon pro rx 5600 xt	amd	0	192	317	3	100	1
+amd radeon pro rx 5700	amd	0	168	271	3	100	1
+amd radeon pro rx 580	amd	0	192	316	3	100	1
+amd radeon pro rx 6600	amd	0	60	533	3	100	0
+amd radeon pro rx 6600 m	amd	0	119	522	3	100	0
+amd radeon pro rx 6600 xt	amd	0	179	291	3	100	1
+amd radeon pro rx 6750 xt	amd	0	237	406	3	100	1
+amd radeon pro ssg	amd	0	125	156	3	100	0
+amd radeon pro ssg development kit	amd	0	252	436	3	100	1
+amd radeon pro v320	amd	0	273	479	3	100	1
+amd radeon pro v340	amd	0	112	120	3	100	0
+amd radeon pro v520 mxgpu	amd	0	271	279	3	100	0
+amd radeon pro v620	amd	0	390	727	3	100	1
+amd radeon pro v620 mxgpu	amd	0	272	313	3	100	0
+amd radeon pro v710	amd	0	210	351	3	100	1
+amd radeon pro v710 mxgpu	amd	0	168	270	3	100	1
+amd radeon pro v7350x2	amd	0	160	392	3	100	0
+amd radeon pro vega	amd	0	229	390	3	100	1
+amd radeon pro vega 16	amd	0	60	348	3	100	0
+amd radeon pro vega 20	amd	0	96	344	3	100	0
+amd radeon pro vega 48	amd	0	62	375	3	100	0
+amd radeon pro vega 56	amd	0	60	357	3	100	0
+amd radeon pro vega 56evt	amd	0	121	184	3	100	1
+amd radeon pro vega 64	amd	0	60	486	3	100	0
+amd radeon pro vega 64x	amd	0	206	611	3	100	0
+amd radeon pro vega ii	amd	0	50	949	2	100	0
+amd radeon pro vega ii duo	amd	0	239	421	3	100	0
+amd radeon pro vega56	amd	0	169	272	3	100	1
+amd radeon pro vii	amd	0	313	562	3	100	1
+amd radeon pro w5500	amd	0	60	507	3	100	0
+amd radeon pro w5500m	amd	0	64	324	3	100	0
+amd radeon pro w5500x	amd	0	60	545	3	100	0
+amd radeon pro w5600x	amd	0	106	158	3	100	1
+amd radeon pro w5700	amd	0	542	645	3	100	0
+amd radeon pro w5700x	amd	0	60	922	3	100	0
+amd radeon pro w5700xt	amd	0	223	377	3	100	1
+amd radeon pro w6400	amd	0	296	401	3	100	0
+amd radeon pro w6600	amd	0	272	696	3	100	0
+amd radeon pro w6600m	amd	0	164	476	3	100	0
+amd radeon pro w6600x	amd	0	60	1099	3	100	0
+amd radeon pro w6800	amd	0	60	837	3	100	0
+amd radeon pro w6800x	amd	0	60	1256	3	100	0
+amd radeon pro w6800x duo	amd	0	45	1177	2	100	0
+amd radeon pro w6900x	amd	0	60	1893	3	100	0
+amd radeon pro w7500	amd	0	221	373	3	100	1
+amd radeon pro w7600	amd	0	225	382	3	100	1
+amd radeon pro w7700	amd	0	355	651	3	100	1
+amd radeon pro w7800	amd	0	292	518	3	100	1
+amd radeon pro w7900	amd	0	322	580	3	100	1
+amd radeon pro w7900 dual slot	amd	0	470	905	3	100	1
+amd radeon pro wx	amd	0	69	91	3	100	0
+amd radeon pro wx 2100	amd	0	60	106	3	100	0
+amd radeon pro wx 3100	amd	0	63	76	3	100	0
+amd radeon pro wx 3200	amd	0	92	210	3	100	0
+amd radeon pro wx 4100	amd	0	60	176	3	100	0
+amd radeon pro wx 4130	amd	0	60	82	3	100	0
+amd radeon pro wx 4130 4150	amd	0	30	171	2	100	0
+amd radeon pro wx 4150	amd	0	58	90	2	100	0
+amd radeon pro wx 4170	amd	0	100	148	3	100	1
+amd radeon pro wx 5100	amd	0	60	129	3	100	0
+amd radeon pro wx 5100 (amd polaris10 drm 3.23.0 4.15.0 041500 lowlatency llvm 5	amd	0	74	103	3	80	1
+amd radeon pro wx 5100 (polaris10 drm 3.25.0 3.10.0 957.12.2.el7.x86 64 llvm 6.0	amd	0	53	70	2	70	1
+amd radeon pro wx 5100 (polaris10 drm 3.27.0 4.19.4 1.el7.elrepo.x86 64 llvm 6.0	amd	0	60	209	3	100	0
+amd radeon pro wx 7100	amd	0	175	308	3	100	0
+amd radeon pro wx 7100 mobile	amd	0	60	307	3	100	0
+amd radeon pro wx 7130	amd	0	132	205	3	100	1
+amd radeon pro wx 8200	amd	0	61	689	3	100	0
+amd radeon pro wx 9100	amd	0	60	248	3	100	0
+amd radeon pro wx vega m gl	amd	0	24	66	1	100	0
+amd radeon pro wx3100	amd	0	1	129	0	100	0
+amd radeon pro wx3200	amd	0	49	91	2	100	0
+amd radeon pro wx4100	amd	0	96	141	3	100	1
+amd radeon pro wx4150	amd	0	98	144	3	100	1
+amd radeon pro wx8200	amd	0	198	329	3	100	1
+amd radeon pro wx9100	amd	0	60	657	3	100	0
+amd radeon processor	amd	0	73	102	3	100	1
+amd radeon r1e	amd	0	15	16	1	100	1
+amd radeon r2	amd	0	15	13	1	100	0
+amd radeon r2 r3 r4 r5	amd	0	14	15	0	60	1
+amd radeon r2e	amd	0	45	12	2	100	0
+amd radeon r3	amd	0	12	15	0	100	0
+amd radeon r4	amd	0	16	16	1	100	0
+amd radeon r4 r5	amd	0	20	13	1	100	0
+amd radeon r4e	amd	0	6	17	0	100	0
+amd radeon r5 200	amd	0	33	41	2	85	1
+amd radeon r5 220	amd	0	10	11	0	100	0
+amd radeon r5 230	amd	0	16	14	1	100	0
+amd radeon r5 235	amd	0	17	20	1	100	0
+amd radeon r5 240	amd	0	21	30	1	100	0
+amd radeon r5 310	amd	0	17	18	1	75	1
+amd radeon r5 330	amd	0	27	32	1	65	1
+amd radeon r5 340	amd	0	47	49	2	100	0
+amd radeon r5 340x	amd	0	29	33	1	100	0
+amd radeon r5 430	amd	0	39	54	2	100	0
+amd radeon r5 430 m	amd	0	36	44	2	80	1
+amd radeon r5 435	amd	0	30	29	2	100	0
+amd radeon r5 a330	amd	0	41	53	2	95	1
+amd radeon r5 carrizo	amd	0	60	81	3	55	1
+amd radeon r5 kabini	amd	0	44	57	2	90	1
+amd radeon r5 m200	amd	0	20	26	1	100	0
+amd radeon r5 m200 hd 8500 m	amd	0	23	28	1	100	0
+amd radeon r5 m230	amd	0	39	26	2	100	0
+amd radeon r5 m240	amd	0	23	24	1	100	0
+amd radeon r5 m255	amd	0	28	33	1	100	0
+amd radeon r5 m315	amd	0	25	31	1	100	0
+amd radeon r5 m320	amd	0	18	23	1	100	0
+amd radeon r5 m330	amd	0	23	25	1	100	0
+amd radeon r5 m335	amd	0	18	27	1	100	0
+amd radeon r5 m420	amd	0	48	41	2	100	0
+amd radeon r5 m430	amd	0	28	28	1	100	0
+amd radeon r5 m435	amd	0	41	29	2	100	0
+amd radeon r5 m445	amd	0	31	33	2	100	0
+amd radeon r5 m465	amd	0	54	71	2	75	1
+amd radeon r5 r6 r7	amd	0	55	37	2	100	0
+amd radeon r5e	amd	0	15	14	1	100	0
+amd radeon r6	amd	0	21	25	1	100	0
+amd radeon r6 m255dx	amd	0	31	20	2	100	0
+amd radeon r6 m335dx	amd	0	23	26	1	90	1
+amd radeon r6 m340dx	amd	0	15	18	1	100	0
+amd radeon r6 m345dx	amd	0	33	41	2	65	1
+amd radeon r6 m435dx	amd	0	27	32	1	70	1
+amd radeon r6 r7	amd	0	41	52	2	95	1
+amd radeon r6e	amd	0	5	15	0	100	0
+amd radeon r7 + hd 7700 dual	amd	0	72	106	3	100	0
+amd radeon r7 + r5 330 dual	amd	0	41	53	2	100	1
+amd radeon r7 + r5 340 dual	amd	0	47	63	2	100	0
+amd radeon r7 + r5 435 dual	amd	0	49	64	2	85	1
+amd radeon r7 + r7 200 dual	amd	0	41	49	2	100	0
+amd radeon r7 + r7 240 dual	amd	0	50	66	2	85	1
+amd radeon r7 + r7 350 dual	amd	0	60	131	3	100	0
+amd radeon r7 200	amd	0	50	107	2	100	0
+amd radeon r7 240	amd	0	32	39	2	100	0
+amd radeon r7 240 + hd 8570 d dual	amd	0	43	42	2	100	0
+amd radeon r7 240 + hd 8670 d dual	amd	0	42	53	2	95	1
+amd radeon r7 240 340	amd	0	36	41	2	100	0
+amd radeon r7 250	amd	0	48	58	2	100	0
+amd radeon r7 250e	amd	0	59	94	2	100	0
+amd radeon r7 250x	amd	0	62	135	3	100	0
+amd radeon r7 260	amd	0	83	118	3	100	1
+amd radeon r7 260x	amd	0	58	125	2	100	0
+amd radeon r7 260x 360	amd	0	58	70	2	100	0
+amd radeon r7 300	amd	0	60	221	3	100	0
+amd radeon r7 340	amd	0	43	55	2	95	1
+amd radeon r7 350	amd	0	49	55	2	100	0
+amd radeon r7 350x	amd	0	47	60	2	100	0
+amd radeon r7 360	amd	0	60	133	3	100	0
+amd radeon r7 360 r9 360	amd	0	58	88	2	100	0
+amd radeon r7 370	amd	0	111	181	3	100	0
+amd radeon r7 370 r9 270 370	amd	0	67	115	3	100	0
+amd radeon r7 370 r9 270x 370	amd	0	60	104	3	100	0
+amd radeon r7 370 r9 270x 370x	amd	0	115	120	3	100	0
+amd radeon r7 430	amd	0	54	62	2	100	0
+amd radeon r7 450	amd	0	76	96	3	100	0
+amd radeon r7 a265	amd	0	46	60	2	90	1
+amd radeon r7 a360	amd	0	26	31	1	100	0
+amd radeon r7 a370	amd	0	40	50	2	85	1
+amd radeon r7 carrizo	amd	0	68	93	3	85	1
+amd radeon r7 crt emudriver	amd	0	38	38	2	100	0
+amd radeon r7 hd 9000	amd	0	60	100	3	100	0
+amd radeon r7 kaveri	amd	0	66	90	3	75	1
+amd radeon r7 m260	amd	0	20	26	1	100	0
+amd radeon r7 m260dx	amd	0	16	23	1	100	0
+amd radeon r7 m260x	amd	0	33	44	2	100	0
+amd radeon r7 m265	amd	0	27	35	1	100	0
+amd radeon r7 m265dx	amd	0	32	38	2	85	1
+amd radeon r7 m270	amd	0	31	37	2	100	0
+amd radeon r7 m340	amd	0	30	40	2	100	0
+amd radeon r7 m350	amd	0	36	56	2	100	0
+amd radeon r7 m360	amd	0	27	33	1	100	0
+amd radeon r7 m365x	amd	0	49	64	2	85	1
+amd radeon r7 m370	amd	0	52	69	2	100	0
+amd radeon r7 m380	amd	0	79	111	3	90	1
+amd radeon r7 m440	amd	0	28	43	1	100	0
+amd radeon r7 m445	amd	0	31	40	2	100	0
+amd radeon r7 m460	amd	0	39	55	2	100	0
+amd radeon r7 m465	amd	0	71	98	3	95	1
+amd radeon r7 m520	amd	0	17	21	1	100	0
+amd radeon r7e	amd	0	41	20	2	100	0
+amd radeon r8 m350dx	amd	0	32	25	2	100	0
+amd radeon r8 m365dx	amd	0	26	31	1	100	0
+amd radeon r8 m435dx	amd	0	22	31	1	100	0
+amd radeon r8 m445dx	amd	0	27	33	1	100	0
+amd radeon r8 m535dx	amd	0	55	41	2	100	0
+amd radeon r9 200	amd	0	60	310	3	100	0
+amd radeon r9 200 hd 7900	amd	0	78	236	3	100	0
+amd radeon r9 255	amd	0	55	66	2	100	0
+amd radeon r9 260	amd	0	60	111	3	100	0
+amd radeon r9 270	amd	0	60	263	3	100	0
+amd radeon r9 270 1024sp	amd	0	135	146	3	100	0
+amd radeon r9 270x	amd	0	76	215	3	100	0
+amd radeon r9 280	amd	0	60	256	3	100	0
+amd radeon r9 280 x	amd	0	66	91	3	85	1
+amd radeon r9 280x	amd	0	60	230	3	100	0
+amd radeon r9 285	amd	0	60	331	3	100	0
+amd radeon r9 285 380	amd	0	124	126	3	100	0
+amd radeon r9 285x	amd	0	100	148	3	100	1
+amd radeon r9 290	amd	0	83	246	3	100	0
+amd radeon r9 290 390	amd	0	64	282	3	100	0
+amd radeon r9 290x	amd	0	60	411	3	100	0
+amd radeon r9 290x 390x	amd	0	211	353	3	100	1
+amd radeon r9 300	amd	0	29	224	1	100	0
+amd radeon r9 350	amd	0	63	83	3	100	0
+amd radeon r9 360	amd	0	60	83	3	100	0
+amd radeon r9 370	amd	0	87	212	3	100	0
+amd radeon r9 370x	amd	0	60	184	3	100	0
+amd radeon r9 380	amd	0	60	183	3	100	0
+amd radeon r9 380x	amd	0	60	353	3	100	0
+amd radeon r9 380x r9 m295x	amd	0	104	155	3	100	1
+amd radeon r9 390	amd	0	60	270	3	100	0
+amd radeon r9 390x	amd	0	75	183	3	100	0
+amd radeon r9 a375	amd	0	28	44	1	100	0
+amd radeon r9 fury	amd	0	60	452	3	100	0
+amd radeon r9 fury nano	amd	0	142	340	3	100	0
+amd radeon r9 fury x	amd	0	382	643	3	100	0
+amd radeon r9 kung fury x	amd	0	263	457	3	100	1
+amd radeon r9 m200x	amd	0	64	62	3	100	0
+amd radeon r9 m265x	amd	0	37	44	2	100	0
+amd radeon r9 m270x	amd	0	58	92	2	100	0
+amd radeon r9 m275	amd	0	33	38	2	100	0
+amd radeon r9 m275x	amd	0	33	44	2	100	0
+amd radeon r9 m280x	amd	0	60	41	3	100	0
+amd radeon r9 m290	amd	0	39	229	2	100	0
+amd radeon r9 m290x	amd	0	60	196	3	100	0
+amd radeon r9 m295x	amd	0	33	143	2	100	0
+amd radeon r9 m295x mac	amd	0	40	235	2	100	0
+amd radeon r9 m295x mac r9 380x	amd	0	128	131	3	100	0
+amd radeon r9 m360	amd	0	55	101	2	100	0
+amd radeon r9 m365x	amd	0	69	96	3	85	1
+amd radeon r9 m370x	amd	0	27	70	1	100	0
+amd radeon r9 m375	amd	0	32	42	2	100	0
+amd radeon r9 m375x	amd	0	54	103	2	100	0
+amd radeon r9 m380	amd	0	67	92	3	100	0
+amd radeon r9 m385	amd	0	48	57	2	100	0
+amd radeon r9 m385x	amd	0	57	60	2	100	0
+amd radeon r9 m390	amd	0	14	240	0	100	0
+amd radeon r9 m390x	amd	0	139	138	3	100	0
+amd radeon r9 m395	amd	0	58	273	2	100	0
+amd radeon r9 m395x	amd	0	57	161	2	100	0
+amd radeon r9 m470	amd	0	55	128	2	100	0
+amd radeon r9 m470x	amd	0	60	181	3	100	0
+amd radeon r9 nano	amd	0	89	129	3	100	1
+amd radeon radeon rx 6600 xt	amd	0	219	370	3	100	1
+amd radeon raphael mendocino	amd	0	66	91	3	70	1
+amd radeon raven	amd	0	68	93	3	90	1
+amd radeon raven2	amd	0	54	72	2	55	1
+amd radeon redwood pro prototype	amd	0	15	17	1	75	1
+amd radeon redwood xt prototype	amd	0	19	21	1	95	1
+amd radeon rembrandt	amd	0	103	153	3	100	1
+amd radeon rembrandt 15 0 7 3 52 6 4 7 zen1 2 zen	amd	0	116	175	3	100	1
+amd radeon rembrandt 20 1 8 3 64 6 16 8 arch3 1	amd	0	98	144	3	100	1
+amd radeon renoir	amd	0	69	96	3	85	1
+amd radeon renoir 3 57 6 8 0 90 generic	amd	0	80	114	3	85	1
+amd radeon renoir 3 64 6 18 0 1 cachyos	amd	0	82	117	3	100	1
+amd radeon renoir d1	amd	0	51	68	2	100	0
+amd radeon rro 580x	amd	0	59	147	2	100	0
+amd radeon rro w5500x	amd	0	117	177	3	100	1
+amd radeon rro w6600x	amd	0	60	904	3	100	0
+amd radeon rx 350	amd	0	60	82	3	55	1
+amd radeon rx 460	amd	0	60	204	3	100	0
+amd radeon rx 460 (polaris11 drm 3.25.0 18.20 3.10.0 862.9.1.el7.x86 64 llv	amd	0	76	106	3	95	1
+amd radeon rx 460 560	amd	0	75	204	3	100	0
+amd radeon rx 460 560 d pro 450 455 460 555 555x 560 560x	amd	0	60	175	3	100	0
+amd radeon rx 460 560 d pro 450 455 460 560	amd	0	70	74	3	100	0
+amd radeon rx 470	amd	0	60	351	3	100	0
+amd radeon rx 470 480	amd	0	187	195	3	100	0
+amd radeon rx 470 480 570 570x 580 580x	amd	0	241	244	3	100	0
+amd radeon rx 470 480 570 570x 580 580x 590	amd	0	60	368	3	100	0
+amd radeon rx 470 480 570 580	amd	0	146	154	3	100	0
+amd radeon rx 470 480 580	amd	0	51	80	2	100	0
+amd radeon rx 470 570	amd	0	60	259	3	100	0
+amd radeon rx 475 m	amd	0	56	75	2	100	0
+amd radeon rx 480	amd	0	67	332	3	100	0
+amd radeon rx 500	amd	0	73	102	3	85	1
+amd radeon rx 5300	amd	0	151	238	3	100	1
+amd radeon rx 5300 m	amd	0	60	328	3	100	0
+amd radeon rx 540	amd	0	60	122	3	100	0
+amd radeon rx 550	amd	0	60	173	3	100	0
+amd radeon rx 550 640sp rx 560	amd	0	71	99	3	85	1
+amd radeon rx 550 640sp rx 560 560x	amd	0	86	217	3	100	0
+amd radeon rx 550 lexa	amd	0	66	91	3	80	1
+amd radeon rx 5500	amd	0	74	613	3	100	0
+amd radeon rx 5500 m	amd	0	182	548	3	100	0
+amd radeon rx 5500 m pro 5500 m	amd	0	98	265	3	100	0
+amd radeon rx 5500 xt	amd	0	60	429	3	100	0
+amd radeon rx 550x	amd	0	59	97	2	100	0
+amd radeon rx 560	amd	0	60	192	3	100	0
+amd radeon rx 560 d	amd	0	60	128	3	100	0
+amd radeon rx 560 xt	amd	0	210	403	3	100	0
+amd radeon rx 5600	amd	0	129	324	3	100	0
+amd radeon rx 5600 m	amd	0	174	248	3	100	0
+amd radeon rx 5600 oem	amd	0	179	291	3	100	1
+amd radeon rx 5600 oem 5600 xt 5700 xt	amd	0	60	730	3	100	0
+amd radeon rx 5600 xt	amd	0	60	617	3	100	0
+amd radeon rx 560x	amd	0	79	171	3	100	0
+amd radeon rx 570	amd	0	60	347	3	100	0
+amd radeon rx 5700	amd	0	60	750	3	100	0
+amd radeon rx 5700 m	amd	0	333	604	3	100	1
+amd radeon rx 5700 xt	amd	0	200	478	3	100	0
+amd radeon rx 5700 xt 50th anniversary	amd	0	144	652	3	100	0
+amd radeon rx 5700 xt pjm	amd	0	60	1060	3	100	0
+amd radeon rx 570x	amd	0	146	231	3	100	1
+amd radeon rx 580	amd	0	60	394	3	100	0
+amd radeon rx 580 2048sp	amd	0	223	438	3	100	0
+amd radeon rx 580 8 gb	amd	0	98	145	3	100	1
+amd radeon rx 580 oc	amd	0	202	336	3	100	1
+amd radeon rx 580 special	amd	0	60	313	3	100	0
+amd radeon rx 580x	amd	0	355	387	3	100	0
+amd radeon rx 590	amd	0	122	414	3	100	0
+amd radeon rx 590 8gb	amd	0	108	162	3	100	1
+amd radeon rx 590 gme	amd	0	354	539	3	100	0
+amd radeon rx 6000	amd	0	249	430	3	100	1
+amd radeon rx 6300	amd	0	114	173	3	100	1
+amd radeon rx 6300 m	amd	0	116	176	3	100	1
+amd radeon rx 640	amd	0	52	73	2	100	0
+amd radeon rx 6400	amd	0	254	507	3	100	0
+amd radeon rx 6500	amd	0	164	263	3	100	1
+amd radeon rx 6500 m	amd	0	203	521	3	100	0
+amd radeon rx 6500 xt	amd	0	221	593	3	100	0
+amd radeon rx 6550 m	amd	0	212	357	3	100	1
+amd radeon rx 6570 gre	amd	0	292	517	3	100	1
+amd radeon rx 6600	amd	0	60	898	3	100	0
+amd radeon rx 6600 8gb	amd	0	54	72	2	65	1
+amd radeon rx 6600 le	amd	0	236	404	3	100	1
+amd radeon rx 6600 m	amd	0	139	840	3	100	0
+amd radeon rx 6600 xt	amd	0	60	1043	3	100	0
+amd radeon rx 6600 xt 6600 m	amd	0	60	878	3	100	0
+amd radeon rx 6600s	amd	0	814	1019	3	100	0
+amd radeon rx 6650 m	amd	0	465	702	3	100	0
+amd radeon rx 6650 m xt	amd	0	190	313	3	100	1
+amd radeon rx 6650 xt	amd	0	466	1124	3	100	0
+amd radeon rx 6650x	amd	0	60	1139	3	100	0
+amd radeon rx 670	amd	0	105	156	3	100	1
+amd radeon rx 6700	amd	0	601	1272	3	100	0
+amd radeon rx 6700 m	amd	0	282	741	3	100	0
+amd radeon rx 6700 xt	amd	0	120	1115	3	100	0
+amd radeon rx 6700 xt 6800 m	amd	0	144	476	3	100	0
+amd radeon rx 6700s	amd	0	329	898	3	100	0
+amd radeon rx 6750 gre	amd	0	285	503	3	100	1
+amd radeon rx 6750 gre 10gb	amd	0	210	352	3	100	1
+amd radeon rx 6750 gre 12gb	amd	0	623	1258	3	100	1
+amd radeon rx 6750 xt	amd	0	67	1252	3	100	0
+amd radeon rx 680	amd	0	81	116	3	100	1
+amd radeon rx 6800	amd	0	579	1138	3	100	0
+amd radeon rx 6800 m	amd	0	312	739	3	100	0
+amd radeon rx 6800 xt	amd	0	684	1191	3	100	0
+amd radeon rx 6800 xt 16gb	amd	0	60	568	3	100	0
+amd radeon rx 6800 xt 6900 xt	amd	0	102	640	3	100	0
+amd radeon rx 6800s	amd	0	168	930	3	100	0
+amd radeon rx 6850 m xt	amd	0	483	1271	3	100	0
+amd radeon rx 6900	amd	0	60	1814	3	100	0
+amd radeon rx 6900 xt	amd	0	60	1228	3	100	0
+amd radeon rx 6900 xtxh	amd	0	316	569	3	100	1
+amd radeon rx 6950 xt	amd	0	60	1312	3	100	0
+amd radeon rx 6950 xt 16gb	amd	0	120	298	3	100	0
+amd radeon rx 7600	amd	0	563	1140	3	100	0
+amd radeon rx 7600 m	amd	0	182	297	3	100	1
+amd radeon rx 7600 m xt	amd	0	544	768	3	100	0
+amd radeon rx 7600 xt	amd	0	1046	1193	3	100	0
+amd radeon rx 7600s	amd	0	659	1022	3	100	0
+amd radeon rx 7650 gre	amd	0	400	1287	3	100	0
+amd radeon rx 7700	amd	0	201	334	3	100	1
+amd radeon rx 7700 xt	amd	0	605	1269	3	100	0
+amd radeon rx 7700s	amd	0	219	369	3	100	1
+amd radeon rx 780 phoenix	amd	0	104	154	3	100	1
+amd radeon rx 7800 m	amd	0	349	638	3	100	1
+amd radeon rx 7800 xt	amd	0	669	1296	3	100	0
+amd radeon rx 7800 xt )	amd	0	161	257	3	100	1
+amd radeon rx 7900 gre	amd	0	795	1382	3	100	0
+amd radeon rx 7900 m	amd	0	291	516	3	100	1
+amd radeon rx 7900 xt	amd	0	164	1636	3	100	0
+amd radeon rx 7900 xtx	amd	0	753	1683	3	100	0
+amd radeon rx 9060	amd	0	187	308	3	100	1
+amd radeon rx 9060 xt	amd	0	1195	1175	3	100	0
+amd radeon rx 9060 xt lp	amd	0	185	302	3	100	1
+amd radeon rx 9070	amd	0	1318	1610	3	100	0
+amd radeon rx 9070 gre	amd	0	285	503	3	100	1
+amd radeon rx 9070 xt	amd	0	884	1416	3	100	0
+amd radeon rx baffin prototype	amd	0	94	137	3	100	1
+amd radeon rx baffin unknown prototype	amd	0	176	285	3	100	1
+amd radeon rx ellesmere prototype	amd	0	147	232	3	100	1
+amd radeon rx polaris11	amd	0	90	131	3	95	1
+amd radeon rx polaris11 3 32 0 5 2 11 2 mbp 8 0 1	amd	0	60	126	3	100	0
+amd radeon rx polaris11 3 36 0 5 6 15 1 manjaro 10 0	amd	0	82	116	3	95	1
+amd radeon rx polaris11 3 36 0 5 6 16 1 manjaro 10 0	amd	0	66	91	3	65	1
+amd radeon rx renoir	amd	0	64	87	3	70	1
+amd radeon rx renoir d1	amd	0	89	128	3	100	1
+amd radeon rx vega	amd	0	60	505	3	100	0
+amd radeon rx vega 10	amd	0	51	53	2	100	0
+amd radeon rx vega 11	amd	0	60	84	3	100	0
+amd radeon rx vega 11 processor	amd	0	75	106	3	90	1
+amd radeon rx vega 3	amd	0	58	77	2	55	1
+amd radeon rx vega 56	amd	0	60	455	3	100	0
+amd radeon rx vega 56 64	amd	0	60	614	3	100	0
+amd radeon rx vega 56 8gb	amd	0	60	589	3	100	0
+amd radeon rx vega 6	amd	0	81	115	3	95	1
+amd radeon rx vega 64	amd	0	60	444	3	100	0
+amd radeon rx vega 64 8gb	amd	0	60	776	3	100	0
+amd radeon rx vega 64.1	amd	0	60	732	3	100	0
+amd radeon rx vega 7	amd	0	79	111	3	95	1
+amd radeon rx vega 8	amd	0	51	83	2	100	0
+amd radeon rx vega cezanne	amd	0	74	103	3	95	1
+amd radeon rx vega m gh	amd	0	149	213	3	100	0
+amd radeon rx vega m gl	amd	0	580	89	3	100	0
+amd radeon rx vega10 gl xl prototype	amd	0	142	223	3	100	1
+amd radeon rx vega10 unknown prototype	amd	0	85	122	3	100	1
+amd radeon rx vega11	amd	0	28	76	1	100	0
+amd radeon rx vega12 unknown prototype	amd	0	121	185	3	100	1
+amd radeon sky 500	amd	0	34	84	2	100	0
+amd radeon sky 900	amd	0	45	57	2	90	1
+amd radeon strix halo	amd	0	258	448	3	100	1
+amd radeon summit	amd	0	304	542	3	100	1
+amd radeon thames pro prototype	amd	0	14	15	0	55	1
+amd radeon thames xt prototype	amd	0	17	19	1	80	1
+amd radeon tm	amd	0	92	134	3	100	1
+amd radeon tm r9 a360	amd	0	61	83	3	60	1
+amd radeon turks pro prototype	amd	0	18	20	1	95	1
+amd radeon turks unknown prototype	amd	0	19	21	1	95	1
+amd radeon turks xt prototype	amd	0	21	24	1	90	1
+amd radeon unknown prototype	amd	0	186	305	3	100	1
+amd radeon upstream port of pci express switch	amd	0	81	115	3	95	1
+amd radeon vangogh	amd	0	95	139	3	100	1
+amd radeon vega	amd	0	30	622	2	100	0
+amd radeon vega 10	amd	0	55	70	2	100	0
+amd radeon vega 10 mobile	amd	0	30	46	2	100	0
+amd radeon vega 11	amd	0	47	56	2	100	0
+amd radeon vega 2	amd	0	30	42	2	100	0
+amd radeon vega 3	amd	0	30	32	2	100	0
+amd radeon vega 3 mobile	amd	0	30	51	2	100	0
+amd radeon vega 56	amd	0	102	346	3	100	0
+amd radeon vega 6	amd	0	53	47	2	100	0
+amd radeon vega 64	amd	0	42	402	2	100	0
+amd radeon vega 64 lc	amd	0	60	736	3	100	0
+amd radeon vega 8	amd	0	53	53	2	100	0
+amd radeon vega 8 mobile	amd	0	39	41	2	100	0
+amd radeon vega 9	amd	0	30	66	2	100	0
+amd radeon vega fe	amd	0	60	701	3	100	0
+amd radeon vega frontier	amd	0	105	379	3	100	0
+amd radeon vega mobile gfx	amd	0	70	97	3	90	1
+amd radeon vega radeon vega mobile	amd	0	60	74	3	100	0
+amd radeon vega10	amd	0	176	286	3	100	1
+amd radeon vega20	amd	0	200	333	3	100	1
+amd radeon vii	amd	0	272	539	3	100	0
+amd radeon x1300 x1550	amd	0	11	11	0	100	1
+amd radeon x1550 64 bit	amd	0	12	12	0	85	1
+amd radeon x1600	amd	0	15	16	1	55	1
+amd radeon x1600 xt	amd	0	17	19	1	75	1
+amd radeon x1650 secondary	amd	0	16	18	1	70	1
+amd radeon x1900	amd	0	20	22	1	80	1
+amd radeon x1900 xt	amd	0	19	21	1	95	1
+amd radeon x1950	amd	0	20	22	1	80	1
+amd radeon x1950 gt	amd	0	19	21	1	70	1
+amd radeon Ã¢ÂÂ¢ rx 6800 xt	amd	0	247	426	3	100	1
+amd radeon. hd 7670 m	amd	0	52	38	2	100	0
+amd radeong 0.4 on bonaire	amd	0	78	111	3	95	1
+amd radeong 0.4 on polaris10	amd	0	109	275	3	100	0
+amd radeong 0.4 on tahiti	amd	0	223	147	3	100	0
+amd radeonpro 580x	amd	0	141	221	3	100	1
+amd radeont 540x	amd	0	60	87	3	100	0
+amd radeont 610 m	amd	0	64	87	3	65	1
+amd radeont 660 m	amd	0	111	222	3	100	0
+amd radeont 680 m	amd	0	87	126	3	100	1
+amd radeont 780 m	amd	0	97	300	3	100	0
+amd radeont r5 430	amd	0	35	43	2	75	1
+amd radeont r7 450	amd	0	71	98	3	75	1
+amd radeont rx 5300	amd	0	60	538	3	100	0
+amd radeont rx 5500 m	amd	0	303	312	3	100	0
+amd radeont rx 560x	amd	0	83	159	3	100	0
+amd radeont rx 640	amd	0	75	105	3	85	1
+amd radeont rx 6850 m xt	amd	0	419	1245	3	100	0
+amd radv aco navi10	amd	0	183	299	3	100	1
+amd radv aco polaris10	amd	0	156	249	3	100	1
+amd radv beige goby	amd	0	153	242	3	100	1
+amd radv bonaire	amd	0	99	145	3	100	1
+amd radv carrizo	amd	0	60	80	3	75	1
+amd radv dimgrey cavefish	amd	0	170	275	3	100	1
+amd radv fiji	amd	0	123	188	3	100	1
+amd radv hawaii	amd	0	145	228	3	100	1
+amd radv iceland	amd	0	44	56	2	95	1
+amd radv navi10	amd	0	169	273	3	100	1
+amd radv navi14	amd	0	146	230	3	100	1
+amd radv navy flounder	amd	0	198	329	3	100	1
+amd radv pitcairn	amd	0	140	219	3	100	1
+amd radv polaris10	amd	0	139	217	3	100	1
+amd radv polaris11	amd	0	102	152	3	100	1
+amd radv polaris12	amd	0	66	91	3	70	1
+amd radv raven	amd	0	75	105	3	95	1
+amd radv raven2	amd	0	43	54	2	75	1
+amd radv renoir	amd	0	84	120	3	95	1
+amd radv sienna cichlid	amd	0	257	446	3	100	1
+amd radv tonga	amd	0	123	187	3	100	1
+amd radv vangogh	amd	0	95	139	3	100	1
+amd radv vega10	amd	0	178	290	3	100	1
+amd radv vega20	amd	0	168	271	3	100	1
+amd radv vegam	amd	0	112	169	3	100	1
+amd radv verde	amd	0	86	124	3	100	1
+amd raven	amd	0	58	84	2	100	0
+amd redeon pro 580	amd	0	158	252	3	100	1
+amd redwood	amd	0	15	16	1	60	1
+amd renoir	amd	0	60	102	3	100	0
+amd rx 460	amd	0	140	218	3	100	1
+amd rx 480	amd	0	119	222	3	100	0
+amd rx 550	amd	0	139	178	3	100	0
+amd rx 550 lexa pro	amd	0	135	209	3	100	1
+amd rx 560	amd	0	90	332	3	100	0
+amd rx 5600 xt	amd	0	184	302	3	100	1
+amd rx 560x	amd	0	75	105	3	90	1
+amd rx 5700 xt	amd	0	60	201	3	100	0
+amd rx 5700 xt 8gb	amd	0	90	130	3	95	1
+amd rx 580	amd	0	60	302	3	100	0
+amd rx 590	amd	0	60	431	3	100	0
+amd rx 6600 xt	amd	0	348	637	3	100	1
+amd rx 6800	amd	0	165	1695	3	100	0
+amd rx 6800 xt	amd	0	120	1997	3	100	0
+amd rx 6900 xt	amd	0	30	1852	2	100	0
+amd rx radeon vii	amd	0	381	708	3	100	1
+amd rx vega 64	amd	0	60	296	3	100	0
+amd rx xxx	amd	0	60	449	3	100	0
+amd ryzen 5 2400g with radeon vega	amd	0	66	90	3	65	1
+amd ryzen embedded r1305g with radeon vega gfx	amd	0	15	50	1	100	0
+amd ryzen embedded r1505g with radeon vega gfx	amd	0	34	42	2	70	1
+amd ryzen embedded v1202b with radeon vega gfx	amd	0	68	95	3	75	1
+amd ryzen embedded v1605b with radeon vega gfx	amd	0	28	103	1	100	0
+amd ryzen z2 go	amd	0	95	138	3	100	1
+amd saphire radeon rx 580	amd	0	57	78	2	100	0
+amd sapphire hd 5770	amd	0	60	77	3	100	0
+amd sapphire nitro r9 390 backplate	amd	0	82	117	3	100	1
+amd sapphire nitro radeon rx 6650 xt	amd	0	60	1180	3	100	0
+amd sapphire nitro+ radeon rx 480 oc	amd	0	195	324	3	100	1
+amd sapphire nitro+ radeon rx 580	amd	0	292	518	3	100	1
+amd sapphire nitro+ rx 6800	amd	0	75	1263	3	100	0
+amd sapphire pulse radeon rx 550	amd	0	126	193	3	100	1
+amd sapphire r9 280 dual x	amd	0	78	110	3	100	1
+amd sapphire radeon hd 6870	amd	0	60	114	3	100	0
+amd sapphire radeon rx 560	amd	0	60	211	3	100	0
+amd sapphire radeon rx 5700 xt	amd	0	60	971	3	100	0
+amd sapphire radeon rx 580 pulse	amd	0	60	477	3	100	0
+amd sapphire radeon rx vega 64 8gb	amd	0	144	655	3	100	0
+amd sapphire radeon x1550 secondary	amd	0	22	24	1	65	1
+amd sapphire redeon rx 5700 xt nitro+ 8gb	amd	0	174	283	3	100	1
+amd sapphire rx 580 nitro+	amd	0	276	485	3	100	1
+amd scheda video di base microsoft	amd	0	13	14	0	75	1
+amd shappire pulse radeon rx 570x	amd	0	165	423	3	100	0
+amd spectre	amd	0	32	39	2	70	1
+amd steam machine	amd	0	142	222	3	100	1
+amd stoney	amd	0	17	14	1	100	0
+amd strato xt	amd	0	66	90	3	100	1
+amd sumo	amd	0	26	30	1	75	1
+amd tahiti	amd	0	60	184	3	100	0
+amd tonga	amd	0	142	223	3	100	1
+amd tonga pro gl	amd	0	127	137	3	100	0
+amd trinity devastator mobile	amd	0	27	32	1	75	1
+amd turks	amd	0	20	22	1	100	1
+amd unknown carrizo	amd	0	57	76	2	60	1
+amd unknown gfx1036	amd	0	74	104	3	90	1
+amd unknown gfx1100	amd	0	309	553	3	100	1
+amd unknown gfx1101	amd	0	284	501	3	100	1
+amd unknown gfx1102	amd	0	232	396	3	100	1
+amd unknown gfx1103 r1	amd	0	137	214	3	100	1
+amd unknown navi10	amd	0	222	375	3	100	1
+amd unknown navi21	amd	0	302	538	3	100	1
+amd unknown navi22	amd	0	267	467	3	100	1
+amd unknown navi23	amd	0	214	360	3	100	1
+amd unknown polaris10	amd	0	189	310	3	100	1
+amd unknown raphael mendocino	amd	0	75	105	3	100	1
+amd unknown raven	amd	0	73	102	3	90	1
+amd unknown rembrandt	amd	0	118	180	3	100	1
+amd unknown renoir	amd	0	88	127	3	100	1
+amd unknown stoney	amd	0	51	67	2	70	1
+amd unknown vangogh	amd	0	98	144	3	100	1
+amd unknown vegam	amd	0	132	205	3	100	1
+amd vega	amd	0	166	267	3	100	1
+amd vega 10 xl xt	amd	0	179	292	3	100	1
+amd vega 10 xt	amd	0	160	256	3	100	1
+amd vega 20	amd	0	224	379	3	100	1
+amd vega10	amd	0	35	195	2	100	0
+amd vega20	amd	0	215	361	3	100	1
+amd verde	amd	0	46	97	2	100	0
+amd video controller	amd	0	290	276	3	100	0
+amd visiontek radeon hd 5450	amd	0	11	11	0	90	1
+amd w6800 radeon pro	amd	0	256	445	3	100	1
+amd xfx radeon hd 5870	amd	0	69	95	3	80	1
+amd z430	amd	0	2	2	0	100	1
+amd ������� ������������	amd	0	43	55	2	95	1
+amlogic	other	1	2	2	0	100	1
+amlogic aml8726 m8	other	1	12	13	0	75	1
+amlogic aml8726 mx	other	1	87	98	3	80	1
+amlogic aml8726m	other	1	214	251	3	100	1
+apple a10x	apple	1	56	92	2	100	0
+apple a11	apple	1	57	67	2	100	0
+apple a12	apple	1	60	110	3	100	0
+apple a12x	apple	1	108	208	3	100	0
+apple a12z	apple	1	104	245	3	100	0
+apple a13	apple	1	60	151	3	100	0
+apple a14	apple	0	60	171	3	100	0
+apple a15	apple	1	60	204	3	100	0
+apple a17 pro	apple	1	60	219	3	100	0
+apple a18	apple	1	60	230	3	100	0
+apple a18 pro	apple	1	60	260	3	100	0
+apple a19	apple	1	60	297	3	100	0
+apple a19 pro	apple	1	60	360	3	100	0
+apple a20 pro	apple	1	245	288	3	100	1
+apple a7	apple	1	10	15	0	100	0
+apple a8	apple	1	21	20	1	100	0
+apple a8x	apple	1	29	39	1	100	0
+apple a9	apple	1	38	39	2	100	0
+apple a9x	apple	1	37	68	2	100	0
+apple g17g	apple	1	216	254	3	100	1
+apple intel retina display	apple	0	76	108	3	80	1
+apple m1	apple	1	60	326	3	100	0
+apple m1 max	apple	0	120	1195	3	100	0
+apple m1 pro	apple	0	120	871	3	100	0
+apple m1 ultra	apple	0	60	1185	3	100	0
+apple m2	apple	1	60	395	3	100	0
+apple m2 max	apple	0	120	1616	3	100	0
+apple m2 pro	apple	0	120	1017	3	100	0
+apple m2 ultra	apple	0	60	1620	3	100	0
+apple m3	apple	1	60	318	3	100	0
+apple m3 max	apple	0	120	1539	3	100	0
+apple m3 pro	apple	0	120	830	3	100	0
+apple m3 ultra	apple	0	164	1492	3	100	0
+apple m4	apple	1	90	547	3	100	0
+apple m4 gpu730	apple	0	152	240	3	100	1
+apple m4 gpu740	apple	0	163	262	3	100	1
+apple m4 max	apple	0	120	2356	3	100	0
+apple m4 pro	apple	0	120	1306	3	100	0
+apple m5	apple	1	120	563	3	100	0
+apple m5 max	apple	0	377	699	3	100	1
+apple m5 pro	apple	0	281	495	3	100	1
+apple m5 ultra	apple	0	449	858	3	100	1
+apple m6	apple	0	259	450	3	100	1
+apple paravirtual device	apple	0	30	282	2	100	0
+arm mali 200	arm	1	3	3	0	100	1
+arm mali 300	arm	1	3	3	0	100	1
+arm mali 400 mp	arm	1	6	6	0	100	1
+arm mali 400 mp2	arm	1	7	7	0	100	1
+arm mali 400 mp4	arm	1	9	9	0	100	1
+arm mali 450 mp	arm	1	15	16	1	50	1
+arm mali 450 mp4	arm	1	13	14	0	65	1
+arm mali 450 mp6	arm	1	13	13	0	70	1
+arm mali 470 mp	arm	1	10	10	0	95	1
+arm mali g1 ultra mc11 r0p1	arm	1	111	127	3	95	1
+arm mali g1 ultra mc12	arm	1	139	160	3	95	1
+arm mali g1 ultra mc12 r0p1	arm	1	120	137	3	100	1
+arm mali g2 ultra nx mc16	arm	1	142	164	3	100	1
+arm mali g2 ultra nx r0p1	arm	1	126	145	3	100	1
+arm mali g2 ultra nx r0p2	arm	1	117	134	3	95	1
+arm mali g31	arm	1	7	7	0	100	0
+arm mali g310	arm	1	48	53	2	65	1
+arm mali g310 mc1	arm	1	37	40	2	70	1
+arm mali g310 r0p0	arm	1	47	51	3	40	1
+arm mali g310 r1p0	arm	1	51	57	2	55	1
+arm mali g51	arm	1	5	13	0	100	0
+arm mali g52	arm	1	18	11	1	100	0
+arm mali g52 mc1	arm	1	24	12	1	100	0
+arm mali g52 mc2	arm	1	21	24	1	100	0
+arm mali g52 mc2 r1p0	arm	1	51	57	2	55	1
+arm mali g52 r0p0	arm	1	35	38	2	65	1
+arm mali g52 r1p0	arm	1	78	89	3	80	1
+arm mali g57	arm	1	46	59	2	100	0
+arm mali g57 mc2	arm	1	36	39	2	100	0
+arm mali g57 mc2 r0p0	arm	1	71	80	3	55	1
+arm mali g57 mc2 r0p1	arm	1	98	112	3	95	1
+arm mali g57 mc3	arm	1	48	51	2	100	0
+arm mali g57 mc3 r0p0	arm	1	99	113	3	90	1
+arm mali g57 mc4	arm	1	86	98	3	75	1
+arm mali g57 mc4 r0p0	arm	1	39	43	2	60	1
+arm mali g57 mc5	arm	1	100	114	3	85	1
+arm mali g57 mc5 r0p0	arm	1	58	65	3	50	1
+arm mali g57 r0p0	arm	1	36	39	2	55	1
+arm mali g57 r0p1	arm	1	90	101	3	80	1
+arm mali g610	arm	1	110	126	3	90	1
+arm mali g610 mc2	arm	1	95	107	3	90	1
+arm mali g610 mc2 r0p0	arm	1	101	115	3	90	1
+arm mali g610 mc3	arm	1	56	62	3	50	1
+arm mali g610 mc3 r0p0	arm	1	82	92	3	80	1
+arm mali g610 mc4	arm	1	110	125	3	95	1
+arm mali g610 mc4 r0p0	arm	1	98	112	3	85	1
+arm mali g610 mc6	arm	1	60	161	3	100	0
+arm mali g610 mc6 r0p0	arm	1	94	107	3	95	1
+arm mali g610 r0p0	arm	1	98	112	3	95	1
+arm mali g615 lite r1p3	arm	1	122	140	3	90	1
+arm mali g615 mc2	arm	1	102	116	3	85	1
+arm mali g615 mc2 r1p3	arm	1	96	109	3	90	1
+arm mali g615 mc5	arm	1	119	137	3	95	1
+arm mali g615 mc5 r1p3	arm	1	108	123	3	95	1
+arm mali g615 mc6	arm	1	119	201	3	100	0
+arm mali g615 mc6 r1p3	arm	1	117	134	3	95	1
+arm mali g625	arm	1	85	97	3	80	1
+arm mali g625 mc2 r0p1	arm	1	87	99	3	85	1
+arm mali g68	arm	1	56	62	2	100	0
+arm mali g68 mc4	arm	1	62	65	3	100	0
+arm mali g68 mc4 r1p1	arm	1	105	119	3	95	1
+arm mali g68 r1p1	arm	1	84	95	3	90	1
+arm mali g71	arm	1	28	21	1	100	0
+arm mali g71 mp2	arm	1	33	36	2	45	1
+arm mali g71 mp2 r0p0	arm	1	66	74	3	65	1
+arm mali g71 r0p0	arm	1	60	67	3	50	1
+arm mali g710	arm	1	124	142	3	100	1
+arm mali g710 mc10	arm	1	121	139	3	100	1
+arm mali g710 mc10 r0p0	arm	1	119	136	3	95	1
+arm mali g710 r0p0	arm	1	112	128	3	95	1
+arm mali g715	arm	1	119	137	3	100	1
+arm mali g715 immortalis mc11	arm	1	120	253	3	100	0
+arm mali g715 immortalis mc11 r1p2	arm	1	112	128	3	90	1
+arm mali g715 r0p0	arm	1	104	118	3	95	1
+arm mali g715 r1p2	arm	1	123	142	3	100	1
+arm mali g72	arm	1	38	46	2	100	0
+arm mali g72 mp3	arm	1	37	20	2	100	0
+arm mali g72 mp3 r0p3	arm	1	81	92	3	75	1
+arm mali g72 r0p1	arm	1	42	47	2	55	1
+arm mali g72 r0p3	arm	1	16	17	1	50	1
+arm mali g720 immortalis	arm	1	117	134	3	90	1
+arm mali g720 immortalis mc12	arm	1	120	327	3	100	0
+arm mali g720 immortalis mc12 r0p0	arm	1	105	120	3	95	1
+arm mali g720 immortalis r0p0	arm	1	109	124	3	100	1
+arm mali g720 mc7	arm	1	107	122	3	90	1
+arm mali g720 mc7 r0p1	arm	1	123	141	3	95	1
+arm mali g720 mc8	arm	1	131	151	3	100	1
+arm mali g720 mc8 r0p1	arm	1	109	125	3	95	1
+arm mali g76	arm	1	59	68	2	100	0
+arm mali g76 mc4	arm	1	42	48	2	100	0
+arm mali g76 mc4 r0p0	arm	1	89	101	3	70	1
+arm mali g76 r0p0	arm	1	104	119	3	90	1
+arm mali g77	arm	1	67	74	3	100	0
+arm mali g77 mc7	arm	1	64	72	3	60	1
+arm mali g77 mc7 r0p1	arm	1	59	66	3	55	1
+arm mali g77 mc9	arm	1	59	122	2	100	0
+arm mali g77 mc9 r0p1	arm	1	105	120	3	95	1
+arm mali g77 r0p1	arm	1	120	138	3	100	1
+arm mali g78	arm	1	83	102	3	100	0
+arm mali g78 r0p0	arm	1	107	122	3	100	1
+arm mali g78 r0p1	arm	1	100	113	3	90	1
+arm mali g78ae	arm	1	123	141	3	100	1
+arm mali g78ae r0p2	arm	1	110	126	3	95	1
+arm mali g925 immortalis	arm	1	139	160	3	95	1
+arm mali g925 immortalis mc11	arm	1	139	161	3	100	1
+arm mali g925 immortalis mc11 r0p1	arm	1	120	138	3	100	1
+arm mali g925 immortalis mc12	arm	1	90	322	3	100	0
+arm mali g925 immortalis mc12 r0p1	arm	1	133	154	3	95	1
+arm mali g925 immortalis r0p1	arm	1	119	136	3	95	1
+arm mali lodx r0p0	arm	1	104	118	3	95	1
+arm mali r0p0	arm	1	119	136	3	100	1
+arm mali t604	arm	1	8	8	0	100	1
+arm mali t604 mp4	arm	1	3	6	0	100	0
+arm mali t622	arm	1	5	4	0	100	0
+arm mali t624	arm	1	4	5	0	100	0
+arm mali t624 mp2	arm	1	5	4	0	100	0
+arm mali t624 mp4	arm	1	9	8	0	100	0
+arm mali t628	arm	1	30	12	2	100	0
+arm mali t628 mp2	arm	1	7	3	0	100	0
+arm mali t628 mp6	arm	1	11	8	0	100	0
+arm mali t720	arm	1	4	3	0	100	0
+arm mali t760	arm	1	6	6	0	100	0
+arm mali t760 mp6	arm	1	9	13	0	100	0
+arm mali t760 mp8	arm	1	24	18	1	100	0
+arm mali t764	arm	1	7	7	0	100	0
+arm mali t820	arm	1	6	6	0	100	0
+arm mali t830	arm	1	6	6	0	100	0
+arm mali t860	arm	1	7	13	0	100	0
+arm mali t860 mp2	arm	1	7	7	0	100	0
+arm mali t880	arm	1	10	10	0	100	0
+arm mali t880 mp12	arm	1	32	36	2	100	0
+arm mali t880 mp2	arm	1	9	10	0	100	0
+arm mali t880 mp4	arm	1	15	15	1	100	0
+arm mali tkrx r0p1	arm	1	113	129	3	90	1
+arm mali tnax	arm	1	57	64	2	50	1
+arm mali tnax r0p0	arm	1	84	95	3	75	1
+asus eah5450	other	1	4	3	0	100	1
+asus eah6450	other	1	6	6	0	100	1
+asus eah6670	other	1	10	11	0	95	1
+asus hd 7750	other	0	19	22	1	50	1
+asus hd 7770	other	0	21	24	1	60	1
+asus hd 7870	other	0	28	33	1	50	1
+asus hd 7970	other	0	38	46	2	60	1
+asus r5 230	other	1	11	12	0	80	1
+asus r7 240	other	0	16	18	1	60	1
+asus r7 250	other	0	17	19	1	60	1
+asus r7 250x	other	0	57	76	3	50	1
+asus r7 265	other	0	48	60	2	55	1
+asus r7 370	other	0	27	32	1	55	1
+asus r9 270	other	0	30	36	2	50	1
+asus r9 280	other	0	87	125	3	75	1
+asus r9 280x	other	0	44	54	2	60	1
+asus r9 295x2	other	0	39	48	2	50	1
+augustatek 8800a0	other	1	2	2	0	100	1
+barco mxrt 7600	other	0	63	86	3	55	1
+bdw	other	1	8	9	0	90	1
+beavercreek	other	1	5	5	0	100	1
+bigfish	other	1	18	19	1	65	1
+broadcom bcm21654	other	1	127	146	3	80	1
+broadcom bcm23550	other	1	42	47	2	45	1
+broadcom bcm28155	other	1	91	103	3	75	1
+broadcom bcm7252	other	1	5	5	0	100	1
+broadcom m320	other	1	44	49	2	60	1
+broadcom stb	other	1	4	4	0	100	1
+broadcom videocore 510	other	1	5	5	0	100	1
+broadcom videocore iv hw	other	1	4	4	0	100	1
+broadcom videocore v hw	other	1	4	3	0	100	0
+caicos	other	0	9	9	0	95	1
+capture grafick� za��zen� technologie microsoft remotefx � wddm	other	0	7	8	0	100	0
+capture microsoft remotefx device wddm	other	0	11	29	0	100	0
+capture microsoft remotefx grafikger�t wddm	other	0	13	12	0	100	0
+capture microsoft remotefx �o���t�b�b�n �f�o�c�x wddm	other	0	12	30	0	100	0
+clippers	other	1	7	8	0	100	1
+collabora ltd zink	other	0	3	3	0	100	0
+collabora ltd zink )	other	0	24	28	1	60	1
+cortex a53 armv8	other	1	5	5	0	100	1
+dell latitude d820	other	0	10	10	0	80	1
+dell xps12 9q33	other	0	26	26	1	100	0
+device	other	0	60	81	3	65	1
+device 6863	other	1	33	36	2	35	1
+device 73bf	other	1	45	50	2	45	1
+ellesmere	other	0	65	89	3	55	1
+fantasy i	other	1	13	14	0	60	1
+fantasy i*	other	0	24	28	1	70	1
+fantasy ii m	other	1	7	7	0	100	1
+fd643	other	1	13	13	0	65	1
+fd690	other	0	16	18	1	65	1
+freedreno fd650	other	0	21	23	1	75	1
+fuxi	other	0	43	55	2	50	1
+generic dt based system	other	1	2	2	0	100	1
+gf117	other	1	8	9	0	95	1
+glenfly arise1020	other	0	24	28	1	65	1
+goldfish gfxstream	other	1	53	58	3	45	1
+google	other	0	18	20	1	75	1
+grid k1	other	1	14	14	0	55	1
+grid k2	other	0	48	63	2	65	1
+grid k520	other	0	34	40	2	60	1
+grid m10 1b	other	0	49	63	2	45	1
+grid m10 1q	other	0	66	91	3	60	1
+grid m10 2q	other	0	67	92	3	65	1
+grid m10 4q	other	0	58	77	3	50	1
+grid m10 8q	other	0	36	44	2	65	1
+grid m60 1q	other	1	30	32	2	50	1
+grid p4 1q	other	0	66	90	3	60	1
+grid p4 2b	other	0	79	112	3	85	1
+grid p4 2b4	other	0	71	100	3	65	1
+grid p4 2q	other	0	71	99	3	65	1
+grid p4 4a	other	0	63	86	3	70	1
+grid p4 4q	other	1	22	23	1	65	1
+grid p4 8q	other	0	84	121	3	85	1
+grid v100d 16q	other	0	18	19	1	65	1
+grid v100d 32q	other	0	16	18	0	55	1
+grid v100d 4q	other	1	42	46	3	35	1
+grid v100s 32q	other	1	47	52	3	40	1
+gt 640 m	other	1	11	11	0	85	1
+gt 650 m	other	1	11	12	0	75	1
+gt 730 m	other	1	9	10	0	100	1
+gt 740 m	other	1	11	11	0	85	1
+gt 755 m	other	1	11	12	0	80	1
+hisilicon hi3660	other	1	0	0	0	100	1
+hisilicon hi6210sft	other	1	1	1	0	100	1
+hisilicon hi6250	other	1	1	1	0	100	1
+hisilicon hi6620	other	1	7	7	0	100	1
+hisilicon k3v2	other	1	55	61	3	55	1
+hisilicon kirin 920	other	1	2	2	0	100	1
+hisilicon kirin 925	other	1	3	3	0	100	1
+hisilicon kirin 930	other	1	1	1	0	100	1
+hisilicon kirin 935	other	1	1	1	0	100	1
+hisilicon kirin 950	other	1	0	0	0	100	1
+hisilicon kirin 955	other	1	0	0	0	100	1
+hisilicon kirin970	other	1	0	0	0	100	1
+hisilicon technologies immersion.16	other	1	6	6	0	100	1
+hp compaq dc7800	other	1	4	5	0	100	1
+inspiration cg620 mxgpu	other	1	48	53	3	55	1
+intel 0x3ea0	intel	0	50	66	2	70	1
+intel 0x46a6	intel	0	58	78	2	60	1
+intel 0x46a8	intel	0	58	78	2	55	1
+intel 0x46b3	intel	0	59	79	3	50	1
+intel 0x46d1	intel	0	48	63	2	80	1
+intel 0x4905	intel	0	100	148	3	85	1
+intel 0x496e74656c2048442047726170686963000732034343	intel	0	22	23	1	100	0
+intel 0x56a0	intel	0	196	324	3	100	1
+intel 0x5917	intel	0	48	62	2	85	1
+intel 0x7d51	intel	0	122	187	3	95	1
+intel 0x7d55	intel	0	85	122	3	90	1
+intel 0x9a49	intel	0	59	79	2	60	1
+intel 0x9b41	intel	0	51	67	2	70	1
+intel 0xa780	intel	0	55	73	2	55	1
+intel 0xa7a0	intel	0	67	93	3	65	1
+intel 0xa7a1	intel	0	60	81	2	55	1
+intel 0xb082	intel	0	120	183	3	95	1
+intel 0xe20b	intel	0	190	313	3	100	1
+intel 0xe20c	intel	0	172	278	3	100	1
+intel 3rd gen core processor controller	intel	0	12	12	0	100	1
+intel 4 internal chipset	intel	0	20	22	1	75	1
+intel 4th generation haswell hd	intel	0	19	21	1	90	1
+intel 620hd for macos	intel	0	41	51	2	85	1
+intel 6th gen skylake hd 530	intel	0	39	49	2	85	1
+intel ??? 630	intel	0	50	65	2	90	1
+intel adl gt 2	intel	0	52	68	2	85	1
+intel adl n	intel	0	51	66	2	75	1
+intel adl s gt 1	intel	0	52	68	2	80	1
+intel alderlake s mobile controller	intel	0	65	89	3	70	1
+intel amber lake gt 2	intel	0	23	27	1	80	1
+intel arc 130t 12gb	intel	0	150	237	3	100	1
+intel arc 130t 15gb	intel	0	148	233	3	100	1
+intel arc 130t 16gb	intel	0	165	265	3	100	1
+intel arc 130t 24gb	intel	0	100	147	3	90	1
+intel arc 130t 32gb	intel	0	160	256	3	100	1
+intel arc 130t 8gb	intel	0	146	231	3	100	1
+intel arc 130v 16gb	intel	0	191	218	3	100	0
+intel arc 130v 8gb	intel	0	160	202	3	100	0
+intel arc 130v ri 8gb	intel	0	76	108	3	70	1
+intel arc 140t 12gb	intel	0	172	279	3	100	1
+intel arc 140t 13gb	intel	0	150	237	3	100	1
+intel arc 140t 15gb	intel	0	170	275	3	100	1
+intel arc 140t 16gb	intel	0	195	400	3	100	0
+intel arc 140t 24gb	intel	0	149	236	3	100	1
+intel arc 140t 31gb	intel	0	182	297	3	100	1
+intel arc 140t 32gb	intel	0	180	293	3	100	1
+intel arc 140t 40gb	intel	0	130	202	3	100	1
+intel arc 140t 48gb	intel	0	181	295	3	100	1
+intel arc 140t 64gb	intel	0	126	193	3	95	1
+intel arc 140t 6gb	intel	0	74	103	3	75	1
+intel arc 140t 8gb	intel	0	60	274	3	100	0
+intel arc 140v 16gb	intel	0	73	229	3	100	0
+intel arc 140v 7gb	intel	0	135	210	3	100	1
+intel arc 140v 8gb	intel	0	88	215	3	100	0
+intel arc 140v ri 16gb	intel	0	103	152	3	85	1
+intel arc 140v ri 8gb	intel	0	140	219	3	100	1
+intel arc 16gb	intel	0	155	246	3	100	1
+intel arc 8gb	intel	0	159	254	3	100	1
+intel arc a310	intel	0	58	376	2	100	0
+intel arc a310 lp	intel	0	84	183	3	100	0
+intel arc a350m	intel	0	209	232	3	100	0
+intel arc a370m	intel	0	85	344	3	100	0
+intel arc a370m releaseinternal	intel	0	128	197	3	100	1
+intel arc a370m ri	intel	0	142	222	3	100	1
+intel arc a380	intel	0	240	448	3	100	0
+intel arc a380e	intel	0	176	287	3	100	1
+intel arc a530m	intel	0	60	523	3	100	0
+intel arc a550m	intel	0	377	647	3	100	0
+intel arc a570m	intel	0	96	667	3	100	0
+intel arc a580	intel	0	57	916	2	100	0
+intel arc a580 ri	intel	0	199	331	3	100	1
+intel arc a730m	intel	0	265	775	3	100	0
+intel arc a730m ri	intel	0	61	83	2	50	1
+intel arc a750	intel	0	418	795	3	100	0
+intel arc a750 ri	intel	0	235	402	3	100	1
+intel arc a770	intel	0	60	856	3	100	0
+intel arc a770 releaseinternal	intel	0	187	307	3	100	1
+intel arc a770m	intel	0	505	865	3	100	0
+intel arc b370	intel	0	198	328	3	100	1
+intel arc b390	intel	0	195	323	3	100	1
+intel arc b570	intel	0	392	1012	3	100	0
+intel arc b580	intel	0	332	949	3	100	0
+intel arc b580 )	intel	0	151	239	3	100	1
+intel arc b580 eng 21349079 1016735	intel	0	126	194	3	100	1
+intel arc mtl	intel	0	123	188	3	100	1
+intel arc pro	intel	0	148	399	3	100	0
+intel arc pro 140t 16gb	intel	0	157	251	3	100	1
+intel arc pro 140t 32gb	intel	0	181	295	3	100	1
+intel arc pro 140t 8gb	intel	0	108	162	3	95	1
+intel arc pro a30m	intel	0	105	297	3	100	0
+intel arc pro a60	intel	0	486	765	3	100	0
+intel arc pro a60m	intel	0	48	466	2	100	0
+intel arc pro b370	intel	0	165	264	3	100	1
+intel arc pro b390	intel	0	206	344	3	100	1
+intel arc pro b50	intel	0	231	712	3	100	0
+intel arc pro b60	intel	0	158	232	3	100	0
+intel arc pro b65	intel	0	177	287	3	100	1
+intel arc pro b70	intel	0	305	545	3	100	1
+intel arc pro ri	intel	0	221	373	3	100	1
+intel arc ri	intel	0	114	112	3	100	0
+intel arc ri 8gb	intel	0	188	379	3	100	0
+intel arl	intel	0	100	147	3	95	1
+intel atom cpu sofia3gr	intel	1	31	34	2	60	1
+intel atom cpu z2520	intel	1	24	26	1	60	1
+intel atom cpu z2560	intel	1	21	22	1	75	1
+intel atom cpu z2580	intel	1	33	36	2	60	1
+intel atom cpu z3460	intel	1	11	12	0	85	1
+intel atom cpu z3480	intel	1	12	12	0	80	1
+intel atom cpu z3530	intel	1	11	12	0	80	1
+intel atom cpu z3560	intel	1	7	7	0	95	1
+intel atom cpu z3580	intel	1	10	10	0	70	1
+intel atom cpu z3735d	intel	1	10	11	0	85	1
+intel atom cpu z3735f	intel	1	11	11	0	85	1
+intel atom cpu z3735g	intel	1	12	12	0	75	1
+intel atom cpu z3736f	intel	1	10	11	0	85	1
+intel atom cpu z3740d	intel	1	15	16	1	65	1
+intel atom cpu z3745	intel	1	9	9	0	90	1
+intel atom x5 z8300 cpu	intel	1	5	5	0	100	1
+intel atom x5 z8350 cpu	intel	1	4	4	0	100	1
+intel atom x5 z8500 cpu	intel	1	3	3	0	100	1
+intel atom x5 z8550 cpu	intel	1	4	4	0	100	1
+intel b43 express chipset	intel	0	15	15	0	55	1
+intel bay trail	intel	0	16	18	1	70	1
+intel bmg g21	intel	0	210	352	3	100	1
+intel bmg g31	intel	0	245	422	3	100	1
+intel broxton p hd	intel	0	23	26	1	100	0
+intel broxton pro hd	intel	0	16	17	1	65	1
+intel cherryview hd	intel	0	15	18	1	100	0
+intel coffee lake hd	intel	0	56	74	2	100	1
+intel coffee lake uhd	intel	0	49	67	2	100	0
+intel coffeelake h gt 2	intel	0	60	64	3	100	0
+intel coffeelake s gt 2	intel	0	48	63	2	95	1
+intel coffeelake u gt 3e	intel	0	26	54	1	100	0
+intel comet lake gt 2	intel	0	52	69	2	85	1
+intel cometlake s gt 2	intel	0	60	43	3	100	0
+intel cometlake uhd 630	intel	0	40	71	2	100	0
+intel corporation 2nd gen core processor integrated controller	intel	0	19	12	1	100	0
+intel corporation 2nd generation core processor integrated controller	intel	0	28	18	1	100	0
+intel corporation 3rd gen core processor controller	intel	0	23	14	1	100	0
+intel corporation 8th gen core processor gaussian mixture model	intel	0	17	63	1	100	0
+intel corporation atom celeron pentium processor n4200 n3350 e3900 integrated controller	intel	0	1	19	0	100	0
+intel corporation atom celeron pentium processor x5 e8000 j3xxx n3xxx integrated controller	intel	0	23	15	1	100	0
+intel corporation atom processor z36xxx z37xxx & display	intel	0	9	9	0	100	0
+intel corporation broadwell u integrated	intel	0	38	39	2	100	0
+intel corporation celeron n3350 pentium n4200 atom e3900 integrated controller	intel	0	11	26	0	100	0
+intel corporation chipset iris plus 655	intel	0	42	41	2	100	0
+intel corporation coffeelake h gt 2	intel	0	56	74	2	100	0
+intel corporation coffeelake s gt 2	intel	0	39	49	2	100	1
+intel corporation comet lake uhd	intel	0	51	66	2	75	1
+intel corporation cometlake h gt 2	intel	0	29	86	1	100	0
+intel corporation cometlake s gt 2	intel	0	52	58	2	100	0
+intel corporation cometlake u gt 2	intel	0	33	50	2	100	0
+intel corporation device	intel	0	39	46	2	100	0
+intel corporation geminilake	intel	0	15	19	1	100	0
+intel corporation haswell ult integrated controller	intel	0	31	19	2	100	0
+intel corporation hd	intel	0	24	25	1	100	0
+intel corporation hd 500	intel	0	17	13	1	100	0
+intel corporation hd 510	intel	0	48	28	2	100	0
+intel corporation hd 515	intel	0	29	30	1	100	0
+intel corporation hd 520	intel	0	58	42	2	100	0
+intel corporation hd 530	intel	0	45	53	2	100	0
+intel corporation hd 5300	intel	0	34	35	2	100	0
+intel corporation hd 5500	intel	0	28	31	1	100	0
+intel corporation hd 5600	intel	0	37	46	2	90	1
+intel corporation hd 6000	intel	0	34	42	2	100	1
+intel corporation hd 610	intel	0	28	39	1	100	0
+intel corporation hd 620	intel	0	43	47	2	100	0
+intel corporation hd 630	intel	0	38	56	2	100	0
+intel corporation hd p530	intel	0	40	50	2	100	1
+intel corporation iris 540	intel	0	53	40	2	100	0
+intel corporation iris 6100	intel	0	19	39	1	100	0
+intel corporation iris plus 640	intel	0	37	46	2	100	1
+intel corporation iris plus 650	intel	0	60	87	3	100	0
+intel corporation iris plus 655	intel	0	59	113	2	100	0
+intel corporation iris plus g1	intel	0	57	70	2	100	0
+intel corporation iris plus g7	intel	0	60	123	3	100	0
+intel corporation iris pro 580	intel	0	60	115	3	100	0
+intel corporation iris pro 6200	intel	0	41	102	2	100	0
+intel corporation iris xe	intel	0	60	168	3	100	0
+intel corporation sky lake integrated	intel	0	52	79	2	100	0
+intel corporation skylake gt 2	intel	0	42	50	2	100	0
+intel corporation skylake integrated	intel	0	28	43	1	100	0
+intel corporation tigerlake gt 2	intel	0	60	149	3	100	0
+intel corporation tigerlake h gt 1	intel	0	37	46	2	95	1
+intel corporation tigerlake lp gt 2	intel	0	60	162	3	100	0
+intel corporation uhd	intel	0	49	71	2	100	0
+intel corporation uhd 605	intel	0	18	21	1	100	0
+intel corporation uhd 615	intel	0	30	34	2	100	0
+intel corporation uhd 620	intel	0	48	57	2	100	0
+intel corporation uhd 630	intel	0	57	69	2	100	0
+intel corporation whiskeylake u gt 2	intel	0	57	78	2	100	0
+intel corporation xeon e3 1200 v2 3rd gen core processor controller	intel	0	21	21	1	100	0
+intel corporation xeon e3 1200 v3 4th gen core processor integrated controller	intel	0	22	22	1	100	0
+intel corporation xeon e3 1200 v3 processor integrated controller	intel	0	39	49	2	95	1
+intel d gfx driver user master 174812 dch d	intel	0	159	253	3	95	1
+intel data center flex 140	intel	0	203	229	3	100	0
+intel data center flex 170	intel	0	214	360	3	100	1
+intel dri bay trail	intel	1	14	9	0	100	0
+intel dri haswell mobile	intel	0	26	27	1	100	0
+intel dri hd	intel	1	10	17	0	100	0
+intel dri hd 400	intel	1	17	16	1	100	0
+intel dri hd 4400	intel	0	38	48	2	100	1
+intel dri hd 505	intel	0	27	27	1	100	0
+intel dri hd 510	intel	1	60	27	3	100	0
+intel dri hd 515	intel	1	31	31	2	100	0
+intel dri hd 520	intel	1	45	52	2	100	0
+intel dri hd 530	intel	0	12	41	0	100	0
+intel dri hd 5500	intel	1	30	30	2	100	0
+intel dri hd 615	intel	1	31	37	2	100	0
+intel dri hd 620	intel	0	38	48	2	100	0
+intel dri hd 630	intel	0	58	60	2	100	0
+intel dri hd p4000	intel	0	36	39	2	100	0
+intel dri iris 540	intel	0	40	62	2	100	0
+intel dri ivybridge desktop	intel	0	16	23	1	100	0
+intel dri ivybridge mobile	intel	0	25	37	1	100	0
+intel dri kabylake gt 2	intel	1	36	32	2	100	0
+intel dri sandybridge desktop	intel	0	12	18	0	100	0
+intel dri sandybridge mobile	intel	0	30	20	2	100	0
+intel dri uhd 620	intel	0	22	64	1	100	0
+intel dri uhd 630	intel	0	42	58	2	100	0
+intel familia mobile 4 express chipset	intel	0	11	11	0	90	1
+intel famille de jeu de puces express mobile 4	intel	0	25	28	1	80	1
+intel fpga emulation device	intel	0	39	49	2	95	1
+intel g35 express chipset	intel	0	25	29	1	60	1
+intel g41 express chipset	intel	0	11	11	0	75	1
+intel g45 g43 express chipset	intel	0	15	16	1	65	1
+intel gen12 desktop controller	intel	0	19	179	1	100	0
+intel gen12 mobile controller	intel	0	53	69	2	65	1
+intel gen12 mobile graphice controller	intel	0	86	124	3	80	1
+intel gen12lp	intel	0	56	76	2	60	1
+intel gen12lp hd neo	intel	0	52	68	2	70	1
+intel gen8 hd neo	intel	0	49	65	2	85	1
+intel gen9	intel	0	52	68	2	60	1
+intel gen9 hd neo	intel	0	51	68	2	85	1
+intel genuine cpu	intel	1	31	33	2	60	1
+intel gfx driver user comp ogl 38012 dch releaseinternal	intel	0	39	48	2	100	1
+intel gfx driver user feature dg1 poweron 27723 dch releaseinternal	intel	0	11	36	0	100	0
+intel gfx driver user master 26492 dch releaseinternal	intel	0	57	76	3	50	1
+intel gfx driver user master 28576 releaseinternal	intel	0	60	81	3	50	1
+intel haswell desktop	intel	0	21	24	1	100	1
+intel haswell mobile	intel	0	28	34	1	60	1
+intel hd 2000	intel	0	19	21	1	85	1
+intel hd 2500	intel	0	28	33	2	50	1
+intel hd 3000	intel	0	18	18	1	100	0
+intel hd 3000 mobile	intel	0	21	23	1	95	1
+intel hd 400	intel	0	31	37	2	60	1
+intel hd 4000	intel	0	19	22	1	100	0
+intel hd 4000 (q	intel	0	25	29	1	70	1
+intel hd 4000 pg7	intel	0	23	26	1	90	1
+intel hd 405	intel	0	39	50	2	95	1
+intel hd 4200	intel	0	46	60	2	85	1
+intel hd 4400	intel	0	23	26	1	100	0
+intel hd 4400 giesteirapg7	intel	0	39	49	2	100	1
+intel hd 4600	intel	0	33	38	2	100	0
+intel hd 500	intel	0	16	15	1	100	0
+intel hd 5000	intel	0	31	29	2	100	0
+intel hd 5000 manual main 41018	intel	0	35	42	2	90	1
+intel hd 505	intel	0	17	17	1	100	0
+intel hd 510	intel	0	25	30	1	100	0
+intel hd 515	intel	0	34	36	2	100	0
+intel hd 520	intel	0	40	46	2	100	0
+intel hd 5200	intel	0	48	62	2	95	1
+intel hd 530	intel	0	50	55	2	100	0
+intel hd 5300	intel	0	22	23	1	100	0
+intel hd 5500	intel	0	32	32	2	100	0
+intel hd 5500 broadwell pg7	intel	0	31	35	2	100	0
+intel hd 5500 pg7	intel	0	56	36	2	100	0
+intel hd 5600	intel	0	26	48	1	100	0
+intel hd 580	intel	0	47	61	2	90	1
+intel hd 6000	intel	0	31	32	2	100	0
+intel hd 610	intel	0	29	29	1	100	0
+intel hd 615	intel	0	30	39	2	100	0
+intel hd 620	intel	0	40	52	2	100	0
+intel hd 620 macos	intel	0	54	58	2	100	0
+intel hd 630	intel	0	48	62	2	100	0
+intel hd 630 gt 2	intel	0	39	178	2	100	0
+intel hd 7000	intel	0	27	31	1	60	1
+intel hd cfl	intel	0	43	55	2	95	1
+intel hd cfl crb	intel	0	41	58	2	100	0
+intel hd chv	intel	0	38	48	2	100	1
+intel hd for atom x5 x7	intel	1	14	13	0	100	0
+intel hd for baytrail	intel	1	9	9	0	100	0
+intel hd gen10	intel	0	4	16	0	100	0
+intel hd gen11	intel	0	38	47	2	85	1
+intel hd gen8	intel	0	42	54	2	95	1
+intel hd gen9	intel	0	52	69	2	65	1
+intel hd graphic s 4	intel	0	36	45	2	65	1
+intel hd haswell gt 2 desktop	intel	0	42	53	2	95	1
+intel hd haswell gt 2 mobile	intel	0	41	51	2	100	1
+intel hd haswell gt 2 reserved	intel	0	41	51	2	100	1
+intel hd hsw gt 1	intel	0	42	54	2	100	1
+intel hd icl rvp	intel	0	58	73	2	100	0
+intel hd icl rvp bigsur	intel	0	46	70	2	100	0
+intel hd ivybridge m gt 2	intel	0	39	50	2	90	1
+intel hd kbl crb	intel	0	57	39	2	100	0
+intel hd manual 15.33 13535	intel	0	27	32	1	55	1
+intel hd manual 15.33 16003	intel	0	32	39	2	60	1
+intel hd manual 15.33 25822	intel	1	27	29	1	60	1
+intel hd microsoft corporation wddm 1 2	intel	0	20	23	1	90	1
+intel hd p3000	intel	0	21	23	1	85	1
+intel hd p4000	intel	0	33	40	2	65	1
+intel hd p4600	intel	0	54	121	2	100	0
+intel hd p4600 p4700	intel	0	33	39	2	100	0
+intel hd p530	intel	0	50	67	2	100	0
+intel hd p630	intel	0	50	47	2	100	0
+intel hd phdgd ivydrive 3 0	intel	0	12	16	0	100	0
+intel hd phdgd omega 5 0	intel	0	19	22	1	65	1
+intel hd phdgd skylake v2 0	intel	0	44	28	2	100	0
+intel hd phdgd skylake v2 9	intel	0	18	35	1	100	0
+intel hd r	intel	1	26	28	1	70	1
+intel hd unknown	intel	0	43	55	2	85	1
+intel hd wddm 1 3	intel	1	29	31	1	55	1
+intel hd whiskey lake 3x8 gt 2	intel	0	44	57	2	85	1
+intel hd xxx	intel	0	28	33	1	60	1
+intel hud 620	intel	0	34	42	2	75	1
+intel i gfx driver ci master 17921 dch ri 8gb	intel	0	145	227	3	100	1
+intel i gfx driver user master 125049 dch releaseinternal	intel	0	62	85	3	50	1
+intel i gfx driver user master 153630 dch ri	intel	0	91	131	3	95	1
+intel i gfx driver user master 167234 dch	intel	0	145	227	3	100	1
+intel i gfx driver user master 196243 dch	intel	0	38	47	2	90	1
+intel i gfx driver user master 196243 dch 16gb	intel	0	107	160	3	95	1
+intel i gfx driver user master 88579 dc	intel	0	41	52	2	100	1
+intel i gfx driver verify comp vulkan 363099 dch	intel	0	40	51	2	95	1
+intel incredible 4 express chipset	intel	0	21	24	1	100	1
+intel incredible hd 3000	intel	0	24	28	1	85	1
+intel iris 5100	intel	0	35	39	2	100	0
+intel iris 540	intel	0	65	73	3	100	0
+intel iris 550	intel	0	74	94	3	100	0
+intel iris 6000	intel	0	43	55	2	85	1
+intel iris 6100	intel	0	41	45	2	100	0
+intel iris 6200	intel	0	13	74	0	100	0
+intel iris 640	intel	0	24	48	1	100	0
+intel iris 650	intel	0	21	63	1	100	0
+intel iris p580	intel	0	12	38	0	100	0
+intel iris plus	intel	0	56	114	2	100	0
+intel iris plus 640	intel	0	83	69	3	100	0
+intel iris plus 645	intel	0	29	104	1	100	0
+intel iris plus 650	intel	0	79	96	3	100	0
+intel iris plus 655	intel	0	108	110	3	100	0
+intel iris plus 930	intel	0	24	28	1	80	1
+intel iris plus 940	intel	0	85	122	3	100	1
+intel iris plus g1	intel	0	30	61	2	100	0
+intel iris plus g7	intel	0	53	54	2	100	0
+intel iris plus gfx driver user comp media 21486 dc releaseinternal	intel	0	73	101	3	100	1
+intel iris plus releaseinternal	intel	0	54	72	2	75	1
+intel iris pro	intel	0	47	59	2	100	0
+intel iris pro 5200	intel	0	58	75	2	100	0
+intel iris pro 540	intel	0	43	54	2	95	1
+intel iris pro 550	intel	0	46	59	2	95	1
+intel iris pro 580	intel	0	58	106	2	100	0
+intel iris pro 6200	intel	0	73	93	3	100	0
+intel iris pro p5200	intel	0	49	64	2	90	1
+intel iris pro p580	intel	0	103	113	3	100	0
+intel iris pro p6300	intel	0	26	88	1	100	0
+intel iris xe	intel	0	103	182	3	100	0
+intel iris xe max	intel	0	130	197	3	100	0
+intel iris xe max 100	intel	0	65	88	3	60	1
+intel iris xe releaseinternal	intel	0	38	181	2	100	0
+intel iris xe ri	intel	0	48	205	2	100	0
+intel kabylake hd ult gt 2	intel	0	11	45	0	100	0
+intel kabylake hd ulx gt 2	intel	0	28	28	1	100	0
+intel kbl	intel	0	48	62	2	80	1
+intel kbl unknown	intel	0	49	73	2	100	0
+intel lakefield mobile controller	intel	0	52	69	2	75	1
+intel lnl	intel	0	149	236	3	100	1
+intel lntel lris pro	intel	0	15	15	1	50	1
+intel many integrated core acceleration card	intel	0	28	34	2	50	1
+intel media	intel	0	8	8	0	95	1
+intel media 500	intel	0	13	13	0	60	1
+intel media 600	intel	0	6	5	0	95	1
+intel media hd	intel	0	2	2	0	95	1
+intel microsoft iris xe	intel	0	27	32	1	60	1
+intel microsoft uhd	intel	0	22	25	1	80	1
+intel mobile 4 express chipset	intel	0	9	9	0	90	1
+intel mobile 4 express chipset v3	intel	0	20	23	1	75	1
+intel mobile 45 express chipset	intel	0	15	16	1	65	1
+intel mobile 965 express chipset	intel	0	6	5	0	95	1
+intel mobile controller 4905	intel	0	32	38	2	75	1
+intel mobile famiglia express chipset serie 4	intel	0	10	10	0	80	1
+intel mobile hd	intel	0	6	6	0	95	1
+intel mtl	intel	0	70	97	3	75	1
+intel neue hd 630	intel	0	34	42	2	85	1
+intel phdgd ivy 4	intel	0	37	40	2	100	0
+intel phdgd ivy 5	intel	0	41	52	2	100	1
+intel phdgd quantic c3	intel	0	19	21	1	80	1
+intel phdgd quebec 4.0 for mobile 4 express chipset	intel	0	18	20	1	75	1
+intel ptl	intel	0	107	159	3	95	1
+intel q45 q43 express chipset	intel	0	13	14	0	60	1
+intel raptorlake s mobile controller	intel	0	57	76	2	55	1
+intel ri	intel	0	134	208	3	100	1
+intel rkl gt 1	intel	0	51	68	2	85	1
+intel royal bna driver	intel	0	18	20	1	65	1
+intel rpl p	intel	0	62	85	3	65	1
+intel rpl s	intel	0	50	65	2	85	1
+intel rpl u	intel	0	53	70	2	65	1
+intel skl	intel	0	42	53	2	80	1
+intel skl unknown	intel	0	42	65	2	100	0
+intel skylake gt 2	intel	0	39	39	2	100	0
+intel skylake gt 4	intel	0	45	57	2	100	1
+intel tensor 1.0 driver hd 620	intel	0	48	62	2	85	1
+intel tensor 1.0 driver hd 630	intel	0	47	61	2	90	1
+intel tgl unknown	intel	0	39	49	2	100	1
+intel uhd 600	intel	0	17	19	1	100	0
+intel uhd 600 universal	intel	0	15	21	1	100	0
+intel uhd 605	intel	0	32	24	2	100	0
+intel uhd 610	intel	0	29	35	1	100	0
+intel uhd 615	intel	0	35	42	2	100	0
+intel uhd 617	intel	0	43	49	2	100	0
+intel uhd 620	intel	0	52	60	2	100	0
+intel uhd 630	intel	0	66	76	3	100	0
+intel uhd 710	intel	0	44	69	2	100	0
+intel uhd 730	intel	0	62	98	3	100	0
+intel uhd 750	intel	0	85	115	3	100	0
+intel uhd 770	intel	0	60	133	3	100	0
+intel uhd adl s gt 0 5	intel	0	45	58	2	85	1
+intel uhd adl s gt 1	intel	0	53	70	2	70	1
+intel uhd cml gt 1	intel	0	43	55	2	95	1
+intel uhd cml gt 2	intel	0	49	65	2	95	1
+intel uhd comet lake 3x8 gt 2	intel	0	46	59	2	100	1
+intel uhd dcl	intel	0	43	55	2	100	1
+intel uhd ehl	intel	0	42	53	2	90	1
+intel uhd g1	intel	0	57	60	2	100	0
+intel uhd gen10	intel	0	16	18	1	75	1
+intel uhd gen11 lp	intel	0	8	48	0	100	0
+intel uhd gen12 lp releaseinternal	intel	0	4	6	0	100	0
+intel uhd gfx driver user comp core 23599	intel	0	18	70	1	100	0
+intel uhd icl gt 1	intel	0	52	68	2	75	1
+intel uhd jsl	intel	0	47	61	2	90	1
+intel uhd lkf	intel	0	14	24	0	100	0
+intel uhd lkf gfx driver user comp core 19116 dch	intel	0	29	35	2	55	1
+intel uhd lkf releaseinternal	intel	0	26	30	1	80	1
+intel uhd p630	intel	0	63	84	3	100	0
+intel uhd p750	intel	0	53	70	2	80	1
+intel uhd releaseinternal	intel	0	22	104	1	100	0
+intel uhd ri	intel	0	37	48	2	100	0
+intel uhd tgl gt 1	intel	0	46	60	2	90	1
+intel uhd tgl gt 2	intel	0	51	68	2	75	1
+intel unified 3 d	intel	1	15	16	1	60	1
+intel unknown	intel	0	36	40	2	100	0
+intel whiskey lake uhd 620 lg gram	intel	0	40	51	2	95	1
+intel xe	intel	0	257	242	3	100	0
+intel xe releaseinternal	intel	0	151	562	3	100	0
+intel xe ri	intel	0	236	403	3	100	1
+intel xeon e3 1200 v3 4th gen core processor integrated controller	intel	0	25	17	1	100	0
+ion	other	0	5	5	0	100	1
+juice	other	0	61	82	2	50	1
+kbl	other	0	23	27	1	80	1
+lager	other	1	1	1	0	100	1
+leadcore innopower lc1860	other	1	54	61	3	45	1
+lg odin	other	1	3	3	0	100	1
+lisuan 7g100	other	1	103	118	3	90	1
+liverpool	other	0	15	17	1	60	1
+loveland	other	1	3	3	0	100	1
+maleoon 910	other	1	16	17	1	70	1
+maleoon 920	other	0	32	39	2	45	1
+maleoon 920a	other	0	32	39	2	50	1
+maleoon 920c	other	1	13	13	0	70	1
+maleoon 935	other	0	44	57	2	60	1
+maleoon 935a	other	0	39	49	2	60	1
+maleoon 935f	other	0	28	33	1	65	1
+marvell berlin	other	1	3	3	0	100	1
+marvell bg4ct dmp4l board	other	1	2	2	0	100	1
+marvell pxa1088	other	1	48	53	2	55	1
+marvell pxa1908	other	1	3	3	0	100	1
+marvell pxa1928	other	1	7	7	0	90	1
+marvell pxa1936	other	1	1	1	0	100	1
+marvell pxa1l88	other	1	9	9	0	85	1
+marvell pxa988	other	1	81	91	3	65	1
+marvell technology group ltd gc530 core	other	1	0	0	0	100	1
+marvell technology group ltd gc800 core	other	1	1	1	0	100	1
+marvell technology group ltd gc860 core	other	1	1	1	0	100	1
+matrox c420 lp pcie x16	other	0	25	28	1	60	1
+mediatek inc. sapphire 650	other	1	7	8	0	100	1
+mediatek mt5861	other	1	14	15	0	50	1
+mediatek mt5890	other	1	6	6	0	100	1
+mediatek mt5891	other	1	3	3	0	95	1
+mediatek mt6571	other	1	43	48	2	35	1
+mediatek mt6572	other	1	79	89	3	55	1
+mediatek mt6577	other	1	124	142	3	95	1
+mediatek mt6580	other	1	5	5	0	95	1
+mediatek mt6580m	other	1	6	6	0	100	1
+mediatek mt6582	other	1	35	38	2	40	1
+mediatek mt6589	other	1	84	95	3	80	1
+mediatek mt6591	other	1	15	16	0	50	1
+mediatek mt6592	other	1	20	21	1	45	1
+mediatek mt6595	other	1	2	2	0	100	1
+mediatek mt6732	other	1	12	12	0	75	1
+mediatek mt6732m	other	1	29	31	1	45	1
+mediatek mt6735	other	1	4	4	0	95	1
+mediatek mt6735m	other	1	6	6	0	95	1
+mediatek mt6735p	other	1	8	8	0	90	1
+mediatek mt6737	other	1	4	4	0	100	1
+mediatek mt6737t	other	1	2	2	0	100	1
+mediatek mt6750	other	1	2	2	0	100	1
+mediatek mt6750t	other	1	2	2	0	100	1
+mediatek mt6752	other	1	4	4	0	100	1
+mediatek mt6752m	other	1	2	2	0	100	1
+mediatek mt6753	other	1	1	1	0	100	1
+mediatek mt6753t	other	1	2	2	0	100	1
+mediatek mt6755	other	1	1	1	0	100	1
+mediatek mt6755bm	other	1	0	0	0	100	1
+mediatek mt6755m	other	1	1	1	0	100	1
+mediatek mt6755t	other	1	1	1	0	100	1
+mediatek mt6757	other	1	1	1	0	100	1
+mediatek mt6757ch	other	1	0	0	0	100	1
+mediatek mt6757v	other	1	0	0	0	100	1
+mediatek mt6795	other	1	1	1	0	100	1
+mediatek mt6795m	other	1	3	3	0	100	1
+mediatek mt6795t	other	1	3	3	0	100	1
+mediatek mt6797	other	1	1	1	0	100	1
+mediatek mt6797m	other	1	0	0	0	100	1
+mediatek mt6797t	other	1	1	0	0	100	1
+mediatek mt6797x	other	1	0	0	0	100	1
+mediatek mt6799	other	1	0	0	0	100	1
+mediatek mt8127	other	1	8	8	0	85	1
+mediatek mt8135	other	1	4	4	0	100	1
+mediatek mt8163	other	1	3	2	0	100	1
+mediatek mt8173	other	1	0	0	0	100	1
+mediatek mt8321	other	1	7	7	0	90	1
+mediatek mt8321m	other	1	6	6	0	100	1
+mediatek mt8685	other	1	23	24	1	35	1
+mediatek mt8732t	other	1	3	3	0	100	1
+mediatek mt8752	other	1	3	3	0	100	1
+mediatek mt8783	other	1	1	1	0	100	1
+mediatek mtk6589t	other	1	8	9	0	85	1
+medion akoya p7610	other	1	1	1	0	100	1
+microsoft	other	0	58	78	3	60	1
+microsoft corporation	other	0	11	10	0	100	0
+microsoft i gfx driver ci master 13293 dch i	other	0	14	15	1	55	1
+mobile media iconsole.tv evolution	other	0	24	13	1	100	0
+moore threads mtt s80	other	0	49	61	2	55	1
+mstar semiconductor	other	1	19	21	0	40	1
+mtt s80	other	1	31	33	1	55	1
+muji	other	1	4	4	0	100	1
+mumu gl vk	other	1	47	59	2	55	1
+musa gen1 104	other	0	50	65	2	50	1
+mvisor vgpu	other	0	65	83	3	100	0
+n1 auto	other	0	63	86	3	55	1
+navi 10	other	1	33	36	2	50	1
+navi 14	other	1	26	28	1	55	1
+navi 21	other	1	64	71	3	55	1
+navi 22	other	1	45	50	3	35	1
+nouveau nv106	other	0	16	9	1	100	0
+nouveau nv117	other	0	18	19	1	100	0
+nouveau nv118	other	0	0	0	0	100	0
+nouveau nv124	other	0	8	29	0	100	0
+nouveau nv126	other	0	19	21	1	100	0
+nouveau nv132	other	0	42	53	2	65	1
+nouveau nv134	other	0	35	40	2	100	0
+nouveau nv136	other	0	11	14	0	100	0
+nouveau nv137	other	0	18	19	1	100	0
+nouveau nv138	other	0	16	17	1	65	1
+nouveau nv162	other	0	38	47	2	65	1
+nouveau nv164	other	0	6	27	0	100	0
+nouveau nv166	other	0	33	41	1	50	1
+nouveau nv167	other	0	22	25	1	75	1
+nouveau nv168	other	0	7	26	0	100	0
+nouveau nv92	other	0	29	35	1	55	1
+nouveau nv98	other	0	9	8	0	95	1
+nouveau nva0	other	0	28	34	1	45	1
+nouveau nva8	other	0	7	7	0	100	1
+nouveau nvac	other	0	15	16	1	55	1
+nouveau nvc1	other	0	12	13	0	100	0
+nouveau nvc3	other	0	12	14	0	100	0
+nouveau nvc4	other	0	6	10	0	100	0
+nouveau nvce	other	0	7	12	0	100	0
+nouveau nvcf	other	0	17	20	1	100	0
+nouveau nvd7	other	0	15	15	1	50	1
+nouveau nvd9	other	0	10	9	0	90	1
+nouveau nve4	other	0	25	28	1	100	0
+nouveau nve6	other	0	13	15	0	100	0
+nouveau nve7	other	0	16	13	1	100	0
+nouveau nvf0	other	0	30	36	1	55	1
+nrx navi44	other	1	13	14	0	65	1
+null zx c860	other	0	1	1	0	100	1
+nvidia %nvidia dev.13b0.05cc.1028%	nvidia	0	85	121	3	100	1
+nvidia %nvidia dev.13d7.0580.1028%	nvidia	0	60	283	3	100	0
+nvidia a10	nvidia	0	337	614	3	100	1
+nvidia a10 12q	nvidia	0	293	521	3	100	1
+nvidia a10 24q	nvidia	0	257	445	3	100	1
+nvidia a10 2b	nvidia	0	45	531	2	100	0
+nvidia a10 2q	nvidia	0	244	419	3	100	1
+nvidia a10 4q	nvidia	0	46	186	2	100	0
+nvidia a10 6q	nvidia	0	183	300	3	100	1
+nvidia a10 8q	nvidia	0	233	397	3	100	1
+nvidia a100 80gb pcie	nvidia	0	404	757	3	100	1
+nvidia a100 pcie 40gb	nvidia	0	449	489	3	100	0
+nvidia a100 pcie 80gb	nvidia	0	316	568	3	100	1
+nvidia a100 sxm4 40gb	nvidia	0	296	527	3	100	1
+nvidia a100 sxm4 80gb	nvidia	0	308	552	3	100	1
+nvidia a100 sxm4 80gb mig 7g.80gb	nvidia	0	299	533	3	100	1
+nvidia a10g	nvidia	0	60	376	3	100	0
+nvidia a10m	nvidia	0	273	478	3	100	1
+nvidia a16	nvidia	0	177	289	3	100	1
+nvidia a16 16a	nvidia	0	192	316	3	100	1
+nvidia a16 16q	nvidia	0	211	353	3	100	1
+nvidia a16 1q	nvidia	0	167	270	3	100	1
+nvidia a16 2b	nvidia	0	45	324	2	100	0
+nvidia a16 2q	nvidia	0	168	272	3	100	1
+nvidia a16 4q	nvidia	0	199	331	3	100	1
+nvidia a16 8a	nvidia	0	187	308	3	100	1
+nvidia a16 8q	nvidia	0	186	305	3	100	1
+nvidia a2	nvidia	0	197	327	3	100	1
+nvidia a2 16q	nvidia	0	193	319	3	100	1
+nvidia a2 1q	nvidia	0	91	132	3	95	1
+nvidia a2 4q	nvidia	0	88	127	3	100	1
+nvidia a2 8q	nvidia	0	197	326	3	100	1
+nvidia a30	nvidia	0	280	494	3	100	1
+nvidia a30 1 6c mig 1g.6gb	nvidia	0	158	252	3	100	1
+nvidia a30 6c	nvidia	0	257	445	3	100	1
+nvidia a40	nvidia	0	252	304	3	100	0
+nvidia a40 12q	nvidia	0	314	564	3	100	1
+nvidia a40 16q	nvidia	0	312	560	3	100	1
+nvidia a40 1b	nvidia	0	35	273	2	100	0
+nvidia a40 24q	nvidia	0	339	617	3	100	1
+nvidia a40 2q	nvidia	0	30	569	2	100	0
+nvidia a40 48q	nvidia	0	291	516	3	100	1
+nvidia a40 4q	nvidia	0	59	457	2	100	0
+nvidia a40 6q	nvidia	0	300	535	3	100	1
+nvidia a40 8q	nvidia	0	57	327	2	100	0
+nvidia a800 40gb active	nvidia	0	378	702	3	100	1
+nvidia a800 80gb pcie	nvidia	0	287	508	3	100	1
+nvidia acer geforce g310m	nvidia	0	10	9	0	90	1
+nvidia acer geforce gt 240 m	nvidia	0	41	53	2	85	1
+nvidia acer geforce gt 420 m	nvidia	0	20	23	1	75	1
+nvidia amd a10 extreme radeon r8 4c+8g	nvidia	0	47	61	2	95	1
+nvidia amd geforce rtx 3060	nvidia	0	218	368	3	100	1
+nvidia amd geforce rtx 3090	nvidia	0	261	454	3	100	1
+nvidia amd geforce rtx 5060	nvidia	0	267	467	3	100	1
+nvidia amd xfx radeon rx 580 gts xxx	nvidia	0	222	375	3	100	1
+nvidia apple a10	nvidia	1	47	50	2	100	0
+nvidia apple a16	nvidia	1	60	198	3	100	0
+nvidia ashley	nvidia	0	30	180	2	100	0
+nvidia asus en8400gs	nvidia	0	12	13	0	60	1
+nvidia asus geforce 210	nvidia	0	12	13	0	80	1
+nvidia asus geforce 8400 gs	nvidia	0	6	6	0	100	1
+nvidia asus geforce 8500 gt	nvidia	0	12	12	0	70	1
+nvidia asus geforce 8600 gt	nvidia	0	29	34	1	55	1
+nvidia asus geforce 8800 gts	nvidia	0	49	64	2	75	1
+nvidia asus geforce 9500 gt	nvidia	0	39	48	2	70	1
+nvidia asus geforce 9600 gt	nvidia	0	53	71	2	60	1
+nvidia asus geforce gt 130 m	nvidia	0	34	42	2	55	1
+nvidia asus geforce gt 220	nvidia	0	25	30	1	70	1
+nvidia asus geforce gt 240 m	nvidia	0	32	39	2	65	1
+nvidia asus geforce gt 430	nvidia	0	34	34	2	100	0
+nvidia asus geforce gt 440	nvidia	0	21	41	1	100	0
+nvidia asus geforce gt 520	nvidia	0	12	13	0	100	0
+nvidia asus geforce gt 610	nvidia	0	15	19	1	100	0
+nvidia asus geforce gt 630	nvidia	0	31	41	2	100	0
+nvidia asus geforce gt 640	nvidia	0	34	59	2	100	0
+nvidia asus geforce gt 710	nvidia	0	31	32	2	100	0
+nvidia asus geforce gt 720	nvidia	0	33	40	2	100	1
+nvidia asus geforce gt 730	nvidia	0	28	38	1	100	0
+nvidia asus geforce gts 250	nvidia	0	42	53	2	65	1
+nvidia asus geforce gts 360 m	nvidia	0	19	21	1	85	1
+nvidia asus geforce gts 450	nvidia	0	43	56	2	100	0
+nvidia asus geforce gtx 1060	nvidia	0	38	149	2	100	0
+nvidia asus geforce gtx 1080	nvidia	0	120	841	3	100	0
+nvidia asus geforce gtx 285	nvidia	0	70	97	3	80	1
+nvidia asus geforce gtx 460	nvidia	0	59	99	2	100	0
+nvidia asus geforce gtx 470	nvidia	0	85	123	3	100	1
+nvidia asus geforce gtx 480	nvidia	0	59	102	2	100	0
+nvidia asus geforce gtx 550 ti	nvidia	0	54	68	2	100	0
+nvidia asus geforce gtx 560	nvidia	0	53	94	2	100	0
+nvidia asus geforce gtx 560 se	nvidia	0	59	84	2	100	0
+nvidia asus geforce gtx 560 ti	nvidia	0	58	128	2	100	0
+nvidia asus geforce gtx 570	nvidia	0	74	132	3	100	0
+nvidia asus geforce gtx 570 hd	nvidia	0	60	132	3	100	0
+nvidia asus geforce gtx 580	nvidia	0	57	139	2	100	0
+nvidia asus geforce gtx 660	nvidia	0	90	160	3	100	0
+nvidia asus geforce gtx 670	nvidia	0	60	247	3	100	0
+nvidia asus geforce gtx 750 ti	nvidia	0	59	154	2	100	0
+nvidia asus geforce gtx 760	nvidia	0	59	176	2	100	0
+nvidia asus geforce gtx 770	nvidia	0	60	219	3	100	0
+nvidia asus geforce gtx 780	nvidia	0	90	282	3	100	0
+nvidia asus geforce gtx 780 ti	nvidia	0	179	292	3	100	1
+nvidia asus geforce gtx 950	nvidia	0	59	154	2	100	0
+nvidia asus geforce gtx 960	nvidia	0	55	192	2	100	0
+nvidia asus geforce gtx 970	nvidia	0	59	165	2	100	0
+nvidia asus geforce gtx 980	nvidia	0	135	209	3	100	1
+nvidia asus geforce gtx 980 ti	nvidia	0	131	218	3	100	0
+nvidia b200	nvidia	0	314	563	3	100	1
+nvidia b300 sxm6 ac	nvidia	0	386	719	3	100	1
+nvidia bfg geforce 9800 gt	nvidia	0	50	66	2	75	1
+nvidia bfg geforce gtx 275	nvidia	0	71	99	3	80	1
+nvidia chip model	nvidia	0	59	104	2	100	0
+nvidia clevo geforce gtx 560 m	nvidia	0	64	87	3	65	1
+nvidia cmp 30hx	nvidia	0	60	456	3	100	0
+nvidia cmp 40hx	nvidia	0	261	453	3	100	1
+nvidia cmp 50hx	nvidia	0	234	399	3	100	1
+nvidia cmp 70hx	nvidia	0	183	300	3	100	1
+nvidia cmp 90hx	nvidia	0	215	361	3	100	1
+nvidia colorful geforce gtx 650	nvidia	0	84	121	3	100	1
+nvidia colorful geforce gtx 660	nvidia	0	145	228	3	100	1
+nvidia colorful geforce gtx 960	nvidia	0	60	148	3	100	0
+nvidia cyx patch p106 090	nvidia	0	138	215	3	100	1
+nvidia cyx patch p106 100	nvidia	0	206	344	3	100	1
+nvidia dell nvs 3100 m	nvidia	0	11	11	0	95	1
+nvidia dell nvs 5200 m	nvidia	0	27	34	1	100	0
+nvidia dell quadro 2000 m	nvidia	0	29	46	1	100	0
+nvidia dell quadro 3000 m	nvidia	0	47	61	2	85	1
+nvidia dell quadro fx 2800 m	nvidia	0	51	67	2	80	1
+nvidia dell quadro k1000m	nvidia	0	70	97	3	80	1
+nvidia device a1	nvidia	0	206	344	3	100	1
+nvidia devicemmmm	nvidia	0	293	520	3	100	1
+nvidia eizo med xn83	nvidia	0	60	602	3	100	0
+nvidia eizo quadro med xn30lp	nvidia	0	76	108	3	90	1
+nvidia elitegroup geforce 9400 gt	nvidia	0	64	88	3	70	1
+nvidia elitegroup geforce 9500 gt	nvidia	0	26	30	1	75	1
+nvidia elitegroup geforce 9600 gt	nvidia	0	24	28	1	75	1
+nvidia elitegroup geforce gts 250	nvidia	0	61	82	3	60	1
+nvidia elitegroup geforce gtx 460	nvidia	0	59	99	2	100	0
+nvidia essigstudios grid k2	nvidia	0	77	109	3	90	1
+nvidia evga geforce 210	nvidia	0	16	17	1	70	1
+nvidia evga geforce 8400 gs	nvidia	0	12	12	0	75	1
+nvidia evga geforce 8800 gt	nvidia	0	61	83	3	55	1
+nvidia evga geforce 9400 gt	nvidia	0	19	21	1	75	1
+nvidia evga geforce 9800 gtx	nvidia	0	57	76	3	50	1
+nvidia evga geforce gt 220	nvidia	0	42	54	2	85	1
+nvidia evga geforce gt 240	nvidia	0	44	56	2	85	1
+nvidia evga geforce gt 545	nvidia	0	36	55	2	100	0
+nvidia evga geforce gt 630	nvidia	0	60	82	3	60	1
+nvidia evga geforce gt 640	nvidia	0	60	61	3	100	0
+nvidia evga geforce gt 710	nvidia	0	29	31	1	100	0
+nvidia evga geforce gt 730	nvidia	0	59	62	2	100	0
+nvidia evga geforce gt 740	nvidia	0	45	51	2	100	0
+nvidia evga geforce gts 450	nvidia	0	56	74	2	55	1
+nvidia evga geforce gtx 1050 ti	nvidia	0	60	288	3	100	0
+nvidia evga geforce gtx 1070	nvidia	0	86	504	3	100	0
+nvidia evga geforce gtx 1080 ti	nvidia	0	60	264	3	100	0
+nvidia evga geforce gtx 260	nvidia	0	67	92	3	75	1
+nvidia evga geforce gtx 275	nvidia	0	71	98	3	70	1
+nvidia evga geforce gtx 460	nvidia	0	69	95	3	80	1
+nvidia evga geforce gtx 550 ti	nvidia	0	69	96	3	100	1
+nvidia evga geforce gtx 560	nvidia	0	71	99	3	100	1
+nvidia evga geforce gtx 560 ti	nvidia	0	59	113	2	100	0
+nvidia evga geforce gtx 570	nvidia	0	60	162	3	100	0
+nvidia evga geforce gtx 570 rev. 2	nvidia	0	113	170	3	100	1
+nvidia evga geforce gtx 580	nvidia	0	59	143	2	100	0
+nvidia evga geforce gtx 650	nvidia	0	87	87	3	100	0
+nvidia evga geforce gtx 650 ti	nvidia	0	116	94	3	100	0
+nvidia evga geforce gtx 650 ti boost	nvidia	0	56	71	2	100	0
+nvidia evga geforce gtx 660	nvidia	0	64	87	3	70	1
+nvidia evga geforce gtx 660 ti	nvidia	0	59	96	2	100	0
+nvidia evga geforce gtx 680	nvidia	0	59	123	2	100	0
+nvidia evga geforce gtx 750 ti	nvidia	0	89	162	3	100	0
+nvidia evga geforce gtx 760	nvidia	0	119	195	3	100	0
+nvidia evga geforce gtx 780	nvidia	0	60	335	3	100	0
+nvidia evga geforce gtx 950	nvidia	0	68	94	3	65	1
+nvidia evga geforce gtx 960	nvidia	0	59	208	2	100	0
+nvidia evga geforce gtx 970	nvidia	0	120	473	3	100	0
+nvidia evga geforce gtx 980	nvidia	0	60	233	3	100	0
+nvidia evga geforce gtx 980 ti	nvidia	0	60	177	3	100	0
+nvidia g96 board	nvidia	0	25	29	1	75	1
+nvidia ga104gl	nvidia	0	60	639	3	100	0
+nvidia gainward geforce 210	nvidia	0	13	14	0	70	1
+nvidia gainward geforce 8800 gts	nvidia	0	35	43	2	65	1
+nvidia gainward geforce 9500 gt	nvidia	0	25	29	1	80	1
+nvidia gainward geforce 9600 gt	nvidia	0	35	43	2	70	1
+nvidia gainward geforce gt 630	nvidia	0	28	42	1	100	0
+nvidia gainward geforce gts 450	nvidia	0	55	73	2	100	0
+nvidia gainward geforce gtx 285	nvidia	0	72	100	3	80	1
+nvidia gainward geforce gtx 460	nvidia	0	57	87	2	100	0
+nvidia gainward geforce gtx 550 ti	nvidia	0	66	76	3	100	0
+nvidia gainward geforce gtx 560 ti	nvidia	0	35	69	2	100	0
+nvidia gainward geforce gtx 570	nvidia	0	60	129	3	100	0
+nvidia gainward geforce gtx 580	nvidia	0	123	188	3	100	1
+nvidia gainward geforce gtx 650 ti	nvidia	0	71	99	3	85	1
+nvidia gainward geforce gtx 750 ti	nvidia	0	60	124	3	100	0
+nvidia gb10	nvidia	0	336	610	3	100	1
+nvidia gb300	nvidia	0	318	573	3	100	1
+nvidia geforce 210	nvidia	0	8	9	0	100	0
+nvidia geforce 250 gts	nvidia	0	63	85	3	60	1
+nvidia geforce 305 m	nvidia	0	12	12	0	70	1
+nvidia geforce 310	nvidia	0	11	11	0	90	1
+nvidia geforce 310 m	nvidia	0	13	13	0	70	1
+nvidia geforce 315	nvidia	0	16	17	1	70	1
+nvidia geforce 315 m	nvidia	0	13	14	0	60	1
+nvidia geforce 320 m	nvidia	0	14	14	0	65	1
+nvidia geforce 320 m integrated	nvidia	0	18	20	1	70	1
+nvidia geforce 405	nvidia	0	11	11	0	75	1
+nvidia geforce 410 m	nvidia	0	19	19	1	100	0
+nvidia geforce 505	nvidia	0	10	11	0	100	1
+nvidia geforce 510	nvidia	0	14	15	0	100	0
+nvidia geforce 605	nvidia	0	15	18	1	100	0
+nvidia geforce 610 m	nvidia	0	33	24	2	100	0
+nvidia geforce 610 m 710 m 810 m 820 m gt 620 m 625 m 630 m 720 m	nvidia	0	49	33	2	100	0
+nvidia geforce 6100	nvidia	0	9	9	0	85	1
+nvidia geforce 6100 nforce 400	nvidia	0	8	8	0	65	1
+nvidia geforce 6100 nforce 405	nvidia	0	5	4	0	100	1
+nvidia geforce 615	nvidia	0	21	26	1	100	0
+nvidia geforce 6150 le	nvidia	0	3	3	0	100	1
+nvidia geforce 6150 se nforce 430	nvidia	0	4	4	0	100	1
+nvidia geforce 6200 turbocache	nvidia	0	6	6	0	90	1
+nvidia geforce 6600	nvidia	0	6	5	0	95	1
+nvidia geforce 6600 le	nvidia	0	4	4	0	100	1
+nvidia geforce 6700 xl	nvidia	0	12	13	0	80	1
+nvidia geforce 6800	nvidia	0	9	9	0	95	1
+nvidia geforce 7000 m nforce 610 m	nvidia	0	6	5	0	90	1
+nvidia geforce 7025	nvidia	0	7	6	0	100	1
+nvidia geforce 7025 nforce 630a	nvidia	0	3	2	0	100	1
+nvidia geforce 705 m	nvidia	0	21	24	1	100	0
+nvidia geforce 7050	nvidia	0	14	14	0	60	1
+nvidia geforce 7050 pv nforce 630a	nvidia	0	3	2	0	100	1
+nvidia geforce 710 m	nvidia	0	45	33	2	100	0
+nvidia geforce 7100 gs	nvidia	0	5	5	0	100	1
+nvidia geforce 7100 nforce 630i	nvidia	0	4	3	0	100	1
+nvidia geforce 710a	nvidia	0	16	34	1	100	0
+nvidia geforce 7150 m nforce 630 m	nvidia	0	3	3	0	100	1
+nvidia geforce 7200 gs 7300 se	nvidia	0	5	4	0	100	1
+nvidia geforce 7300 gs	nvidia	0	6	5	0	100	1
+nvidia geforce 7300 gt	nvidia	0	7	7	0	100	1
+nvidia geforce 7300 le	nvidia	0	6	5	0	100	1
+nvidia geforce 7300 se	nvidia	0	12	13	0	60	1
+nvidia geforce 730a	nvidia	0	35	35	2	100	0
+nvidia geforce 7600 gs	nvidia	0	8	7	0	100	1
+nvidia geforce 7600 gt	nvidia	0	11	11	0	80	1
+nvidia geforce 7800 gt	nvidia	0	70	97	3	85	1
+nvidia geforce 7800 gtx	nvidia	0	15	16	1	65	1
+nvidia geforce 7900 gs	nvidia	0	15	16	1	50	1
+nvidia geforce 7900 gtx	nvidia	0	16	17	1	65	1
+nvidia geforce 800 m	nvidia	0	21	24	1	100	0
+nvidia geforce 810 m	nvidia	0	30	29	2	100	0
+nvidia geforce 810a	nvidia	0	28	33	1	70	1
+nvidia geforce 820 m	nvidia	0	23	38	1	100	0
+nvidia geforce 8200	nvidia	0	12	12	0	75	1
+nvidia geforce 8200 m g	nvidia	0	5	4	0	100	1
+nvidia geforce 820a	nvidia	0	33	41	2	100	0
+nvidia geforce 825 m	nvidia	0	66	90	3	65	1
+nvidia geforce 830 m	nvidia	0	44	57	2	100	0
+nvidia geforce 8300	nvidia	0	5	5	0	100	1
+nvidia geforce 8300 gs	nvidia	0	10	9	0	85	1
+nvidia geforce 830a	nvidia	0	47	56	2	100	0
+nvidia geforce 840 m	nvidia	0	44	66	2	100	0
+nvidia geforce 8400	nvidia	0	8	8	0	95	1
+nvidia geforce 8400 gs	nvidia	0	4	3	0	100	0
+nvidia geforce 8400 gs rev. 2	nvidia	0	8	7	0	90	1
+nvidia geforce 8400 gs rev. 3	nvidia	0	4	5	0	100	0
+nvidia geforce 8400 m g	nvidia	0	13	14	1	50	1
+nvidia geforce 8400 m gs	nvidia	0	7	7	0	100	1
+nvidia geforce 8400 m gt	nvidia	0	10	10	0	95	1
+nvidia geforce 8400gs	nvidia	0	7	7	0	100	1
+nvidia geforce 8400gs pci	nvidia	0	10	10	0	90	1
+nvidia geforce 840a	nvidia	0	36	43	2	100	0
+nvidia geforce 845 m	nvidia	0	56	89	2	100	0
+nvidia geforce 8500 gt	nvidia	0	9	9	0	90	1
+nvidia geforce 8600 gs	nvidia	0	14	15	1	50	1
+nvidia geforce 8600 gt	nvidia	0	7	5	0	100	0
+nvidia geforce 8600 gts	nvidia	0	28	41	1	100	0
+nvidia geforce 8600 m gs	nvidia	0	12	12	0	65	1
+nvidia geforce 8600 m gt	nvidia	0	13	14	1	55	1
+nvidia geforce 8700 m gt	nvidia	0	17	18	1	70	1
+nvidia geforce 8800 gs	nvidia	0	38	47	2	65	1
+nvidia geforce 8800 gt	nvidia	0	38	48	2	75	1
+nvidia geforce 8800 gts	nvidia	0	36	44	2	80	1
+nvidia geforce 8800 gts 512	nvidia	0	47	60	2	95	1
+nvidia geforce 8800 gtx	nvidia	0	47	60	2	90	1
+nvidia geforce 8800 gtx pci	nvidia	0	58	78	2	55	1
+nvidia geforce 8800 m gts	nvidia	0	20	23	1	85	1
+nvidia geforce 8800 m gtx	nvidia	0	45	58	2	75	1
+nvidia geforce 8800 ultra	nvidia	0	74	103	3	85	1
+nvidia geforce 910 m	nvidia	0	42	43	2	100	0
+nvidia geforce 9100	nvidia	0	6	6	0	95	1
+nvidia geforce 9100 m g	nvidia	0	6	5	0	100	1
+nvidia geforce 9100 m g integrated	nvidia	0	12	12	0	70	1
+nvidia geforce 920 m	nvidia	0	56	47	2	100	0
+nvidia geforce 920 mx	nvidia	0	47	58	2	100	0
+nvidia geforce 9200	nvidia	0	6	6	0	100	1
+nvidia geforce 9200 m ge	nvidia	0	10	10	0	90	1
+nvidia geforce 9200 m gs	nvidia	0	7	7	0	95	1
+nvidia geforce 920a	nvidia	0	49	65	2	85	1
+nvidia geforce 930 m	nvidia	0	60	63	3	100	0
+nvidia geforce 930 mx	nvidia	0	55	68	2	100	0
+nvidia geforce 9300 ge	nvidia	0	4	3	0	100	1
+nvidia geforce 9300 m	nvidia	0	12	13	0	70	1
+nvidia geforce 9300 m g	nvidia	0	9	9	0	95	1
+nvidia geforce 9300 m gs	nvidia	0	7	7	0	100	1
+nvidia geforce 9300 nforce 730i	nvidia	0	6	8	0	100	0
+nvidia geforce 930a	nvidia	0	55	67	2	100	0
+nvidia geforce 940 m	nvidia	0	47	67	2	100	0
+nvidia geforce 940 mx	nvidia	0	58	75	2	100	0
+nvidia geforce 9400	nvidia	0	8	8	0	100	1
+nvidia geforce 9400 gt	nvidia	0	29	35	1	100	0
+nvidia geforce 9400 integrated	nvidia	0	9	9	0	85	1
+nvidia geforce 9400 m	nvidia	0	8	8	0	95	1
+nvidia geforce 9400 m g	nvidia	0	10	10	0	80	1
+nvidia geforce 9400 m g integrated	nvidia	0	10	10	0	85	1
+nvidia geforce 9400 m ion	nvidia	0	12	12	0	70	1
+nvidia geforce 940a	nvidia	0	58	77	2	100	0
+nvidia geforce 945 m	nvidia	0	60	109	3	100	0
+nvidia geforce 945a	nvidia	0	77	108	3	95	1
+nvidia geforce 9500 gt	nvidia	0	12	12	0	70	1
+nvidia geforce 9500 gt pci 3dnow!	nvidia	0	34	41	2	65	1
+nvidia geforce 9500 m gs	nvidia	0	12	13	0	75	1
+nvidia geforce 9600 gs	nvidia	0	40	50	2	80	1
+nvidia geforce 9600 gso	nvidia	0	36	45	2	75	1
+nvidia geforce 9600 gso 512	nvidia	0	26	31	1	65	1
+nvidia geforce 9600 gt	nvidia	0	2	2	0	100	0
+nvidia geforce 9600 m gs	nvidia	0	16	18	1	75	1
+nvidia geforce 9600 m gt	nvidia	0	18	14	1	100	0
+nvidia geforce 9600 m gt geforce gt 220 m	nvidia	0	29	35	1	65	1
+nvidia geforce 9650 m gt	nvidia	0	61	82	3	55	1
+nvidia geforce 9700 m gt	nvidia	0	20	23	1	95	1
+nvidia geforce 9700 m gts	nvidia	0	41	52	2	80	1
+nvidia geforce 9800 gt	nvidia	0	46	56	2	100	0
+nvidia geforce 9800 gtx	nvidia	0	45	58	2	85	1
+nvidia geforce 9800 gtx 9800 gtx+	nvidia	0	59	68	2	100	0
+nvidia geforce 9800 gtx+	nvidia	0	77	109	3	95	1
+nvidia geforce 9800 gx2	nvidia	0	50	65	2	80	1
+nvidia geforce 9800 m gs	nvidia	0	20	22	1	100	1
+nvidia geforce 9800 m gt	nvidia	0	36	44	2	90	1
+nvidia geforce 9800 m gts	nvidia	0	42	53	2	95	1
+nvidia geforce 9800gt	nvidia	0	55	73	2	55	1
+nvidia geforce fx 5500	nvidia	0	79	112	3	90	1
+nvidia geforce g 103 m	nvidia	0	8	7	0	100	1
+nvidia geforce g 105 m	nvidia	0	8	8	0	100	1
+nvidia geforce g100	nvidia	0	8	8	0	95	1
+nvidia geforce g102m	nvidia	0	7	7	0	85	1
+nvidia geforce g105m	nvidia	0	11	11	0	90	1
+nvidia geforce g205m	nvidia	0	13	13	0	65	1
+nvidia geforce g210	nvidia	0	8	8	0	100	1
+nvidia geforce g210m	nvidia	0	12	12	0	80	1
+nvidia geforce g310m	nvidia	0	12	13	0	65	1
+nvidia geforce go 6100	nvidia	0	14	15	1	50	1
+nvidia geforce go 6150	nvidia	0	4	3	0	100	1
+nvidia geforce go 7300	nvidia	0	6	5	0	100	1
+nvidia geforce go 7400	nvidia	0	7	6	0	95	1
+nvidia geforce go 7600	nvidia	0	16	17	1	60	1
+nvidia geforce go 7800 gtx	nvidia	0	11	11	0	90	1
+nvidia geforce go 7900 gs	nvidia	0	13	14	0	60	1
+nvidia geforce go 7950 gtx	nvidia	0	15	16	1	50	1
+nvidia geforce gt 1010	nvidia	0	94	88	3	100	0
+nvidia geforce gt 1030	nvidia	0	60	139	3	100	0
+nvidia geforce gt 120	nvidia	0	60	111	3	100	0
+nvidia geforce gt 120 m	nvidia	0	17	19	1	70	1
+nvidia geforce gt 130	nvidia	0	38	47	2	90	1
+nvidia geforce gt 130 m	nvidia	0	18	20	1	70	1
+nvidia geforce gt 220	nvidia	0	19	21	1	95	1
+nvidia geforce gt 220 m	nvidia	0	18	20	1	90	1
+nvidia geforce gt 230	nvidia	0	25	29	1	80	1
+nvidia geforce gt 230 m	nvidia	0	20	22	1	90	1
+nvidia geforce gt 240	nvidia	0	32	30	2	100	0
+nvidia geforce gt 240 m	nvidia	0	21	23	1	95	1
+nvidia geforce gt 320	nvidia	0	26	30	1	90	1
+nvidia geforce gt 320 m	nvidia	0	24	15	1	100	0
+nvidia geforce gt 325 m	nvidia	0	24	27	1	95	1
+nvidia geforce gt 330	nvidia	0	31	38	2	60	1
+nvidia geforce gt 330 m	nvidia	0	23	27	1	100	1
+nvidia geforce gt 335 m	nvidia	0	27	32	1	70	1
+nvidia geforce gt 340	nvidia	0	31	37	2	60	1
+nvidia geforce gt 415 m	nvidia	0	21	17	1	100	0
+nvidia geforce gt 420	nvidia	0	19	24	1	100	0
+nvidia geforce gt 420 m	nvidia	0	29	29	1	100	0
+nvidia geforce gt 425 m	nvidia	0	12	33	0	100	0
+nvidia geforce gt 430	nvidia	0	28	38	1	100	0
+nvidia geforce gt 435 m	nvidia	0	27	38	1	100	0
+nvidia geforce gt 440	nvidia	0	30	46	2	100	0
+nvidia geforce gt 445 m	nvidia	0	59	54	2	100	0
+nvidia geforce gt 520	nvidia	0	15	19	1	100	0
+nvidia geforce gt 520 m	nvidia	0	27	22	1	100	0
+nvidia geforce gt 520 m pci	nvidia	0	30	36	2	60	1
+nvidia geforce gt 520 mx	nvidia	0	32	26	2	100	0
+nvidia geforce gt 525 m	nvidia	0	22	35	1	100	0
+nvidia geforce gt 530	nvidia	0	28	38	1	100	0
+nvidia geforce gt 540 m	nvidia	0	36	39	2	100	0
+nvidia geforce gt 545	nvidia	0	54	74	2	100	0
+nvidia geforce gt 550 m	nvidia	0	36	45	2	100	0
+nvidia geforce gt 555 m	nvidia	0	35	51	2	100	0
+nvidia geforce gt 555 m 635 m	nvidia	0	36	46	2	100	0
+nvidia geforce gt 560 m	nvidia	0	53	70	2	65	1
+nvidia geforce gt 610	nvidia	0	14	18	0	100	0
+nvidia geforce gt 620	nvidia	0	18	23	1	100	0
+nvidia geforce gt 620 m	nvidia	0	26	33	1	100	0
+nvidia geforce gt 620 m 630 m 635 m 640 m le	nvidia	0	38	40	2	100	0
+nvidia geforce gt 620 oem	nvidia	0	18	23	1	100	0
+nvidia geforce gt 625	nvidia	0	19	24	1	100	0
+nvidia geforce gt 625 m	nvidia	0	41	37	2	100	0
+nvidia geforce gt 630	nvidia	0	28	37	1	100	0
+nvidia geforce gt 630 m	nvidia	0	45	38	2	100	0
+nvidia geforce gt 630 oem	nvidia	0	33	37	2	100	0
+nvidia geforce gt 630 rev. 2	nvidia	0	26	21	1	100	0
+nvidia geforce gt 635	nvidia	0	29	48	1	100	0
+nvidia geforce gt 635 m	nvidia	0	41	42	2	100	0
+nvidia geforce gt 640	nvidia	0	48	61	2	100	0
+nvidia geforce gt 640 m	nvidia	0	32	52	2	100	0
+nvidia geforce gt 640 m le	nvidia	0	37	49	2	100	0
+nvidia geforce gt 640 m mac	nvidia	0	45	55	2	100	0
+nvidia geforce gt 640 oem	nvidia	0	48	63	2	100	0
+nvidia geforce gt 640 rev. 2	nvidia	0	54	78	2	100	0
+nvidia geforce gt 645	nvidia	0	28	33	2	50	1
+nvidia geforce gt 645 m	nvidia	0	59	61	2	100	0
+nvidia geforce gt 650 m	nvidia	0	53	70	2	100	0
+nvidia geforce gt 650 m mac	nvidia	0	53	61	2	100	0
+nvidia geforce gt 705	nvidia	0	14	17	0	100	0
+nvidia geforce gt 710	nvidia	0	26	31	1	100	0
+nvidia geforce gt 710 m	nvidia	0	44	34	2	100	0
+nvidia geforce gt 710b	nvidia	0	26	34	1	100	0
+nvidia geforce gt 720	nvidia	0	25	33	1	100	0
+nvidia geforce gt 720 m	nvidia	0	39	32	2	100	0
+nvidia geforce gt 720a	nvidia	0	39	49	2	90	1
+nvidia geforce gt 730	nvidia	0	29	46	1	100	0
+nvidia geforce gt 730 m	nvidia	0	46	49	2	100	0
+nvidia geforce gt 730a	nvidia	0	23	32	1	100	0
+nvidia geforce gt 735 m	nvidia	0	25	35	1	100	0
+nvidia geforce gt 740	nvidia	0	55	79	2	100	0
+nvidia geforce gt 740 m	nvidia	0	56	47	2	100	0
+nvidia geforce gt 740 oc	nvidia	0	62	85	3	55	1
+nvidia geforce gt 740a	nvidia	0	46	60	2	95	1
+nvidia geforce gt 745 m	nvidia	0	53	66	2	100	0
+nvidia geforce gt 745a	nvidia	0	40	50	2	100	1
+nvidia geforce gt 750 m	nvidia	0	46	68	2	100	0
+nvidia geforce gt 750 m mac	nvidia	0	55	72	2	100	0
+nvidia geforce gt 755 m	nvidia	0	57	100	2	100	0
+nvidia geforce gt 755 m mac	nvidia	0	42	73	2	100	0
+nvidia geforce gt 820 m	nvidia	0	40	41	2	100	0
+nvidia geforce gts 160 m	nvidia	0	43	55	2	80	1
+nvidia geforce gts 240	nvidia	0	50	65	2	80	1
+nvidia geforce gts 250	nvidia	0	50	52	2	100	0
+nvidia geforce gts 250 m	nvidia	0	30	36	1	55	1
+nvidia geforce gts 350 m	nvidia	0	30	35	2	50	1
+nvidia geforce gts 360 m	nvidia	0	35	44	2	85	1
+nvidia geforce gts 450	nvidia	0	54	77	2	100	0
+nvidia geforce gts 450 rev. 2	nvidia	0	39	65	2	100	0
+nvidia geforce gts 9600	nvidia	0	50	66	2	80	1
+nvidia geforce gtx 1050	nvidia	0	60	255	3	100	0
+nvidia geforce gtx 1050 3 gb max q	nvidia	0	143	224	3	100	1
+nvidia geforce gtx 1050 3gb	nvidia	0	60	273	3	100	0
+nvidia geforce gtx 1050 mobile	nvidia	0	60	240	3	100	0
+nvidia geforce gtx 1050 ti	nvidia	0	60	228	3	100	0
+nvidia geforce gtx 1050 ti mobile	nvidia	0	164	321	3	100	0
+nvidia geforce gtx 1050 ti with max q design	nvidia	0	60	312	3	100	0
+nvidia geforce gtx 1050 with max q design	nvidia	0	60	225	3	100	0
+nvidia geforce gtx 1060	nvidia	0	60	453	3	100	0
+nvidia geforce gtx 1060 3gb	nvidia	0	60	441	3	100	0
+nvidia geforce gtx 1060 5gb	nvidia	0	57	410	2	100	0
+nvidia geforce gtx 1060 6gb	nvidia	0	60	357	3	100	0
+nvidia geforce gtx 1060 6gb rev. 2	nvidia	0	258	448	3	100	1
+nvidia geforce gtx 1060 m	nvidia	0	251	433	3	100	1
+nvidia geforce gtx 1060 mobile	nvidia	0	220	432	3	100	0
+nvidia geforce gtx 1060 mobile 6gb	nvidia	0	90	403	3	100	0
+nvidia geforce gtx 1060 se 3gb	nvidia	0	149	294	3	100	0
+nvidia geforce gtx 1060 with max q design	nvidia	0	60	442	3	100	0
+nvidia geforce gtx 1070	nvidia	0	60	564	3	100	0
+nvidia geforce gtx 1070 a17	nvidia	0	60	668	3	100	0
+nvidia geforce gtx 1070 mobile	nvidia	0	75	379	3	100	0
+nvidia geforce gtx 1070 ti	nvidia	0	60	435	3	100	0
+nvidia geforce gtx 1070 with max q design	nvidia	0	144	561	3	100	0
+nvidia geforce gtx 1070 with maxq design	nvidia	0	60	452	3	100	0
+nvidia geforce gtx 1080	nvidia	0	60	464	3	100	0
+nvidia geforce gtx 1080 mobile	nvidia	0	75	523	3	100	0
+nvidia geforce gtx 1080 ti	nvidia	0	60	598	3	100	0
+nvidia geforce gtx 1080 with max q design	nvidia	0	103	573	3	100	0
+nvidia geforce gtx 1180	nvidia	0	60	556	3	100	0
+nvidia geforce gtx 1630	nvidia	0	60	245	3	100	0
+nvidia geforce gtx 1650	nvidia	0	60	395	3	100	0
+nvidia geforce gtx 1650 )	nvidia	0	118	179	3	100	1
+nvidia geforce gtx 1650 mobile max q	nvidia	0	60	329	3	100	0
+nvidia geforce gtx 1650 super	nvidia	0	60	512	3	100	0
+nvidia geforce gtx 1650 super )	nvidia	0	57	77	2	55	1
+nvidia geforce gtx 1650 ti	nvidia	0	120	418	3	100	0
+nvidia geforce gtx 1650 ti mobile	nvidia	0	144	404	3	100	0
+nvidia geforce gtx 1650 ti with max q design	nvidia	0	60	371	3	100	0
+nvidia geforce gtx 1650 with max q design	nvidia	0	60	338	3	100	0
+nvidia geforce gtx 1660	nvidia	0	60	532	3	100	0
+nvidia geforce gtx 1660 super	nvidia	0	60	617	3	100	0
+nvidia geforce gtx 1660 super )	nvidia	0	179	291	3	100	1
+nvidia geforce gtx 1660 ti	nvidia	0	67	591	3	100	0
+nvidia geforce gtx 1660 ti )	nvidia	0	187	308	3	100	1
+nvidia geforce gtx 1660 ti mobile	nvidia	0	244	504	3	100	0
+nvidia geforce gtx 1660 ti rev. a	nvidia	0	286	505	3	100	1
+nvidia geforce gtx 1660 ti with max q design	nvidia	0	90	478	3	100	0
+nvidia geforce gtx 260	nvidia	0	48	63	2	80	1
+nvidia geforce gtx 260 m	nvidia	0	34	42	2	85	1
+nvidia geforce gtx 275	nvidia	0	60	81	2	55	1
+nvidia geforce gtx 280	nvidia	0	44	54	2	100	0
+nvidia geforce gtx 280 m	nvidia	0	47	62	2	90	1
+nvidia geforce gtx 285	nvidia	0	69	95	3	85	1
+nvidia geforce gtx 285 m	nvidia	0	29	35	1	55	1
+nvidia geforce gtx 295	nvidia	0	28	80	1	100	0
+nvidia geforce gtx 460	nvidia	0	59	130	2	100	0
+nvidia geforce gtx 460 m	nvidia	0	49	63	2	100	0
+nvidia geforce gtx 460 oem	nvidia	0	60	123	3	100	0
+nvidia geforce gtx 460 se	nvidia	0	41	119	2	100	0
+nvidia geforce gtx 460 v2	nvidia	0	60	144	3	100	0
+nvidia geforce gtx 465	nvidia	0	60	142	3	100	0
+nvidia geforce gtx 470	nvidia	0	60	183	3	100	0
+nvidia geforce gtx 470 m	nvidia	0	12	102	0	100	0
+nvidia geforce gtx 480	nvidia	0	60	203	3	100	0
+nvidia geforce gtx 480 mp	nvidia	0	87	125	3	100	1
+nvidia geforce gtx 550 ti	nvidia	0	56	101	2	100	0
+nvidia geforce gtx 555	nvidia	0	58	119	2	100	0
+nvidia geforce gtx 560	nvidia	0	60	160	3	100	0
+nvidia geforce gtx 560 m	nvidia	0	54	81	2	100	0
+nvidia geforce gtx 560 se	nvidia	0	76	122	3	100	0
+nvidia geforce gtx 560 ti	nvidia	0	60	181	3	100	0
+nvidia geforce gtx 560 ti 448 cores	nvidia	0	60	221	3	100	0
+nvidia geforce gtx 560 ti oem	nvidia	0	111	172	3	100	0
+nvidia geforce gtx 570	nvidia	0	60	124	3	100	0
+nvidia geforce gtx 570 m	nvidia	0	68	50	3	100	0
+nvidia geforce gtx 570 rev. 2	nvidia	0	60	233	3	100	0
+nvidia geforce gtx 580	nvidia	0	60	249	3	100	0
+nvidia geforce gtx 580 m	nvidia	0	79	132	3	100	0
+nvidia geforce gtx 590	nvidia	0	59	195	2	100	0
+nvidia geforce gtx 645	nvidia	0	57	88	2	100	0
+nvidia geforce gtx 650	nvidia	0	57	82	2	100	0
+nvidia geforce gtx 650 oem	nvidia	0	59	76	2	100	0
+nvidia geforce gtx 650 ti	nvidia	0	60	133	3	100	0
+nvidia geforce gtx 650 ti boost	nvidia	0	60	120	3	100	0
+nvidia geforce gtx 660	nvidia	0	60	189	3	100	0
+nvidia geforce gtx 660 m	nvidia	0	63	80	3	100	0
+nvidia geforce gtx 660 m mac	nvidia	0	38	63	2	100	0
+nvidia geforce gtx 660 oem	nvidia	0	58	214	2	100	0
+nvidia geforce gtx 660 ti	nvidia	0	60	178	3	100	0
+nvidia geforce gtx 670	nvidia	0	60	270	3	100	0
+nvidia geforce gtx 670 m	nvidia	0	58	110	2	100	0
+nvidia geforce gtx 670 mx	nvidia	0	60	116	3	100	0
+nvidia geforce gtx 675 m	nvidia	0	37	81	2	100	0
+nvidia geforce gtx 675 mx	nvidia	0	57	140	2	100	0
+nvidia geforce gtx 675 mx mac	nvidia	0	60	186	3	100	0
+nvidia geforce gtx 680	nvidia	0	60	288	3	100	0
+nvidia geforce gtx 680 m	nvidia	0	49	116	2	100	0
+nvidia geforce gtx 680 mx	nvidia	0	60	200	3	100	0
+nvidia geforce gtx 690	nvidia	0	116	262	3	100	0
+nvidia geforce gtx 745	nvidia	0	57	85	2	100	0
+nvidia geforce gtx 750	nvidia	0	60	123	3	100	0
+nvidia geforce gtx 750 ti	nvidia	0	60	165	3	100	0
+nvidia geforce gtx 750 v2	nvidia	0	93	135	3	100	1
+nvidia geforce gtx 760	nvidia	0	60	168	3	100	0
+nvidia geforce gtx 760 m	nvidia	0	51	74	2	100	0
+nvidia geforce gtx 760 oem	nvidia	0	60	208	3	100	0
+nvidia geforce gtx 760 ti	nvidia	0	60	274	3	100	0
+nvidia geforce gtx 760 ti oem	nvidia	0	60	177	3	100	0
+nvidia geforce gtx 760a	nvidia	0	15	26	1	100	0
+nvidia geforce gtx 765 m	nvidia	0	60	102	3	100	0
+nvidia geforce gtx 765 m by nick vb	nvidia	0	55	101	2	100	0
+nvidia geforce gtx 770	nvidia	0	60	223	3	100	0
+nvidia geforce gtx 770 m	nvidia	0	60	148	3	100	0
+nvidia geforce gtx 770 m by nick vb	nvidia	0	60	112	3	100	0
+nvidia geforce gtx 770 mac	nvidia	0	60	304	3	100	0
+nvidia geforce gtx 775 m	nvidia	0	61	83	3	65	1
+nvidia geforce gtx 775 m by idopt mac	nvidia	0	56	101	2	100	0
+nvidia geforce gtx 775 m mac	nvidia	0	60	206	3	100	0
+nvidia geforce gtx 780	nvidia	0	60	362	3	100	0
+nvidia geforce gtx 780 by st3phl3	nvidia	0	30	415	2	100	0
+nvidia geforce gtx 780 m	nvidia	0	60	103	3	100	0
+nvidia geforce gtx 780 m by nick vb	nvidia	0	59	167	2	100	0
+nvidia geforce gtx 780 m by nikey22	nvidia	0	58	120	2	100	0
+nvidia geforce gtx 780 m mac	nvidia	0	60	201	3	100	0
+nvidia geforce gtx 780 mac	nvidia	0	60	242	3	100	0
+nvidia geforce gtx 780 rev. 2	nvidia	0	90	353	3	100	0
+nvidia geforce gtx 780 steph	nvidia	0	168	270	3	100	1
+nvidia geforce gtx 780 ti	nvidia	0	60	379	3	100	0
+nvidia geforce gtx 850 m	nvidia	0	60	132	3	100	0
+nvidia geforce gtx 850a	nvidia	0	48	121	2	100	0
+nvidia geforce gtx 860 m	nvidia	0	60	115	3	100	0
+nvidia geforce gtx 870 m	nvidia	0	60	195	3	100	0
+nvidia geforce gtx 870 m by nikey22	nvidia	0	60	166	3	100	0
+nvidia geforce gtx 880 m	nvidia	0	60	195	3	100	0
+nvidia geforce gtx 880 m by nikey22	nvidia	0	60	160	3	100	0
+nvidia geforce gtx 8800	nvidia	0	46	60	2	80	1
+nvidia geforce gtx 950	nvidia	0	60	232	3	100	0
+nvidia geforce gtx 950 m	nvidia	0	60	135	3	100	0
+nvidia geforce gtx 950a	nvidia	0	60	140	3	100	0
+nvidia geforce gtx 960	nvidia	0	60	268	3	100	0
+nvidia geforce gtx 960 m	nvidia	0	97	185	3	100	0
+nvidia geforce gtx 960a	nvidia	0	94	173	3	100	0
+nvidia geforce gtx 965 m	nvidia	0	41	189	2	100	0
+nvidia geforce gtx 970	nvidia	0	60	297	3	100	0
+nvidia geforce gtx 970 m	nvidia	0	60	246	3	100	0
+nvidia geforce gtx 970q	nvidia	0	214	359	3	100	1
+nvidia geforce gtx 980	nvidia	0	60	492	3	100	0
+nvidia geforce gtx 980 m	nvidia	0	60	359	3	100	0
+nvidia geforce gtx 980 ti	nvidia	0	60	552	3	100	0
+nvidia geforce gtx titan	nvidia	0	60	356	3	100	0
+nvidia geforce gtx titan black	nvidia	0	45	253	2	100	0
+nvidia geforce gtx titan x	nvidia	0	60	598	3	100	0
+nvidia geforce gtx titan xp	nvidia	0	60	375	3	100	0
+nvidia geforce gtx titan z	nvidia	0	49	334	2	100	0
+nvidia geforce mx110	nvidia	0	55	76	2	100	0
+nvidia geforce mx130	nvidia	0	65	86	3	100	0
+nvidia geforce mx150	nvidia	0	60	143	3	100	0
+nvidia geforce mx230	nvidia	0	60	99	3	100	0
+nvidia geforce mx250	nvidia	0	60	158	3	100	0
+nvidia geforce mx330	nvidia	0	60	150	3	100	0
+nvidia geforce mx350	nvidia	0	60	169	3	100	0
+nvidia geforce mx450	nvidia	0	60	220	3	100	0
+nvidia geforce mx550	nvidia	0	5	165	0	100	0
+nvidia geforce mx570	nvidia	0	154	244	3	100	1
+nvidia geforce mx570 a	nvidia	0	60	105	3	100	0
+nvidia geforce pre release device	nvidia	0	60	144	3	100	0
+nvidia geforce pre release tesla c2075	nvidia	0	59	110	2	100	0
+nvidia geforce pre release titan x	nvidia	0	60	155	3	100	0
+nvidia geforce pre release titan xp	nvidia	0	60	153	3	100	0
+nvidia geforce pre release titan xp collectors	nvidia	0	59	142	2	100	0
+nvidia geforce rtx 2050	nvidia	0	143	459	3	100	0
+nvidia geforce rtx 2050 )	nvidia	0	115	173	3	100	1
+nvidia geforce rtx 2060	nvidia	0	118	632	3	100	0
+nvidia geforce rtx 2060 )	nvidia	0	174	283	3	100	1
+nvidia geforce rtx 2060 max q	nvidia	0	180	406	3	100	0
+nvidia geforce rtx 2060 mobile	nvidia	0	60	524	3	100	0
+nvidia geforce rtx 2060 rev. a	nvidia	0	236	515	3	100	0
+nvidia geforce rtx 2060 super	nvidia	0	60	705	3	100	0
+nvidia geforce rtx 2060 super )	nvidia	0	218	369	3	100	1
+nvidia geforce rtx 2060 with max q design	nvidia	0	101	535	3	100	0
+nvidia geforce rtx 2070	nvidia	0	102	706	3	100	0
+nvidia geforce rtx 2070 )	nvidia	0	95	139	3	100	1
+nvidia geforce rtx 2070 mobile	nvidia	0	144	550	3	100	0
+nvidia geforce rtx 2070 mobile max q	nvidia	0	515	627	3	100	0
+nvidia geforce rtx 2070 mobile max q refresh	nvidia	0	143	637	3	100	0
+nvidia geforce rtx 2070 rev. a	nvidia	0	144	397	3	100	0
+nvidia geforce rtx 2070 super	nvidia	0	60	798	3	100	0
+nvidia geforce rtx 2070 super )	nvidia	0	196	324	3	100	1
+nvidia geforce rtx 2070 super with max q design	nvidia	0	232	696	3	100	0
+nvidia geforce rtx 2070 with max q design	nvidia	0	143	639	3	100	0
+nvidia geforce rtx 2080	nvidia	0	60	831	3	100	0
+nvidia geforce rtx 2080 mobile	nvidia	0	102	569	3	100	0
+nvidia geforce rtx 2080 rev. a	nvidia	0	60	559	3	100	0
+nvidia geforce rtx 2080 super	nvidia	0	60	857	3	100	0
+nvidia geforce rtx 2080 super mobile max q	nvidia	0	59	308	2	100	0
+nvidia geforce rtx 2080 super with max q design	nvidia	0	218	722	3	100	0
+nvidia geforce rtx 2080 ti	nvidia	0	60	849	3	100	0
+nvidia geforce rtx 2080 ti )	nvidia	0	200	332	3	100	1
+nvidia geforce rtx 2080 ti rev. a	nvidia	0	60	562	3	100	0
+nvidia geforce rtx 2080 with max q design	nvidia	0	144	688	3	100	0
+nvidia geforce rtx 3050	nvidia	0	60	649	3	100	0
+nvidia geforce rtx 3050 )	nvidia	0	163	262	3	100	1
+nvidia geforce rtx 3050 4gb laptop	nvidia	0	172	279	3	100	1
+nvidia geforce rtx 3050 6gb laptop	nvidia	0	132	634	3	100	0
+nvidia geforce rtx 3050 6gb laptop )	nvidia	0	185	303	3	100	1
+nvidia geforce rtx 3050 a laptop	nvidia	0	223	378	3	100	1
+nvidia geforce rtx 3050 laptop	nvidia	0	144	586	3	100	0
+nvidia geforce rtx 3050 laptop )	nvidia	0	117	178	3	100	1
+nvidia geforce rtx 3050 oem	nvidia	0	229	390	3	100	1
+nvidia geforce rtx 3050 ti laptop	nvidia	0	144	583	3	100	0
+nvidia geforce rtx 3060	nvidia	0	60	808	3	100	0
+nvidia geforce rtx 3060 )	nvidia	0	189	310	3	100	1
+nvidia geforce rtx 3060 frankenstein	nvidia	0	324	584	3	100	1
+nvidia geforce rtx 3060 laptop	nvidia	0	144	775	3	100	0
+nvidia geforce rtx 3060 laptop )	nvidia	0	188	308	3	100	1
+nvidia geforce rtx 3060 lite hash rate	nvidia	0	60	705	3	100	0
+nvidia geforce rtx 3060 mobile max q	nvidia	0	101	131	3	100	0
+nvidia geforce rtx 3060 ti	nvidia	0	60	915	3	100	0
+nvidia geforce rtx 3060 ti )	nvidia	0	227	386	3	100	1
+nvidia geforce rtx 3070	nvidia	0	74	933	3	100	0
+nvidia geforce rtx 3070 )	nvidia	0	229	389	3	100	1
+nvidia geforce rtx 3070 frankenstein	nvidia	0	130	201	3	100	1
+nvidia geforce rtx 3070 laptop	nvidia	0	144	858	3	100	0
+nvidia geforce rtx 3070 laptop )	nvidia	0	261	455	3	100	1
+nvidia geforce rtx 3070 mobile max q	nvidia	0	208	377	3	100	0
+nvidia geforce rtx 3070 ti	nvidia	0	61	991	3	100	0
+nvidia geforce rtx 3070 ti )	nvidia	0	255	443	3	100	1
+nvidia geforce rtx 3070 ti laptop	nvidia	0	112	971	3	100	0
+nvidia geforce rtx 3070 ti laptop )	nvidia	0	249	429	3	100	1
+nvidia geforce rtx 3080	nvidia	0	60	997	3	100	0
+nvidia geforce rtx 3080 )	nvidia	0	257	447	3	100	1
+nvidia geforce rtx 3080 laptop	nvidia	0	298	909	3	100	0
+nvidia geforce rtx 3080 mobile max q 8gb 16gb	nvidia	0	151	346	3	100	0
+nvidia geforce rtx 3080 ti	nvidia	0	60	1025	3	100	0
+nvidia geforce rtx 3080 ti )	nvidia	0	247	425	3	100	1
+nvidia geforce rtx 3080 ti laptop	nvidia	0	239	1028	3	100	0
+nvidia geforce rtx 3090	nvidia	0	60	999	3	100	0
+nvidia geforce rtx 3090 )	nvidia	0	267	467	3	100	1
+nvidia geforce rtx 3090 ti	nvidia	0	60	1073	3	100	0
+nvidia geforce rtx 4050 laptop	nvidia	0	144	817	3	100	0
+nvidia geforce rtx 4050 laptop )	nvidia	0	191	316	3	100	1
+nvidia geforce rtx 4060	nvidia	0	60	989	3	100	0
+nvidia geforce rtx 4060 )	nvidia	0	206	343	3	100	1
+nvidia geforce rtx 4060 laptop	nvidia	0	144	1027	3	100	0
+nvidia geforce rtx 4060 laptop )	nvidia	0	218	367	3	100	1
+nvidia geforce rtx 4060 ti	nvidia	0	75	1139	3	100	0
+nvidia geforce rtx 4060 ti )	nvidia	0	209	350	3	100	1
+nvidia geforce rtx 4070	nvidia	0	60	1139	3	100	0
+nvidia geforce rtx 4070 )	nvidia	0	235	401	3	100	1
+nvidia geforce rtx 4070 laptop	nvidia	0	238	1156	3	100	0
+nvidia geforce rtx 4070 laptop )	nvidia	0	214	361	3	100	1
+nvidia geforce rtx 4070 super	nvidia	0	60	1351	3	100	0
+nvidia geforce rtx 4070 super )	nvidia	0	237	405	3	100	1
+nvidia geforce rtx 4070 ti	nvidia	0	60	1284	3	100	0
+nvidia geforce rtx 4070 ti )	nvidia	0	258	448	3	100	1
+nvidia geforce rtx 4070 ti super	nvidia	0	144	1433	3	100	0
+nvidia geforce rtx 4070 ti super )	nvidia	0	245	422	3	100	1
+nvidia geforce rtx 4080	nvidia	0	60	1314	3	100	0
+nvidia geforce rtx 4080 )	nvidia	0	268	467	3	100	1
+nvidia geforce rtx 4080 laptop	nvidia	0	238	1299	3	100	0
+nvidia geforce rtx 4080 super	nvidia	0	154	1424	3	100	0
+nvidia geforce rtx 4090	nvidia	0	60	1371	3	100	0
+nvidia geforce rtx 4090 )	nvidia	0	303	540	3	100	1
+nvidia geforce rtx 4090 d	nvidia	0	498	967	3	100	1
+nvidia geforce rtx 4090 laptop	nvidia	0	140	1448	3	100	0
+nvidia geforce rtx 4090 laptop )	nvidia	0	155	247	3	100	1
+nvidia geforce rtx 5050	nvidia	0	60	1048	3	100	0
+nvidia geforce rtx 5050 )	nvidia	0	152	242	3	100	1
+nvidia geforce rtx 5050 laptop	nvidia	0	60	578	3	100	0
+nvidia geforce rtx 5060	nvidia	0	165	1146	3	100	0
+nvidia geforce rtx 5060 )	nvidia	0	204	339	3	100	1
+nvidia geforce rtx 5060 laptop	nvidia	0	102	1120	3	100	0
+nvidia geforce rtx 5060 laptop )	nvidia	0	217	366	3	100	1
+nvidia geforce rtx 5060 ti	nvidia	0	60	1196	3	100	0
+nvidia geforce rtx 5060 ti )	nvidia	0	238	407	3	100	1
+nvidia geforce rtx 5070	nvidia	0	144	1297	3	100	0
+nvidia geforce rtx 5070 )	nvidia	0	234	400	3	100	1
+nvidia geforce rtx 5070 laptop	nvidia	0	172	998	3	100	0
+nvidia geforce rtx 5070 laptop )	nvidia	0	222	375	3	100	1
+nvidia geforce rtx 5070 ti	nvidia	0	60	1291	3	100	0
+nvidia geforce rtx 5070 ti )	nvidia	0	279	492	3	100	1
+nvidia geforce rtx 5070 ti laptop	nvidia	0	145	435	3	100	0
+nvidia geforce rtx 5070 ti laptop )	nvidia	0	237	405	3	100	1
+nvidia geforce rtx 5080	nvidia	0	60	1462	3	100	0
+nvidia geforce rtx 5080 )	nvidia	0	256	443	3	100	1
+nvidia geforce rtx 5080 laptop	nvidia	0	239	1605	3	100	0
+nvidia geforce rtx 5080 laptop )	nvidia	0	262	456	3	100	1
+nvidia geforce rtx 5090	nvidia	0	160	1470	3	100	0
+nvidia geforce rtx 5090 )	nvidia	0	313	562	3	100	1
+nvidia geforce rtx 5090 d	nvidia	0	405	760	3	100	1
+nvidia geforce rtx 5090 d )	nvidia	0	305	545	3	100	1
+nvidia geforce rtx 5090 d v2	nvidia	0	327	591	3	100	1
+nvidia geforce rtx 5090 laptop	nvidia	0	216	1374	3	100	0
+nvidia geforce rtx t10 16	nvidia	0	3	14	0	100	0
+nvidia geforce rtx t10 8	nvidia	0	3	21	0	100	0
+nvidia geforce xxxxxxxxxxx	nvidia	0	20	23	1	95	1
+nvidia gf100 board 10220000	nvidia	0	59	102	2	100	0
+nvidia gf117	nvidia	0	32	37	2	100	0
+nvidia gigabyte geforce 210	nvidia	0	13	14	0	55	1
+nvidia gigabyte geforce 9800 gt	nvidia	0	68	94	3	80	1
+nvidia gigabyte geforce gt 220	nvidia	0	25	29	1	65	1
+nvidia gigabyte geforce gt 440	nvidia	0	34	37	2	100	0
+nvidia gigabyte geforce gt 610	nvidia	0	17	10	1	100	0
+nvidia gigabyte geforce gt 630	nvidia	0	33	35	2	100	0
+nvidia gigabyte geforce gt 640	nvidia	0	46	59	2	80	1
+nvidia gigabyte geforce gt 730	nvidia	0	29	34	1	100	1
+nvidia gigabyte geforce gts 250	nvidia	0	56	75	3	60	1
+nvidia gigabyte geforce gts 450	nvidia	0	37	9	2	100	0
+nvidia gigabyte geforce gtx 1050 ti	nvidia	0	15	36	1	100	0
+nvidia gigabyte geforce gtx 285	nvidia	0	67	93	3	75	1
+nvidia gigabyte geforce gtx 460	nvidia	0	59	97	2	100	0
+nvidia gigabyte geforce gtx 550 ti	nvidia	0	56	80	2	100	0
+nvidia gigabyte geforce gtx 560	nvidia	0	79	111	3	100	1
+nvidia gigabyte geforce gtx 560 ti	nvidia	0	60	125	3	100	0
+nvidia gigabyte geforce gtx 570 hd	nvidia	0	60	137	3	100	0
+nvidia gigabyte geforce gtx 580	nvidia	0	50	97	2	100	0
+nvidia gigabyte geforce gtx 650	nvidia	0	28	65	1	100	0
+nvidia gigabyte geforce gtx 650 ti	nvidia	0	40	60	2	100	0
+nvidia gigabyte geforce gtx 660	nvidia	0	31	32	2	100	0
+nvidia gigabyte geforce gtx 660 ti	nvidia	0	29	127	1	100	0
+nvidia gigabyte geforce gtx 670	nvidia	0	60	155	3	100	0
+nvidia gigabyte geforce gtx 680	nvidia	0	86	124	3	100	1
+nvidia gigabyte geforce gtx 750	nvidia	0	87	115	3	100	0
+nvidia gigabyte geforce gtx 750 ti	nvidia	0	60	114	3	100	0
+nvidia gigabyte geforce gtx 760	nvidia	0	17	92	1	100	0
+nvidia gigabyte geforce gtx 770	nvidia	0	59	126	2	100	0
+nvidia gigabyte geforce gtx 780 ti	nvidia	0	240	447	3	100	0
+nvidia gigabyte geforce gtx 960	nvidia	0	142	233	3	100	0
+nvidia gigabyte geforce gtx 970	nvidia	0	90	299	3	100	0
+nvidia gigabyte geforce gtx 980	nvidia	0	60	215	3	100	0
+nvidia gigabyte geforce gtx 980 ti	nvidia	0	60	204	3	100	0
+nvidia gigabyte geforce gtx titan black	nvidia	0	97	143	3	100	1
+nvidia gk104 board 2051b502	nvidia	0	60	173	3	100	0
+nvidia gk104 board 20530501	nvidia	0	60	180	3	100	0
+nvidia gk104gl	nvidia	0	42	171	2	100	0
+nvidia gk110 board 20830020	nvidia	0	163	261	3	100	1
+nvidia gm107 cs1	nvidia	0	79	112	3	90	1
+nvidia gp102	nvidia	0	31	408	2	100	0
+nvidia gp104	nvidia	0	60	293	3	100	0
+nvidia gp104gl	nvidia	0	26	283	1	100	0
+nvidia gp107	nvidia	0	82	116	3	100	1
+nvidia gp108	nvidia	0	60	104	3	100	0
+nvidia grid a100 1 5c mig 1g.5gb	nvidia	0	200	333	3	100	1
+nvidia grid a100 2 10c mig 2g.10gb	nvidia	0	266	465	3	100	1
+nvidia grid a100 20c	nvidia	0	299	533	3	100	1
+nvidia grid a100 4c	nvidia	0	84	120	3	100	1
+nvidia grid a100 7 40c mig 7g.40gb	nvidia	0	325	587	3	100	1
+nvidia grid gtx p40 6	nvidia	0	153	150	3	100	0
+nvidia grid k1	nvidia	0	33	37	2	100	0
+nvidia grid k140q vgpu	nvidia	0	30	35	2	100	0
+nvidia grid k160q	nvidia	0	30	38	2	100	0
+nvidia grid k180q	nvidia	0	30	36	2	100	0
+nvidia grid k2	nvidia	0	35	207	2	100	0
+nvidia grid k220q	nvidia	0	34	85	2	100	0
+nvidia grid k240q	nvidia	0	64	152	3	100	0
+nvidia grid k260q	nvidia	0	31	190	2	100	0
+nvidia grid k280q	nvidia	0	21	211	1	100	0
+nvidia grid k340	nvidia	0	54	72	2	65	1
+nvidia grid k520	nvidia	0	60	208	3	100	0
+nvidia grid m10 0b	nvidia	0	68	94	3	75	1
+nvidia grid m10 1b	nvidia	0	49	49	2	100	0
+nvidia grid m10 2a	nvidia	0	88	128	3	100	1
+nvidia grid m10 2q	nvidia	0	29	181	1	100	0
+nvidia grid m10 4q	nvidia	0	15	155	1	100	0
+nvidia grid m10 8a	nvidia	0	114	173	3	100	1
+nvidia grid m10 8q	nvidia	0	15	171	1	100	0
+nvidia grid m3 3020	nvidia	0	115	175	3	100	1
+nvidia grid m30	nvidia	0	118	179	3	100	1
+nvidia grid m40	nvidia	0	80	114	3	100	1
+nvidia grid m40 service provider	nvidia	0	114	172	3	100	1
+nvidia grid m6 0b	nvidia	0	33	91	2	100	0
+nvidia grid m60 0b	nvidia	0	43	54	2	65	1
+nvidia grid m60 1a	nvidia	0	107	159	3	100	1
+nvidia grid m60 1b	nvidia	0	46	203	2	100	0
+nvidia grid m60 1b4	nvidia	0	184	302	3	100	1
+nvidia grid m60 1q	nvidia	0	60	185	3	100	0
+nvidia grid m60 2b	nvidia	0	69	96	3	80	1
+nvidia grid m60 2b4	nvidia	0	76	107	3	90	1
+nvidia grid m60 2q	nvidia	0	57	295	2	100	0
+nvidia grid m60 4q	nvidia	0	59	296	2	100	0
+nvidia grid m60 8q	nvidia	0	60	207	3	100	0
+nvidia grid p100 16q	nvidia	0	185	303	3	100	1
+nvidia grid p100 4q	nvidia	0	16	474	1	100	0
+nvidia grid p100 8q	nvidia	0	282	498	3	100	1
+nvidia grid p4 1q	nvidia	0	60	585	3	100	0
+nvidia grid p4 2b	nvidia	0	41	427	2	100	0
+nvidia grid p4 2q	nvidia	0	215	361	3	100	1
+nvidia grid p4 4q	nvidia	0	247	421	3	100	0
+nvidia grid p4 8q	nvidia	0	60	576	3	100	0
+nvidia grid p40 12q	nvidia	0	282	498	3	100	1
+nvidia grid p40 1b	nvidia	0	83	118	3	95	1
+nvidia grid p40 1q	nvidia	0	60	281	3	100	0
+nvidia grid p40 2a	nvidia	0	155	246	3	100	1
+nvidia grid p40 2b	nvidia	0	286	505	3	100	1
+nvidia grid p40 2q	nvidia	0	60	336	3	100	0
+nvidia grid p40 3q	nvidia	0	299	532	3	100	1
+nvidia grid p40 4a	nvidia	0	237	406	3	100	1
+nvidia grid p40 4q	nvidia	0	37	364	2	100	0
+nvidia grid p40 6q	nvidia	0	13	14	1	50	1
+nvidia grid p40 8q	nvidia	0	60	390	3	100	0
+nvidia grid rtx 6000 1b	nvidia	0	15	44	1	100	0
+nvidia grid rtx 6000 1q	nvidia	0	60	1008	3	100	0
+nvidia grid rtx 6000 2b	nvidia	0	282	496	3	100	1
+nvidia grid rtx 6000 2q	nvidia	0	59	365	2	100	0
+nvidia grid rtx 6000 3q	nvidia	0	269	470	3	100	1
+nvidia grid rtx 6000 4q	nvidia	0	60	478	3	100	0
+nvidia grid rtx 6000 6	nvidia	0	248	428	3	100	1
+nvidia grid rtx 6000 6q	nvidia	0	92	134	3	100	1
+nvidia grid rtx 6000 8a	nvidia	0	60	828	3	100	0
+nvidia grid rtx 6000 8q	nvidia	0	87	125	3	100	1
+nvidia grid rtx 6000p 24q	nvidia	0	264	460	3	100	1
+nvidia grid rtx 6000p 2b	nvidia	0	86	123	3	100	1
+nvidia grid rtx 6000p 4q	nvidia	0	82	117	3	100	1
+nvidia grid rtx 6000p 6	nvidia	0	161	173	3	100	0
+nvidia grid rtx 6000p 6q	nvidia	0	148	233	3	100	1
+nvidia grid rtx 6000p 8q	nvidia	0	257	446	3	100	1
+nvidia grid rtx 8000 12q	nvidia	0	362	666	3	100	1
+nvidia grid rtx 8000 24q	nvidia	0	364	671	3	100	1
+nvidia grid rtx 8000 4q	nvidia	0	331	600	3	100	1
+nvidia grid rtx 8000 6q	nvidia	0	354	650	3	100	1
+nvidia grid rtx 8000p 4q	nvidia	0	252	435	3	100	1
+nvidia grid rtx 8000p 6q	nvidia	0	291	517	3	100	1
+nvidia grid t4 16a	nvidia	0	242	415	3	100	1
+nvidia grid t4 16c	nvidia	0	227	385	3	100	1
+nvidia grid t4 16q	nvidia	0	60	345	3	100	0
+nvidia grid t4 1b	nvidia	0	46	344	2	100	0
+nvidia grid t4 1q	nvidia	0	48	540	2	100	0
+nvidia grid t4 2b	nvidia	0	250	431	3	100	1
+nvidia grid t4 2b4	nvidia	0	47	368	2	100	0
+nvidia grid t4 2q	nvidia	0	65	260	3	100	0
+nvidia grid t4 4a	nvidia	0	247	425	3	100	1
+nvidia grid t4 4c	nvidia	0	237	405	3	100	1
+nvidia grid t4 4q	nvidia	0	60	149	3	100	0
+nvidia grid t4 8c	nvidia	0	236	403	3	100	1
+nvidia grid t4 8q	nvidia	0	60	390	3	100	0
+nvidia grid v100 16q	nvidia	0	273	478	3	100	1
+nvidia grid v100 1q	nvidia	0	59	375	2	100	0
+nvidia grid v100 2b	nvidia	0	45	127	2	100	0
+nvidia grid v100d 1q	nvidia	0	76	107	3	100	1
+nvidia grid v100d 2b	nvidia	0	15	153	1	100	0
+nvidia grid v100d 2q	nvidia	0	290	513	3	100	1
+nvidia grid v100d 8q	nvidia	0	108	161	3	90	1
+nvidia grid v100dx 16q	nvidia	0	60	294	3	100	0
+nvidia grid v100dx 1q	nvidia	0	60	564	3	100	0
+nvidia gt 218 m	nvidia	0	15	17	1	50	1
+nvidia gtx 1060	nvidia	0	179	291	3	100	1
+nvidia gtx 1060 hl	nvidia	0	118	503	3	100	0
+nvidia gtx 1060q	nvidia	0	184	301	3	100	1
+nvidia gtx 860 m	nvidia	0	67	92	3	90	1
+nvidia gtx 865 m by imacgfx	nvidia	0	60	192	3	100	0
+nvidia gtx 950 m	nvidia	0	78	110	3	85	1
+nvidia gtx 960 m	nvidia	0	74	103	3	90	1
+nvidia gtx 980 m sli	nvidia	0	29	21	1	100	0
+nvidia gv n660oc 2gd	nvidia	0	60	142	3	100	0
+nvidia gv100	nvidia	0	60	555	3	100	0
+nvidia gv102	nvidia	0	60	614	3	100	0
+nvidia h100 80gb hbm3	nvidia	0	390	727	3	100	1
+nvidia h100 nvl	nvidia	0	291	515	3	100	1
+nvidia h100 pcie	nvidia	0	377	698	3	100	1
+nvidia h100l 47c	nvidia	0	271	474	3	100	1
+nvidia h100l 94c	nvidia	0	303	541	3	100	1
+nvidia h200	nvidia	0	373	691	3	100	1
+nvidia h200 nvl	nvidia	0	381	708	3	100	1
+nvidia hisilicon hi3798m v100	nvidia	1	35	39	2	35	1
+nvidia hp geforce 9600 m gt	nvidia	0	23	27	1	80	1
+nvidia hp geforce g105m	nvidia	0	14	15	1	50	1
+nvidia hp geforce gt 630	nvidia	0	40	51	2	90	1
+nvidia hp geforce gt 730	nvidia	0	55	61	2	100	0
+nvidia hp quadro 2000	nvidia	0	31	50	2	100	0
+nvidia hp quadro 4000	nvidia	0	51	67	2	100	0
+nvidia hp quadro 600	nvidia	0	41	38	2	100	0
+nvidia hp quadro fx 1800 m	nvidia	0	19	21	1	60	1
+nvidia hp quadro fx 880 m	nvidia	0	17	18	1	65	1
+nvidia hp quadro k4000	nvidia	0	26	36	1	100	0
+nvidia hp quadro k600	nvidia	0	45	57	2	90	1
+nvidia hp quadro k620	nvidia	0	94	91	3	100	0
+nvidia inno3d geforce gtx 660	nvidia	0	106	184	3	100	0
+nvidia intel arc pro a40 a50	nvidia	0	59	288	2	100	0
+nvidia intel arc pro a40 a50 ri	nvidia	0	183	300	3	100	1
+nvidia intel geforce gtx 960	nvidia	0	27	30	1	100	0
+nvidia ion	nvidia	0	14	14	0	55	1
+nvidia l20	nvidia	0	309	554	3	100	1
+nvidia l4	nvidia	0	59	327	2	100	0
+nvidia l4 2q	nvidia	0	302	538	3	100	1
+nvidia l4 6q	nvidia	0	261	454	3	100	1
+nvidia l4 8q	nvidia	0	290	515	3	100	1
+nvidia l40	nvidia	0	361	664	3	100	1
+nvidia l40 12q	nvidia	0	369	680	3	100	1
+nvidia l40 1q	nvidia	0	305	544	3	100	1
+nvidia l40 24q	nvidia	0	301	536	3	100	1
+nvidia l40 48q	nvidia	0	316	569	3	100	1
+nvidia l40 4q	nvidia	0	338	615	3	100	1
+nvidia l40 6q	nvidia	0	307	550	3	100	1
+nvidia l40s	nvidia	0	318	573	3	100	1
+nvidia l40s 12q	nvidia	0	296	526	3	100	1
+nvidia l40s 24q	nvidia	0	384	715	3	100	1
+nvidia l40s 48q	nvidia	0	324	585	3	100	1
+nvidia l40s 4q	nvidia	0	323	583	3	100	1
+nvidia l40s 8q	nvidia	0	374	692	3	100	1
+nvidia leadtek geforce 8600 gts	nvidia	0	25	29	1	75	1
+nvidia leadtek geforce 8800 gt	nvidia	0	59	79	3	50	1
+nvidia leadtek geforce 9600 gso	nvidia	0	55	74	2	65	1
+nvidia leadtek geforce gts 250	nvidia	0	63	85	3	55	1
+nvidia leadtek geforce gtx 260	nvidia	0	47	61	2	85	1
+nvidia leadtek geforce gtx 460	nvidia	0	63	86	3	75	1
+nvidia lenovo geforce 310 m	nvidia	0	39	50	2	40	1
+nvidia lenovo geforce 9600 m gs	nvidia	0	26	30	1	70	1
+nvidia lenovo nvs 3100 m	nvidia	0	13	13	0	60	1
+nvidia lenovo quadro fx 880 m	nvidia	0	26	30	1	80	1
+nvidia microsoft geforce gtx 1660	nvidia	0	59	79	3	60	1
+nvidia microsoft geforce rtx 4050 laptop	nvidia	0	82	117	3	95	1
+nvidia microsoft quadro p400	nvidia	0	21	24	1	80	1
+nvidia microsoft virtual render driver	nvidia	0	58	633	2	100	0
+nvidia msi geforce 210	nvidia	0	17	19	1	75	1
+nvidia msi geforce 8400 gs	nvidia	0	10	10	0	95	1
+nvidia msi geforce 8600 gt	nvidia	0	21	23	1	70	1
+nvidia msi geforce 8800 gt	nvidia	0	60	81	2	60	1
+nvidia msi geforce 8800 gts	nvidia	0	63	85	3	60	1
+nvidia msi geforce 9800 gt	nvidia	0	60	80	2	55	1
+nvidia msi geforce gt 120	nvidia	0	28	34	2	55	1
+nvidia msi geforce gt 610	nvidia	0	13	15	0	100	0
+nvidia msi geforce gt 630	nvidia	0	10	11	0	100	0
+nvidia msi geforce gt 635	nvidia	0	33	41	2	100	0
+nvidia msi geforce gt 640	nvidia	0	52	69	2	80	1
+nvidia msi geforce gt 710	nvidia	0	21	29	1	100	0
+nvidia msi geforce gt 730	nvidia	0	27	33	1	100	0
+nvidia msi geforce gts 250	nvidia	0	64	87	3	60	1
+nvidia msi geforce gts 450	nvidia	0	72	101	3	85	1
+nvidia msi geforce gtx 1050 ti	nvidia	0	88	242	3	100	0
+nvidia msi geforce gtx 1060	nvidia	0	120	543	3	100	0
+nvidia msi geforce gtx 1070	nvidia	0	45	58	2	100	0
+nvidia msi geforce gtx 460	nvidia	0	60	97	3	100	0
+nvidia msi geforce gtx 550 ti	nvidia	0	59	80	3	50	1
+nvidia msi geforce gtx 560	nvidia	0	84	121	3	90	1
+nvidia msi geforce gtx 560 ti	nvidia	0	60	123	3	100	0
+nvidia msi geforce gtx 570 hd	nvidia	0	59	142	2	100	0
+nvidia msi geforce gtx 580	nvidia	0	60	170	3	100	0
+nvidia msi geforce gtx 650	nvidia	0	52	79	2	100	0
+nvidia msi geforce gtx 650 ti	nvidia	0	59	92	2	100	0
+nvidia msi geforce gtx 660	nvidia	0	89	131	3	100	0
+nvidia msi geforce gtx 660 ti	nvidia	0	49	62	2	100	0
+nvidia msi geforce gtx 670	nvidia	0	60	156	3	100	0
+nvidia msi geforce gtx 745	nvidia	0	66	80	3	100	0
+nvidia msi geforce gtx 750	nvidia	0	102	150	3	100	1
+nvidia msi geforce gtx 750 ti	nvidia	0	97	142	3	100	1
+nvidia msi geforce gtx 760	nvidia	0	58	200	2	100	0
+nvidia msi geforce gtx 780	nvidia	0	60	199	3	100	0
+nvidia msi geforce gtx 950	nvidia	0	59	146	2	100	0
+nvidia msi geforce gtx 960	nvidia	0	120	213	3	100	0
+nvidia msi geforce gtx 970	nvidia	0	60	171	3	100	0
+nvidia msi geforce gtx 980	nvidia	0	120	515	3	100	0
+nvidia msi geforce gtx 980 ti	nvidia	0	56	234	2	100	0
+nvidia n15e gt	nvidia	0	30	127	2	100	0
+nvidia n16e gt	nvidia	0	94	137	3	100	1
+nvidia n16p gt	nvidia	0	107	159	3	100	1
+nvidia n16s gx1 b	nvidia	0	83	118	3	100	1
+nvidia navi 14 hdmi audio	nvidia	0	31	38	2	70	1
+nvidia null device	nvidia	0	60	134	3	100	0
+nvidia null geforce 920a	nvidia	0	33	51	2	100	0
+nvidia nvdia geforce 9600gt 512mb	nvidia	0	66	91	3	75	1
+nvidia nvidia�gtx 880 m	nvidia	0	132	203	3	100	1
+nvidia nvs 2100 m	nvidia	0	12	12	0	70	1
+nvidia nvs 300	nvidia	0	11	11	0	85	1
+nvidia nvs 310	nvidia	0	14	18	0	100	0
+nvidia nvs 3100 m	nvidia	0	9	7	0	100	0
+nvidia nvs 315	nvidia	0	15	18	1	100	0
+nvidia nvs 4200 m	nvidia	0	18	20	1	100	0
+nvidia nvs 510	nvidia	0	27	33	1	100	0
+nvidia nvs 5100 m	nvidia	0	22	25	1	90	1
+nvidia nvs 5200 m	nvidia	0	34	31	2	100	0
+nvidia nvs 5400 m	nvidia	0	27	36	1	100	0
+nvidia nvs 810	nvidia	0	59	79	2	55	1
+nvidia nvs150m	nvidia	0	12	13	0	65	1
+nvidia p102 100	nvidia	0	35	413	2	100	0
+nvidia p104 100	nvidia	0	47	387	2	100	0
+nvidia p106 090	nvidia	0	78	226	3	100	0
+nvidia p106 100	nvidia	0	33	448	2	100	0
+nvidia p106 100 custom	nvidia	0	60	554	3	100	0
+nvidia p106 90	nvidia	0	77	109	3	100	1
+nvidia palit geforce gts 250	nvidia	0	68	93	3	80	1
+nvidia palit geforce gtx 650	nvidia	0	67	77	3	100	0
+nvidia palit geforce gtx 650 ti	nvidia	0	59	97	2	100	0
+nvidia palit geforce gtx 660	nvidia	0	43	104	2	100	0
+nvidia palit gtx 680 jetstream	nvidia	0	59	128	2	100	0
+nvidia pc partner geforce gt 220	nvidia	0	22	25	1	90	1
+nvidia pc partner geforce gt 320	nvidia	0	69	96	3	80	1
+nvidia pc partner geforce gt 330	nvidia	0	52	69	2	85	1
+nvidia pegatron geforce gt 230	nvidia	0	42	53	2	85	1
+nvidia pegatron geforce gt 420	nvidia	0	24	10	1	100	0
+nvidia pegatron geforce gt 530	nvidia	0	24	27	1	65	1
+nvidia pg506 232	nvidia	0	333	604	3	100	1
+nvidia pny geforce 210	nvidia	0	19	21	1	80	1
+nvidia pny geforce 9800 gt	nvidia	0	57	77	3	55	1
+nvidia pny geforce gt 220	nvidia	0	24	28	1	80	1
+nvidia pny geforce gt 610	nvidia	0	19	17	1	100	0
+nvidia pny geforce gtx 1060	nvidia	0	60	233	3	100	0
+nvidia pny geforce gtx 460	nvidia	0	59	84	2	100	0
+nvidia pny geforce gtx 550 ti	nvidia	0	55	81	2	100	0
+nvidia pny geforce gtx 570	nvidia	0	80	114	3	100	1
+nvidia pny geforce gtx 570 hd	nvidia	0	72	107	3	100	0
+nvidia pny geforce gtx 580	nvidia	0	59	112	2	100	0
+nvidia pny geforce gtx 680	nvidia	0	120	279	3	100	0
+nvidia pny geforce gtx 750	nvidia	0	60	109	3	100	0
+nvidia pny geforce gtx 950	nvidia	0	114	172	3	100	1
+nvidia pny geforce gtx 970	nvidia	0	60	392	3	100	0
+nvidia pny geforce gtx 980	nvidia	0	120	524	3	100	0
+nvidia point of view geforce 210	nvidia	0	10	10	0	100	1
+nvidia point of view geforce 9500 gt	nvidia	0	26	30	1	75	1
+nvidia point of view geforce gts 250	nvidia	0	58	78	3	55	1
+nvidia point of view geforce gtx 470	nvidia	0	59	112	2	100	0
+nvidia point of view geforce gtx 660 ti	nvidia	0	90	173	3	100	0
+nvidia quadro 1000 m	nvidia	0	27	37	1	100	0
+nvidia quadro 2000	nvidia	0	51	67	2	100	0
+nvidia quadro 2000 d	nvidia	0	56	67	2	100	0
+nvidia quadro 2000 m	nvidia	0	33	52	2	100	0
+nvidia quadro 3000 m	nvidia	0	52	53	2	100	0
+nvidia quadro 400	nvidia	0	15	16	1	55	1
+nvidia quadro 4000	nvidia	0	55	96	2	100	0
+nvidia quadro 4000 m	nvidia	0	36	49	2	100	0
+nvidia quadro 410	nvidia	0	21	28	1	100	0
+nvidia quadro 500 m	nvidia	0	28	33	1	70	1
+nvidia quadro 5000	nvidia	0	60	111	3	100	0
+nvidia quadro 5000 m	nvidia	0	85	85	3	100	0
+nvidia quadro 5010 m	nvidia	0	48	52	2	100	0
+nvidia quadro 600	nvidia	0	27	36	1	100	0
+nvidia quadro 6000	nvidia	0	60	155	3	100	0
+nvidia quadro 7000	nvidia	0	60	242	3	100	0
+nvidia quadro cx	nvidia	0	61	83	3	50	1
+nvidia quadro fx 140 m	nvidia	0	12	12	0	90	1
+nvidia quadro fx 1500	nvidia	0	10	10	0	80	1
+nvidia quadro fx 1700	nvidia	0	13	14	0	65	1
+nvidia quadro fx 1700 m	nvidia	0	34	42	2	75	1
+nvidia quadro fx 1800	nvidia	0	43	55	2	80	1
+nvidia quadro fx 1800 m	nvidia	0	15	13	1	100	0
+nvidia quadro fx 2500 m	nvidia	0	15	17	1	65	1
+nvidia quadro fx 2700 m	nvidia	0	28	34	1	60	1
+nvidia quadro fx 2800 m	nvidia	0	32	53	2	100	0
+nvidia quadro fx 3500	nvidia	0	12	12	0	80	1
+nvidia quadro fx 360 m	nvidia	0	13	13	0	65	1
+nvidia quadro fx 3600 m	nvidia	0	38	47	2	85	1
+nvidia quadro fx 370	nvidia	0	11	11	0	85	1
+nvidia quadro fx 3700	nvidia	0	47	61	2	80	1
+nvidia quadro fx 3700 m	nvidia	0	47	62	2	95	1
+nvidia quadro fx 380	nvidia	0	12	12	0	75	1
+nvidia quadro fx 380 lp	nvidia	0	7	7	0	100	1
+nvidia quadro fx 380 m	nvidia	0	12	12	0	75	1
+nvidia quadro fx 3800	nvidia	0	45	58	2	85	1
+nvidia quadro fx 3800 m	nvidia	0	60	82	3	50	1
+nvidia quadro fx 4500	nvidia	0	14	14	1	50	1
+nvidia quadro fx 4600	nvidia	0	37	45	2	90	1
+nvidia quadro fx 4700 x2	nvidia	0	64	87	3	60	1
+nvidia quadro fx 4800	nvidia	0	53	70	2	75	1
+nvidia quadro fx 5600	nvidia	0	53	70	2	75	1
+nvidia quadro fx 570	nvidia	0	8	8	0	100	1
+nvidia quadro fx 570 m	nvidia	0	14	15	0	60	1
+nvidia quadro fx 580	nvidia	0	18	20	1	100	1
+nvidia quadro fx 5800	nvidia	0	62	84	3	55	1
+nvidia quadro fx 770 m	nvidia	0	18	19	1	75	1
+nvidia quadro fx 880 m	nvidia	0	21	24	1	95	1
+nvidia quadro fx grid k1	nvidia	0	31	81	2	100	0
+nvidia quadro fx grid k120q pci	nvidia	0	49	64	2	70	1
+nvidia quadro fx grid k2	nvidia	0	96	141	3	95	1
+nvidia quadro fx4800	nvidia	0	62	84	3	60	1
+nvidia quadro gp100	nvidia	0	330	375	3	100	0
+nvidia quadro gv100	nvidia	0	60	556	3	100	0
+nvidia quadro k1000m	nvidia	0	30	38	2	100	0
+nvidia quadro k1000m by nick vb	nvidia	0	29	31	1	100	0
+nvidia quadro k1000m by nikey22	nvidia	0	22	28	1	100	0
+nvidia quadro k1100m	nvidia	0	54	60	2	100	0
+nvidia quadro k1100m by nick vb	nvidia	0	58	72	2	100	0
+nvidia quadro k1200	nvidia	0	60	133	3	100	0
+nvidia quadro k2000	nvidia	0	56	83	2	100	0
+nvidia quadro k2000d	nvidia	0	59	89	2	100	0
+nvidia quadro k2000m	nvidia	0	44	56	2	100	0
+nvidia quadro k2000m by nick vb	nvidia	0	37	57	2	100	0
+nvidia quadro k2100m	nvidia	0	58	79	2	100	0
+nvidia quadro k2100m by nick vb	nvidia	0	60	93	3	100	0
+nvidia quadro k2100m by nikey22	nvidia	0	49	83	2	100	0
+nvidia quadro k2200	nvidia	0	60	165	3	100	0
+nvidia quadro k2200m	nvidia	0	60	141	3	100	0
+nvidia quadro k3000m	nvidia	0	56	89	2	100	0
+nvidia quadro k3000m by nikey22	nvidia	0	52	89	2	100	0
+nvidia quadro k3000m by st3phl3	nvidia	0	52	91	2	100	0
+nvidia quadro k3100m	nvidia	0	50	121	2	100	0
+nvidia quadro k3100m by nikey22	nvidia	0	38	68	2	100	0
+nvidia quadro k4000	nvidia	0	48	141	2	100	0
+nvidia quadro k4000m	nvidia	0	62	142	3	100	0
+nvidia quadro k4000m by nikey22	nvidia	0	69	96	3	80	1
+nvidia quadro k4100m	nvidia	0	46	154	2	100	0
+nvidia quadro k4100m by nikey22	nvidia	0	60	193	3	100	0
+nvidia quadro k420	nvidia	0	36	35	2	100	0
+nvidia quadro k4200	nvidia	0	60	212	3	100	0
+nvidia quadro k5000	nvidia	0	60	207	3	100	0
+nvidia quadro k5000m	nvidia	0	60	151	3	100	0
+nvidia quadro k5000m by st3phl3	nvidia	0	116	176	3	100	1
+nvidia quadro k5100m	nvidia	0	60	210	3	100	0
+nvidia quadro k5100m by nikey22	nvidia	0	30	188	2	100	0
+nvidia quadro k510m	nvidia	0	31	35	2	100	0
+nvidia quadro k5200	nvidia	0	60	267	3	100	0
+nvidia quadro k600	nvidia	0	28	37	1	100	0
+nvidia quadro k6000	nvidia	0	60	132	3	100	0
+nvidia quadro k610m	nvidia	0	37	37	2	100	0
+nvidia quadro k610m by nick vb	nvidia	0	34	37	2	100	0
+nvidia quadro k610m by nikey22	nvidia	0	25	42	1	100	0
+nvidia quadro k620	nvidia	0	58	86	2	100	0
+nvidia quadro k620m	nvidia	0	46	49	2	100	0
+nvidia quadro m1000m	nvidia	0	60	155	3	100	0
+nvidia quadro m1200	nvidia	0	60	181	3	100	0
+nvidia quadro m1200 mobile	nvidia	0	84	120	3	95	1
+nvidia quadro m2000	nvidia	0	60	191	3	100	0
+nvidia quadro m2000m	nvidia	0	60	180	3	100	0
+nvidia quadro m2000m special	nvidia	0	60	184	3	100	0
+nvidia quadro m2200	nvidia	0	120	225	3	100	0
+nvidia quadro m2200 mobile	nvidia	0	7	154	0	100	0
+nvidia quadro m3000 se	nvidia	0	102	150	3	100	1
+nvidia quadro m3000m	nvidia	0	154	288	3	100	0
+nvidia quadro m4000	nvidia	0	60	245	3	100	0
+nvidia quadro m4000m	nvidia	0	44	241	2	100	0
+nvidia quadro m5000	nvidia	0	90	466	3	100	0
+nvidia quadro m5000m	nvidia	0	60	311	3	100	0
+nvidia quadro m500m	nvidia	0	57	66	2	100	0
+nvidia quadro m520	nvidia	0	55	82	2	100	0
+nvidia quadro m5500	nvidia	0	59	361	2	100	0
+nvidia quadro m6000	nvidia	0	60	441	3	100	0
+nvidia quadro m6000 24gb	nvidia	0	60	495	3	100	0
+nvidia quadro m600m	nvidia	0	59	109	2	100	0
+nvidia quadro m620	nvidia	0	60	143	3	100	0
+nvidia quadro nvs 135 m	nvidia	0	4	3	0	100	1
+nvidia quadro nvs 140 m	nvidia	0	6	6	0	100	1
+nvidia quadro nvs 160 m	nvidia	0	7	7	0	95	1
+nvidia quadro nvs 290	nvidia	0	8	8	0	100	1
+nvidia quadro nvs 295	nvidia	0	8	7	0	100	1
+nvidia quadro nvs 320 m	nvidia	0	11	11	0	75	1
+nvidia quadro nvs 420	nvidia	0	7	7	0	100	1
+nvidia quadro nvs 4200 m	nvidia	0	19	17	1	100	0
+nvidia quadro nvs 450	nvidia	0	13	14	0	65	1
+nvidia quadro p1000	nvidia	0	60	214	3	100	0
+nvidia quadro p1000 mobile	nvidia	0	60	151	3	100	0
+nvidia quadro p2000	nvidia	0	60	259	3	100	0
+nvidia quadro p2000 mobile	nvidia	0	29	177	1	100	0
+nvidia quadro p2000 with max q design	nvidia	0	60	244	3	100	0
+nvidia quadro p2200	nvidia	0	60	445	3	100	0
+nvidia quadro p3000	nvidia	0	60	374	3	100	0
+nvidia quadro p3200	nvidia	0	60	491	3	100	0
+nvidia quadro p3200 mobile	nvidia	0	60	357	3	100	0
+nvidia quadro p3200 with max q design	nvidia	0	137	483	3	100	0
+nvidia quadro p400	nvidia	0	57	79	2	100	0
+nvidia quadro p4000	nvidia	0	60	536	3	100	0
+nvidia quadro p4000 with max q design	nvidia	0	177	287	3	100	1
+nvidia quadro p4200	nvidia	0	60	589	3	100	0
+nvidia quadro p4200 with max q design	nvidia	0	53	652	2	100	0
+nvidia quadro p500	nvidia	0	60	98	3	100	0
+nvidia quadro p5000	nvidia	0	278	528	3	100	0
+nvidia quadro p520	nvidia	0	57	109	2	100	0
+nvidia quadro p5200	nvidia	0	60	486	3	100	0
+nvidia quadro p5200 with max q design	nvidia	0	270	473	3	100	1
+nvidia quadro p600	nvidia	0	60	167	3	100	0
+nvidia quadro p6000	nvidia	0	60	670	3	100	0
+nvidia quadro p620	nvidia	0	60	189	3	100	0
+nvidia quadro rtx 3000	nvidia	0	60	572	3	100	0
+nvidia quadro rtx 3000 mobile max q	nvidia	0	60	510	3	100	0
+nvidia quadro rtx 3000 with max q design	nvidia	0	58	369	2	100	0
+nvidia quadro rtx 4000	nvidia	0	60	666	3	100	0
+nvidia quadro rtx 4000 mobile max q	nvidia	0	60	577	3	100	0
+nvidia quadro rtx 4000 with max q design	nvidia	0	60	695	3	100	0
+nvidia quadro rtx 5000	nvidia	0	60	652	3	100	0
+nvidia quadro rtx 5000 )	nvidia	0	75	105	3	95	1
+nvidia quadro rtx 5000 mobile max q	nvidia	0	60	539	3	100	0
+nvidia quadro rtx 5000 with max q design	nvidia	0	60	687	3	100	0
+nvidia quadro rtx 6000	nvidia	0	60	561	3	100	0
+nvidia quadro rtx 6000 8000	nvidia	0	60	293	3	100	0
+nvidia quadro rtx 8000	nvidia	0	59	570	2	100	0
+nvidia quadro t1000	nvidia	0	60	241	3	100	0
+nvidia quadro t1000 mobile	nvidia	0	60	265	3	100	0
+nvidia quadro t1000 with max q design	nvidia	0	60	353	3	100	0
+nvidia quadro t2000	nvidia	0	60	353	3	100	0
+nvidia quadro t2000 mobile max q	nvidia	0	181	338	3	100	0
+nvidia quadro t2000 with max q design	nvidia	0	60	368	3	100	0
+nvidia radeon 7	nvidia	0	105	155	3	100	1
+nvidia radeon rx 5700 xt	nvidia	0	267	466	3	100	1
+nvidia radeon rx 580	nvidia	0	69	95	3	80	1
+nvidia radeon rx 6600 xt	nvidia	0	251	434	3	100	1
+nvidia radeon rx 6700	nvidia	0	301	537	3	100	1
+nvidia radeon rx 6700 xt	nvidia	0	301	537	3	100	1
+nvidia radeon rx 6750 xt	nvidia	0	288	510	3	100	1
+nvidia radeon rx 6800	nvidia	0	307	549	3	100	1
+nvidia radeon rx 6800 xt	nvidia	0	331	601	3	100	1
+nvidia radeon rx 6900 xt	nvidia	0	286	505	3	100	1
+nvidia radeon rx 6950 xt	nvidia	0	213	358	3	100	1
+nvidia radeon rx 7800 xt	nvidia	0	285	504	3	100	1
+nvidia radeon rx 7900 xtx	nvidia	0	350	639	3	100	1
+nvidia radeon rx vega	nvidia	0	276	486	3	100	1
+nvidia rtx 1000 ada generation laptop	nvidia	0	164	699	3	100	0
+nvidia rtx 2000 ada generation	nvidia	0	60	835	3	100	0
+nvidia rtx 2000 ada generation embedded	nvidia	0	248	427	3	100	1
+nvidia rtx 2000 ada generation laptop	nvidia	0	60	714	3	100	0
+nvidia rtx 2000e ada generation	nvidia	0	274	480	3	100	1
+nvidia rtx 3000 ada generation laptop	nvidia	0	315	566	3	100	1
+nvidia rtx 3500 ada generation embedded	nvidia	0	336	610	3	100	1
+nvidia rtx 3500 ada generation laptop	nvidia	0	60	1273	3	100	0
+nvidia rtx 4000 ada generation	nvidia	0	548	680	3	100	0
+nvidia rtx 4000 ada generation laptop	nvidia	0	120	891	3	100	0
+nvidia rtx 4000 sff ada generation	nvidia	0	845	938	3	100	0
+nvidia rtx 4500 ada generation	nvidia	0	299	532	3	100	1
+nvidia rtx 500 ada generation laptop	nvidia	0	60	476	3	100	0
+nvidia rtx 5000 ada 16q	nvidia	0	98	144	3	100	1
+nvidia rtx 5000 ada generation	nvidia	0	301	537	3	100	1
+nvidia rtx 5000 ada generation embedded	nvidia	0	317	571	3	100	1
+nvidia rtx 5000 ada generation laptop	nvidia	0	60	955	3	100	0
+nvidia rtx 5880 ada 24q	nvidia	0	335	608	3	100	1
+nvidia rtx 5880 ada 2q	nvidia	0	21	24	1	75	1
+nvidia rtx 5880 ada 8q	nvidia	0	237	405	3	100	1
+nvidia rtx 5880 ada generation	nvidia	0	327	592	3	100	1
+nvidia rtx 6000 ada generation	nvidia	0	60	646	3	100	0
+nvidia rtx 6000 d	nvidia	0	305	545	3	100	1
+nvidia rtx a1000	nvidia	0	60	506	3	100	0
+nvidia rtx a1000 6gb laptop	nvidia	0	60	501	3	100	0
+nvidia rtx a1000 laptop	nvidia	0	45	461	2	100	0
+nvidia rtx a2000	nvidia	0	67	574	3	100	0
+nvidia rtx a2000 12gb	nvidia	0	60	598	3	100	0
+nvidia rtx a2000 8gb laptop	nvidia	0	90	528	3	100	0
+nvidia rtx a2000 embedded	nvidia	0	264	459	3	100	1
+nvidia rtx a2000 laptop	nvidia	0	60	471	3	100	0
+nvidia rtx a3000 12gb laptop	nvidia	0	60	298	3	100	0
+nvidia rtx a3000 laptop	nvidia	0	60	774	3	100	0
+nvidia rtx a400	nvidia	0	75	258	3	100	0
+nvidia rtx a4000	nvidia	0	60	809	3	100	0
+nvidia rtx a4000 )	nvidia	0	240	411	3	100	1
+nvidia rtx a4000 laptop	nvidia	0	60	913	3	100	0
+nvidia rtx a4500	nvidia	0	30	518	2	100	0
+nvidia rtx a4500 embedded	nvidia	0	60	664	3	100	0
+nvidia rtx a4500 laptop	nvidia	0	60	780	3	100	0
+nvidia rtx a500 embedded	nvidia	0	54	262	2	100	0
+nvidia rtx a500 laptop	nvidia	0	60	350	3	100	0
+nvidia rtx a5000	nvidia	0	60	613	3	100	0
+nvidia rtx a5000 1b	nvidia	0	261	453	3	100	1
+nvidia rtx a5000 1q	nvidia	0	15	614	1	100	0
+nvidia rtx a5000 2q	nvidia	0	279	490	3	100	1
+nvidia rtx a5000 laptop	nvidia	0	60	870	3	100	0
+nvidia rtx a5500	nvidia	0	188	327	3	100	0
+nvidia rtx a5500 laptop	nvidia	0	60	1013	3	100	0
+nvidia rtx a6000	nvidia	0	60	700	3	100	0
+nvidia rtx a6000 12q	nvidia	0	336	611	3	100	1
+nvidia rtx a6000 16q	nvidia	0	213	357	3	100	1
+nvidia rtx a6000 24q	nvidia	0	320	576	3	100	1
+nvidia rtx a6000 48q	nvidia	0	342	623	3	100	1
+nvidia rtx a6000 6q	nvidia	0	28	34	2	35	1
+nvidia rtx pro 1000 blackwell generation laptop	nvidia	0	276	485	3	100	1
+nvidia rtx pro 2000 blackwell	nvidia	0	263	458	3	100	1
+nvidia rtx pro 2000 blackwell embedded	nvidia	0	262	456	3	100	1
+nvidia rtx pro 2000 blackwell generation laptop	nvidia	0	319	575	3	100	1
+nvidia rtx pro 3000 blackwell generation laptop	nvidia	0	284	501	3	100	1
+nvidia rtx pro 4000 blackwell	nvidia	0	302	539	3	100	1
+nvidia rtx pro 4000 blackwell embedded	nvidia	0	327	591	3	100	1
+nvidia rtx pro 4000 blackwell generation laptop	nvidia	0	303	541	3	100	1
+nvidia rtx pro 4000 blackwell sff	nvidia	0	276	485	3	100	1
+nvidia rtx pro 4500 blackwell	nvidia	0	344	627	3	100	1
+nvidia rtx pro 500 blackwell embedded	nvidia	0	260	451	3	100	1
+nvidia rtx pro 500 blackwell generation laptop	nvidia	0	60	603	3	100	0
+nvidia rtx pro 5000 blackwell	nvidia	0	313	562	3	100	1
+nvidia rtx pro 5000 blackwell embedded	nvidia	0	335	608	3	100	1
+nvidia rtx pro 5000 blackwell generation laptop	nvidia	0	285	503	3	100	1
+nvidia rtx pro 6000 blackwell dc 24q	nvidia	0	357	656	3	100	1
+nvidia rtx pro 6000 blackwell max q workstation	nvidia	0	395	738	3	100	1
+nvidia rtx pro 6000 blackwell server	nvidia	0	405	760	3	100	1
+nvidia rtx pro 6000 blackwell workstation	nvidia	0	388	723	3	100	1
+nvidia rtx spark n1x	nvidia	0	270	473	3	100	1
+nvidia samsung geforce gt 330 m	nvidia	0	38	48	2	90	1
+nvidia sony geforce 410 m	nvidia	0	24	19	1	100	0
+nvidia t1000	nvidia	0	43	212	2	100	0
+nvidia t1000 8gb	nvidia	0	60	343	3	100	0
+nvidia t1200 laptop	nvidia	0	60	387	3	100	0
+nvidia t400	nvidia	0	58	181	2	100	0
+nvidia t400 4gb	nvidia	0	60	186	3	100	0
+nvidia t500	nvidia	0	60	225	3	100	0
+nvidia t550 laptop	nvidia	0	60	265	3	100	0
+nvidia t600	nvidia	0	60	281	3	100	0
+nvidia t600 laptop	nvidia	0	57	341	2	100	0
+nvidia tegra	nvidia	1	19	27	1	100	0
+nvidia tegra 2	nvidia	1	4	4	0	95	1
+nvidia tegra 3	nvidia	1	10	11	0	85	1
+nvidia tegra 4	nvidia	1	12	12	0	75	1
+nvidia tegra 4i	nvidia	1	12	12	0	85	1
+nvidia tegra k1	nvidia	1	21	27	1	100	0
+nvidia tegra n1 auto	nvidia	0	196	325	3	100	1
+nvidia tegra orin	nvidia	0	143	225	3	100	1
+nvidia tegra x1	nvidia	1	55	62	2	100	0
+nvidia tegra124 tn8 ffd	nvidia	1	8	8	0	95	1
+nvidia telsa m6	nvidia	0	189	311	3	100	1
+nvidia tesla c1060	nvidia	0	54	72	2	70	1
+nvidia tesla c2050	nvidia	0	45	125	2	100	0
+nvidia tesla c2050 c2070	nvidia	0	96	131	3	100	0
+nvidia tesla c2070	nvidia	0	60	152	3	100	0
+nvidia tesla c2075	nvidia	0	60	168	3	100	0
+nvidia tesla k10	nvidia	0	60	258	3	100	0
+nvidia tesla k10.g1.8gb	nvidia	0	59	157	2	100	0
+nvidia tesla k10.g2.8gb	nvidia	0	95	139	3	100	1
+nvidia tesla k20c	nvidia	0	90	130	3	100	1
+nvidia tesla k20m	nvidia	0	78	344	3	100	0
+nvidia tesla k20xm	nvidia	0	17	223	1	100	0
+nvidia tesla k40c	nvidia	0	111	166	3	100	1
+nvidia tesla k40m	nvidia	0	123	189	3	100	1
+nvidia tesla k80	nvidia	0	66	327	3	100	0
+nvidia tesla m10	nvidia	0	60	107	3	100	0
+nvidia tesla m2050	nvidia	0	73	102	3	100	1
+nvidia tesla m2070	nvidia	0	83	119	3	100	1
+nvidia tesla m2070 q	nvidia	0	98	145	3	100	1
+nvidia tesla m2090	nvidia	0	98	144	3	100	1
+nvidia tesla m4	nvidia	0	106	158	3	100	1
+nvidia tesla m40	nvidia	0	190	218	3	100	0
+nvidia tesla m40 24gb	nvidia	0	215	362	3	100	1
+nvidia tesla m6	nvidia	0	59	279	2	100	0
+nvidia tesla m60	nvidia	0	61	367	3	100	0
+nvidia tesla p100 pcie 12gb	nvidia	0	260	451	3	100	1
+nvidia tesla p100 pcie 16gb	nvidia	0	70	255	3	100	0
+nvidia tesla p100 sxm2 16gb	nvidia	0	244	420	3	100	1
+nvidia tesla p4	nvidia	0	60	380	3	100	0
+nvidia tesla p40	nvidia	0	60	330	3	100	0
+nvidia tesla pg500 216	nvidia	0	301	537	3	100	1
+nvidia tesla t10	nvidia	0	319	574	3	100	1
+nvidia tesla t10 processor	nvidia	0	75	106	3	90	1
+nvidia tesla t4	nvidia	0	229	492	3	100	0
+nvidia tesla t40 24 gb	nvidia	0	351	642	3	100	1
+nvidia tesla v100 fhhl 16gb	nvidia	0	92	134	3	100	1
+nvidia tesla v100 pcie 12gb	nvidia	0	281	496	3	100	1
+nvidia tesla v100 pcie 16gb	nvidia	0	57	249	2	100	0
+nvidia tesla v100 pcie 32gb	nvidia	0	57	176	2	100	0
+nvidia tesla v100 sxm2 16gb	nvidia	0	60	326	3	100	0
+nvidia tesla v100 sxm2 32gb	nvidia	0	1	312	0	100	0
+nvidia tesla v100 sxm2 32gb ls	nvidia	0	292	517	3	100	1
+nvidia tesla v100s pcie 32gb	nvidia	0	280	493	3	100	1
+nvidia titan rtx	nvidia	0	60	765	3	100	0
+nvidia titan v	nvidia	0	622	673	3	100	0
+nvidia titan x	nvidia	0	60	333	3	100	0
+nvidia titan xp	nvidia	0	60	700	3	100	0
+nvidia titan xp collectors	nvidia	0	60	669	3	100	0
+nvidia toshiba geforce gt 525 m	nvidia	0	29	26	1	100	0
+nvidia tu102	nvidia	0	60	575	3	100	0
+nvidia tu107	nvidia	0	307	338	3	100	0
+nvidia tu117m	nvidia	0	90	345	3	100	0
+nvidia unknown	nvidia	0	75	147	3	100	0
+nvidia wistron geforce 9600 m gs	nvidia	0	17	19	1	70	1
+nvidia xfx geforce 8800 gt	nvidia	0	53	70	2	60	1
+nvidia xfx geforce 9600 gso	nvidia	0	49	64	2	75	1
+nvidia xfx geforce 9600 gt	nvidia	0	55	73	2	55	1
+nvidia xfx geforce 9800 gtx	nvidia	0	43	55	2	80	1
+nvidia xfx geforce gt 220	nvidia	0	67	92	3	75	1
+nvidia xxxx	nvidia	0	17	18	1	70	1
+nvidia zotac geforce 210	nvidia	0	12	13	0	75	1
+nvidia zotac geforce 8600 gts	nvidia	0	38	47	2	65	1
+nvidia zotac geforce 9600 gt	nvidia	0	55	74	2	60	1
+nvidia zotac geforce 9800 gt	nvidia	0	58	77	3	50	1
+nvidia zotac geforce gt 430	nvidia	0	32	36	2	100	0
+nvidia zotac geforce gt 610	nvidia	0	15	17	1	100	0
+nvidia zotac geforce gt 630	nvidia	0	41	35	2	100	0
+nvidia zotac geforce gt 740	nvidia	0	118	93	3	100	0
+nvidia zotac geforce gts 250	nvidia	0	51	67	2	55	1
+nvidia zotac geforce gtx 1050 ti	nvidia	0	71	98	3	100	1
+nvidia zotac geforce gtx 260	nvidia	0	62	85	3	55	1
+nvidia zotac geforce gtx 275	nvidia	0	67	92	3	75	1
+nvidia zotac geforce gtx 460	nvidia	0	59	104	2	100	0
+nvidia zotac geforce gtx 550 ti	nvidia	0	42	127	2	100	0
+nvidia zotac geforce gtx 560	nvidia	0	60	94	3	100	0
+nvidia zotac geforce gtx 560 ti	nvidia	0	60	135	3	100	0
+nvidia zotac geforce gtx 570 hd	nvidia	0	83	119	3	100	1
+nvidia zotac geforce gtx 580	nvidia	0	24	81	1	100	0
+nvidia zotac geforce gtx 650	nvidia	0	51	55	2	100	0
+nvidia zotac geforce gtx 650 ti	nvidia	0	58	102	2	100	0
+nvidia zotac geforce gtx 660	nvidia	0	89	169	3	100	0
+nvidia zotac geforce gtx 680	nvidia	0	55	193	2	100	0
+nvidia zotac geforce gtx 750	nvidia	0	60	121	3	100	0
+nvidia zotac geforce gtx 760	nvidia	0	101	129	3	100	0
+nvidia zotac geforce gtx 770	nvidia	0	59	114	2	100	0
+nvidia zotac geforce gtx 780	nvidia	0	30	75	2	100	0
+nvidia zotac geforce gtx 960	nvidia	0	60	144	3	100	0
+nvk gk208b	other	1	8	9	0	95	1
+p102 100	other	1	34	37	2	30	1
+p104 100	other	1	31	34	2	50	1
+p106 090	other	0	60	81	3	55	1
+p106 100	other	0	75	106	3	60	1
+palm	other	0	16	9	1	100	0
+parallels display	other	0	74	104	3	65	1
+powervr a axt 16 512	powervr	0	4	3	0	100	1
+powervr b bxe 2 32	powervr	1	10	10	0	90	1
+powervr b bxm 4 64 mc1	powervr	1	11	12	0	85	1
+powervr b bxm 8 256	powervr	1	14	14	1	50	1
+powervr b bxt 32 1024	powervr	0	15	16	1	50	1
+powervr bxm 8 256	powervr	1	13	13	0	65	1
+powervr c cxtp 48 1536	powervr	1	15	15	1	55	1
+powervr c cxtp 48 1536 mc1	powervr	1	14	15	0	55	1
+powervr d dxt 48 1536	powervr	1	15	15	1	55	1
+powervr d dxt 48 1536 mc1	powervr	1	13	13	0	65	1
+powervr g6110	powervr	1	5	5	0	100	0
+powervr g6200	powervr	1	8	9	0	100	0
+powervr g6230	powervr	1	7	7	0	100	0
+powervr g6400	powervr	1	7	8	0	100	0
+powervr g6430	powervr	1	12	12	0	100	0
+powervr ge8100	powervr	1	5	2	0	100	0
+powervr ge8300	powervr	1	5	5	0	100	0
+powervr ge8320	powervr	1	21	12	1	100	0
+powervr ge8322	powervr	1	8	8	0	100	1
+powervr ge9215	powervr	1	8	8	0	90	1
+powervr ge9608	powervr	1	10	10	0	90	1
+powervr ge9920	powervr	1	9	10	0	90	1
+powervr gm9446	powervr	1	10	11	0	80	1
+powervr gt 7400 plus	powervr	1	13	13	0	75	1
+powervr gt 9524	powervr	1	11	12	0	80	1
+powervr gx6250	powervr	1	10	13	0	100	0
+powervr gx6450	powervr	0	10	10	0	90	1
+powervr gx6650	powervr	1	26	24	1	100	0
+powervr han	powervr	1	6	6	0	100	0
+powervr hood	powervr	1	11	8	0	100	0
+powervr lando	powervr	1	13	13	0	100	0
+powervr marlowe	powervr	1	37	37	2	100	0
+powervr sgx 530	powervr	1	2	2	0	100	1
+powervr sgx 531	powervr	1	2	2	0	100	1
+powervr sgx 535	powervr	1	2	2	0	100	1
+powervr sgx 540	powervr	1	5	5	0	100	1
+powervr sgx 543mp	powervr	1	6	6	0	100	1
+powervr sgx 543mp2	powervr	1	10	10	0	80	1
+powervr sgx 543mp3	powervr	1	13	14	0	55	1
+powervr sgx 543mp4	powervr	1	11	12	0	80	1
+powervr sgx 544mp	powervr	1	6	6	0	95	1
+powervr sgx 544mp2	powervr	1	10	11	0	95	1
+powervr sgx 544mp3	powervr	1	13	14	0	55	1
+powervr sgx 554mp4	powervr	1	14	15	1	50	1
+qualcomm	qualcomm	1	1	1	0	100	1
+qualcomm adreno 200	qualcomm	1	1	1	0	100	1
+qualcomm adreno 203	qualcomm	1	4	4	0	100	1
+qualcomm adreno 205	qualcomm	1	11	6	0	100	0
+qualcomm adreno 22	qualcomm	1	137	158	3	100	1
+qualcomm adreno 220	qualcomm	1	6	6	0	100	1
+qualcomm adreno 225	qualcomm	1	11	11	0	80	1
+qualcomm adreno 304	qualcomm	1	3	2	0	100	0
+qualcomm adreno 305	qualcomm	1	2	2	0	100	0
+qualcomm adreno 306	qualcomm	1	2	2	0	100	0
+qualcomm adreno 308	qualcomm	1	5	3	0	100	0
+qualcomm adreno 320	qualcomm	1	5	5	0	100	0
+qualcomm adreno 33	qualcomm	1	111	126	3	90	1
+qualcomm adreno 330	qualcomm	1	11	11	0	100	0
+qualcomm adreno 405	qualcomm	1	6	6	0	100	0
+qualcomm adreno 418	qualcomm	1	12	15	0	100	0
+qualcomm adreno 420	qualcomm	1	18	17	1	100	0
+qualcomm adreno 430	qualcomm	1	22	21	1	100	0
+qualcomm adreno 505	qualcomm	1	7	7	0	100	0
+qualcomm adreno 506	qualcomm	1	10	10	0	100	0
+qualcomm adreno 508	qualcomm	1	14	14	0	100	0
+qualcomm adreno 509	qualcomm	1	15	16	1	100	0
+qualcomm adreno 5090	qualcomm	1	119	137	3	80	1
+qualcomm adreno 510	qualcomm	1	15	15	1	100	0
+qualcomm adreno 512	qualcomm	1	22	22	1	100	0
+qualcomm adreno 530	qualcomm	1	40	41	2	100	0
+qualcomm adreno 540	qualcomm	1	55	53	2	100	0
+qualcomm adreno 610	qualcomm	1	32	19	2	100	0
+qualcomm adreno 611	qualcomm	1	47	52	2	45	1
+qualcomm adreno 612	qualcomm	1	15	17	1	100	0
+qualcomm adreno 613	qualcomm	1	30	32	1	55	1
+qualcomm adreno 615	qualcomm	1	24	29	1	100	0
+qualcomm adreno 616	qualcomm	1	30	32	2	100	0
+qualcomm adreno 618	qualcomm	1	18	41	1	100	0
+qualcomm adreno 619	qualcomm	1	41	47	2	100	0
+qualcomm adreno 620	qualcomm	1	49	53	2	100	0
+qualcomm adreno 623	qualcomm	1	74	84	3	75	1
+qualcomm adreno 629	qualcomm	1	64	71	3	60	1
+qualcomm adreno 630	qualcomm	1	20	77	1	100	0
+qualcomm adreno 635	qualcomm	1	109	125	3	90	1
+qualcomm adreno 640	qualcomm	1	60	91	3	100	0
+qualcomm adreno 642	qualcomm	1	124	142	3	100	1
+qualcomm adreno 642l	qualcomm	1	69	77	3	100	0
+qualcomm adreno 643	qualcomm	1	114	130	3	95	1
+qualcomm adreno 644	qualcomm	1	60	90	3	100	0
+qualcomm adreno 650	qualcomm	1	88	122	3	100	0
+qualcomm adreno 660	qualcomm	1	60	113	3	100	0
+qualcomm adreno 663	qualcomm	1	62	69	3	65	1
+qualcomm adreno 675	qualcomm	0	58	76	2	100	0
+qualcomm adreno 680	qualcomm	0	33	126	2	100	0
+qualcomm adreno 685	qualcomm	0	23	82	1	100	0
+qualcomm adreno 690	qualcomm	0	59	78	2	100	0
+qualcomm adreno 702	qualcomm	1	18	8	1	100	0
+qualcomm adreno 710	qualcomm	1	72	80	3	85	1
+qualcomm adreno 720	qualcomm	1	57	64	2	55	1
+qualcomm adreno 722	qualcomm	1	101	115	3	100	1
+qualcomm adreno 725	qualcomm	1	82	92	3	95	1
+qualcomm adreno 726	qualcomm	1	128	147	3	100	1
+qualcomm adreno 730	qualcomm	1	111	143	3	100	0
+qualcomm adreno 732	qualcomm	1	156	180	3	100	1
+qualcomm adreno 735	qualcomm	1	127	145	3	100	1
+qualcomm adreno 740	qualcomm	1	120	233	3	100	0
+qualcomm adreno 741	qualcomm	1	123	141	3	95	1
+qualcomm adreno 750	qualcomm	1	120	277	3	100	0
+qualcomm adreno 752	qualcomm	1	146	168	3	100	1
+qualcomm adreno 753	qualcomm	1	210	247	3	100	1
+qualcomm adreno 7c gen 3	qualcomm	0	48	69	2	100	0
+qualcomm adreno 7c+ gen 3	qualcomm	0	40	87	2	100	0
+qualcomm adreno 810	qualcomm	1	124	142	3	100	1
+qualcomm adreno 812	qualcomm	1	134	154	3	100	1
+qualcomm adreno 822	qualcomm	1	133	153	3	90	1
+qualcomm adreno 825	qualcomm	1	182	212	3	100	1
+qualcomm adreno 829	qualcomm	1	213	250	3	100	1
+qualcomm adreno 830	qualcomm	1	60	389	3	100	0
+qualcomm adreno 831	qualcomm	1	110	125	3	100	1
+qualcomm adreno 840	qualcomm	1	204	239	3	100	1
+qualcomm adreno 845	qualcomm	1	103	118	3	90	1
+qualcomm adreno 850	qualcomm	1	106	121	3	100	1
+qualcomm adreno 8cx gen 3	qualcomm	0	21	194	1	100	0
+qualcomm adreno 8cx gen 4	qualcomm	0	60	294	3	100	0
+qualcomm adreno a21	qualcomm	1	103	117	3	100	1
+qualcomm adreno a32	qualcomm	1	126	144	3	95	1
+qualcomm adreno rx 7800 xt	qualcomm	1	125	143	3	100	1
+qualcomm adreno x1 45	qualcomm	0	80	219	3	100	0
+qualcomm adreno x1 85	qualcomm	0	60	371	3	100	0
+qualcomm adreno x2 45	qualcomm	1	187	219	3	100	1
+qualcomm adreno x2 85	qualcomm	1	226	265	3	100	1
+qualcomm adreno x2 90	qualcomm	1	231	272	3	100	1
+qualcomm apple m4 gpu730	qualcomm	1	92	105	3	85	1
+qualcomm mi pad 5 adreno 640	qualcomm	0	34	84	2	100	0
+qualcomm microsoft adreno 680	qualcomm	0	18	19	1	65	1
+qualcomm microsoft adreno 8cx gen 3	qualcomm	0	94	137	3	85	1
+qualcomm purplevk public adreno 630	qualcomm	1	28	30	1	50	1
+qualcomm purplevk public adreno 725	qualcomm	1	68	76	3	65	1
+qualcomm purplevk public adreno 740	qualcomm	1	84	95	3	90	1
+qualcomm qualcommr adreno? 540	qualcomm	0	24	14	1	100	0
+qualcomm qualcomm� adreno� 540	qualcomm	0	24	27	1	100	0
+qualcomm redmi k20 pro adreno 640	qualcomm	0	45	57	2	55	1
+qualcomm snapdragon 400	qualcomm	1	62	70	3	60	1
+qualcomm snapdragon 410	qualcomm	1	15	16	0	50	1
+qualcomm snapdragon 615	qualcomm	1	3	3	0	100	1
+qualcomm snapdragon 800	qualcomm	1	3	3	0	100	1
+qualcomm snapdragon 801	qualcomm	1	1	1	0	100	1
+qualcomm snapdragon 805	qualcomm	1	1	0	0	100	1
+qualcomm snapdragon 810	qualcomm	1	0	0	0	100	1
+qualcomm snapdragon 820	qualcomm	1	0	0	0	100	1
+qualcomm snapdragon s1	qualcomm	1	602	735	3	100	1
+qualcomm snapdragon s2	qualcomm	1	607	741	3	100	1
+qualcomm snapdragon s3	qualcomm	1	649	794	3	100	1
+qualcomm snapdragon s4 play	qualcomm	1	362	433	3	100	1
+qualcomm snapdragon s4 plus	qualcomm	1	296	352	3	100	1
+qualcomm snapdragon s4 pro	qualcomm	1	36	39	2	55	1
+qualcomm snapdragon x elite x1e001de adreno	qualcomm	1	247	291	3	100	1
+qualcomm snapdragon x elite x1e78100 adreno	qualcomm	0	115	340	3	100	0
+qualcomm snapdragon x elite x1e80100 adreno	qualcomm	0	60	347	3	100	0
+qualcomm snapdragon x elite x1e84100 adreno	qualcomm	0	60	342	3	100	0
+qualcomm snapdragon x plus x1p56100 adreno	qualcomm	0	179	293	3	100	1
+qualcomm snapdragon x plus x1p64100 adreno	qualcomm	0	169	273	3	100	1
+qualcomm turnip adreno 618	qualcomm	1	27	29	1	40	1
+qualcomm turnip adreno 630	qualcomm	1	30	33	2	55	1
+qualcomm turnip adreno 640	qualcomm	1	52	57	3	50	1
+qualcomm turnip adreno 650	qualcomm	1	40	44	2	65	1
+qualcomm turnip adreno 690	qualcomm	1	123	141	3	90	1
+qualcomm turnip adreno 725	qualcomm	1	74	83	3	75	1
+qualcomm turnip adreno 730	qualcomm	1	69	77	3	75	1
+qualcomm turnip adreno 735	qualcomm	1	60	67	3	55	1
+qualcomm turnip adreno 740	qualcomm	1	59	66	3	50	1
+qualcomm turnip adreno 750	qualcomm	1	94	107	3	85	1
+radeont 540x	other	0	55	72	2	60	1
+radeont rx 460	other	0	31	37	1	50	1
+radeont rx 560x	other	0	24	28	1	50	1
+raven2	other	0	47	56	2	100	0
+realtek rtd284x	other	1	2	2	0	100	1
+renesas mp5232	other	1	90	102	3	80	1
+rockchip	other	1	1	1	0	100	1
+rockchip rk3026	other	1	97	110	3	90	1
+rockchip rk3066	other	1	58	65	3	45	1
+rockchip rk3128	other	1	11	12	0	70	1
+rockchip rk3168	other	1	80	90	3	75	1
+rockchip rk3188	other	1	9	9	0	95	1
+rockchip rk3288	other	1	1	1	0	100	1
+rockchip rk3368	other	1	1	1	0	100	1
+rodzina mikrouk	other	0	8	8	0	100	1
+rs780	other	0	7	7	0	95	1
+rs880	other	0	8	7	0	100	1
+rv670	other	0	7	7	0	100	0
+rv770	other	0	14	15	1	50	1
+rx 560x	other	0	24	28	1	60	1
+rx 6800 xt	other	1	55	61	2	50	1
+s3 co. ltd s3 chrome 600	other	0	10	9	0	85	1
+s3 co. ltd s3 chrome ???	other	1	2	2	0	100	1
+samsung exynos 3 quad	other	1	8	8	0	100	1
+samsung exynos 3475	other	1	4	4	0	100	1
+samsung exynos 4 dual	other	1	88	100	3	85	1
+samsung exynos 4 quad	other	1	7	7	0	100	1
+samsung exynos 5 dual	other	1	4	4	0	100	1
+samsung exynos 5 hexa	other	1	7	7	0	90	1
+samsung exynos 5 octa	other	1	1	1	0	100	1
+samsung exynos 7 octa	other	1	0	0	0	100	1
+samsung exynos 7570	other	1	4	4	0	100	1
+samsung exynos 7870	other	1	0	0	0	100	1
+samsung exynos 7880	other	1	0	0	0	100	1
+samsung exynos 8	other	1	0	0	0	100	1
+samsung exynos 8890	other	1	0	0	0	100	1
+samsung exynos 8895	other	1	0	0	0	100	1
+samsung exynos7580	other	1	2	2	0	100	1
+samsung xclipse 530	samsung	1	203	237	3	100	1
+samsung xclipse 540	samsung	1	212	248	3	100	1
+samsung xclipse 550	samsung	1	198	231	3	100	1
+samsung xclipse 920	samsung	1	94	118	3	100	0
+samsung xclipse 930a	samsung	1	210	246	3	100	1
+samsung xclipse 940	samsung	1	104	238	3	100	0
+samsung xclipse 950	samsung	1	224	263	3	100	1
+samsung xclipse 960	samsung	1	220	259	3	100	1
+shanghai zhaoxin semiconductor co. ltd chx002	other	0	7	6	0	100	1
+skl	other	0	34	41	2	40	1
+smart ic mr6588	other	1	3	3	0	100	1
+sony vaio vgn fz31z	other	0	3	3	0	100	1
+spreadtrum sc7730	other	1	40	44	1	35	1
+spreadtrum sc8830	other	1	14	15	1	55	1
+spreadtrum sc9830	other	1	6	6	0	100	1
+st ericsson novathor u8500	other	1	100	113	3	70	1
+sun50iw1p1	other	1	9	9	0	75	1
+sun50iw6	other	1	2	2	0	100	1
+t1000	other	1	23	25	2	45	1
+t1200 laptop	other	0	65	88	3	50	1
+t400	other	0	63	86	3	50	1
+t500	other	0	59	79	3	50	1
+t600	other	0	51	67	2	65	1
+t600 laptop	other	0	71	98	3	70	1
+telechips tcc896x	other	1	6	6	0	95	1
+tgl	other	0	22	25	1	65	1
+ti omap 4	other	1	85	97	3	75	1
+ti omap 4430	other	1	128	148	3	95	1
+ti omap 4460	other	1	75	85	3	75	1
+ti omap 4470	other	1	69	78	3	55	1
+tossoc2993 board	other	1	96	110	3	80	1
+unknown	other	0	19	21	1	65	1
+unknown device	other	0	38	47	2	45	1
+v3d 4.2	other	1	6	6	0	100	1
+vastai vg 1000	other	0	27	32	1	50	1
+vegam	other	0	75	106	3	70	1
+verisilicon	other	1	4	4	0	100	1
+via alliance semiconductor co. ltd elite	other	1	19	13	1	100	0
+via s3 chrome 600	other	0	7	6	0	100	1
+via s3 chrome 645 640	other	0	7	8	0	100	0
+via wondermedia wm8950	other	1	157	182	3	90	1
+videocore vi hw	other	1	6	6	0	100	1
+vivante corporation gc1000 core	other	1	5	5	0	100	1
+vivante corporation gc2000 core	other	1	0	0	0	100	0
+vivante corporation gc4000 core	other	1	5	4	0	100	0
+vivante corporation gc800 core	other	1	0	0	0	100	1
+vivante corporation gc860 core	other	1	1	1	0	100	1
+vivante corporation gc880 core	other	1	1	0	0	100	0
+vivante corporation pxa1928	other	1	4	4	0	100	0
+vivante corporation vivante gc2000+	other	1	3	3	0	100	0
+vivante corporation vivante gc3000	other	1	3	3	0	100	0
+vivante corporation vivante gc400	other	1	1	1	0	100	1
+vivante corporation vivante gc5000	other	1	7	7	0	100	0
+vivante corporation vivante gc5200	other	1	5	6	0	100	0
+vivante corporation vivante gc7000l	other	1	3	3	0	100	0
+vivante corporation vivante gc7000ul	other	1	3	1	0	100	0
+vivante corporation vivante gc7000xs	other	1	6	6	0	100	0
+vivante corporation vivante gc7000xsvx	other	1	11	11	0	100	0
+vortek	other	0	60	81	3	50	1
+winterpark	other	1	5	5	0	100	1
+x7k	other	1	28	30	2	45	1
+xdxct pangu	other	0	64	87	3	60	1
+zhaoxin zx c960	other	0	3	3	0	100	1
+ziilabs zms 40	other	1	1	1	0	100	1
+zink	other	1	28	31	1	45	1
+zx c 1080	other	1	9	9	0	90	1
+zx c 1190	other	1	12	12	0	75	1
