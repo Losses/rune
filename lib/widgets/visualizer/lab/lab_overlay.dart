@@ -565,11 +565,11 @@ class LabScenePreview extends StatelessWidget {
           );
           return ListenableBuilder(
             listenable: Listenable.merge([
-              controller.textureId,
+              controller.previewImage,
               controller.textureAspect,
             ]),
             builder: (context, _) {
-              final id = controller.textureId.value;
+              final image = controller.previewImage.value;
               final aspect = controller.textureAspect.value;
               final shape = aspect > 0 ? aspect : 16 / 9;
               return SizedBox(
@@ -577,12 +577,16 @@ class LabScenePreview extends StatelessWidget {
                 height: height,
                 child: ColoredBox(
                   color: Colors.black,
-                  child: id == null
+                  child: image == null
                       ? const SizedBox.expand()
                       : Center(
                           child: AspectRatio(
                             aspectRatio: shape,
-                            child: Texture(textureId: id),
+                            child: RawImage(
+                              image: image,
+                              fit: BoxFit.contain,
+                              filterQuality: FilterQuality.medium,
+                            ),
                           ),
                         ),
                 ),

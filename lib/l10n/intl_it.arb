@@ -1660,44 +1660,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "{name} importata",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "Impossibile importare {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "Il visualizzatore non ha risposto",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "Elimina scena",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "Eliminare {name}? Importala di nuovo per ripristinarla.",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "Visualizzatore",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."

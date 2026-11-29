@@ -1402,44 +1402,6 @@
   "@visualizerScenesSubtitle": {
     "description": "視覺化場景設置項的副標題。"
   },
-  "visualizerSceneImported": "已匯入 {name}",
-  "@visualizerSceneImported": {
-    "description": "匯入視覺化場景檔案後的通知。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "無法匯入 {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "檔案不是視覺化場景時的通知，下方附英文原因。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "視覺化效果沒有回應",
-  "@visualizerNoAnswer": {
-    "description": "視覺化效果沒有答覆時，顯示在場景匯入失敗下方的原因。"
-  },
-  "visualizerDeleteScene": "刪除場景",
-  "@visualizerDeleteScene": {
-    "description": "刪除已匯入的視覺化場景的按鈕與對話框標題。"
-  },
-  "visualizerDeleteSceneConfirm": "刪除 {name}？重新匯入它的場景檔案即可恢復。",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "確認刪除已匯入視覺化場景的對話框正文。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "視覺化",
   "@visualizer": {
     "description": "視覺化設定頁與開啟它的導航項的標題，也是視覺化可用時封面牆按鈕的名稱。"

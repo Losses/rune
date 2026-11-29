@@ -1,15 +1,11 @@
-import 'dart:io';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 import '../constants/settings_manager.dart';
 import '../utils/rune_log.dart';
-import '../utils/scene_files.dart';
 import '../utils/visualizer_supported.dart';
 import '../utils/api/request_failure.dart';
 
@@ -37,9 +33,6 @@ class VisualizerScene {
   final VisualizerSceneInputs inputs;
 
   bool get isCoverWall => path == kCoverWallScenePath;
-
-  /// A scene the user imported from a scene file, which can be deleted.
-  bool get imported => !builtin && !isCoverWall;
 
   VisualizerScene copyWith({bool? enabled, VisualizerSceneInputs? inputs}) =>
       VisualizerScene(
@@ -264,18 +257,8 @@ class VisualizerScenesProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// The folder imported scenes are unpacked into, one folder each, made if
-  /// missing.
-  static Future<String> sceneDir() async {
-    final support = await getApplicationSupportDirectory();
-    final dir = Directory(p.join(support.path, 'visualizer-scenes'));
-    await dir.create(recursive: true);
-    return dir.path;
-  }
-
   Future<void> _load() async {
     try {
-      final dir = await sceneDir();
       _log = await $settingsManager.getValue<bool>(kVisualizerLogKey) ?? false;
       _lastScene = await $settingsManager.getValue<String>(
         kVisualizerLastSceneKey,
@@ -285,84 +268,12 @@ class VisualizerScenesProvider extends ChangeNotifier {
       // the plain wall. Signals sent before that wait for it. Rust sends the
       // list when it is ready; asking once covers a list that already is.
       SetVisualizerLogRequest(enabled: _log).sendSignalToRust();
-      SetVisualizerPresetDirsRequest(paths: [dir]).sendSignalToRust();
       await refresh();
       await _firstList.future;
-      // Scene files the system asked Rune to open; Rust is listening now.
-      SceneFiles.opened.listen(
-        (file) => SceneFiles.importOpened(file, (file) async {
-          final result = await importScene(file);
-          _imports.add(result);
-          return switch (result) {
-            VisualizerImported() || VisualizerImportRejected() => true,
-            VisualizerImportUnanswered() => false,
-          };
-        }),
-      );
       await _probeGpu();
     } catch (e) {
       error$('Failed to load the visualizer scenes: $e');
     }
-  }
-
-  final _imports = StreamController<VisualizerImport>.broadcast();
-
-  /// The outcome of every import of a scene file the system asked Rune to
-  /// open, for a notification.
-  Stream<VisualizerImport> get imports => _imports.stream;
-
-  /// Unpacks the scene file [file] into [sceneDir] (a scene of the same name
-  /// is replaced) and lists it, checked, at the end of the order.
-  Future<VisualizerImport> importScene(String file) async {
-    final name = p.basenameWithoutExtension(file);
-    final directory = await sceneDir();
-    try {
-      await awaitResponse(
-        'ImportVisualizerSceneRequest',
-        ImportVisualizerSceneResponse.rustSignalStream,
-        timeout: const Duration(seconds: 30),
-        responseCallId: (response) => response.message.callId?.toInt(),
-        send: (callId) => ImportVisualizerSceneRequest(
-          file: file,
-          dir: directory,
-          callId: callId,
-        ).sendSignalToRust(),
-      );
-    } on RequestFailure catch (failure) {
-      return VisualizerImportRejected(name, failure.detail);
-    } on TimeoutException {
-      return VisualizerImportUnanswered(name);
-    }
-    await refresh();
-    return VisualizerImported(name);
-  }
-
-  /// Deletes an imported scene.
-  Future<String?> removeScene(VisualizerScene scene) async {
-    if (!scene.imported) return null;
-    final directory = await sceneDir();
-    try {
-      await awaitResponse(
-        'RemoveVisualizerSceneRequest',
-        RemoveVisualizerSceneResponse.rustSignalStream,
-        timeout: const Duration(seconds: 10),
-        responseCallId: (response) => response.message.callId?.toInt(),
-        send: (callId) => RemoveVisualizerSceneRequest(
-          path: scene.path,
-          dir: directory,
-          callId: callId,
-        ).sendSignalToRust(),
-      );
-    } on RequestFailure catch (failure) {
-      return failure.detail;
-    } on TimeoutException {
-      return 'No answer from the visualizer';
-    }
-    _order = [..._order]..remove(scene.path);
-    _disabled = {..._disabled}..remove(scene.path);
-    await _save();
-    await refresh();
-    return null;
   }
 
   Future<void> _probeGpu() async {
@@ -468,7 +379,6 @@ class VisualizerScenesProvider extends ChangeNotifier {
   void dispose() {
     _scenesChanged?.cancel();
     _inputsChanged?.cancel();
-    _imports.close();
     super.dispose();
   }
 
@@ -582,30 +492,4 @@ List<String> placeArranged(List<String> order, List<String> arranged) {
     for (final path in order)
       if (listed.contains(path) && next.moveNext()) next.current else path,
   ];
-}
-
-/// How importing a scene file went.
-@immutable
-sealed class VisualizerImport {
-  const VisualizerImport(this.name);
-
-  /// The scene's name, from the file's.
-  final String name;
-}
-
-/// The scene is unpacked and listed.
-final class VisualizerImported extends VisualizerImport {
-  const VisualizerImported(super.name);
-}
-
-/// Rust refused the file: [reason] says why it is not a scene.
-final class VisualizerImportRejected extends VisualizerImport {
-  const VisualizerImportRejected(super.name, this.reason);
-
-  final String reason;
-}
-
-/// Rust did not answer in time. It may still be importing the file.
-final class VisualizerImportUnanswered extends VisualizerImport {
-  const VisualizerImportUnanswered(super.name);
 }

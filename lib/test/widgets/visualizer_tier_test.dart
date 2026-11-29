@@ -1,0 +1,221 @@
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+
+import 'package:rune/bindings/bindings.dart';
+import 'package:rune/constants/configurations.dart';
+import 'package:rune/providers/responsive_providers.dart';
+import 'package:rune/providers/visualizer_lab.dart';
+import 'package:rune/providers/visualizer_scenes.dart';
+import 'package:rune/providers/visualizer_tier.dart';
+import 'package:rune/utils/settings_manager.dart';
+import 'package:rune/widgets/visualizer/lab/lab_data.dart';
+import 'package:rune/widgets/visualizer/lab/lab_overlay.dart';
+import 'package:rune/widgets/visualizer/lab/lab_pip_layout.dart';
+import 'package:rune/widgets/visualizer/lab/lab_views.dart';
+import 'package:rune/widgets/visualizer/visualizer_controller.dart';
+
+class _InMemorySettings implements SettingsManager {
+  final Map<String, Object?> _data = {};
+
+  @override
+  Future<T?> getValue<T>(String key) async => _data[key] as T?;
+
+  @override
+  Future<void> setValue<T>(String key, T value) async {
+    _data[key] = value;
+  }
+
+  @override
+  Future<void> removeValue<T>(String key) async {
+    _data.remove(key);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeLab extends ChangeNotifier implements VisualizerLabProvider {
+  @override
+  final now = ValueNotifier<VisualizerLabNow?>(
+    const VisualizerLabNow(
+      effects: VisualizerLabEffects(cut: [], lens: []),
+    ),
+  );
+
+  @override
+  final timeline = ValueNotifier<LabTimelineData>(LabTimelineData(length: 180));
+
+  @override
+  final rowsModel = LabRowsModel();
+
+  @override
+  bool get peeking => false;
+
+  @override
+  double? cardsHeight;
+
+  @override
+  double? sceneWidth;
+
+  @override
+  LabPipLayout pipLayout = const LabPipLayout();
+
+  @override
+  double? get labelWidth => null;
+
+  @override
+  void setBodyShown(bool value) {}
+
+  @override
+  void setPeeking(bool peeking) {}
+
+  @override
+  void play(VisualizerLabCommand command, {String? markLabel}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeScenes extends ChangeNotifier implements VisualizerScenesProvider {
+  @override
+  List<VisualizerScene> get scenes => const [];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  group('VisualizerTierProvider & TierProfile', () {
+    test('t0 budget strictly constrains scale, fps, passes, and bloom', () {
+      final t0 = TierProfile.forTier(VisualizerTier.t0);
+      final t1 = TierProfile.forTier(VisualizerTier.t1);
+      final t2 = TierProfile.forTier(VisualizerTier.t2);
+      final t3 = TierProfile.forTier(VisualizerTier.t3);
+
+      expect(t0.renderScale, 0.45);
+      expect(t0.targetFps, 24);
+      expect(t0.maxWidth, 960);
+      expect(t0.maxHeight, 540);
+      expect(t0.bloomLevels, 0);
+      expect(t0.maxRaymarchSteps, 18);
+      expect(t0.enableTrailPasses, isFalse);
+      expect(t0.enableDoF, isFalse);
+      expect(t0.maxPassCount, 2);
+
+      expect(t1.targetFps, 30);
+      expect(t1.maxWidth, 1280);
+      expect(t1.maxHeight, 720);
+
+      expect(t2.targetFps, 60);
+      expect(t2.maxWidth, 1600);
+      expect(t2.maxHeight, 900);
+
+      expect(t3.renderScale, 1.0);
+      expect(t3.maxWidth, 1920);
+      expect(t3.maxHeight, 1080);
+      expect(t3.targetFps, 60);
+      expect(t3.bloomLevels, greaterThan(0));
+      expect(t3.maxRaymarchSteps, greaterThan(t0.maxRaymarchSteps));
+      expect(t3.enableTrailPasses, isTrue);
+    });
+
+    test('resolveRenderSize caps below 1080p and preserves aspect ratio', () {
+      const uhd = Size(3840, 2160);
+      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (864, 486));
+      expect(TierProfile.t1Profile.resolveRenderSize(uhd, 1.0), (1248, 702));
+      expect(TierProfile.t2Profile.resolveRenderSize(uhd, 1.0), (1600, 900));
+      expect(TierProfile.t3Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
+
+      const fhdHiDpi = Size(1920, 1080);
+      expect(TierProfile.t3Profile.resolveRenderSize(fhdHiDpi, 2.0), (
+        1920,
+        1080,
+      ));
+
+      const portrait = Size(400, 900);
+      final (pw, ph) = TierProfile.t0Profile.resolveRenderSize(portrait, 3.0);
+      expect(pw, lessThanOrEqualTo(960));
+      expect(ph, lessThanOrEqualTo(540));
+      expect((pw / ph - 400 / 900).abs(), lessThan(0.02));
+    });
+
+    test('persists manual tier override and clears cleanly back to Auto', () async {
+      final settings = _InMemorySettings();
+      final provider = VisualizerTierProvider(
+        settingsManager: settings,
+        autoLoad: false,
+      );
+      provider.setAutoTierForTesting(VisualizerTier.t1);
+
+      expect(provider.overrideTier, isNull);
+      expect(provider.effectiveTier, VisualizerTier.t1);
+
+      await provider.setOverride(VisualizerTier.t0);
+      expect(provider.overrideTier, VisualizerTier.t0);
+      expect(provider.effectiveTier, VisualizerTier.t0);
+      expect(await settings.getValue<String>(kVisualizerTierOverrideKey), 't0');
+
+      await provider.setOverride(null);
+      expect(provider.overrideTier, isNull);
+      expect(provider.effectiveTier, VisualizerTier.t1);
+      expect(await settings.getValue<String>(kVisualizerTierOverrideKey), isNull);
+    });
+  });
+
+  group('LabPlayBody Tier switcher', () {
+    testWidgets('switches VisualizerTierProvider override live in Lab Play card', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final settings = _InMemorySettings();
+      final tierProvider = VisualizerTierProvider(
+        settingsManager: settings,
+        autoLoad: false,
+      )..setAutoTierForTesting(VisualizerTier.t2);
+
+      final lab = _FakeLab();
+      final controller = VisualizerController();
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerLabProvider>.value(value: lab),
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: _FakeScenes(),
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(
+              value: tierProvider,
+            ),
+            ChangeNotifierProvider(
+              create: (_) => ScreenSizeProvider.withWriter(null, (_) async {}),
+            ),
+          ],
+          child: FluentApp(
+            home: LabBody(controller: controller),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Tier'), findsOneWidget);
+      expect(find.text('T0'), findsOneWidget);
+      expect(find.text('T3'), findsOneWidget);
+      expect(tierProvider.effectiveTier, VisualizerTier.t2);
+
+      await tester.tap(find.text('T0'));
+      await tester.pumpAndSettle();
+      expect(tierProvider.overrideTier, VisualizerTier.t0);
+      expect(tierProvider.effectiveTier, VisualizerTier.t0);
+      expect(find.textContaining('T0 · 0.45x · 24fps'), findsOneWidget);
+
+      await tester.tap(find.text('T3'));
+      await tester.pumpAndSettle();
+      expect(tierProvider.overrideTier, VisualizerTier.t3);
+      expect(tierProvider.effectiveTier, VisualizerTier.t3);
+    });
+  });
+}

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
@@ -22,12 +23,12 @@ class VisualizerController {
   /// [scenePath] is.
   final ValueNotifier<String?> sceneName = ValueNotifier(null);
 
-  /// The id of the texture the surface shows, null while there is none. A
-  /// widget that shows the same picture elsewhere gives its own `Texture` this
-  /// id; Rust renders once, whoever shows it.
-  final ValueNotifier<int?> textureId = ValueNotifier(null);
+  /// The latest rendered visualizer frame owned by [ShaderGraphRenderer], or
+  /// null while there is none. Widgets displaying the same output elsewhere
+  /// (such as [LabScenePreview]) render this image with `RawImage`.
+  final ValueNotifier<ui.Image?> previewImage = ValueNotifier(null);
 
-  /// The width over the height of the picture in the texture.
+  /// The width over the height of the picture in [previewImage].
   final ValueNotifier<double> textureAspect = ValueNotifier(16 / 9);
 
   /// Whether the page waits in the dark for the scene the visualizer begins
@@ -50,7 +51,7 @@ class VisualizerController {
     problem.value = null;
     scenePath.value = null;
     sceneName.value = null;
-    textureId.value = null;
+    previewImage.value = null;
     _waitTimer?.cancel();
     waiting.value = resumesScene;
     if (resumesScene) _waitTimer = Timer(waitLimit, stopWaiting);

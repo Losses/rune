@@ -219,6 +219,10 @@ const kVisualizerLabPipStashAtKey = 'visualizer_lab_pip_stash_at';
 /// paths), which the visualizer resumes after a restart.
 const kVisualizerLastSceneKey = 'visualizer_last_scene';
 
+/// Manual visualizer performance tier override (`t0`, `t1`, `t2`, `t3`), or
+/// unset for automatic GPU-detected tiering.
+const kVisualizerTierOverrideKey = 'visualizer_tier_override';
+
 /// Per-profile multiplier for the application's interface, as an integer percent.
 const kInterfaceScaleKey = 'interface_scale';
 

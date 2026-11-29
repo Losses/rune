@@ -38,7 +38,6 @@ import 'utils/router/navigation.dart';
 import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
 import 'utils/rune_log.dart';
-import 'utils/scene_files.dart';
 import 'utils/platform.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
@@ -82,6 +81,7 @@ import 'providers/crash.dart';
 import 'providers/remote_connection_loss.dart';
 import 'providers/visualizer_scenes.dart';
 import 'providers/visualizer_lab.dart';
+import 'providers/visualizer_tier.dart';
 import 'providers/volume.dart';
 import 'providers/status.dart';
 import 'providers/license.dart';
@@ -167,8 +167,6 @@ void main(List<String> arguments) async {
   } on RequestFailure catch (failure) {
     error$('Could not initialize this device: ${failure.detail}');
   }
-  // Scene files the app was opened with, or is asked to open later.
-  SceneFiles.start(arguments);
 
   appTheme.cursorBlinks = cursorBlinksAtLaunch(
     arguments,
@@ -477,6 +475,7 @@ void mainLoop(
         ChangeNotifierProvider(create: (_) => BroadcastProvider()),
         ChangeNotifierProvider(create: (_) => FullScreenProvider()),
         ChangeNotifierProvider(create: (_) => VisualizerScenesProvider()),
+        ChangeNotifierProvider(create: (_) => VisualizerTierProvider()),
         ChangeNotifierProxyProvider2<
           PlaybackStatusProvider,
           VisualizerScenesProvider,

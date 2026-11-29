@@ -1412,44 +1412,6 @@
   "@visualizerScenesSubtitle": {
     "description": "可视化场景设置项的副标题。"
   },
-  "visualizerSceneImported": "已导入 {name}",
-  "@visualizerSceneImported": {
-    "description": "导入可视化场景文件后的通知。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "无法导入 {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "文件不是可视化场景时的通知，下方附英文原因。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "可视化效果没有响应",
-  "@visualizerNoAnswer": {
-    "description": "可视化效果没有答复时，显示在场景导入失败下方的原因。"
-  },
-  "visualizerDeleteScene": "删除场景",
-  "@visualizerDeleteScene": {
-    "description": "删除已导入的可视化场景的按钮与对话框标题。"
-  },
-  "visualizerDeleteSceneConfirm": "删除 {name}？重新导入它的场景文件即可恢复。",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "确认删除已导入可视化场景的对话框正文。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "可视化",
   "@visualizer": {
     "description": "可视化设置页与打开它的导航项的标题，也是可视化可用时封面墙按钮的名称。"

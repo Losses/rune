@@ -22,7 +22,6 @@ import '../../providers/visualizer_scenes.dart';
 import '../../screens/bsod/bsod.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/device_sign_in.dart';
-import '../../utils/show_visualizer_import.dart';
 import '../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import '../../widgets/router/rune_router_frame_implementation.dart';
 
@@ -151,39 +150,6 @@ void main() {
       expect(find.byType(ContentDialog), findsOneWidget);
       expect(find.text(_s.unknownError), findsOneWidget);
       expect(find.text(message), findsOneWidget);
-
-      await _close(tester);
-      expect(find.byType(ContentDialog), findsNothing);
-    });
-  }
-
-  for (final (result, title, text) in [
-    (
-      const VisualizerImported('Night Drive'),
-      _s.visualizerScenes,
-      _s.visualizerSceneImported('Night Drive'),
-    ),
-    (
-      const VisualizerImportRejected('Night Drive', 'not a scene'),
-      _s.visualizerSceneImportFailed('Night Drive'),
-      'not a scene',
-    ),
-    (
-      const VisualizerImportUnanswered('Night Drive'),
-      _s.visualizerSceneImportFailed('Night Drive'),
-      _s.visualizerNoAnswer,
-    ),
-  ]) {
-    testWidgets('a ${result.runtimeType} scene import shows in a dialog', (
-      tester,
-    ) async {
-      await _pumpPage(tester);
-      final context = tester.element(find.byKey(_anchor));
-      unawaited(showVisualizerImport(context, result));
-      await tester.pumpAndSettle();
-      expect(find.byType(ContentDialog), findsOneWidget);
-      expect(find.text(title), findsOneWidget);
-      expect(find.text(text), findsOneWidget);
 
       await _close(tester);
       expect(find.byType(ContentDialog), findsNothing);
@@ -592,9 +558,6 @@ class _Status extends ChangeNotifier implements PlaybackStatusProvider {
 }
 
 class _Scenes extends ChangeNotifier implements VisualizerScenesProvider {
-  @override
-  Stream<VisualizerImport> get imports => const Stream.empty();
-
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
