@@ -52,19 +52,13 @@ void main() {
       expect(StatePacker.unpackCell(bytes, 21, 0), 0.0);
     });
 
-    test('writes audio, music, inputs, params, shot, look, post, core, and state', () {
+    test('writes audio, music, and state', () {
       final packer = StatePacker();
       final customState = List<double>.generate(600, (i) => (i - 250) * 12.5);
       packer.writeFrame(
         spectrum: const [0.1, 0.9],
         waveform: const [-0.5, 0.5],
         music: const [120.0, 0.75, 42.0],
-        inputs: const [2.0],
-        params: const [3.0],
-        shot: const [1.0, 2.0],
-        look: const [0.85],
-        post: const [-0.2],
-        coreScalars: const [12.34],
         customState: customState,
       );
 

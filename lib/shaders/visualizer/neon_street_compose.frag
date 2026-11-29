@@ -36,8 +36,8 @@ void main() {
   float inkP = rvReadParam(45.0);
   float inkWidth = rvReadParam(46.0);
   float blurP = rvReadParam(33.0);
-  float view = rvReadStateF(7.0);
-  float stClear = rvReadStateF(12.0);
+  float view = uHead[1].w;
+  float stClear = uHead[3].x;
 
   if (inkP > 0.0) {
     vec2 off = inkWidth * invSize;

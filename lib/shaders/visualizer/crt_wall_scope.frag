@@ -19,13 +19,9 @@ uniform sampler2D uPrevScopeBuf;
 const int POINTS = 96;
 const int SCOPE_RUNS = 12;
 
-vec2 stStereoPt(int i) {
-  return rvReadStateV2(244.0 + float(i) * 2.0);
-}
-
-vec4 stScopeRun(int r) {
-  return rvReadStateV4(436.0 + float(r) * 4.0);
-}
+// State 0..543 is in uHead (macros: literal or loop-index arguments only).
+#define stStereoPt(i) rvHeadV2(244 + 2 * (i))
+#define stScopeRun(r) uHead[109 + (r)]
 
 vec2 stWavePt(int i) {
   return rvReadStateV2(484.0 + float(i) * 2.0);
@@ -45,12 +41,10 @@ void main() {
     for (int r = 0; r < SCOPE_RUNS; r++) {
       vec4 bounds = stScopeRun(r);
       if (a.x >= bounds.x - reach && a.y >= bounds.y - reach && a.x <= bounds.z + reach && a.y <= bounds.w + reach) {
-        int baseIdx = r * 8;
-        vec2 p0 = stStereoPt(baseIdx);
+        vec2 p0 = stStereoPt(r * 8);
         for (int k = 1; k <= 8; k++) {
-          int i = baseIdx + k;
-          if (i >= POINTS) break;
-          vec2 p1 = stStereoPt(i);
+          if (r * 8 + k >= POINTS) break;
+          vec2 p1 = stStereoPt(r * 8 + k);
           d = min(d, rv_sd_segment(a, p0, p1));
           p0 = p1;
         }

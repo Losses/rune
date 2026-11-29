@@ -8,6 +8,7 @@ import '../../../bindings/bindings.dart';
 import '../../../providers/visualizer_tier.dart';
 import 'cover_atlas.dart';
 import 'scene_spec.dart';
+import 'scene_uniforms.dart';
 import 'state_packer.dart';
 
 const String kBloomShaderAsset = 'lib/shaders/visualizer/bloom_pass.frag';
@@ -91,6 +92,7 @@ class ShaderGraphRenderer {
   final void Function(VisualizerPerfStats stats) onPerfStats;
 
   final StatePacker _statePacker = StatePacker();
+  final SceneUniforms _sceneUniforms = SceneUniforms();
   final CoverAtlas _coverAtlas = CoverAtlas();
 
   final Map<String, ui.FragmentProgram> _programs = {};
@@ -336,16 +338,13 @@ class ShaderGraphRenderer {
 
     final seedNorm = (frame.seed & 0xFFFF) / 65535.0;
     final songSeedNorm = (frame.songSeed & 0xFFFF) / 65535.0;
-    _statePacker.writeFrame(
-      spectrum: frame.spectrum,
-      waveform: frame.waveform,
-      music: frame.musicFloats,
-      inputs: frame.inputs,
+    _sceneUniforms.write(
       params: frame.params,
+      inputs: frame.inputs,
       shot: frame.shot,
       look: frame.look,
       post: normalizedPost,
-      coreScalars: [
+      core: [
         frame.time,
         frame.dt,
         frame.songTime,
@@ -372,6 +371,12 @@ class ShaderGraphRenderer {
         frame.coversCount.toDouble(),
         frame.quality,
       ],
+      state: customState,
+    );
+    _statePacker.writeFrame(
+      spectrum: frame.spectrum,
+      waveform: frame.waveform,
+      music: frame.musicFloats,
       customState: customState,
     );
     _statePacker.scheduleUpload(() {});
@@ -436,6 +441,9 @@ class ShaderGraphRenderer {
         ..setFloat(19, frame.accentG)
         ..setFloat(20, frame.accentB)
         ..setFloat(21, frame.hasAccent ? 1.0 : 0.0);
+      if (pass.inputs.any((input) => input is PassInputState)) {
+        _sceneUniforms.bind(shader);
+      }
 
       for (var s = 0; s < pass.inputs.length; s++) {
         final input = pass.inputs[s];

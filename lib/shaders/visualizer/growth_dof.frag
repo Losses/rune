@@ -36,7 +36,7 @@ void main() {
   vec3 centreCol = rvDecodeHdr(texture(uLit, uv));
   float depthSample = decodeDepth(texture(uDepth, uv));
   float pDof = rvReadParam(26.0);
-  float focus = max(rvReadStateF(10.0), 2.0);
+  float focus = max(uHead[2].z, 2.0);
   float quality = rvReadCore(24.0);
 
   if (uTierInfo.x < 1.5 || pDof <= 0.0 || depthSample < 0.001) {

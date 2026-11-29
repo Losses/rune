@@ -20,22 +20,23 @@ const int FILL_LAYERS = 256;
 const vec2 FILL_GIRTH = vec2(0.55, 1.35);
 
 // State accessors matching growth.rs
-vec3 grCamPos() { return rvReadStateV3(0.0); }
-float grRoll() { return rvReadStateF(3.0); }
-vec3 grLook() { return rvReadStateV3(4.0); }
-float grLens() { return rvReadStateF(7.0); }
-float grDeep() { return rvReadStateF(9.0); }
-float grFocus() { return rvReadStateF(10.0); }
-float grTop() { return rvReadStateF(11.0); }
-float grTopTo() { return rvReadStateF(12.0); }
-float grSinceBeat() { return rvReadStateF(13.0); }
-float grAzimuth() { return rvReadStateF(14.0); }
-float grTopPrev() { return rvReadStateF(15.0); }
-float grRod() { return rvReadStateF(16.0); }
-float grFirstLayer() { return rvReadStateF(17.0); }
-int grLayerCount() { return int(floor(rvReadStateF(18.0) + 0.5)); }
+// State 0..543 is in uHead (macros: literal or loop-index arguments only).
+vec3 grCamPos() { return uHead[0].xyz; }
+float grRoll() { return uHead[0].w; }
+vec3 grLook() { return uHead[1].xyz; }
+float grLens() { return uHead[1].w; }
+float grDeep() { return uHead[2].y; }
+float grFocus() { return uHead[2].z; }
+float grTop() { return uHead[2].w; }
+float grTopTo() { return uHead[3].x; }
+float grSinceBeat() { return uHead[3].y; }
+float grAzimuth() { return uHead[3].z; }
+float grTopPrev() { return uHead[3].w; }
+float grRod() { return uHead[4].x; }
+float grFirstLayer() { return uHead[4].y; }
+int grLayerCount() { return int(floor(uHead[4].z + 0.5)); }
 
-vec3 grThemeV3(int k) { return rvReadStateV3(20.0 + float(k) * 4.0); }
+#define grThemeV3(k) uHead[5 + (k)].xyz
 
 float grLayerFill(float y) {
   int yi = int(floor(y + 0.1));

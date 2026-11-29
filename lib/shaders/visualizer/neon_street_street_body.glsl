@@ -1593,12 +1593,12 @@ void main() {
   float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 #endif
 
-  vec4 s0 = rvReadStateV4(0.0);
-  vec4 s1 = rvReadStateV4(4.0);
-  vec4 s2 = rvReadStateV4(8.0);
-  vec4 s3 = rvReadStateV4(12.0);
-  vec4 s4 = rvReadStateV4(16.0);
-  vec4 stHero = rvReadStateV4(20.0);
+  vec4 s0 = uHead[0];
+  vec4 s1 = uHead[1];
+  vec4 s2 = uHead[2];
+  vec4 s3 = uHead[3];
+  vec4 s4 = uHead[4];
+  vec4 stHero = uHead[5];
   float quality = rvReadCore(24.0);
 
   vec3 o;

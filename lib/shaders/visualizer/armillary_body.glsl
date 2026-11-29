@@ -25,14 +25,15 @@ const float LIT_DOTS = 7.0;
 // 7: core, 13: tick_spec, 14: spec_amp, 15: bead_gap, 16: gap_grow, 17: bead_size,
 // 22: planet, 23: text_rows, 24: ring_glow, 27: shape_glow
 
-vec4 stRingX(int i) { return rvReadStateV4(20.0 + float(i) * 4.0); }
-vec4 stRingY(int i) { return rvReadStateV4(40.0 + float(i) * 4.0); }
-vec4 stRingZ(int i) { return rvReadStateV4(60.0 + float(i) * 4.0); }
-vec4 stRingOn(int i) { return rvReadStateV4(80.0 + float(i) * 4.0); }
-float stRingSpec(int i) { return rvReadStateF(100.0 + float(i)); }
-vec3 stPalette(int i) { return rvReadStateV3(108.0 + float(i) * 4.0); }
-vec3 stRingTint(int i) { return rvReadStateV3(140.0 + float(i) * 4.0); }
-vec4 stHit(int j) { return rvReadStateV4(160.0 + float(j) * 4.0); }
+// State 0..543 is in uHead (macros: literal or loop-index arguments only).
+#define stRingX(i) uHead[5 + (i)]
+#define stRingY(i) uHead[10 + (i)]
+#define stRingZ(i) uHead[15 + (i)]
+#define stRingOn(i) uHead[20 + (i)]
+#define stRingSpec(i) rvHeadF(100 + (i))
+#define stPalette(i) uHead[27 + (i)].xyz
+#define stRingTint(i) uHead[35 + (i)].xyz
+#define stHit(j) uHead[40 + (j)]
 vec4 stShapePos(int i) { return rvReadStateV4(544.0 + float(i) * 4.0); }
 vec4 stShapeN(int i) { return rvReadStateV4(928.0 + float(i) * 4.0); }
 vec3 stShapeU(int i) { return rvReadStateV3(1312.0 + float(i) * 4.0); }
@@ -601,15 +602,15 @@ void main() {
   vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 
-  float coreSize = rvReadStateF(0.0);
-  float layerMix = rvReadStateF(1.0);
-  float focal = max(rvReadStateF(2.0), 0.1);
-  int hitN = int(floor(rvReadStateF(3.0) + 0.5));
+  float coreSize = uHead[0].x;
+  float layerMix = uHead[0].y;
+  float focal = max(uHead[0].z, 0.1);
+  int hitN = int(floor(uHead[0].w + 0.5));
 
-  vec3 camPos = rvReadStateV3(4.0);
-  vec3 camFwd = rvReadStateV3(8.0);
-  vec3 camRight = rvReadStateV3(12.0);
-  vec3 camUp = rvReadStateV3(16.0);
+  vec3 camPos = uHead[1].xyz;
+  vec3 camFwd = uHead[2].xyz;
+  vec3 camRight = uHead[3].xyz;
+  vec3 camUp = uHead[4].xyz;
 
   vec3 pal0 = stPalette(0);
   vec3 pal1 = stPalette(1);

@@ -105,11 +105,11 @@ void main() {
   }
   float lt = t * paletteKey / max(1.0 - t, 0.02);
 
-  float stColour = rvReadStateF(17.0);
-  vec3 r0 = rvReadStateV3(24.0);
-  vec3 r1 = rvReadStateV3(28.0);
-  vec3 r2 = rvReadStateV3(32.0);
-  vec3 r3 = rvReadStateV3(36.0);
+  float stColour = uHead[4].y;
+  vec3 r0 = uHead[6].xyz;
+  vec3 r1 = uHead[7].xyz;
+  vec3 r2 = uHead[8].xyz;
+  vec3 r3 = uHead[9].xyz;
 
   vec3 outCol;
   if (paletteP == 1) {

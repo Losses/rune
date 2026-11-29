@@ -28,9 +28,10 @@ const float MARK_GAP = 1.6;
 const vec3 LANTERN = vec3(1.0, 0.52, 0.2);
 
 // State accessors matching torii_sea.rs
-vec4 stSpirit(int h) { return rvReadStateV4(20.0 + float(h) * 4.0); }
-vec4 stBounds(int h) { return rvReadStateV4(40.0 + float(h) * 4.0); }
-vec4 stChunk(int k) { return rvReadStateV4(60.0 + float(k) * 4.0); }
+// State 0..543 is in uHead (macros: literal or loop-index arguments only).
+#define stSpirit(h) uHead[5 + (h)]
+#define stBounds(h) uHead[10 + (h)]
+#define stChunk(k) uHead[15 + (k)]
 vec4 stRibbon(int idx) { return rvReadStateV4(220.0 + float(idx) * 4.0); }
 vec4 stRibbonZ(int idx) { return rvReadStateV4(1020.0 + float(idx) * 4.0); }
 vec3 stRibbonN(int idx) { return rvReadStateV3(1820.0 + float(idx) * 3.0); }
@@ -1314,11 +1315,11 @@ void main() {
   vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
   float keepUniforms = (uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 
-  vec4 s0 = rvReadStateV4(0.0);
-  vec4 s1 = rvReadStateV4(4.0);
-  vec4 s2 = rvReadStateV4(8.0);
-  vec4 s3 = rvReadStateV4(12.0);
-  float themeHue = rvReadStateF(16.0);
+  vec4 s0 = uHead[0];
+  vec4 s1 = uHead[1];
+  vec4 s2 = uHead[2];
+  vec4 s3 = uHead[3];
+  float themeHue = uHead[4].x;
   float quality = rvReadCore(24.0);
 
   vec3 camPos = s0.xyz;

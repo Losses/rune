@@ -29,11 +29,12 @@ const float PEN_PER_HEIGHT = 0.08;
 // Params indices matching paperclip.rs:
 // 2: chorus, 3: wave, 16..18: metal, 23..25: background, 26: shadow, 27: fade
 
-vec3 stateCam() { return rvReadStateV3(0.0); }
-float stateLens() { return rvReadStateF(3.0); }
-vec3 stateAim() { return rvReadStateV3(4.0); }
-float stateRoll() { return rvReadStateF(7.0); }
-vec3 statePaper() { return rvReadStateV3(8.0); }
+// State 0..543 is in uHead (macros: literal or loop-index arguments only).
+vec3 stateCam() { return uHead[0].xyz; }
+float stateLens() { return uHead[0].w; }
+vec3 stateAim() { return uHead[1].xyz; }
+float stateRoll() { return uHead[1].w; }
+vec3 statePaper() { return uHead[2].xyz; }
 vec4 stateBound(int g) { return rvReadStateV4(12.0 + float(g) * 4.0); }
 vec4 statePt(int g, int i) { return rvReadStateV4(48.0 + float(g * 32 + i) * 4.0); }
 vec3 pointAt(int g, int i) { return statePt(g, i).xyz; }

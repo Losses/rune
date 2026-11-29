@@ -34,8 +34,9 @@ const float TONE_KEY = 0.2;
 const float GREY_DIM = 0.85;
 const float GREY_TINT = 0.07;
 
-vec3 stCol(int k) { return rvReadStateV3(20.0 + float(k) * 4.0); }
-vec3 stRamp(int k) { return rvReadStateV3(116.0 + float(k) * 4.0); }
+// State 0..543 is in uHead (macros: literal or loop-index arguments only).
+#define stCol(k) uHead[5 + (k)].xyz
+#define stRamp(k) uHead[29 + (k)].xyz
 vec4 stPos(int i) { return rvReadStateV4(132.0 + float(i) * 4.0); }
 vec4 stRx(int i) { return rvReadStateV4(904.0 + float(i) * 4.0); }
 vec4 stRy(int i) { return rvReadStateV4(1676.0 + float(i) * 4.0); }
@@ -51,12 +52,11 @@ float etHash(vec2 p) {
 }
 
 vec3 lacquerColour(float k) {
-  int idx = (k > 1.5) ? 14 : ((k > 0.5) ? 13 : 12);
-  return stCol(idx);
+  return (k > 1.5) ? stCol(14) : ((k > 0.5) ? stCol(13) : stCol(12));
 }
 
 vec3 leafColour(float k) {
-  return stCol((k > 0.5) ? 16 : 15);
+  return (k > 0.5) ? stCol(16) : stCol(15);
 }
 
 vec2 sideDir(float k, float n) {
@@ -438,8 +438,8 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
       float wide = max(sz, foot);
       float glow = smoothstep(wide, 0.0, length(off)) * (sz / wide) * (sz / wide);
       float hc = etHash(key + 0.8);
-      int tintIdx = (hc > 0.85) ? 9 : ((hc > 0.7) ? 8 : ((hc > 0.4) ? 7 : 6));
-      c += stCol(tintIdx) * glow * 1.8 * smoothstep(12.0, 40.0, t);
+      vec3 tint = (hc > 0.85) ? stCol(9) : ((hc > 0.7) ? stCol(8) : ((hc > 0.4) ? stCol(7) : stCol(6)));
+      c += tint * glow * 1.8 * smoothstep(12.0, 40.0, t);
     }
   }
 
@@ -506,14 +506,14 @@ void main() {
   vec2 pxP = vec2(uv.x - 0.5, 0.5 - uv.y) * vec2(uSize.x * invSize.y, 1.0);
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 
-  float phase = rvReadStateF(0.0);
-  float turnVal = rvReadStateF(1.0);
-  float colour = rvReadStateF(2.0);
-  float focal = max(rvReadStateF(3.0), 0.1);
-  vec3 o = rvReadStateV3(4.0);
-  vec3 camFwd = rvReadStateV3(8.0);
-  vec3 camRight = rvReadStateV3(12.0);
-  vec3 camUp = rvReadStateV3(16.0);
+  float phase = uHead[0].x;
+  float turnVal = uHead[0].y;
+  float colour = uHead[0].z;
+  float focal = max(uHead[0].w, 0.1);
+  vec3 o = uHead[1].xyz;
+  vec3 camFwd = uHead[2].xyz;
+  vec3 camRight = uHead[3].xyz;
+  vec3 camUp = uHead[4].xyz;
   float quality = rvReadCore(24.0);
 
   vec3 r0 = stRamp(0);

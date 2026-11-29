@@ -19,10 +19,12 @@ const int kMaxCustomStateFloats =
 /// Minimum positive magnitude representable in custom `Float24` (`2^-62`).
 const double kFloat24MinNormal = 2.1684043449710089e-19; // 2^-62
 
-/// Encodes per-frame audio spectrum, waveform, music signals, `[[bind]]` inputs,
-/// scene params, shot/look/post state, and up to `64,512` CPU state floats into
-/// a `256x256` RGBA8 `Float24` texture (`A = 255`, `±9.22e18` dynamic range)
-/// uploaded asynchronously via [ui.ImageDescriptor.raw].
+/// Encodes per-frame audio spectrum, waveform, music signals, and up to
+/// `64,512` CPU state floats into a `256x256` RGBA8 `Float24` texture
+/// (`A = 255`, `±9.22e18` dynamic range) uploaded asynchronously via
+/// [ui.ImageDescriptor.raw]. Shaders read it for lookups whose index comes from
+/// data; per-frame params, inputs, shot, look, post, core scalars, and the
+/// leading state floats reach them as uniforms (`SceneUniforms`).
 class StatePacker {
   StatePacker() : _bytes = Uint8List(kStateByteLength) {
     clearAlpha(_bytes);
@@ -159,33 +161,17 @@ class StatePacker {
   ///
   /// Layout in the `256x256` texture:
   /// - Row 0: `0..63` spectrum, `64..127` waveform, `128..191` `music` (58 floats).
-  /// - Row 1: `0..31` inputs, `64..79` shot, `80..87` look,
-  ///   `88..111` post, `112..143` coreScalars.
-  /// - Row 2: `0..127` expanded params (`Color` = 3 floats).
+  /// - Rows 1..3: unused.
   /// - Rows 4..255: linear scene `state` floats (`0..64,511`).
   void writeFrame({
     required List<double> spectrum,
     required List<double> waveform,
-    required List<double> inputs,
-    required List<double> params,
-    required List<double> shot,
-    required List<double> look,
-    required List<double> post,
-    required List<double> coreScalars,
     List<double> music = const [],
     List<double> customState = const [],
   }) {
     packRow(_bytes, 0, spectrum, startCol: 0, maxCols: 64);
     packRow(_bytes, 0, waveform, startCol: 64, maxCols: 64);
     packRow(_bytes, 0, music, startCol: 128, maxCols: 64);
-
-    packRow(_bytes, 1, inputs, startCol: 0, maxCols: 32);
-    packRow(_bytes, 1, shot, startCol: 64, maxCols: 16);
-    packRow(_bytes, 1, look, startCol: 80, maxCols: 8);
-    packRow(_bytes, 1, post, startCol: 88, maxCols: 24);
-    packRow(_bytes, 1, coreScalars, startCol: 112, maxCols: 32);
-
-    packRow(_bytes, 2, params, startCol: 0, maxCols: 128);
 
     final stateCount = customState.length < kMaxCustomStateFloats
         ? customState.length
