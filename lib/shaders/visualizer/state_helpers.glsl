@@ -16,6 +16,18 @@ uniform vec4 uFrame[60];
 // Scene state floats 0..543 (`kSceneHeadFloats` in shader_graph_renderer.dart).
 uniform vec4 uHead[136];
 
+// T0 and T1 (frame quality below 0.6) take the scenes' low-detail paths. The
+// lite shaders run only there, so they fold the test to `true` at compile time
+// and drop the code for higher tiers; `rvLowOnly` lets code with no quality at
+// hand skip paths that only higher tiers reach.
+#ifdef RV_LITE
+#define rvLowQuality(q) true
+const bool rvLowOnly = true;
+#else
+#define rvLowQuality(q) ((q) < 0.6)
+const bool rvLowOnly = false;
+#endif
+
 #define RV_FRAME(i) uFrame[(i) / 4][(i) - 4 * ((i) / 4)]
 #define rvReadParam(idx) RV_FRAME(int(idx))
 #define rvReadInput(idx) RV_FRAME(128 + int(idx))

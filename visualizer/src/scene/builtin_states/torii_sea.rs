@@ -190,6 +190,8 @@ pub struct ToriiSeaState {
     sea_amp: f32,
     sea_last: f32,
     theme_hue: f32,
+    /// Light and colours for this frame (`LOOK_BLOCK` floats at 220).
+    look_block: [f32; LOOK_BLOCK],
     pattern_seen: f32,
     per_beat: f32,
     surge: f32,
@@ -245,6 +247,7 @@ impl Default for ToriiSeaState {
             sea_amp: 0.6,
             sea_last: 0.0,
             theme_hue: 0.0,
+            look_block: [0.0; LOOK_BLOCK],
             pattern_seen: -2.0,
             per_beat: 0.0,
             surge: 0.0,
@@ -1312,6 +1315,7 @@ impl ToriiSeaState {
         };
         let theme = rv_linear_to_oklab(theme_rgb);
         self.theme_hue = theme.2.atan2(theme.1);
+        self.look_block = look_block(ctx, self.theme_hue);
 
         if ctx.post.len() > 1 {
             ctx.post[1] = i_at(ctx.inputs, IN_BLOOM);
@@ -1328,7 +1332,7 @@ impl ToriiSeaState {
     }
 
     fn to_state_vec(&self) -> Vec<f32> {
-        let base_len = 10_380;
+        let base_len = 10_420;
         let raw_csr_len: usize = self.tile_n.iter().map(|&n| n as usize).sum();
         let csr_budget = MAX_STATE_FLOATS.saturating_sub(base_len);
         let mut out = Vec::with_capacity(base_len + raw_csr_len.min(csr_budget));
@@ -1357,40 +1361,42 @@ impl ToriiSeaState {
         for c in &self.chunks {
             out.extend_from_slice(&[c.0, c.1, c.2, c.3]);
         }
-        // 220..1020: ribbon[200]
+        // 220..260: this frame's light and colours (see look_block)
+        out.extend_from_slice(&self.look_block);
+        // 260..1060: ribbon[200]
         for r in &self.ribbon {
             out.extend_from_slice(&[r.0, r.1, r.2, r.3]);
         }
-        // 1020..1820: ribbon_z[200]
+        // 1060..1860: ribbon_z[200]
         for z in &self.ribbon_z {
             out.extend_from_slice(&[z.0, z.1, z.2, z.3]);
         }
-        // 1820..3020: ribbon_n[400] (vec3 xyz)
+        // 1860..3060: ribbon_n[400] (vec3 xyz)
         for n in &self.ribbon_n {
             out.extend_from_slice(&[n.0, n.1, n.2]);
         }
-        // 3020..3820: flake[200]
+        // 3060..3860: flake[200]
         for f in &self.flake {
             out.extend_from_slice(&[f.0, f.1, f.2, f.3]);
         }
-        // 3820..4620: flake_n[200]
+        // 3860..4660: flake_n[200]
         for f in &self.flake_n {
             out.extend_from_slice(&[f.0, f.1, f.2, f.3]);
         }
-        // 4620..6156: torii_a[384]
+        // 4660..6196: torii_a[384]
         for a in &self.torii_a {
             out.extend_from_slice(&[a.0, a.1, a.2, a.3]);
         }
-        // 6156..7692: torii_b[384]
+        // 6196..7732: torii_b[384]
         for b in &self.torii_b {
             out.extend_from_slice(&[b.0, b.1, b.2, b.3]);
         }
-        // 7692..9228: torii_c[384]
+        // 7732..9268: torii_c[384]
         for c in &self.torii_c {
             out.extend_from_slice(&[c.0, c.1, c.2, c.3]);
         }
 
-        // 9228..10380: tile_meta[576] = (csr_offset, count), capped to MAX_STATE_FLOATS
+        // 9268..10420: tile_meta[576] = (csr_offset, count), capped to MAX_STATE_FLOATS
         let mut cursor = 0usize;
         let mut capped_counts = [0usize; TILES];
         for (k, &cnt_u32) in self.tile_n.iter().enumerate() {
@@ -1403,7 +1409,7 @@ impl ToriiSeaState {
         }
         debug_assert_eq!(out.len(), base_len);
 
-        // 10380..: CSR tile_ids
+        // 10420..: CSR tile_ids
         for (k, &cnt) in capped_counts.iter().enumerate() {
             let row_start = k * LIST;
             for j in 0..cnt {
@@ -1414,12 +1420,265 @@ impl ToriiSeaState {
     }
 }
 
+/// Floats in the light-and-colour block at state 220.
+const LOOK_BLOCK: usize = 40;
+
+/// A sky and sun preset (`Light` in `torii_sea_body.glsl`).
+#[derive(Clone, Copy)]
+struct Light {
+    sun: V3,
+    sun_colour: V3,
+    zenith: V3,
+    horizon: V3,
+    ambient: V3,
+    clouds: f32,
+    night: f32,
+    sky_sun: V3,
+    sky_colour: V3,
+    disc: f32,
+}
+
+/// The light of look `m`: day, dusk, twilight or night (`lightOf`).
+fn light_of(m: f32) -> Light {
+    let (sun, sun_colour, zenith, horizon, ambient, clouds, night, disc) = if m < 0.5 {
+        (
+            v3(-0.4, 0.32, 1.0),
+            v3(1.0, 0.95, 0.85) * 3.0,
+            v3(0.2, 0.4, 0.78),
+            v3(0.7, 0.8, 0.9),
+            v3(0.26, 0.34, 0.5),
+            0.4,
+            0.0,
+            1.0,
+        )
+    } else if m < 1.5 {
+        (
+            v3(0.08, 0.06, 1.0),
+            v3(1.0, 0.62, 0.36) * 3.6,
+            v3(0.2, 0.22, 0.38),
+            v3(0.95, 0.66, 0.46),
+            v3(0.3, 0.26, 0.3),
+            0.5,
+            0.0,
+            1.0,
+        )
+    } else if m < 2.5 {
+        (
+            v3(0.35, 0.1, 1.0),
+            v3(1.0, 0.55, 0.42) * 1.1,
+            v3(0.025, 0.05, 0.14),
+            v3(0.42, 0.3, 0.38),
+            v3(0.12, 0.16, 0.3),
+            0.25,
+            0.6,
+            0.0,
+        )
+    } else {
+        (
+            v3(0.35, 0.42, 1.0),
+            v3(0.55, 0.65, 0.9) * 0.55,
+            v3(0.006, 0.01, 0.025),
+            v3(0.03, 0.04, 0.07),
+            v3(0.05, 0.065, 0.1),
+            0.35,
+            1.0,
+            1.0,
+        )
+    };
+    let sun = sun.normalize();
+    Light {
+        sun,
+        sun_colour,
+        zenith,
+        horizon,
+        ambient,
+        clouds,
+        night,
+        sky_sun: sun,
+        sky_colour: sun_colour,
+        disc,
+    }
+}
+
+/// The looks blended now as `(from, to, mix)`: a pinned look, or the song's (`looksNow`).
+fn looks_now(ctx: &UpdateContext) -> V3 {
+    let pinned = (p_at(ctx.params, P_LIGHT_MODE) + 0.5).floor();
+    if pinned > 0.5 {
+        return v3(pinned - 1.0, pinned - 1.0, 1.0);
+    }
+    v3(ctx.look.prev as f32, ctx.look.to as f32, ctx.look.mix)
+}
+
+/// The light now, crossing from the previous look (`lightNow`).
+fn light_now(ctx: &UpdateContext) -> Light {
+    let now = looks_now(ctx);
+    let mut l = light_of(now.1);
+    l.sky_sun = l.sun;
+    l.sky_colour = l.sun_colour;
+    if now.2 < 1.0 && (now.0 - now.1).abs() > 0.5 {
+        let a = light_of(now.0);
+        if now.2 < 0.5 {
+            l.sky_sun = a.sun;
+            l.sky_colour = a.sun_colour;
+            l.disc = a.disc;
+        }
+        l.sky_colour *= (2.0 * now.2 - 1.0).abs();
+        l.sun = mix3(a.sun, l.sun, now.2).normalize();
+        l.sun_colour = mix3(a.sun_colour, l.sun_colour, now.2);
+        l.zenith = mix3(a.zenith, l.zenith, now.2);
+        l.horizon = mix3(a.horizon, l.horizon, now.2);
+        l.ambient = mix3(a.ambient, l.ambient, now.2);
+        l.clouds = mix(a.clouds, l.clouds, now.2);
+        l.night = mix(a.night, l.night, now.2);
+    }
+    l
+}
+
+/// Colour `lightness` with `chroma` at `hue` (`tsOklch`).
+fn oklch(ctx: &UpdateContext, lightness: f32, chroma: f32, hue: f32) -> V3 {
+    let colourful = p_at(ctx.params, P_COLOURFUL);
+    let a = chroma * colourful * hue.cos();
+    let b = chroma * colourful * hue.sin();
+    let l = lightness + 0.396_337_8 * a + 0.215_803_76 * b;
+    let m = lightness - 0.105_561_35 * a - 0.063_854_17 * b;
+    let s = lightness - 0.089_484_18 * a - 1.291_485_5 * b;
+    let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+    v3(
+        (4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s).max(0.0),
+        (-1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s).max(0.0),
+        (-0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s).max(0.0),
+    )
+}
+
+/// `c`'s lightness in the theme's hue (`tsThemed`).
+fn themed(ctx: &UpdateContext, c: V3, chroma: f32, theme_hue: f32) -> V3 {
+    oklch(ctx, rv_linear_to_oklab(c).0, chroma, theme_hue)
+}
+
+/// The spirits' colour in look `m` (`spiritOf`).
+fn spirit_of(m: f32) -> V3 {
+    if m < 0.5 {
+        v3(0.72, 0.97, 0.95)
+    } else if m < 1.5 {
+        v3(0.78, 0.96, 0.9)
+    } else if m < 2.5 {
+        v3(0.6, 0.94, 1.0)
+    } else {
+        v3(0.5, 0.88, 1.0)
+    }
+}
+
+/// The frame's light and the colours made from it, which the view shader used to
+/// work out in every pixel: the light (`lightNow`), the spirits' tint
+/// (`spiritColour`) and the marks sea's light and water (`seaInMarks`).
+fn look_block(ctx: &UpdateContext, theme_hue: f32) -> [f32; LOOK_BLOCK] {
+    let l = light_now(ctx);
+    let now = looks_now(ctx);
+    let spirit = themed(
+        ctx,
+        mix3(spirit_of(now.0), spirit_of(now.1), now.2),
+        0.14,
+        theme_hue,
+    );
+    let marks_light = themed(ctx, l.sun_colour * 0.6 + l.ambient * 1.6, 0.035, theme_hue);
+    let marks_water = themed(
+        ctx,
+        v3(0.004, 0.009, 0.016) * (l.ambient * 2.0 + 0.5),
+        0.008,
+        theme_hue,
+    );
+    let rows: [(V3, f32); 10] = [
+        (l.sun, l.clouds),
+        (l.sun_colour, l.night),
+        (l.zenith, l.disc),
+        (l.horizon, 0.0),
+        (l.ambient, 0.0),
+        (l.sky_sun, 0.0),
+        (l.sky_colour, 0.0),
+        (spirit, 0.0),
+        (marks_light, 0.0),
+        (marks_water, 0.0),
+    ];
+    let mut out = [0.0; LOOK_BLOCK];
+    for (i, (v, w)) in rows.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&[v.0, v.1, v.2, *w]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{LOOK_BLOCK, P_COLOURFUL, P_LIGHT_MODE, light_of, look_block, mix3};
     use crate::builtin;
     use crate::rhythm::Rhythm;
+    use crate::scene::inputs::MusicValues;
+    use crate::scene::rv::{FrameInfo, LookInfo, ShotInfo, UpdateContext, V3, v2, v3, v4};
     use crate::scene::{FrameInput, Scene};
     use std::time::Instant;
+
+    fn block_for(params: &[f32], look: LookInfo) -> [f32; LOOK_BLOCK] {
+        let music = MusicValues::default();
+        let mut post = vec![0.0; 16];
+        let ctx = UpdateContext {
+            frame: FrameInfo {
+                time: 0.0,
+                dt: 0.0,
+                index: 0,
+                first: false,
+                resolution: v2(640.0, 480.0),
+                aspect: 4.0 / 3.0,
+                seed: 0,
+                accent: v4(0.0, 0.0, 0.0, 0.0),
+                covers: 0,
+                quality: 1.0,
+                song: 0.0,
+                song_seed: 0,
+            },
+            music: &music,
+            inputs: &[],
+            params,
+            shot: ShotInfo::default(),
+            look,
+            spectrum: &[],
+            waveform: &[],
+            post: &mut post,
+        };
+        look_block(&ctx, 0.0)
+    }
+
+    fn row(block: &[f32; LOOK_BLOCK], i: usize) -> V3 {
+        v3(block[i * 4], block[i * 4 + 1], block[i * 4 + 2])
+    }
+
+    #[test]
+    fn look_block_crosses_looks_as_the_view_shader_did() {
+        let mut params = vec![0.0; 128];
+        params[P_COLOURFUL] = 1.0;
+        let crossing = LookInfo {
+            prev: 0,
+            to: 3,
+            mix: 0.25,
+            changes: 1,
+        };
+        let b = block_for(&params, crossing);
+        let (day, night) = (light_of(0.0), light_of(3.0));
+        // The sun and its colour move a quarter of the way to night.
+        assert_eq!(row(&b, 0), mix3(day.sun, night.sun, 0.25).normalize());
+        assert_eq!(row(&b, 1), mix3(day.sun_colour, night.sun_colour, 0.25));
+        assert_eq!(b[7], 0.25, "night");
+        // Before halfway the sky keeps the look it leaves, dimmed by |2 mix - 1|.
+        assert_eq!(row(&b, 5), day.sun);
+        assert_eq!(row(&b, 6), day.sun_colour * 0.5);
+        assert_eq!(b[11], day.disc);
+
+        // A pinned look (light mode n means look n - 1) ignores the song's looks.
+        params[P_LIGHT_MODE] = 2.0;
+        let pinned = block_for(&params, crossing);
+        let dusk = light_of(1.0);
+        assert_eq!(row(&pinned, 0), dusk.sun);
+        assert_eq!(row(&pinned, 6), dusk.sun_colour);
+        assert_eq!(pinned[7], 0.0, "night");
+    }
 
     #[test]
     fn torii_sea_manifest_and_120_frames() {
