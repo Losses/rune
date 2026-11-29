@@ -1,0 +1,118 @@
+import '../../../providers/visualizer_tier.dart';
+
+/// Sampler slot source binding declared by a [PassSpec].
+sealed class PassInput {
+  const PassInput();
+
+  /// The 128x128 RGBA8 packed CPU state texture (`uState`).
+  const factory PassInput.state() = PassInputState;
+
+  /// Previous frame of a named persistent buffer (`prev:<id>`), falling back to
+  /// a 1x1 black pixel before frame 1.
+  const factory PassInput.prev(String targetId) = PassInputPrev;
+
+  /// Output image of a preceding pass (`<id>`).
+  const factory PassInput.buffer(String targetId) = PassInputBuffer;
+
+  /// Static PNG asset index in [SceneSpec.assets].
+  const factory PassInput.asset(int assetIndex) = PassInputAsset;
+
+  /// The 4x4 album cover atlas maintained by [CoverAtlas].
+  const factory PassInput.coverAtlas() = PassInputCoverAtlas;
+}
+
+final class PassInputState extends PassInput {
+  const PassInputState();
+}
+
+final class PassInputPrev extends PassInput {
+  const PassInputPrev(this.targetId);
+  final String targetId;
+}
+
+final class PassInputBuffer extends PassInput {
+  const PassInputBuffer(this.targetId);
+  final String targetId;
+}
+
+final class PassInputAsset extends PassInput {
+  const PassInputAsset(this.assetIndex);
+  final int assetIndex;
+}
+
+final class PassInputCoverAtlas extends PassInput {
+  const PassInputCoverAtlas();
+}
+
+/// Optional CPU state expansion callback invoked before packing [StatePacker].
+typedef SceneStateUpdater = List<double> Function({
+  required double time,
+  required double dt,
+  required double energy,
+  required double bass,
+  required double mid,
+  required double treble,
+  required double beat,
+  required double phase,
+  required double onset,
+  required VisualizerTier tier,
+  required List<double> inputs,
+  required List<double> params,
+});
+
+/// Single shader pass in a [SceneSpec] render graph.
+class PassSpec {
+  const PassSpec({
+    required this.id,
+    required this.shaderAsset,
+    this.scale = 1.0,
+    this.minTier = VisualizerTier.t0,
+    this.persistent = false,
+    this.frameDivisor = 1,
+    this.inputs = const [PassInput.state()],
+  });
+
+  /// Logical target buffer id (`'out'` for final scene color output).
+  final String id;
+
+  /// Flutter shader asset path registered in `pubspec.yaml`.
+  final String shaderAsset;
+
+  /// Resolution multiplier relative to tier-scaled scene size (`(0, 1]`).
+  final double scale;
+
+  /// Minimum GPU tier required to run this pass; skipped on lower tiers.
+  final VisualizerTier minTier;
+
+  /// Whether this buffer retains ping-pong history across frames (`prev:<id>`).
+  final bool persistent;
+
+  /// Update cadence divisor (`1` = every frame, `2` = every 2nd frame, etc.).
+  final int frameDivisor;
+
+  /// Ordered `sampler2D` bindings matching the `.frag` uniform declarations.
+  final List<PassInput> inputs;
+}
+
+/// Declarative definition of one built-in visualizer scene.
+class SceneSpec {
+  const SceneSpec({
+    required this.id,
+    required this.displayName,
+    required this.passes,
+    this.assets = const [],
+    this.bloomScale = 1.0,
+    this.usesCovers = false,
+    this.bypassToneMap = false,
+    this.stateUpdater,
+  });
+
+  final String id;
+  final String displayName;
+  final List<PassSpec> passes;
+  final List<String> assets;
+  final double bloomScale;
+  final bool usesCovers;
+  final bool bypassToneMap;
+  final SceneStateUpdater? stateUpdater;
+}

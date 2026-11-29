@@ -141,9 +141,33 @@ flutter:
     - lib/shaders/lens_flare.frag
     - lib/shaders/spectrum_bars.frag
     - lib/shaders/spectrum_glow.frag
+    - lib/shaders/visualizer/bloom_pass.frag
+    - lib/shaders/visualizer/composite.frag
+    - lib/shaders/visualizer/armillary.frag
+    - lib/shaders/visualizer/crt_wall_scope.frag
+    - lib/shaders/visualizer/crt_wall_view.frag
+    - lib/shaders/visualizer/emoji_tunnel.frag
+    - lib/shaders/visualizer/growth_view.frag
+    - lib/shaders/visualizer/growth_depth.frag
+    - lib/shaders/visualizer/growth_dof.frag
+    - lib/shaders/visualizer/neon_street_street.frag
+    - lib/shaders/visualizer/neon_street_depth.frag
+    - lib/shaders/visualizer/neon_street_compose.frag
+    - lib/shaders/visualizer/neon_street_grade.frag
+    - lib/shaders/visualizer/paperclip_view.frag
+    - lib/shaders/visualizer/paperclip_pixel.frag
+    - lib/shaders/visualizer/torii_sea.frag
 
   # To add assets to your application, add an assets section, like this:
   assets:
+    - assets/visualizer/crt_wall/plastic.png
+    - assets/visualizer/crt_wall/plastic_tone.png
+    - assets/visualizer/emoji_tunnel/crests.png
+    - assets/visualizer/emoji_tunnel/emoji.png
+    - assets/visualizer/growth/surface.png
+    - assets/visualizer/growth/surface_tone.png
+    - assets/visualizer/neon_street/glyphs.png
+    - assets/visualizer/neon_street/glyphs_a.png
     - assets/arrow-circle-left-solid.svg
     - assets/mono_color_logo.svg
     - assets/device-layer-1.svg
@@ -249,7 +273,6 @@ msix_config:
   msix_version: 2.0.1017.0
   store: true
   capabilities: removableStorage
-  file_extension: .runescene
   logo_path: ./assets/source/microsoft_store/installer_icon.png
   debug: false
 
