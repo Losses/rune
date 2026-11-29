@@ -63,7 +63,7 @@ class SceneRegistry {
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/emoji_tunnel.frag',
-        scale: 0.75,
+        scale: 1.0,
         inputs: [
           PassInput.state(),
           PassInput.asset(0),
@@ -95,13 +95,14 @@ class SceneRegistry {
       PassSpec(
         id: 'depth',
         shaderAsset: 'lib/shaders/visualizer/growth_depth.frag',
-        scale: 0.67,
+        scale: 0.35,
         minTier: VisualizerTier.t2,
         inputs: [PassInput.state()],
       ),
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/growth_dof.frag',
+        minTier: VisualizerTier.t2,
         inputs: [
           PassInput.state(),
           PassInput.buffer('lit'),
@@ -133,7 +134,7 @@ class SceneRegistry {
       PassSpec(
         id: 'depth',
         shaderAsset: 'lib/shaders/visualizer/neon_street_depth.frag',
-        scale: 0.75,
+        scale: 0.50,
         minTier: VisualizerTier.t1,
         inputs: [PassInput.state()],
       ),

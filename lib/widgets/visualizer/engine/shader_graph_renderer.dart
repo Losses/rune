@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
@@ -10,21 +9,84 @@ import 'cover_atlas.dart';
 import 'scene_spec.dart';
 import 'state_packer.dart';
 
-const String kBloomShaderAsset =
-    'lib/shaders/visualizer/bloom_pass.frag';
-const String kCompositeShaderAsset =
-    'lib/shaders/visualizer/composite.frag';
+const String kBloomShaderAsset = 'lib/shaders/visualizer/bloom_pass.frag';
+const String kBloomUpShaderAsset = 'lib/shaders/visualizer/bloom_up.frag';
+const String kCompositeShaderAsset = 'lib/shaders/visualizer/composite.frag';
 
-/// Executes any declarative [SceneSpec] render graph into a composited RGBA8
-/// [ui.Image] using Flutter [ui.FragmentProgram] shaders and [TierProfile]
-/// complexity budgets.
+/// Immutable snapshot of textures and uniforms needed to composite the latest
+/// visualizer frame directly onto Flutter's [ui.Canvas] without an extra
+/// `toImageSync` round-trip.
+class _CompositeSnapshot {
+  const _CompositeSnapshot({
+    required this.sceneOut,
+    required this.bloomTex,
+    required this.heldImage,
+    required this.playingCover,
+    required this.sceneWidth,
+    required this.sceneHeight,
+    required this.exposure,
+    required this.bloomIntensity,
+    required this.vignette,
+    required this.saturation,
+    required this.contrast,
+    required this.grain,
+    required this.rcasStrength,
+    required this.chromatic,
+    required this.transKind,
+    required this.transProgress,
+    required this.transSeed,
+    required this.hasCover,
+    required this.transColor,
+    required this.transCutin,
+    required this.transExtra,
+    required this.flare,
+    required this.leak,
+    required this.leakX,
+    required this.leakY,
+    required this.bypassToneMap,
+    required this.useCompositeShader,
+  });
+
+  final ui.Image sceneOut;
+  final ui.Image bloomTex;
+  final ui.Image heldImage;
+  final ui.Image playingCover;
+  final int sceneWidth;
+  final int sceneHeight;
+  final double exposure;
+  final double bloomIntensity;
+  final double vignette;
+  final double saturation;
+  final double contrast;
+  final double grain;
+  final double rcasStrength;
+  final double chromatic;
+  final int transKind;
+  final double transProgress;
+  final double transSeed;
+  final bool hasCover;
+  final List<double> transColor;
+  final List<double> transCutin;
+  final List<double> transExtra;
+  final double flare;
+  final double leak;
+  final double leakX;
+  final double leakY;
+  final bool bypassToneMap;
+  final bool useCompositeShader;
+}
+
+/// Executes any declarative [SceneSpec] render graph using Flutter
+/// [ui.FragmentProgram] shaders and [TierProfile] complexity budgets, painting
+/// the final composite pass directly to a [ui.Canvas] to avoid a full-screen
+/// `toImageSync` pipeline stall per frame.
 class ShaderGraphRenderer {
   ShaderGraphRenderer({
-    required this.onImageUpdated,
+    required this.onFrameReady,
     required this.onPerfStats,
   });
 
-  final void Function(ui.Image? image, double aspect) onImageUpdated;
+  final void Function(double aspect) onFrameReady;
   final void Function(VisualizerPerfStats stats) onPerfStats;
 
   final StatePacker _statePacker = StatePacker();
@@ -35,15 +97,23 @@ class ShaderGraphRenderer {
   final Map<String, ui.Image> _assets = {};
   final Set<String> _loadingAssets = {};
 
+  final Map<String, ui.FragmentShader> _offscreenShaders = {};
+  ui.FragmentShader? _surfaceCompositeShader;
+  ui.FragmentShader? _previewCompositeShader;
+  ui.FragmentShader? _heldCompositeShader;
+
   final Map<String, ui.Image> _currentBuffers = {};
   final Map<String, ui.Image> _prevBuffers = {};
   final Map<String, int> _bufferFrameCounts = {};
+  final List<ui.Image> _retiredImages = [];
 
+  ui.Image? _activeBloomImage;
   ui.Image? _heldImage;
   int? _lastTransitionKind;
+  int? _lastTransitionSeed;
+  double _lastTransitionProgress = -1.0;
   String? _activeSceneId;
-  ui.Image? _latestOutput;
-  ui.Image? _retiredOutput;
+  _CompositeSnapshot? _composite;
 
   double _smoothedFrameMs = 0.0;
   int _windowFrames = 0;
@@ -51,13 +121,19 @@ class ShaderGraphRenderer {
   int _lastRenderUs = 0;
   bool _disposed = false;
 
-  ui.Image? get latestOutput => _latestOutput;
   CoverAtlas get coverAtlas => _coverAtlas;
+
+  double get _latestAspect {
+    final c = _composite;
+    if (c == null || c.sceneHeight == 0) return 16.0 / 9.0;
+    return c.sceneWidth / c.sceneHeight;
+  }
 
   /// Preload common post/bloom shaders and a scene's pass programs + assets.
   Future<void> prepareScene(SceneSpec spec) async {
     await _coverAtlas.ensureFallbackPixel();
     await _ensureProgram(kBloomShaderAsset);
+    await _ensureProgram(kBloomUpShaderAsset);
     await _ensureProgram(kCompositeShaderAsset);
     for (final pass in spec.passes) {
       await _ensureProgram(pass.shaderAsset);
@@ -77,18 +153,32 @@ class ShaderGraphRenderer {
         coverBytes: Uint8List.fromList(signal.coverBytes),
         coverLengths: signal.coverLengths,
         onReady: () {
-          if (!_disposed && _latestOutput != null) {
-            onImageUpdated(_latestOutput, _latestAspect);
+          if (!_disposed && _composite != null) {
+            onFrameReady(_latestAspect);
           }
         },
       ),
     );
   }
 
-  double get _latestAspect {
-    final img = _latestOutput;
-    if (img == null || img.height == 0) return 16.0 / 9.0;
-    return img.width / img.height;
+  void _retireImage(ui.Image? img) {
+    if (img == null) return;
+    _retiredImages.add(img);
+  }
+
+  void _drainRetiredImages() {
+    if (_retiredImages.isEmpty) return;
+    for (final img in _retiredImages) {
+      img.dispose();
+    }
+    _retiredImages.clear();
+  }
+
+  ui.FragmentShader _acquireOffscreenShader(
+    String assetPath,
+    ui.FragmentProgram program,
+  ) {
+    return _offscreenShaders.putIfAbsent(assetPath, program.fragmentShader);
   }
 
   /// Render one frame for [spec] and [frame] at logical viewport [size] and
@@ -103,9 +193,18 @@ class ShaderGraphRenderer {
     if (_disposed) return;
     if (size.width < 2 || size.height < 2) return;
 
-    if (_activeSceneId != spec.id) {
-      resetBuffers();
-      _activeSceneId = spec.id;
+    // Images retired during the previous frame have now finished any in-flight
+    // DisplayList submission and can be safely disposed.
+    _drainRetiredImages();
+
+    // Never let FPS throttling skip clearing a stale transition-held frame.
+    final transKind = frame.transitionKind;
+    if (transKind < 0 && _heldImage != null) {
+      _retireImage(_heldImage);
+      _heldImage = null;
+      _lastTransitionKind = -1;
+      _lastTransitionSeed = null;
+      _lastTransitionProgress = -1.0;
     }
 
     final nowUs = DateTime.now().microsecondsSinceEpoch;
@@ -122,7 +221,8 @@ class ShaderGraphRenderer {
 
     // Ensure programs & assets are loaded cleanly without blocking the UI thread.
     if (!_programs.containsKey(kCompositeShaderAsset) ||
-        !_programs.containsKey(kBloomShaderAsset)) {
+        !_programs.containsKey(kBloomShaderAsset) ||
+        !_programs.containsKey(kBloomUpShaderAsset)) {
       unawaited(prepareScene(spec));
       return;
     }
@@ -137,6 +237,39 @@ class ShaderGraphRenderer {
       if (!_assets.containsKey(asset)) {
         unawaited(_ensureAsset(asset));
       }
+    }
+
+    // An instant scene cut with no active transition invalidates any previous scene snapshot.
+    if (_activeSceneId != spec.id && transKind < 0) {
+      _composite = null;
+      _retireImage(_heldImage);
+      _heldImage = null;
+      _lastTransitionKind = -1;
+      _lastTransitionSeed = null;
+      _lastTransitionProgress = -1.0;
+    }
+
+    // Capture the outgoing scene snapshot right before switching scene buffers.
+    final bool newTransition =
+        transKind >= 0 &&
+        (_lastTransitionKind != transKind ||
+            _lastTransitionSeed != frame.transitionSeed ||
+            frame.transitionProgress + 0.05 < _lastTransitionProgress);
+    if (newTransition) {
+      _retireImage(_heldImage);
+      _heldImage =
+          _composite != null ? _drawCompositeToImage(_composite!) : null;
+    } else if (transKind < 0 && _heldImage != null) {
+      _retireImage(_heldImage);
+      _heldImage = null;
+    }
+    _lastTransitionKind = transKind;
+    _lastTransitionSeed = frame.transitionSeed;
+    _lastTransitionProgress = frame.transitionProgress;
+
+    if (_activeSceneId != spec.id) {
+      resetBuffers();
+      _activeSceneId = spec.id;
     }
 
     final sw = Stopwatch()..start();
@@ -165,6 +298,26 @@ class ShaderGraphRenderer {
                 )
               : const <double>[]);
 
+    final rawPost = frame.post;
+    final normalizedPost = <double>[
+      rawPost.isNotEmpty ? rawPost[0] : 0.0,
+      rawPost.length > 1 ? rawPost[1] : 0.25,
+      rawPost.length > 2 ? rawPost[2] : 0.72,
+      rawPost.length > 3 ? rawPost[3] : 0.0,
+      rawPost.length > 4 ? rawPost[4] : 0.0,
+      rawPost.length > 5 ? rawPost[5] : 0.22,
+      rawPost.length > 6 ? rawPost[6] : 0.0,
+      rawPost.length > 7 ? rawPost[7] : 1.0,
+      rawPost.length > 8 ? rawPost[8] : 1.0,
+      rawPost.length > 9 ? rawPost[9] : 0.0,
+      rawPost.length > 10 ? rawPost[10] : 0.0,
+      rawPost.length > 11 ? rawPost[11] : 0.0,
+      rawPost.length > 12 ? rawPost[12] : 0.0,
+      rawPost.length > 13 ? rawPost[13] : 0.5,
+      rawPost.length > 14 ? rawPost[14] : 0.5,
+      rawPost.length > 15 ? rawPost[15] : 0.0,
+    ];
+
     final seedNorm = (frame.seed & 0xFFFF) / 65535.0;
     final songSeedNorm = (frame.songSeed & 0xFFFF) / 65535.0;
     _statePacker.writeFrame(
@@ -175,7 +328,7 @@ class ShaderGraphRenderer {
       params: frame.params,
       shot: frame.shot,
       look: frame.look,
-      post: frame.post,
+      post: normalizedPost,
       coreScalars: [
         frame.time,
         frame.dt,
@@ -214,6 +367,7 @@ class ShaderGraphRenderer {
 
     var activePasses = 0;
     ui.Image? sceneOut;
+    ui.Image? lastRendered;
 
     for (var i = 0; i < spec.passes.length; i++) {
       final pass = spec.passes[i];
@@ -223,12 +377,13 @@ class ShaderGraphRenderer {
       final prog = _programs[pass.shaderAsset];
       if (prog == null) continue;
 
-      final count = (_bufferFrameCounts[pass.id] ?? 0);
+      final count = _bufferFrameCounts[pass.id] ?? 0;
       _bufferFrameCounts[pass.id] = count + 1;
       if (pass.frameDivisor > 1 &&
           count % pass.frameDivisor != 0 &&
           _currentBuffers.containsKey(pass.id)) {
         activePasses++;
+        lastRendered = _currentBuffers[pass.id];
         if (pass.id == 'out') {
           sceneOut = _currentBuffers[pass.id];
         }
@@ -237,7 +392,7 @@ class ShaderGraphRenderer {
 
       final passW = (width * pass.scale).round().clamp(32, width);
       final passH = (height * pass.scale).round().clamp(32, height);
-      final shader = prog.fragmentShader();
+      final shader = _acquireOffscreenShader(pass.shaderAsset, prog);
 
       // Standard uniform layout (22 floats):
       // uSize(2), uTimeInfo(4), uAudio(4), uBeat(4), uTierInfo(4), uAccent(4)
@@ -259,7 +414,7 @@ class ShaderGraphRenderer {
         ..setFloat(14, profile.tier.number.toDouble())
         ..setFloat(15, profile.maxRaymarchSteps.toDouble())
         ..setFloat(16, scale)
-        ..setFloat(17, i.toDouble())
+        ..setFloat(17, stateImage.height.toDouble())
         ..setFloat(18, frame.accentR)
         ..setFloat(19, frame.accentG)
         ..setFloat(20, frame.accentB)
@@ -283,20 +438,20 @@ class ShaderGraphRenderer {
       }
 
       final rendered = _drawToImage(shader, passW, passH);
-      shader.dispose();
       if (rendered == null) continue;
 
       activePasses++;
+      lastRendered = rendered;
       final oldCurr = _currentBuffers[pass.id];
       if (pass.persistent && profile.enableTrailPasses) {
         final oldPrev = _prevBuffers[pass.id];
         if (oldCurr != null) {
           _prevBuffers[pass.id] = oldCurr;
-          oldPrev?.dispose();
+          _retireImage(oldPrev);
         }
       } else {
-        oldCurr?.dispose();
-        _prevBuffers.remove(pass.id)?.dispose();
+        _retireImage(oldCurr);
+        _retireImage(_prevBuffers.remove(pass.id));
       }
       _currentBuffers[pass.id] = rendered;
       if (pass.id == 'out') {
@@ -304,131 +459,135 @@ class ShaderGraphRenderer {
       }
     }
 
-    sceneOut ??= _currentBuffers['out'] ?? fallback;
+    sceneOut ??= lastRendered ?? _currentBuffers['out'] ?? fallback;
 
-    // Optional Bloom chain
-    final post = frame.post;
-    final exposure = post.isNotEmpty ? post[0] : 0.0;
-    final bloomIntensity =
-        (post.length > 1 ? post[1] : 0.25) * spec.bloomScale;
-    final bloomThreshold = post.length > 2 ? post[2] : 0.72;
-    final chromatic = post.length > 4 ? post[4] : 0.0;
-    final vignette = post.length > 5 ? post[5] : 0.22;
-    final grain = post.length > 6 ? post[6] : 0.0;
-    final contrast = post.length > 7 ? post[7] : 1.0;
-    final saturation = post.length > 8 ? post[8] : 1.0;
-    final flare = post.length > 9 ? post[9] : 0.0;
-    final leak = post.length > 12 ? post[12] : 0.0;
-    final leakX = post.length > 13 ? post[13] : 0.5;
-    final leakY = post.length > 14 ? post[14] : 0.5;
+    // Optional Dual Kawase Bloom pyramid starting at quarter resolution (T2/T3 only).
+    final exposure = normalizedPost[0];
+    final bloomIntensity = normalizedPost[1] * spec.bloomScale;
+    final bloomThreshold = normalizedPost[2];
+    final chromatic = normalizedPost[4];
+    final vignette = normalizedPost[5];
+    final grain = normalizedPost[6];
+    final contrast = normalizedPost[7];
+    final saturation = normalizedPost[8];
+    final flare = normalizedPost[9];
+    final leak = normalizedPost[12];
+    final leakX = normalizedPost[13];
+    final leakY = normalizedPost[14];
 
-    ui.Image bloomTex = fallback;
+    final bool sceneAlreadySdr = spec.bypassToneMap || !profile.enableHdrPipeline;
+    final bool useCompositeShader = !sceneAlreadySdr || transKind >= 0;
     final bloomLevels =
-        (!spec.bypassToneMap && bloomIntensity > 0.01) ? profile.bloomLevels : 0;
-    final ownedBloom = Queue<ui.Image>();
+        (!sceneAlreadySdr && bloomIntensity > 0.01) ? profile.bloomLevels : 0;
+    ui.Image? nextBloomImage;
     if (bloomLevels > 0) {
       final bloomProg = _programs[kBloomShaderAsset];
+      final bloomUpProg = _programs[kBloomUpShaderAsset];
       if (bloomProg != null) {
+        final downMips = <(ui.Image, int, int)>[];
         ui.Image prev = sceneOut;
-        var bw = (width ~/ 2).clamp(32, 960);
-        var bh = (height ~/ 2).clamp(32, 540);
+        var bw = (width ~/ 4).clamp(32, 480);
+        var bh = (height ~/ 4).clamp(32, 270);
+        final bShader = _acquireOffscreenShader(kBloomShaderAsset, bloomProg);
         for (var lvl = 0; lvl < bloomLevels; lvl++) {
-          final bShader = bloomProg.fragmentShader();
           bShader
             ..setFloat(0, bw.toDouble())
             ..setFloat(1, bh.toDouble())
             ..setFloat(2, lvl == 0 ? bloomThreshold : 0.0)
-            ..setFloat(3, 1.0 + lvl * 0.6)
+            ..setFloat(3, 1.0 + lvl * 0.5)
             ..setImageSampler(0, prev);
-          final nextBloom = _drawToImage(bShader, bw, bh);
-          bShader.dispose();
-          if (nextBloom == null) break;
-          ownedBloom.add(nextBloom);
-          prev = nextBloom;
-          bloomTex = nextBloom;
-          bw = (bw ~/ 2).clamp(16, 480);
-          bh = (bh ~/ 2).clamp(16, 270);
+          final nextDown = _drawToImage(bShader, bw, bh);
+          if (nextDown == null) break;
+          downMips.add((nextDown, bw, bh));
+          prev = nextDown;
+          bw = (bw ~/ 2).clamp(16, 240);
+          bh = (bh ~/ 2).clamp(16, 135);
           activePasses++;
+        }
+
+        if (downMips.length == 1) {
+          nextBloomImage = downMips[0].$1;
+        } else if (downMips.length > 1 && bloomUpProg != null) {
+          final uShader = _acquireOffscreenShader(
+            kBloomUpShaderAsset,
+            bloomUpProg,
+          );
+          var curHigher = downMips.last;
+          for (var lvl = downMips.length - 2; lvl >= 0; lvl--) {
+            final lower = downMips[lvl];
+            uShader
+              ..setFloat(0, lower.$2.toDouble())
+              ..setFloat(1, lower.$3.toDouble())
+              ..setFloat(2, 1.0)
+              ..setFloat(3, 0.85)
+              ..setImageSampler(0, curHigher.$1)
+              ..setImageSampler(1, lower.$1);
+            final merged = _drawToImage(uShader, lower.$2, lower.$3);
+            curHigher.$1.dispose();
+            lower.$1.dispose();
+            if (merged == null) {
+              for (var rem = lvl - 1; rem >= 0; rem--) {
+                downMips[rem].$1.dispose();
+              }
+              curHigher = (fallback, 1, 1);
+              break;
+            }
+            activePasses++;
+            curHigher = (merged, lower.$2, lower.$3);
+          }
+          if (!identical(curHigher.$1, fallback)) {
+            nextBloomImage = curHigher.$1;
+          }
+        } else if (downMips.isNotEmpty) {
+          for (var lvl = 0; lvl < downMips.length - 1; lvl++) {
+            downMips[lvl].$1.dispose();
+          }
+          nextBloomImage = downMips.last.$1;
         }
       }
     }
 
-    // Capture held transition frame on transition entry
-    final transKind = frame.transitionKind;
-    if (transKind >= 0 && _lastTransitionKind != transKind && _latestOutput != null) {
-      // Keep snapshot for dissolve/glitch/mosaic
-      if (_heldImage == null && _latestOutput != null) {
-        _heldImage = _cloneImage(_latestOutput!);
-      }
-    } else if (transKind < 0 && _heldImage != null) {
-      _heldImage?.dispose();
-      _heldImage = null;
-    }
-    _lastTransitionKind = transKind;
+    _retireImage(_activeBloomImage);
+    _activeBloomImage = nextBloomImage;
+    final ui.Image bloomTex = nextBloomImage ?? fallback;
 
-    // Final composite + post-process + transition + fused RCAS pass
-    final compProg = _programs[kCompositeShaderAsset]!;
-    final compShader = compProg.fragmentShader();
-    final tColor = frame.transitionColor;
-    final tCutin = frame.transitionCutin;
-    final tExtra = frame.transitionExtra;
+    _composite = _CompositeSnapshot(
+      sceneOut: sceneOut,
+      bloomTex: bloomTex,
+      heldImage: _heldImage ?? sceneOut,
+      playingCover: _coverAtlas.playingCoverImage ?? fallback,
+      sceneWidth: width,
+      sceneHeight: height,
+      exposure: exposure,
+      bloomIntensity: bloomLevels > 0 ? bloomIntensity : 0.0,
+      vignette: vignette,
+      saturation: saturation,
+      contrast: contrast,
+      grain: grain,
+      rcasStrength: profile.rcasStrength,
+      chromatic: profile.enableDoF ? chromatic : 0.0,
+      transKind: transKind,
+      transProgress: frame.transitionProgress,
+      transSeed: (frame.transitionSeed & 0xFFFF).toDouble(),
+      hasCover: _coverAtlas.playingCoverImage != null,
+      transColor: List<double>.from(frame.transitionColor),
+      transCutin: List<double>.from(frame.transitionCutin),
+      transExtra: List<double>.from(frame.transitionExtra),
+      flare: flare,
+      leak: leak,
+      leakX: leakX,
+      leakY: leakY,
+      bypassToneMap: sceneAlreadySdr,
+      useCompositeShader: useCompositeShader,
+    );
 
-    compShader
-      ..setFloat(0, width.toDouble())
-      ..setFloat(1, height.toDouble())
-      ..setFloat(2, exposure)
-      ..setFloat(3, bloomLevels > 0 ? bloomIntensity : 0.0)
-      ..setFloat(4, vignette)
-      ..setFloat(5, saturation)
-      ..setFloat(6, contrast)
-      ..setFloat(7, grain)
-      ..setFloat(8, profile.rcasStrength)
-      ..setFloat(9, profile.enableDoF ? chromatic : 0.0)
-      ..setFloat(10, transKind.toDouble())
-      ..setFloat(11, frame.transitionProgress)
-      ..setFloat(12, (frame.transitionSeed & 0xFFFF).toDouble())
-      ..setFloat(13, _coverAtlas.playingCoverImage != null ? 1.0 : 0.0)
-      ..setFloat(14, tColor.isNotEmpty ? tColor[0] : frame.accentR)
-      ..setFloat(15, tColor.length > 1 ? tColor[1] : frame.accentG)
-      ..setFloat(16, tColor.length > 2 ? tColor[2] : frame.accentB)
-      ..setFloat(17, tColor.length > 3 ? tColor[3] : 1.0)
-      ..setFloat(18, tCutin.isNotEmpty ? tCutin[0] : 0.0)
-      ..setFloat(19, tCutin.length > 1 ? tCutin[1] : 0.0)
-      ..setFloat(20, tCutin.length > 2 ? tCutin[2] : 0.0)
-      ..setFloat(21, tCutin.length > 3 ? tCutin[3] : 0.0)
-      ..setFloat(22, tExtra.isNotEmpty ? tExtra[0] : 0.0)
-      ..setFloat(23, tExtra.length > 1 ? tExtra[1] : 0.0)
-      ..setFloat(24, tExtra.length > 2 ? tExtra[2] : 0.0)
-      ..setFloat(25, tExtra.length > 3 ? tExtra[3] : 0.0)
-      ..setFloat(26, flare)
-      ..setFloat(27, leak)
-      ..setFloat(28, leakX)
-      ..setFloat(29, leakY)
-      ..setFloat(30, spec.bypassToneMap ? 1.0 : 0.0)
-      ..setImageSampler(0, sceneOut)
-      ..setImageSampler(1, bloomTex)
-      ..setImageSampler(2, _heldImage ?? sceneOut)
-      ..setImageSampler(3, _coverAtlas.playingCoverImage ?? fallback);
-
-    final finalImage = _drawToImage(compShader, width, height);
-    compShader.dispose();
-
-    for (final b in ownedBloom) {
-      b.dispose();
-    }
-
-    if (finalImage != null) {
-      final oldRetired = _retiredOutput;
-      _retiredOutput = _latestOutput;
-      _latestOutput = finalImage;
-      onImageUpdated(finalImage, aspect);
-      oldRetired?.dispose();
-    }
+    onFrameReady(aspect);
 
     sw.stop();
     final frameMs = sw.elapsedMicroseconds / 1000.0;
-    _smoothedFrameMs =
-        _smoothedFrameMs == 0.0 ? frameMs : _smoothedFrameMs * 0.85 + frameMs * 0.15;
+    _smoothedFrameMs = _smoothedFrameMs == 0.0
+        ? frameMs
+        : _smoothedFrameMs * 0.85 + frameMs * 0.15;
 
     _windowFrames++;
     if (_lastFpsWindowUs == 0) {
@@ -443,11 +602,133 @@ class ShaderGraphRenderer {
           fps: fps,
           frameMs: _smoothedFrameMs,
           renderScale: scale,
-          activePasses: activePasses + 1,
+          activePasses: activePasses + (useCompositeShader ? 1 : 0),
           effectiveTier: profile.tier,
         ),
       );
     }
+  }
+
+  /// Paints the latest composited visualizer frame directly onto [canvas]
+  /// within `0, 0, size.width, size.height`. Skips `composite.frag` when the
+  /// scene already output final sRGB and no transition is active.
+  void paintComposite(
+    ui.Canvas canvas,
+    ui.Size size, {
+    bool preview = false,
+  }) {
+    final c = _composite;
+    if (_disposed || c == null || size.width < 1 || size.height < 1) {
+      return;
+    }
+    if (!c.useCompositeShader) {
+      canvas.drawImageRect(
+        c.sceneOut,
+        ui.Rect.fromLTWH(
+          0,
+          0,
+          c.sceneOut.width.toDouble(),
+          c.sceneOut.height.toDouble(),
+        ),
+        ui.Offset.zero & size,
+        ui.Paint()
+          ..filterQuality = ui.FilterQuality.medium
+          ..blendMode = ui.BlendMode.src,
+      );
+      return;
+    }
+    final compProg = _programs[kCompositeShaderAsset];
+    if (compProg == null) return;
+
+    final shader = preview
+        ? (_previewCompositeShader ??= compProg.fragmentShader())
+        : (_surfaceCompositeShader ??= compProg.fragmentShader());
+
+    _bindCompositeShader(shader, c, size.width, size.height);
+    canvas.drawRect(
+      ui.Offset.zero & size,
+      ui.Paint()
+        ..shader = shader
+        ..blendMode = ui.BlendMode.src,
+    );
+  }
+
+  ui.Image? _drawCompositeToImage(_CompositeSnapshot c) {
+    if (!c.useCompositeShader) {
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      canvas.drawImage(
+        c.sceneOut,
+        ui.Offset.zero,
+        ui.Paint()..blendMode = ui.BlendMode.src,
+      );
+      final picture = recorder.endRecording();
+      try {
+        return picture.toImageSync(c.sceneOut.width, c.sceneOut.height);
+      } finally {
+        picture.dispose();
+      }
+    }
+    final compProg = _programs[kCompositeShaderAsset];
+    if (compProg == null) return null;
+    final shader = _heldCompositeShader ??= compProg.fragmentShader();
+    _bindCompositeShader(
+      shader,
+      c,
+      c.sceneWidth.toDouble(),
+      c.sceneHeight.toDouble(),
+    );
+    return _drawToImage(shader, c.sceneWidth, c.sceneHeight);
+  }
+
+  void _bindCompositeShader(
+    ui.FragmentShader shader,
+    _CompositeSnapshot c,
+    double outWidth,
+    double outHeight,
+  ) {
+    final tColor = c.transColor;
+    final tCutin = c.transCutin;
+    final tExtra = c.transExtra;
+
+    shader
+      ..setFloat(0, outWidth)
+      ..setFloat(1, outHeight)
+      ..setFloat(2, c.sceneWidth.toDouble())
+      ..setFloat(3, c.sceneHeight.toDouble())
+      ..setFloat(4, c.exposure)
+      ..setFloat(5, c.bloomIntensity)
+      ..setFloat(6, c.vignette)
+      ..setFloat(7, c.saturation)
+      ..setFloat(8, c.contrast)
+      ..setFloat(9, c.grain)
+      ..setFloat(10, c.rcasStrength)
+      ..setFloat(11, c.chromatic)
+      ..setFloat(12, c.transKind.toDouble())
+      ..setFloat(13, c.transProgress)
+      ..setFloat(14, c.transSeed)
+      ..setFloat(15, c.hasCover ? 1.0 : 0.0)
+      ..setFloat(16, tColor.isNotEmpty ? tColor[0] : 0.0)
+      ..setFloat(17, tColor.length > 1 ? tColor[1] : 0.0)
+      ..setFloat(18, tColor.length > 2 ? tColor[2] : 0.0)
+      ..setFloat(19, tColor.length > 3 ? tColor[3] : 1.0)
+      ..setFloat(20, tCutin.isNotEmpty ? tCutin[0] : 0.0)
+      ..setFloat(21, tCutin.length > 1 ? tCutin[1] : 0.0)
+      ..setFloat(22, tCutin.length > 2 ? tCutin[2] : 0.0)
+      ..setFloat(23, tCutin.length > 3 ? tCutin[3] : 0.0)
+      ..setFloat(24, tExtra.isNotEmpty ? tExtra[0] : 0.0)
+      ..setFloat(25, tExtra.length > 1 ? tExtra[1] : 0.0)
+      ..setFloat(26, tExtra.length > 2 ? tExtra[2] : 0.0)
+      ..setFloat(27, tExtra.length > 3 ? tExtra[3] : 0.0)
+      ..setFloat(28, c.flare)
+      ..setFloat(29, c.leak)
+      ..setFloat(30, c.leakX)
+      ..setFloat(31, c.leakY)
+      ..setFloat(32, c.bypassToneMap ? 1.0 : 0.0)
+      ..setImageSampler(0, c.sceneOut)
+      ..setImageSampler(1, c.bloomTex)
+      ..setImageSampler(2, c.heldImage)
+      ..setImageSampler(3, c.playingCover);
   }
 
   ui.Image? _drawToImage(ui.FragmentShader shader, int width, int height) {
@@ -462,18 +743,6 @@ class ShaderGraphRenderer {
     final picture = recorder.endRecording();
     try {
       return picture.toImageSync(width, height);
-    } finally {
-      picture.dispose();
-    }
-  }
-
-  ui.Image? _cloneImage(ui.Image src) {
-    final recorder = ui.PictureRecorder();
-    final canvas = ui.Canvas(recorder);
-    canvas.drawImage(src, ui.Offset.zero, ui.Paint());
-    final picture = recorder.endRecording();
-    try {
-      return picture.toImageSync(src.width, src.height);
     } finally {
       picture.dispose();
     }
@@ -521,27 +790,50 @@ class ShaderGraphRenderer {
     }
   }
 
+  void clearVisualState() {
+    _composite = null;
+    _retireImage(_heldImage);
+    _heldImage = null;
+    _lastTransitionKind = null;
+    _lastTransitionSeed = null;
+    _lastTransitionProgress = -1.0;
+    _activeSceneId = null;
+    resetBuffers();
+  }
+
   void resetBuffers() {
     for (final img in _currentBuffers.values) {
-      img.dispose();
+      _retireImage(img);
     }
     _currentBuffers.clear();
     for (final img in _prevBuffers.values) {
-      img.dispose();
+      _retireImage(img);
     }
     _prevBuffers.clear();
     _bufferFrameCounts.clear();
+    _retireImage(_activeBloomImage);
+    _activeBloomImage = null;
   }
 
   void dispose() {
     _disposed = true;
+    _composite = null;
     resetBuffers();
-    _heldImage?.dispose();
+    _retireImage(_heldImage);
     _heldImage = null;
-    _latestOutput?.dispose();
-    _latestOutput = null;
-    _retiredOutput?.dispose();
-    _retiredOutput = null;
+    _drainRetiredImages();
+
+    for (final shader in _offscreenShaders.values) {
+      shader.dispose();
+    }
+    _offscreenShaders.clear();
+    _surfaceCompositeShader?.dispose();
+    _surfaceCompositeShader = null;
+    _previewCompositeShader?.dispose();
+    _previewCompositeShader = null;
+    _heldCompositeShader?.dispose();
+    _heldCompositeShader = null;
+
     for (final img in _assets.values) {
       img.dispose();
     }

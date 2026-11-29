@@ -201,5 +201,5 @@ void main() {
     }
   }
 
-  fragColor = rvEncodeHdr(col + keepUniforms);
+  fragColor = rvFinishScene(col + keepUniforms, uv);
 }

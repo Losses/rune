@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/scheduler.dart';
@@ -50,6 +49,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   double _sentQuality = -1;
   String? _preparedSceneId;
   Timer? _statusTimer;
+  final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
 
   VisualizerController get _controller => widget.controller;
 
@@ -61,20 +61,28 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _controller.attach(resumesScene: _scenes.resumesScene);
 
     _renderer = ShaderGraphRenderer(
-      onImageUpdated: (image, aspect) {
+      onFrameReady: (aspect) {
         if (_disposed) return;
         _controller.textureAspect.value = aspect;
-        _controller.previewImage.value = image;
+        _controller.frameTick.value = _controller.frameTick.value + 1;
+        if (!_hasFrame.value) {
+          _hasFrame.value = true;
+        }
       },
       onPerfStats: (stats) {
         if (_disposed) return;
         _tierProvider.updatePerfStats(stats);
       },
     );
+    _controller.livePainter = _renderer.paintComposite;
 
     _ticker = createTicker(_onTick);
     _frameSub = VisualizerFrameSignal.rustSignalStream.listen((signal) {
       if (_disposed) return;
+      if (signal.message.isCoverWall) {
+        _clearToCoverWall();
+        return;
+      }
       _latestFrame = signal.message;
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
@@ -99,6 +107,22 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     );
   }
 
+  void _clearToCoverWall() {
+    _latestFrame = null;
+    _preparedSceneId = null;
+    _renderer.clearVisualState();
+    final changed =
+        _hasFrame.value ||
+        _controller.previewImage.value != null ||
+        _controller.frameTick.value != 0;
+    _hasFrame.value = false;
+    _controller.previewImage.value = null;
+    _controller.frameTick.value = 0;
+    if (changed && mounted) {
+      setState(() {});
+    }
+  }
+
   void _onTick(Duration elapsed) {
     if (_disposed || !mounted) return;
     if (_visible == false) return;
@@ -106,10 +130,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (frame == null) return;
 
     if (frame.isCoverWall) {
-      if (_controller.previewImage.value != null) {
-        _controller.previewImage.value = null;
-        setState(() {});
-      }
+      _clearToCoverWall();
       return;
     }
 
@@ -178,6 +199,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _frameSub?.cancel();
     _coversSub?.cancel();
     _controller.detach();
+    _hasFrame.dispose();
 
     final controller = _controller;
     final renderer = _renderer;
@@ -248,6 +270,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       _scenes.sceneShowing = path.isEmpty
           ? _controller.waiting.value
           : path != kCoverWallScenePath;
+      if (path == kCoverWallScenePath) {
+        _clearToCoverWall();
+      }
     } on TimeoutException {
       // Next tick polls again.
     } on RequestFailure catch (failure) {
@@ -285,21 +310,26 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (_latestFrame?.isCoverWall == true) {
       return const SizedBox.expand();
     }
-    return ValueListenableBuilder<ui.Image?>(
-      valueListenable: _controller.previewImage,
-      builder: (context, image, _) {
-        if (image == null || image.height == 0) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _hasFrame,
+      builder: (context, ready, _) {
+        if (!ready) {
           return const SizedBox.expand();
         }
         return ColoredBox(
           color: Colors.black,
           child: Center(
-            child: AspectRatio(
-              aspectRatio: image.width / image.height,
-              child: RawImage(
-                image: image,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.medium,
+            child: ValueListenableBuilder<double>(
+              valueListenable: _controller.textureAspect,
+              builder: (context, aspect, child) {
+                return AspectRatio(
+                  aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                  child: child,
+                );
+              },
+              child: CustomPaint(
+                painter: VisualizerCanvasPainter(controller: _controller),
+                size: Size.infinite,
               ),
             ),
           ),
@@ -307,6 +337,26 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       },
     );
   }
+}
+
+/// Paints the active visualizer frame directly onto Flutter's [Canvas].
+class VisualizerCanvasPainter extends CustomPainter {
+  VisualizerCanvasPainter({
+    required this.controller,
+    this.preview = false,
+  }) : super(repaint: controller.frameTick);
+
+  final VisualizerController controller;
+  final bool preview;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    controller.livePainter?.call(canvas, size, preview: preview);
+  }
+
+  @override
+  bool shouldRepaint(covariant VisualizerCanvasPainter oldDelegate) =>
+      oldDelegate.controller != controller || oldDelegate.preview != preview;
 }
 
 @visibleForTesting

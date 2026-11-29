@@ -101,15 +101,19 @@ void main() {
       expect(t0.maxRaymarchSteps, 18);
       expect(t0.enableTrailPasses, isFalse);
       expect(t0.enableDoF, isFalse);
+      expect(t0.enableHdrPipeline, isFalse);
       expect(t0.maxPassCount, 2);
 
       expect(t1.targetFps, 30);
       expect(t1.maxWidth, 1280);
       expect(t1.maxHeight, 720);
+      expect(t1.bloomLevels, 0);
+      expect(t1.enableHdrPipeline, isFalse);
 
       expect(t2.targetFps, 60);
       expect(t2.maxWidth, 1600);
       expect(t2.maxHeight, 900);
+      expect(t2.enableHdrPipeline, isTrue);
 
       expect(t3.renderScale, 1.0);
       expect(t3.maxWidth, 1920);
@@ -118,6 +122,7 @@ void main() {
       expect(t3.bloomLevels, greaterThan(0));
       expect(t3.maxRaymarchSteps, greaterThan(t0.maxRaymarchSteps));
       expect(t3.enableTrailPasses, isTrue);
+      expect(t3.enableHdrPipeline, isTrue);
     });
 
     test('resolveRenderSize caps below 1080p and preserves aspect ratio', () {

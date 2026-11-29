@@ -11,6 +11,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 
 const float HALF = 3.6;
 const float UNIT = 4.5;

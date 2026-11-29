@@ -13,6 +13,7 @@ uniform vec4 uTierInfo; // x=tier(0..3), y=maxSteps, z=renderScale, w=passIndex
 uniform vec4 uAccent;   // xyz=linear accent rgb, w=hasAccent
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 
 const vec3 LIGHT = vec3(-0.45, 0.8, -0.4);
 const float WIRE_R = 0.03;

@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 
 const vec3 CELL = vec3(1.6, 0.9, 1.6);
 const int FILL_LAYERS = 256;

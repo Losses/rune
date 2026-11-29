@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uLo;
 
 float bayer4x4(int ix, int iy) {

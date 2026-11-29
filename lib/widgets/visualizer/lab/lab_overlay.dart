@@ -17,6 +17,7 @@ import '../../playback_controller/constants/playback_controller_height.dart';
 import '../../capability_gate.dart';
 import '../visualizer_controller.dart';
 import '../visualizer_dark_theme.dart';
+import '../visualizer_surface.dart';
 
 import 'lab_cards.dart';
 import 'lab_data.dart';
@@ -566,10 +567,14 @@ class LabScenePreview extends StatelessWidget {
           return ListenableBuilder(
             listenable: Listenable.merge([
               controller.previewImage,
+              controller.frameTick,
               controller.textureAspect,
             ]),
             builder: (context, _) {
               final image = controller.previewImage.value;
+              final hasLiveFrame =
+                  controller.livePainter != null &&
+                  controller.frameTick.value > 0;
               final aspect = controller.textureAspect.value;
               final shape = aspect > 0 ? aspect : 16 / 9;
               return SizedBox(
@@ -577,9 +582,8 @@ class LabScenePreview extends StatelessWidget {
                 height: height,
                 child: ColoredBox(
                   color: Colors.black,
-                  child: image == null
-                      ? const SizedBox.expand()
-                      : Center(
+                  child: image != null
+                      ? Center(
                           child: AspectRatio(
                             aspectRatio: shape,
                             child: RawImage(
@@ -588,7 +592,21 @@ class LabScenePreview extends StatelessWidget {
                               filterQuality: FilterQuality.medium,
                             ),
                           ),
-                        ),
+                        )
+                      : (hasLiveFrame
+                            ? Center(
+                                child: AspectRatio(
+                                  aspectRatio: shape,
+                                  child: CustomPaint(
+                                    painter: VisualizerCanvasPainter(
+                                      controller: controller,
+                                      preview: true,
+                                    ),
+                                    size: Size.infinite,
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.expand()),
                 ),
               );
             },

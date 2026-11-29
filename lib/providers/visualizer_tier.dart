@@ -76,6 +76,7 @@ class TierProfile {
     required this.maxRaymarchSteps,
     required this.enableTrailPasses,
     required this.enableDoF,
+    required this.enableHdrPipeline,
     required this.rcasStrength,
     required this.maxPassCount,
   });
@@ -89,6 +90,7 @@ class TierProfile {
   final int maxRaymarchSteps;
   final bool enableTrailPasses;
   final bool enableDoF;
+  final bool enableHdrPipeline;
   final double rcasStrength;
   final int maxPassCount;
 
@@ -102,6 +104,7 @@ class TierProfile {
     maxRaymarchSteps: 18,
     enableTrailPasses: false,
     enableDoF: false,
+    enableHdrPipeline: false,
     rcasStrength: 0.25,
     maxPassCount: 2,
   );
@@ -112,10 +115,11 @@ class TierProfile {
     maxWidth: 1280,
     maxHeight: 720,
     targetFps: 30,
-    bloomLevels: 1,
+    bloomLevels: 0,
     maxRaymarchSteps: 32,
     enableTrailPasses: true,
     enableDoF: false,
+    enableHdrPipeline: false,
     rcasStrength: 0.20,
     maxPassCount: 4,
   );
@@ -130,6 +134,7 @@ class TierProfile {
     maxRaymarchSteps: 48,
     enableTrailPasses: true,
     enableDoF: true,
+    enableHdrPipeline: true,
     rcasStrength: 0.15,
     maxPassCount: 6,
   );
@@ -144,6 +149,7 @@ class TierProfile {
     maxRaymarchSteps: 64,
     enableTrailPasses: true,
     enableDoF: true,
+    enableHdrPipeline: true,
     rcasStrength: 0.0,
     maxPassCount: 8,
   );

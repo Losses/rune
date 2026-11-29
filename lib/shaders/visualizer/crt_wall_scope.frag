@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uPrevScopeBuf;
 
 const int POINTS = 96;

@@ -286,7 +286,7 @@ float rv_label_hash(float label, int k) {
   return fract((label + 1.0) * multiplier + float(k3) * 0.3141593);
 }
 
-// ---- 256x256 Float24 state unpacking ----
+// ---- Dynamic Float24 state unpacking ----
 
 float rvUnpackFloat24(vec4 px) {
   float r = floor(px.r * 255.0 + 0.5);
@@ -301,29 +301,3 @@ float rvUnpackFloat24(vec4 px) {
   float mant = (g * 256.0 + b) / 65536.0;
   return s * (1.0 + mant) * exp2(expVal);
 }
-
-// SkSL forbids sampler2D parameters in functions, so state reads are macros.
-#define rvReadTexel(stateTex, col, row) rvUnpackFloat24(texture((stateTex), vec2((floor((col) + 0.001) + 0.5) / 256.0, (floor((row) + 0.001) + 0.5) / 256.0)))
-#define rvReadStateIdx(stateTex, idx) rvReadTexel((stateTex), floor((idx) + 0.001) - floor(((idx) + 0.001) / 256.0) * 256.0, 4.0 + floor(((idx) + 0.001) / 256.0))
-#define rvReadStateF(idx) rvReadStateIdx(uState, (idx))
-#define rvReadStateV2(idx) vec2(rvReadStateIdx(uState, (idx)), rvReadStateIdx(uState, (idx) + 1.0))
-#define rvReadStateV3(idx) vec3(rvReadStateIdx(uState, (idx)), rvReadStateIdx(uState, (idx) + 1.0), rvReadStateIdx(uState, (idx) + 2.0))
-#define rvReadStateV4(idx) vec4(rvReadStateIdx(uState, (idx)), rvReadStateIdx(uState, (idx) + 1.0), rvReadStateIdx(uState, (idx) + 2.0), rvReadStateIdx(uState, (idx) + 3.0))
-
-#define rvReadMusic(idx) rvReadTexel(uState, 128.0 + clamp((idx), 0.0, 63.0), 0.0)
-#define rvReadInput(idx) rvReadTexel(uState, clamp((idx), 0.0, 31.0), 1.0)
-#define rvReadParam(idx) rvReadTexel(uState, clamp((idx), 0.0, 127.0), 2.0)
-#define rvReadShot(idx) rvReadTexel(uState, 64.0 + clamp((idx), 0.0, 15.0), 1.0)
-#define rvReadLook(idx) rvReadTexel(uState, 80.0 + clamp((idx), 0.0, 7.0), 1.0)
-#define rvReadPost(idx) rvReadTexel(uState, 88.0 + clamp((idx), 0.0, 23.0), 1.0)
-#define rvReadCore(idx) rvReadTexel(uState, 112.0 + clamp((idx), 0.0, 31.0), 1.0)
-#define rvReadSpectrum(u) max(rvReadTexel(uState, clamp(floor(sat(u) * 63.0 + 0.5), 0.0, 63.0), 0.0), 0.0)
-#define rvReadWaveform(u) rvReadTexel(uState, 64.0 + clamp(floor(sat(u) * 63.0 + 0.5), 0.0, 63.0), 0.0)
-
-// Legacy aliases kept for placeholder shaders during scene migration
-#define readSpectrum(stateTex, t) max(rvReadTexel((stateTex), clamp(floor(sat(t) * 63.0 + 0.5), 0.0, 63.0), 0.0), 0.0)
-#define readWaveform(stateTex, t) rvReadTexel((stateTex), 64.0 + clamp(floor(sat(t) * 63.0 + 0.5), 0.0, 63.0), 0.0)
-#define readInput(stateTex, idx) rvReadTexel((stateTex), clamp((idx), 0.0, 31.0), 1.0)
-#define readParam(stateTex, idx) rvReadTexel((stateTex), clamp((idx), 0.0, 127.0), 2.0)
-#define readShot(stateTex, idx) rvReadTexel((stateTex), 64.0 + clamp((idx), 0.0, 15.0), 1.0)
-#define readLook(stateTex, idx) rvReadTexel((stateTex), 80.0 + clamp((idx), 0.0, 7.0), 1.0)

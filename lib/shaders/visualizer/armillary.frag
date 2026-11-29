@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 
 const vec3 CENTRE = vec3(0.0);
 const vec4 MISS = vec4(1e9, 0.0, 0.0, 0.0);
@@ -613,5 +614,5 @@ void main() {
     col += stShapeTint(i) * ink * 1.6 * lit * min(lit * 2.5, 1.0) * shapeGlow * lightEnergy;
   }
 
-  fragColor = rvEncodeHdr(col + keepUniforms);
+  fragColor = rvFinishScene(col + keepUniforms, uv);
 }

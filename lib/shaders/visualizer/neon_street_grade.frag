@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uTrail;
 uniform sampler2D uStreet;
 
@@ -86,7 +87,7 @@ void main() {
   if (paletteP == 0) {
     float shadows = 1.0 - smoothstep(0.0, 0.15, l);
     c *= mix(vec3(1.0), vec3(0.85, 0.9, 1.2), shadows * 0.5 * coolShadows);
-    fragColor = rvEncodeHdr(c + keepUniforms);
+    fragColor = rvFinishScene(c + keepUniforms, uv);
     return;
   }
 
@@ -129,5 +130,5 @@ void main() {
     );
   }
 
-  fragColor = rvEncodeHdr(outCol + keepUniforms);
+  fragColor = rvFinishScene(outCol + keepUniforms, uv);
 }

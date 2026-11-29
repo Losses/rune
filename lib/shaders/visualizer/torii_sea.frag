@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 
 const float FAR = 1500.0;
 const int TORII = 384;
@@ -1342,5 +1343,5 @@ void main() {
   float sceneZ = t * dot(d, fwd);
   vec4 sp = drawSpirits(pxP, d, sceneZ, invSize.y, l, themeHue);
   col = mix(col, sp.rgb, sp.a);
-  fragColor = rvEncodeHdr(col + keepUniforms);
+  fragColor = rvFinishScene(col + keepUniforms, uv);
 }
