@@ -268,30 +268,6 @@ float emojiFoot(float z, float pixel, float size) {
   return clamp(z * pixel / max(size, 1e-4), 0.0, 0.25);
 }
 
-#ifdef RV_LITE
-vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
-  vec4 miss = vec4(1e9, 0.0, 0.0, 0.0);
-  if (abs(rd.z) < 1e-7) {
-    return miss;
-  }
-  float t0 = -ro.z / rd.z;
-  if (t0 < 0.0) {
-    return miss;
-  }
-  vec2 q0 = ro.xy + rd.xy * t0;
-  if (abs(q0.x) < 1.0 && abs(q0.y) < 1.0 && emojiTexel(q0, k).a > 0.22) {
-    return vec4(t0, 0.0, 0.0, -sign(rd.z));
-  }
-  return miss;
-}
-
-vec4 shadeEmoji(int i, vec3 d, vec3 nl, vec3 q, float foot) {
-  vec3 n = normalize(stRz(i).xyz * nl.z);
-  vec4 e = emojiTexel(q.xy, stRz(i).w);
-  vec3 c = rv_srgb_to_linear(e.rgb / max(e.a, 1e-3)) * (0.65 + 0.15 * abs(dot(n, d)));
-  return vec4(c, smoothstep(0.18, 0.78, e.a));
-}
-#else
 vec4 emojiTexelFiltered(vec2 q, float k, float foot) {
   if (foot <= 0.008) {
     return emojiTexel(q, k);
@@ -336,8 +312,16 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
       float th = insideEmoji(ro.xy + rd.xy * mid, k, foot * 0.5) ? mid : t;
       vec2 q = ro.xy + rd.xy * th;
       float e = max(0.02, foot * 0.5);
-      float gx = emojiTexelFiltered(q + vec2(e, 0.0), k, foot * 0.5).a - emojiTexelFiltered(q - vec2(e, 0.0), k, foot * 0.5).a;
-      float gy = emojiTexelFiltered(q + vec2(0.0, e), k, foot * 0.5).a - emojiTexelFiltered(q - vec2(0.0, e), k, foot * 0.5).a;
+      // The four gradient taps share one emojiTexelFiltered call site, so it is
+      // inlined once: +x, -x, +y, -y.
+      vec4 taps = vec4(0.0);
+      for (int ti = 0; ti < 4; ti++) {
+        vec2 step = (ti < 2) ? vec2(e, 0.0) : vec2(0.0, e);
+        float a = emojiTexelFiltered(q + ((ti == 0 || ti == 2) ? step : -step), k, foot * 0.5).a;
+        taps = (ti == 0) ? vec4(a, taps.yzw) : ((ti == 1) ? vec4(taps.x, a, taps.zw) : ((ti == 2) ? vec4(taps.xy, a, taps.w) : vec4(taps.xyz, a)));
+      }
+      float gx = taps.x - taps.y;
+      float gy = taps.z - taps.w;
       vec2 g = vec2(gx, -gy);
       vec2 n2 = (dot(g, g) > 1e-8) ? -normalize(g) : -normalize(rd.xy);
       return vec4(th, n2, 0.0);
@@ -363,7 +347,6 @@ vec4 shadeEmoji(int i, vec3 d, vec3 nl, vec3 q, float foot) {
   vec3 c = rv_srgb_to_linear(e.rgb / max(e.a, 1e-3)) * (0.65 + 0.15 * abs(dot(n, d)));
   return vec4(c, smoothstep(0.18, 0.78, e.a));
 }
-#endif
 
 vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
   float ahead = max(d.z, 0.0);
@@ -389,11 +372,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
   }
   float b = dot(o.xy, d.xy);
 
-#ifdef RV_LITE
-  for (int wi = 0; wi < 1; wi++) {
-#else
   for (int wi = 0; wi < 3; wi++) {
-#endif
     float w = float(wi);
     float radius = 4.5 * pow(1.8, w);
     float lines = 40.0 + 40.0 * w;
@@ -417,11 +396,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
     }
   }
 
-#ifdef RV_LITE
-  for (int wi = 0; wi < 1; wi++) {
-#else
   for (int wi = 0; wi < 2; wi++) {
-#endif
     float w = float(wi);
     float radius = 2.4 + 2.6 * w;
     float t = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radius * radius), 0.0))) / a;
@@ -446,11 +421,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
   float radiusHaze = 13.0;
   float th = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radiusHaze * radiusHaze), 0.0))) / a;
   vec3 ph = o + d * th;
-#ifdef RV_LITE
-  float nh = rv_noise(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01)) * 0.5;
-#else
   float nh = rv_fbm(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 3);
-#endif
   c += stCol(10) * smoothstep(0.1, 0.5, nh) * 0.22 * pClouds * exp(-th * 0.012);
   return c;
 }
@@ -529,19 +500,11 @@ void main() {
   int ty = int(clamp(floor(uv.y * 9.0), 0.0, 8.0));
   vec2 meta = stTileMeta(ty * 16 + tx);
   float csrOff = meta.x;
-#ifdef RV_LITE
-  int count = int(clamp(floor(meta.y + 0.5), 0.0, 10.0));
-#else
   int count = int(clamp(floor(meta.y + 0.5), 0.0, 32.0));
-#endif
 
   vec4 best = vec4(1e9, 0.0, 0.0, 0.0);
   int who = 0;
-#ifdef RV_LITE
-  for (int j = 0; j < 10; j++) {
-#else
   for (int j = 0; j < 32; j++) {
-#endif
     if (j >= count) break;
     int i = stTileItem(csrOff, j);
     vec4 sc = stScr(i);
@@ -595,11 +558,7 @@ void main() {
   }
 
   float depth = best.x * dot(d, camFwd);
-#ifdef RV_LITE
-  for (int j = 0; j < 10; j++) {
-#else
   for (int j = 0; j < 32; j++) {
-#endif
     if (j >= count) break;
     int i = stTileItem(csrOff, j);
     float what = floor(stRx(i).w / 10.0);
