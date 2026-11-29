@@ -96,6 +96,7 @@ class ShaderGraphRenderer {
   final Set<String> _loadingPrograms = {};
   final Map<String, ui.Image> _assets = {};
   final Set<String> _loadingAssets = {};
+  final Set<String> _failedAssets = {};
 
   final Map<String, ui.FragmentShader> _offscreenShaders = {};
   ui.FragmentShader? _surfaceCompositeShader;
@@ -233,10 +234,15 @@ class ShaderGraphRenderer {
         return;
       }
     }
+    var assetsPending = false;
     for (final asset in spec.assets) {
-      if (!_assets.containsKey(asset)) {
+      if (!_assets.containsKey(asset) && !_failedAssets.contains(asset)) {
         unawaited(_ensureAsset(asset));
+        assetsPending = true;
       }
+    }
+    if (assetsPending) {
+      return;
     }
 
     // An instant scene cut with no active transition invalidates any previous scene snapshot.
@@ -768,6 +774,7 @@ class ShaderGraphRenderer {
   Future<void> _ensureAsset(String assetPath) async {
     if (_disposed ||
         _assets.containsKey(assetPath) ||
+        _failedAssets.contains(assetPath) ||
         _loadingAssets.contains(assetPath)) {
       return;
     }
@@ -784,6 +791,7 @@ class ShaderGraphRenderer {
       _assets[assetPath] = frame.image;
     } catch (_) {
       // Missing optional texture falls back cleanly to 1x1 black pixel.
+      _failedAssets.add(assetPath);
     } finally {
       codec?.dispose();
       _loadingAssets.remove(assetPath);
