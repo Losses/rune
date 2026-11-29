@@ -30,11 +30,25 @@ class StatePacker {
 
   final Uint8List _bytes;
   ui.Image? _currentImage;
+  int _activeHeight = 32;
   bool _uploading = false;
   bool _disposed = false;
 
-  /// Latest uploaded `256x256` RGBA8 image ready for `setImageSampler`.
+  /// Latest uploaded `256xH` RGBA8 image ready for `setImageSampler`.
   ui.Image? get image => _currentImage;
+
+  /// Active power-of-two texture height computed from the latest frame's state size.
+  int get activeHeight => _activeHeight;
+
+  /// Compute the smallest power-of-two texture height in `{32, 64, 128, 256}`
+  /// capable of storing rows `0..3` plus [customStateLen] state floats.
+  static int requiredHeightFor(int customStateLen) {
+    final rows = kStateDataStartRow + ((customStateLen + kStateTextureWidth - 1) >> 8);
+    if (rows <= 32) return 32;
+    if (rows <= 64) return 64;
+    if (rows <= 128) return 128;
+    return kStateTextureHeight;
+  }
 
   /// Fill alpha channel of every pixel with `255` so Skia does not premultiply
   /// away RGB data.
@@ -176,6 +190,7 @@ class StatePacker {
     final stateCount = customState.length < kMaxCustomStateFloats
         ? customState.length
         : kMaxCustomStateFloats;
+    _activeHeight = requiredHeightFor(stateCount);
     for (var i = 0; i < stateCount; i++) {
       final col = i & 0xFF;
       final row = kStateDataStartRow + (i >> 8);
@@ -187,12 +202,15 @@ class StatePacker {
   void scheduleUpload(void Function() onUploaded) {
     if (_disposed || _uploading) return;
     _uploading = true;
-    final copy = Uint8List.fromList(_bytes);
-    unawaited(_uploadAsync(copy, onUploaded));
+    final uploadHeight = _activeHeight;
+    final byteLen = kStateTextureWidth * uploadHeight * 4;
+    final copy = Uint8List.fromList(Uint8List.sublistView(_bytes, 0, byteLen));
+    unawaited(_uploadAsync(copy, uploadHeight, onUploaded));
   }
 
   Future<void> _uploadAsync(
     Uint8List snapshotBytes,
+    int uploadHeight,
     void Function() onUploaded,
   ) async {
     ui.ImmutableBuffer? immutable;
@@ -203,7 +221,7 @@ class StatePacker {
       descriptor = ui.ImageDescriptor.raw(
         immutable,
         width: kStateTextureWidth,
-        height: kStateTextureHeight,
+        height: uploadHeight,
         pixelFormat: ui.PixelFormat.rgba8888,
       );
       codec = await descriptor.instantiateCodec();

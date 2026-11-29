@@ -27,7 +27,7 @@ void main() {
   vec2 p2 = rv_rotate(pxP, roll) * lens * 0.9;
   vec3 d = normalize(f + right * p2.x + up * p2.y);
 
-  Hit h = grTrace(o, d, 90, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
+  Hit h = grTrace(o, d, 52, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
   float depth = (h.t < 1e8) ? h.t : 1000.0;
 
   float rodWidth = rvReadParam(27.0);
@@ -41,27 +41,7 @@ void main() {
     }
   }
 
-  float pDust = rvReadParam(29.0);
-  for (int ki = 1; ki <= 6; ki++) {
-    float k = float(ki);
-    float t = k * k * 0.9 + 1.5;
-    if (t > depth) break;
-    vec3 q = o + d * t;
-    vec3 cell = floor(q / 1.6);
-    if (grHash3(cell + 4.3) >= 0.12 * pDust) {
-      continue;
-    }
-    vec3 at = (cell + vec3(grHash3(cell + 0.3), grHash3(cell + 1.3), grHash3(cell + 2.3))) * 1.6;
-    float miss = length(cross(at - o, d));
-    float sz = 0.012 + 0.02 * grHash3(cell + 3.3);
-    if (miss < sz) {
-      depth = t;
-    }
-  }
-
-  // Encode depth in [0, 1024] into R:G with A=1.0
-  float normD = clamp(depth / 1024.0, 0.0, 1.0);
-  float hi = floor(normD * 255.0) / 255.0;
-  float lo = clamp((normD * 255.0 - floor(normD * 255.0)), 0.0, 1.0);
-  fragColor = vec4(hi, lo, 0.0 + keepUniforms, 1.0);
+  // Single-channel normalized log-depth in R for artifact-free bilinear filtering.
+  float normD = sat((log(clamp(depth, 0.5, 1024.0)) - (-0.6931472)) / 7.6246190);
+  fragColor = vec4(max(normD, 0.005), 0.0, 0.0 + keepUniforms, 1.0);
 }

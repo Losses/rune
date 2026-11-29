@@ -31,15 +31,12 @@ void main() {
   float dither = (nsBayer4x4(ix, iy) + 0.5) / 16.0;
 
   float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
-  float gridSteps = floor(mix(40.0, 72.0, quality) + 0.5);
-  float streetSteps = floor(mix(16.0, 28.0, quality) + 0.5);
+  float gridSteps = floor(mix(28.0, 52.0, quality) + 0.5);
+  float streetSteps = floor(mix(12.0, 20.0, quality) + 0.5);
   vec4 met = nsFind(o, d, pix, gridSteps, streetSteps, min(tg, FAR), dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
   float tmax = (d.y < 0.0 && tg <= met.x) ? tg : met.x;
   float depth = tmax * length(d);
 
   float norm = sat((log(max(depth, 0.05)) - LOG_DEPTH_MIN) / (LOG_DEPTH_MAX - LOG_DEPTH_MIN));
-  float q = floor(norm * 65535.0 + 0.5);
-  float hi = floor(q / 256.0) / 255.0;
-  float lo = (q - floor(q / 256.0) * 256.0) / 255.0;
-  fragColor = vec4(hi + keepUniforms, lo, 0.0, 1.0);
+  fragColor = vec4(norm + keepUniforms, 0.0, 0.0, 1.0);
 }

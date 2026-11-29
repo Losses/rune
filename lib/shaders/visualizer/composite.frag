@@ -4,6 +4,7 @@
 layout(location = 0) out vec4 fragColor;
 
 uniform vec2 uSize;
+uniform vec2 uSceneSize;
 uniform vec4 uPostA;       // x=exposure, y=bloomIntensity, z=vignette, w=saturation
 uniform vec4 uPostB;       // x=contrast, y=grain, z=rcasStrength, w=chromatic
 uniform vec4 uTransA;      // x=kind(-1 none), y=progress, z=seed, w=hasCover
@@ -56,8 +57,13 @@ vec3 postProcess(vec2 uv, vec2 invSize, vec3 rawSceneRgb) {
   }
 
   if (uLensA.x > 0.001) {
-    float streak = exp(-abs(uv.y - 0.5) * 28.0) * (1.0 - abs(uv.x - 0.5));
-    col += uTransColor.rgb * streak * uLensA.x * 0.35;
+    vec3 flareTap =
+        rvDecodeHdr(texture(uBloom, sat2(uv + vec2(0.06, 0.0)))) * 0.35 +
+        rvDecodeHdr(texture(uBloom, sat2(uv - vec2(0.06, 0.0)))) * 0.35 +
+        rvDecodeHdr(texture(uBloom, sat2(uv + vec2(0.14, 0.0)))) * 0.15 +
+        rvDecodeHdr(texture(uBloom, sat2(uv - vec2(0.14, 0.0)))) * 0.15;
+    vec3 streakCol = flareTap * mix(vec3(1.0), max(uTransColor.rgb, vec3(0.25)), 0.35);
+    col += streakCol * uLensA.x * 0.45;
   }
   if (uLensA.y > 0.001) {
     float d = length(uv - uLensA.zw);
@@ -161,10 +167,11 @@ vec3 applyTransition(vec2 uv, vec3 freshCol, vec3 heldCol) {
 }
 
 void main() {
-  vec2 invSize = 1.0 / max(uSize, vec2(1.0));
-  vec2 uv = FlutterFragCoord().xy * invSize;
+  vec2 invOutSize = 1.0 / max(uSize, vec2(1.0));
+  vec2 uv = FlutterFragCoord().xy * invOutSize;
+  vec2 invSceneSize = 1.0 / max(uSceneSize, vec2(1.0));
   vec3 rawScene = texture(uScene, uv).rgb;
-  vec3 toned = postProcess(uv, invSize, rawScene);
+  vec3 toned = postProcess(uv, invSceneSize, rawScene);
   vec3 finalCol = mix(toned, rawScene, step(0.5, uBypassToneMap));
 
   vec3 heldCol = texture(uHeld, uv).rgb;
@@ -172,5 +179,7 @@ void main() {
     finalCol = applyTransition(uv, finalCol, heldCol);
   }
 
+  float ign = fract(52.9829189 * fract(dot(FlutterFragCoord().xy, vec2(0.06711056, 0.00583715))));
+  finalCol += (ign - 0.5) / 255.0;
   fragColor = vec4(sat3(finalCol), 1.0);
 }

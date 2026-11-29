@@ -142,6 +142,7 @@ flutter:
     - lib/shaders/spectrum_bars.frag
     - lib/shaders/spectrum_glow.frag
     - lib/shaders/visualizer/bloom_pass.frag
+    - lib/shaders/visualizer/bloom_up.frag
     - lib/shaders/visualizer/composite.frag
     - lib/shaders/visualizer/armillary.frag
     - lib/shaders/visualizer/crt_wall_scope.frag

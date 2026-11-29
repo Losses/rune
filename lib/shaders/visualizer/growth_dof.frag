@@ -13,13 +13,15 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uLit;
 uniform sampler2D uDepth;
 
 float decodeDepth(vec4 px) {
-  float hi = floor(px.r * 255.0 + 0.5);
-  float lo = px.g;
-  return ((hi + lo) / 255.0) * 1024.0;
+  if (px.r <= 0.001) {
+    return 0.0;
+  }
+  return exp(mix(-0.6931472, 6.9314718, px.r));
 }
 
 float blurOf(float depth, float focus, float pDof) {

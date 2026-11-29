@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uStreet;
 uniform sampler2D uDepth;
 uniform sampler2D uPrevTrail;
@@ -21,10 +22,7 @@ const float LOG_DEPTH_MIN = -2.9957323; // log(0.05)
 const float LOG_DEPTH_MAX = 5.5214609;  // log(250.0)
 
 float decodeDepthRaw(vec2 uv) {
-  vec4 dpx = texture(uDepth, sat2(uv));
-  float hi = floor(dpx.r * 255.0 + 0.5);
-  float lo = floor(dpx.g * 255.0 + 0.5);
-  float norm = (hi * 256.0 + lo) / 65535.0;
+  float norm = texture(uDepth, sat2(uv)).r;
   float logD = mix(LOG_DEPTH_MIN, LOG_DEPTH_MAX, norm);
   return exp(logD);
 }

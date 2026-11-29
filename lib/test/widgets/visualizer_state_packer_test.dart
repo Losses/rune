@@ -70,6 +70,15 @@ void main() {
 
       // Smoke-check writeFrame completes and supports state beyond row 4 (index >= 256).
       expect(customState.length, greaterThan(256));
+      expect(packer.activeHeight, 32);
+    });
+
+    test('compacts upload height to smallest power of two fitting customState', () {
+      expect(StatePacker.requiredHeightFor(0), 32);
+      expect(StatePacker.requiredHeightFor(600), 32);
+      expect(StatePacker.requiredHeightFor(8000), 64);
+      expect(StatePacker.requiredHeightFor(20000), 128);
+      expect(StatePacker.requiredHeightFor(40000), 256);
     });
   });
 }
