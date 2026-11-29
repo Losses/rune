@@ -378,11 +378,7 @@ Hit grTrace(
   vec3 passed = abs(cell - first);
   int startK = int(floor(passed.x + passed.y + passed.z));
 
-#ifdef RV_LITE
-  for (int k = 0; k < 28; k++) {
-#else
   for (int k = 0; k < 90; k++) {
-#endif
     if (k >= steps - startK) break;
     vec3 here = (cell + 0.5) * CELL;
     if (topTo >= grAppearsAt(here)) {
@@ -396,11 +392,7 @@ Hit grTrace(
         int others = doArrive ? 1 : 0;
         Squares sqs = grTablePlates(slot, layer, rMax);
         vec2 back = grWayOut(cell);
-#ifdef RV_LITE
-        for (int j = 0; j < 1; j++) {
-#else
         for (int j = 0; j < 2; j++) {
-#endif
           if (j > others) break;
           vec3 owner = cell - vec3(back.x, 0.0, back.y) * float(j);
           if (!grMayHold((owner + 0.5) * CELL, rMax, topTo)) {

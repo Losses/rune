@@ -56,22 +56,9 @@ Surface plateSurface(vec3 p, vec3 d, Hit h, Plate pl) {
   return s;
 }
 
-float sunlit(vec3 p, vec3 n, vec3 sun, float top, float topTo, float topPrev, float sinceBeat, float firstLayer, int layerCount, float quality) {
-#ifdef RV_LITE
-  float pShadows = rvReadParam(21.0);
-  if (pShadows <= 0.0 || dot(n, sun) <= 0.0) {
-    return 1.0 - 0.15 * pShadows;
-  }
-  return 1.0;
-#else
-  float pShadows = rvReadParam(21.0);
-  if (pShadows <= 0.0 || dot(n, sun) <= 0.0) {
-    return 1.0;
-  }
-  int steps = (quality >= 1.0) ? 40 : ((quality >= 0.75) ? 26 : ((quality >= 0.5) ? 18 : ((quality >= 0.25) ? 12 : 8)));
-  Hit sh = grTrace(p + n * 0.02, sun, steps, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
-  return 1.0 - pShadows * ((sh.t < 1e8) ? 1.0 : 0.0);
-#endif
+// The sun ray's step budget at `quality`.
+int sunSteps(float quality) {
+  return (quality >= 1.0) ? 40 : ((quality >= 0.75) ? 26 : ((quality >= 0.5) ? 18 : ((quality >= 0.25) ? 12 : 8)));
 }
 
 vec3 shadePlate(
@@ -85,10 +72,10 @@ vec3 shadePlate(
   float rodVal,
   float firstLayer,
   int layerCount,
-  float quality
+  float quality,
+  float lit
 ) {
   vec3 sun = grThemeV3(12);
-  float lit = sunlit(p, h.n, sun, top, topTo, topPrev, sinceBeat, firstLayer, layerCount, quality);
   int slot = grTableSlot(h.cell.y, firstLayer, layerCount);
   float rMax = grTableGirth(slot, h.cell.y);
   Plate pl = grPlate(h.cell, grTablePlates(slot, h.cell.y, rMax), topTo, topPrev, sinceBeat);
@@ -150,18 +137,37 @@ void main() {
   vec3 d = normalize(f + right * p2.x + up * p2.y);
 
   vec3 bg = haze(d, grThemeV3(0), grThemeV3(1), grThemeV3(2), grThemeV3(12));
-#ifdef RV_LITE
-  Hit h = grTrace(o, d, 28, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
-#else
-  Hit h = grTrace(o, d, 90, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
-#endif
+  // Pass 0 traces the view ray; pass 1 traces the sun ray from the plate it
+  // hit, when that face looks at the sun. One grTrace call site serves both,
+  // so the tower's traversal is inlined once.
+  vec3 sun = grThemeV3(12);
+  float pShadows = rvReadParam(21.0);
+  float lit = 1.0;
+  Hit h;
+  vec3 rayO = o;
+  vec3 rayD = d;
+  int raySteps = 90;
+  for (int pass = 0; pass < 2; pass++) {
+    Hit th = grTrace(rayO, rayD, raySteps, top, topTo, topPrev, sinceBeat, firstLayer, layerCount);
+    if (pass == 1) {
+      lit = 1.0 - pShadows * ((th.t < 1e8) ? 1.0 : 0.0);
+      break;
+    }
+    h = th;
+    if (!(h.t < 1e8) || pShadows <= 0.0 || dot(h.n, sun) <= 0.0) {
+      break;
+    }
+    rayO = o + d * h.t + h.n * 0.02;
+    rayD = sun;
+    raySteps = sunSteps(quality);
+  }
 
   vec3 col = bg;
   float depth = 1000.0;
   float pFog = rvReadParam(25.0);
   if (h.t < 1e8) {
     vec3 p = o + d * h.t;
-    col = mix(shadePlate(p, d, h, top, topTo, topPrev, sinceBeat, rodVal, firstLayer, layerCount, quality), bg, 1.0 - exp(-h.t * 0.007 * pFog));
+    col = mix(shadePlate(p, d, h, top, topTo, topPrev, sinceBeat, rodVal, firstLayer, layerCount, quality, lit), bg, 1.0 - exp(-h.t * 0.007 * pFog));
     if (deep > 0.0) {
       col = mix(col, bg, smoothstep(0.55, 0.95, (top - p.y) / deep));
     }
@@ -194,11 +200,7 @@ void main() {
 
   vec3 dustCol = grThemeV3(11);
   float pDust = rvReadParam(29.0);
-#ifdef RV_LITE
-  for (int ki = 1; ki <= 2; ki++) {
-#else
   for (int ki = 1; ki <= 6; ki++) {
-#endif
     float k = float(ki);
     float t = k * k * 0.9 + 1.5;
     if (t > depth) break;
