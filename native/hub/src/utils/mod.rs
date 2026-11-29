@@ -532,19 +532,6 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
-    fn handle_set_visualizer_preset_dirs_request(
-        &self,
-        node: &NodeSlot,
-        request: &SetVisualizerPresetDirsRequest,
-    ) -> impl Future<Output = Result<Option<()>>> + Send {
-        async move {
-            let node = node.current().await?;
-            request
-                .handle((Arc::clone(&node.gui_broadcaster), node), None, request)
-                .await
-        }
-    }
-
     fn handle_set_visualizer_scenes_request(
         &self,
         node: &NodeSlot,

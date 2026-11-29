@@ -29,32 +29,6 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
-            <!-- Scene files (.runescene) opened from a file manager or another app. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <data android:scheme="content"/>
-                <data android:scheme="file"/>
-                <data android:mimeType="application/x-rune-scene"/>
-                <data android:mimeType="application/octet-stream"/>
-            </intent-filter>
-            <!-- The same by file name, for file managers that report another type. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <data android:scheme="content"/>
-                <data android:scheme="file"/>
-                <data android:host="*"/>
-                <data android:mimeType="*/*"/>
-                <data android:pathPattern=".*\\.runescene"/>
-                <data android:pathPattern=".*\\..*\\.runescene"/>
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.SEND"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <data android:mimeType="application/x-rune-scene"/>
-                <data android:mimeType="application/octet-stream"/>
-            </intent-filter>
         </activity>
         <!-- The media session and its notification, which the hub's playback starts when
              playback starts (playback/src/android_media_session.rs). -->

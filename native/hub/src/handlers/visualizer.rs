@@ -1,5 +1,4 @@
 use crate::node::NodeContext;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -12,19 +11,17 @@ use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
 };
+use rinf::RustSignal;
 
 use crate::{
-    Session, Signal, flutter_bridge,
+    Session, Signal,
     messages::*,
-    request_error::ExpectedRequestError,
-    utils::{Broadcaster, GlobalParams, LocalLibrary, ParamsExtractor},
+    utils::{GlobalParams, LocalLibrary, ParamsExtractor},
     visualizer::provide_covers,
 };
-use std::path as std_path;
 use std::result;
 use tokio::sync as tokio_sync;
 use tokio::task;
-use visualizer::package;
 
 fn message_runtime_status(status: &::visualizer::Status) -> VisualizerRuntimeStatus {
     match status.transport {
@@ -145,23 +142,19 @@ impl Signal for StartVisualizerRequest {
             sample_rate: tap.sample_rate(),
             on_consumer_abandoned: Box::new(on_consumer_abandoned),
         };
-        flutter_bridge::prepare_visualizer(
-            Arc::clone(&visualizer),
-            dart_signal.width,
-            dart_signal.height,
-        )
-        .await;
-        let result = visualizer.start(
-            input,
-            dart_signal.width,
-            dart_signal.height,
-            dart_signal.fps,
-        );
+        visualizer.set_frame_listener(Some(Arc::new(|snapshot| {
+            VisualizerFrameSignal::from(snapshot).send_signal_to_dart();
+        })));
+        visualizer.set_covers_listener(Some(Arc::new(|payload| {
+            VisualizerCoversSignal::from(payload).send_signal_to_dart();
+        })));
+        let result = visualizer.start(input, dart_signal.fps);
         if result.is_err() {
+            visualizer.set_frame_listener(None);
+            visualizer.set_covers_listener(None);
             tap.set_enabled(false);
             return report("start", result, &visualizer);
         }
-        flutter_bridge::visualizer_started(visualizer).await;
         Ok(Some(()))
     }
 }
@@ -188,73 +181,12 @@ impl Signal for StopVisualizerRequest {
         let tap = player.lock().await.pcm_tap();
         tap.set_enabled(false);
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
-        if let Some(input) = flutter_bridge::stop_visualizer(visualizer).await {
+        visualizer.set_frame_listener(None);
+        visualizer.set_covers_listener(None);
+        if let Some(input) = visualizer.stop() {
             tap.restore_consumer(input.consumer);
         }
         Ok(Some(()))
-    }
-}
-
-impl ParamsExtractor for ResizeVisualizerRequest {
-    type Params = Arc<NodeContext>;
-
-    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        all_params.node.clone()
-    }
-}
-
-impl Signal for ResizeVisualizerRequest {
-    type Params = Arc<NodeContext>;
-    type Response = ();
-
-    async fn handle(
-        &self,
-        node: Self::Params,
-        _session: Option<Session>,
-        dart_signal: &Self,
-    ) -> Result<Option<Self::Response>> {
-        let _turn = STARTING_OR_STOPPING.lock().await;
-        let visualizer = Arc::clone(node.node_visualizer().visualizer());
-        report(
-            "resize",
-            flutter_bridge::resize_visualizer(&visualizer, dart_signal.width, dart_signal.height)
-                .await,
-            &visualizer,
-        )
-    }
-}
-
-impl ParamsExtractor for SetVisualizerPresetDirsRequest {
-    type Params = (Arc<dyn Broadcaster>, Arc<NodeContext>);
-
-    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (
-            Arc::clone(&all_params.node.gui_broadcaster),
-            all_params.node.clone(),
-        )
-    }
-}
-
-impl Signal for SetVisualizerPresetDirsRequest {
-    type Params = (Arc<dyn Broadcaster>, Arc<NodeContext>);
-    type Response = ();
-
-    async fn handle(
-        &self,
-        (broadcaster, node): Self::Params,
-        _session: Option<Session>,
-        dart_signal: &Self,
-    ) -> Result<Option<Self::Response>> {
-        let dirs: Vec<PathBuf> = dart_signal.paths.iter().map(PathBuf::from).collect();
-        let visualizer = Arc::clone(node.node_visualizer().visualizer());
-        let result = report(
-            "scan_scenes",
-            visualizer.set_preset_dirs(&dirs).map(|_| ()),
-            &visualizer,
-        );
-        // The list is ready now, also when a folder could not be read: the other scenes are.
-        announce_scenes(broadcaster.as_ref(), &node);
-        result
     }
 }
 
@@ -302,6 +234,30 @@ impl Signal for SetVisualizerVisibleRequest {
     ) -> Result<Option<Self::Response>> {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
         visualizer.set_visible(dart_signal.visible);
+        Ok(Some(()))
+    }
+}
+
+impl ParamsExtractor for SetVisualizerViewportRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.node.clone()
+    }
+}
+
+impl Signal for SetVisualizerViewportRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let visualizer = Arc::clone(node.node_visualizer().visualizer());
+        visualizer.set_viewport(dart_signal.width, dart_signal.height, dart_signal.quality);
         Ok(Some(()))
     }
 }
@@ -425,8 +381,6 @@ impl Signal for VisualizerStatusRequest {
         Ok(Some(VisualizerStatusResponse {
             call_id: None,
             runtime: message_runtime_status(&status),
-            width: status.width,
-            height: status.height,
             target_fps: status.target_fps,
             measured_fps: status.measured_fps,
             preset_name: status.preset_name,
@@ -435,27 +389,6 @@ impl Signal for VisualizerStatusRequest {
             inputs: status.inputs.into(),
             last_error: status.last_error,
         }))
-    }
-}
-
-impl ParamsExtractor for VisualizerTextureShownRequest {
-    type Params = ();
-
-    fn extract_params(&self, _all_params: &GlobalParams) -> Self::Params {}
-}
-
-impl Signal for VisualizerTextureShownRequest {
-    type Params = ();
-    type Response = ();
-
-    async fn handle(
-        &self,
-        _: Self::Params,
-        _session: Option<Session>,
-        dart_signal: &Self,
-    ) -> Result<Option<Self::Response>> {
-        flutter_bridge::texture_shown(dart_signal.texture_id).await;
-        Ok(Some(()))
     }
 }
 
@@ -517,115 +450,6 @@ impl Signal for SetVisualizerScenesRequest {
     }
 }
 
-impl ParamsExtractor for ImportVisualizerSceneRequest {
-    type Params = (Arc<dyn Broadcaster>, Arc<NodeContext>);
-
-    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (
-            Arc::clone(&all_params.node.gui_broadcaster),
-            all_params.node.clone(),
-        )
-    }
-}
-
-impl Signal for ImportVisualizerSceneRequest {
-    type Params = (Arc<dyn Broadcaster>, Arc<NodeContext>);
-    type Response = ImportVisualizerSceneResponse;
-
-    async fn handle(
-        &self,
-        (broadcaster, node): Self::Params,
-        _session: Option<Session>,
-        dart_signal: &Self,
-    ) -> Result<Option<Self::Response>> {
-        let file = PathBuf::from(&dart_signal.file);
-        let dir = PathBuf::from(&dart_signal.dir);
-        let imported = {
-            let (file, dir) = (file.clone(), dir.clone());
-            // A panic in the task is an answer too: the request must not end in a crash response.
-            task::spawn_blocking(move || package::import(&file, &dir))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("The import stopped unexpectedly: {e}")))
-        };
-        let path = match imported {
-            Ok(path) => {
-                let imported = format!("Imported {} into {}", file.display(), path.display());
-                log::info!("{imported}");
-                crate::visualizer_log::diagnostic("import_scene", imported);
-                rescan(&dir, broadcaster.as_ref(), &node);
-                path.to_string_lossy().into_owned()
-            }
-            Err(e) => {
-                log::error!("Failed to import the scene {}: {e:#}", file.display());
-                crate::visualizer_log::error("import_scene", format!("{}: {e:#}", file.display()));
-                return Err(ExpectedRequestError::invalid_input(format!("{e:#}")).into());
-            }
-        };
-        Ok(Some(ImportVisualizerSceneResponse {
-            call_id: None,
-            file: dart_signal.file.clone(),
-            path,
-        }))
-    }
-}
-
-impl ParamsExtractor for RemoveVisualizerSceneRequest {
-    type Params = (Arc<dyn Broadcaster>, Arc<NodeContext>);
-
-    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (
-            Arc::clone(&all_params.node.gui_broadcaster),
-            all_params.node.clone(),
-        )
-    }
-}
-
-impl Signal for RemoveVisualizerSceneRequest {
-    type Params = (Arc<dyn Broadcaster>, Arc<NodeContext>);
-    type Response = RemoveVisualizerSceneResponse;
-
-    async fn handle(
-        &self,
-        (broadcaster, node): Self::Params,
-        _session: Option<Session>,
-        dart_signal: &Self,
-    ) -> Result<Option<Self::Response>> {
-        let path = PathBuf::from(&dart_signal.path);
-        let dir = PathBuf::from(&dart_signal.dir);
-        let removed = {
-            let (path, dir) = (path.clone(), dir.clone());
-            // A panic in the task is an answer too: the request must not end in a crash response.
-            task::spawn_blocking(move || package::remove(&path, &dir))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("The removal stopped unexpectedly: {e}")))
-        };
-        match removed {
-            Ok(()) => {
-                log::info!("Deleted the scene {}", path.display());
-                rescan(&dir, broadcaster.as_ref(), &node);
-            }
-            Err(e) => {
-                log::error!("Failed to delete the scene {}: {e:#}", path.display());
-                crate::visualizer_log::error("remove_scene", format!("{}: {e:#}", path.display()));
-                return Err(e);
-            }
-        }
-        Ok(Some(RemoveVisualizerSceneResponse {
-            call_id: None,
-            path: dart_signal.path.clone(),
-        }))
-    }
-}
-
-/// List the scenes of `dir` again after a scene came or went, and tell the app.
-fn rescan(dir: &std_path::Path, broadcaster: &dyn Broadcaster, node: &NodeContext) {
-    let visualizer = Arc::clone(node.node_visualizer().visualizer());
-    if let Err(e) = visualizer.set_preset_dirs(&[dir.to_path_buf()]) {
-        visualizer.report_error("scan_scenes", format!("{e:#}"));
-    }
-    announce_scenes(broadcaster, node);
-}
-
 /// Every scene the visualizer lists now.
 fn scene_entries(visualizer: &::visualizer::Visualizer) -> Vec<VisualizerPresetEntry> {
     visualizer
@@ -642,13 +466,6 @@ fn scene_entries(visualizer: &::visualizer::Visualizer) -> Vec<VisualizerPresetE
             },
         })
         .collect()
-}
-
-/// Tell the app that the list of scenes is ready or changed, with the list.
-fn announce_scenes(broadcaster: &dyn Broadcaster, node: &NodeContext) {
-    broadcaster.broadcast(&VisualizerScenesChanged {
-        presets: scene_entries(node.node_visualizer().visualizer()),
-    });
 }
 
 impl ParamsExtractor for SetVisualizerLogRequest {
@@ -1076,7 +893,6 @@ impl Signal for VisualizerPlanRequest {
 
 #[cfg(test)]
 mod tests {
-    use std::sync as std_sync;
     use visualizer::Status;
     use visualizer::Transport;
     use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, ShotSize, Strength, Tier};
@@ -1088,62 +904,9 @@ mod tests {
         VisualizerShotSize, VisualizerSupport, VisualizerTransport,
     };
     use crate::node::NodeContext;
-    use crate::server::utils::device::RunMode;
 
-    use super::{Arc, Broadcaster, SetVisualizerPresetDirsRequest, VisualizerScenesChanged};
+    use super::Arc;
     use super::{VisualizerStatusRequest, message_runtime_status, message_support};
-
-    #[derive(Default)]
-    struct Capture(std_sync::Mutex<Vec<VisualizerScenesChanged>>);
-
-    impl Broadcaster for Capture {
-        fn broadcast(&self, message: &dyn crate::utils::RinfRustSignal) {
-            if message.name() == "VisualizerScenesChanged"
-                && let Ok(bytes) = message.encode_to_vec()
-                && let Ok(event) = rinf::deserialize::<VisualizerScenesChanged>(&bytes)
-            {
-                self.0.lock().unwrap().push(event);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn setting_the_scene_folders_announces_the_scene_list() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::test_node::disable_media_server(dir.path()).ok();
-        let path = dir.path().to_string_lossy();
-        let capture = Arc::new(Capture::default());
-        let node = NodeContext::new(
-            &path,
-            &path,
-            capture.clone(),
-            false,
-            RunMode::App,
-            Arc::clone(&crate::visualizer::VISUALIZER),
-        )
-        .await
-        .unwrap();
-        let request = SetVisualizerPresetDirsRequest {
-            paths: vec![dir.path().to_string_lossy().into_owned()],
-            call_id: None,
-        };
-        request
-            .handle((capture.clone(), node), None, &request)
-            .await
-            .unwrap();
-
-        let announced = capture.0.lock().unwrap();
-        let [event] = announced.as_slice() else {
-            panic!("expected one announcement, got {}", announced.len());
-        };
-        assert!(event.presets.iter().any(|preset| preset.builtin));
-        assert!(
-            event
-                .presets
-                .iter()
-                .any(|preset| preset.path == "app:cover-wall")
-        );
-    }
 
     #[test]
     fn visualizer_support_handler_encodes_each_case() {
@@ -1218,28 +981,22 @@ mod tests {
             transport: Some(transport),
             ..Default::default()
         };
-        for (engine_transport, wire_transport) in [
-            (Transport::Readback, VisualizerTransport::Readback),
-            (Transport::IoSurface, VisualizerTransport::IoSurface),
-            (Transport::DxgiShared, VisualizerTransport::DxgiShared),
-            (Transport::VulkanShared, VisualizerTransport::VulkanShared),
-            (Transport::Surface, VisualizerTransport::Surface),
-        ] {
-            assert_eq!(
-                message_runtime_status(&status(true, engine_transport)),
-                VisualizerRuntimeStatus::Running {
-                    adapter: "Adapter".into(),
-                    transport: wire_transport,
-                }
-            );
-            assert_eq!(
-                message_runtime_status(&status(false, engine_transport)),
-                VisualizerRuntimeStatus::Stopped {
-                    adapter: "Adapter".into(),
-                    transport: wire_transport,
-                }
-            );
-        }
+        let (engine_transport, wire_transport) =
+            (Transport::FlutterShader, VisualizerTransport::FlutterShader);
+        assert_eq!(
+            message_runtime_status(&status(true, engine_transport)),
+            VisualizerRuntimeStatus::Running {
+                adapter: "Adapter".into(),
+                transport: wire_transport,
+            }
+        );
+        assert_eq!(
+            message_runtime_status(&status(false, engine_transport)),
+            VisualizerRuntimeStatus::Stopped {
+                adapter: "Adapter".into(),
+                transport: wire_transport,
+            }
+        );
         assert_eq!(
             message_runtime_status(&Status::default()),
             VisualizerRuntimeStatus::NotRunningYet

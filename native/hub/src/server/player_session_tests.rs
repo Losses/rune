@@ -15854,8 +15854,6 @@ async fn visualizer_starts_while_a_service_library_is_open() -> Result<()> {
     let started = dispatch_gui_request(
         &ui,
         &StartVisualizerRequest {
-            width: 16,
-            height: 16,
             fps: 1,
             call_id: None,
         },
@@ -19272,9 +19270,7 @@ async fn a_mix_without_a_stored_mode_keeps_the_players_mode_instead_of_failing_r
 /// error text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_settings_and_scene_requests_answer_typed_failures() -> Result<()> {
-    use crate::messages::{
-        ImportVisualizerSceneRequest, RemoveVisualizerSceneRequest, SetDownloadRuleRequest,
-    };
+    use crate::messages::SetDownloadRuleRequest;
     use crate::request_error::classify;
 
     let dir = tempfile::tempdir()?;
@@ -19300,29 +19296,6 @@ async fn failed_settings_and_scene_requests_answer_typed_failures() -> Result<()
         .expect("an offline rule that selects nothing or a missing mix");
         assert_eq!(classify(&error), kind, "{error:#}");
     }
-
-    let scenes = tempfile::tempdir()?;
-    let import = ImportVisualizerSceneRequest {
-        file: scenes.path().join("missing.rune-scene").to_string_lossy().into(),
-        dir: scenes.path().to_string_lossy().into(),
-        call_id: None,
-    };
-    let error = import
-        .handle(import.extract_params(params), None, &import)
-        .await
-        .err()
-        .expect("a file that is not there");
-    assert_eq!(classify(&error), RequestErrorKind::InvalidInput, "{error:#}");
-    let remove = RemoveVisualizerSceneRequest {
-        path: scenes.path().join("not-a-scene").to_string_lossy().into(),
-        dir: scenes.path().to_string_lossy().into(),
-        call_id: None,
-    };
-    remove
-        .handle(remove.extract_params(params), None, &remove)
-        .await
-        .err()
-        .expect("a scene that is not there");
 
     fixture.global_params.node.shutdown().await?;
     Ok(())

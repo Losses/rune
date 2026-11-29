@@ -1,7 +1,7 @@
 //! The app's visualizer, each node's handle on it, and the covers its scenes read.
 //!
-//! Its frames reach the screen through [`crate::flutter_bridge`], which registers a texture with
-//! the engine from Rust, so the pixels never travel through Dart.
+//! Pure-CPU frame snapshots and cover bytes are pushed to Flutter via `rinf` signals and rendered
+//! by the unified `FragmentProgram` shader graph.
 
 use crate::{node::NodeContext, utils::playback_implementation_for_item};
 use std::path::PathBuf;

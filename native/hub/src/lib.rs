@@ -13,7 +13,6 @@ mod apple_music_classes;
 mod apple_music_held;
 mod apple_music_import;
 mod apple_music_translate;
-pub mod flutter_bridge;
 #[macro_use]
 mod macros;
 mod handlers;

@@ -261,11 +261,6 @@ mod node_request_loop_tests {
         error_handler!(handle_start_listening_request, StartListeningRequest, ());
         error_handler!(handle_stop_listening_request, StopListeningRequest, ());
         error_handler!(
-            handle_set_visualizer_preset_dirs_request,
-            SetVisualizerPresetDirsRequest,
-            ()
-        );
-        error_handler!(
             handle_set_visualizer_scenes_request,
             SetVisualizerScenesRequest,
             ()
@@ -453,7 +448,6 @@ mod node_request_loop_tests {
         let (visualizer_presets_tx, visualizer_presets_rx) = signal_channel();
         let (listening_tx, listening_rx) = signal_channel();
         let (stop_listening_tx, stop_listening_rx) = signal_channel();
-        let (visualizer_dirs_tx, visualizer_dirs_rx) = signal_channel();
         let (visualizer_scenes_tx, visualizer_scenes_rx) = signal_channel();
         let (remove_tx, remove_rx) = signal_channel();
         let (local_tx, local_rx) = signal_channel();
@@ -517,7 +511,6 @@ mod node_request_loop_tests {
                 list_visualizer_presets_request_receiver: visualizer_presets_rx,
                 start_listening_request_receiver: listening_rx,
                 stop_listening_request_receiver: stop_listening_rx,
-                set_visualizer_preset_dirs_request_receiver: visualizer_dirs_rx,
                 set_visualizer_scenes_request_receiver: visualizer_scenes_rx,
                 remove_library_record_request_receiver: remove_rx,
                 register_local_library_request_receiver: local_rx,
@@ -717,19 +710,6 @@ mod node_request_loop_tests {
         );
         stop_listening_tx.send(DartSignalPack {
             message: StopListeningRequest { call_id: None },
-            binary: Vec::new(),
-        });
-        assert_eq!(
-            response_or_loop_exit(&mut loop_future, &mut output_rx)
-                .await
-                .0,
-            "RequestFailedResponse"
-        );
-        visualizer_dirs_tx.send(DartSignalPack {
-            message: SetVisualizerPresetDirsRequest {
-                paths: Vec::new(),
-                call_id: None,
-            },
             binary: Vec::new(),
         });
         assert_eq!(
