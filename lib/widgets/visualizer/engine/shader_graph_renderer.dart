@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
@@ -638,19 +639,32 @@ class ShaderGraphRenderer {
       return;
     }
     if (!c.useCompositeShader) {
-      canvas.drawImageRect(
+      // A rect filled through an ImageShader rather than drawImageRect: on the
+      // RK3566 (Mali-G52, Panfrost) drawing any image with drawImageRect here
+      // made each frame's fragment job about four times longer whatever the
+      // size of the rect, while the same image through an ImageShader costs
+      // what a solid fill does. The scene is drawn at most at its own size, so
+      // bilinear filtering matches mipmapped filtering; the Lab preview can
+      // be smaller than the scene and keeps mipmaps.
+      final matrix = Float64List(16)
+        ..[0] = size.width / c.sceneOut.width
+        ..[5] = size.height / c.sceneOut.height
+        ..[10] = 1.0
+        ..[15] = 1.0;
+      final sceneShader = ui.ImageShader(
         c.sceneOut,
-        ui.Rect.fromLTWH(
-          0,
-          0,
-          c.sceneOut.width.toDouble(),
-          c.sceneOut.height.toDouble(),
-        ),
+        ui.TileMode.clamp,
+        ui.TileMode.clamp,
+        matrix,
+        filterQuality: preview ? ui.FilterQuality.medium : ui.FilterQuality.low,
+      );
+      canvas.drawRect(
         ui.Offset.zero & size,
         ui.Paint()
-          ..filterQuality = ui.FilterQuality.medium
+          ..shader = sceneShader
           ..blendMode = ui.BlendMode.src,
       );
+      sceneShader.dispose();
       return;
     }
     final compProg = _programs[kCompositeShaderAsset];
