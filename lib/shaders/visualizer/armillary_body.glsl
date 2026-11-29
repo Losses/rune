@@ -101,12 +101,8 @@ vec3 starsLayer(vec3 d, float pixel, float cells, float share, float bright, vec
 vec3 sky(vec3 d, float pixel, vec3 bgSpace, vec3 starA, vec3 starB, float songTime) {
   float keep = 0.45;
   vec3 c = bgSpace;
-#ifdef RV_LITE
-  c += starsLayer(d, pixel, 90.0, 0.24 * keep, 2.5, starA, starB, songTime) * keep;
-#else
   c += starsLayer(d, pixel, 90.0, 0.2 * keep, 2.2, starA, starB, songTime) * keep;
   c += starsLayer(d, pixel, 260.0, 0.12 * keep, 0.7, starA, starB, songTime) * 0.35 * keep;
-#endif
   return c;
 }
 
@@ -169,14 +165,10 @@ vec3 asciiPlanet(
   vec3 lightDir = normalize(-camRight * 0.55 + camUp * 0.6 - camFwd * 0.6);
   float planetTurn = rvReadInput(15.0);
   vec3 nr = turnVec(n, normalize(vec3(0.35, 1.0, 0.2)), -planetTurn);
-#ifdef RV_LITE
-  float marks = rv_noise(nr.xy * 2.2 + 1.3);
-#else
   vec3 w = abs(nr) / max(abs(nr.x) + abs(nr.y) + abs(nr.z), 1e-5);
   float marks = rv_noise(nr.yz * 2.2 + 1.3) * w.x
               + rv_noise(nr.zx * 2.2 + 4.1) * w.y
               + rv_noise(nr.xy * 2.2 + 7.7) * w.z;
-#endif
   float lit = 0.24 + 0.76 * max(dot(n, lightDir), 0.0);
   float bright = clamp(lit * (0.75 + 0.6 * marks), 0.0, 0.999);
   int rampIdx = int(floor(bright * 10.0));
@@ -262,29 +254,6 @@ vec2 lineAt(
   vec3 camFwd,
   float quality
 ) {
-#ifdef RV_LITE
-  vec2 hc = offCircle(o, d, rz, r);
-  if (!(hc.y > 0.5 && hc.y < limit)) {
-    return vec2(0.0);
-  }
-  float pushed = (amp < 0.001) ? 0.0 : amp;
-  float least = max(max(hc.x - pushed * 1.0001, -hc.x), 0.0);
-  float pxWorld = max(hc.y * length(dx - d), 1e-4);
-  if (least > pxWorld * 6.0) {
-    return vec2(0.0);
-  }
-  RingAt none;
-  none.off = vec2(0.0);
-  none.k = -1.0;
-  none.nodes = vec2(0.0);
-  RingAt here = offRing(o, d, rx, ry, rz, r, amp, none);
-  float gap = abs(here.off.x) / max(pxWorld * (1.0 + pushed * 8.0 / max(r, 0.5)), 1e-6);
-  float w = max(width * 1.25, 1.0);
-  float ink = (1.0 - smoothstep(w * 0.5, w * 0.5 + 1.0, gap)) + exp(-gap / (2.0 + 2.0 * lit)) * lit * 0.14;
-  vec3 q = o + d * here.off.y - CENTRE;
-  float side = clamp(dot(q, -camFwd) / r, -1.0, 1.0);
-  return vec2(ink, side * 0.5 + 0.5);
-#else
   vec2 hc = offCircle(o, d, rz, r);
   vec2 hr = offCircle(o, dx, rz, r);
   vec2 ha = offCircle(o, dy, rz, r);
@@ -323,7 +292,6 @@ vec2 lineAt(
   vec3 q = o + d * here.off.y - CENTRE;
   float side = clamp(dot(q, -camFwd) / r, -1.0, 1.0);
   return vec2(ink, side * 0.5 + 0.5);
-#endif
 }
 
 vec2 drawMark(
@@ -420,11 +388,7 @@ vec3 ringMarks(
   float beadSize = rvReadParam(17.0);
   float ringGlow = rvReadParam(24.0);
 
-#ifdef RV_LITE
-  for (int i = 0; i < 3; i++) {
-#else
   for (int i = 0; i < 5; i++) {
-#endif
     vec4 rxW = stRingX(i);
     vec4 ryW = stRingY(i);
     vec4 rzW = stRingZ(i);
@@ -475,30 +439,6 @@ vec3 ringMarks(
         again = 2.0 * sqrt(crossing * max(lowest, 0.0)) * sin(4.712389 / n) * abs(den) < reach * 1.01;
       }
     }
-#ifdef RV_LITE
-    vec3 best = vec3(0.0);
-    if (dots && angleX > -9.0) {
-      float k = mod(floor(angleX / 6.2831853 * n + 0.5) + n, n);
-      float u = k / n;
-      float ang = u * 6.2831853;
-      vec3 outVec = rx * cos(ang) + ry * sin(ang);
-      float lift = (amp >= r * 2.9802322e-8) ? amp * roundSpectrum(u) : 0.0;
-      vec3 b = c0 + outVec * (r + lift);
-      float fromStart = min(fract(u - on.x), fract(on.x - u));
-      float glow = on.y * ((fromStart <= on.w + 0.5 / n) ? 1.0 : 0.0);
-      float side = clamp(dot(b - c0, -camFwd) / r, -1.0, 1.0) * 0.5 + 0.5;
-      float size = beadSize * 1.25 * mix(0.7, 1.15, side) * (1.0 + 0.6 * glow);
-      if (length(cross(b - o, d)) < reach * 1.25) {
-        vec2 m = drawMark(at, b, o, size, plus, px1, limit, camFwd, camRight, camUp, focal);
-        m.x *= 1.0 - spec;
-        if (m.x > 0.0) {
-          best = (ringTint * rest * mix(0.3, 1.0, side) + pal2 * glow * LIT_DOTS * lightEnergy) * m.x;
-        }
-      }
-    }
-    col += best;
-    continue;
-#else
     if (again) {
       vec4 near = nearestOnCircle(o, d, rz, r);
       vec3 qn = near.yzw - c0;
@@ -591,7 +531,6 @@ vec3 ringMarks(
       }
     }
     col += best;
-#endif
   }
   return col;
 }
@@ -638,11 +577,7 @@ void main() {
   col += asciiPlanet(o, pxP, invSize.y, coreSize, camFwd, camRight, camUp, focal, pal0, lightEnergy);
 
   float depth = best * dot(d, camFwd);
-#ifdef RV_LITE
-  for (int j = 0; j < 20; j++) {
-#else
   for (int j = 0; j < 96; j++) {
-#endif
     if (j >= hitN) break;
     vec4 h = stHit(j);
     vec2 apart = abs(pxP - h.xy);
