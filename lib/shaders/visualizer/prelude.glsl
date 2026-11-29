@@ -292,12 +292,9 @@ float rvUnpackFloat24(vec4 px) {
   float r = floor(px.r * 255.0 + 0.5);
   float g = floor(px.g * 255.0 + 0.5);
   float b = floor(px.b * 255.0 + 0.5);
-  float s = r >= 128.0 ? -1.0 : 1.0;
-  float expBiased = r >= 128.0 ? (r - 128.0) : r;
-  if (expBiased < 0.5) {
-    return 0.0;
-  }
-  float expVal = expBiased - 63.0;
-  float mant = (g * 256.0 + b) / 65536.0;
-  return s * (1.0 + mant) * exp2(expVal);
+  float neg = step(128.0, r);
+  float expBiased = r - 128.0 * neg;
+  float nz = step(0.5, expBiased);
+  float mant = (g * 256.0 + b) * (1.0 / 65536.0);
+  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, 1.0) - 63.0);
 }

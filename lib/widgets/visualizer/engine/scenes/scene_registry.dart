@@ -12,6 +12,7 @@ class SceneRegistry {
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/armillary.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/armillary_lite.frag',
         scale: 0.75,
         inputs: [PassInput.state()],
       ),
@@ -40,6 +41,7 @@ class SceneRegistry {
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/crt_wall_view.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/crt_wall_view_lite.frag',
         inputs: [
           PassInput.state(),
           PassInput.buffer('scope_buf'),
@@ -63,6 +65,7 @@ class SceneRegistry {
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/emoji_tunnel.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/emoji_tunnel_lite.frag',
         scale: 1.0,
         inputs: [
           PassInput.state(),
@@ -85,6 +88,7 @@ class SceneRegistry {
       PassSpec(
         id: 'lit',
         shaderAsset: 'lib/shaders/visualizer/growth_view.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/growth_view_lite.frag',
         scale: 0.67,
         inputs: [
           PassInput.state(),
@@ -124,6 +128,7 @@ class SceneRegistry {
       PassSpec(
         id: 'street',
         shaderAsset: 'lib/shaders/visualizer/neon_street_street.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/neon_street_street_lite.frag',
         scale: 0.75,
         inputs: [
           PassInput.state(),
@@ -195,6 +200,7 @@ class SceneRegistry {
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/torii_sea.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/torii_sea_lite.frag',
         scale: 0.75,
         inputs: [PassInput.state()],
       ),

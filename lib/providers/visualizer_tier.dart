@@ -96,12 +96,12 @@ class TierProfile {
 
   static const TierProfile t0Profile = TierProfile(
     tier: VisualizerTier.t0,
-    renderScale: 0.45,
-    maxWidth: 960,
-    maxHeight: 540,
+    renderScale: 0.35,
+    maxWidth: 640,
+    maxHeight: 480,
     targetFps: 24,
     bloomLevels: 0,
-    maxRaymarchSteps: 18,
+    maxRaymarchSteps: 16,
     enableTrailPasses: false,
     enableDoF: false,
     enableHdrPipeline: false,
@@ -111,12 +111,12 @@ class TierProfile {
 
   static const TierProfile t1Profile = TierProfile(
     tier: VisualizerTier.t1,
-    renderScale: 0.65,
-    maxWidth: 1280,
-    maxHeight: 720,
+    renderScale: 0.55,
+    maxWidth: 960,
+    maxHeight: 540,
     targetFps: 30,
     bloomLevels: 0,
-    maxRaymarchSteps: 32,
+    maxRaymarchSteps: 28,
     enableTrailPasses: true,
     enableDoF: false,
     enableHdrPipeline: false,

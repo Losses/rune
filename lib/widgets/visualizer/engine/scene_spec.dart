@@ -65,6 +65,7 @@ class PassSpec {
   const PassSpec({
     required this.id,
     required this.shaderAsset,
+    this.liteShaderAsset,
     this.scale = 1.0,
     this.minTier = VisualizerTier.t0,
     this.persistent = false,
@@ -77,6 +78,9 @@ class PassSpec {
 
   /// Flutter shader asset path registered in `pubspec.yaml`.
   final String shaderAsset;
+
+  /// Optional lightweight shader asset used for T0 and T1 budgets.
+  final String? liteShaderAsset;
 
   /// Resolution multiplier relative to tier-scaled scene size (`(0, 1]`).
   final double scale;
@@ -92,6 +96,12 @@ class PassSpec {
 
   /// Ordered `sampler2D` bindings matching the `.frag` uniform declarations.
   final List<PassInput> inputs;
+
+  /// Resolves the shader asset path for [tier], preferring [liteShaderAsset] on T0/T1.
+  String shaderAssetForTier(VisualizerTier tier) =>
+      (tier.number <= 1 && liteShaderAsset != null)
+      ? liteShaderAsset!
+      : shaderAsset;
 }
 
 /// Declarative definition of one built-in visualizer scene.

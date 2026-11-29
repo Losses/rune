@@ -9,6 +9,7 @@ import 'package:rune/providers/visualizer_lab.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
 import 'package:rune/providers/visualizer_tier.dart';
 import 'package:rune/utils/settings_manager.dart';
+import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
 import 'package:rune/widgets/visualizer/lab/lab_data.dart';
 import 'package:rune/widgets/visualizer/lab/lab_overlay.dart';
 import 'package:rune/widgets/visualizer/lab/lab_pip_layout.dart';
@@ -93,20 +94,21 @@ void main() {
       final t2 = TierProfile.forTier(VisualizerTier.t2);
       final t3 = TierProfile.forTier(VisualizerTier.t3);
 
-      expect(t0.renderScale, 0.45);
+      expect(t0.renderScale, 0.35);
       expect(t0.targetFps, 24);
-      expect(t0.maxWidth, 960);
-      expect(t0.maxHeight, 540);
+      expect(t0.maxWidth, 640);
+      expect(t0.maxHeight, 480);
       expect(t0.bloomLevels, 0);
-      expect(t0.maxRaymarchSteps, 18);
+      expect(t0.maxRaymarchSteps, 16);
       expect(t0.enableTrailPasses, isFalse);
       expect(t0.enableDoF, isFalse);
       expect(t0.enableHdrPipeline, isFalse);
       expect(t0.maxPassCount, 2);
 
+      expect(t1.renderScale, 0.55);
       expect(t1.targetFps, 30);
-      expect(t1.maxWidth, 1280);
-      expect(t1.maxHeight, 720);
+      expect(t1.maxWidth, 960);
+      expect(t1.maxHeight, 540);
       expect(t1.bloomLevels, 0);
       expect(t1.enableHdrPipeline, isFalse);
 
@@ -127,8 +129,8 @@ void main() {
 
     test('resolveRenderSize caps below 1080p and preserves aspect ratio', () {
       const uhd = Size(3840, 2160);
-      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (864, 486));
-      expect(TierProfile.t1Profile.resolveRenderSize(uhd, 1.0), (1248, 702));
+      expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (640, 360));
+      expect(TierProfile.t1Profile.resolveRenderSize(uhd, 1.0), (960, 540));
       expect(TierProfile.t2Profile.resolveRenderSize(uhd, 1.0), (1600, 900));
       expect(TierProfile.t3Profile.resolveRenderSize(uhd, 1.0), (1920, 1080));
 
@@ -140,9 +142,37 @@ void main() {
 
       const portrait = Size(400, 900);
       final (pw, ph) = TierProfile.t0Profile.resolveRenderSize(portrait, 3.0);
-      expect(pw, lessThanOrEqualTo(960));
-      expect(ph, lessThanOrEqualTo(540));
+      expect(pw, lessThanOrEqualTo(640));
+      expect(ph, lessThanOrEqualTo(480));
       expect((pw / ph - 400 / 900).abs(), lessThan(0.02));
+    });
+
+    test('PassSpec selects liteShaderAsset for T0/T1 and full shader for T2/T3', () {
+      for (final spec in [
+        SceneRegistry.armillary,
+        SceneRegistry.crtWall,
+        SceneRegistry.emojiTunnel,
+        SceneRegistry.growth,
+        SceneRegistry.neonStreet,
+        SceneRegistry.toriiSea,
+      ]) {
+        final hasLite = spec.passes.any((p) => p.liteShaderAsset != null);
+        expect(hasLite, isTrue, reason: '${spec.id} should define a lite pass');
+        for (final pass in spec.passes) {
+          if (pass.liteShaderAsset != null) {
+            expect(
+              pass.shaderAssetForTier(VisualizerTier.t0),
+              pass.liteShaderAsset,
+            );
+            expect(
+              pass.shaderAssetForTier(VisualizerTier.t1),
+              pass.liteShaderAsset,
+            );
+            expect(pass.shaderAssetForTier(VisualizerTier.t2), pass.shaderAsset);
+            expect(pass.shaderAssetForTier(VisualizerTier.t3), pass.shaderAsset);
+          }
+        }
+      }
     });
 
     test('persists manual tier override and clears cleanly back to Auto', () async {
@@ -215,7 +245,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tierProvider.overrideTier, VisualizerTier.t0);
       expect(tierProvider.effectiveTier, VisualizerTier.t0);
-      expect(find.textContaining('T0 · 0.45x · 24fps'), findsOneWidget);
+      expect(find.textContaining('T0 · 0.35x · 24fps'), findsOneWidget);
 
       await tester.tap(find.text('T3'));
       await tester.pumpAndSettle();

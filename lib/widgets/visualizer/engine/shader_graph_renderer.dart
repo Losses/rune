@@ -131,13 +131,20 @@ class ShaderGraphRenderer {
   }
 
   /// Preload common post/bloom shaders and a scene's pass programs + assets.
-  Future<void> prepareScene(SceneSpec spec) async {
+  Future<void> prepareScene(
+    SceneSpec spec, {
+    VisualizerTier tier = VisualizerTier.t3,
+  }) async {
     await _coverAtlas.ensureFallbackPixel();
-    await _ensureProgram(kBloomShaderAsset);
-    await _ensureProgram(kBloomUpShaderAsset);
+    final profile = TierProfile.forTier(tier);
+    if (profile.enableHdrPipeline && profile.bloomLevels > 0) {
+      await _ensureProgram(kBloomShaderAsset);
+      await _ensureProgram(kBloomUpShaderAsset);
+    }
     await _ensureProgram(kCompositeShaderAsset);
     for (final pass in spec.passes) {
-      await _ensureProgram(pass.shaderAsset);
+      if (pass.minTier.number > tier.number) continue;
+      await _ensureProgram(pass.shaderAssetForTier(tier));
     }
     for (final asset in spec.assets) {
       await _ensureAsset(asset);
@@ -176,10 +183,10 @@ class ShaderGraphRenderer {
   }
 
   ui.FragmentShader _acquireOffscreenShader(
-    String assetPath,
+    String shaderKey,
     ui.FragmentProgram program,
   ) {
-    return _offscreenShaders.putIfAbsent(assetPath, program.fragmentShader);
+    return _offscreenShaders.putIfAbsent(shaderKey, program.fragmentShader);
   }
 
   /// Render one frame for [spec] and [frame] at logical viewport [size] and
@@ -216,21 +223,23 @@ class ShaderGraphRenderer {
 
     final fallback = _coverAtlas.fallbackPixel;
     if (fallback == null) {
-      unawaited(prepareScene(spec));
+      unawaited(prepareScene(spec, tier: profile.tier));
       return;
     }
 
     // Ensure programs & assets are loaded cleanly without blocking the UI thread.
     if (!_programs.containsKey(kCompositeShaderAsset) ||
-        !_programs.containsKey(kBloomShaderAsset) ||
-        !_programs.containsKey(kBloomUpShaderAsset)) {
-      unawaited(prepareScene(spec));
+        (profile.enableHdrPipeline &&
+            profile.bloomLevels > 0 &&
+            (!_programs.containsKey(kBloomShaderAsset) ||
+                !_programs.containsKey(kBloomUpShaderAsset)))) {
+      unawaited(prepareScene(spec, tier: profile.tier));
       return;
     }
     for (final pass in spec.passes) {
       if (pass.minTier.number <= profile.tier.number &&
-          !_programs.containsKey(pass.shaderAsset)) {
-        unawaited(prepareScene(spec));
+          !_programs.containsKey(pass.shaderAssetForTier(profile.tier))) {
+        unawaited(prepareScene(spec, tier: profile.tier));
         return;
       }
     }
@@ -380,7 +389,8 @@ class ShaderGraphRenderer {
       if (pass.minTier.number > profile.tier.number) continue;
       if (activePasses >= profile.maxPassCount) break;
 
-      final prog = _programs[pass.shaderAsset];
+      final passAsset = pass.shaderAssetForTier(profile.tier);
+      final prog = _programs[passAsset];
       if (prog == null) continue;
 
       final count = _bufferFrameCounts[pass.id] ?? 0;
@@ -398,7 +408,7 @@ class ShaderGraphRenderer {
 
       final passW = (width * pass.scale).round().clamp(32, width);
       final passH = (height * pass.scale).round().clamp(32, height);
-      final shader = _acquireOffscreenShader(pass.shaderAsset, prog);
+      final shader = _acquireOffscreenShader('${pass.id}:$passAsset', prog);
 
       // Standard uniform layout (22 floats):
       // uSize(2), uTimeInfo(4), uAudio(4), uBeat(4), uTierInfo(4), uAccent(4)

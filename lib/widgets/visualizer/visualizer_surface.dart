@@ -87,7 +87,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
-        unawaited(_renderer.prepareScene(spec));
+        unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
       }
     });
     _coversSub = VisualizerCoversSignal.rustSignalStream.listen((signal) {
@@ -225,7 +225,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     try {
       await _scenes.refresh();
       if (_disposed) return;
-      unawaited(_renderer.prepareScene(SceneRegistry.defaultScene));
+      unawaited(
+        _renderer.prepareScene(
+          SceneRegistry.defaultScene,
+          tier: _tierProvider.effectiveTier,
+        ),
+      );
       StartVisualizerRequest(fps: _engineTickFps).sendSignalToRust();
       if (!_ticker.isActive && !_disposed) {
         unawaited(_ticker.start());

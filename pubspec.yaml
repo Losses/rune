@@ -145,19 +145,25 @@ flutter:
     - lib/shaders/visualizer/bloom_up.frag
     - lib/shaders/visualizer/composite.frag
     - lib/shaders/visualizer/armillary.frag
+    - lib/shaders/visualizer/armillary_lite.frag
     - lib/shaders/visualizer/crt_wall_scope.frag
     - lib/shaders/visualizer/crt_wall_view.frag
+    - lib/shaders/visualizer/crt_wall_view_lite.frag
     - lib/shaders/visualizer/emoji_tunnel.frag
+    - lib/shaders/visualizer/emoji_tunnel_lite.frag
     - lib/shaders/visualizer/growth_view.frag
+    - lib/shaders/visualizer/growth_view_lite.frag
     - lib/shaders/visualizer/growth_depth.frag
     - lib/shaders/visualizer/growth_dof.frag
     - lib/shaders/visualizer/neon_street_street.frag
+    - lib/shaders/visualizer/neon_street_street_lite.frag
     - lib/shaders/visualizer/neon_street_depth.frag
     - lib/shaders/visualizer/neon_street_compose.frag
     - lib/shaders/visualizer/neon_street_grade.frag
     - lib/shaders/visualizer/paperclip_view.frag
     - lib/shaders/visualizer/paperclip_pixel.frag
     - lib/shaders/visualizer/torii_sea.frag
+    - lib/shaders/visualizer/torii_sea_lite.frag
 
   # To add assets to your application, add an assets section, like this:
   assets:
