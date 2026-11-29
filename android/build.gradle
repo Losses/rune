@@ -29,6 +29,12 @@ subprojects {
                     compileSdk appCompileSdk
                 }
             }
+            String appNdkVersion = rootProject.project(":app").android.ndkVersion
+            if (appNdkVersion != null && project.android.ndkVersion != appNdkVersion) {
+                project.android {
+                    ndkVersion appNdkVersion
+                }
+            }
         }
     }
     
