@@ -17,7 +17,7 @@ sealed class PassInput {
   /// Static PNG asset index in [SceneSpec.assets].
   const factory PassInput.asset(int assetIndex) = PassInputAsset;
 
-  /// The 4x4 album cover atlas maintained by [CoverAtlas].
+  /// The 8x8 album cover atlas maintained by [CoverAtlas].
   const factory PassInput.coverAtlas() = PassInputCoverAtlas;
 }
 

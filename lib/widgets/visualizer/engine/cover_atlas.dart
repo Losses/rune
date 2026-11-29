@@ -2,14 +2,14 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-/// Decodes incoming [VisualizerCoversSignal] image payloads into a 4x4 RGBA8
-/// cover atlas (`512x512`) and an optional crisp playing-track cover image for
+/// Decodes incoming [VisualizerCoversSignal] image payloads into an 8x8 RGBA8
+/// cover atlas (`1024x1024`) and an optional crisp playing-track cover image for
 /// cut-in transitions and `CRT Wall`.
 class CoverAtlas {
-  static const int gridSide = 4;
-  static const int maxCells = gridSide * gridSide; // 16
+  static const int gridSide = 8;
+  static const int maxCells = gridSide * gridSide; // 64
   static const int cellSize = 128;
-  static const int atlasSize = gridSide * cellSize; // 512
+  static const int atlasSize = gridSide * cellSize; // 1024
 
   ui.Image? _atlasImage;
   ui.Image? _playingCoverImage;
@@ -60,7 +60,7 @@ class CoverAtlas {
     var offset = 0;
     for (final len in coverLengths) {
       if (len <= 0 || offset + len > coverBytes.length) break;
-      if (slices.length >= maxCells) break;
+      if (slices.length >= maxCells - 1) break;
       slices.add(Uint8List.sublistView(coverBytes, offset, offset + len));
       offset += len;
     }
@@ -96,7 +96,9 @@ class CoverAtlas {
     }
 
     final ui.Image? nextAtlas =
-        decodedCells.isEmpty ? null : _buildAtlas(decodedCells);
+        (decodedPlaying == null && decodedCells.isEmpty)
+            ? null
+            : _buildAtlas(decodedPlaying, decodedCells);
     for (final c in decodedCells) {
       c.dispose();
     }
@@ -138,23 +140,19 @@ class CoverAtlas {
     }
   }
 
-  ui.Image _buildAtlas(List<ui.Image> cells) {
+  ui.Image _buildAtlas(ui.Image? playingCell, List<ui.Image> randomCells) {
     final recorder = ui.PictureRecorder();
     final canvas = ui.Canvas(recorder);
-    canvas.drawRect(
-      ui.Rect.fromLTWH(0, 0, atlasSize.toDouble(), atlasSize.toDouble()),
-      ui.Paint()..color = const ui.Color(0xFF000000),
-    );
     final paint = ui.Paint()..filterQuality = ui.FilterQuality.medium;
-    for (var i = 0; i < cells.length && i < maxCells; i++) {
-      final cell = cells[i];
-      final gx = i % gridSide;
-      final gy = i ~/ gridSide;
+
+    void drawSlot(int slot, ui.Image image) {
+      final gx = slot % gridSide;
+      final gy = slot ~/ gridSide;
       final src = ui.Rect.fromLTWH(
         0,
         0,
-        cell.width.toDouble(),
-        cell.height.toDouble(),
+        image.width.toDouble(),
+        image.height.toDouble(),
       );
       final dst = ui.Rect.fromLTWH(
         (gx * cellSize).toDouble(),
@@ -162,7 +160,14 @@ class CoverAtlas {
         cellSize.toDouble(),
         cellSize.toDouble(),
       );
-      canvas.drawImageRect(cell, src, dst, paint);
+      canvas.drawImageRect(image, src, dst, paint);
+    }
+
+    if (playingCell != null) {
+      drawSlot(0, playingCell);
+    }
+    for (var i = 0; i < randomCells.length && i + 1 < maxCells; i++) {
+      drawSlot(i + 1, randomCells[i]);
     }
     final picture = recorder.endRecording();
     try {

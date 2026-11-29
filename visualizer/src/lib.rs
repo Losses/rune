@@ -228,8 +228,8 @@ struct Shared {
 
 /// The most events the lab's log keeps: when it is not read, the oldest go.
 const LAB_EVENTS: usize = 512;
-/// Maximum random cover files sent to Flutter for the 4x4 cover atlas.
-const MAX_ATLAS_COVERS: usize = 16;
+/// Maximum covers in the 8x8 atlas: 1 playing cover (cell 0) + 63 random covers.
+const MAX_ATLAS_COVERS: usize = 64;
 
 /// The plan of the song made last (none: there is no chart) and how often it was replaced.
 #[derive(Default)]
@@ -310,16 +310,8 @@ impl Shared {
         let atlas = lock(&self.covers);
         let playing = lock(&self.playing_cover);
         let playing_cover = playing.bytes.clone().or_else(|| atlas.current.clone());
-        let mut covers = Vec::with_capacity(MAX_ATLAS_COVERS);
-        if let Some(first) = playing_cover.as_ref() {
-            covers.push(first.clone());
-        }
-        for c in &atlas.random {
-            if covers.len() >= MAX_ATLAS_COVERS {
-                break;
-            }
-            covers.push(c.clone());
-        }
+        let max_random = MAX_ATLAS_COVERS.saturating_sub(1);
+        let covers: Vec<Vec<u8>> = atlas.random.iter().take(max_random).cloned().collect();
         CoverPayload {
             playing_cover,
             covers,
@@ -579,7 +571,7 @@ impl Visualizer {
                 let current_bytes = current.as_ref().and_then(|p| fs::read(p).ok());
                 let random_bytes: Vec<Vec<u8>> = random
                     .into_iter()
-                    .take(MAX_ATLAS_COVERS)
+                    .take(MAX_ATLAS_COVERS.saturating_sub(1))
                     .filter_map(|p| fs::read(p).ok())
                     .collect();
                 shared.store_covers(job, current_bytes, random_bytes);
@@ -842,7 +834,10 @@ impl Visualizer {
         let atlas_job = self.shared.covers_job.fetch_add(1, Ordering::Relaxed) + 1;
         let shared = Arc::clone(&self.shared);
         let current_atlas = current.clone();
-        let random_atlas: Vec<Vec<u8>> = random.into_iter().take(MAX_ATLAS_COVERS).collect();
+        let random_atlas: Vec<Vec<u8>> = random
+            .into_iter()
+            .take(MAX_ATLAS_COVERS.saturating_sub(1))
+            .collect();
         thread::Builder::new()
             .name("visualizer-feed-covers".into())
             .spawn(move || {
@@ -1213,9 +1208,17 @@ fn run(
             None => {}
         }
 
-        shared
-            .wants_covers
-            .store(engine.wants_covers(), Ordering::Relaxed);
+        let wants = engine.wants_covers();
+        let prev_wants = shared.wants_covers.swap(wants, Ordering::Relaxed);
+        if wants && !prev_wants {
+            let remote_feed = matches!(
+                &lock(&shared.playback).source,
+                ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem
+            );
+            if !remote_feed && let Some(request) = lock(&shared.covers_requester).clone() {
+                request();
+            }
+        }
         {
             let state = lock(&shared.covers);
             if covers_seen != Some(state.version) {
@@ -1223,9 +1226,11 @@ fn run(
                 let playing = lock(&shared.playing_cover);
                 let has_cover =
                     state.current.is_some() || !state.random.is_empty() || playing.bytes.is_some();
-                let count = (usize::from(playing.bytes.is_some() || state.current.is_some())
-                    + state.random.len())
-                .min(MAX_ATLAS_COVERS) as u32;
+                let count = if !has_cover {
+                    0
+                } else {
+                    (1 + state.random.len()).min(MAX_ATLAS_COVERS) as u32
+                };
                 engine.set_covers(has_cover);
                 engine.set_cover_count(count);
             }
@@ -1238,9 +1243,11 @@ fn run(
                 let has_cover = state.bytes.is_some()
                     || covers_state.current.is_some()
                     || !covers_state.random.is_empty();
-                let count = (usize::from(state.bytes.is_some() || covers_state.current.is_some())
-                    + covers_state.random.len())
-                .min(MAX_ATLAS_COVERS) as u32;
+                let count = if !has_cover {
+                    0
+                } else {
+                    (1 + covers_state.random.len()).min(MAX_ATLAS_COVERS) as u32
+                };
                 engine.set_playing_cover(has_cover);
                 engine.set_cover_count(count);
             }
@@ -1319,6 +1326,12 @@ fn run(
         engine.record_events(shared.inspecting.load(Ordering::Relaxed));
 
         let snapshot = engine.step(time)?;
+        if !hidden {
+            let mut status = shared.status();
+            if status.preset_name != engine.preset_name() {
+                status.preset_name = engine.preset_name().to_string();
+            }
+        }
         if let Some(listener) = lock(&shared.frame_listener).clone() {
             listener(snapshot);
         }
@@ -1392,10 +1405,15 @@ fn install_scene(
         Location::CoverWall => {
             engine.set_cover_wall(true);
             *hidden = true;
-            let mut status = shared.status();
-            status.preset_name = Preset::cover_wall().name;
-            status.preset_path = location.to_string();
-            status.last_error = None;
+            {
+                let mut status = shared.status();
+                status.preset_name = Preset::cover_wall().name;
+                status.preset_path = location.to_string();
+                status.last_error = None;
+            }
+            if let Some(listener) = lock(&shared.frame_listener).clone() {
+                listener(FrameSnapshot::cover_wall());
+            }
         }
         Location::Builtin(name) => {
             let result = engine

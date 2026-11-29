@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uScopeBuf;
 uniform sampler2D uCovers;
 uniform sampler2D uPlastic;
@@ -676,11 +677,11 @@ int channelOf(Set s, float kk, float stDark, float stSection, float coverW, floa
 }
 
 vec2 heroPicture(float heroKind, float heroPick, float coversCount) {
-  float n = min(coversCount, 16.0);
+  float n = min(coversCount, 64.0);
   int kind = int(floor(heroKind + 0.5));
   bool library = n > 1.5;
   float cell = 1.0 + floor(min(heroPick * float(int(max(n, 2.0)) - 1), max(n, 2.0) - 2.0));
-  bool playing = n > 0.5 && texture(uCovers, vec2(0.125)).a > 0.5;
+  bool playing = n > 0.5 && texture(uCovers, vec2(0.0625)).a > 0.5;
   if (kind == 1 || kind == 3) {
     if ((kind == 3 || !library) && playing) {
       return vec2(2.0, COVER_AT);
@@ -727,7 +728,7 @@ float rollEase(float x) {
 }
 
 float coverCell(float seed, float coversCount) {
-  float n = min(coversCount, 16.0);
+  float n = min(coversCount, 64.0);
   if (seed >= COVER_AT) {
     return min(floor(seed - COVER_AT + 0.5), max(n - 1.0, 0.0));
   }
@@ -736,7 +737,7 @@ float coverCell(float seed, float coversCount) {
   }
   float nowP = rvReadParam(7.0);
   bool now = fract(seed * 5.31) < nowP;
-  bool playing = texture(uCovers, vec2(0.125)).a > 0.5;
+  bool playing = texture(uCovers, vec2(0.0625)).a > 0.5;
   if (now && playing) {
     return 0.0;
   }
@@ -748,12 +749,12 @@ vec3 channelGlow(int chan, float seed, vec3 stPhosphor, float coversCount) {
   if (chan == 1) return stPhosphor * 0.1;
   if (chan == 2 && coversCount > 0.5) {
     float k = coverCell(seed, coversCount);
-    float kx = mod(k, 4.0);
-    float ky = floor(k / 4.0);
-    vec3 c0 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.3, 0.3)) / 4.0).rgb);
-    vec3 c1 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.7, 0.3)) / 4.0).rgb);
-    vec3 c2 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.3, 0.7)) / 4.0).rgb);
-    vec3 c3 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.7, 0.7)) / 4.0).rgb);
+    float kx = mod(k, 8.0);
+    float ky = floor(k / 8.0);
+    vec3 c0 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.3, 0.3)) / 8.0).rgb);
+    vec3 c1 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.7, 0.3)) / 8.0).rgb);
+    vec3 c2 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.3, 0.7)) / 8.0).rgb);
+    vec3 c3 = rv_srgb_to_linear(texture(uCovers, (vec2(kx, ky) + vec2(0.7, 0.7)) / 8.0).rgb);
     return (c0 + c1 + c2 + c3) * 0.25 * 0.35 * rvReadParam(8.0);
   }
   return vec3(0.0);
@@ -808,9 +809,9 @@ vec3 drawCover(vec2 s, float asp, float seed, float foot, float coversCount) {
   if (f.x < 0.0 || f.y < 0.0 || f.x > 1.0 || f.y > 1.0) {
     return vec3(0.0);
   }
-  float kx = mod(k, 4.0);
-  float ky = floor(k / 4.0);
-  vec2 uv = (vec2(kx, ky) + clamp(vec2(f.x, 1.0 - f.y), vec2(0.01), vec2(0.99))) / 4.0;
+  float kx = mod(k, 8.0);
+  float ky = floor(k / 8.0);
+  vec2 uv = (vec2(kx, ky) + clamp(vec2(f.x, 1.0 - f.y), vec2(0.01), vec2(0.99))) / 8.0;
   vec3 c = rv_srgb_to_linear(texture(uCovers, uv).rgb) * rvReadParam(8.0);
   float triad = fract(s.x * asp * LINES * 1.3) * 3.0;
   vec3 mask = vec3(triad < 1.0 ? 1.0 : 0.0, (triad >= 1.0 && triad < 2.0) ? 1.0 : 0.0, triad >= 2.0 ? 1.0 : 0.0);
@@ -1537,7 +1538,7 @@ void main() {
   Walk w = newWalk(corner);
   Hit h = traceWith(w, ro, rd, viewSteps, 0.0);
   if (h.kind == 0) {
-    fragColor = rvEncodeHdr(vec3(0.0) + keepUniforms);
+    fragColor = rvFinishScene(vec3(0.0) + keepUniforms, uv);
     return;
   }
 
@@ -1569,5 +1570,5 @@ void main() {
   if (view > 2.5 && view < 3.5) {
     intoDark = exp(-0.12 * max(h.t - 3.0, 0.0));
   }
-  fragColor = rvEncodeHdr((grade(c, colour, r0, r1, r2, r3) + coverLight) * intoDark + keepUniforms);
+  fragColor = rvFinishScene((grade(c, colour, r0, r1, r2, r3) + coverLight) * intoDark + keepUniforms, uv);
 }

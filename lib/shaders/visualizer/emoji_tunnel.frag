@@ -13,6 +13,7 @@ uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
 uniform sampler2D uState;
+#include "state_helpers.glsl"
 uniform sampler2D uEmoji;
 uniform sampler2D uCrests;
 
@@ -264,11 +265,29 @@ vec4 emojiTexel(vec2 q, float k) {
   return texture(uEmoji, (cell + uv) / 8.0);
 }
 
-bool insideEmoji(vec2 q, float k) {
-  return abs(q.x) < 1.0 && abs(q.y) < 1.0 && emojiTexel(q, k).a > 0.5;
+float emojiFoot(float z, float pixel, float size) {
+  return clamp(z * pixel / max(size, 1e-4), 0.0, 0.25);
 }
 
-vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality) {
+vec4 emojiTexelFiltered(vec2 q, float k, float foot) {
+  if (foot <= 0.008) {
+    return emojiTexel(q, k);
+  }
+  vec2 o1 = vec2(0.35, 0.15) * foot;
+  vec2 o2 = vec2(-0.15, 0.35) * foot;
+  return (
+    emojiTexel(q + o1, k) +
+    emojiTexel(q - o1, k) +
+    emojiTexel(q + o2, k) +
+    emojiTexel(q - o2, k)
+  ) * 0.25;
+}
+
+bool insideEmoji(vec2 q, float k, float foot) {
+  return abs(q.x) < 1.0 && abs(q.y) < 1.0 && emojiTexelFiltered(q, k, foot).a > 0.5;
+}
+
+vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality, float foot) {
   vec4 miss = vec4(1e9, 0.0, 0.0, 0.0);
   if (abs(rd.z) < 1e-7) {
     return miss;
@@ -281,7 +300,7 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality) {
     return miss;
   }
   vec2 q0 = ro.xy + rd.xy * t0;
-  if (abs(q0.x) < 1.0 && abs(q0.y) < 1.0 && emojiTexel(q0, k).a > 0.3) {
+  if (abs(q0.x) < 1.0 && abs(q0.y) < 1.0 && emojiTexelFiltered(q0, k, foot).a > 0.22) {
     return vec4(t0, 0.0, 0.0, -sign(rd.z));
   }
   float last = t0;
@@ -289,13 +308,13 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality) {
   for (int s = 1; s <= 6; s++) {
     if (s > steps) break;
     float t = mix(t0, t1, float(s) / float(steps));
-    if (insideEmoji(ro.xy + rd.xy * t, k)) {
+    if (insideEmoji(ro.xy + rd.xy * t, k, foot * 0.5)) {
       float mid = 0.5 * (last + t);
-      float th = insideEmoji(ro.xy + rd.xy * mid, k) ? mid : t;
+      float th = insideEmoji(ro.xy + rd.xy * mid, k, foot * 0.5) ? mid : t;
       vec2 q = ro.xy + rd.xy * th;
-      float e = 0.02;
-      float gx = emojiTexel(q + vec2(e, 0.0), k).a - emojiTexel(q - vec2(e, 0.0), k).a;
-      float gy = emojiTexel(q + vec2(0.0, e), k).a - emojiTexel(q - vec2(0.0, e), k).a;
+      float e = max(0.02, foot * 0.5);
+      float gx = emojiTexelFiltered(q + vec2(e, 0.0), k, foot * 0.5).a - emojiTexelFiltered(q - vec2(e, 0.0), k, foot * 0.5).a;
+      float gy = emojiTexelFiltered(q + vec2(0.0, e), k, foot * 0.5).a - emojiTexelFiltered(q - vec2(0.0, e), k, foot * 0.5).a;
       vec2 g = vec2(gx, -gy);
       vec2 n2 = (dot(g, g) > 1e-8) ? -normalize(g) : -normalize(rd.xy);
       return vec4(th, n2, 0.0);
@@ -305,19 +324,21 @@ vec4 emojiHit(vec3 ro, vec3 rd, float k, float quality) {
   return miss;
 }
 
-vec4 shadeEmoji(int i, vec3 d, vec3 nl, vec3 q) {
+vec4 shadeEmoji(int i, vec3 d, vec3 nl, vec3 q, float foot) {
   vec4 rx = stRx(i);
   vec4 ry = stRy(i);
   vec4 rz = stRz(i);
   vec3 n = normalize(mat3(rx.xyz, ry.xyz, rz.xyz) * nl);
   if (abs(nl.z) < 0.5) {
-    vec4 e = emojiTexel(q.xy - nl.xy * 0.02, rz.w);
+    float stepIn = max(0.02, foot * 0.5);
+    vec4 e = emojiTexelFiltered(q.xy - nl.xy * stepIn, rz.w, foot);
     vec3 c = rv_srgb_to_linear(e.rgb / max(e.a, 1e-3));
-    return vec4(c * (0.25 + 0.45 * max(dot(n, normalize(KEY)), 0.0)), 1.0);
+    float outerA = smoothstep(0.12, 0.55, emojiTexelFiltered(q.xy, rz.w, foot).a);
+    return vec4(c * (0.25 + 0.45 * max(dot(n, normalize(KEY)), 0.0)), outerA);
   }
-  vec4 e = emojiTexel(q.xy, rz.w);
+  vec4 e = emojiTexelFiltered(q.xy, rz.w, foot);
   vec3 c = rv_srgb_to_linear(e.rgb / max(e.a, 1e-3)) * (0.65 + 0.15 * abs(dot(n, d)));
-  return vec4(c, smoothstep(0.3, 0.7, e.a));
+  return vec4(c, smoothstep(0.18, 0.78, e.a));
 }
 
 vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
@@ -499,7 +520,7 @@ void main() {
     if (kind == BADGE) {
       h = badgeHit(ro, rd, rx.w - BADGE * 10.0);
     } else if (kind == EMOJI) {
-      h = emojiHit(ro, rd, rz.w, quality);
+      h = emojiHit(ro, rd, rz.w, quality, emojiFoot(sc.w, pixel, pos.w));
     } else {
       h = flakeHit(ro, rd);
     }
@@ -519,7 +540,7 @@ void main() {
     vec3 q = vec3(dot(rel, stRx(i).xyz), dot(rel, stRy(i).xyz), dot(rel, stRz(i).xyz)) / max(pos.w, 1e-4);
     float far = smoothstep(55.0, 95.0, best.x);
     if (kind == EMOJI) {
-      vec4 e = shadeEmoji(i, d, best.yzw, q);
+      vec4 e = shadeEmoji(i, d, best.yzw, q, emojiFoot(stScr(i).w, pixel, pos.w));
       float k = e.a * (1.0 - far);
       emojiCol = e.rgb * k;
       rest = bg * (1.0 - k);
@@ -547,5 +568,5 @@ void main() {
     }
   }
 
-  fragColor = rvEncodeHdr(grade(rest, colour, r0, r1, r2, r3) + emojiCol + keepUniforms);
+  fragColor = rvFinishScene(grade(rest, colour, r0, r1, r2, r3) + emojiCol + keepUniforms, uv);
 }

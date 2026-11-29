@@ -82,6 +82,39 @@ pub struct FrameSnapshot {
     pub wants_covers: bool,
 }
 
+impl FrameSnapshot {
+    /// Synthetic snapshot emitted when hiding into the native Cover Wall.
+    pub fn cover_wall() -> Self {
+        Self {
+            scene_name: "Cover Wall".to_string(),
+            time: 0.0,
+            dt: 0.0,
+            song_time: 0.0,
+            seed: 0,
+            song_seed: 0,
+            frame_index: 0,
+            first_frame: false,
+            covers_count: 0,
+            quality: 1.0,
+            accent: [0.0; 3],
+            has_accent: false,
+            music: MusicValues::default(),
+            music_floats: Vec::new(),
+            inputs: Vec::new(),
+            params: Vec::new(),
+            shot: Vec::new(),
+            look: Vec::new(),
+            post: Vec::new(),
+            spectrum: Vec::new(),
+            waveform: Vec::new(),
+            state: Vec::new(),
+            transition: None,
+            is_cover_wall: true,
+            wants_covers: false,
+        }
+    }
+}
+
 /// Pure-CPU visualizer coordinator.
 pub struct Engine {
     scene: Scene,
@@ -150,6 +183,12 @@ impl Engine {
 
     pub fn wants_covers(&self) -> bool {
         self.scene.wants_covers()
+            || self
+                .transitions
+                .running
+                .as_ref()
+                .and_then(|running| running.pending.as_ref())
+                .is_some_and(Scene::wants_covers)
     }
 
     pub fn set_covers(&mut self, has_cover: bool) {
@@ -273,6 +312,7 @@ impl Engine {
 
     /// Advance simulation and transitions for the frame at `time`.
     pub fn step(&mut self, time: f64) -> Result<FrameSnapshot> {
+        let plan = self.advance_transition(time);
         let quality = self.quality;
         let step_data = self.scene.step(
             &FrameInput {
@@ -290,7 +330,6 @@ impl Engine {
             quality,
         );
 
-        let plan = self.advance_transition(time);
         self.handle_scene_events(time);
         self.transitions.prepare(plan);
         let transition = self
