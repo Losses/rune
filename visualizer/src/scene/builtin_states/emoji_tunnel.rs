@@ -403,10 +403,17 @@ impl EmojiTunnelState {
         let id = v2(slot, q as f32 * 17.0);
         let h = hash2(id + V2::splat(0.7));
         let given = self.slot_set[slot_cell(slot)];
-        let badges = prm(ctx, PM_BADGES) * given.0;
-        let cubes = prm(ctx, PM_CUBES);
-        let sparks = prm(ctx, PM_SPARKS);
-        let lights = prm(ctx, PM_LIGHTS);
+        let crowd_scale = if ctx.frame.quality < 0.30 {
+            0.45
+        } else if ctx.frame.quality < 0.60 {
+            0.70
+        } else {
+            1.0
+        };
+        let badges = prm(ctx, PM_BADGES) * given.0 * crowd_scale;
+        let cubes = prm(ctx, PM_CUBES) * crowd_scale;
+        let sparks = prm(ctx, PM_SPARKS) * crowd_scale;
+        let lights = prm(ctx, PM_LIGHTS) * crowd_scale;
         let mut kind = if q == 0 {
             if h < badges { BADGE } else { -1.0 }
         } else if q == 1 {
@@ -471,7 +478,14 @@ impl EmojiTunnelState {
         let hr = hash2(id + V2::splat(3.3)).sqrt();
         let inner = prm(ctx, PM_INNER);
         let outer = prm(ctx, PM_OUTER);
-        let badge_size = prm(ctx, PM_BADGE_SIZE);
+        let obj_scale = if ctx.frame.quality < 0.30 {
+            1.22
+        } else if ctx.frame.quality < 0.60 {
+            1.10
+        } else {
+            1.0
+        };
+        let badge_size = prm(ctx, PM_BADGE_SIZE) * obj_scale;
 
         let (r, mut size) = if kind == BADGE || kind == EMOJI {
             (
@@ -664,11 +678,18 @@ impl EmojiTunnelState {
         let x1 = (hi.0 * TX as f32).floor().clamp(0.0, (TX - 1) as f32) as usize;
         let y0 = (lo.1 * TY as f32).floor().clamp(0.0, (TY - 1) as f32) as usize;
         let y1 = (hi.1 * TY as f32).floor().clamp(0.0, (TY - 1) as f32) as usize;
+        let tile_list_cap = if ctx.frame.quality < 0.30 {
+            8
+        } else if ctx.frame.quality < 0.60 {
+            16
+        } else {
+            LIST
+        };
         for ty in y0..=y1 {
             for tx in x0..=x1 {
                 let k = ty * TX + tx;
                 let n = self.tile_n[k] as usize;
-                if n < LIST {
+                if n < tile_list_cap {
                     self.tile[k * LIST + n] = i as u32;
                     self.tile_n[k] = (n + 1) as u32;
                 }

@@ -601,7 +601,14 @@ impl ToriiSeaState {
         let twist = p_at(ctx.params, P_TWIST);
         let trail_width = p_at(ctx.params, P_TRAIL_WIDTH);
         let zigzag = p_at(ctx.params, P_ZIGZAG);
-        let glitter_amount = p_at(ctx.params, P_GLITTER_AMOUNT);
+        let glitter_scale = if ctx.frame.quality < 0.30 {
+            0.0
+        } else if ctx.frame.quality < 0.60 {
+            0.35
+        } else {
+            1.0
+        };
+        let glitter_amount = p_at(ctx.params, P_GLITTER_AMOUNT) * glitter_scale;
         let glitter_size = p_at(ctx.params, P_GLITTER_SIZE);
         let flake_fall = p_at(ctx.params, P_FLAKE_FALL);
 
@@ -712,9 +719,21 @@ impl ToriiSeaState {
     }
 
     fn see_torii(&mut self, ctx: &UpdateContext, mut g: Gate, slot: f32) {
+        let torii_cap = if ctx.frame.quality < 0.30 {
+            72
+        } else if ctx.frame.quality < 0.60 {
+            160
+        } else {
+            TORII
+        };
         let n = self.torii_n as usize;
-        if g.here < 0.5 || n >= TORII {
+        if g.here < 0.5 || n >= torii_cap {
             return;
+        }
+        if ctx.frame.quality < 0.30 {
+            g.size *= 1.22;
+        } else if ctx.frame.quality < 0.60 {
+            g.size *= 1.10;
         }
         let centre = v3(g.x, g.base + 3.0 * g.size, g.z);
         let r = 5.0 * g.size;
@@ -798,11 +817,18 @@ impl ToriiSeaState {
         let x1 = (hi_x * TX as f32).floor().clamp(0.0, (TX - 1) as f32) as usize;
         let y0 = (lo_y * TY as f32).floor().clamp(0.0, (TY - 1) as f32) as usize;
         let y1 = (hi_y * TY as f32).floor().clamp(0.0, (TY - 1) as f32) as usize;
+        let tile_list_cap = if ctx.frame.quality < 0.30 {
+            16
+        } else if ctx.frame.quality < 0.60 {
+            32
+        } else {
+            LIST
+        };
         for ty in y0..=y1 {
             for tx in x0..=x1 {
                 let k = ty * TX + tx;
                 let m = self.tile_n[k] as usize;
-                if m < LIST {
+                if m < tile_list_cap {
                     self.tile[k * LIST + m] = n as u32;
                     self.tile_n[k] = (m + 1) as u32;
                 }
@@ -817,6 +843,14 @@ impl ToriiSeaState {
         let through = p_at(ctx.params, P_THROUGH);
         let scatter = p_at(ctx.params, P_SCATTER);
         let sp = p_at(ctx.params, P_SPACING);
+        let stray_keep = if ctx.frame.quality < 0.30 {
+            0.25
+        } else if ctx.frame.quality < 0.60 {
+            0.55
+        } else {
+            1.0
+        };
+        let gate_stride = if ctx.frame.quality < 0.30 { 2 } else { 1 };
 
         let low = (-0.3f32).max(through + 1.0 - 4.28 * 0.85);
         let reach =
@@ -834,7 +868,7 @@ impl ToriiSeaState {
             ky: sr * kx + cr * ky,
         };
         let here = (self.cam_pos.2 / sp).floor();
-        for ki in 0..=160 {
+        for ki in (0..=160).step_by(gate_stride) {
             let k = ki as f32;
             for way in [1.0f32, -1.0f32] {
                 if way < 0.0 && k < 0.5 {
@@ -850,9 +884,12 @@ impl ToriiSeaState {
                     let g = gate(i, ctx.params);
                     self.see_torii(ctx, g, i);
                 }
-                if k * sp < 400.0 {
+                if k * sp < 400.0 && stray_keep > 0.0 {
                     for sd in [0.0f32, 1.0f32] {
                         let j = 2.0 * i + sd;
+                        if stray_keep < 1.0 && hash2(v2(j, 91.7)) > stray_keep {
+                            continue;
+                        }
                         let place = stray_place(j, ctx.params);
                         let deep = (-3.64 * place.2).min(-1.8);
                         if place.3 > 0.5
@@ -1221,7 +1258,14 @@ impl ToriiSeaState {
                 0.75,
             )
         } else {
-            let cz = s - p_at(ctx.params, P_CAM_DIST) * 3.0;
+            let cam_dist_scale = if ctx.frame.quality < 0.30 {
+                0.72
+            } else if ctx.frame.quality < 0.60 {
+                0.86
+            } else {
+                1.0
+            };
+            let cz = s - p_at(ctx.params, P_CAM_DIST) * 3.0 * cam_dist_scale;
             (
                 v3(
                     path_x(cz, ctx.params) - p_at(ctx.params, P_SIDE_OFFSET) * 1.6,
@@ -1240,8 +1284,18 @@ impl ToriiSeaState {
         self.cam_right = right;
         self.cam_up = self.cam_fwd.cross(right);
 
-        for h in 0..SPIRITS {
+        let spirit_cap = if ctx.frame.quality < 0.30 {
+            2
+        } else if ctx.frame.quality < 0.60 {
+            3
+        } else {
+            SPIRITS
+        };
+        for h in 0..spirit_cap {
             self.build_ribbon(ctx, h);
+        }
+        for h in spirit_cap..SPIRITS {
+            self.spirit[h].3 = 0.0;
         }
         self.list_torii(ctx);
 

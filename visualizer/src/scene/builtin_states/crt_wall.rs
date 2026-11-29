@@ -1,8 +1,13 @@
 //! 1:1 CPU state simulation port of `HEAD:visualizer/scenes/crt-wall/{state.wgsl,update.wgsl,plan.wgsl}`.
 
 use crate::scene::rv::{
-    UpdateContext, V2, V3, V4, fract, mix, rv_linear_to_oklab, rv_oklab_to_linear, rv_unit, v2, v3,
+    UpdateContext, V2, V3, V4, fract, mix, rv_linear_to_oklab, rv_oklab_to_linear, rv_unit,
+    smoothstep, v2, v3,
 };
+
+fn effective_distance(ctx: &UpdateContext) -> f32 {
+    p_at(ctx.params, P_DISTANCE) * mix(0.55, 1.0, smoothstep(0.15, 0.75, ctx.frame.quality))
+}
 
 const MODELS: usize = 7;
 const BY_WIDTH: [usize; 7] = [3, 0, 6, 5, 1, 4, 2];
@@ -544,7 +549,7 @@ impl CrtWallState {
         self.push = 0.0;
         if !found {
             self.aim = place.extend(-0.5);
-            self.reach = p_at(ctx.params, P_DISTANCE) * 0.85;
+            self.reach = effective_distance(ctx) * 0.85;
             self.cam = self.aim - v3(yaw.sin(), 0.0, yaw.cos()) * self.reach;
             return;
         }
@@ -604,7 +609,7 @@ impl CrtWallState {
         self.view = v;
         self.roll = ctx.shot.roll;
         let way = if r2 < 0.5 { -1.0 } else { 1.0 };
-        let dist = p_at(ctx.params, P_DISTANCE);
+        let dist = effective_distance(ctx);
         if v < 0.5 {
             self.cam.2 = -dist;
             self.yaw = 0.015 * way;
@@ -725,7 +730,7 @@ impl CrtWallState {
     pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
         let dt = ctx.dt();
         if ctx.frame.first {
-            let dist = p_at(ctx.params, P_DISTANCE);
+            let dist = effective_distance(ctx);
             let cruise = p_at(ctx.params, P_CRUISE);
             self.cam = v3(0.0, 10.0, -dist);
             self.gain = 4.0;

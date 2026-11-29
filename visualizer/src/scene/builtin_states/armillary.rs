@@ -498,9 +498,15 @@ impl ArmillaryState {
         self.lits += 1.0;
         let n = self.lits as usize;
         if self.layer < 0.5 {
-            self.light_ring(ctx, ring_lit_first(n), strength, 0);
+            let mut r0 = ring_lit_first(n);
+            let mut r1 = ring_lit_second(n);
+            if ctx.frame.quality < 0.60 {
+                r0 %= 3;
+                r1 %= 3;
+            }
+            self.light_ring(ctx, r0, strength, 0);
             if strength > 0.85 {
-                self.light_ring(ctx, ring_lit_second(n), strength * 0.7, 1);
+                self.light_ring(ctx, r1, strength * 0.7, 1);
             }
             return;
         }
@@ -537,7 +543,10 @@ impl ArmillaryState {
     fn kick_light(&mut self, ctx: &UpdateContext, strength: f32) {
         if self.layer < 0.5 {
             self.lits += 1.0;
-            let first = ring_lit_first(self.lits as usize);
+            let mut first = ring_lit_first(self.lits as usize);
+            if ctx.frame.quality < 0.60 {
+                first %= 3;
+            }
             self.light_ring(ctx, first, strength, 0);
             return;
         }
@@ -578,9 +587,17 @@ impl ArmillaryState {
         let out = ((e1 * round_at.cos() + e2 * round_at.sin()) * lift.cos() + axis * lift.sin())
             .normalize();
         let r = mix(4.6, 6.1, hash2(id + V2::splat(0.1)));
+        let shape_scale = if ctx.frame.quality < 0.30 {
+            1.25
+        } else if ctx.frame.quality < 0.60 {
+            1.12
+        } else {
+            1.0
+        };
         let size = mix(0.25, 0.95, hash2(id + V2::splat(0.5)).powf(1.5))
             * made.1
-            * prm(ctx, PM_SHAPE_SIZE);
+            * prm(ctx, PM_SHAPE_SIZE)
+            * shape_scale;
         let pos = CENTRE + out * r;
         self.shape_pos[i] = v4(pos.0, pos.1, pos.2, size * present);
 
@@ -978,6 +995,13 @@ impl ArmillaryState {
 
         self.set_palette(th);
 
+        let shape_cap = if ctx.frame.quality < 0.30 {
+            18
+        } else if ctx.frame.quality < 0.60 {
+            40
+        } else {
+            SHAPES
+        };
         let mut hits = 0usize;
         for i in 0..SHAPES {
             let held_shape =
@@ -988,7 +1012,7 @@ impl ArmillaryState {
                 self.shape_look[i].1 * fade
             };
             self.shape_look[i].1 = lit;
-            if lit < 0.02 {
+            if lit < 0.02 || hits >= shape_cap {
                 continue;
             }
             self.place(ctx, i, th);
