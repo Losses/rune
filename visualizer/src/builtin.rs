@@ -61,7 +61,7 @@ pub fn find(name: &str) -> Option<Builtin> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::DEFAULT_PRESET_NAME;
+    use crate::engine::DEFAULT_PRESET_NAME;
     use std::str;
 
     #[test]
@@ -84,13 +84,6 @@ mod tests {
         );
         assert!(find(DEFAULT_PRESET_NAME).is_some());
         assert_eq!(find("Emoji Tunnel").unwrap().name, "Emoji Tunnel");
-        // The images of a scene came along.
-        let (_, files) = SCENES.iter().find(|(dir, _)| *dir == "growth").unwrap();
-        assert!(
-            files
-                .iter()
-                .any(|(path, bytes)| *path == "assets/surface.png" && bytes.len() > 8)
-        );
         // Hidden files stay out.
         assert!(
             SCENES

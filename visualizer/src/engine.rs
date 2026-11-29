@@ -1,0 +1,657 @@
+//! Pure-CPU visualizer engine replacing the WGPU render pipeline: owns the active [`Scene`],
+//! scene switching transitions, camera cut dressing, and per-frame snapshot generation for
+//! Flutter's `FragmentProgram` shader graph renderer.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+
+use crate::bind::{self, RuntimeBindings};
+use crate::builtin;
+use crate::chart::ChartState;
+use crate::inspect::{InspectInput, LabEvent, LabLens, LabOverrides, LabPace, LabTransition};
+use crate::lab::LabScene;
+use crate::moments::Chances;
+use crate::rhythm::Rhythm;
+use crate::scene::{
+    Decider, DeciderSettings, DirectorView, Effects, FrameInput, LensView, LooksView, MusicValues,
+    Scene, SongChart, Source, argb_to_linear,
+};
+use crate::switching;
+use crate::transition::{
+    CutInStyle, Durations, FadePhase, Forced, Overlay, OverlayRun, Plan, Punch, Running,
+    Transition, TransitionUniforms, Transitions, cutin_frame, dissolve_progress, flood_color,
+    seed_of,
+};
+
+/// The scene shown on startup when no previous built-in scene was remembered.
+pub const DEFAULT_PRESET_NAME: &str = "Armillary";
+
+/// How visualizer frames reach the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    #[default]
+    FlutterShader,
+}
+
+/// Probe display/GPU name for diagnostics.
+pub fn probe_gpu() -> Result<String> {
+    Ok("Flutter Shader".to_string())
+}
+
+/// A deferred built-in scene build executed before switching.
+pub struct SceneBuild {
+    source: Source,
+    sample_rate: u32,
+}
+
+impl SceneBuild {
+    pub fn run(self) -> Result<Scene> {
+        Scene::load_from(self.source, self.sample_rate)
+    }
+}
+
+/// Per-frame snapshot sent to Flutter to drive the unified shader graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameSnapshot {
+    pub scene_name: String,
+    pub time: f32,
+    pub dt: f32,
+    pub song_time: f32,
+    pub seed: u32,
+    pub song_seed: u32,
+    pub frame_index: u32,
+    pub first_frame: bool,
+    pub covers_count: u32,
+    pub quality: f32,
+    pub accent: [f32; 3],
+    pub has_accent: bool,
+    pub music: MusicValues,
+    pub music_floats: Vec<f32>,
+    pub inputs: Vec<f32>,
+    pub params: Vec<f32>,
+    pub shot: Vec<f32>,
+    pub look: Vec<f32>,
+    pub post: Vec<f32>,
+    pub spectrum: Vec<f32>,
+    pub waveform: Vec<f32>,
+    pub state: Vec<f32>,
+    pub transition: Option<TransitionUniforms>,
+    pub is_cover_wall: bool,
+    pub wants_covers: bool,
+}
+
+/// Pure-CPU visualizer coordinator.
+pub struct Engine {
+    scene: Scene,
+    rhythm: Rhythm,
+    chart: Option<ChartState>,
+    song_chart: Option<SongChart>,
+    song_seed: Option<u32>,
+    song: (f64, bool),
+    accent: Option<[f32; 3]>,
+    chances: Chances,
+    runtime: Arc<RuntimeBindings>,
+    runtime_version: u64,
+    sample_rate: u32,
+    target_fps: u32,
+    resolution: [f32; 2],
+    quality: f32,
+    covers_count: u32,
+    lab: LabOverrides,
+    transitions: Transitions,
+    cover_wall: bool,
+}
+
+impl Engine {
+    /// Construct the engine with the default built-in scene.
+    pub fn new(sample_rate: u32) -> Result<Self> {
+        let builtin = builtin::find(DEFAULT_PRESET_NAME)
+            .with_context(|| format!("Missing built-in scene {DEFAULT_PRESET_NAME}"))?;
+        let scene = Scene::load_from(builtin.source, sample_rate)?;
+        Ok(Self {
+            scene,
+            rhythm: Rhythm::default(),
+            chart: None,
+            song_chart: None,
+            song_seed: None,
+            song: (0.0, false),
+            accent: None,
+            chances: Chances::default(),
+            runtime: Arc::new(RuntimeBindings::default()),
+            runtime_version: 0,
+            sample_rate,
+            target_fps: 60,
+            resolution: [1280.0, 720.0],
+            quality: 1.0,
+            covers_count: 0,
+            lab: LabOverrides::default(),
+            transitions: Transitions::new(),
+            cover_wall: false,
+        })
+    }
+
+    pub fn transport(&self) -> Transport {
+        Transport::FlutterShader
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        "Flutter Shader"
+    }
+
+    pub fn set_target_fps(&mut self, fps: u32) {
+        self.target_fps = fps.max(1);
+    }
+
+    pub fn preset_name(&self) -> &str {
+        &self.scene.name
+    }
+
+    pub fn wants_covers(&self) -> bool {
+        self.scene.wants_covers()
+    }
+
+    pub fn set_covers(&mut self, has_cover: bool) {
+        self.transitions.set_cover(has_cover);
+    }
+
+    pub fn set_playing_cover(&mut self, has_cover: bool) {
+        self.transitions.set_cover(has_cover);
+    }
+
+    pub fn switching(&self) -> bool {
+        self.transitions.running.is_some()
+    }
+
+    pub fn set_cover_wall(&mut self, cover_wall: bool) {
+        self.cover_wall = cover_wall;
+    }
+
+    pub fn set_viewport(&mut self, width: u32, height: u32, quality: f32) {
+        self.resolution = [width.max(1) as f32, height.max(1) as f32];
+        self.quality = quality.clamp(0.0, 1.0);
+    }
+
+    pub fn set_cover_count(&mut self, count: u32) {
+        self.covers_count = count;
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+        self.scene.set_sample_rate(sample_rate);
+    }
+
+    pub fn push_pcm(&mut self, interleaved: &[f32], channels: usize) {
+        self.scene.push_pcm(interleaved, channels);
+    }
+
+    pub fn set_feed_spectrum(&mut self, values: &[f32]) {
+        self.scene.set_feed_spectrum(values);
+    }
+
+    pub fn clear_feed_spectrum(&mut self) {
+        self.scene.clear_feed_spectrum();
+    }
+
+    pub fn set_rhythm(&mut self, rhythm: &Rhythm) {
+        self.rhythm = *rhythm;
+    }
+
+    pub fn set_chart(&mut self, chart: Option<&ChartState>) {
+        self.chart = chart.cloned();
+    }
+
+    pub fn set_song_chart(&mut self, song_chart: Option<SongChart>) {
+        self.song_chart = song_chart;
+    }
+
+    pub fn set_song_seed(&mut self, seed: Option<u32>) {
+        self.song_seed = seed;
+    }
+
+    pub fn set_song(&mut self, time: f64, playing: bool) {
+        self.song = (time, playing);
+    }
+
+    pub fn set_accent(&mut self, argb: u32) {
+        self.accent = (argb != 0).then(|| argb_to_linear(argb));
+    }
+
+    pub fn set_effect_chances(&mut self, chances: Chances) {
+        self.chances = chances;
+        self.scene.set_effect_chances(chances);
+    }
+
+    pub fn record_events(&mut self, on: bool) {
+        self.scene.record_events(on);
+    }
+
+    pub fn scene_build_builtin(&self, name: &str) -> Result<SceneBuild> {
+        let builtin =
+            builtin::find(name).with_context(|| format!("Built-in scene {name:?} not found"))?;
+        Ok(SceneBuild {
+            source: builtin.source,
+            sample_rate: self.sample_rate,
+        })
+    }
+
+    /// Switch to `next` using `transition` and `durations`.
+    pub fn switch_to(
+        &mut self,
+        mut next: Scene,
+        transition: Transition,
+        durations: Durations,
+    ) -> Result<()> {
+        next.take_music_from(&mut self.scene);
+        next.set_runtime(&self.runtime);
+        next.set_effect_chances(self.chances);
+        next.set_bursts(self.lab.bursts);
+        next.set_lens_forced(self.lab.lens);
+        self.cover_wall = false;
+        if durations.is_instant(transition) {
+            self.transitions.end();
+            self.scene = next;
+            return Ok(());
+        }
+        self.transitions.running = Some(Running {
+            kind: transition,
+            durations,
+            start: None,
+            pending: Some(next),
+        });
+        Ok(())
+    }
+
+    fn install_pending(&mut self) {
+        if let Some(running) = &mut self.transitions.running
+            && let Some(next) = running.pending.take()
+        {
+            self.scene = next;
+        }
+    }
+
+    /// Advance simulation and transitions for the frame at `time`.
+    pub fn step(&mut self, time: f64) -> Result<FrameSnapshot> {
+        let quality = self.quality;
+        let step_data = self.scene.step(
+            &FrameInput {
+                time,
+                rhythm: &self.rhythm,
+                chart: self.chart.as_ref(),
+                song: self.song,
+                song_chart: self.song_chart.as_ref(),
+                song_seed: self.song_seed,
+                accent: self.accent,
+                resolution: self.resolution,
+                covers_count: self.covers_count,
+                wall: Instant::now(),
+            },
+            quality,
+        );
+
+        let plan = self.advance_transition(time);
+        self.handle_scene_events(time);
+        self.transitions.prepare(plan);
+        let transition = self
+            .transitions
+            .uniforms((plan, flood_color(self.accent)), self.accent);
+        self.transitions.keep(plan);
+
+        Ok(FrameSnapshot {
+            scene_name: step_data.scene_name,
+            time: step_data.time,
+            dt: step_data.dt,
+            song_time: step_data.song_time,
+            seed: step_data.seed,
+            song_seed: step_data.song_seed,
+            frame_index: step_data.frame_index,
+            first_frame: step_data.first_frame,
+            covers_count: step_data.covers_count,
+            quality: step_data.quality,
+            accent: step_data.accent,
+            has_accent: step_data.has_accent,
+            music: step_data.music,
+            music_floats: step_data.music_floats,
+            inputs: step_data.inputs,
+            params: step_data.params,
+            shot: step_data.shot,
+            look: step_data.look,
+            post: step_data.post,
+            spectrum: step_data.spectrum64,
+            waveform: step_data.waveform64,
+            state: step_data.state,
+            transition,
+            is_cover_wall: self.cover_wall,
+            wants_covers: step_data.wants_covers,
+        })
+    }
+
+    fn advance_transition(&mut self, time: f64) -> Plan {
+        if let Some(running) = &mut self.transitions.running {
+            let start = *running.start.get_or_insert(time);
+            let seconds = time - start;
+            let kind = running.kind;
+            let durations = running.durations;
+            match kind {
+                Transition::Cut => {
+                    self.install_pending();
+                    self.transitions.end();
+                    return Plan::None;
+                }
+                Transition::Fade | Transition::Flash => {
+                    let (plan, phase) =
+                        Plan::out_and_in(kind, seconds, durations.out, durations.into, false);
+                    match phase {
+                        FadePhase::In(_) => self.install_pending(),
+                        FadePhase::Done => {
+                            self.install_pending();
+                            self.transitions.end();
+                            return Plan::None;
+                        }
+                        FadePhase::Out(_) => {}
+                    }
+                    return plan;
+                }
+                Transition::CutIn(style) => {
+                    match cutin_frame(seconds, durations.out, durations.into, style) {
+                        Some(frame) => {
+                            if frame.tearing() {
+                                self.install_pending();
+                            }
+                            return Plan::CutIn(frame);
+                        }
+                        None => {
+                            self.install_pending();
+                            self.transitions.end();
+                            return Plan::None;
+                        }
+                    }
+                }
+                Transition::Dissolve | Transition::Glitch | Transition::Mosaic => {
+                    if !self.transitions.captured() {
+                        return Plan::Capture;
+                    }
+                    self.install_pending();
+                    let progress = dissolve_progress(seconds, durations.into);
+                    if progress >= 1.0 {
+                        self.transitions.end();
+                        return Plan::None;
+                    }
+                    return Plan::over_held(kind, progress, seed_of(start));
+                }
+            }
+        }
+
+        let mut plan = if let Some(dressed) = self.transitions.dressed {
+            let dressed_plan = dressed.plan(time - dressed.start);
+            if dressed_plan == Plan::None {
+                self.transitions.dressed = None;
+                self.transitions.forget_kept();
+                Plan::None
+            } else {
+                dressed_plan
+            }
+        } else if let Some(punch) = self.transitions.punch {
+            let punch_plan = punch.plan(time - punch.start);
+            if punch_plan == Plan::None {
+                self.transitions.punch = None;
+                Plan::None
+            } else {
+                punch_plan
+            }
+        } else if let Some(overlay) = &mut self.transitions.overlay {
+            overlay.tick(time, self.scene.music());
+            let overlay_plan = overlay.plan();
+            if overlay_plan == Plan::None {
+                self.transitions.overlay = None;
+                Plan::None
+            } else {
+                overlay_plan
+            }
+        } else {
+            Plan::None
+        };
+
+        let should_keep = self.transitions.forced != Forced::None
+            || !self.scene.cut_transitions().is_empty()
+            || self
+                .transitions
+                .lab_cuts
+                .is_some_and(|t| t != Transition::Cut);
+        if should_keep {
+            if plan == Plan::None {
+                plan = Plan::Keep;
+            } else if plan.is_live() {
+                plan = plan.keeping();
+            }
+        }
+        plan
+    }
+
+    fn handle_scene_events(&mut self, time: f64) {
+        if let Some(overlay) = self.scene.overlay_this_frame() {
+            let run = OverlayRun::with(
+                self.scene.course_binds(),
+                overlay,
+                time,
+                &self.scene.phrase(),
+                self.scene.music(),
+            );
+            self.transitions.start_overlay(run);
+        }
+
+        let Some(cut) = self.scene.cut_this_frame() else {
+            return;
+        };
+
+        if let Forced::Armed(kind) = self.transitions.forced {
+            self.transitions.forced = Forced::None;
+            if kind != Transition::Cut
+                && !matches!(kind, Transition::CutIn(_))
+                && self.transitions.has_kept()
+            {
+                let durations = switching::dressed_durations(kind, self.scene.music());
+                self.transitions.dressed = Some(crate::transition::Dressed {
+                    kind,
+                    durations,
+                    start: time,
+                });
+                return;
+            }
+        }
+
+        let music = self.scene.music();
+        let chosen = cut
+            .dress
+            .filter(|kind| !matches!(kind, Transition::Cut | Transition::CutIn(_)))
+            .map(|kind| (kind, switching::dressed_durations(kind, music)));
+        if let Some((kind, durations)) =
+            switching::cut_dressing(self.transitions.lab_cuts, chosen, music)
+            && !matches!(kind, Transition::Cut | Transition::CutIn(_))
+            && self.transitions.has_kept()
+        {
+            self.transitions.dressed = Some(crate::transition::Dressed {
+                kind,
+                durations,
+                start: time,
+            });
+            return;
+        }
+
+        if cut.fill > 0 {
+            self.transitions.punch = Some(Punch {
+                start: time,
+                fill: cut.fill,
+            });
+        }
+    }
+
+    pub fn take_events(&mut self) -> Vec<LabEvent> {
+        self.scene.take_events()
+    }
+
+    pub fn lab_key(&self) -> (u64, u64, u64) {
+        (self.scene.id(), self.runtime_version, self.scene.edits())
+    }
+
+    pub fn lab_scene(&self) -> LabScene {
+        self.scene.lab_scene()
+    }
+
+    pub fn song_time(&self) -> f64 {
+        self.song.0
+    }
+
+    pub fn music(&self) -> &MusicValues {
+        self.scene.music()
+    }
+
+    pub fn bound_cut(&self) -> bool {
+        self.scene.bound_cut()
+    }
+
+    pub fn plan_parts(&self) -> (u64, u64, DeciderSettings) {
+        (
+            self.scene.id(),
+            self.runtime_version,
+            self.scene.decider_settings(),
+        )
+    }
+
+    pub fn plan_decider(&self) -> Decider {
+        self.scene.plan_decider()
+    }
+
+    pub fn cut_now(&mut self) {
+        self.scene.cut_now();
+    }
+
+    /// Ask the director to cut now and dress that cut with `transition`.
+    pub fn cut_dressed(&mut self, transition: Transition) {
+        let kind = match transition {
+            Transition::CutIn(_) => Transition::CutIn(CutInStyle::default()),
+            other => other,
+        };
+        if kind != Transition::Cut {
+            self.transitions.forced = Forced::Armed(kind);
+        }
+        self.scene.cut_now();
+    }
+
+    pub fn start_flare(&mut self) {
+        self.scene.start_flare();
+    }
+
+    pub fn start_leak(&mut self) {
+        self.scene.start_leak();
+    }
+
+    pub fn start_overlay(&mut self, overlay: Overlay) {
+        self.scene.start_overlay(overlay);
+    }
+
+    pub fn start_burst(&mut self) {
+        self.scene.start_burst();
+    }
+
+    pub fn hold_shot(&mut self, index: Option<u32>) -> bool {
+        self.scene.hold_shot(index)
+    }
+
+    pub fn hold_look(&mut self, index: Option<u32>) -> bool {
+        self.scene.hold_look(index)
+    }
+
+    pub fn cycle_pace(&mut self) {
+        self.scene.cycle_pace();
+    }
+
+    pub fn set_pace(&mut self, pace: Option<LabPace>) {
+        self.scene.set_pace(pace.map(Into::into));
+    }
+
+    pub fn set_lab_switch(&mut self, transition: Option<LabTransition>) {
+        self.lab.switch = transition;
+    }
+
+    pub fn set_lab_cuts(&mut self, transition: Option<LabTransition>) {
+        self.lab.cuts = transition;
+        self.transitions.lab_cuts = transition.map(Into::into);
+    }
+
+    pub fn set_lab_bursts(&mut self, bursts: Option<bool>) {
+        self.lab.bursts = bursts;
+        self.scene.set_bursts(bursts);
+    }
+
+    pub fn set_lab_lens(&mut self, lens: LabLens) {
+        self.lab.lens = lens;
+        self.scene.set_lens_forced(lens);
+    }
+
+    pub fn set_lab_level(&mut self, level: Option<bind::Level>) {
+        self.lab.level = level;
+    }
+
+    pub fn set_runtime(&mut self, runtime: Arc<RuntimeBindings>) {
+        self.runtime_version += 1;
+        self.scene.set_runtime(&runtime);
+        self.runtime = runtime;
+    }
+
+    pub fn set_scene_bindings(&mut self, text: &str) -> Result<()> {
+        self.scene.set_bindings(text).map(|_| ())
+    }
+
+    pub fn lab(&self) -> LabOverrides {
+        self.lab
+    }
+
+    pub fn director_view(&self) -> Option<DirectorView> {
+        self.scene.director_view()
+    }
+
+    pub fn looks_view(&self) -> Option<LooksView> {
+        self.scene.looks_view()
+    }
+
+    pub fn effects(&self) -> &Effects {
+        self.scene.effects()
+    }
+
+    pub fn lens_view(&self) -> LensView {
+        self.scene.lens_view()
+    }
+
+    pub fn overlay_running(&self) -> Option<Overlay> {
+        self.transitions.overlay.map(|run| run.kind)
+    }
+
+    pub fn bindings(&self) -> Vec<bind::Report> {
+        self.scene.bindings()
+    }
+
+    pub fn inputs(&self) -> Vec<InspectInput> {
+        self.scene.inputs()
+    }
+
+    pub fn runtime(&self) -> &RuntimeBindings {
+        &self.runtime
+    }
+
+    pub fn transition_progress(&self, time: f64) -> Option<(Transition, f32)> {
+        let running = self.transitions.running.as_ref()?;
+        let start = running.start?;
+        let seconds = (time - start).max(0.0);
+        let Durations { out, into } = running.durations;
+        let whole =
+            if running.kind.goes_out_and_in() || matches!(running.kind, Transition::CutIn(_)) {
+                out + into
+            } else {
+                into
+            };
+        let progress = (seconds / whole.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
+        Some((running.kind, progress))
+    }
+}

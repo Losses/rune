@@ -200,7 +200,7 @@ mod ios {
     }
 
     /// A value only used on the main thread, which may be moved anywhere: it is dropped on the
-    /// main thread as well. The same as flutter-texture's.
+    /// main thread as well.
     struct MainThreadOnly<T: 'static>(Option<T>);
 
     // SAFETY: the value is only reached with a `MainThreadMarker`, and dropped on the main thread.
@@ -240,10 +240,10 @@ mod ios {
     /// What the main thread keeps for the lock screen.
     type OnMain = MainThreadOnly<RefCell<MainState>>;
 
-    /// Runs `f` on the main thread, from the main queue. Unlike flutter-texture's `run`, it never
-    /// calls `f` right away, even on the main thread: a call made there and then would overtake
-    /// the ones queued before it, and the writes, and the attaches and detaches, must reach the
-    /// system in the order they were made.
+    /// Runs `f` on the main thread, from the main queue. Never calls `f` right away, even on
+    /// the main thread: a call made there and then would overtake the ones queued before it, and
+    /// the writes, and the attaches and detaches, must reach the system in the order they were
+    /// made.
     fn on_main(f: impl FnOnce(MainThreadMarker) + Send + 'static) {
         DispatchQueue::main().exec_async(move || {
             // SAFETY: the main queue runs its work on the main thread.

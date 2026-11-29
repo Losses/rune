@@ -471,7 +471,7 @@ pub enum LabCommand {
     /// its own again. It changes how often the director cuts, and lasts as long as the scene.
     CyclePace,
     /// The camera director cuts now, dressed with the transition (see
-    /// [`crate::pipeline::Pipeline::cut_dressed`]), whether the scene lists it or not.
+    /// [`crate::engine::Engine::cut_dressed`]), whether the scene lists it or not.
     CutDressed(LabTransition),
     /// Start a lens flare now, as a section start would (even if the scene lists none).
     Flare,

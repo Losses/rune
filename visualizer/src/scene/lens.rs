@@ -44,6 +44,7 @@ pub const FLARE_MIN_QUALITY: f32 = 0.5;
 
 /// The size of [`LensFrame`] in the uniform: twelve f32 (nine, padded to a multiple of 16
 /// bytes).
+#[cfg(test)]
 pub const LENS_SIZE: u64 = 48;
 /// The most the flare's streaks lean from the horizontal, either way (radians, 40 degrees): a
 /// streak always level is dull, and one near upright reads as a fault.
@@ -89,6 +90,7 @@ impl LensFrame {
     }
 
     /// The uniform `struct Lens` of `post.wgsl`.
+    #[cfg(test)]
     pub fn bytes(&self) -> [u8; LENS_SIZE as usize] {
         let mut bytes = [0; LENS_SIZE as usize];
         let values = [
@@ -500,18 +502,6 @@ mod tests {
             self.flare <= 0.0 && self.leak <= 0.0
         }
     }
-    impl Lens {
-        /// Keep a flare at its full swell from now on, as long as this is called before each frame
-        /// (a probe's look at a steady flare).
-        pub fn hold_flare(&mut self) {
-            self.flare_angle = flare_angle(&self.music, self.flares);
-            self.flare = Some(Run {
-                strength: 1.0,
-                course: self.course().at_peak(),
-            });
-        }
-    }
-
     use super::*;
     use std::collections::HashSet;
 

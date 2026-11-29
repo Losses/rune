@@ -33,6 +33,7 @@ pub struct LookState {
 
 impl LookState {
     /// The layout of `struct Look`: four words (16 bytes).
+    #[cfg(test)]
     pub fn bytes(&self) -> [u8; 16] {
         let words = [
             self.prev.to_le_bytes(),

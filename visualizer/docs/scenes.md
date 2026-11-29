@@ -13,11 +13,9 @@ A scene is a folder with a file called `scene.toml` in it. That file is what mak
 
 A path is relative to the scene's folder and goes only downward: no `..`, no leading `/`, no drive. Every file must be UTF-8 text or an image as above.
 
-**Built-in scenes** are the folders of `visualizer/scenes/<kebab-name>/`, such as `visualizer/scenes/torii-sea/`. `build.rs` embeds every file of every such folder into the program, except hidden files and a top-level `tools/` folder (the scripts that made an asset stay in the repository and out of the program). A scene is added to the program by adding a folder with a `scene.toml` there. Built-in scenes are MPL-2.0 like the rest of Rune.
+**Built-in scenes** have their metadata manifests under `visualizer/scenes/<kebab-name>/scene.toml` (`build.rs` embeds them into the binary so Rust can drive audio bindings, directors, looks, and post-processing parameters), while their GPU fragment shaders live in Flutter under `lib/shaders/visualizer/scenes/<snake_name>/` and are wired in `SceneRegistry`. Built-in scenes are MPL-2.0 like the rest of Rune.
 
-**Other scenes** come as scene files: a scene folder packed into one zip archive with the extension `.runescene` (type `ci.not.rune.scene` on Apple platforms, MIME type `application/x-rune-scene`). The archive holds the scene's files with `scene.toml` at its root, or in one folder at its root, which is what zipping the scene folder gives; nothing in it may point outside it, and it may unpack to 512 MiB at most. Opening the file with Rune or dropping it on the window unpacks it into the app's own folder of scenes, under the file's name (`Night Drive.runescene` is the scene "Night Drive"), replacing a scene of that name; the scene list under Settings > Theme deletes it again. `src/package.rs` does the unpacking. An imported scene is loaded from disk.
-
-While a disk scene is on screen, Rune checks for changes to the settings in `scene.toml` and to the text of the declared state, update, common and pass shader files. Replacing an image at the same path does not trigger a reload. After the replacement file is in place, save a shader change to rebuild the scene and load the new image. A change to parameter defaults alone updates the parameters without rebuilding the scene or reloading images.
+> **Note:** External `.runescene` package imports and WGPU shader execution were replaced by Rune's built-in Flutter `FragmentProgram` pipeline (`ShaderGraphRenderer`) paired with `VisualizerTier` (`T0..T3`). Only built-in scenes and the `Cover Wall` preset are active at runtime.
 
 **Names.** A built-in scene is known by its `name` (`"Torii Sea"`) and chosen as `builtin:<name>`. A folder scene is listed under its folder's name, not its `name`; a folder scene with the same name as a built-in one does not replace it: both are listed, the built-in one without a group.
 
@@ -467,7 +465,7 @@ fn shade(px: Pixel) -> vec4f {
 
 The built-in scenes are the fuller examples. `visualizer/scenes/armillary/` is the one to read first: one pass, with shots, bursts, looks and effects, `common` and a state and an update. `torii-sea/` is the same shape with four looks. `growth/` has two buffers, three passes and an asset. `neon-street/` has four buffers, one of them persistent, and five passes. `crt-wall/` also reads the covers (`covers = true`), and `emoji-tunnel/` has two assets.
 
-To see a scene while writing it, `cargo run -p visualizer --example snapshot -- <dir> [scene folder]` renders it to images (see `README.md`). To try it in Rune, zip its folder into a `.runescene` file and import that; the cover wall's context menu shows it, and it stays on screen until another scene is chosen.
+To verify built-in scene evaluation and state snapshots in Rust, run `cargo test -p visualizer` (or `cargo run -p visualizer --example engine_check` if available). Shader rendering runs directly inside Flutter via `ShaderGraphRenderer` and `lib/shaders/visualizer/`.
 
 ## Versioning
 

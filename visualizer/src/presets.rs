@@ -1,16 +1,13 @@
 //! The scenes the visualizer can show, in the user's order, with a history of what was loaded.
 
 use std::collections::VecDeque;
+use std::error;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::ptr;
 
-use crate::scene::{SceneInputs, Source};
+use crate::scene::SceneInputs;
 use anyhow::{Context, Result, bail};
 use rand::{Rng, RngExt};
-use std::error;
-use std::fs;
-use std::mem;
-use std::ptr;
 
 /// Inputs the current source can provide.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,19 +35,16 @@ impl fmt::Display for PresetLoadError {
 
 impl error::Error for PresetLoadError {}
 
-/// Where a scene is: a folder, or the program (a built-in scene, by name). The app's cover wall
-/// takes part in the choice like a scene, but the app draws it: the visualizer draws nothing while
-/// it is on.
+/// Where a scene is: a built-in scene by name, or the app's cover wall. The app draws the cover
+/// wall itself: the visualizer draws nothing while it is on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Location {
-    Folder(PathBuf),
     Builtin(String),
     CoverWall,
 }
 
 impl Location {
-    /// What the path of a built-in scene starts with where a folder's path is expected (the
-    /// app's messages). A folder's path is absolute, so the two cannot be mixed up.
+    /// Prefix for built-in scenes in app messages.
     const BUILTIN_PREFIX: &'static str = "builtin:";
     /// The path of the cover wall in the app's messages.
     const COVER_WALL: &'static str = "app:cover-wall";
@@ -62,7 +56,7 @@ impl Location {
         }
         match text.strip_prefix(Self::BUILTIN_PREFIX) {
             Some(name) => Self::Builtin(name.to_string()),
-            None => Self::Folder(PathBuf::from(text)),
+            None => Self::Builtin(text.to_string()),
         }
     }
 }
@@ -70,7 +64,6 @@ impl Location {
 impl fmt::Display for Location {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Folder(path) => path.display().fmt(f),
             Self::Builtin(name) => write!(f, "{}{name}", Self::BUILTIN_PREFIX),
             Self::CoverWall => f.write_str(Self::COVER_WALL),
         }
@@ -81,20 +74,11 @@ impl fmt::Display for Location {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Preset {
     pub location: Location,
-    /// The folder's name, dots and all; a built-in scene's `name`.
+    /// A built-in scene's `name`.
     pub name: String,
 }
 
 impl Preset {
-    pub fn from_path(path: &Path) -> Self {
-        let full = path.to_string_lossy();
-        let file = full.rsplit(['/', '\\']).next().unwrap_or(&full);
-        Self {
-            name: if file.is_empty() { "scene" } else { file }.to_string(),
-            location: Location::Folder(path.to_path_buf()),
-        }
-    }
-
     pub fn builtin(name: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -116,7 +100,6 @@ const HISTORY_LEN: usize = 64;
 struct Entry {
     preset: Preset,
     inputs: SceneInputs,
-    /// The folder the scene is in, relative to the folder it was found under.
     group: String,
 }
 
@@ -130,62 +113,11 @@ pub struct PresetInfo {
     pub inputs: SceneInputs,
 }
 
-/// The folder of `path` relative to `root`, with `/` between the folders; the name of `root`
-/// itself for what lies directly in it.
-fn group_of(root: &Path, path: &Path) -> String {
-    let relative = path
-        .parent()
-        .and_then(|parent| parent.strip_prefix(root).ok())
-        .unwrap_or(Path::new(""));
-    let parts: Vec<_> = relative
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect();
-    if parts.is_empty() {
-        root.file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-    } else {
-        parts.join("/")
-    }
-}
-
-/// Add the scenes of `dir` and its subfolders to `entries`; nothing of `dir` on an error. A scene
-/// is a folder with a `scene.toml`; what is inside it belongs to it and is not scanned.
-fn collect(dir: &Path, entries: &mut Vec<Entry>) -> Result<()> {
-    let mut found = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        let read = fs::read_dir(&current)
-            .with_context(|| format!("Failed to read {}", current.display()))?;
-        for entry in read {
-            let entry = entry?;
-            let path = entry.path();
-            if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy().starts_with('.')
-            {
-                continue;
-            }
-            if crate::scene::is_scene(&path) {
-                found.push(Entry {
-                    group: group_of(dir, &path),
-                    inputs: Source::Dir(path.clone())
-                        .required_inputs()
-                        .unwrap_or_default(),
-                    preset: Preset::from_path(&path),
-                });
-            } else {
-                pending.push(path);
-            }
-        }
-    }
-    entries.extend(found);
-    Ok(())
-}
-
-/// The scenes the visualizer can show (the built-in ones, those of the scene folders and the
-/// app's cover wall if it has one), with the history of what was loaded. Scenes the user turned
-/// off are listed but not picked. A switch takes the next scene in the user's order; "previous"
-/// walks back through the last [`HISTORY_LEN`] scenes, as in MilkDrop 2 (Nullsoft, BSD-3), and
-/// "random" picks any scene that is on.
+/// The scenes the visualizer can show (the built-in ones and the app's cover wall if it has one),
+/// with the history of what was loaded. Scenes the user turned off are listed but not picked. A
+/// switch takes the next scene in the user's order; "previous" walks back through the last
+/// [`HISTORY_LEN`] scenes, as in MilkDrop 2 (Nullsoft, BSD-3), and "random" picks any scene that
+/// is on.
 #[derive(Default)]
 pub struct PresetList {
     /// The names of the built-in scenes.
@@ -206,30 +138,14 @@ pub struct PresetList {
 }
 
 impl PresetList {
-    /// A list with these built-in scenes, which are all it holds until folders are scanned.
+    /// A list with these built-in scenes.
     pub fn with_builtins(names: Vec<(String, SceneInputs)>) -> Self {
         let mut list = Self {
             builtins: names,
             ..Self::default()
         };
-        list.replace(Vec::new());
+        list.rebuild();
         list
-    }
-
-    /// Scan every folder of `dirs` and its subfolders and replace the list with the scenes of
-    /// all of them, once per folder, next to the built-in scenes; a scene folder with the name of a
-    /// built-in scene is a scene of its own and does not replace it. Hidden folders and symlinked
-    /// folders (possible cycles) are skipped. A folder that cannot be read is skipped; its error is
-    /// in the second part of the result. Returns the number of scenes in the list.
-    pub fn scan_all(&mut self, dirs: &[PathBuf]) -> (usize, Vec<anyhow::Error>) {
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
-        for dir in dirs {
-            if let Err(e) = collect(dir, &mut entries) {
-                errors.push(e);
-            }
-        }
-        (self.replace(entries), errors)
     }
 
     /// Make the app's cover wall one of the scenes, or none of them. The history is emptied when
@@ -239,11 +155,7 @@ impl PresetList {
             return;
         }
         self.cover_wall = cover_wall;
-        let folders = mem::take(&mut self.entries)
-            .into_iter()
-            .filter(|e| matches!(e.preset.location, Location::Folder(_)))
-            .collect();
-        self.replace(folders);
+        self.rebuild();
     }
 
     /// Leave the scenes at `locations` out of picks, replacing the earlier ones; those not in the
@@ -269,6 +181,7 @@ impl PresetList {
         changed
     }
 
+    #[cfg(test)]
     pub fn source_inputs(&self) -> VisualizerInputs {
         self.inputs
     }
@@ -377,7 +290,8 @@ impl PresetList {
         self.remember(preset).ok()
     }
 
-    fn replace(&mut self, mut entries: Vec<Entry>) -> usize {
+    fn rebuild(&mut self) -> usize {
+        let mut entries = Vec::new();
         for (name, inputs) in &self.builtins {
             entries.push(Entry {
                 preset: Preset::builtin(name),
@@ -524,23 +438,7 @@ impl PresetList {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-    use std::fs;
-    use std::process as std_process;
-    use std::slice;
-    impl PresetList {
-        /// The number of scenes that come from folders.
-        pub fn folder_len(&self) -> usize {
-            self.entries
-                .iter()
-                .filter(|e| matches!(e.preset.location, Location::Folder(_)))
-                .count()
-        }
-    }
-
     use rand::{SeedableRng, rngs::StdRng};
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
 
     use super::*;
 
@@ -548,26 +446,22 @@ mod tests {
         StdRng::seed_from_u64(7)
     }
 
-    /// A list of folder scenes `names`.
+    /// A list of built-in scenes `names`.
     fn listed(names: &[&str]) -> PresetList {
-        let entries = names
-            .iter()
-            .map(|name| Entry {
-                preset: Preset::from_path(Path::new(name)),
-                inputs: SceneInputs::SpectrumAndChart,
-                group: String::new(),
-            })
-            .collect();
-        let mut list = PresetList::default();
+        let mut list = PresetList::with_builtins(
+            names
+                .iter()
+                .map(|name| (name.to_string(), SceneInputs::SpectrumAndChart))
+                .collect(),
+        );
         list.set_inputs(VisualizerInputs::Full);
-        list.replace(entries);
         list
     }
 
     #[test]
     fn in_order_a_switch_takes_the_next_scene_that_is_on_and_wraps_around() {
         let mut list = listed(&["a", "b", "c", "d"]);
-        let at = |name: &str| Preset::from_path(Path::new(name)).location;
+        let at = |name: &str| Preset::builtin(name).location;
         list.set_order(vec![at("c"), at("a"), at("d"), at("b")]);
         list.set_disabled(vec![at("d")]);
         let mut current = at("c");
@@ -584,7 +478,7 @@ mod tests {
     #[test]
     fn in_order_a_new_start_resumes_the_scene_shown_last() {
         let mut list = listed(&["a", "b", "c"]);
-        let at = |name: &str| Preset::from_path(Path::new(name)).location;
+        let at = |name: &str| Preset::builtin(name).location;
         list.set_order(vec![at("b"), at("c"), at("a")]);
         // Nothing shown yet: the first in the order.
         assert_eq!(list.resume().unwrap().location, at("b"));
@@ -600,7 +494,7 @@ mod tests {
     #[test]
     fn a_scene_loaded_by_name_or_from_the_last_run_is_resumed() {
         let mut list = listed(&["a", "b", "c"]);
-        let at = |name: &str| Preset::from_path(Path::new(name)).location;
+        let at = |name: &str| Preset::builtin(name).location;
         // The last run's scene counts only while nothing was shown in this run.
         list.resume_from(&at("b"));
         assert_eq!(list.resume().unwrap().location, at("b"));
@@ -608,172 +502,58 @@ mod tests {
         assert_eq!(list.resume().unwrap().location, at("b"));
         list.remember_at(&at("c"));
         assert_eq!(list.resume().unwrap().location, at("c"));
-        // A scene that is not listed (gone since) is not remembered.
+        // A scene that is not listed is not remembered.
         list.remember_at(&at("gone"));
         assert_eq!(list.resume().unwrap().location, at("c"));
     }
 
-    /// A scene folder `name` under `root`: an empty `scene.toml` is enough to be found.
-    fn scene(root: &Path, name: &str) {
-        fs::create_dir_all(root.join(name)).unwrap();
-        fs::write(root.join(name).join("scene.toml"), "").unwrap();
-    }
-
     #[test]
-    fn scan_is_recursive_but_skips_hidden_and_symlinked_folders() {
-        let dir = env::temp_dir().join(format!("rune-presets-{}", std_process::id()));
-        for name in [
-            "b",
-            "a",
-            "Fractal/deep",
-            ".git/hidden",
-            "Fractal/deep/inner",
-        ] {
-            scene(&dir, name);
-        }
-        fs::write(dir.join("ignored.milk"), "").unwrap();
-        fs::write(dir.join("Fractal/also.milk"), "").unwrap();
-        let mut list = PresetList::default();
-        list.set_inputs(VisualizerInputs::Full);
-        #[cfg(unix)]
-        {
-            symlink(&dir, dir.join("loop")).unwrap();
-            symlink(dir.join("Fractal"), dir.join("link")).unwrap();
-        }
-        // `inner` is inside a scene: it is not scanned.
-        assert_eq!(list.scan_all(slice::from_ref(&dir)).0, 3);
-        let mut rng = rng();
-        let mut names: Vec<String> = (0..50)
-            .map(|_| list.random(&mut rng).unwrap().name)
-            .collect();
-        names.sort();
-        names.dedup();
-        assert_eq!(names, ["a", "b", "deep"]);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn scan_all_combines_folders_once_per_scene_and_skips_unreadable_ones() {
-        let root = env::temp_dir().join(format!("rune-presets-many-{}", std_process::id()));
-        let (one, two) = (root.join("one"), root.join("one/two"));
-        let other = root.join("other");
-        for name in ["one/a", "one/two/b", "other/c"] {
-            scene(&root, name);
-        }
-        let mut list = PresetList::default();
-        // `two` lies inside `one`: its scene is not counted twice.
-        let dirs = [one.clone(), two, other.clone(), root.join("missing")];
-        let (count, errors) = list.scan_all(&dirs);
-        assert_eq!((count, errors.len()), (3, 1));
-        assert_eq!(list.scan_all(&[]).0, 0);
-        assert_eq!(list.len(), 0);
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn groups_are_relative_to_the_scene_folder() {
-        let root = Path::new("/music/Scenes");
-        assert_eq!(group_of(root, &root.join("a")), "Scenes");
-        assert_eq!(group_of(root, &root.join("Night/Calm/x")), "Night/Calm");
-    }
-
-    #[test]
-    fn infos_are_sorted_by_group_then_name_ignoring_case() {
-        let dir = env::temp_dir().join(format!("rune-presets-infos-{}", std_process::id()));
-        for name in ["b/z", "b/Y", "A/q", "root"] {
-            scene(&dir, name);
-        }
-        let mut list = PresetList::default();
-        list.scan_all(slice::from_ref(&dir));
-        let root = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let got: Vec<(String, String)> = list
-            .infos()
-            .into_iter()
-            .map(|i| (i.group, i.name))
-            .collect();
-        let expected = |g: &str, n: &str| (g.to_string(), n.to_string());
-        let mut want = vec![
-            expected("A", "q"),
-            expected("b", "Y"),
-            expected("b", "z"),
-            expected(&root, "root"),
-        ];
-        want.sort_by_key(|(g, n)| (g.to_lowercase(), n.to_lowercase()));
-        assert_eq!(got, want);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn builtins_are_listed_and_a_folder_scene_of_the_same_name_is_listed_beside_one() {
-        let names = ["Alpha", "Beta"]
+    fn builtins_are_listed_by_name() {
+        let names = ["Beta", "Alpha"]
             .map(|name| (name.to_string(), SceneInputs::SpectrumAndChart))
             .to_vec();
         let mut list = PresetList::with_builtins(names);
         list.set_inputs(VisualizerInputs::Full);
-        // Before any scan the built-in scenes are there.
-        assert_eq!((list.len(), list.folder_len()), (2, 0));
-        let dir = env::temp_dir().join(format!("rune-presets-builtin-{}", std_process::id()));
-        for name in ["Beta", "Gamma"] {
-            scene(&dir, name);
-        }
-        assert_eq!(list.scan_all(slice::from_ref(&dir)).0, 4);
-        assert_eq!(list.folder_len(), 2);
+        assert_eq!(list.len(), 2);
         let infos = list.infos();
-        // The folder's Beta does not replace the built-in one: both are listed.
-        let beta: Vec<_> = infos.iter().filter(|i| i.name == "Beta").collect();
-        assert_eq!(beta.len(), 2);
-        assert!(
-            beta.iter()
-                .any(|i| i.location == Location::Folder(dir.join("Beta")))
-        );
-        assert!(
-            beta.iter()
-                .any(|i| i.location == Location::Builtin("Beta".into()) && i.group.is_empty())
-        );
         assert!(infos.contains(&PresetInfo {
             name: "Alpha".into(),
             location: Location::Builtin("Alpha".into()),
             group: String::new(),
             inputs: SceneInputs::SpectrumAndChart,
         }));
-        // Every scene takes part in random picks and the history.
         let mut rng = rng();
         let mut seen = Vec::new();
-        for _ in 0..100 {
+        for _ in 0..50 {
             let preset = list.random(&mut rng).unwrap();
             if !seen.contains(&preset.location) {
                 seen.push(preset.location);
             }
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 2);
         assert!(seen.contains(&Location::Builtin("Alpha".into())));
         assert!(seen.contains(&Location::Builtin("Beta".into())));
-        assert!(seen.contains(&Location::Folder(dir.join("Beta"))));
-        // Without the folder only the built-in scenes are left.
-        assert_eq!(list.scan_all(&[]).0, 2);
-        assert_eq!(list.folder_len(), 0);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn locations_round_trip_through_their_text() {
-        for location in [
-            Location::Folder(PathBuf::from("/music/Scenes/a b")),
-            Location::Builtin("CRT Wall".into()),
-            Location::CoverWall,
-        ] {
+        for location in [Location::Builtin("CRT Wall".into()), Location::CoverWall] {
             assert_eq!(Location::parse(&location.to_string()), location);
         }
         assert_eq!(
             Location::Builtin("Growth".into()).to_string(),
             "builtin:Growth"
         );
+        assert_eq!(
+            Location::parse("Growth"),
+            Location::Builtin("Growth".into())
+        );
     }
 
     #[test]
     fn random_picks_leave_out_the_scenes_that_are_off_unless_all_are() {
         let mut list = listed(&["a", "b", "c"]);
-        let at = |name: &str| Preset::from_path(Path::new(name)).location;
+        let at = |name: &str| Preset::builtin(name).location;
         list.set_disabled(vec![at("a"), at("c")]);
         let mut rng = rng();
         for _ in 0..50 {
@@ -799,15 +579,13 @@ mod tests {
         list.set_inputs(VisualizerInputs::Full);
         assert_eq!(list.len(), 1);
         list.set_cover_wall(true);
-        assert_eq!((list.len(), list.folder_len()), (2, 0));
+        assert_eq!(list.len(), 2);
         assert!(list.infos().contains(&PresetInfo {
             name: "Cover Wall".into(),
             location: Location::CoverWall,
             group: String::new(),
             inputs: SceneInputs::Spectrum,
         }));
-        // A scan keeps it.
-        assert_eq!(list.scan_all(&[]).0, 2);
         list.set_disabled(vec![Location::Builtin("Alpha".into())]);
         assert_eq!(
             list.random(&mut rng()).unwrap().location,
@@ -819,7 +597,7 @@ mod tests {
 
     #[test]
     fn spectrum_only_selection_skips_chart_scenes_for_next_random_and_previous() {
-        let at = |name: &str| Preset::from_path(Path::new(name)).location;
+        let at = |name: &str| Preset::builtin(name).location;
         let mut list = listed(&["chart-a", "spectrum", "chart-b"]);
         list.entries
             .iter_mut()
@@ -872,7 +650,7 @@ mod tests {
         }
         assert_eq!(list.history.len(), HISTORY_LEN);
         let mut only = listed(&["a"]);
-        let alone = Preset::from_path(Path::new("a")).location;
+        let alone = Preset::builtin("a").location;
         assert_eq!(only.next_other(&alone).unwrap().location, alone);
     }
 
@@ -907,7 +685,6 @@ mod tests {
     #[test]
     fn empty_list_is_an_error() {
         let mut list = PresetList::default();
-        list.scan_all(&[]);
         assert!(list.next_other(&Location::CoverWall).is_err());
         assert!(list.previous().is_err());
         assert!(list.random(&mut rng()).is_err());
