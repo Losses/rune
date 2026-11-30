@@ -573,7 +573,14 @@ vec3 nsStoreys(vec2 id, float k, float u, float y, float hb, vec3 light, float a
   vec3 c = albedo * light;
   float fl = floor(y / STOREY);
   float fy = y / STOREY - fl;
+#ifdef RV_T0
+  // T0 draws the fronts flat, as a relief of 0 does, and uses the mean of
+  // the wall's stains and of the curtains instead of their noise; after the
+  // grade's few steps they read the same, at a fifth of the windows' cost.
+  float relief = 0.0;
+#else
   float relief = rvReadParam(44.0);
+#endif
   vec3 skyCol = rvReadParam(30.0) * vec3(0.75, 0.85, 1.25) * 3.0;
   float ay = aa / STOREY;
   if (y > hb - 0.6) {
@@ -585,7 +592,11 @@ vec3 nsStoreys(vec2 id, float k, float u, float y, float hb, vec3 light, float a
     vec3 glass = mix(vec3(0.01, 0.014, 0.025), vec3(0.55, 0.65, 0.8) * 0.5, office);
     return mix(c * 0.6, glass, mull);
   }
+#ifdef RV_T0
+  c *= 0.97;
+#else
   c *= 1.0 - 0.2 * smoothstep(0.55, 0.85, rv_value_noise(vec2(u * 2.5 + id.x * 13.0, y * 0.12 + id.y)));
+#endif
   c *= 1.0 + 0.25 * relief * rv_band(fy, 0.0, 0.09, ay);
   c += skyCol * albedo * relief * rv_band(fy, 0.075, 0.09, ay);
   c *= 1.0 - 0.45 * relief * rv_band(fy, 0.94, 1.0, ay);
@@ -595,7 +606,11 @@ vec3 nsStoreys(vec2 id, float k, float u, float y, float hb, vec3 light, float a
   float wi = floor(u / 1.5);
   float win = rv_band(fract(u / 1.5), 0.15, 0.85, aa / 1.5) * rv_band(fy, 0.25, 0.8, ay);
   float on = nsH21(vec2(id.x * 5.0 + wi + id.y * 7.0, fl * 3.0));
+#ifdef RV_T0
+  float curtain = 0.775;
+#else
   float curtain = 0.55 + 0.45 * rv_value_noise(vec2(u * 3.0, fl * 7.0 + id.x));
+#endif
   vec3 lamp = ((on > 0.2) ? vec3(0.75, 0.85, 1.0) : vec3(1.0, 0.72, 0.45)) * 0.45 * curtain;
   vec3 glass = (on < 0.3) ? lamp : (vec3(0.006, 0.007, 0.01) + light * 0.1);
   float fu = fract(u / 1.5);
@@ -1641,6 +1656,10 @@ void main() {
 
   vec4 lanterns = nsStrings(o, d, tmax, pix, s2.z);
   col = mix(col, lanterns.rgb + vec3(0.01, 0.008, 0.012), lanterns.a);
+#ifndef RV_T0
+  // T0 leaves out the overhead wires: lines thinner than a pixel at its
+  // size, which cost about a ninth of the frame on the Mali-G52.
   col *= 1.0 - 0.9 * nsWires(o, d, tmax, pix);
+#endif
   fragColor = rvEncodeHdr(col + keepUniforms);
 }
