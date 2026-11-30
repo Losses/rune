@@ -1208,6 +1208,10 @@ float nsWires(vec3 o, vec3 d, float tmax, float pix) {
   vec2 dxy = d.xy;
   float dd = dot(dxy, dxy);
   if (dd < 1e-6) return 0.0;
+  // Every wire hangs at 7.1 or higher. A ray that stays further below them
+  // than a wire's radius plus its widest footprint misses them all.
+  float highest = max(o.y, o.y + d.y * tmax);
+  if (7.1 - highest > 0.015 + tmax * len * pix + 0.01) return 0.0;
   float cover = 0.0;
   for (int ki = 0; ki < 6; ki++) {
     float k = float(ki);
@@ -1234,6 +1238,13 @@ float nsWires(vec3 o, vec3 d, float tmax, float pix) {
 vec4 nsStrings(vec3 o, vec3 d, float tmax, float pix, float stSway) {
   if (d.z < 1e-3) return vec4(0.0);
   float len = length(d);
+  // Every string's wire runs between 4.65 and 6.1 (nsStringY over the
+  // street). A ray that stays further from that band than the widest reach
+  // the loop below tests against meets no string.
+  float widest = 0.6 + 1.4 * tmax * len * pix + 0.01;
+  float lowest = min(o.y, o.y + d.y * tmax);
+  float highest = max(o.y, o.y + d.y * tmax);
+  if (4.65 - highest > widest || lowest - 6.1 > widest) return vec4(0.0);
   float m0 = floor((o.z - 2.1) / (2.0 * UNIT));
   for (int ii = 0; ii < 12; ii++) {
     float m = m0 + float(ii);
