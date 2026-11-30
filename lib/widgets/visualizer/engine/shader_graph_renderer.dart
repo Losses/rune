@@ -37,6 +37,11 @@ bool compositePassNeeded({
 /// Immutable snapshot of textures and uniforms needed to composite the latest
 /// visualizer frame directly onto Flutter's [ui.Canvas] without an extra
 /// `toImageSync` round-trip.
+///
+/// The snapshot owns its images: it holds clones of the frame's handles, so
+/// the renderer retiring a buffer or [CoverAtlas] replacing the playing cover
+/// does not dispose an image it still paints or carries into a transition.
+/// [dispose] releases them when the next snapshot replaces it.
 class _CompositeSnapshot {
   const _CompositeSnapshot({
     required this.sceneOut,
@@ -95,6 +100,13 @@ class _CompositeSnapshot {
   final double leakY;
   final bool bypassToneMap;
   final bool useCompositeShader;
+
+  void dispose() {
+    sceneOut.dispose();
+    bloomTex.dispose();
+    heldImage.dispose();
+    playingCover.dispose();
+  }
 }
 
 /// Executes any declarative [SceneSpec] render graph using Flutter
@@ -191,6 +203,11 @@ class ShaderGraphRenderer {
     );
   }
 
+  void _replaceComposite(_CompositeSnapshot? next) {
+    _composite?.dispose();
+    _composite = next;
+  }
+
   void _retireImage(ui.Image? img) {
     if (img == null) return;
     _retiredImages.add(img);
@@ -278,7 +295,7 @@ class ShaderGraphRenderer {
 
     // An instant scene cut with no active transition invalidates any previous scene snapshot.
     if (_activeSceneId != spec.id && transKind < 0) {
-      _composite = null;
+      _replaceComposite(null);
       _retireImage(_heldImage);
       _heldImage = null;
       _lastTransitionKind = -1;
@@ -612,34 +629,36 @@ class ShaderGraphRenderer {
     _activeBloomImage = nextBloomImage;
     final ui.Image bloomTex = nextBloomImage ?? fallback;
 
-    _composite = _CompositeSnapshot(
-      sceneOut: sceneOut,
-      bloomTex: bloomTex,
-      heldImage: _heldImage ?? sceneOut,
-      playingCover: _coverAtlas.playingCoverImage ?? fallback,
-      sceneWidth: width,
-      sceneHeight: height,
-      exposure: exposure,
-      bloomIntensity: bloomLevels > 0 ? bloomIntensity : 0.0,
-      vignette: vignette,
-      saturation: saturation,
-      contrast: contrast,
-      grain: grain,
-      rcasStrength: profile.rcasStrength,
-      chromatic: profile.enableDoF ? chromatic : 0.0,
-      transKind: transKind,
-      transProgress: frame.transitionProgress,
-      transSeed: (frame.transitionSeed & 0xFFFF).toDouble(),
-      hasCover: _coverAtlas.playingCoverImage != null,
-      transColor: List<double>.from(frame.transitionColor),
-      transCutin: List<double>.from(frame.transitionCutin),
-      transExtra: List<double>.from(frame.transitionExtra),
-      flare: flare,
-      leak: leak,
-      leakX: leakX,
-      leakY: leakY,
-      bypassToneMap: sceneAlreadySdr,
-      useCompositeShader: useCompositeShader,
+    _replaceComposite(
+      _CompositeSnapshot(
+        sceneOut: sceneOut.clone(),
+        bloomTex: bloomTex.clone(),
+        heldImage: (_heldImage ?? sceneOut).clone(),
+        playingCover: (_coverAtlas.playingCoverImage ?? fallback).clone(),
+        sceneWidth: width,
+        sceneHeight: height,
+        exposure: exposure,
+        bloomIntensity: bloomLevels > 0 ? bloomIntensity : 0.0,
+        vignette: vignette,
+        saturation: saturation,
+        contrast: contrast,
+        grain: grain,
+        rcasStrength: profile.rcasStrength,
+        chromatic: profile.enableDoF ? chromatic : 0.0,
+        transKind: transKind,
+        transProgress: frame.transitionProgress,
+        transSeed: (frame.transitionSeed & 0xFFFF).toDouble(),
+        hasCover: _coverAtlas.playingCoverImage != null,
+        transColor: List<double>.from(frame.transitionColor),
+        transCutin: List<double>.from(frame.transitionCutin),
+        transExtra: List<double>.from(frame.transitionExtra),
+        flare: flare,
+        leak: leak,
+        leakX: leakX,
+        leakY: leakY,
+        bypassToneMap: sceneAlreadySdr,
+        useCompositeShader: useCompositeShader,
+      ),
     );
 
     onFrameReady(aspect);
@@ -863,7 +882,7 @@ class ShaderGraphRenderer {
   }
 
   void clearVisualState() {
-    _composite = null;
+    _replaceComposite(null);
     _retireImage(_heldImage);
     _heldImage = null;
     _lastTransitionKind = null;
@@ -889,7 +908,7 @@ class ShaderGraphRenderer {
 
   void dispose() {
     _disposed = true;
-    _composite = null;
+    _replaceComposite(null);
     resetBuffers();
     _retireImage(_heldImage);
     _heldImage = null;
