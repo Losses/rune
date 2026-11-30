@@ -616,6 +616,7 @@ class _RuneState extends State<Rune> {
           locale: appTheme.locale,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
+          localeListResolutionCallback: resolveAppLocale,
           builder: (context, child) {
             final theme = FluentTheme.of(context);
 
