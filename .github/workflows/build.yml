@@ -15,15 +15,21 @@ on:
           - embedded-linux
           - macos
           - steam-rt4
+          - steam-deploy
           - mac-app-store
           - ios-app-store
           - ios-unsigned
           - check-apple-secrets
       upload:
-        description: "Upload App Store build (TestFlight / App Store Connect) instead of validate-only rehearsal"
+        description: "Upload App Store / Steam build instead of validate-only rehearsal"
         required: false
         default: false
         type: boolean
+      release_tag:
+        description: "Existing GitHub Release tag to deploy to Steam (only for target=steam-deploy, e.g. v2.0.0-alpha.17)"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - v*
@@ -768,7 +774,6 @@ jobs:
           name: ${{ steps.artifact.outputs.prefix }}-macOS.dmg
 
       - name: Upload artifact macOS ZIP
-        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           path: temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.zip
@@ -1112,3 +1117,209 @@ jobs:
       - name: Clean up
         if: ${{ always() }}
         run: rm -f "$RUNNER_TEMP"/check_*
+
+  deploy-steam:
+    name: Deploy to Steam
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    needs: [build-windows, build-steam-rt4, build-macos]
+    if: |
+      always() && (
+        (startsWith(github.ref, 'refs/tags/v') &&
+         needs.build-windows.result == 'success' &&
+         needs.build-steam-rt4.result == 'success' &&
+         needs.build-macos.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && (
+          (inputs.target == 'all' &&
+           needs.build-windows.result == 'success' &&
+           needs.build-steam-rt4.result == 'success' &&
+           needs.build-macos.result == 'success') ||
+          inputs.target == 'steam-deploy'
+        ))
+      )
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: benjlevesque/short-sha@v3.0
+        id: short-sha
+        with:
+          length: 7
+
+      - name: Compute Steam deploy metadata
+        id: meta
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_UPLOAD: ${{ inputs.upload }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
+          STEAM_PRERELEASE_BRANCH: ${{ vars.STEAM_PRERELEASE_BRANCH }}
+          STEAM_RELEASE_BRANCH: ${{ vars.STEAM_RELEASE_BRANCH }}
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_CONFIG_VDF: ${{ secrets.STEAM_CONFIG_VDF }}
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_TARGET" = "steam-deploy" ]; then
+            mode="release"
+            if [ -z "$INPUT_RELEASE_TAG" ]; then
+              echo "::error::release_tag input is required when target=steam-deploy"
+              exit 1
+            fi
+            version="$INPUT_RELEASE_TAG"
+            prefix=""
+          else
+            mode="artifacts"
+            safe_ref=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-')
+            suffix=""
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              suffix="-$SHORT_SHA"
+            fi
+            prefix="Rune-$safe_ref$suffix"
+            version="$GITHUB_REF_NAME"
+          fi
+
+          case "$version" in
+            *alpha*|*beta*|*rc*|*dev*)
+              is_prerelease=true
+              ;;
+            *)
+              is_prerelease=false
+              ;;
+          esac
+
+          if [ "$is_prerelease" = "true" ]; then
+            branch="${STEAM_PRERELEASE_BRANCH:-beta}"
+          else
+            # SteamCMD rejects setlive="default"; empty string uploads without setting a branch live
+            # unless vars.STEAM_RELEASE_BRANCH is explicitly configured.
+            branch="${STEAM_RELEASE_BRANCH:-}"
+          fi
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] || { [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_UPLOAD" = "true" ]; }; then
+            should_upload=true
+          else
+            should_upload=false
+          fi
+
+          if [ -n "$STEAM_USERNAME" ] && [ -n "$STEAM_CONFIG_VDF" ]; then
+            has_credentials=true
+          else
+            has_credentials=false
+          fi
+
+          if [ "$should_upload" = "true" ] && [ "$has_credentials" = "false" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::STEAM_USERNAME or STEAM_CONFIG_VDF secret is not configured."
+              exit 1
+            else
+              echo "::notice::STEAM_USERNAME or STEAM_CONFIG_VDF secret is not configured; skipping Steam upload."
+            fi
+          fi
+
+          {
+            echo "mode=$mode"
+            echo "prefix=$prefix"
+            echo "version=$version"
+            echo "branch=$branch"
+            echo "should_upload=$should_upload"
+            echo "has_credentials=$has_credentials"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download Windows artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-windows-x64
+          path: raw-artifacts/windows
+
+      - name: Download SteamRT4 Linux artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-steam-rt4-amd64
+          path: raw-artifacts/linux
+
+      - name: Download macOS artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-macOS.zip
+          path: raw-artifacts/macos
+
+      - name: Stage Steam depots from artifacts
+        if: steps.meta.outputs.mode == 'artifacts'
+        run: |
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging \
+            --windows-dir raw-artifacts/windows \
+            --linux-dir raw-artifacts/linux \
+            --macos-zip "raw-artifacts/macos/${{ steps.meta.outputs.prefix }}-macOS.zip"
+
+      - name: Download release assets and stage Steam depots
+        if: steps.meta.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p raw-releases
+          gh release download "$TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            --dir raw-releases \
+            --pattern "Rune-${TAG}-windows-amd64.zip" \
+            --pattern "Rune-${TAG}-steam-rt4-amd64.zip" \
+            --pattern "Rune-${TAG}-macOS.zip"
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging \
+            --windows-zip "raw-releases/Rune-${TAG}-windows-amd64.zip" \
+            --linux-zip "raw-releases/Rune-${TAG}-steam-rt4-amd64.zip" \
+            --macos-zip "raw-releases/Rune-${TAG}-macOS.zip"
+
+      - name: Deploy to Steam
+        id: steam-deploy
+        if: steps.meta.outputs.should_upload == 'true' && steps.meta.outputs.has_credentials == 'true'
+        uses: game-ci/steam-deploy@v3.3.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          username: ${{ secrets.STEAM_USERNAME }}
+          configVdf: ${{ secrets.STEAM_CONFIG_VDF }}
+          appId: ${{ vars.STEAM_APP_ID || '3462490' }}
+          buildDescription: "Rune ${{ steps.meta.outputs.version }} (${{ steps.short-sha.outputs.sha }})"
+          rootPath: steam-staging
+          depot1Path: windows
+          depot1Id: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
+          depot2Path: linux
+          depot2Id: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
+          depot3Path: macos
+          depot3Id: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
+          releaseBranch: ${{ steps.meta.outputs.branch }}
+
+      - name: Write Steam deployment summary
+        env:
+          APP_ID: ${{ vars.STEAM_APP_ID || '3462490' }}
+          DEPOT_WIN: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
+          DEPOT_LIN: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
+          DEPOT_MAC: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
+          MODE: ${{ steps.meta.outputs.mode }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BRANCH: ${{ steps.meta.outputs.branch }}
+          SHOULD_UPLOAD: ${{ steps.meta.outputs.should_upload }}
+          HAS_CREDENTIALS: ${{ steps.meta.outputs.has_credentials }}
+          BUILD_ID: ${{ steps.steam-deploy.outputs.buildId }}
+        run: |
+          {
+            echo "### Steam Deploy Summary"
+            echo "- Mode: \`$MODE\`"
+            echo "- Version: \`$VERSION\`"
+            echo "- App ID: \`$APP_ID\`"
+            echo "- Depots: Windows=\`$DEPOT_WIN\`, Linux=\`$DEPOT_LIN\`, macOS=\`$DEPOT_MAC\`"
+            echo "- Target branch: \`${BRANCH:-<none (staging only)>}\`"
+            echo "- Upload requested: \`$SHOULD_UPLOAD\`, Credentials present: \`$HAS_CREDENTIALS\`"
+            if [ -n "$BUILD_ID" ]; then
+              echo "- Steam BuildID: \`$BUILD_ID\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
