@@ -426,29 +426,17 @@ void partHits(vec3 ro, vec3 rd, Gate g, float i, inout vec4 best, inout float pa
   float upR = topR + 0.35 * (abs(cutR.x) + abs(cutR.y)) + 0.05;
   bool nearL = meetsBox(ro, rd, vec3(-2.0, 0.5 * (upL - 3.05), 0.0), vec3(0.62, 0.5 * (upL + 3.05), 0.62));
   bool nearR = meetsBox(ro, rd, vec3(2.0, 0.5 * (upR - 3.05), 0.0), vec3(0.62, 0.5 * (upR + 3.05), 0.62));
-  // One taperedPillar call site in a loop, so it is inlined once: the two
-  // pillars, then their two bases, in the order the hits were always kept.
-  for (int pi = 0; pi < 4; pi++) {
-    bool left = pi == 0 || pi == 2;
-    bool base = pi >= 2;
-    if (!(left ? nearL : nearR)) {
-      continue;
-    }
-    keepHit(
-      best,
-      part,
-      taperedPillar(
-        ro,
-        rd,
-        left ? -2.0 : 2.0,
-        base ? 0.5 : 0.29,
-        base ? 0.36 : 0.23,
-        -3.0,
-        base ? 0.45 : (left ? topL : topR),
-        base ? vec2(0.0) : (left ? cutL : cutR)
-      ),
-      base ? 3.0 : 0.0
-    );
+  if (nearL) {
+    keepHit(best, part, taperedPillar(ro, rd, -2.0, 0.29, 0.23, -3.0, topL, cutL), 0.0);
+  }
+  if (nearR) {
+    keepHit(best, part, taperedPillar(ro, rd, 2.0, 0.29, 0.23, -3.0, topR, cutR), 0.0);
+  }
+  if (nearL) {
+    keepHit(best, part, taperedPillar(ro, rd, -2.0, 0.5, 0.36, -3.0, 0.45, vec2(0.0)), 3.0);
+  }
+  if (nearR) {
+    keepHit(best, part, taperedPillar(ro, rd, 2.0, 0.5, 0.36, -3.0, 0.45, vec2(0.0)), 3.0);
   }
   if (b < 1.5) {
     keepHit(best, part, boxHit(ro, rd, vec3(0.0, 4.45, 0.0), vec3(2.75, 0.17, 0.11)), 1.0);
