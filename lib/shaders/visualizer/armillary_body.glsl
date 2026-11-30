@@ -388,6 +388,19 @@ vec3 ringMarks(
   float beadSize = rvReadParam(17.0);
   float ringGlow = rvReadParam(24.0);
 
+  // The rings' lines, then their marks, in two loops: one loop holding both
+  // kept too many values live at once and spilled on Mali.
+  for (int i = 0; i < 5; i++) {
+    vec4 rxW = stRingX(i);
+    vec4 ryW = stRingY(i);
+    float r = rxW.w - ryW.w * 0.5;
+    float spec = stRingSpec(i);
+    if (spec > 0.01) {
+      vec2 line = lineAt(o, d, dx, dy, rxW.xyz, ryW.xyz, stRingZ(i).xyz, r, spec * specAmp, 1.8, 0.4, limit, camFwd, quality);
+      col += (pal1 * 0.3 + pal2 * stRingOn(i).y * LIT_LINE) * line.x * spec * ringGlow * lightEnergy * mix(0.45, 1.0, line.y);
+    }
+  }
+
   for (int i = 0; i < 5; i++) {
     vec4 rxW = stRingX(i);
     vec4 ryW = stRingY(i);
@@ -404,11 +417,6 @@ vec3 ringMarks(
     vec4 on = stRingOn(i);
     vec3 ringTint = stRingTint(i);
     float rest = (isMain ? 0.12 : 0.075) * mix(1.0, 0.3, layerMix) * ringGlow * lightEnergy;
-
-    if (spec > 0.01) {
-      vec2 line = lineAt(o, d, dx, dy, rx, ry, rz, r, amp, 1.8, 0.4, limit, camFwd, quality);
-      col += (pal1 * 0.3 + pal2 * on.y * LIT_LINE) * line.x * spec * ringGlow * lightEnergy * mix(0.45, 1.0, line.y);
-    }
 
     float lo = r + min(amp, 0.0);
     float hi = r + max(amp, 0.0);
