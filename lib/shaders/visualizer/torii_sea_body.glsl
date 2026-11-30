@@ -1004,14 +1004,25 @@ float markAt(vec2 at, vec3 p, float size, float px1, float key, vec3 camPos, vec
 
 vec3 seaInMarks(vec3 o, vec3 d, float t, vec2 at, float px1, Light l, float seaGen, float seaAmp, vec3 camPos, vec3 camFwd, vec3 camRight, vec3 camUp, float roll, float lens, float themeHue) {
   vec3 p = o + d * t;
-  vec2 c0 = floor(p.xz / MARK_GAP + 0.5);
   float markSize = rvReadParam(71.0);
   float markGlow = rvReadParam(72.0);
   float ink = 0.0;
+#ifdef RV_T0
+  // T0 sets the marks 1.5 times as far apart and reads the four around the
+  // point: that far apart a mark reaches no further than its own cells, and
+  // the sea costs a tenth less of the frame on the Mali-G52.
+  const float GAP = MARK_GAP * 1.5;
+  vec2 c0 = floor(p.xz / GAP);
+  for (int ji = 0; ji <= 1; ji++) {
+    for (int ii = 0; ii <= 1; ii++) {
+#else
+  const float GAP = MARK_GAP;
+  vec2 c0 = floor(p.xz / GAP + 0.5);
   for (int ji = -1; ji <= 1; ji++) {
     for (int ii = -1; ii <= 1; ii++) {
+#endif
       vec2 c = c0 + vec2(float(ii), float(ji));
-      vec2 g = c * MARK_GAP;
+      vec2 g = c * GAP;
       bool keep = tsHash(c + 0.37) > smoothstep(30.0, 140.0, t) * 0.85;
       if (keep) {
         ink = max(ink, markAt(at, vec3(g.x, seaH(g, seaGen, seaAmp), g.y), markSize, px1, tsHash(c), camPos, camFwd, camRight, camUp, roll, lens));
