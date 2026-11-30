@@ -68,6 +68,7 @@ class PassSpec {
     this.liteShaderAsset,
     this.t0ShaderAsset,
     this.scale = 1.0,
+    this.t0Scale,
     this.minTier = VisualizerTier.t0,
     this.persistent = false,
     this.frameDivisor = 1,
@@ -89,6 +90,9 @@ class PassSpec {
 
   /// Resolution multiplier relative to tier-scaled scene size (`(0, 1]`).
   final double scale;
+
+  /// Optional resolution multiplier for T0 alone, where it replaces [scale].
+  final double? t0Scale;
 
   /// Minimum GPU tier required to run this pass; skipped on lower tiers.
   final VisualizerTier minTier;
@@ -112,6 +116,13 @@ class PassSpec {
       return liteShaderAsset!;
     }
     return shaderAsset;
+  }
+
+  /// Resolves the resolution multiplier for [tier]: [t0Scale] on T0 when set,
+  /// else [scale].
+  double scaleForTier(VisualizerTier tier) {
+    if (tier == VisualizerTier.t0 && t0Scale != null) return t0Scale!;
+    return scale;
   }
 }
 

@@ -43,6 +43,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/crt_wall_view.frag',
         liteShaderAsset: 'lib/shaders/visualizer/crt_wall_view_lite.frag',
         t0ShaderAsset: 'lib/shaders/visualizer/crt_wall_view_t0.frag',
+        t0Scale: 0.75,
         inputs: [
           PassInput.state(),
           PassInput.buffer('scope_buf'),

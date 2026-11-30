@@ -429,8 +429,9 @@ class ShaderGraphRenderer {
         continue;
       }
 
-      final passW = (width * pass.scale).round().clamp(32, width);
-      final passH = (height * pass.scale).round().clamp(32, height);
+      final passScale = pass.scaleForTier(profile.tier);
+      final passW = (width * passScale).round().clamp(32, width);
+      final passH = (height * passScale).round().clamp(32, height);
       final shader = _acquireOffscreenShader('${pass.id}:$passAsset', prog);
 
       // Standard uniform layout (22 floats):
