@@ -39,13 +39,23 @@ class StatePacker {
   /// Latest uploaded `256xH` RGBA8 image ready for `setImageSampler`.
   ui.Image? get image => _currentImage;
 
+  /// The scene uniform block (`SceneUniforms.values`) of the frame whose
+  /// state [image] holds. The image reaches the GPU a frame or more after its
+  /// frame was written, and no upload starts while one is in flight, so a
+  /// shader must take its uniforms from here: the latest frame's uniforms
+  /// with an older frame's texture put, for one frame after a camera cut, a
+  /// new camera over old tile lists and object rows.
+  Float32List? get uniforms => _currentUniforms;
+  Float32List? _currentUniforms;
+
   /// Active power-of-two texture height computed from the latest frame's state size.
   int get activeHeight => _activeHeight;
 
   /// Compute the smallest power-of-two texture height in `{32, 64, 128, 256}`
   /// capable of storing rows `0..3` plus [customStateLen] state floats.
   static int requiredHeightFor(int customStateLen) {
-    final rows = kStateDataStartRow + ((customStateLen + kStateTextureWidth - 1) >> 8);
+    final rows =
+        kStateDataStartRow + ((customStateLen + kStateTextureWidth - 1) >> 8);
     if (rows <= 32) return 32;
     if (rows <= 64) return 64;
     if (rows <= 128) return 128;
@@ -174,18 +184,31 @@ class StatePacker {
     }
   }
 
-  /// Kick off an asynchronous RGBA8 texture upload if none is in flight.
-  void scheduleUpload(void Function() onUploaded) {
+  /// Kick off an asynchronous RGBA8 texture upload if none is in flight,
+  /// carrying a copy of the frame's scene [uniforms] that becomes [uniforms]
+  /// together with the image.
+  void scheduleUpload(
+    void Function() onUploaded, {
+    required Float32List uniforms,
+  }) {
     if (_disposed || _uploading) return;
     _uploading = true;
     final uploadHeight = _activeHeight;
     final byteLen = kStateTextureWidth * uploadHeight * 4;
     final copy = Uint8List.fromList(Uint8List.sublistView(_bytes, 0, byteLen));
-    unawaited(_uploadAsync(copy, uploadHeight, onUploaded));
+    unawaited(
+      _uploadAsync(
+        copy,
+        Float32List.fromList(uniforms),
+        uploadHeight,
+        onUploaded,
+      ),
+    );
   }
 
   Future<void> _uploadAsync(
     Uint8List snapshotBytes,
+    Float32List snapshotUniforms,
     int uploadHeight,
     void Function() onUploaded,
   ) async {
@@ -209,6 +232,7 @@ class StatePacker {
       }
       final prev = _currentImage;
       _currentImage = next;
+      _currentUniforms = snapshotUniforms;
       prev?.dispose();
       onUploaded();
     } finally {

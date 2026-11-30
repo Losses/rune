@@ -420,9 +420,11 @@ class ShaderGraphRenderer {
       music: frame.musicFloats,
       customState: customState,
     );
-    _statePacker.scheduleUpload(() {});
+    _statePacker.scheduleUpload(() {}, uniforms: _sceneUniforms.values);
+    // The texture and the uniform block that went with it: the same frame.
     final stateImage = _statePacker.image;
-    if (stateImage == null) {
+    final stateUniforms = _statePacker.uniforms;
+    if (stateImage == null || stateUniforms == null) {
       // Wait for initial RGBA8 upload rather than feeding 0x000000 (-16.0) state.
       return;
     }
@@ -484,7 +486,7 @@ class ShaderGraphRenderer {
         ..setFloat(20, frame.accentB)
         ..setFloat(21, frame.hasAccent ? 1.0 : 0.0);
       if (pass.inputs.any((input) => input is PassInputState)) {
-        _sceneUniforms.bind(shader);
+        SceneUniforms.bind(shader, stateUniforms);
       }
 
       for (var s = 0; s < pass.inputs.length; s++) {
