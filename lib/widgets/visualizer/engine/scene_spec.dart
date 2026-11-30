@@ -19,6 +19,10 @@ sealed class PassInput {
 
   /// The 8x8 album cover atlas maintained by [CoverAtlas].
   const factory PassInput.coverAtlas() = PassInputCoverAtlas;
+
+  /// The shared tiling noise texture ([kNoiseTextureAsset]), sampled with
+  /// bilinear filtering (`uNoise`, read through `noise_tex.glsl`).
+  const factory PassInput.noise() = PassInputNoise;
 }
 
 final class PassInputState extends PassInput {
@@ -43,6 +47,14 @@ final class PassInputAsset extends PassInput {
 final class PassInputCoverAtlas extends PassInput {
   const PassInputCoverAtlas();
 }
+
+final class PassInputNoise extends PassInput {
+  const PassInputNoise();
+}
+
+/// Gradient noise tile behind [PassInput.noise], written by
+/// scripts/visualizer_noise_texture.py.
+const String kNoiseTextureAsset = 'assets/visualizer/noise.png';
 
 /// Optional CPU state expansion callback invoked before packing [StatePacker].
 typedef SceneStateUpdater = List<double> Function({

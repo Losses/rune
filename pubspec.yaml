@@ -177,6 +177,7 @@ flutter:
     - assets/visualizer/growth/surface_tone.png
     - assets/visualizer/neon_street/glyphs.png
     - assets/visualizer/neon_street/glyphs_a.png
+    - assets/visualizer/noise.png
     - assets/arrow-circle-left-solid.svg
     - assets/mono_color_logo.svg
     - assets/device-layer-1.svg

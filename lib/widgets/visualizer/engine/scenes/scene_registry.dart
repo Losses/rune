@@ -74,6 +74,7 @@ class SceneRegistry {
           PassInput.state(),
           PassInput.asset(0),
           PassInput.asset(1),
+          PassInput.noise(),
         ],
       ),
     ],

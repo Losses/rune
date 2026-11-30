@@ -168,6 +168,9 @@ class ShaderGraphRenderer {
     for (final asset in spec.assets) {
       await _ensureAsset(asset);
     }
+    if (spec.passes.any((p) => p.inputs.any((i) => i is PassInputNoise))) {
+      await _ensureAsset(kNoiseTextureAsset);
+    }
   }
 
   /// Update album covers asynchronously from Rust `VisualizerCoversSignal`.
@@ -476,8 +479,17 @@ class ShaderGraphRenderer {
                 ? (_assets[spec.assets[assetIndex]] ?? fallback)
                 : fallback,
           PassInputCoverAtlas() => _coverAtlas.atlasImage ?? fallback,
+          PassInputNoise() => _assets[kNoiseTextureAsset] ?? fallback,
         };
-        shader.setImageSampler(s, bound);
+        // The noise texture is read between texels; everything else is
+        // read texel for texel.
+        shader.setImageSampler(
+          s,
+          bound,
+          filterQuality: input is PassInputNoise
+              ? ui.FilterQuality.low
+              : ui.FilterQuality.none,
+        );
       }
 
       final rendered = _drawToImage(shader, passW, passH);
