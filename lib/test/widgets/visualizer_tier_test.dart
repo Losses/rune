@@ -95,7 +95,8 @@ void main() {
       final t3 = TierProfile.forTier(VisualizerTier.t3);
 
       expect(t0.renderScale, 0.35);
-      expect(t0.targetFps, 24);
+      // Every third refresh of a 60 Hz screen.
+      expect(t0.targetFps, 20);
       expect(t0.maxWidth, 640);
       expect(t0.maxHeight, 480);
       expect(t0.bloomLevels, 0);
@@ -195,6 +196,13 @@ void main() {
       }
     });
 
+    test('every tier draws at a rate a 60 Hz screen shows evenly', () {
+      for (final tier in VisualizerTier.values) {
+        final fps = TierProfile.forTier(tier).targetFps;
+        expect(60 % fps, 0, reason: '$tier draws $fps fps');
+      }
+    });
+
     test('CRT Wall and Emoji Tunnel draw at 0.75 scale on T0 alone', () {
       for (final spec in [SceneRegistry.crtWall, SceneRegistry.emojiTunnel]) {
         final view = spec.passes.singleWhere((p) => p.id == 'out');
@@ -281,7 +289,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tierProvider.overrideTier, VisualizerTier.t0);
       expect(tierProvider.effectiveTier, VisualizerTier.t0);
-      expect(find.textContaining('T0 · 0.35x · 24fps'), findsOneWidget);
+      expect(find.textContaining('T0 · 0.35x · 20fps'), findsOneWidget);
 
       await tester.tap(find.text('T3'));
       await tester.pumpAndSettle();

@@ -85,6 +85,10 @@ class TierProfile {
   final double renderScale;
   final int maxWidth;
   final int maxHeight;
+
+  /// Frames per second the visualizer draws. A 60 Hz screen changes the
+  /// picture only every 16.7 ms, so the rate divides 60 (20, 30, 60): a rate
+  /// between those would draw every second or third refresh unevenly.
   final int targetFps;
   final int bloomLevels;
   final int maxRaymarchSteps;
@@ -99,7 +103,7 @@ class TierProfile {
     renderScale: 0.35,
     maxWidth: 640,
     maxHeight: 480,
-    targetFps: 24,
+    targetFps: 20,
     bloomLevels: 0,
     maxRaymarchSteps: 16,
     enableTrailPasses: false,

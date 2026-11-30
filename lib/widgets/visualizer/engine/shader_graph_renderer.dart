@@ -255,6 +255,10 @@ class ShaderGraphRenderer {
     }
 
     final nowUs = DateTime.now().microsecondsSinceEpoch;
+    // A frame is drawn once 0.85 of a frame of targetFps has passed since the
+    // last: the margin lets a refresh that lands slightly early still draw.
+    // Frames can only change at a refresh, so on a 60 Hz screen 20 fps (T0)
+    // draws every third refresh, 30 (T1) every second and 60 every one.
     final minIntervalUs = (1000000 / profile.targetFps).round();
     if (_lastRenderUs != 0 && nowUs - _lastRenderUs < minIntervalUs * 0.85) {
       return;

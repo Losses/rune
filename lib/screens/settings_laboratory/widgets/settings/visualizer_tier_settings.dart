@@ -13,6 +13,15 @@ class VisualizerTierSettings extends StatelessWidget {
 
   static const String _autoValue = 'auto';
 
+  /// A tier's name with the budget its [TierProfile] sets, so the label
+  /// follows the profile: `Tier 0 · Ultra Light (0.35x ≤480p, 20 fps)`.
+  static String _tierLabel(VisualizerTier tier, String name) {
+    final profile = TierProfile.forTier(tier);
+    return 'Tier ${tier.number} · $name '
+        '(${profile.renderScale.toStringAsFixed(2)}x '
+        '≤${profile.maxHeight}p, ${profile.targetFps} fps)';
+  }
+
   @override
   Widget build(BuildContext context) {
     final tierProvider = context.watch<VisualizerTierProvider>();
@@ -25,26 +34,17 @@ class VisualizerTierSettings extends StatelessWidget {
         icon: Symbols.auto_awesome,
         text: 'Auto ($autoLabel)',
       ),
-      const SettingsComboBoxItem<String>(
-        value: 't0',
-        icon: Symbols.speed,
-        text: 'Tier 0 · Ultra Light (0.45x ≤540p, 24 fps)',
-      ),
-      const SettingsComboBoxItem<String>(
-        value: 't1',
-        icon: Symbols.memory,
-        text: 'Tier 1 · Low (0.65x ≤720p, 30 fps)',
-      ),
-      const SettingsComboBoxItem<String>(
-        value: 't2',
-        icon: Symbols.tune,
-        text: 'Tier 2 · Medium (0.85x ≤900p, 60 fps)',
-      ),
-      const SettingsComboBoxItem<String>(
-        value: 't3',
-        icon: Symbols.high_quality,
-        text: 'Tier 3 · High (1.00x ≤1080p, 60 fps)',
-      ),
+      for (final (tier, icon, name) in [
+        (VisualizerTier.t0, Symbols.speed, 'Ultra Light'),
+        (VisualizerTier.t1, Symbols.memory, 'Low'),
+        (VisualizerTier.t2, Symbols.tune, 'Medium'),
+        (VisualizerTier.t3, Symbols.high_quality, 'High'),
+      ])
+        SettingsComboBoxItem<String>(
+          value: tier.storageValue,
+          icon: icon,
+          text: _tierLabel(tier, name),
+        ),
     ];
 
     final current = tierProvider.overrideTier?.storageValue ?? _autoValue;
