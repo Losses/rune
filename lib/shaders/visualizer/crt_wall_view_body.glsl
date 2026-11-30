@@ -1133,14 +1133,23 @@ vec4 samplePlastic(vec3 p, vec3 ax0, vec3 ax1, vec2 seed) {
 
 vec2 sampleWood(vec3 p, vec3 ax0, vec3 ax1, float foot, float seed, float quality) {
   float u = dot(p, ax0);
+#ifdef RV_T0
+  // T0 draws straight rings with the grain's mean brightness.
+  float v = dot(p, ax1);
+#else
   float v = dot(p, ax1) + 0.012 * rv_noise(vec2(u * 3.0, seed));
+#endif
   if (quality > 0.875) {
     v += 0.004 * rv_noise(vec2(u * 20.0, seed + 5.0));
   }
   float ring = fract(v * 70.0 + seed);
   float fine = 1.0 - smoothstep(0.004, 0.012, foot);
   float streak = mix(0.5, smoothstep(0.0, 0.5, ring) * smoothstep(1.0, 0.6, ring), fine);
+#ifdef RV_T0
+  float broad = 0.5;
+#else
   float broad = 0.5 + 0.5 * rv_noise(vec2(u * 1.5, v * 12.0 + seed));
+#endif
   return vec2(0.7 + 0.35 * streak + 0.25 * broad, (ring - 0.5) * 0.15 * fine);
 }
 
@@ -1175,6 +1184,13 @@ Skin getSkin(vec3 p, vec3 n0, vec3 ax0, vec3 ax1, Set s, Finish fin, float foot,
     k.open = tex.z;
   }
   k.dull = 1.0;
+#ifdef RV_T0
+  // T0 uses the mean of the grime and of the dust instead of their noise:
+  // the noise lookups were a fifth of the frame on the Mali-G52.
+  k.albedo *= 1.0 - 0.6 * fin.age * 0.2;
+  if (n0.y > 0.5) {
+    float dust = fin.age * 0.74;
+#else
   float g = rv_noise(at * 7.0) * 0.6;
   if (quality > 0.875) {
     g += rv_noise(at * 26.0) * 0.4;
@@ -1182,6 +1198,7 @@ Skin getSkin(vec3 p, vec3 n0, vec3 ax0, vec3 ax1, Set s, Finish fin, float foot,
   k.albedo *= 1.0 - 0.6 * fin.age * smoothstep(-0.15, 0.5, g);
   if (n0.y > 0.5) {
     float dust = fin.age * (0.55 + 0.45 * smoothstep(-0.4, 0.5, rv_noise(at * 4.0)));
+#endif
     k.albedo = mix(k.albedo, vec3(0.17, 0.16, 0.14), dust * 0.85);
     k.dull = 1.0 - dust;
   }
