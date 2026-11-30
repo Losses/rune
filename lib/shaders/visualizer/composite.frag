@@ -171,8 +171,8 @@ void main() {
   vec2 uv = FlutterFragCoord().xy * invOutSize;
   vec2 invSceneSize = 1.0 / max(uSceneSize, vec2(1.0));
   vec3 rawScene = texture(uScene, uv).rgb;
-  vec3 toned = postProcess(uv, invSceneSize, rawScene);
-  vec3 finalCol = mix(toned, rawScene, step(0.5, uBypassToneMap));
+  // A scene that already wrote display colours skips the post chain.
+  vec3 finalCol = uBypassToneMap >= 0.5 ? rawScene : postProcess(uv, invSceneSize, rawScene);
 
   vec3 heldCol = texture(uHeld, uv).rgb;
   if (uTransA.x >= -0.5) {

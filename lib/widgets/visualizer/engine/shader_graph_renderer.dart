@@ -15,6 +15,25 @@ const String kBloomShaderAsset = 'lib/shaders/visualizer/bloom_pass.frag';
 const String kBloomUpShaderAsset = 'lib/shaders/visualizer/bloom_up.frag';
 const String kCompositeShaderAsset = 'lib/shaders/visualizer/composite.frag';
 
+/// The composite pass's fade (`KIND_FADE` in `visualizer/src/transition.rs`).
+const int _kTransitionFade = 0;
+
+/// Whether a frame needs `composite.frag`, or the scene's image can be shown
+/// as it is. A scene that did not write display colours always needs it. A
+/// fade that has not started (`transitionProgress` 0) changes nothing: scenes
+/// whose cuts can be dressed send one every frame between transitions
+/// (`Plan::Keep`), and drawing those through the pass would run it over the
+/// whole screen for nothing.
+bool compositePassNeeded({
+  required bool sceneAlreadySdr,
+  required int transitionKind,
+  required double transitionProgress,
+}) {
+  if (!sceneAlreadySdr) return true;
+  if (transitionKind < 0) return false;
+  return transitionKind != _kTransitionFade || transitionProgress > 0.0;
+}
+
 /// Immutable snapshot of textures and uniforms needed to composite the latest
 /// visualizer frame directly onto Flutter's [ui.Canvas] without an extra
 /// `toImageSync` round-trip.
@@ -83,10 +102,7 @@ class _CompositeSnapshot {
 /// the final composite pass directly to a [ui.Canvas] to avoid a full-screen
 /// `toImageSync` pipeline stall per frame.
 class ShaderGraphRenderer {
-  ShaderGraphRenderer({
-    required this.onFrameReady,
-    required this.onPerfStats,
-  });
+  ShaderGraphRenderer({required this.onFrameReady, required this.onPerfStats});
 
   final void Function(double aspect) onFrameReady;
   final void Function(VisualizerPerfStats stats) onPerfStats;
@@ -275,8 +291,9 @@ class ShaderGraphRenderer {
             frame.transitionProgress + 0.05 < _lastTransitionProgress);
     if (newTransition) {
       _retireImage(_heldImage);
-      _heldImage =
-          _composite != null ? _drawCompositeToImage(_composite!) : null;
+      _heldImage = _composite != null
+          ? _drawCompositeToImage(_composite!)
+          : null;
     } else if (transKind < 0 && _heldImage != null) {
       _retireImage(_heldImage);
       _heldImage = null;
@@ -500,10 +517,16 @@ class ShaderGraphRenderer {
     final leakX = normalizedPost[13];
     final leakY = normalizedPost[14];
 
-    final bool sceneAlreadySdr = spec.bypassToneMap || !profile.enableHdrPipeline;
-    final bool useCompositeShader = !sceneAlreadySdr || transKind >= 0;
-    final bloomLevels =
-        (!sceneAlreadySdr && bloomIntensity > 0.01) ? profile.bloomLevels : 0;
+    final bool sceneAlreadySdr =
+        spec.bypassToneMap || !profile.enableHdrPipeline;
+    final bool useCompositeShader = compositePassNeeded(
+      sceneAlreadySdr: sceneAlreadySdr,
+      transitionKind: transKind,
+      transitionProgress: frame.transitionProgress,
+    );
+    final bloomLevels = (!sceneAlreadySdr && bloomIntensity > 0.01)
+        ? profile.bloomLevels
+        : 0;
     ui.Image? nextBloomImage;
     if (bloomLevels > 0) {
       final bloomProg = _programs[kBloomShaderAsset];
@@ -636,12 +659,8 @@ class ShaderGraphRenderer {
 
   /// Paints the latest composited visualizer frame directly onto [canvas]
   /// within `0, 0, size.width, size.height`. Skips `composite.frag` when the
-  /// scene already output final sRGB and no transition is active.
-  void paintComposite(
-    ui.Canvas canvas,
-    ui.Size size, {
-    bool preview = false,
-  }) {
+  /// scene already output final sRGB and no transition changes the picture.
+  void paintComposite(ui.Canvas canvas, ui.Size size, {bool preview = false}) {
     final c = _composite;
     if (_disposed || c == null || size.width < 1 || size.height < 1) {
       return;
