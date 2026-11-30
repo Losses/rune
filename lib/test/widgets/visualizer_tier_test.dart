@@ -162,7 +162,7 @@ void main() {
           if (pass.liteShaderAsset != null) {
             expect(
               pass.shaderAssetForTier(VisualizerTier.t0),
-              pass.liteShaderAsset,
+              pass.t0ShaderAsset ?? pass.liteShaderAsset,
             );
             expect(
               pass.shaderAssetForTier(VisualizerTier.t1),
@@ -173,6 +173,24 @@ void main() {
           }
         }
       }
+    });
+
+    test('Neon Street runs its own T0 shader on T0 alone', () {
+      final street = SceneRegistry.neonStreet.passes.singleWhere(
+        (p) => p.t0ShaderAsset != null,
+      );
+      expect(
+        street.shaderAssetForTier(VisualizerTier.t0),
+        'lib/shaders/visualizer/neon_street_street_t0.frag',
+      );
+      expect(
+        street.shaderAssetForTier(VisualizerTier.t1),
+        'lib/shaders/visualizer/neon_street_street_lite.frag',
+      );
+      expect(
+        street.shaderAssetForTier(VisualizerTier.t2),
+        'lib/shaders/visualizer/neon_street_street.frag',
+      );
     });
 
     test('persists manual tier override and clears cleanly back to Auto', () async {

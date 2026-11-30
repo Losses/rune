@@ -129,6 +129,7 @@ class SceneRegistry {
         id: 'street',
         shaderAsset: 'lib/shaders/visualizer/neon_street_street.frag',
         liteShaderAsset: 'lib/shaders/visualizer/neon_street_street_lite.frag',
+        t0ShaderAsset: 'lib/shaders/visualizer/neon_street_street_t0.frag',
         scale: 0.75,
         inputs: [
           PassInput.state(),

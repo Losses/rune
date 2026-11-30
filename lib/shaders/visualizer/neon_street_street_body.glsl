@@ -843,9 +843,14 @@ vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float 
     float fl = floor((y - 3.1) / STOREY);
     float fy = (y - 3.1) / STOREY - fl;
     vec2 fid = vec2(n * 7.0 + fl, s * 13.0 + 1.0);
+#ifndef RV_T0
+    // T0 leaves out the lettered panels on upper floors; those floors show
+    // their windows.
     if (nsH21(fid) < 0.22 && fl < 3.0 && y < hb - 0.6) {
       c = nsPanel(fid, along - 0.25, (0.88 - fy) * STOREY, UNIT - 0.5, 0.76 * STOREY, aa, stDistrict, stDark);
-    } else {
+    } else
+#endif
+    {
       windows = nsH21(bid + 3.1);
     }
   }
@@ -867,6 +872,9 @@ vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float 
   float corner = 0.7 + 0.3 * smoothstep(0.0, 0.4, min(ub, width - ub));
   float under = 0.6 + 0.4 * smoothstep(3.1, 3.7, y);
   c *= (0.3 + 0.7 * rv_band(ub, 0.08, width - 0.08, aa)) * corner * under;
+#ifndef RV_T0
+  // T0 leaves out the big signboards and the stacked signs on the fronts,
+  // the costliest objects there to compile and to draw.
   vec4 st = nsStackOf(n, s);
   vec4 bx = nsBigBoxOf(n, s, st);
   if (bx.z > 0.0 && ab > bx.x && ab < bx.x + bx.z && y < bx.y && y > bx.y - bx.w) {
@@ -876,6 +884,7 @@ vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float 
   if (st.y > 0.0 && ab > st.x && ab < st.x + st.y && y > st.z && y < st.w) {
     c = nsStackFace(b, s, ab - st.x, st.w - y, st.y, st.w - st.z, aa, stDistrict, stDark);
   }
+#endif
   return c;
 }
 

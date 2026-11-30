@@ -66,6 +66,7 @@ class PassSpec {
     required this.id,
     required this.shaderAsset,
     this.liteShaderAsset,
+    this.t0ShaderAsset,
     this.scale = 1.0,
     this.minTier = VisualizerTier.t0,
     this.persistent = false,
@@ -82,6 +83,10 @@ class PassSpec {
   /// Optional lightweight shader asset used for T0 and T1 budgets.
   final String? liteShaderAsset;
 
+  /// Optional shader asset for T0 alone, where embedded GPUs leave out the
+  /// scene's costliest objects; T0 uses [liteShaderAsset] without it.
+  final String? t0ShaderAsset;
+
   /// Resolution multiplier relative to tier-scaled scene size (`(0, 1]`).
   final double scale;
 
@@ -97,11 +102,17 @@ class PassSpec {
   /// Ordered `sampler2D` bindings matching the `.frag` uniform declarations.
   final List<PassInput> inputs;
 
-  /// Resolves the shader asset path for [tier], preferring [liteShaderAsset] on T0/T1.
-  String shaderAssetForTier(VisualizerTier tier) =>
-      (tier.number <= 1 && liteShaderAsset != null)
-      ? liteShaderAsset!
-      : shaderAsset;
+  /// Resolves the shader asset path for [tier]: [t0ShaderAsset] on T0, then
+  /// [liteShaderAsset] on T0/T1, else [shaderAsset].
+  String shaderAssetForTier(VisualizerTier tier) {
+    if (tier == VisualizerTier.t0 && t0ShaderAsset != null) {
+      return t0ShaderAsset!;
+    }
+    if (tier.number <= 1 && liteShaderAsset != null) {
+      return liteShaderAsset!;
+    }
+    return shaderAsset;
+  }
 }
 
 /// Declarative definition of one built-in visualizer scene.
