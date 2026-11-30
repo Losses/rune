@@ -26,6 +26,9 @@ const float DEEPEST = 0.95;
 const int PLAN_BAYS = 8;
 const int PLAN_BLOCKS = 8;
 const int PLAN_POOLS = 8;
+// crt_wall.rs plan rows: floats per row and per pile.
+const float PLAN_STRIDE = 65.0;
+const float PILE_STRIDE = 11.0;
 const vec2 POOL_CELL = vec2(3.2, 2.8);
 
 const float LINES = 96.0;
@@ -500,20 +503,18 @@ Bay plannedBay(float b, float kb, float lift, vec2 corner, out int rowOut) {
   rowOut = -1;
   int r = planRow(b, kb, lift, corner);
   if (r >= 0) {
-    float rBase = 676.0 + float(r) * 99.0;
+    float rBase = 676.0 + float(r) * PLAN_STRIDE;
     vec2 key = rvReadStateV2(rBase);
     if (abs(key.x - b) < 0.25 && abs(key.y - kb) < 0.25) {
       rowOut = r;
       vec4 xA = rvReadStateV4(rBase + 2.0);
       vec2 xB = rvReadStateV2(rBase + 6.0);
-      vec4 wA = rvReadStateV4(rBase + 8.0);
-      vec2 wB = rvReadStateV2(rBase + 12.0);
+      // The five widest ranks come packed three bits each, as Bay.w holds them.
+      vec2 w = floor(rvReadStateV2(rBase + 8.0) + 0.5);
       Bay bay;
       bay.x0 = xA.x; bay.x1 = xA.y; bay.x2 = xA.z; bay.x3 = xA.w;
       bay.x4 = xB.x; bay.x5 = xB.y;
-      vec4 wAr = floor(wA + 0.5);
-      vec2 wBr = floor(wB + 0.5);
-      bay.w = wAr.x + 8.0 * wAr.y + 64.0 * wAr.z + 512.0 * wAr.w + 4096.0 * wBr.x + 32768.0 * wBr.y;
+      bay.w = w.x + 32768.0 * w.y;
       return bay;
     }
   }
@@ -524,15 +525,14 @@ Pile plannedPile(int row, Column c) {
   if (row < 0) {
     return pileOf(c);
   }
-  float pBase = 676.0 + float(row) * 99.0 + 14.0 + float(c.j) * 17.0;
+  float pBase = 676.0 + float(row) * PLAN_STRIDE + 10.0 + float(c.j) * PILE_STRIDE;
   Pile p;
   p.yA = rvReadStateV4(pBase);
   p.yB = rvReadStateV4(pBase + 4.0);
-  vec4 mA = floor(rvReadStateV4(pBase + 8.0) + 0.5);
-  vec4 mB = floor(rvReadStateV4(pBase + 12.0) + 0.5);
-  p.m = mA.x + 8.0 * mA.y + 64.0 * mA.z + 512.0 * mA.w +
-    4096.0 * mB.x + 32768.0 * mB.y + 262144.0 * mB.z + 2097152.0 * mB.w;
-  p.plinth = rvReadStateF(pBase + 16.0);
+  // Models 0..3, then 4..6 with the set count, three bits each.
+  vec2 m = floor(rvReadStateV2(pBase + 8.0) + 0.5);
+  p.m = m.x + 4096.0 * m.y;
+  p.plinth = rvReadStateF(pBase + 10.0);
   return p;
 }
 

@@ -40,6 +40,10 @@ const STACK_GAP: f32 = 0.012;
 const PLAN_BAYS: usize = 8;
 const PLAN_BLOCKS: usize = 8;
 const PLAN_ROWS: usize = 64;
+/// Floats per pile in a plan row: y[8], two floats of packed models, plinth.
+const PILE_STRIDE: usize = 11;
+/// Floats per plan row: key, x[6], packed widths, count, five piles.
+const PLAN_STRIDE: usize = 10 + 5 * PILE_STRIDE;
 const PLAN_POOLS: usize = 8;
 const POOL_CELL: V2 = V2(3.2, 2.8);
 const SCOPE_POINTS: usize = 96;
@@ -823,7 +827,7 @@ impl CrtWallState {
     }
 
     fn to_state_vec(&self, ctx: &UpdateContext) -> Vec<f32> {
-        let mut out = Vec::with_capacity(48 + 4 + 192 + 192 + 48 + 192 + PLAN_ROWS * 99);
+        let mut out = Vec::with_capacity(48 + 4 + 192 + 192 + 48 + 192 + PLAN_ROWS * PLAN_STRIDE);
 
         // 0..48: Scene scalars & theme ramp
         out.extend_from_slice(&[self.cam.0, self.cam.1, self.cam.2, self.yaw]);
@@ -884,7 +888,12 @@ impl CrtWallState {
             out.push(0.5 * (s.0 + s.1) * self.gain);
         }
 
-        // 676..7012: plan_rows[64] (stride 99)
+        // 676..4836: plan_rows[64] (stride 65). A row is the bay's key (b, kb),
+        // its x[6], its five widest ranks three bits each, its column count,
+        // then five columns of y[8], models 0..3, models 4..6 with the set
+        // count (three bits each), and plinth. The small whole numbers share
+        // floats so the shader's walk reads fewer texels; each stays below
+        // 2^15, which Float24 holds exactly.
         for row in 0..PLAN_ROWS {
             let b = corner.0 + (row % PLAN_BAYS) as f32;
             let kb = ((corner.1 - bay_lift(b)) / BLOCK_H).floor() - (PLAN_BLOCKS / 2) as f32
@@ -896,9 +905,7 @@ impl CrtWallState {
             for &bx in &bay.x {
                 out.push(bx);
             }
-            for &bw in &bay.widest {
-                out.push(bw as f32);
-            }
+            out.push(three_bits(&bay.widest));
             out.push(bay.count as f32);
 
             for j in 0..5usize {
@@ -907,19 +914,31 @@ impl CrtWallState {
                     for &py in &pile.y {
                         out.push(py);
                     }
-                    for &pm in &pile.model {
-                        out.push(pm as f32);
-                    }
-                    out.push(pile.count as f32);
+                    out.push(three_bits(&pile.model[..4]));
+                    out.push(three_bits(&[
+                        pile.model[4],
+                        pile.model[5],
+                        pile.model[6],
+                        pile.count,
+                    ]));
                     out.push(pile.plinth);
                 } else {
-                    out.extend_from_slice(&[0.0; 17]);
+                    out.extend_from_slice(&[0.0; PILE_STRIDE]);
                 }
             }
         }
 
         out
     }
+}
+
+/// Small whole numbers (each below 8), three bits each with the first lowest,
+/// as one float.
+fn three_bits(values: &[usize]) -> f32 {
+    values.iter().rev().fold(0usize, |acc, &v| {
+        debug_assert!(v < 8, "{v} does not fit three bits");
+        acc * 8 + v
+    }) as f32
 }
 
 #[cfg(test)]
@@ -961,7 +980,7 @@ mod tests {
             );
             assert_eq!(
                 step.state.len(),
-                7012,
+                4836,
                 "unexpected crt-wall state float count"
             );
             assert!(
