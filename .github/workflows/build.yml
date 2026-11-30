@@ -29,12 +29,32 @@ on:
       - v*
 
 jobs:
+  # `flutter build` only warns when a shader fails to compile for one runtime
+  # stage (it drops SkSL and carries on), so a release could ship a visualizer
+  # scene that never draws on the Skia backend, as flutter-pi on the embedded
+  # boards uses. Every build waits for this check.
+  check-shaders:
+    name: Check Shaders
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+
+      - name: Compile every bundled shader for every runtime stage
+        run: flutter test lib/test/shader_runtime_stages_test.dart
+
   # Nix-based Windows build (x64 + arm64): replaces the former subosito/
   # dtolnay/vcpkg pipeline. Rust, Flutter, CMake/Ninja and Inno Setup all come
   # from nix/platforms/windows via nova-nix for reproducibility; the actual
   # build + CargoKit interception lives in scripts/windows_build.ps1, the
   # same script exercised by .github/workflows/windows-test-build.yml.
   build-windows:
+    needs: check-shaders
     name: Build Windows (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
     runs-on: ${{ matrix.runner }}
@@ -336,6 +356,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-linux:
+    needs: check-shaders
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux'
     runs-on: ubuntu-22.04
     permissions:
@@ -422,6 +443,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-embedded-linux:
+    needs: check-shaders
     name: Build Embedded Linux (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'embedded-linux'
     runs-on: ${{ matrix.runner }}
@@ -547,6 +569,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-steam-rt4:
+    needs: check-shaders
     name: Build Steam Runtime 4 (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'steam-rt4'
     runs-on: ${{ matrix.runner }}
@@ -665,6 +688,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-macos:
+    needs: check-shaders
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: xcode-27
     env:
@@ -813,6 +837,7 @@ jobs:
           rm -f .env
 
   build-and-release-mac-app-store:
+    needs: check-shaders
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
@@ -919,6 +944,7 @@ jobs:
           rm -f .env
           rm -f $RUNNER_TEMP/*.p8
   build-and-release-ios-app-store:
+    needs: check-shaders
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
@@ -1011,6 +1037,7 @@ jobs:
           rm -f $RUNNER_TEMP/*.p8
 
   build-ios-unsigned:
+    needs: check-shaders
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-unsigned'
     runs-on: xcode-27
     env:
