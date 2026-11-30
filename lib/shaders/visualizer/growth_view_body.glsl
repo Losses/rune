@@ -78,7 +78,7 @@ vec3 shadePlate(
   vec3 sun = grThemeV3(12);
   int slot = grTableSlot(h.cell.y, firstLayer, layerCount);
   float rMax = grTableGirth(slot, h.cell.y);
-  Plate pl = grPlate(h.cell, grTablePlates(slot, h.cell.y, rMax), topTo, topPrev, sinceBeat);
+  Plate pl = grPlate(h.cell, slot, rMax, topTo, topPrev, sinceBeat);
   Surface s = plateSurface(p, d, h, pl);
   vec3 n = s.n;
 

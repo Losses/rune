@@ -51,15 +51,6 @@ float grHash3(vec3 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
-struct Squares {
-  vec4 a;
-  vec4 b;
-  vec4 c;
-  vec4 d;
-  vec4 e;
-  float rMax;
-};
-
 struct Plate {
   vec3 centre;
   vec3 halfSz;
@@ -120,26 +111,14 @@ float grTableGirth(int slot, float y) {
   return rvReadStateF(328.0 + float(slot) * 24.0);
 }
 
-Squares grTablePlates(int slot, float y, float rMax) {
+// Square k (0..4) of layer y: from the table when the layer is in it, else
+// worked out as the table would have it. Squares are read one at a time where
+// they are tested, so a step of the trace never holds all five.
+vec4 grTableSquare(int slot, float y, float k, float rMax) {
   if (slot < 0) {
-    return Squares(
-      grSquareFn(y, 0.0, rMax),
-      grSquareFn(y, 1.0, rMax),
-      grSquareFn(y, 2.0, rMax),
-      grSquareFn(y, 3.0, rMax),
-      grSquareFn(y, 4.0, rMax),
-      rMax
-    );
+    return grSquareFn(y, k, rMax);
   }
-  float base = 328.0 + float(slot) * 24.0;
-  return Squares(
-    rvReadStateV4(base + 4.0),
-    rvReadStateV4(base + 8.0),
-    rvReadStateV4(base + 12.0),
-    rvReadStateV4(base + 16.0),
-    rvReadStateV4(base + 20.0),
-    rMax
-  );
+  return rvReadStateV4(328.0 + float(slot) * 24.0 + 4.0 + 4.0 * k);
 }
 
 float grKeptFrom() {
@@ -150,14 +129,6 @@ bool grMayHold(vec3 mid, float rMax, float topTo) {
   float pCore = rvReadParam(15.0);
   float ring = max(abs(mid.x), abs(mid.z));
   return topTo >= grAppearsAt(mid) && !(ring > rMax * 1.4 + 2.0 || (ring < pCore && rMax > pCore * 3.0));
-}
-
-vec4 grSquareOf(Squares sqs, float slab) {
-  if (slab < 0.5) return sqs.a;
-  if (slab < 1.5) return sqs.b;
-  if (slab < 2.5) return sqs.c;
-  if (slab < 3.5) return sqs.d;
-  return sqs.e;
 }
 
 bool grInSquare(vec2 c, vec4 sq) {
@@ -171,7 +142,7 @@ float grTier(float h, vec3 sizes) {
   return sizes.x;
 }
 
-Plate grPlateAtRest(vec3 c, Squares sqs) {
+Plate grPlateAtRest(vec3 c, int slot, float rMax) {
   Plate p;
   p.on = 0.0;
   p.centre = vec3(0.0);
@@ -182,19 +153,23 @@ Plate grPlateAtRest(vec3 c, Squares sqs) {
   p.shade = 0.0;
 
   vec3 mid = (c + 0.5) * CELL;
-  float rMax = sqs.rMax;
   float ring = max(abs(mid.x), abs(mid.z));
   float pCore = rvReadParam(15.0);
   if (ring > rMax * 1.4 + 2.0 || (ring < pCore && rMax > pCore * 3.0)) {
     return p;
   }
 
+  // The first of the layer's squares that holds the cell.
   float slab = -1.0;
-  if (grInSquare(c.xz, sqs.a)) slab = 0.0;
-  else if (grInSquare(c.xz, sqs.b)) slab = 1.0;
-  else if (grInSquare(c.xz, sqs.c)) slab = 2.0;
-  else if (grInSquare(c.xz, sqs.d)) slab = 3.0;
-  else if (grInSquare(c.xz, sqs.e)) slab = 4.0;
+  vec4 sq = vec4(0.0);
+  for (int k = 0; k < 5; k++) {
+    vec4 square = grTableSquare(slot, c.y, float(k), rMax);
+    if (grInSquare(c.xz, square)) {
+      slab = float(k);
+      sq = square;
+      break;
+    }
+  }
 
   vec3 halfSz;
   vec3 centre = mid;
@@ -203,7 +178,6 @@ Plate grPlateAtRest(vec3 c, Squares sqs) {
   vec3 wholeH = vec3(0.0);
   if (slab >= 0.0) {
     halfSz = vec3(CELL.x * 0.5, CELL.y * 0.5 * grTier(grHash3(key + 5.5), vec3(0.1, 0.2, 0.38)), CELL.z * 0.5);
-    vec4 sq = grSquareOf(sqs, slab);
     wholeC = vec3((sq.x + sq.z * 0.5) * CELL.x, mid.y, (sq.y + sq.z * 0.5) * CELL.z);
     wholeH = vec3(sq.z * CELL.x * 0.5, halfSz.y, sq.z * CELL.z * 0.5);
   } else {
@@ -250,7 +224,7 @@ vec2 grWayOut(vec3 c) {
   return (abs(mid.y) > abs(mid.x)) ? vec2(0.0, sign(mid.y)) : vec2(sign(mid.x), 0.0);
 }
 
-Plate grPlate(vec3 c, Squares sqs, float topTo, float topPrev, float sinceBeat) {
+Plate grPlate(vec3 c, int slot, float rMax, float topTo, float topPrev, float sinceBeat) {
   vec3 mid = (c + 0.5) * CELL;
   float due = grAppearsAt(mid);
   Plate p;
@@ -264,7 +238,7 @@ Plate grPlate(vec3 c, Squares sqs, float topTo, float topPrev, float sinceBeat) 
   if (topTo < due) {
     return p;
   }
-  p = grPlateAtRest(c, sqs);
+  p = grPlateAtRest(c, slot, rMax);
   if (p.on < 0.5) {
     return p;
   }
@@ -390,7 +364,6 @@ Hit grTrace(
       if (max(abs(here.x), abs(here.z)) - CELL.x - 0.01 <= rMax * 1.4 + 2.0) {
         bool doArrive = grArriving(cell, topTo, topPrev, sinceBeat);
         int others = doArrive ? 1 : 0;
-        Squares sqs = grTablePlates(slot, layer, rMax);
         vec2 back = grWayOut(cell);
         for (int j = 0; j < 2; j++) {
           if (j > others) break;
@@ -398,7 +371,7 @@ Hit grTrace(
           if (!grMayHold((owner + 0.5) * CELL, rMax, topTo)) {
             continue;
           }
-          Plate pl = grPlate(owner, sqs, topTo, topPrev, sinceBeat);
+          Plate pl = grPlate(owner, slot, rMax, topTo, topPrev, sinceBeat);
           if (pl.on > 0.5) {
             vec4 b = grBoxHit(o, d, pl.centre, pl.halfSz);
             if (b.x < hit.t) {
