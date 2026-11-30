@@ -853,7 +853,7 @@ impl ToriiSeaState {
         } else {
             1.0
         };
-        let gate_stride = if ctx.frame.quality < 0.30 { 2 } else { 1 };
+        let gate_stride: i64 = if ctx.frame.quality < 0.30 { 2 } else { 1 };
 
         let low = (-0.3f32).max(through + 1.0 - 4.28 * 0.85);
         let reach =
@@ -871,13 +871,20 @@ impl ToriiSeaState {
             ky: sr * kx + cr * ky,
         };
         let here = (self.cam_pos.2 / sp).floor();
-        for ki in (0..=160).step_by(gate_stride) {
+        for ki in 0..=160 {
             let k = ki as f32;
             for way in [1.0f32, -1.0f32] {
                 if way < 0.0 && k < 0.5 {
                     continue;
                 }
                 let i = here + k * way;
+                // T0 keeps every second gate, and the strays beside it, by
+                // the gate's own number: counted from the camera's gate, the
+                // kept half swapped for the other each time the camera
+                // passed a gate, and every gate jumped.
+                if (i as i64).rem_euclid(gate_stride) != 0 {
+                    continue;
+                }
                 let gz = gate_z(i, ctx.params);
                 if may_see(
                     v3(path_x(gz, ctx.params), 0.5 * (low - 1.8), gz),
@@ -1678,6 +1685,52 @@ mod tests {
         assert_eq!(row(&pinned, 0), dusk.sun);
         assert_eq!(row(&pinned, 6), dusk.sun_colour);
         assert_eq!(pinned[7], 0.0, "night");
+    }
+
+    #[test]
+    fn t0_keeps_the_same_gates_as_the_camera_passes_them() {
+        let b = builtin::find("Torii Sea").expect("Torii Sea scene");
+        let mut scene = Scene::load_from(b.source, 48000).unwrap();
+        let rhythm = Rhythm::default();
+        let mut passed = std::collections::BTreeSet::new();
+        for f in 0..600 {
+            let t = f as f64 / 60.0;
+            let step = scene.step(
+                &FrameInput {
+                    time: t,
+                    rhythm: &rhythm,
+                    chart: None,
+                    song: (t, true),
+                    song_chart: None,
+                    song_seed: Some(0x1234_5678),
+                    accent: None,
+                    resolution: [224.0, 168.0],
+                    covers_count: 0,
+                    wall: Instant::now(),
+                },
+                0.15,
+            );
+            let s = &step.state;
+            let spacing = step.params[super::P_SPACING];
+            passed.insert((s[2] / spacing).floor() as i64);
+            let listed = s[17] as usize;
+            assert!(listed > 0, "frame {f} lists no gates");
+            for n in 0..listed {
+                // torii_c[n].w: the gate's number, or -1 - j for stray j.
+                let slot = s[7732 + 4 * n + 3];
+                let number = if slot >= 0.0 {
+                    slot as i64
+                } else {
+                    ((-1.0 - slot) as i64).div_euclid(2)
+                };
+                assert_eq!(
+                    number.rem_euclid(2),
+                    0,
+                    "frame {f}: gate {number} is not one of the kept half"
+                );
+            }
+        }
+        assert!(passed.len() > 2, "the camera passed {} gates", passed.len());
     }
 
     #[test]
