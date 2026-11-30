@@ -7,12 +7,14 @@ set -euo pipefail
 usage() {
     cat <<'EOF'
 Usage: ./scripts/steam_stage.sh --output-dir <dir>
+  [--linux-arch <x64|arm64>]
   (--windows-dir <dir> | --windows-zip <file>)
   (--linux-dir <dir>   | --linux-zip <file>)
   (--macos-dir <dir>   | --macos-zip <file>)
 
 Options:
   --output-dir <dir>     Destination staging root (will contain windows/, linux/, macos/)
+  --linux-arch <arch>    Expected Linux ELF architecture (x64 or arm64; verified via readelf)
   --windows-dir <dir>    Directory containing Windows release files
   --windows-zip <file>   ZIP archive containing Windows release files
   --linux-dir <dir>      Directory containing SteamRT4 Linux bundle files
@@ -33,6 +35,7 @@ die() {
 }
 
 OUTPUT_DIR=""
+LINUX_ARCH=""
 WINDOWS_DIR=""
 WINDOWS_ZIP=""
 LINUX_DIR=""
@@ -50,6 +53,15 @@ parse_args() {
                 ;;
             --output-dir=*)
                 OUTPUT_DIR="${1#*=}"
+                shift
+                ;;
+            --linux-arch)
+                [ "$#" -ge 2 ] || die "Missing value for --linux-arch"
+                LINUX_ARCH="$2"
+                shift 2
+                ;;
+            --linux-arch=*)
+                LINUX_ARCH="${1#*=}"
                 shift
                 ;;
             --windows-dir)
@@ -117,6 +129,22 @@ parse_args() {
     done
 
     [ -n "$OUTPUT_DIR" ] || die "--output-dir is required"
+
+    EXPECTED_ELF_MACHINE=""
+    if [ -n "$LINUX_ARCH" ]; then
+        case "$LINUX_ARCH" in
+            x64|amd64|x86_64)
+                EXPECTED_ELF_MACHINE="Advanced Micro Devices X86-64"
+                ;;
+            arm64|aarch64)
+                EXPECTED_ELF_MACHINE="AArch64"
+                ;;
+            *)
+                die "Unsupported --linux-arch: $LINUX_ARCH (expected x64 or arm64)"
+                ;;
+        esac
+        command -v readelf >/dev/null 2>&1 || die "readelf is required for --linux-arch verification"
+    fi
 
     if [ -n "$WINDOWS_DIR" ] && [ -n "$WINDOWS_ZIP" ]; then
         die "Specify only one of --windows-dir or --windows-zip"
@@ -217,6 +245,15 @@ stage_linux() {
         "$lin_out/share/glib-2.0/schemas/gschemas.compiled"; do
         [ -f "$req_file" ] || die "Missing required Linux bundle file: $req_file"
     done
+
+    if [ -n "$EXPECTED_ELF_MACHINE" ]; then
+        local machine
+        machine="$(LC_ALL=C readelf -h "$lin_out/rune" | awk -F: '/Machine:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2 }')"
+        if [ "$machine" != "$EXPECTED_ELF_MACHINE" ]; then
+            die "Unexpected Linux ELF machine in $lin_out/rune: got '$machine', expected '$EXPECTED_ELF_MACHINE'"
+        fi
+        log "Verified Linux ELF machine: $machine (arch=$LINUX_ARCH)"
+    fi
 }
 
 stage_macos() {

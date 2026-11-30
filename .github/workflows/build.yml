@@ -1155,8 +1155,8 @@ jobs:
           INPUT_UPLOAD: ${{ inputs.upload }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
-          STEAM_PRERELEASE_BRANCH: ${{ vars.STEAM_PRERELEASE_BRANCH }}
-          STEAM_RELEASE_BRANCH: ${{ vars.STEAM_RELEASE_BRANCH }}
+          STEAM_X64_BRANCH: ${{ vars.STEAM_X64_BRANCH }}
+          STEAM_ARM64_BRANCH: ${{ vars.STEAM_ARM64_BRANCH }}
           STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
           STEAM_CONFIG_VDF: ${{ secrets.STEAM_CONFIG_VDF }}
         run: |
@@ -1181,22 +1181,8 @@ jobs:
             version="$GITHUB_REF_NAME"
           fi
 
-          case "$version" in
-            *alpha*|*beta*|*rc*|*dev*)
-              is_prerelease=true
-              ;;
-            *)
-              is_prerelease=false
-              ;;
-          esac
-
-          if [ "$is_prerelease" = "true" ]; then
-            branch="${STEAM_PRERELEASE_BRANCH:-beta}"
-          else
-            # SteamCMD rejects setlive="default"; empty string uploads without setting a branch live
-            # unless vars.STEAM_RELEASE_BRANCH is explicitly configured.
-            branch="${STEAM_RELEASE_BRANCH:-}"
-          fi
+          x64_branch="${STEAM_X64_BRANCH:-beta}"
+          arm64_branch="${STEAM_ARM64_BRANCH:-arm64}"
 
           if [[ "$GITHUB_REF" == refs/tags/v* ]] || { [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_UPLOAD" = "true" ]; }; then
             should_upload=true
@@ -1223,24 +1209,39 @@ jobs:
             echo "mode=$mode"
             echo "prefix=$prefix"
             echo "version=$version"
-            echo "branch=$branch"
+            echo "x64_branch=$x64_branch"
+            echo "arm64_branch=$arm64_branch"
             echo "should_upload=$should_upload"
             echo "has_credentials=$has_credentials"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Download Windows artifact
+      - name: Download Windows x64 artifact
         if: steps.meta.outputs.mode == 'artifacts'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.meta.outputs.prefix }}-windows-x64
-          path: raw-artifacts/windows
+          path: raw-artifacts/windows-x64
 
-      - name: Download SteamRT4 Linux artifact
+      - name: Download Windows arm64 artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-windows-arm64
+          path: raw-artifacts/windows-arm64
+
+      - name: Download SteamRT4 Linux x64 artifact
         if: steps.meta.outputs.mode == 'artifacts'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.meta.outputs.prefix }}-steam-rt4-amd64
-          path: raw-artifacts/linux
+          path: raw-artifacts/linux-x64
+
+      - name: Download SteamRT4 Linux arm64 artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-steam-rt4-arm64
+          path: raw-artifacts/linux-arm64
 
       - name: Download macOS artifact
         if: steps.meta.outputs.mode == 'artifacts'
@@ -1249,13 +1250,20 @@ jobs:
           name: ${{ steps.meta.outputs.prefix }}-macOS.zip
           path: raw-artifacts/macos
 
-      - name: Stage Steam depots from artifacts
+      - name: Stage Steam x64 and arm64 depots from artifacts
         if: steps.meta.outputs.mode == 'artifacts'
         run: |
           bash scripts/steam_stage.sh \
-            --output-dir steam-staging \
-            --windows-dir raw-artifacts/windows \
-            --linux-dir raw-artifacts/linux \
+            --output-dir steam-staging-x64 \
+            --linux-arch x64 \
+            --windows-dir raw-artifacts/windows-x64 \
+            --linux-dir raw-artifacts/linux-x64 \
+            --macos-zip "raw-artifacts/macos/${{ steps.meta.outputs.prefix }}-macOS.zip"
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging-arm64 \
+            --linux-arch arm64 \
+            --windows-dir raw-artifacts/windows-arm64 \
+            --linux-dir raw-artifacts/linux-arm64 \
             --macos-zip "raw-artifacts/macos/${{ steps.meta.outputs.prefix }}-macOS.zip"
 
       - name: Download release assets and stage Steam depots
@@ -1270,16 +1278,25 @@ jobs:
             -R "$GITHUB_REPOSITORY" \
             --dir raw-releases \
             --pattern "Rune-${TAG}-windows-amd64.zip" \
+            --pattern "Rune-${TAG}-windows-arm64.zip" \
             --pattern "Rune-${TAG}-steam-rt4-amd64.zip" \
+            --pattern "Rune-${TAG}-steam-rt4-arm64.zip" \
             --pattern "Rune-${TAG}-macOS.zip"
           bash scripts/steam_stage.sh \
-            --output-dir steam-staging \
+            --output-dir steam-staging-x64 \
+            --linux-arch x64 \
             --windows-zip "raw-releases/Rune-${TAG}-windows-amd64.zip" \
             --linux-zip "raw-releases/Rune-${TAG}-steam-rt4-amd64.zip" \
             --macos-zip "raw-releases/Rune-${TAG}-macOS.zip"
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging-arm64 \
+            --linux-arch arm64 \
+            --windows-zip "raw-releases/Rune-${TAG}-windows-arm64.zip" \
+            --linux-zip "raw-releases/Rune-${TAG}-steam-rt4-arm64.zip" \
+            --macos-zip "raw-releases/Rune-${TAG}-macOS.zip"
 
-      - name: Deploy to Steam
-        id: steam-deploy
+      - name: Deploy x64 build to Steam
+        id: steam-deploy-x64
         if: steps.meta.outputs.should_upload == 'true' && steps.meta.outputs.has_credentials == 'true'
         uses: game-ci/steam-deploy@v3.3.0
         env:
@@ -1288,15 +1305,35 @@ jobs:
           username: ${{ secrets.STEAM_USERNAME }}
           configVdf: ${{ secrets.STEAM_CONFIG_VDF }}
           appId: ${{ vars.STEAM_APP_ID || '3462490' }}
-          buildDescription: "Rune ${{ steps.meta.outputs.version }} (${{ steps.short-sha.outputs.sha }})"
-          rootPath: steam-staging
+          buildDescription: "Rune ${{ steps.meta.outputs.version }} x64 (${{ steps.short-sha.outputs.sha }})"
+          rootPath: steam-staging-x64
           depot1Path: windows
           depot1Id: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
           depot2Path: linux
           depot2Id: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
           depot3Path: macos
           depot3Id: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
-          releaseBranch: ${{ steps.meta.outputs.branch }}
+          releaseBranch: ${{ steps.meta.outputs.x64_branch }}
+
+      - name: Deploy arm64 build to Steam
+        id: steam-deploy-arm64
+        if: steps.meta.outputs.should_upload == 'true' && steps.meta.outputs.has_credentials == 'true'
+        uses: game-ci/steam-deploy@v3.3.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          username: ${{ secrets.STEAM_USERNAME }}
+          configVdf: ${{ secrets.STEAM_CONFIG_VDF }}
+          appId: ${{ vars.STEAM_APP_ID || '3462490' }}
+          buildDescription: "Rune ${{ steps.meta.outputs.version }} arm64 (${{ steps.short-sha.outputs.sha }})"
+          rootPath: steam-staging-arm64
+          depot1Path: windows
+          depot1Id: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
+          depot2Path: linux
+          depot2Id: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
+          depot3Path: macos
+          depot3Id: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
+          releaseBranch: ${{ steps.meta.outputs.arm64_branch }}
 
       - name: Write Steam deployment summary
         env:
@@ -1306,10 +1343,12 @@ jobs:
           DEPOT_MAC: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
           MODE: ${{ steps.meta.outputs.mode }}
           VERSION: ${{ steps.meta.outputs.version }}
-          BRANCH: ${{ steps.meta.outputs.branch }}
+          X64_BRANCH: ${{ steps.meta.outputs.x64_branch }}
+          ARM64_BRANCH: ${{ steps.meta.outputs.arm64_branch }}
           SHOULD_UPLOAD: ${{ steps.meta.outputs.should_upload }}
           HAS_CREDENTIALS: ${{ steps.meta.outputs.has_credentials }}
-          BUILD_ID: ${{ steps.steam-deploy.outputs.buildId }}
+          BUILD_ID_X64: ${{ steps.steam-deploy-x64.outputs.buildId }}
+          BUILD_ID_ARM64: ${{ steps.steam-deploy-arm64.outputs.buildId }}
         run: |
           {
             echo "### Steam Deploy Summary"
@@ -1317,9 +1356,7 @@ jobs:
             echo "- Version: \`$VERSION\`"
             echo "- App ID: \`$APP_ID\`"
             echo "- Depots: Windows=\`$DEPOT_WIN\`, Linux=\`$DEPOT_LIN\`, macOS=\`$DEPOT_MAC\`"
-            echo "- Target branch: \`${BRANCH:-<none (staging only)>}\`"
             echo "- Upload requested: \`$SHOULD_UPLOAD\`, Credentials present: \`$HAS_CREDENTIALS\`"
-            if [ -n "$BUILD_ID" ]; then
-              echo "- Steam BuildID: \`$BUILD_ID\`"
-            fi
+            echo "- x64 branch: \`$X64_BRANCH\`${BUILD_ID_X64:+ (BuildID: \`$BUILD_ID_X64\`)}"
+            echo "- arm64 branch: \`$ARM64_BRANCH\`${BUILD_ID_ARM64:+ (BuildID: \`$BUILD_ID_ARM64\`)}"
           } >> "$GITHUB_STEP_SUMMARY"
