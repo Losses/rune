@@ -454,9 +454,12 @@ vec3 ringMarks(
     }
 
     vec3 best = vec3(0.0);
-    float tried0 = -1e9;
-    float tried1 = -1e9;
-    float tried2 = -1e9;
+    // The angleY candidates skip the three angleX already tried; the cull
+    // test's factors are taken out of the loop in the order it multiplies.
+    float kcX = (angleX > -9.0) ? floor(angleX / 6.2831853 * n + 0.5) : 0.0;
+    float spanLo = 2.0 * sqrt(crossing * max(lo, 0.0));
+    float spanLowest = 2.0 * sqrt(crossing * max(lowest, 0.0));
+    float absDen = abs(den);
     for (int a = 0; a < 2; a++) {
       float angA = (a == 0) ? angleX : angleY;
       if (angA < -9.0) {
@@ -466,13 +469,8 @@ vec3 ringMarks(
       for (int dkIdx = 0; dkIdx < 3; dkIdx++) {
         float dk = float(dkIdx - 1);
         float k = mod(kc + dk + n, n);
-        if (abs(tried0 - k) < 0.5 || abs(tried1 - k) < 0.5 || abs(tried2 - k) < 0.5) {
+        if (a == 1 && angleX > -9.0 && mod(k - kcX + 1.0 + n, n) < 2.5) {
           continue;
-        }
-        if (a == 0) {
-          if (dkIdx == 0) tried0 = k;
-          else if (dkIdx == 1) tried1 = k;
-          else tried2 = k;
         }
         float k6 = mod(floor(k + 0.5), 6.0);
         bool hasTicks = isMain && (k6 < 0.5 || k6 > 5.5);
@@ -481,8 +479,7 @@ vec3 ringMarks(
         }
         if (angleX > -9.0) {
           float roundOff = abs(fract(k / n - angleX / 6.2831853 + 0.5) - 0.5) * 6.2831853;
-          float inmost = hasTicks ? lowest : lo;
-          if (2.0 * sqrt(crossing * max(inmost, 0.0)) * sin(roundOff * 0.5) * abs(den) >= reach * 1.01) {
+          if ((hasTicks ? spanLowest : spanLo) * sin(roundOff * 0.5) * absDen >= reach * 1.01) {
             continue;
           }
         }
