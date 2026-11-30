@@ -175,11 +175,12 @@ void main() {
       }
     });
 
-    test('Neon Street and CRT Wall run their own T0 shaders on T0 alone', () {
+    test('Neon Street, CRT Wall and Torii Sea run their own T0 shaders on T0 alone', () {
       const dir = 'lib/shaders/visualizer';
       for (final (spec, name) in [
         (SceneRegistry.neonStreet, 'neon_street_street'),
         (SceneRegistry.crtWall, 'crt_wall_view'),
+        (SceneRegistry.toriiSea, 'torii_sea'),
       ]) {
         final pass = spec.passes.singleWhere((p) => p.t0ShaderAsset != null);
         expect(

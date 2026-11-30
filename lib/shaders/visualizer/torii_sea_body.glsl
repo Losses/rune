@@ -1193,7 +1193,14 @@ void main() {
   float pixel = lens * 0.8 * invSize.y;
   float facetSize = rvReadParam(67.0);
   float facetRough = rvReadParam(68.0);
+#ifdef RV_T0
+  // T0 draws the marks sea whichever look is chosen: the low-poly sea's
+  // trace is a third of this shader and doubled its compile time on the
+  // Mali-G52 while costing nothing to draw when the marks sea is shown.
+  bool marks = true;
+#else
   bool marks = floor(rvReadParam(70.0) + 0.5) < 0.5;
+#endif
 
   float tSea = 1e9;
   Hit h = noHit();

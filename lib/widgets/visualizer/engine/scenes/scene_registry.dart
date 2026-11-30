@@ -206,6 +206,7 @@ class SceneRegistry {
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/torii_sea.frag',
         liteShaderAsset: 'lib/shaders/visualizer/torii_sea_lite.frag',
+        t0ShaderAsset: 'lib/shaders/visualizer/torii_sea_t0.frag',
         scale: 0.75,
         inputs: [PassInput.state()],
       ),

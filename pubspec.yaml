@@ -166,6 +166,7 @@ flutter:
     - lib/shaders/visualizer/paperclip_pixel.frag
     - lib/shaders/visualizer/torii_sea.frag
     - lib/shaders/visualizer/torii_sea_lite.frag
+    - lib/shaders/visualizer/torii_sea_t0.frag
 
   # To add assets to your application, add an assets section, like this:
   assets:
