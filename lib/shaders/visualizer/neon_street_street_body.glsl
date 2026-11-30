@@ -5,8 +5,6 @@
 
 uniform sampler2D uGlyphs;
 uniform sampler2D uGlyphsA;
-uniform sampler2D uNoise;
-#include "noise_tex.glsl"
 
 const float KONBINI = 0.0;
 const float IZAKAYA = 1.0;
@@ -1206,7 +1204,7 @@ vec3 nsSky(vec3 d, float quality) {
   if (up < 0.0 || up >= 0.6) return c;
   vec2 q = d.xz / max(up, 0.05);
   int octaves = (quality < 0.25) ? 2 : ((quality < 0.75) ? 3 : 4);
-  float cloud = smoothstep(-0.1, 0.5, rvLiteFbm(q * 0.25 + vec2(uTimeInfo.z * 0.01, 0.0), octaves));
+  float cloud = smoothstep(-0.1, 0.5, rv_fbm(q * 0.25 + vec2(uTimeInfo.z * 0.01, 0.0), octaves));
   c += vec3(0.05, 0.04, 0.032) * cloud * smoothstep(0.6, 0.05, up) * step(0.0, up);
   return c;
 }
@@ -1464,8 +1462,8 @@ void nsGround(vec3 p, float aa, vec4 stHero, out vec3 albedoOut, out vec3 infoOu
   float puddlesP = rvReadParam(35.0);
   float puddle = 0.0;
   if (puddlesP > 0.0) {
-    puddle = smoothstep(0.08, 0.2, rvLiteFbm(p.xz * 0.3 + vec2(3.1, 7.7), 4) + puddlesP * 0.25 - 0.2);
-    tilt = mix(tilt, vec2(rvLiteNoise(p.xz * 6.0 + uTimeInfo.z * 0.7), rvLiteNoise(p.zx * 6.0 - uTimeInfo.z * 0.6)) * 0.008, puddle);
+    puddle = smoothstep(0.08, 0.2, rv_fbm(p.xz * 0.3 + vec2(3.1, 7.7), 4) + puddlesP * 0.25 - 0.2);
+    tilt = mix(tilt, vec2(rv_noise(p.xz * 6.0 + uTimeInfo.z * 0.7), rv_noise(p.zx * 6.0 - uTimeInfo.z * 0.6)) * 0.008, puddle);
   }
   albedo *= 1.0 - 0.6 * puddle;
   float wet = mix(0.35 * rvReadParam(34.0), 0.8, puddle);

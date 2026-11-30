@@ -139,7 +139,6 @@ class SceneRegistry {
           PassInput.state(),
           PassInput.asset(0),
           PassInput.asset(1),
-          PassInput.noise(),
         ],
       ),
       PassSpec(
@@ -208,7 +207,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/torii_sea.frag',
         liteShaderAsset: 'lib/shaders/visualizer/torii_sea_lite.frag',
         scale: 0.75,
-        inputs: [PassInput.state(), PassInput.noise()],
+        inputs: [PassInput.state()],
       ),
     ],
   );

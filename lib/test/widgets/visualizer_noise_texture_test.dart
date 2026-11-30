@@ -50,8 +50,6 @@ void main() {
     expect(pubspec, contains('    - $kNoiseTextureAsset\n'));
     for (final (spec, passId) in [
       (SceneRegistry.emojiTunnel, 'out'),
-      (SceneRegistry.toriiSea, 'out'),
-      (SceneRegistry.neonStreet, 'street'),
     ]) {
       final pass = spec.passes.singleWhere((p) => p.id == passId);
       expect(pass.inputs.whereType<PassInputNoise>(), hasLength(1),
