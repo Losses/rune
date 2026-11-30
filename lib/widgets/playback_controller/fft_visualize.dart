@@ -10,6 +10,7 @@ import '../../utils/settings_manager.dart';
 import '../../bindings/bindings.dart';
 import '../../constants/configurations.dart';
 import '../../providers/visualizer_tier.dart';
+import '../visualizer/engine/tier_frame_pace.dart';
 
 class FFTVisualizerRegistry {
   static final FFTVisualizerRegistry _instance =
@@ -99,36 +100,31 @@ class FFTBars extends ChangeNotifier {
 double spectrumStep(double step, int ticks) =>
     ticks == 1 ? step : 1 - pow(1 - step, ticks).toDouble();
 
-/// When the spectrum repaints. On T0 and T1 it repaints at the visualizer's
-/// frame rate for the tier, paced as ShaderGraphRenderer paces scenes: a tick
-/// at least 0.85 of a frame of [TierProfile.targetFps] after the last paint
-/// (on a 60 Hz screen, every third tick on T0 and every second on T1). On T2
-/// and T3 every tick repaints.
+/// When the spectrum repaints. On T0 and T1 it repaints on the frames the
+/// visualizer draws on ([TierFramePace]): on a 60 Hz screen every third
+/// refresh on T0 and every second on T1, on the same frames as the scene. On
+/// T2 and T3 every tick repaints.
 class SpectrumPace {
-  Duration? _last;
+  SpectrumPace([TierFramePace? frames])
+    : _frames = frames ?? TierFramePace.shared;
+
+  final TierFramePace _frames;
   int _ticks = 0;
 
-  /// Counts the tick at [elapsed] and, if the spectrum repaints on it,
-  /// returns the ticks since the last repaint, this one included; returns
-  /// null for a tick it skips. [targetFps] is null where every tick repaints.
-  int? tick(Duration elapsed, int? targetFps) {
+  /// Counts the tick of the frame at [frameTime] (its vsync time) and, if the
+  /// spectrum repaints on it, returns the ticks since the last repaint, this
+  /// one included; returns null for a tick it skips. [targetFps] is null
+  /// where every tick repaints.
+  int? tick(Duration frameTime, int? targetFps) {
     _ticks++;
-    final last = _last;
-    if (targetFps != null && last != null) {
-      final interval = Duration(microseconds: (850000 / targetFps).round());
-      if (elapsed - last < interval) return null;
-    }
-    _last = elapsed;
+    if (targetFps != null && !_frames.due(frameTime, targetFps)) return null;
     final ticks = _ticks;
     _ticks = 0;
     return ticks;
   }
 
-  /// Forgets the last repaint, for a ticker that starts again from zero.
-  void reset() {
-    _last = null;
-    _ticks = 0;
-  }
+  /// Forgets the ticks counted, for a ticker that starts again.
+  void reset() => _ticks = 0;
 }
 
 class FFTVisualizeState extends State<FFTVisualize>
@@ -193,7 +189,10 @@ class FFTVisualizeState extends State<FFTVisualize>
   }
 
   void _onTick(Duration elapsed) {
-    final ticks = _pace.tick(elapsed, _targetFps());
+    final ticks = _pace.tick(
+      SchedulerBinding.instance.currentFrameTimeStamp,
+      _targetFps(),
+    );
     if (ticks == null) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastUpdateTime > 168) {

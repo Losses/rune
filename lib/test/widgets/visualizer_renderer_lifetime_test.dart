@@ -6,6 +6,7 @@ import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/visualizer_tier.dart';
 import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
 import 'package:rune/widgets/visualizer/engine/shader_graph_renderer.dart';
+import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
 
 /// An 8x8 PNG of [color], as the runtime sends a playing cover.
 Future<List<int>> _cover(ui.Color color) async {
@@ -82,7 +83,9 @@ void main() {
           if (!ready.isCompleted) ready.complete();
         },
         onPerfStats: (_) {},
+        pace: TierFramePace(),
       );
+      var frameTime = Duration.zero;
       final profile = TierProfile.forTier(VisualizerTier.t2);
       final spec = SceneRegistry.armillary;
       await renderer.prepareScene(spec, tier: VisualizerTier.t2);
@@ -100,6 +103,7 @@ void main() {
             size: const ui.Size(64, 48),
             devicePixelRatio: 1.0,
             profile: profile,
+            frameTime: frameTime += const Duration(milliseconds: 40),
           );
         }
         expect(ready.isCompleted, isTrue, reason: 'the frame was never drawn');

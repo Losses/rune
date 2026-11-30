@@ -1,21 +1,25 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/providers/visualizer_tier.dart';
 import 'package:rune/widgets/playback_controller/fft_visualize.dart';
+import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
 
-/// The ticks a [SpectrumPace] repaints on over [count] ticks of a 60 Hz
-/// screen, with what each returned.
+/// The vsync time of frame [i] of a 60 Hz screen.
+Duration _frame(int i) => Duration(microseconds: i * 16667);
+
+/// The frames out of [count] of a 60 Hz screen that a spectrum repaints on,
+/// with the ticks each repaint returned.
 List<(int, int)> _repaints(int? targetFps, int count) {
-  final pace = SpectrumPace();
+  final pace = SpectrumPace(TierFramePace());
   final repaints = <(int, int)>[];
   for (var i = 0; i < count; i++) {
-    final ticks = pace.tick(Duration(microseconds: i * 16667), targetFps);
+    final ticks = pace.tick(_frame(i), targetFps);
     if (ticks != null) repaints.add((i, ticks));
   }
   return repaints;
 }
 
 void main() {
-  test('on a 60 Hz screen the spectrum repaints every third tick on T0', () {
+  test('on a 60 Hz screen the spectrum repaints every third frame on T0', () {
     expect(_repaints(TierProfile.t0Profile.targetFps, 10), [
       (0, 1),
       (3, 3),
@@ -24,7 +28,7 @@ void main() {
     ]);
   });
 
-  test('on a 60 Hz screen the spectrum repaints every second tick on T1', () {
+  test('on a 60 Hz screen the spectrum repaints every second frame on T1', () {
     expect(_repaints(TierProfile.t1Profile.targetFps, 7), [
       (0, 1),
       (2, 2),
@@ -37,13 +41,26 @@ void main() {
     expect(_repaints(null, 4), [(0, 1), (1, 1), (2, 1), (3, 1)]);
   });
 
-  test('a ticker started again repaints on its first tick', () {
-    final pace = SpectrumPace();
-    const fps = 24;
-    expect(pace.tick(Duration.zero, fps), 1);
-    expect(pace.tick(const Duration(milliseconds: 17), fps), isNull);
-    pace.reset();
-    expect(pace.tick(Duration.zero, fps), 1);
+  // The visualizer asks the pace first in a frame (its ticker started first)
+  // or the spectrum does; either way both draw on the same frames.
+  test('the spectrum repaints on the frames the visualizer draws on', () {
+    for (final visualizerFirst in [true, false]) {
+      final frames = TierFramePace();
+      final spectrum = SpectrumPace(frames);
+      const fps = 20;
+      final drawn = <int>[];
+      final repainted = <int>[];
+      for (var i = 0; i < 30; i++) {
+        // The spectrum starts on a later frame than the visualizer.
+        final spectrumOn = i >= 4;
+        if (visualizerFirst && frames.due(_frame(i), fps)) drawn.add(i);
+        if (spectrumOn && spectrum.tick(_frame(i), fps) != null) {
+          repainted.add(i);
+        }
+        if (!visualizerFirst && frames.due(_frame(i), fps)) drawn.add(i);
+      }
+      expect(repainted, drawn.where((i) => i >= 4).toList());
+    }
   });
 
   test('one repaint after n ticks moves the bars as n repaints would', () {

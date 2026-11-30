@@ -142,6 +142,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       size: _viewportSize,
       devicePixelRatio: _pixelRatio,
       profile: _tierProvider.profile,
+      frameTime: SchedulerBinding.instance.currentFrameTimeStamp,
     );
   }
 

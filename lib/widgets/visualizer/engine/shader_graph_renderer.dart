@@ -10,6 +10,7 @@ import 'cover_atlas.dart';
 import 'scene_spec.dart';
 import 'scene_uniforms.dart';
 import 'state_packer.dart';
+import 'tier_frame_pace.dart';
 
 const String kBloomShaderAsset = 'lib/shaders/visualizer/bloom_pass.frag';
 const String kBloomUpShaderAsset = 'lib/shaders/visualizer/bloom_up.frag';
@@ -114,7 +115,11 @@ class _CompositeSnapshot {
 /// the final composite pass directly to a [ui.Canvas] to avoid a full-screen
 /// `toImageSync` pipeline stall per frame.
 class ShaderGraphRenderer {
-  ShaderGraphRenderer({required this.onFrameReady, required this.onPerfStats});
+  ShaderGraphRenderer({
+    required this.onFrameReady,
+    required this.onPerfStats,
+    TierFramePace? pace,
+  }) : _pace = pace ?? TierFramePace.shared;
 
   final void Function(double aspect) onFrameReady;
   final void Function(VisualizerPerfStats stats) onPerfStats;
@@ -150,7 +155,9 @@ class ShaderGraphRenderer {
   double _smoothedFrameMs = 0.0;
   int _windowFrames = 0;
   int _lastFpsWindowUs = 0;
-  int _lastRenderUs = 0;
+
+  /// Which frames draw at the tier's rate, shared with the spectrum.
+  final TierFramePace _pace;
   bool _disposed = false;
 
   CoverAtlas get coverAtlas => _coverAtlas;
@@ -229,13 +236,16 @@ class ShaderGraphRenderer {
   }
 
   /// Render one frame for [spec] and [frame] at logical viewport [size] and
-  /// [devicePixelRatio] under [profile].
+  /// [devicePixelRatio] under [profile], if the frame at [frameTime] (its
+  /// vsync time, `SchedulerBinding.currentFrameTimeStamp`) draws at the
+  /// tier's rate.
   void renderFrame({
     required SceneSpec spec,
     required VisualizerFrameSignal frame,
     required ui.Size size,
     required double devicePixelRatio,
     required TierProfile profile,
+    required Duration frameTime,
   }) {
     if (_disposed) return;
     if (size.width < 2 || size.height < 2) return;
@@ -254,15 +264,12 @@ class ShaderGraphRenderer {
       _lastTransitionProgress = -1.0;
     }
 
-    final nowUs = DateTime.now().microsecondsSinceEpoch;
-    // A frame is drawn once 0.85 of a frame of targetFps has passed since the
-    // last: the margin lets a refresh that lands slightly early still draw.
-    // Frames can only change at a refresh, so on a 60 Hz screen 20 fps (T0)
-    // draws every third refresh, 30 (T1) every second and 60 every one.
-    final minIntervalUs = (1000000 / profile.targetFps).round();
-    if (_lastRenderUs != 0 && nowUs - _lastRenderUs < minIntervalUs * 0.85) {
+    // The frames this tier draws (TierFramePace), the same ones the player
+    // bar's spectrum draws on T0 and T1.
+    if (!_pace.due(frameTime, profile.targetFps)) {
       return;
     }
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
 
     final fallback = _coverAtlas.fallbackPixel;
     if (fallback == null) {
@@ -332,7 +339,6 @@ class ShaderGraphRenderer {
     }
 
     final sw = Stopwatch()..start();
-    _lastRenderUs = nowUs;
 
     final scale = profile.renderScale.clamp(0.25, 1.0);
     final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
