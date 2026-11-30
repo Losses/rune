@@ -295,6 +295,11 @@ class SpectrumGlow {
   /// in.
   static const int maxReach = 72;
 
+  /// The reads lib/shaders/spectrum_glow.frag holds room for, four to an
+  /// entry of its arrays: the middle column, then [maxReach] columns on each
+  /// side two to a read, rounded up to whole entries.
+  static const int _glowReads = 40;
+
   /// lib/shaders/spectrum_bars.frag, the first pass.
   final ui.FragmentShader _barsShader;
 
@@ -382,21 +387,40 @@ class SpectrumGlow {
       'The glow blurs $maxReach columns across at most, but a resolution of '
       '$resolution needs $columnReach.',
     );
-    var weights = 0.0;
-    for (int offset = -columnReach; offset <= columnReach; offset++) {
-      weights += exp(-0.5 * pow(offset / columnSigma, 2));
+    // The weights of the columns 0..columnReach from the middle, and the
+    // reads that take them: the middle column alone, then each pair of
+    // neighbours (2k - 1, 2k) on either side in one bilinear read at the point
+    // where their weights balance (a last column without a neighbour is read
+    // alone, at its own middle).
+    final weights = [
+      for (int offset = 0; offset <= columnReach; offset++)
+        exp(-0.5 * pow(offset / columnSigma, 2)),
+    ];
+    final total =
+        weights[0] + 2 * weights.skip(1).fold<double>(0.0, (a, b) => a + b);
+    final pairs = (columnReach + 1) ~/ 2;
+    _glowShader
+      ..setFloat(0, 0.0)
+      ..setFloat(_glowReads, weights[0] / total);
+    for (int i = 1; i < _glowReads; i++) {
+      final near = 2 * i - 1;
+      final far = 2 * i;
+      final wNear = near <= columnReach ? weights[near] : 0.0;
+      final wFar = far <= columnReach ? weights[far] : 0.0;
+      final w = wNear + wFar;
+      _glowShader
+        ..setFloat(i, w > 0 ? (near * wNear + far * wFar) / w : 0.0)
+        ..setFloat(_glowReads + i, w / total);
     }
     _glowShader
-      ..setFloat(0, color.r * alpha)
-      ..setFloat(1, color.g * alpha)
-      ..setFloat(2, color.b * alpha)
-      ..setFloat(3, alpha)
-      ..setFloat(4, width.toDouble())
-      ..setFloat(5, height.toDouble())
-      ..setFloat(6, columnSigma)
-      ..setFloat(7, columnReach.toDouble())
-      ..setFloat(8, 1 / weights)
-      ..setImageSampler(0, columns);
+      ..setFloat(2 * _glowReads, color.r * alpha)
+      ..setFloat(2 * _glowReads + 1, color.g * alpha)
+      ..setFloat(2 * _glowReads + 2, color.b * alpha)
+      ..setFloat(2 * _glowReads + 3, alpha)
+      ..setFloat(2 * _glowReads + 4, width.toDouble())
+      ..setFloat(2 * _glowReads + 5, height.toDouble())
+      ..setFloat(2 * _glowReads + 6, pairs.toDouble());
+    _glowShader.setImageSampler(0, columns, filterQuality: FilterQuality.low);
     final glowRecorder = ui.PictureRecorder();
     Canvas(glowRecorder).drawRect(source, Paint()..shader = _glowShader);
     final glowPicture = glowRecorder.endRecording();
