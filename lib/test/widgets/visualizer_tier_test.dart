@@ -175,22 +175,23 @@ void main() {
       }
     });
 
-    test('Neon Street runs its own T0 shader on T0 alone', () {
-      final street = SceneRegistry.neonStreet.passes.singleWhere(
-        (p) => p.t0ShaderAsset != null,
-      );
-      expect(
-        street.shaderAssetForTier(VisualizerTier.t0),
-        'lib/shaders/visualizer/neon_street_street_t0.frag',
-      );
-      expect(
-        street.shaderAssetForTier(VisualizerTier.t1),
-        'lib/shaders/visualizer/neon_street_street_lite.frag',
-      );
-      expect(
-        street.shaderAssetForTier(VisualizerTier.t2),
-        'lib/shaders/visualizer/neon_street_street.frag',
-      );
+    test('Neon Street and CRT Wall run their own T0 shaders on T0 alone', () {
+      const dir = 'lib/shaders/visualizer';
+      for (final (spec, name) in [
+        (SceneRegistry.neonStreet, 'neon_street_street'),
+        (SceneRegistry.crtWall, 'crt_wall_view'),
+      ]) {
+        final pass = spec.passes.singleWhere((p) => p.t0ShaderAsset != null);
+        expect(
+          pass.shaderAssetForTier(VisualizerTier.t0),
+          '$dir/${name}_t0.frag',
+        );
+        expect(
+          pass.shaderAssetForTier(VisualizerTier.t1),
+          '$dir/${name}_lite.frag',
+        );
+        expect(pass.shaderAssetForTier(VisualizerTier.t2), '$dir/$name.frag');
+      }
     });
 
     test('persists manual tier override and clears cleanly back to Auto', () async {

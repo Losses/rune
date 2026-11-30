@@ -1249,6 +1249,11 @@ vec3 poolOf(vec2 cell) {
 }
 
 float samplePool(vec3 p, vec2 firstPool) {
+#ifdef RV_T0
+  // T0 leaves out the pools of light on the wall, as a pool strength of 0
+  // does: reading nine pools was about a fifth of the frame on the Mali-G52.
+  return 1.0;
+#else
   vec2 base = floor(p.xy / POOL_CELL);
   vec2 rel = base - firstPool;
   bool planned = rel.x >= 1.0 && rel.y >= 1.0 && rel.x <= float(PLAN_POOLS - 2) && rel.y <= float(PLAN_POOLS - 2);
@@ -1266,6 +1271,7 @@ float samplePool(vec3 p, vec2 firstPool) {
     }
   }
   return mix(1.0, 0.45 + 0.7 * min(sum, 1.2), rvReadParam(24.0));
+#endif
 }
 
 vec3 lit(vec3 albedo, vec3 n, vec3 d, float key, float open, float shine, float sharp, vec3 extra, vec3 stKey) {

@@ -149,6 +149,7 @@ flutter:
     - lib/shaders/visualizer/crt_wall_scope.frag
     - lib/shaders/visualizer/crt_wall_view.frag
     - lib/shaders/visualizer/crt_wall_view_lite.frag
+    - lib/shaders/visualizer/crt_wall_view_t0.frag
     - lib/shaders/visualizer/emoji_tunnel.frag
     - lib/shaders/visualizer/emoji_tunnel_lite.frag
     - lib/shaders/visualizer/growth_view.frag
