@@ -365,12 +365,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
   c += stCol(2) * core * (pow(ahead, 1500.0 * zoom) * 8.0 + pow(ahead, 150.0 * zoom) * 1.0 + pow(ahead, 14.0 * zoom) * 0.15);
   c += stCol(3) * core * pow(ahead, 8.0 * zoom) * 0.04;
   vec2 roundDir = normalize(d.xy + vec2(1e-6, 0.0));
-#ifdef RV_LITE
-  // T0/T1 read the rays' and the haze's noise from the noise texture.
-  float rays = pow(0.5 + 0.5 * rvNoiseTex(roundDir * 5.0 + vec2(phase * 0.05, 0.0)), 6.0);
-#else
-  float rays = pow(0.5 + 0.5 * rv_noise(roundDir * 5.0 + vec2(phase * 0.05, 0.0)), 6.0);
-#endif
+  float rays = pow(0.5 + 0.5 * rvLiteNoise(roundDir * 5.0 + vec2(phase * 0.05, 0.0)), 6.0);
   c += stCol(4) * core * rays * pow(ahead, 30.0 * zoom) * 1.5;
 
   float a = dot(d.xy, d.xy);
@@ -428,11 +423,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
   float radiusHaze = 13.0;
   float th = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radiusHaze * radiusHaze), 0.0))) / a;
   vec3 ph = o + d * th;
-#ifdef RV_LITE
-  float nh = rvFbmTex(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 3);
-#else
-  float nh = rv_fbm(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 3);
-#endif
+  float nh = rvLiteFbm(vec2(ph.x * 0.07 + ph.z * 0.015, ph.y * 0.07 - ph.z * 0.01), 3);
   c += stCol(10) * smoothstep(0.1, 0.5, nh) * 0.22 * pClouds * exp(-th * 0.012);
   return c;
 }

@@ -45,10 +45,61 @@ void main() {
     }
   });
 
-  test('the noise texture is bundled and Emoji Tunnel binds it', () {
+  test('the noise texture is bundled and the scenes reading it bind it', () {
     final pubspec = File('pubspec.yaml').readAsStringSync();
     expect(pubspec, contains('    - $kNoiseTextureAsset\n'));
-    final view = SceneRegistry.emojiTunnel.passes.single;
-    expect(view.inputs.whereType<PassInputNoise>(), hasLength(1));
+    for (final (spec, passId) in [
+      (SceneRegistry.emojiTunnel, 'out'),
+      (SceneRegistry.toriiSea, 'out'),
+      (SceneRegistry.neonStreet, 'street'),
+    ]) {
+      final pass = spec.passes.singleWhere((p) => p.id == passId);
+      expect(pass.inputs.whereType<PassInputNoise>(), hasLength(1),
+          reason: spec.id);
+    }
   });
+
+  // The renderer binds pass inputs to samplers by position, so every shader a
+  // pass runs on some tier declares one sampler per input, in input order.
+  test('every pass binds one input per sampler, the noise at uNoise', () {
+    for (final spec in SceneRegistry.all) {
+      for (final pass in spec.passes) {
+        final assets = {
+          pass.shaderAsset,
+          if (pass.liteShaderAsset != null) pass.liteShaderAsset!,
+          if (pass.t0ShaderAsset != null) pass.t0ShaderAsset!,
+        };
+        for (final asset in assets) {
+          final samplers = _samplersOf(File(asset));
+          expect(samplers, hasLength(pass.inputs.length), reason: asset);
+          for (var i = 0; i < pass.inputs.length; i++) {
+            expect(
+              samplers[i] == 'uNoise',
+              pass.inputs[i] is PassInputNoise,
+              reason: '$asset sampler $i is ${samplers[i]}',
+            );
+          }
+        }
+      }
+    }
+  });
+}
+
+/// `uniform sampler2D` names in declaration order, following quoted
+/// `#include`s from the shader's directory.
+List<String> _samplersOf(File shader, [Set<String>? seen]) {
+  final included = seen ?? <String>{};
+  if (!included.add(shader.path)) return const [];
+  final names = <String>[];
+  for (final line in shader.readAsLinesSync()) {
+    final include = RegExp(r'^#include "([^"]+)"').firstMatch(line);
+    if (include != null) {
+      final path = '${shader.parent.path}/${include.group(1)}';
+      names.addAll(_samplersOf(File(path), included));
+      continue;
+    }
+    final sampler = RegExp(r'^uniform sampler2D (\w+);').firstMatch(line);
+    if (sampler != null) names.add(sampler.group(1)!);
+  }
+  return names;
 }

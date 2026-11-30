@@ -26,3 +26,21 @@ float rvFbmTex(vec2 p, int octaves) {
   }
   return sum;
 }
+
+// rv_noise and rv_fbm for code every tier shares: the lite shaders read the
+// texture, T2/T3 compute the noise.
+float rvLiteNoise(vec2 p) {
+#ifdef RV_LITE
+  return rvNoiseTex(p);
+#else
+  return rv_noise(p);
+#endif
+}
+
+float rvLiteFbm(vec2 p, int octaves) {
+#ifdef RV_LITE
+  return rvFbmTex(p, octaves);
+#else
+  return rv_fbm(p, octaves);
+#endif
+}

@@ -13,6 +13,8 @@ uniform vec4 uAccent;
 
 uniform sampler2D uState;
 #include "state_helpers.glsl"
+uniform sampler2D uNoise;
+#include "noise_tex.glsl"
 
 const float FAR = 1500.0;
 const int TORII = 384;
@@ -840,7 +842,7 @@ vec3 sky(vec3 d, Light l, float quality) {
   if (d.y > 0.01) {
     vec2 uv = d.xz / (d.y + 0.08) * 0.7 + vec2(uTimeInfo.z * 0.004, 0.0);
     int dropOct = int(clamp(floor((1.0 - quality) * 4.0 + 0.5), 0.0, 3.0));
-    float n = rv_fbm(uv * 1.3, 5 - dropOct);
+    float n = rvLiteFbm(uv * 1.3, 5 - dropOct);
     float cover = smoothstep(0.35 - 0.55 * l.clouds, 0.6, n + 0.25);
     vec3 lit = mix(l.horizon * 0.9, l.sky_colour * 0.35 + l.horizon * 0.5, pow(s, 3.0));
     c = mix(c, lit * (0.75 + 0.35 * n), cover * smoothstep(0.01, 0.15, d.y) * min(l.clouds + 0.3, 1.0));
@@ -853,10 +855,10 @@ vec3 sky(vec3 d, Light l, float quality) {
   if (d.y > -0.002 && d.y < 0.06) {
     float az = atan(d.x, d.z);
     float stacks = rvReadParam(63.0);
-    float big = max(rv_noise(vec2(az * 3.0, 0.5)) - 0.12, 0.0);
-    float small = max(rv_noise(vec2(az * 11.0, 2.5)) - 0.3, 0.0);
+    float big = max(rvLiteNoise(vec2(az * 3.0, 0.5)) - 0.12, 0.0);
+    float small = max(rvLiteNoise(vec2(az * 11.0, 2.5)) - 0.3, 0.0);
     float h = big * 0.09 * stacks * 2.0 + small * 0.05 * stacks * 2.0;
-    float edge = h + 0.004 * rv_noise(vec2(az * 90.0, 4.0));
+    float edge = h + 0.004 * rvLiteNoise(vec2(az * 90.0, 4.0));
     if (d.y < edge) {
       vec3 rock = vec3(0.05, 0.05, 0.055) * (l.ambient + l.sun_colour * 0.15);
       c = mix(rock, l.horizon, 0.55);
