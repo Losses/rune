@@ -194,16 +194,17 @@ void main() {
       }
     });
 
-    test('CRT Wall draws its view at 0.75 scale on T0 alone', () {
-      final view =
-          SceneRegistry.crtWall.passes.singleWhere((p) => p.id == 'out');
-      expect(view.scaleForTier(VisualizerTier.t0), 0.75);
-      for (final tier in [
-        VisualizerTier.t1,
-        VisualizerTier.t2,
-        VisualizerTier.t3,
-      ]) {
-        expect(view.scaleForTier(tier), 1.0);
+    test('CRT Wall and Emoji Tunnel draw at 0.75 scale on T0 alone', () {
+      for (final spec in [SceneRegistry.crtWall, SceneRegistry.emojiTunnel]) {
+        final view = spec.passes.singleWhere((p) => p.id == 'out');
+        expect(view.scaleForTier(VisualizerTier.t0), 0.75, reason: spec.id);
+        for (final tier in [
+          VisualizerTier.t1,
+          VisualizerTier.t2,
+          VisualizerTier.t3,
+        ]) {
+          expect(view.scaleForTier(tier), 1.0, reason: spec.id);
+        }
       }
       final armillary = SceneRegistry.armillary.passes.single;
       expect(armillary.scaleForTier(VisualizerTier.t0), armillary.scale);

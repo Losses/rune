@@ -69,6 +69,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/emoji_tunnel.frag',
         liteShaderAsset: 'lib/shaders/visualizer/emoji_tunnel_lite.frag',
         scale: 1.0,
+        t0Scale: 0.75,
         inputs: [
           PassInput.state(),
           PassInput.asset(0),
