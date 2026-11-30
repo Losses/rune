@@ -4,10 +4,12 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:provider/provider.dart';
 
 import '../../utils/settings_manager.dart';
 import '../../bindings/bindings.dart';
 import '../../constants/configurations.dart';
+import '../../providers/visualizer_tier.dart';
 
 class FFTVisualizerRegistry {
   static final FFTVisualizerRegistry _instance =
@@ -91,9 +93,48 @@ class FFTBars extends ChangeNotifier {
   void changed() => notifyListeners();
 }
 
+/// How far the bars move towards the spectrum in [ticks] ticks, moving
+/// [step] of the way on each: one repaint after [ticks] ticks leaves them
+/// where [ticks] repaints would.
+double spectrumStep(double step, int ticks) =>
+    ticks == 1 ? step : 1 - pow(1 - step, ticks).toDouble();
+
+/// When the spectrum repaints. On T0 and T1 it repaints at the visualizer's
+/// frame rate for the tier, paced as ShaderGraphRenderer paces scenes: a tick
+/// at least 0.85 of a frame of [TierProfile.targetFps] after the last paint
+/// (on a 60 Hz screen, every third tick on T0 and every second on T1). On T2
+/// and T3 every tick repaints.
+class SpectrumPace {
+  Duration? _last;
+  int _ticks = 0;
+
+  /// Counts the tick at [elapsed] and, if the spectrum repaints on it,
+  /// returns the ticks since the last repaint, this one included; returns
+  /// null for a tick it skips. [targetFps] is null where every tick repaints.
+  int? tick(Duration elapsed, int? targetFps) {
+    _ticks++;
+    final last = _last;
+    if (targetFps != null && last != null) {
+      final interval = Duration(microseconds: (850000 / targetFps).round());
+      if (elapsed - last < interval) return null;
+    }
+    _last = elapsed;
+    final ticks = _ticks;
+    _ticks = 0;
+    return ticks;
+  }
+
+  /// Forgets the last repaint, for a ticker that starts again from zero.
+  void reset() {
+    _last = null;
+    _ticks = 0;
+  }
+}
+
 class FFTVisualizeState extends State<FFTVisualize>
     with SingleTickerProviderStateMixin {
   final _bars = FFTBars();
+  final _pace = SpectrumPace();
   SpectrumGlow? _glow;
   List<double> _targetFftValues = [];
   late final Ticker _ticker = createTicker(_onTick);
@@ -134,13 +175,26 @@ class FFTVisualizeState extends State<FFTVisualize>
       if (!_hasData) {
         _hasData = true;
         if (!_ticker.isTicking) {
+          _pace.reset();
           _ticker.start();
         }
       }
     });
   }
 
+  /// The frame rate the spectrum keeps to, or null to repaint every tick.
+  int? _targetFps() {
+    try {
+      final tier = context.read<VisualizerTierProvider>().effectiveTier;
+      return tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   void _onTick(Duration elapsed) {
+    final ticks = _pace.tick(elapsed, _targetFps());
+    if (ticks == null) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastUpdateTime > 168) {
       final current = _bars.values;
@@ -158,7 +212,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       _hasData = false;
     }
 
-    _lerpedFftValues();
+    _lerpedFftValues(ticks);
     _bars.changed();
   }
 
@@ -205,7 +259,9 @@ class FFTVisualizeState extends State<FFTVisualize>
     );
   }
 
-  void _lerpedFftValues() {
+  /// Moves the bars towards the spectrum as [ticks] ticks of the per-tick
+  /// step would, so that a slower repaint keeps their speed.
+  void _lerpedFftValues(int ticks) {
     if (_targetFftValues.isEmpty) return;
 
     var current = _bars.values;
@@ -213,12 +269,9 @@ class FFTVisualizeState extends State<FFTVisualize>
       current = _bars.values = List.filled(_targetFftValues.length, 0.0);
     }
 
+    final t = spectrumStep(_mildSpectrum ? 0.08 : 0.2, ticks);
     for (int i = 0; i < current.length; i++) {
-      current[i] = ui.lerpDouble(
-        current[i],
-        _targetFftValues[i],
-        _mildSpectrum ? 0.08 : 0.2,
-      )!;
+      current[i] = ui.lerpDouble(current[i], _targetFftValues[i], t)!;
     }
   }
 }
