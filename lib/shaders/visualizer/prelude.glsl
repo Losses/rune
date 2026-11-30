@@ -165,6 +165,25 @@ float rv_band(float x, float a, float b, float aa) {
   return smoothstep(a - aa, a + aa, x) * smoothstep(b + aa, b - aa, x);
 }
 
+// atan(y, x) for hot paths. The lite shaders (T0/T1) use a polynomial
+// (Abramowitz and Stegun 4.4.49, error under 1.2e-5 rad), which compiles to
+// less code than the built-in on the Mali-G52: it took 1.8 ms off Emoji
+// Tunnel's T0 frame and 1 ms off Armillary's. T2/T3 keep the built-in.
+float rv_atan2(float y, float x) {
+#ifdef RV_LITE
+  float ax = abs(x);
+  float ay = abs(y);
+  float a = min(ax, ay) / max(max(ax, ay), 1e-30);
+  float s = a * a;
+  float r = a * (0.9998660 + s * (-0.3302995 + s * (0.1801410 + s * (-0.0851330 + s * 0.0208351))));
+  r = (ay > ax) ? 1.5707963 - r : r;
+  r = (x < 0.0) ? 3.1415927 - r : r;
+  return (y < 0.0) ? -r : r;
+#else
+  return atan(y, x);
+#endif
+}
+
 vec2 rv_rotate(vec2 p, float a) {
   float c = cos(a);
   float s = sin(a);

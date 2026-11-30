@@ -378,7 +378,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
     float lines = 40.0 + 40.0 * w;
     float t = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radius * radius), 0.0))) / a;
     vec3 p = o + d * t;
-    float cell = (atan(p.y, p.x) / 6.2831853 + 0.5) * lines;
+    float cell = (rv_atan2(p.y, p.x) / 6.2831853 + 0.5) * lines;
     float idx = floor(cell);
     vec2 key = vec2(idx, w * 7.0);
     if (etHash(key + 0.1) < pLines) {
@@ -401,7 +401,7 @@ vec3 backdrop(vec3 o, vec3 d, float pixel, float phase, float focal) {
     float radius = 2.4 + 2.6 * w;
     float t = (-b + sqrt(max(b * b - a * (dot(o.xy, o.xy) - radius * radius), 0.0))) / a;
     vec3 p = o + d * t;
-    float around = (atan(p.y, p.x) / 6.2831853 + 0.5) * 70.0;
+    float around = (rv_atan2(p.y, p.x) / 6.2831853 + 0.5) * 70.0;
     float along = p.z / 1.3;
     vec2 cell = floor(vec2(around, along));
     vec2 key = cell + vec2(w * 131.0, 0.0);

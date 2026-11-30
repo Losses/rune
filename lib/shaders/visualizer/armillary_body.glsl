@@ -225,7 +225,7 @@ RingAt offRing(vec3 o, vec3 d, vec3 rx, vec3 ry, vec3 rz, float r, float amp, Ri
     return atRing;
   }
   vec3 q = o + d * h.y - CENTRE;
-  float at = fract(atan(dot(q, ry), dot(q, rx)) / 6.2831853) * 96.0;
+  float at = fract(rv_atan2(dot(q, ry), dot(q, rx)) / 6.2831853) * 96.0;
   float k = floor(at);
   vec2 nodes = near.nodes;
   if (abs(k - near.k) > 0.5) {
@@ -443,14 +443,14 @@ vec3 ringMarks(
       if (tp > 0.0) {
         vec3 q = o + d * tp - c0;
         crossing = length(q);
-        angleX = atan(dot(q, ry), dot(q, rx));
+        angleX = rv_atan2(dot(q, ry), dot(q, rx));
         again = 2.0 * sqrt(crossing * max(lowest, 0.0)) * sin(4.712389 / n) * abs(den) < reach * 1.01;
       }
     }
     if (again) {
       vec4 near = nearestOnCircle(o, d, rz, r);
       vec3 qn = near.yzw - c0;
-      angleY = atan(dot(qn, ry), dot(qn, rx));
+      angleY = rv_atan2(dot(qn, ry), dot(qn, rx));
     }
 
     vec3 best = vec3(0.0);
@@ -612,7 +612,7 @@ void main() {
     vec3 vAxis = cross(nn.xyz, uAxis);
     vec2 at = vec2(dot(q, uAxis), dot(q, vAxis)) / max(pos.w, 1e-5);
     float sector = 6.2831853 / max(nn.w, 3.0);
-    float a = (fract(atan(at.y, at.x) / sector) - 0.5) * sector;
+    float a = (fract(rv_atan2(at.y, at.x) / sector) - 0.5) * sector;
     vec2 w = length(at) * vec2(cos(a), sin(a));
     float off = length(vec2(w.x - cos(sector * 0.5), max(abs(w.y) - sin(sector * 0.5), 0.0)));
     float gap = off * pos.w / max(tp * pixel, 1e-6) * max(abs(den), 0.3);
