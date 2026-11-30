@@ -3,8 +3,8 @@
 use std::f32::consts::TAU;
 
 use crate::scene::rv::{
-    UpdateContext, V2, V3, V4, fract, mix, rv_linear_to_oklab, rv_oklab_to_linear, rv_unit, v2, v3,
-    v4,
+    UpdateContext, V2, V3, V4, fract, mix, rv_float24, rv_linear_to_oklab, rv_oklab_to_linear,
+    rv_unit, v2, v3, v4,
 };
 
 const HALF: f32 = 3.6;
@@ -846,13 +846,16 @@ impl NeonStreetState {
         for r in &self.theme_ramp {
             out.extend_from_slice(&[r.0, r.1, r.2, r.3]);
         }
-        // 40..264: row_sign[56]
-        for v in &self.row_sign {
-            out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
-        }
-        // 264..488: row_shop[56]
-        for v in &self.row_shop {
-            out.extend_from_slice(&[v.0, v.1, v.2, v.3]);
+        // 40..264: row_sign[56] and 264..488: row_shop[56]. The street's hit
+        // search reads these rows from `uHead` and its shading reads them from
+        // the state texture, so they are written as the texture holds them.
+        for v in self.row_sign.iter().chain(&self.row_shop) {
+            out.extend_from_slice(&[
+                rv_float24(v.0),
+                rv_float24(v.1),
+                rv_float24(v.2),
+                rv_float24(v.3),
+            ]);
         }
         // 488..712: row_front[56]
         for v in &self.row_front {
@@ -883,6 +886,7 @@ impl NeonStreetState {
 mod tests {
     use crate::builtin;
     use crate::rhythm::Rhythm;
+    use crate::scene::rv::rv_float24;
     use crate::scene::{FrameInput, Scene};
     use std::time::Instant;
 
@@ -933,5 +937,14 @@ mod tests {
         assert!(last_state.iter().any(|&v| v != 0.0));
         assert!(last_post.len() >= 5);
         assert!((last_post[4] - 0.0012).abs() < 1e-6);
+
+        // The hit search reads the sign and shop rows (40..488) from `uHead`
+        // while the shading reads them from the state texture; both copies
+        // only match when the rows are written as Float24 holds them.
+        let rows = &last_state[40..488];
+        assert!(rows.iter().any(|&v| v != v.round()), "rows hold fractions");
+        for (i, &v) in rows.iter().enumerate() {
+            assert_eq!(rv_float24(v), v, "state float {} is not Float24", 40 + i);
+        }
     }
 }

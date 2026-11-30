@@ -435,6 +435,48 @@ pub fn rv_hue_rotate(c: V3, a: f32) -> V3 {
     rv_oklab_to_linear(v3(lab.0, rot.0, rot.1)).max(V3::ZERO)
 }
 
+/// The value state float `v` reads back as from the state texture: the
+/// Float24 cell that `StatePacker.packCell` writes (16-bit mantissa rounded
+/// half up, exponents -62..63, smaller magnitudes as 0), decoded as
+/// `rvUnpackFloat24` does. State that a shader reads both from the texture and
+/// from the `uHead` uniforms is written this way, so the two copies are equal.
+pub fn rv_float24(v: f32) -> f32 {
+    let x = f64::from(v);
+    let tiny = 2f64.powi(-62);
+    if !x.is_finite() || x.abs() < tiny {
+        return 0.0;
+    }
+    let a = x.abs();
+    let mut exp = a.log2().floor() as i32;
+    let mut pow2 = 2f64.powi(exp);
+    if a < pow2 {
+        exp -= 1;
+        pow2 *= 0.5;
+    } else if a >= pow2 * 2.0 {
+        exp += 1;
+        pow2 *= 2.0;
+    }
+    if exp < -62 {
+        return 0.0;
+    }
+    let (exp, q) = if exp > 63 {
+        (63, 65_535.0)
+    } else {
+        let q = ((a / pow2 - 1.0) * 65_536.0 + 0.5).floor();
+        if q >= 65_536.0 {
+            if exp + 1 > 63 {
+                (63, 65_535.0)
+            } else {
+                (exp + 1, 0.0)
+            }
+        } else {
+            (exp, q.max(0.0))
+        }
+    };
+    let decoded = (1.0 + q / 65_536.0) * 2f64.powi(exp);
+    (if x < 0.0 { -decoded } else { decoded }) as f32
+}
+
 #[inline]
 pub fn rv_dt(dt: f32) -> f32 {
     dt.min(0.05)
@@ -565,5 +607,44 @@ impl UpdateContext<'_> {
     #[inline]
     pub fn dt(&self) -> f32 {
         self.frame.dt.min(0.05)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rv_float24;
+
+    #[test]
+    fn float24_keeps_values_it_can_hold() {
+        for v in [0.0, 1.0, -1.0, 4.5, 0.25, 3.2, 1.5 + 1.0 / 65_536.0, 1e6] {
+            let held = rv_float24(v);
+            assert_eq!(rv_float24(held), held, "{v} is not stable");
+        }
+        assert_eq!(rv_float24(1.0), 1.0);
+        assert_eq!(rv_float24(-4.5), -4.5);
+        assert_eq!(rv_float24(1.5 + 1.0 / 65_536.0), 1.5 + 1.0 / 65_536.0);
+    }
+
+    #[test]
+    fn float24_rounds_the_mantissa_to_sixteen_bits() {
+        // 1 + 1/2^17 is half way between two Float24 values and rounds up.
+        assert_eq!(rv_float24(1.0 + 1.0 / 131_072.0), 1.0 + 1.0 / 65_536.0);
+        assert_eq!(rv_float24(1.0 + 1.0 / 262_144.0), 1.0);
+        // A mantissa that rounds past 2 carries into the exponent.
+        assert_eq!(rv_float24(2.0 - 1.0 / 262_144.0), 2.0);
+        let third = rv_float24(1.0 / 3.0);
+        assert!((f64::from(third) - 1.0 / 3.0).abs() <= 0.5 / 65_536.0 / 2.0);
+        assert_ne!(third, 1.0 / 3.0);
+    }
+
+    #[test]
+    fn float24_drops_what_the_texture_cannot_hold() {
+        assert_eq!(rv_float24(f32::NAN), 0.0);
+        assert_eq!(rv_float24(f32::INFINITY), 0.0);
+        assert_eq!(rv_float24(1e-20), 0.0);
+        assert_eq!(
+            rv_float24(1e30),
+            (1.0 + 65_535.0 / 65_536.0) * 2f32.powi(63)
+        );
     }
 }
