@@ -49,11 +49,7 @@ float stWordLen(float w) {
 float stWordChar(float w, float ci) {
   int wi = int(clamp(floor(w + 0.5), 0.0, 90.0));
   int cii = int(clamp(floor(ci + 0.5), 0.0, 3.0));
-  vec4 chars = rvReadStateV4(1384.0 + float(wi) * 5.0);
-  if (cii == 0) return chars.x;
-  if (cii == 1) return chars.y;
-  if (cii == 2) return chars.z;
-  return chars.w;
+  return rvReadStateF(1384.0 + float(wi) * 5.0 + float(cii));
 }
 
 float nsIzakayaWord(int i) {
