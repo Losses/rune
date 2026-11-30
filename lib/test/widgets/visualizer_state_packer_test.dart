@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -52,6 +53,57 @@ void main() {
       expect(StatePacker.unpackCell(bytes, 21, 0), 0.0);
     });
 
+    test('packs every value as the log and pow encoder did', () {
+      final bytes = Uint8List(kStateByteLength);
+      final expected = Uint8List(4);
+      final values = <double>[
+        0.0,
+        -0.0,
+        double.nan,
+        double.infinity,
+        double.negativeInfinity,
+        double.minPositive,
+        kFloat24MinNormal,
+        kFloat24MinNormal * 0.999,
+        -kFloat24MinNormal,
+        math.pow(2.0, 63).toDouble(),
+        math.pow(2.0, 64).toDouble(),
+        -1e30,
+        1.0 + 1.0 / 131072.0,
+        1.0 + 3.0 / 131072.0,
+        2.0 - 1.0 / 262144.0,
+        math.pow(2.0, 63).toDouble() * (2.0 - 1.0 / 262144.0),
+      ];
+      final random = math.Random(24);
+      final f32 = ByteData(4);
+      final f64 = ByteData(8);
+      for (var i = 0; i < 200000; i++) {
+        switch (i % 3) {
+          case 0:
+            f32.setUint32(0, random.nextInt(1 << 32));
+            values.add(f32.getFloat32(0));
+          case 1:
+            f64.setUint32(0, random.nextInt(1 << 32));
+            f64.setUint32(4, random.nextInt(1 << 32));
+            values.add(f64.getFloat64(0));
+          default:
+            values.add(
+              (random.nextDouble() - 0.5) *
+                  math.pow(10.0, random.nextInt(40) - 20).toDouble(),
+            );
+        }
+      }
+      for (final value in values) {
+        StatePacker.packCell(bytes, 0, 0, value);
+        _referencePack(expected, value);
+        expect(
+          bytes.sublist(0, 4),
+          expected,
+          reason: '$value (${_bitsOf(value)})',
+        );
+      }
+    });
+
     test('writes audio, music, and state', () {
       final packer = StatePacker();
       final customState = List<double>.generate(600, (i) => (i - 250) * 12.5);
@@ -75,4 +127,61 @@ void main() {
       expect(StatePacker.requiredHeightFor(40000), 256);
     });
   });
+}
+
+String _bitsOf(double value) {
+  final b = ByteData(8)..setFloat64(0, value);
+  return b.getUint64(0).toRadixString(16);
+}
+
+/// The encoder StatePacker.packCell used before it read the double's bits:
+/// floor(log2), pow and `floor(mantissa * 65536 + 0.5)` on doubles.
+void _referencePack(Uint8List out, double value) {
+  out[3] = 255;
+  if (!value.isFinite || value.abs() < kFloat24MinNormal) {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    return;
+  }
+  final signBit = value < 0 ? 128 : 0;
+  final absVal = value.abs();
+  var exp = (math.log(absVal) / math.ln2).floor();
+  var pow2 = math.pow(2.0, exp).toDouble();
+  if (absVal < pow2) {
+    exp -= 1;
+    pow2 *= 0.5;
+  } else if (absVal >= pow2 * 2.0) {
+    exp += 1;
+    pow2 *= 2.0;
+  }
+  if (exp < -62) {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    return;
+  }
+  int expBiased;
+  int q;
+  if (exp > 63) {
+    expBiased = 126;
+    q = 65535;
+  } else {
+    expBiased = exp + 63;
+    final mant = (absVal / pow2) - 1.0;
+    q = (mant * 65536.0 + 0.5).floor();
+    if (q >= 65536) {
+      q = 0;
+      expBiased += 1;
+      if (expBiased > 126) {
+        expBiased = 126;
+        q = 65535;
+      }
+    } else if (q < 0) {
+      q = 0;
+    }
+  }
+  out[0] = signBit | expBiased;
+  out[1] = (q >> 8) & 0xFF;
+  out[2] = q & 0xFF;
 }

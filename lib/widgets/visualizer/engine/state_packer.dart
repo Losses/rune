@@ -71,34 +71,24 @@ class StatePacker {
       return;
     }
     final offset = (row * kStateTextureWidth + col) * 4;
-    if (!value.isFinite || value.abs() < kFloat24MinNormal) {
+    // The exponent and the top of the mantissa come straight from the
+    // double's bits: the same rounding as `floor(mantissa * 65536 + 0.5)`
+    // without a log and a pow per value, which the visualizer pays for every
+    // state float every frame.
+    _bits.setFloat64(0, value, Endian.big);
+    final hi = _bits.getUint32(0, Endian.big);
+    final lo = _bits.getUint32(4, Endian.big);
+    final exp = ((hi >> 20) & 0x7FF) - 1023;
+    // Zero, subnormals, NaN and infinity (exponent field 0 or 0x7FF) and
+    // magnitudes below 2^-62 all land here.
+    if (exp < -62 || exp > 1023) {
       bytes[offset] = 0;
       bytes[offset + 1] = 0;
       bytes[offset + 2] = 0;
       bytes[offset + 3] = 255;
       return;
     }
-
-    final signBit = value < 0 ? 128 : 0;
-    final absVal = value.abs();
-    var exp = (math.log(absVal) / math.ln2).floor();
-    var pow2 = math.pow(2.0, exp).toDouble();
-    if (absVal < pow2) {
-      exp -= 1;
-      pow2 *= 0.5;
-    } else if (absVal >= pow2 * 2.0) {
-      exp += 1;
-      pow2 *= 2.0;
-    }
-
-    if (exp < -62) {
-      bytes[offset] = 0;
-      bytes[offset + 1] = 0;
-      bytes[offset + 2] = 0;
-      bytes[offset + 3] = 255;
-      return;
-    }
-
+    final signBit = (hi >> 31) << 7;
     int expBiased;
     int q;
     if (exp > 63) {
@@ -106,8 +96,8 @@ class StatePacker {
       q = 65535;
     } else {
       expBiased = exp + 63;
-      final mant = (absVal / pow2) - 1.0;
-      q = (mant * 65536.0 + 0.5).floor();
+      // The 52-bit mantissa rounded half up to 16 bits.
+      q = ((((hi & 0xFFFFF) << 32) | lo) + (1 << 35)) >> 36;
       if (q >= 65536) {
         q = 0;
         expBiased += 1;
@@ -115,8 +105,6 @@ class StatePacker {
           expBiased = 126;
           q = 65535;
         }
-      } else if (q < 0) {
-        q = 0;
       }
     }
 
@@ -125,6 +113,8 @@ class StatePacker {
     bytes[offset + 2] = q & 0xFF;
     bytes[offset + 3] = 255;
   }
+
+  static final ByteData _bits = ByteData(8);
 
   /// Decode cell `(col, row)` back to floating-point value (matches GLSL
   /// `rvUnpackFloat24` in `prelude.glsl`).
