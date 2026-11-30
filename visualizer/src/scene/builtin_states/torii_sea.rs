@@ -846,14 +846,16 @@ impl ToriiSeaState {
         let through = p_at(ctx.params, P_THROUGH);
         let scatter = p_at(ctx.params, P_SCATTER);
         let sp = p_at(ctx.params, P_SPACING);
+        // T0 draws no strays: they cost a tenth of its frame on the Mali-G52.
         let stray_keep = if ctx.frame.quality < 0.30 {
-            0.25
+            0.0
         } else if ctx.frame.quality < 0.60 {
             0.55
         } else {
             1.0
         };
-        let gate_stride: i64 = if ctx.frame.quality < 0.30 { 2 } else { 1 };
+        // T0 keeps every third gate of the line, a fifth less of its frame.
+        let gate_stride: i64 = if ctx.frame.quality < 0.30 { 3 } else { 1 };
 
         let low = (-0.3f32).max(through + 1.0 - 4.28 * 0.85);
         let reach =
@@ -878,10 +880,11 @@ impl ToriiSeaState {
                     continue;
                 }
                 let i = here + k * way;
-                // T0 keeps every second gate, and the strays beside it, by
-                // the gate's own number: counted from the camera's gate, the
-                // kept half swapped for the other each time the camera
-                // passed a gate, and every gate jumped.
+                // T0 keeps every third gate by the gate's own number: counted
+                // from the camera's gate, the kept gates would swap for others
+                // each time the camera passed one, and every gate would jump.
+                // Gates come in at FAR, half a pixel tall at T0's size, so
+                // none appears out of nothing.
                 if (i as i64).rem_euclid(gate_stride) != 0 {
                     continue;
                 }
@@ -1688,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn t0_keeps_the_same_gates_as_the_camera_passes_them() {
+    fn t0_keeps_every_third_gate_and_no_strays_as_the_camera_passes() {
         let b = builtin::find("Torii Sea").expect("Torii Sea scene");
         let mut scene = Scene::load_from(b.source, 48000).unwrap();
         let rhythm = Rhythm::default();
@@ -1715,18 +1718,18 @@ mod tests {
             passed.insert((s[2] / spacing).floor() as i64);
             let listed = s[17] as usize;
             assert!(listed > 0, "frame {f} lists no gates");
+            // Under T0's cap of 72, no listed gate is cut, so none pops in
+            // nearer than FAR.
+            assert!(listed < 72, "frame {f} lists {listed} gates");
             for n in 0..listed {
                 // torii_c[n].w: the gate's number, or -1 - j for stray j.
                 let slot = s[7732 + 4 * n + 3];
-                let number = if slot >= 0.0 {
-                    slot as i64
-                } else {
-                    ((-1.0 - slot) as i64).div_euclid(2)
-                };
+                assert!(slot >= 0.0, "frame {f}: T0 lists stray {slot}");
+                let number = slot as i64;
                 assert_eq!(
-                    number.rem_euclid(2),
+                    number.rem_euclid(3),
                     0,
-                    "frame {f}: gate {number} is not one of the kept half"
+                    "frame {f}: gate {number} is not one of the kept third"
                 );
             }
         }
