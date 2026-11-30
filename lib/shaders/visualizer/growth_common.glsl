@@ -351,6 +351,15 @@ Hit grTrace(
   float rMax = 0.0;
   vec3 passed = abs(cell - first);
   int startK = int(floor(passed.x + passed.y + passed.z));
+#ifdef RV_LITE
+  // Where the ray leaves the tower's box grown by a cell, so each step
+  // compares one distance instead of keeping the box in registers.
+  vec3 lim = sz + CELL;
+  vec3 tA = (mid - lim - o) / d;
+  vec3 tB = (mid + lim - o) / d;
+  vec3 tFar = max(tA, tB);
+  float tStop = min(tOut, min(min(tFar.x, tFar.y), tFar.z));
+#endif
 
   for (int k = 0; k < 90; k++) {
     if (k >= steps - startK) break;
@@ -397,12 +406,18 @@ Hit grTrace(
       cell.z += stp.z;
       next.z += delta.z;
     }
+#ifdef RV_LITE
+    if (tNext > tStop) {
+      break;
+    }
+#else
     vec3 at = o + d * tNext;
     vec3 dm = abs(at - mid);
     vec3 lim = sz + CELL;
     if (dm.x > lim.x || dm.y > lim.y || dm.z > lim.z || tNext > tOut) {
       break;
     }
+#endif
   }
   return hit;
 }

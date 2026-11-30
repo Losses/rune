@@ -136,7 +136,6 @@ void main() {
   vec2 p2 = rv_rotate(pxP, roll) * lens * 0.9;
   vec3 d = normalize(f + right * p2.x + up * p2.y);
 
-  vec3 bg = haze(d, grThemeV3(0), grThemeV3(1), grThemeV3(2), grThemeV3(12));
   // Pass 0 traces the view ray; pass 1 traces the sun ray from the plate it
   // hit, when that face looks at the sun. One grTrace call site serves both,
   // so the tower's traversal is inlined once.
@@ -162,6 +161,8 @@ void main() {
     raySteps = sunSteps(quality);
   }
 
+  // The haze after the traces, so its colour is not held through them.
+  vec3 bg = haze(d, grThemeV3(0), grThemeV3(1), grThemeV3(2), grThemeV3(12));
   vec3 col = bg;
   float depth = 1000.0;
   float pFog = rvReadParam(25.0);
