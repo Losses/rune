@@ -37,6 +37,26 @@ void main() {
     ]);
   });
 
+  // The ticker sleeps between repaints (TierTickerSleep): the frames in
+  // between never tick, and the bars still move as far.
+  test('a spectrum that slept between repaints moves its bars as far', () {
+    final pace = SpectrumPace(TierFramePace());
+    expect(
+      [
+        for (final i in [0, 3, 6, 9]) pace.tick(_frame(i), 20),
+      ],
+      [1, 3, 3, 3],
+    );
+    final on120Hz = SpectrumPace(TierFramePace());
+    Duration at120(int i) => Duration(microseconds: i * 8333);
+    expect(
+      [
+        for (final i in [0, 6, 12]) on120Hz.tick(at120(i), 20, 120),
+      ],
+      [1, 6, 6],
+    );
+  });
+
   test('on T2 and T3 every tick repaints', () {
     expect(_repaints(null, 4), [(0, 1), (1, 1), (2, 1), (3, 1)]);
   });

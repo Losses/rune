@@ -109,28 +109,39 @@ class SpectrumPace {
     : _frames = frames ?? TierFramePace.shared;
 
   final TierFramePace _frames;
-  int _ticks = 0;
 
-  /// Counts the tick of the frame at [frameTime] (its vsync time) and, if the
-  /// spectrum repaints on it, returns the ticks since the last repaint, this
-  /// one included; returns null for a tick it skips. [targetFps] is null
-  /// where every tick repaints.
-  int? tick(Duration frameTime, int? targetFps) {
-    _ticks++;
+  /// The frame time of the last repaint, or a refresh before the first tick
+  /// after a start.
+  Duration? _since;
+
+  /// The tick of the frame at [frameTime] (its vsync time): if the spectrum
+  /// repaints on it, returns the refreshes of a [refreshRate] screen since
+  /// the last repaint, this one included, which the bars move by; returns
+  /// null for a tick it skips. [targetFps] is null where every tick repaints.
+  /// Between repaints the ticker may sleep (TierTickerSleep), so the
+  /// refreshes come from the frame times.
+  int? tick(Duration frameTime, int? targetFps, [double refreshRate = 60]) {
+    final period = Duration(microseconds: (1e6 / refreshRate).round());
+    final since = _since ??= frameTime - period;
     if (targetFps != null && !_frames.due(frameTime, targetFps)) return null;
-    final ticks = _ticks;
-    _ticks = 0;
-    return ticks;
+    _since = frameTime;
+    if (targetFps == null) return 1;
+    return max(
+      1,
+      ((frameTime - since).inMicroseconds / period.inMicroseconds).round(),
+    );
   }
 
-  /// Forgets the ticks counted, for a ticker that starts again.
-  void reset() => _ticks = 0;
+  /// Forgets the last repaint, for a ticker that starts again: its first
+  /// repaint moves the bars by the refreshes since it started.
+  void reset() => _since = null;
 }
 
 class FFTVisualizeState extends State<FFTVisualize>
     with SingleTickerProviderStateMixin {
   final _bars = FFTBars();
   final _pace = SpectrumPace();
+  final _sleep = TierTickerSleep();
   SpectrumGlow? _glow;
   List<double> _targetFftValues = [];
   late final Ticker _ticker = createTicker(_onTick);
@@ -188,11 +199,19 @@ class FFTVisualizeState extends State<FFTVisualize>
     }
   }
 
+  /// The screen's refresh rate, 60 where the platform does not say.
+  double _refreshRate() {
+    final rate = View.maybeOf(context)?.display.refreshRate ?? 0;
+    return rate > 0 ? rate : 60;
+  }
+
   void _onTick(Duration elapsed) {
-    final ticks = _pace.tick(
-      SchedulerBinding.instance.currentFrameTimeStamp,
-      _targetFps(),
-    );
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    final targetFps = _targetFps();
+    final ticks = _pace.tick(frameTime, targetFps, _refreshRate());
+    if (targetFps != null) {
+      _sleep.untilDue(_ticker, TierFramePace.shared, targetFps);
+    }
     if (ticks == null) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastUpdateTime > 168) {
@@ -203,6 +222,7 @@ class FFTVisualizeState extends State<FFTVisualize>
         // spectrum arrives.
         _bars.values = List.filled(current.length, 0.0);
         _bars.changed();
+        _sleep.cancel();
         _ticker.stop();
         return;
       }
@@ -231,6 +251,7 @@ class FFTVisualizeState extends State<FFTVisualize>
     _glow?.dispose();
     _fftSubscription?.cancel();
     _mildSpectrumSubscription?.cancel();
+    _sleep.cancel();
     _ticker.dispose();
     _bars.dispose();
     _registry.unregister(this);

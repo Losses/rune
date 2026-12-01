@@ -12,6 +12,7 @@ import '../../utils/color_brightness.dart';
 import '../../utils/rune_log.dart';
 import 'engine/scenes/scene_registry.dart';
 import 'engine/shader_graph_renderer.dart';
+import 'engine/tier_frame_pace.dart';
 import 'visualizer_controller.dart';
 
 const int _engineTickFps = 60;
@@ -33,6 +34,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   late final VisualizerTierProvider _tierProvider;
   late final ShaderGraphRenderer _renderer;
   late final Ticker _ticker;
+  final _sleep = TierTickerSleep();
 
   StreamSubscription<dynamic>? _frameSub;
   StreamSubscription<dynamic>? _coversSub;
@@ -136,14 +138,21 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
     if (_viewportSize.width < 2 || _viewportSize.height < 2) return;
     final spec = SceneRegistry.byName(frame.sceneName);
+    final profile = _tierProvider.profile;
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
     _renderer.renderFrame(
       spec: spec,
       frame: frame,
       size: _viewportSize,
       devicePixelRatio: _pixelRatio,
-      profile: _tierProvider.profile,
-      frameTime: SchedulerBinding.instance.currentFrameTimeStamp,
+      profile: profile,
+      frameTime: frameTime,
     );
+    // The renderer draws on TierFramePace.shared's frames; between them the
+    // ticker sleeps, on T0 and T1, which draw on fewer frames than refreshes.
+    if (profile.tier.number <= 1) {
+      _sleep.untilDue(_ticker, TierFramePace.shared, profile.targetFps);
+    }
   }
 
   void _syncAccent(Color accent) {
@@ -194,6 +203,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
+    _sleep.cancel();
     _ticker.stop();
     _ticker.dispose();
     _statusTimer?.cancel();
