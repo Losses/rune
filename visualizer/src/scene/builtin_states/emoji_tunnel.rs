@@ -344,9 +344,9 @@ impl EmojiTunnelState {
     }
 
     fn set_colours(&mut self, ctx: &UpdateContext) {
-        for k in 0..24 {
+        for (k, slot) in self.colours.iter_mut().enumerate() {
             let c = colour_made(k);
-            self.colours[k] = v4(c.0, c.1, c.2, 0.0);
+            *slot = v4(c.0, c.1, c.2, 0.0);
         }
         let mut hue_of = v3(
             prm(ctx, PM_TINT_RGB),
@@ -721,8 +721,8 @@ impl EmojiTunnelState {
                 let c = v2(slot, q as f32 * 17.0);
                 let p = picture_of(c, main);
                 let mut fresh = true;
-                for k in 0..fill.saturating_sub(1) {
-                    if self.hero_used[k] == p {
+                for used in self.hero_used.iter().take(fill.saturating_sub(1)) {
+                    if *used == p {
                         fresh = false;
                     }
                 }
@@ -739,8 +739,8 @@ impl EmojiTunnelState {
                 let c = v2(5000.0 + 37.0 * (m as u32 + 11 * shot_n) as f32, 0.0);
                 let p = picture_of(c, main);
                 let mut fresh = true;
-                for k in 0..fill.saturating_sub(1) {
-                    if self.hero_used[k] == p {
+                for used in self.hero_used.iter().take(fill.saturating_sub(1)) {
+                    if *used == p {
                         fresh = false;
                     }
                 }

@@ -326,8 +326,8 @@ impl ArmillaryState {
         self.palette[5] = v4(bg.0, bg.1, bg.2, 0.0);
         self.palette[6] = tint(0.93, c * 0.15, h - 0.5) * dim;
         self.palette[7] = tint(0.93, c * 0.25, h + 0.5) * dim;
-        for i in 0..RINGS {
-            self.ring_tint[i] = tint(0.92, c * 0.45, h + (i as f32 - 2.0) * 0.07) * dim;
+        for (i, slot) in self.ring_tint.iter_mut().enumerate() {
+            *slot = tint(0.92, c * 0.45, h + (i as f32 - 2.0) * 0.07) * dim;
         }
     }
 
@@ -530,12 +530,12 @@ impl ArmillaryState {
             .clamp(2.0, IN_BATCH as f32);
         let far = ((self.cam_pos - CENTRE).length() / 8.0).clamp(1.0, 2.0);
         self.batch_look[batch] = v4(count, far, 0.0, 0.0);
-        for i in 0..SHAPES {
+        for (i, look) in self.shape_look.iter_mut().enumerate() {
             if i % BATCHES == batch {
-                self.shape_look[i].2 += 1.0;
-                self.shape_look[i].1 = strength;
+                look.2 += 1.0;
+                look.1 = strength;
             } else {
-                self.shape_look[i].1 *= 0.35;
+                look.1 *= 0.35;
             }
         }
     }
@@ -554,12 +554,9 @@ impl ArmillaryState {
             return;
         }
         let batch = self.last_batch as usize;
-        for i in 0..SHAPES {
-            if i % BATCHES == batch
-                && self.shape_look[i].1 >= 0.02
-                && strength > self.shape_look[i].1
-            {
-                self.shape_look[i].1 = strength;
+        for (i, look) in self.shape_look.iter_mut().enumerate() {
+            if i % BATCHES == batch && look.1 >= 0.02 && strength > look.1 {
+                look.1 = strength;
             }
         }
     }
