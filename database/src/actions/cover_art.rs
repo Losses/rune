@@ -279,21 +279,15 @@ where
                 Ok::<_, anyhow::Error>((file, inspected))
             }
         }))
-        .buffer_unordered(batch_size.min(4));
+        .buffer_unordered(batch_size.min(8));
+        let mut inspected = Vec::new();
         while let Some(result) = work.next().await {
             let (file, inspection) = result?;
             if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Ok(processed);
+                break;
             }
             match inspection {
-                Some(Ok(art)) => {
-                    if let Err(error) = assign_inspected(db, store, &file, art).await {
-                        if super::metadata::is_fatal_scan_error(&error) {
-                            return Err(error);
-                        }
-                        log::warn!("artwork assignment for {} failed: {error:#}", file.id);
-                    }
-                }
+                Some(Ok(art)) => inspected.push((file, art)),
                 Some(Err(error)) => {
                     log::warn!("artwork inspection for {} failed: {error:#}", file.id)
                 }
@@ -301,6 +295,16 @@ where
             }
             processed += 1;
             progress(processed, total);
+        }
+        // Cancellation stops further inspection, not the work already confirmed.
+        for (id, error) in assign_inspected_batch(db, store, inspected).await? {
+            if super::metadata::is_fatal_scan_error(&error) {
+                return Err(error);
+            }
+            log::warn!("artwork assignment for {id} failed: {error:#}");
+        }
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(processed);
         }
     }
     Ok(processed)
@@ -826,25 +830,27 @@ async fn attach_body(
     )
 }
 
-/// Commit a successful artwork inspection and its assignments together.
-/// `None` must be supplied only after the caller has confirmed absence.
-pub async fn assign_inspected(
-    db: &sea_orm::DatabaseConnection,
+/// Re-author the collected source rows in one batched pass, ensuring artworks
+/// precede the tracks referencing them.
+async fn flush_cover_authors_on(
+    tx: &sea_orm::DatabaseTransaction,
     store: &crate::sync::SeaOrmSyncStore,
-    observed: &media_files::Model,
-    art: Option<cover_art::CoverArt>,
+    pending: &[ObjectKey],
 ) -> Result<()> {
-    use crate::entities::media_files;
-    use crate::sync::model::{Collection, ObjectKey, author_source_on};
-    use sea_orm::sea_query::Expr;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
+    use crate::sync::model::{PendingAuthor, author_sources_on};
+    let items: Vec<PendingAuthor> = pending.iter().cloned().map(PendingAuthor::Source).collect();
+    author_sources_on(tx, store, &items).await
+}
+
+/// Resolve the inspected file against the row fetched inside the batch transaction.
+fn checked_inspection<'a>(
+    current_rows: &'a HashMap<i32, media_files::Model>,
+    observed: &media_files::Model,
+) -> Result<(Uuid, &'a media_files::Model)> {
     let file_id: Uuid = observed.source_uuid.parse()?;
     ensure!(!file_id.is_nil(), "missing file source identity");
-    let tx = db.begin().await?;
-    store.lock(&tx).await?;
-    let current = media_files::Entity::find_by_id(observed.id)
-        .one(&tx)
-        .await?
+    let current = current_rows
+        .get(&observed.id)
         .ok_or_else(|| anyhow::anyhow!("inspected file disappeared"))?;
     ensure!(
         current.source_uuid == observed.source_uuid
@@ -856,43 +862,145 @@ pub async fn assign_inspected(
             && current.local_available,
         "file changed during artwork inspection"
     );
-    let artwork_id = if let Some(art) = art {
-        let digest = blake3::hash(&art.data).to_hex().to_string();
-        let id = catalog_identity::artwork(&digest);
-        let size = art.data.len() as u64;
-        attach_body(&tx, id, &digest, size, art.data, Some(art.primary_color)).await?;
-        let key = ObjectKey {
-            collection: Collection::Artworks,
-            id,
+    Ok((file_id, current))
+}
+
+/// The bound of a single `IN (...)` list used by the batch assignment.
+const ASSIGNMENT_ID_CHUNK: usize = 64;
+
+/// Commit a whole chunk of confirmed inspections in one transaction and one lock.
+/// Per-file failures are reported to the caller so its error policy stays intact.
+async fn assign_inspected_batch(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+    items: Vec<(media_files::Model, Option<cover_art::CoverArt>)>,
+) -> Result<Vec<(i32, anyhow::Error)>> {
+    use sea_orm::TransactionTrait;
+    let mut failures = Vec::new();
+    if items.is_empty() {
+        return Ok(failures);
+    }
+    let batch_tx = db.begin().await?;
+    store.lock(&batch_tx).await?;
+    let ids: Vec<i32> = items.iter().map(|(file, _)| file.id).collect();
+    let mut current_rows = HashMap::new();
+    for chunk in ids.chunks(ASSIGNMENT_ID_CHUNK) {
+        for row in media_files::Entity::find()
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .all(&batch_tx)
+            .await?
+        {
+            current_rows.insert(row.id, row);
+        }
+    }
+    let mut attached_artworks: collections::HashSet<Uuid> = collections::HashSet::new();
+    let mut pending_authors: Vec<ObjectKey> = Vec::new();
+    let mut unchanged_none_ids: Vec<i32> = Vec::new();
+    for (observed, art) in items {
+        let (file_id, current) = match checked_inspection(&current_rows, &observed) {
+            Ok(checked) => checked,
+            Err(error) => {
+                failures.push((observed.id, error));
+                continue;
+            }
         };
-        author_source_on(&tx, store, key).await?;
-        Some(id)
-    } else {
-        None
-    };
-    media_files::Entity::update_many()
-        .col_expr(
-            media_files::Column::CoverArtUuid,
-            Expr::value(artwork_id.map(|id| id.to_string())),
-        )
-        .col_expr(
-            media_files::Column::CoverArtCheckedAt,
-            Expr::value(Some(Utc::now().to_rfc3339())),
-        )
-        .filter(media_files::Column::Id.eq(current.id))
-        .exec(&tx)
-        .await?;
-    author_source_on(
-        &tx,
-        store,
-        ObjectKey {
-            collection: Collection::Tracks,
-            id: file_id,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(())
+        // Absence that was already recorded only moves the local check timestamp.
+        if art.is_none() && current.cover_art_uuid.is_none() {
+            unchanged_none_ids.push(observed.id);
+            continue;
+        }
+        let mut authors: Vec<ObjectKey> = Vec::new();
+        let mut newly_attached: Option<Uuid> = None;
+        let savepoint = batch_tx.begin().await?;
+        let assigned = async {
+            let new_cover_uuid = if let Some(art) = art {
+                let digest = blake3::hash(&art.data).to_hex().to_string();
+                let id = catalog_identity::artwork(&digest);
+                let size = art.data.len() as u64;
+                if !attached_artworks.contains(&id) {
+                    attach_body(
+                        &savepoint,
+                        id,
+                        &digest,
+                        size,
+                        art.data,
+                        Some(art.primary_color),
+                    )
+                    .await?;
+                    newly_attached = Some(id);
+                    authors.push(ObjectKey {
+                        collection: Collection::Artworks,
+                        id,
+                    });
+                }
+                Some(id.to_string())
+            } else {
+                None
+            };
+            media_files::Entity::update_many()
+                .col_expr(
+                    media_files::Column::CoverArtUuid,
+                    Expr::value(new_cover_uuid.clone()),
+                )
+                .col_expr(
+                    media_files::Column::CoverArtCheckedAt,
+                    Expr::value(Some(Utc::now().to_rfc3339())),
+                )
+                .filter(media_files::Column::Id.eq(current.id))
+                .exec(&savepoint)
+                .await?;
+            // An unchanged assignment leaves the replicated track payload identical.
+            if current.cover_art_uuid != new_cover_uuid {
+                authors.push(ObjectKey {
+                    collection: Collection::Tracks,
+                    id: file_id,
+                });
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        match assigned {
+            Ok(()) => {
+                savepoint.commit().await?;
+                if let Some(id) = newly_attached {
+                    attached_artworks.insert(id);
+                }
+                pending_authors.extend(authors);
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                failures.push((observed.id, error));
+            }
+        }
+    }
+    for chunk in unchanged_none_ids.chunks(ASSIGNMENT_ID_CHUNK) {
+        media_files::Entity::update_many()
+            .col_expr(
+                media_files::Column::CoverArtCheckedAt,
+                Expr::value(Some(Utc::now().to_rfc3339())),
+            )
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .exec(&batch_tx)
+            .await?;
+    }
+    flush_cover_authors_on(&batch_tx, store, &pending_authors).await?;
+    batch_tx.commit().await?;
+    Ok(failures)
+}
+
+/// Commit a successful artwork inspection and its assignments together.
+/// `None` must be supplied only after the caller has confirmed absence.
+pub async fn assign_inspected(
+    db: &sea_orm::DatabaseConnection,
+    store: &crate::sync::SeaOrmSyncStore,
+    observed: &media_files::Model,
+    art: Option<cover_art::CoverArt>,
+) -> Result<()> {
+    let failures = assign_inspected_batch(db, store, vec![(observed.clone(), art)]).await?;
+    match failures.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Return whether the local body fails the accepted artwork's complete identity.

@@ -838,11 +838,12 @@ fn collection_batch_rank(collection: &Collection) -> u8 {
         Collection::Artists => 0,
         Collection::Albums => 1,
         Collection::Genres => 2,
-        Collection::Tracks => 3,
-        Collection::FileArtists => 4,
-        Collection::FileGenres => 5,
-        Collection::TrackAlbums => 6,
-        _ => 7,
+        Collection::Artworks => 3,
+        Collection::Tracks => 4,
+        Collection::FileArtists => 5,
+        Collection::FileGenres => 6,
+        Collection::TrackAlbums => 7,
+        _ => 8,
     }
 }
 
