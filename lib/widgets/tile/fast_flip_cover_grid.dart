@@ -88,7 +88,10 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
           timer.cancel();
           return;
         }
-        if (!_isExecuting) {
+        // A grid under another page (its ticker muted by TickerMode) turns
+        // nothing: its turns would draw nowhere, and the covers it loads for
+        // them would still ask for frames.
+        if (!_isExecuting && !(_ticker?.muted ?? false)) {
           _check();
         }
       });
@@ -145,16 +148,20 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
       }
       _updateCache();
     }
-    _ticker ??= Ticker(_onTick);
+    // From createTicker, so that TickerMode mutes it under another page: a
+    // Ticker of its own turned the covers of every grid on the pages below
+    // the cover wall every 8 s, 30 frames that drew nothing behind the
+    // visualizer.
+    _ticker ??= createTicker(_onTick);
   }
 
   @override
   void dispose() {
-    super.dispose();
     _ticker?.dispose();
     _checkTimer?.cancel();
     _imageCache.clear();
     _imageProxy.dispose();
+    super.dispose();
   }
 
   int _compareRandom0(String a, String b) {
