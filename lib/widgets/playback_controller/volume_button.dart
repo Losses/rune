@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
@@ -107,6 +110,11 @@ class VolumeController extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final volumeProvider = Provider.of<VolumeProvider>(context);
+    final theme = FluentTheme.of(context);
+    final accentColor = theme.accentColor
+        .defaultBrushFor(theme.brightness)
+        .toARGB32();
+    final isDark = theme.brightness == Brightness.dark;
 
     return CapabilityGate(
       capability: capabilityForRequest(
@@ -121,15 +129,7 @@ class VolumeController extends StatelessWidget {
           width: width,
           height: height,
           child: volumeProvider.showsSystemVolumeView
-              // Eager, so that touches in a menu or a flyout reach the system's view.
-              ? UiKitView(
-                  viewType: SystemVolume.viewType,
-                  gestureRecognizers: {
-                    Factory<OneSequenceGestureRecognizer>(
-                      EagerGestureRecognizer.new,
-                    ),
-                  },
-                )
+              ? _SystemVolumeView(accentColor: accentColor, isDark: isDark)
               : Slider(
                   vertical: vertical,
                   value: volumeProvider.volume * 100,
@@ -142,6 +142,76 @@ class VolumeController extends StatelessWidget {
                 ),
         ),
       ),
+    );
+  }
+}
+
+class _SystemVolumeView extends StatefulWidget {
+  final int accentColor;
+  final bool isDark;
+
+  const _SystemVolumeView({required this.accentColor, required this.isDark});
+
+  @override
+  State<_SystemVolumeView> createState() => _SystemVolumeViewState();
+}
+
+class _SystemVolumeViewState extends State<_SystemVolumeView> {
+  MethodChannel? _channel;
+  late final int _initialAccentColor;
+  late final bool _initialIsDark;
+
+  @override
+  void initState() {
+    super.initState();
+    _initialAccentColor = widget.accentColor;
+    _initialIsDark = widget.isDark;
+  }
+
+  void _onPlatformViewCreated(int id) {
+    _channel = MethodChannel('${SystemVolume.viewType}/$id');
+    if (widget.accentColor != _initialAccentColor ||
+        widget.isDark != _initialIsDark) {
+      _sendStyle();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _SystemVolumeView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.accentColor != widget.accentColor ||
+        oldWidget.isDark != widget.isDark) {
+      _sendStyle();
+    }
+  }
+
+  void _sendStyle() {
+    final channel = _channel;
+    if (channel == null) return;
+    unawaited(
+      channel
+          .invokeMethod<void>('updateStyle', {
+            'accentColor': widget.accentColor,
+            'isDark': widget.isDark,
+          })
+          .catchError((Object _) {}, test: (e) => e is MissingPluginException),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Eager, so that touches in a menu or a flyout reach the system's view.
+    return UiKitView(
+      viewType: SystemVolume.viewType,
+      onPlatformViewCreated: _onPlatformViewCreated,
+      creationParams: {
+        'accentColor': _initialAccentColor,
+        'isDark': _initialIsDark,
+      },
+      creationParamsCodec: const StandardMessageCodec(),
+      gestureRecognizers: {
+        Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new),
+      },
     );
   }
 }
