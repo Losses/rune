@@ -280,6 +280,24 @@ async fn sync_file_descriptions_inner(
             .await?
             .into_iter()
             .collect();
+        let batch_dirs: Vec<String> = batch
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|d| d.directory.clone()))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut existing_by_path: HashMap<(String, String), media_files::Model> =
+            if batch_dirs.is_empty() {
+                HashMap::new()
+            } else {
+                media_files::Entity::find()
+                    .filter(media_files::Column::Directory.is_in(batch_dirs.clone()))
+                    .all(main_db)
+                    .await?
+                    .into_iter()
+                    .map(|row| ((row.directory.clone(), row.file_name.clone()), row))
+                    .collect()
+            };
         let mut to_prepare = Vec::new();
         for (idx, slot) in batch.iter_mut().enumerate() {
             let Some(description) = slot.as_mut() else {
@@ -310,11 +328,8 @@ async fn sync_file_descriptions_inner(
                 rejected.insert((description.directory.clone(), description.file_name.clone()));
                 continue;
             }
-            let existing = media_files::Entity::find()
-                .filter(media_files::Column::Directory.eq(&description.directory))
-                .filter(media_files::Column::FileName.eq(&description.file_name))
-                .one(main_db)
-                .await?;
+            let existing = existing_by_path
+                .remove(&(description.directory.clone(), description.file_name.clone()));
             let resolved = match &existing {
                 Some(file) => resolved_metadata::contains(main_db, file.id).await?,
                 None => false,
@@ -387,13 +402,14 @@ async fn sync_file_descriptions_inner(
             .collect::<Vec<_>>()
             .await;
 
-        let mut ready_indices = Vec::new();
-        for (idx, mut existing, joined) in prepared_items {
+        let mut unpacked = Vec::with_capacity(prepared_items.len());
+        let mut new_digests = HashSet::new();
+        for (idx, existing, joined) in prepared_items {
             let description = batch[idx]
                 .as_mut()
                 .expect("prepared index points to Some description");
             let prepared = joined?;
-            let (prepared, mut metadata, digest, size) = match prepared {
+            let (prepared, metadata, digest, size) = match prepared {
                 Ok(value) => value,
                 Err(e) if is_document_scan_interrupted(&e) => return Err(e),
                 Err(e) => {
@@ -404,6 +420,32 @@ async fn sync_file_descriptions_inner(
                     continue;
                 }
             };
+            if existing.is_none() && prepared.lib_path.is_some() {
+                new_digests.insert(digest.clone());
+            }
+            unpacked.push((idx, existing, prepared, metadata, digest, size));
+        }
+        let moved_hashes: HashSet<String> = if new_digests.is_empty() {
+            HashSet::new()
+        } else {
+            let digest_vec: Vec<String> = new_digests.into_iter().collect();
+            media_files::Entity::find()
+                .select_only()
+                .column(media_files::Column::ContentHash)
+                .filter(media_files::Column::ContentHash.is_in(digest_vec))
+                .into_tuple::<Option<String>>()
+                .all(main_db)
+                .await?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+        let mut ready_indices = Vec::new();
+        for (idx, mut existing, prepared, mut metadata, digest, size) in unpacked {
+            let description = batch[idx]
+                .as_mut()
+                .expect("prepared index points to Some description");
             if existing.as_ref().is_some_and(|file| {
                 !file.local_available
                     && file
@@ -427,6 +469,7 @@ async fn sync_file_descriptions_inner(
                 resolved_metadata::external_uuid(&resolved.audio.base, "musicbrainz:release-track")
             });
             if existing.is_none()
+                && (moved_hashes.contains(&digest) || release_track.is_some())
                 && let Some((moved, previous_album)) =
                     find_moved_file(pass, fsio, main_db, &prepared, &digest, size, release_track)
                         .await?
@@ -452,6 +495,18 @@ async fn sync_file_descriptions_inner(
             .await?
             .into_iter()
             .collect();
+        let mut current_by_path: HashMap<(String, String), media_files::Model> =
+            if batch_dirs.is_empty() {
+                HashMap::new()
+            } else {
+                media_files::Entity::find()
+                    .filter(media_files::Column::Directory.is_in(batch_dirs))
+                    .all(&batch_txn)
+                    .await?
+                    .into_iter()
+                    .map(|row| ((row.directory.clone(), row.file_name.clone()), row))
+                    .collect()
+            };
         let mut authored_parents = collections::BTreeSet::new();
         let mut batch_authors = Vec::new();
         for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
@@ -464,11 +519,8 @@ async fn sync_file_descriptions_inner(
                 rejected.insert((description.directory.clone(), description.file_name.clone()));
                 continue;
             }
-            let mut current = media_files::Entity::find()
-                .filter(media_files::Column::Directory.eq(&description.directory))
-                .filter(media_files::Column::FileName.eq(&description.file_name))
-                .one(&batch_txn)
-                .await?;
+            let mut current = current_by_path
+                .remove(&(description.directory.clone(), description.file_name.clone()));
             if current.is_none()
                 && let Some(old) = &existing
                 && (old.directory != description.directory
@@ -508,34 +560,49 @@ async fn sync_file_descriptions_inner(
                         .is_some_and(|old_hash| old_hash != digest.as_str())
                         || file.content_size.is_some_and(|old_size| old_size != size)
                 });
-                match (&existing, &metadata) {
+                let file = match (&existing, &metadata) {
                     (Some(file), Some((metadata, _))) => {
                         update_file_codec_information(fsio, &txn, file, description).await?;
                         update_file_metadata(fsio, &txn, node_id, file, description, metadata)
                             .await?;
                         unlink_cover_art(&txn, file).await?;
+                        media_files::Entity::update_many()
+                            .col_expr(media_files::Column::LocalAvailable, Expr::value(true))
+                            .col_expr(media_files::Column::ContentHash, Expr::value(Some(digest)))
+                            .col_expr(media_files::Column::ContentSize, Expr::value(Some(size)))
+                            .filter(media_files::Column::Directory.eq(&description.directory))
+                            .filter(media_files::Column::FileName.eq(&description.file_name))
+                            .exec(&txn)
+                            .await?;
+                        media_files::Entity::find()
+                            .filter(media_files::Column::Directory.eq(&description.directory))
+                            .filter(media_files::Column::FileName.eq(&description.file_name))
+                            .one(&txn)
+                            .await?
+                            .context("scanned file disappeared")?
                     }
-                    (Some(file), None) => update_last_modified(&txn, file, description).await?,
+                    (Some(file), None) => {
+                        update_last_modified(&txn, file, description).await?;
+                        media_files::Entity::update_many()
+                            .col_expr(media_files::Column::LocalAvailable, Expr::value(true))
+                            .col_expr(media_files::Column::ContentHash, Expr::value(Some(digest)))
+                            .col_expr(media_files::Column::ContentSize, Expr::value(Some(size)))
+                            .filter(media_files::Column::Directory.eq(&description.directory))
+                            .filter(media_files::Column::FileName.eq(&description.file_name))
+                            .exec(&txn)
+                            .await?;
+                        media_files::Entity::find()
+                            .filter(media_files::Column::Directory.eq(&description.directory))
+                            .filter(media_files::Column::FileName.eq(&description.file_name))
+                            .one(&txn)
+                            .await?
+                            .context("scanned file disappeared")?
+                    }
                     (None, Some((metadata, _))) => {
-                        insert_new_file(fsio, &txn, metadata, description).await?
+                        insert_new_file(fsio, &txn, metadata, description, digest, size).await?
                     }
                     (None, None) => unreachable!("New files always have metadata"),
-                }
-                media_files::Entity::update_many()
-                    .col_expr(media_files::Column::LocalAvailable, Expr::value(true))
-                    .col_expr(media_files::Column::ContentHash, Expr::value(Some(digest)))
-                    .col_expr(media_files::Column::ContentSize, Expr::value(Some(size)))
-                    .filter(media_files::Column::Directory.eq(&description.directory))
-                    .filter(media_files::Column::FileName.eq(&description.file_name))
-                    .exec(&txn)
-                    .await?;
-
-                let file = media_files::Entity::find()
-                    .filter(media_files::Column::Directory.eq(&description.directory))
-                    .filter(media_files::Column::FileName.eq(&description.file_name))
-                    .one(&txn)
-                    .await?
-                    .context("scanned file disappeared")?;
+                };
                 let id = file.id;
                 // When scan options are present, publish_track authors the track row once
                 // after indexing artists/albums/genres; skip the duplicate pre-authoring pass.
@@ -898,7 +965,9 @@ async fn insert_new_file(
     main_db: &sea_orm::DatabaseTransaction,
     metadata: &FileMetadata,
     description: &mut FileDescription,
-) -> Result<()> {
+    digest: String,
+    size: i64,
+) -> Result<media_files::Model> {
     let (sample_rate, duration_in_seconds) = description.get_codec_information(fsio)?;
 
     description
@@ -910,28 +979,97 @@ async fn insert_new_file(
         bail!("");
     };
 
+    let sample_rate: i32 = sample_rate.try_into()?;
+    let duration =
+        Decimal::from_f64(duration_in_seconds).expect("Unable to convert track duration");
+    let source_uuid = Uuid::new_v4().to_string();
     let new_file = media_files::ActiveModel {
         file_name: ActiveValue::Set(description.file_name.to_string()),
         directory: ActiveValue::Set(description.directory.clone()),
         extension: ActiveValue::Set(description.extension.clone()),
         file_hash: ActiveValue::Set(new_hash.clone()),
-        sample_rate: ActiveValue::Set(sample_rate.try_into()?),
-        duration: ActiveValue::Set(
-            Decimal::from_f64(duration_in_seconds).expect("Unable to convert track duration"),
-        ),
+        sample_rate: ActiveValue::Set(sample_rate),
+        duration: ActiveValue::Set(duration),
         last_modified: ActiveValue::Set(description.last_modified.clone()),
         change_token: ActiveValue::Set(description.change_token.clone()),
-        source_uuid: ActiveValue::Set(Uuid::new_v4().to_string()),
+        source_uuid: ActiveValue::Set(source_uuid.clone()),
         local_available: ActiveValue::Set(true),
+        content_hash: ActiveValue::Set(Some(digest.clone())),
+        content_size: ActiveValue::Set(Some(size)),
         ..Default::default()
     };
     let inserted_file = media_files::Entity::insert(new_file).exec(main_db).await?;
 
     let file_id = inserted_file.last_insert_id;
 
-    // Insert metadata
-    replace_metadata_on(main_db, file_id, &metadata.metadata).await?;
+    // Insert metadata directly for a brand-new row (no previous tags to read or diff).
+    insert_fresh_metadata_on(main_db, file_id, &metadata.metadata).await?;
 
+    Ok(media_files::Model {
+        id: file_id,
+        file_name: description.file_name.to_string(),
+        directory: description.directory.clone(),
+        extension: description.extension.clone(),
+        file_hash: new_hash,
+        last_modified: description.last_modified.clone(),
+        change_token: description.change_token.clone(),
+        cover_art_uuid: None,
+        cover_art_checked_at: None,
+        sample_rate,
+        duration,
+        source_uuid,
+        local_available: true,
+        content_hash: Some(digest),
+        content_size: Some(size),
+    })
+}
+
+async fn insert_fresh_metadata_on(
+    tx: &sea_orm::DatabaseTransaction,
+    file_id: i32,
+    tags: &[(String, String)],
+) -> Result<()> {
+    let mut compatible: Vec<_> = tags
+        .iter()
+        .filter(|(key, value)| key.len() <= 256 && value.len() <= 16384)
+        .collect();
+    if compatible.len() > 128 {
+        compatible.sort_by_key(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "track_title"
+                    | "album"
+                    | "artist"
+                    | "album_artist"
+                    | "genre"
+                    | "track_number"
+                    | "disc_number"
+            )
+        });
+        compatible.truncate(128);
+    }
+    if compatible.is_empty() {
+        return Ok(());
+    }
+    let models: Vec<source_tags::ActiveModel> = compatible
+        .into_iter()
+        .enumerate()
+        .map(|(position, (key, value))| {
+            Ok(source_tags::ActiveModel {
+                id: ActiveValue::NotSet,
+                file_id: ActiveValue::Set(file_id),
+                position: ActiveValue::Set(i32::try_from(position)?),
+                meta_key: ActiveValue::Set(key.clone()),
+                meta_value: ActiveValue::Set(value.clone()),
+                source_uuid: ActiveValue::Set(Uuid::new_v4().to_string()),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for chunk in models.chunks(64) {
+        source_tags::Entity::insert_many(chunk.iter().cloned())
+            .exec_without_returning(tx)
+            .await?;
+    }
     Ok(())
 }
 
