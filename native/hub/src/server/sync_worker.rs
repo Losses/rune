@@ -1398,8 +1398,11 @@ impl PeerFailureBackoff {
     }
 }
 
+/// A trusted server is eligible for outbound calls unless this device holds it as an
+/// unapproved client (`Pending` or `Blocked`). A peer that never registered here (`None`)
+/// is eligible so one-way pairing works for sync, streaming, and remote control.
 fn outbound_eligible(status: Option<UserStatus>) -> bool {
-    matches!(status, Some(UserStatus::Approved))
+    matches!(status, None | Some(UserStatus::Approved))
 }
 
 /// Whether a peer may exchange `action`-direction changes of `library` with this node:
@@ -2676,7 +2679,7 @@ mod tests {
 
     #[test]
     fn outbound_pair_permissions() {
-        assert!(!outbound_eligible(None));
+        assert!(outbound_eligible(None));
         assert!(outbound_eligible(Some(UserStatus::Approved)));
         assert!(!outbound_eligible(Some(UserStatus::Blocked)));
         assert!(!outbound_eligible(Some(UserStatus::Pending)));

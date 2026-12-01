@@ -1018,6 +1018,7 @@ impl NodeContext {
     pub async fn attach_renderer(self: &Arc<Self>, fingerprint: &str) -> Result<()> {
         if let Some(link) = self.renderer_link()?
             && link.fingerprint() == fingerprint
+            && !link.is_closed()
         {
             self.gui_broadcaster.broadcast(&RendererAttachmentChanged {
                 renderer: Some(AttachedRenderer {
@@ -1032,6 +1033,7 @@ impl NodeContext {
             .connect_renderer(fingerprint, RendererLinkUse::Control)
             .await?;
         if let Some(previous) = self.renderer_link()?
+            && !previous.is_closed()
             && let Err(error) = previous.call(&PauseRequest { call_id: None }).await
         {
             link.close();
