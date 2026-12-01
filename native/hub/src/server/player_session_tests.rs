@@ -1459,6 +1459,7 @@ async fn open_fails_and_closes_when_the_last_selection_cannot_be_saved() -> Resu
 /// directory read-only, so the first save fails on its write. The second save needs no write
 /// at all: the selection it would write is the one the registry already has, so its update
 /// ends without touching the disk.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<()> {
     use crate::messages::{OpenLibraryFailureKind, OpenLibraryRequest};
