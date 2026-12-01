@@ -12,8 +12,11 @@ use sea_orm::sqlx;
 use sea_orm::{
     Database, SqlxSqliteConnector,
     sqlx::{
-        ConnectOptions, Connection, SqlitePool,
-        sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqliteSynchronous},
+        ConnectOptions, Connection,
+        sqlite::{
+            SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqlitePoolOptions,
+            SqliteSynchronous,
+        },
     },
 };
 #[cfg(windows)]
@@ -416,12 +419,16 @@ async fn connect_main_db_from_storage_info(
         SqliteJournalMode::Delete
     };
     let mut connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
-    // Every main DB connection gets a 64 MiB page cache (negative cache_size
-    // is kibibytes) and keeps temporary tables in memory. sqlx already
-    // defaults busy_timeout to 5s; pin it explicitly so waiting on a locked
-    // database cannot regress.
+    // Bound both pool size and per-connection page cache so worst-case memory
+    // stays <= 64 MiB on desktop (4 x 16 MiB) and <= 16 MiB on mobile (2 x 8 MiB).
+    let (max_connections, cache_size_kib): (u32, &str) =
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            (2, "-8192")
+        } else {
+            (4, "-16384")
+        };
     connection_options = connection_options
-        .pragma("cache_size", "-65536")
+        .pragma("cache_size", cache_size_kib)
         .pragma("temp_store", "MEMORY")
         .busy_timeout(Duration::from_secs(5));
     if wal_enabled {
@@ -432,7 +439,10 @@ async fn connect_main_db_from_storage_info(
             .pragma("wal_autocheckpoint", "16000");
     }
 
-    let pool = SqlitePool::connect_with(connection_options).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(max_connections)
+        .connect_with(connection_options)
+        .await?;
 
     info!("Initializing main database: {}", db_path.display());
 
@@ -473,6 +483,7 @@ pub async fn connect_fake_main_db() -> Result<MainDbConnection> {
 mod journal_mode_tests {
     use super::*;
     use sea_orm::sqlx;
+    use sea_orm::sqlx::SqlitePool;
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
     use std::fs;
     use tempfile::TempDir;
@@ -705,8 +716,13 @@ mod journal_mode_tests {
         assert_eq!(pragma_i64(&db, "wal_autocheckpoint").await?, 16000);
         // temp_store: MEMORY == 2
         assert_eq!(pragma_i64(&db, "temp_store").await?, 2);
-        // negative cache_size is kibibytes: -65536 == 64 MiB
-        assert_eq!(pragma_i64(&db, "cache_size").await?, -65536);
+        // negative cache_size is kibibytes: -16384 on desktop, -8192 on mobile
+        let expected_cache = if cfg!(any(target_os = "ios", target_os = "android")) {
+            -8192
+        } else {
+            -16384
+        };
+        assert_eq!(pragma_i64(&db, "cache_size").await?, expected_cache);
         db.close().await?;
         Ok(())
     }
