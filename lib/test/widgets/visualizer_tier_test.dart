@@ -8,6 +8,8 @@ import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/providers/visualizer_lab.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
 import 'package:rune/providers/visualizer_tier.dart';
+import 'package:rune/screens/settings_laboratory/widgets/settings/visualizer_tier_settings.dart';
+import 'package:rune/screens/settings_laboratory/widgets/settings_combo_box.dart';
 import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
 import 'package:rune/widgets/visualizer/lab/lab_data.dart';
@@ -239,6 +241,42 @@ void main() {
       expect(provider.overrideTier, isNull);
       expect(provider.effectiveTier, VisualizerTier.t1);
       expect(await settings.getValue<String>(kVisualizerTierOverrideKey), isNull);
+    });
+  });
+
+  // The Laboratory page's choices are short names (Automatic, Enable, Up to
+  // 40 Items); the tiers read the same way, and the description says which
+  // one Automatic picks.
+  group('Laboratory tier setting', () {
+    testWidgets('lists the tiers by name and sets the one picked', (
+      tester,
+    ) async {
+      final tierProvider = VisualizerTierProvider(
+        settingsManager: _InMemorySettings(),
+        autoLoad: false,
+      )..setAutoTierForTesting(VisualizerTier.t2);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<VisualizerTierProvider>.value(
+          value: tierProvider,
+          child: const FluentApp(
+            home: ScaffoldPage(content: VisualizerTierSettings()),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.textContaining('Automatic mode uses Medium.'), findsOneWidget);
+      expect(find.text('Automatic'), findsOneWidget);
+
+      await tester.tap(find.byType(SettingsComboBox<String>));
+      await tester.pumpAndSettle();
+      for (final name in ['Automatic', 'Ultra Light', 'Low', 'Medium', 'High']) {
+        expect(find.text(name), findsWidgets, reason: name);
+      }
+      await tester.tap(find.text('Ultra Light').last);
+      await tester.pumpAndSettle();
+      expect(tierProvider.overrideTier, VisualizerTier.t0);
     });
   });
 
