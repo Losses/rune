@@ -159,6 +159,12 @@ impl Analyzer {
 
         self.process_audio_stream(&mut format, &mut decoder, track_id)?;
 
+        // Containers without a recorded frame count report a zero duration;
+        // derive it from the decoded sample count instead.
+        if self.duration_in_seconds <= 0.0 && self.sample_rate > 0 {
+            self.duration_in_seconds = self.total_samples as f64 / self.sample_rate as f64;
+        }
+
         if self.is_cancelled || (self.fn_is_cancelled)() || self.count == 0 {
             return Ok(None);
         }

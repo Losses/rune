@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -136,6 +136,15 @@ fn verified_source(file: &media_files::Model) -> Option<BlobRef> {
     }
 }
 
+/// Join a file's directory and name onto the library root.
+///
+/// Leading separators in `directory` are trimmed so a leading slash never
+/// turns the join into an absolute path that discards `lib_path`.
+fn resolve_analysis_path(lib_path: &Path, directory: &str, file_name: &str) -> PathBuf {
+    let directory = directory.trim_start_matches(['/', '\\']);
+    lib_path.join(directory).join(file_name)
+}
+
 /// Process a file if it has not been analyzed yet. Perform audio analysis and store the results
 /// in the database.
 ///
@@ -156,7 +165,7 @@ fn analysis_file(
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<NormalizedAnalysisResult>> {
     // Construct the full path to the file
-    let file_path = lib_path.join(&file.directory).join(&file.file_name);
+    let file_path = resolve_analysis_path(lib_path, &file.directory, &file.file_name);
 
     let Some(expected) = verified_source(file) else {
         info!(
@@ -819,5 +828,26 @@ mod tests {
             "analysis must not describe bytes that differ from the observed file"
         );
         Ok(())
+    }
+
+    #[test]
+    fn resolve_analysis_path_keeps_leading_slash_directories_under_lib_root() {
+        let root = Path::new("/music/library");
+        assert_eq!(
+            resolve_analysis_path(root, "", "track.flac"),
+            PathBuf::from("/music/library/track.flac")
+        );
+        assert_eq!(
+            resolve_analysis_path(root, "Artist/Album", "track.flac"),
+            PathBuf::from("/music/library/Artist/Album/track.flac")
+        );
+        assert_eq!(
+            resolve_analysis_path(root, "/Artist/Album", "track.flac"),
+            PathBuf::from("/music/library/Artist/Album/track.flac")
+        );
+        assert_eq!(
+            resolve_analysis_path(root, "\\Artist/Album", "track.flac"),
+            PathBuf::from("/music/library/Artist/Album/track.flac")
+        );
     }
 }

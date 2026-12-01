@@ -575,17 +575,26 @@ impl Signal for AnalyzeAudioLibraryRequest {
                         Some(token.clone()),
                     )
                     .await
-                    .map_err(|_| AnalysisFailure::AnalysisFailed)?;
+                    .map_err(|error| {
+                        log::error!("Audio library analysis failed: {error:#}");
+                        AnalysisFailure::AnalysisFailed
+                    })?;
                     sync_recommendation(&library.main_db, &library.recommend_db)
                         .await
-                        .map_err(|_| AnalysisFailure::RecommendationSyncFailed)?;
+                        .map_err(|error| {
+                            log::error!("Recommendation sync after analysis failed: {error:#}");
+                            AnalysisFailure::RecommendationSyncFailed
+                        })?;
                     Ok(total as i32)
                 })
             })
             .await;
             let result = match joined {
                 Ok(result) => result,
-                Err(_) => Err(AnalysisFailure::WorkerFailed),
+                Err(error) => {
+                    log::error!("Analysis worker task failed: {error}");
+                    Err(AnalysisFailure::WorkerFailed)
+                }
             };
             let (outcome, progress, total) = match result {
                 Ok(total) => (AnalysisOutcome::Finished, total, total),
