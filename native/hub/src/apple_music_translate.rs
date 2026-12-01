@@ -38,23 +38,22 @@ use crate::messages::{
     FetchMediaFilesRequest, FetchMediaFilesResponse, FetchMixQueriesRequest,
     FetchParsedMediaFileRequest, FetchParsedMediaFileResponse, FetchPlaylistOccurrencesRequest,
     FetchPlaylistOccurrencesResponse, GetLikedRequest, GetLikedResponse, GetLyricByTrackIdRequest,
-    GetLyricByTrackIdResponse, GetMediaFilesCountRequest, GetMediaFilesCountResponse,
-    GetMixByIdRequest, GetPlaylistByIdRequest, GetPlaylistByIdResponse,
-    GetPrimaryColorByTrackIdRequest, MediaFile, MediaFileSummary, MixQueryRequest,
-    MixQueryResponse, PlayingItemRef, Playlist, PlaylistOccurrence, PlaylistOccurrenceCursor,
-    RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse, RemoveMixRequest,
-    RemovePlaylistRequest, RemovePlaylistResponse, ReorderPlaylistItemPositionRequest,
+    GetMediaFilesCountRequest, GetMediaFilesCountResponse, GetMixByIdRequest,
+    GetPlaylistByIdRequest, GetPlaylistByIdResponse, GetPrimaryColorByTrackIdRequest, MediaFile,
+    MediaFileSummary, MixQueryRequest, MixQueryResponse, PlayingItemRef, Playlist,
+    PlaylistOccurrence, PlaylistOccurrenceCursor, RemoveItemFromPlaylistRequest,
+    RemoveItemFromPlaylistResponse, RemoveMixRequest, RemovePlaylistRequest,
+    RemovePlaylistResponse, ReorderPlaylistItemPositionRequest,
     ReorderPlaylistItemPositionResponse, ResolveMixQueryRequest, ResolveMixQueryResponse,
     SearchCollectionSummaryRequest, SearchCollectionSummaryResponse, SearchForRequest,
     SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SetLikedRequest,
     SetLikedResponse, UpdateMixRequest, UpdatePlaylistRequest, UpdatePlaylistResponse,
 };
 use crate::request_error::ExpectedRequestError;
-use crate::rpc::{RequestTranslationFuture, Slot, UnsupportedReason};
+use crate::rpc::{RequestTranslationFuture, Slot};
 use crate::service::{
     ServiceBinding, ServiceFuture,
     home::{self, HomeItem, HomeMix, HomeSource, HomeTrack},
-    lrclib,
     mixes::{self, ArtistListing, MixItem, MixSource, MixTarget, Plan, unsupported_query},
     positional_occurrences::{listed_after, occurrence_page, occurrences_response},
     rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout},
@@ -2143,40 +2142,6 @@ pub(crate) async fn get_liked_request(
     }))
 }
 
-/// Answers the lyrics of a song from LRCLIB, by the song's title, credit, album and length.
-/// Apple gives Rune no lyrics. A song without lyrics, or whose lyrics could not be looked up,
-/// has no lines, as a song of a local library without lyrics has none. A library the user has
-/// not allowed to look lyrics up has none for its songs, as its item slots say.
-pub(crate) async fn get_lyric_by_track_id_request(
-    binding: &AppleMusicBinding,
-    request: &GetLyricByTrackIdRequest,
-) -> Result<Option<GetLyricByTrackIdResponse>> {
-    if !binding.looks_up_lyrics() {
-        return Err(ExpectedRequestError::Unsupported {
-            request: GetLyricByTrackIdRequest::wire_name(),
-            reason: UnsupportedReason::NotImplemented,
-        }
-        .into());
-    }
-    let track = item_track(binding, &request.item)?;
-    let lines = match binding.song(&track).await {
-        Ok(song) => binding
-            .lyrics_of(&track, song.as_ref())
-            .await
-            .map(|lyrics| lrclib::lines(&lyrics))
-            .unwrap_or_default(),
-        Err(error) => {
-            log::warn!("Lyrics were not looked up, as the song could not be read: {error:#}");
-            Vec::new()
-        }
-    };
-    Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
-        item,
-        lines,
-        call_id: request.call_id,
-    }))
-}
-
 macro_rules! apple_music_requests {
     (
         supported { $($request:ty => $handler:ident as $method:ident),* $(,)? }
@@ -2253,7 +2218,6 @@ apple_music_requests! {
         AddItemToMixRequest => add_item_to_mix_request as translate_add_item_to_mix_request,
         SetLikedRequest => set_liked_request as translate_set_liked_request,
         GetLikedRequest => get_liked_request as translate_get_liked_request,
-        GetLyricByTrackIdRequest => get_lyric_by_track_id_request as translate_get_lyric_by_track_id_request,
         SearchForRequest => search_for_request as translate_search_for_request,
         FetchArtistPageRequest => fetch_artist_page_request as translate_fetch_artist_page_request,
         FetchArtistSectionAlbumsRequest => fetch_artist_section_albums_request as translate_fetch_artist_section_albums_request,
@@ -2270,9 +2234,6 @@ apple_music_requests! {
         // Likes are kept in Rune, on this device, so an item is liked whichever library is open.
         SetLikedRequest => Translate,
         GetLikedRequest => Translate,
-        // Apple gives Rune no lyrics, so the library looks them up at LRCLIB, once the user
-        // allows it (see `service::item_slots`).
-        GetLyricByTrackIdRequest => Translate,
         // The hub takes the color of a streaming item from its cover in the library's cover cache.
         GetPrimaryColorByTrackIdRequest => Native,
     }

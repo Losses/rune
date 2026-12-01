@@ -1613,6 +1613,7 @@ mod lifecycle_tests {
         let peer = fixture(dir.path()).await?;
         for name in [
             "ListLocalLibrariesRequest",
+            "GetOnlineLyricsRequest",
             "SetOnlineLyricsRequest",
             "SyncShareLibraryRequest",
             "ListPeerLibrariesRequest",

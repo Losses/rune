@@ -1817,16 +1817,25 @@ fn apple_music_slots_translate_browsing_and_leave_the_rest_unsupported() {
         crate::messages::GetLikedRequest::slot(&items),
         Slot::Translate
     );
-    // The library looks its songs' lyrics up online, which only a library the user allowed to
-    // has.
-    assert_eq!(GetLyricByTrackIdRequest::slot(&items), Slot::Translate);
+    // Apple Music gives Rune no lyrics of its own; enabling device-wide online lyrics promotes
+    // the slot to Native so the hub looks them up at LRCLIB.
     let hidden = Slot::Unsupported {
         reason: UnsupportedReason::NotImplemented,
     };
+    assert_eq!(GetLyricByTrackIdRequest::slot(&items), hidden);
     let allowed = crate::service::item_slots(ServiceKind::AppleMusic, true);
-    assert_eq!(GetLyricByTrackIdRequest::slot(&allowed), Slot::Translate);
+    assert_eq!(GetLyricByTrackIdRequest::slot(&allowed), Slot::Native);
     let not_allowed = crate::service::item_slots(ServiceKind::AppleMusic, false);
     assert_eq!(GetLyricByTrackIdRequest::slot(&not_allowed), hidden);
+    // Subsonic keeps its Translate slot regardless of the online lyrics setting.
+    assert_eq!(
+        GetLyricByTrackIdRequest::slot(&crate::service::item_slots(ServiceKind::Subsonic, true)),
+        Slot::Translate
+    );
+    assert_eq!(
+        GetLyricByTrackIdRequest::slot(&crate::service::item_slots(ServiceKind::Subsonic, false)),
+        Slot::Translate
+    );
     // What the library does not hold, its scans and playlists made of files, it does not
     // answer.
     for slot in [
@@ -3047,7 +3056,6 @@ async fn cached_summary_never_starts_the_read_the_song_list_needs() -> Result<()
         dir.path(),
         Arc::new(Quiet),
         Arc::new(SystemClock),
-        setup.lyrics.clone(),
     );
     unread.sign_in(Tokens::new(DEVELOPER_TOKEN, USER_TOKEN).context("tokens")?);
     let before = apple.fake.total();
@@ -3501,6 +3509,7 @@ async fn what_an_item_supports_is_what_asking_about_it_does() -> Result<()> {
     // Each binding is of the service its record names, so what a signed-in binding declares
     // for its items is what the record declares.
     let registry = LibraryRegistry::load(Path::new(&*apple.node.config_path))?;
+    let online_lyrics_enabled = apple.node.online_lyrics.allowed();
     for (record, binding) in [(apple.record, &apple_binding), (subsonic_record, &subsonic)] {
         let protocol = &registry
             .record(record)
@@ -3509,12 +3518,18 @@ async fn what_an_item_supports_is_what_asking_about_it_does() -> Result<()> {
         let service = protocol.service().context("a service record")?;
         assert_eq!(binding.service(), service);
         assert_eq!(
-            item_capability_snapshot(None, &Implementation::Service(binding.clone()).item_slots()),
-            item_capability_snapshot(None, &item_slots(service, binding.online_lyrics()))
+            item_capability_snapshot(
+                None,
+                &Implementation::Service(binding.clone()).item_slots(online_lyrics_enabled)
+            ),
+            item_capability_snapshot(None, &item_slots(service, online_lyrics_enabled))
         );
     }
     let declared = |item: &PlayingItemRef, implementation: Implementation| {
-        item_capability_snapshot(Some(item.clone()), &implementation.item_slots())
+        item_capability_snapshot(
+            Some(item.clone()),
+            &implementation.item_slots(online_lyrics_enabled),
+        )
     };
     let items = [
         declared(&song, Implementation::Service(apple_binding.clone())),
@@ -3906,7 +3921,6 @@ async fn a_binding_made_afresh_answers_the_artist_list_from_disk_before_its_sign
         &config,
         Arc::new(Heard::default()),
         Arc::new(SystemClock),
-        setup.lyrics.clone(),
     );
     assert!(!fresh.is_signed_in());
     let asked = apple.fake.total();

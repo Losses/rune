@@ -24,7 +24,10 @@ Future<List<LyricContentLine>> getLyricByTrackId(PlayingItem? item) async {
   } on TimeoutException {
     return [];
   } on RequestFailure catch (failure) {
-    if (failure.kind == RequestErrorKind.notFound) return [];
+    if (failure.kind == RequestErrorKind.notFound ||
+        failure.kind == RequestErrorKind.unavailable) {
+      return [];
+    }
     rethrow;
   }
 }

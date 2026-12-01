@@ -32,3 +32,45 @@ pub struct GetLyricByTrackIdResponse {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
+
+/// Reads whether this device may look up lyrics online when a track has none of its own.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct GetOnlineLyricsRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Whether this device may look up lyrics online.
+#[derive(Clone, Deserialize, Serialize, RustSignal)]
+pub struct GetOnlineLyricsResponse {
+    pub enabled: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Allows or stops looking up lyrics at an online lyrics database on this device.
+/// When `clear_cache` is set with `enabled == false`, also deletes the kept consent
+/// and cache folder on disk (as a factory reset does).
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetOnlineLyricsRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub clear_cache: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Sent once the choice is kept. A failure is a typed request failure.
+#[derive(Clone, Deserialize, Serialize, RustSignal)]
+pub struct SetOnlineLyricsResponse {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Broadcast whenever this device's online lyrics setting changes (toggle or factory reset).
+#[derive(Clone, Deserialize, Serialize, RustSignal)]
+pub struct OnlineLyricsSettingsUpdated {
+    pub enabled: bool,
+}
+
+crate::implement_rinf_rust_signal_trait!(OnlineLyricsSettingsUpdated);
