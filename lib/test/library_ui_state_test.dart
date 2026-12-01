@@ -36,6 +36,7 @@ void main() {
         added: false,
         connection: DeviceConnectionLevel.view,
         sync: DeviceSyncLevel.pull,
+        kind: PeerLibraryKind.native,
       ),
       PeerLibrary(
         libraryId: '2',
@@ -43,6 +44,7 @@ void main() {
         added: true,
         connection: DeviceConnectionLevel.viewEdit,
         sync: DeviceSyncLevel.pullPush,
+        kind: PeerLibraryKind.native,
       ),
     ];
     final rows = peerLibrariesState(

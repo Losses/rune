@@ -49,6 +49,11 @@ pub(super) struct ListedLibrary {
     pub(super) alias: String,
     pub(super) connection: ConnectionLevel,
     pub(super) sync: SyncLevel,
+    #[serde(
+        default,
+        skip_serializing_if = "discovery::remote_service::ListedLibraryKind::is_native"
+    )]
+    pub(super) kind: discovery::remote_service::ListedLibraryKind,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -611,6 +616,7 @@ pub(super) async fn list_libraries(
                     } else {
                         SyncLevel::None
                     },
+                    kind: discovery::remote_service::ListedLibraryKind::Native,
                 })
         })
         .collect();
@@ -676,19 +682,81 @@ pub(super) async fn list_peer_libraries_with_control(
                 .get(CAN_CONTROL_HEADER)
                 .and_then(|value| value.to_str().ok())
                 == Some("true");
+            let header_version = response
+                .headers()
+                .get(discovery::protocol_version::PROTOCOL_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| discovery::protocol_version::ProtocolVersion::parse(v).ok());
             let libraries: Vec<ListedLibrary> = response.json().await?;
+            let has_remote_service = libraries.iter().any(|library| {
+                matches!(
+                    library.kind,
+                    discovery::remote_service::ListedLibraryKind::RemoteService
+                )
+            });
+            let allow_remote_service = if !has_remote_service {
+                false
+            } else {
+                let peer_version = match header_version {
+                    Some(v) => Some(v),
+                    None => {
+                        let validator = params.cert_validator.read().await.clone();
+                        let tls = Arc::new(tls_config(validator, fingerprint));
+                        fetch_device_info_at_port(address.host(), address.port(), tls)
+                            .await
+                            .ok()
+                            .and_then(|info| info.protocol_version)
+                    }
+                };
+                peer_version.is_some_and(|peer| {
+                    matches!(
+                        discovery::protocol_version::compatibility(params.protocol_version(), peer),
+                        discovery::protocol_version::Compatibility::Compatible { peer_minor }
+                            if peer_minor >= discovery::protocol_version::REMOTE_SERVICE_MIN_MINOR
+                    )
+                })
+            };
             let registry = LibraryRegistry::load(Path::new(&*params.config_path))?;
             Ok::<_, anyhow::Error>(PeerLibrariesListing {
                 libraries: libraries
                     .into_iter()
-                    .map(|library| PeerLibrary {
-                        added: registry
-                            .catalog(library.library_id)
-                            .is_ok_and(|entry| entry.owner_fingerprint() == Some(fingerprint)),
-                        library_id: library.library_id.to_string(),
-                        alias: library.alias,
-                        connection: library.connection.into(),
-                        sync: library.sync.into(),
+                    .filter_map(|library| {
+                        let (added, kind) = match library.kind {
+                            discovery::remote_service::ListedLibraryKind::Native => (
+                                registry.catalog(library.library_id).is_ok_and(|entry| {
+                                    entry.owner_fingerprint() == Some(fingerprint)
+                                }),
+                                crate::messages::PeerLibraryKind::Native,
+                            ),
+                            discovery::remote_service::ListedLibraryKind::RemoteService
+                                if allow_remote_service =>
+                            {
+                                (
+                                    registry.libraries.iter().any(|entry| {
+                                        matches!(
+                                            &entry.protocol,
+                                            ProtocolAdapter::RuneForward {
+                                                owner_fingerprint,
+                                                mode: RuneForwardMode::Service { library_id },
+                                            } if owner_fingerprint == fingerprint && *library_id == library.library_id
+                                        )
+                                    }),
+                                    crate::messages::PeerLibraryKind::RemoteService,
+                                )
+                            }
+                            discovery::remote_service::ListedLibraryKind::RemoteService
+                            | discovery::remote_service::ListedLibraryKind::Unknown => {
+                                return None;
+                            }
+                        };
+                        Some(PeerLibrary {
+                            added,
+                            library_id: library.library_id.to_string(),
+                            alias: library.alias,
+                            connection: library.connection.into(),
+                            sync: library.sync.into(),
+                            kind,
+                        })
                     })
                     .collect(),
                 can_control,
@@ -709,7 +777,7 @@ pub(super) async fn list_peer_libraries_with_control(
 }
 
 #[cfg(test)]
-pub(super) async fn list_peer_libraries(
+pub(crate) async fn list_peer_libraries(
     params: &NodeContext,
     private_key: &str,
     fingerprint: &str,
@@ -719,7 +787,7 @@ pub(super) async fn list_peer_libraries(
         .map(|listing| listing.libraries)
 }
 
-/// Add a Portable replica which can be opened through the normal local library path.
+/// Add a Portable replica or remote streaming service record from a paired Rune Device.
 pub(crate) async fn add_remote_library(
     config_dir: &Path,
     fingerprint: &str,
@@ -727,11 +795,18 @@ pub(crate) async fn add_remote_library(
     alias: &str,
     connection_access: LibraryConnectionAccess,
     access_level: DeviceSyncLevel,
+    kind: crate::messages::PeerLibraryKind,
 ) -> Result<String> {
-    let mut registry = LibraryRegistry::load(config_dir)?;
     let library_id = Uuid::parse_str(library_id).map_err(|error| {
         ExpectedRequestError::invalid_input(format!("Invalid library id: {error}"))
     })?;
+    if matches!(kind, crate::messages::PeerLibraryKind::RemoteService) {
+        let descriptor =
+            LibraryRegistry::register_peer_service(config_dir, fingerprint, library_id, alias)
+                .await?;
+        return Ok(descriptor.record_id.0.to_string());
+    }
+    let mut registry = LibraryRegistry::load(config_dir)?;
     // A replica holds the owner's database, so it needs at least pull access.
     // A record without it could never open or synchronize.
     if matches!(access_level, DeviceSyncLevel::None) {

@@ -589,7 +589,7 @@ impl RendererLink {
 }
 
 /// Turn a reply frame the hub waited for into its typed outcome.
-fn renderer_reply(name: String, body: Vec<u8>) -> Result<(String, Vec<u8>)> {
+pub(crate) fn renderer_reply(name: String, body: Vec<u8>) -> Result<(String, Vec<u8>)> {
     if name != "RemoteRequestFailed" {
         return Ok((name, body));
     }
@@ -771,13 +771,34 @@ fn chart_item(item: &PlayingItemRef) -> ChartItem {
     item.clone().into()
 }
 
-async fn connect_remote_with_version(
+pub(crate) async fn connect_remote_with_version(
     host: &str,
     port: u16,
     config_path: &str,
     validator: CertValidator,
     sync_tokens: &SyncTokenStore,
     local_version: ProtocolVersion,
+) -> result::Result<RemoteStream, RemoteConnectError> {
+    connect_remote_with_min_minor(
+        host,
+        port,
+        config_path,
+        validator,
+        sync_tokens,
+        local_version,
+        0,
+    )
+    .await
+}
+
+pub(crate) async fn connect_remote_with_min_minor(
+    host: &str,
+    port: u16,
+    config_path: &str,
+    validator: CertValidator,
+    sync_tokens: &SyncTokenStore,
+    local_version: ProtocolVersion,
+    min_peer_minor: u32,
 ) -> result::Result<RemoteStream, RemoteConnectError> {
     tokio_time::timeout(Duration::from_secs(10), async {
         let entries = validator.clone_trusted_entries().await;
@@ -878,6 +899,11 @@ async fn connect_remote_with_version(
             }
             Err(error) => return Err(map_websocket_connect_error(error, local_version)),
         };
+        let peer_alias = response
+            .headers()
+            .get(DEVICE_ALIAS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let peer_version = response
             .headers()
             .get(PROTOCOL_VERSION_HEADER)
@@ -886,10 +912,10 @@ async fn connect_remote_with_version(
         if !peer_version.is_some_and(|peer| {
             matches!(
                 compatibility(local_version, peer),
-                Compatibility::Compatible { .. }
+                Compatibility::Compatible { peer_minor } if peer_minor >= min_peer_minor
             )
         }) {
-            return Err(incompatible_peer(local_version, peer_version, None));
+            return Err(incompatible_peer(local_version, peer_version, peer_alias));
         }
         Ok(stream)
     })

@@ -2235,6 +2235,12 @@ pub(crate) async fn open_library_by_record_on_node(
                 }
             }
         }
+        ProtocolAdapter::RuneForward {
+            owner_fingerprint,
+            mode: RuneForwardMode::Service { library_id },
+        } => {
+            open_peer_service_record(&node, record.record_id, owner_fingerprint, *library_id).await
+        }
         ProtocolAdapter::SubsonicTranslate {
             endpoint,
             credential,
@@ -2523,10 +2529,126 @@ pub(crate) async fn service_binding_for_library(
         } => Ok(
             subsonic_binding_from_record(node, library_id, endpoint, *credential, *mode).await?,
         ),
+        ProtocolAdapter::RuneForward {
+            owner_fingerprint,
+            mode:
+                RuneForwardMode::Service {
+                    library_id: remote_library_id,
+                },
+        } => Ok(peer_service_binding_from_record(
+            node,
+            library_id,
+            owner_fingerprint,
+            *remote_library_id,
+        )
+        .await?),
         ProtocolAdapter::Native
         | ProtocolAdapter::RuneForward { .. }
         | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)),
     }
+}
+
+async fn build_peer_service_binding(
+    node: &NodeContext,
+    library_id: Uuid,
+    owner_fingerprint: &str,
+    remote_library_id: Uuid,
+) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
+    let config_dir = Path::new(&*node.config_path);
+    let alias = crate::server::get_or_generate_alias(config_dir).await?;
+    let (own_fingerprint, _, private_key) =
+        crate::server::generate_or_load_certificates(config_dir, &alias).await?;
+    let transport = Arc::new(crate::rune_peer_service_binding::PeerServiceTransport::new(
+        owner_fingerprint.to_owned(),
+        remote_library_id,
+        own_fingerprint,
+        private_key,
+        config_dir.to_path_buf(),
+        Arc::clone(&node.cert_validator),
+        node.sync_tokens.clone(),
+    ));
+    let info = transport.service_info().await?;
+    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new(
+        library_id,
+        remote_library_id,
+        transport,
+        &info,
+        config_dir,
+        Arc::clone(&node.gui_broadcaster),
+    );
+    // Register the cover cache so it can be cancelled when the library is removed.
+    node.register_cover_cache(library_id, &binding.covers);
+    Ok(binding)
+}
+
+pub(crate) fn peer_service_audio_error(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<RemoteConnectError>() {
+        Some(RemoteConnectError::UntrustedEndpoint | RemoteConnectError::NotAuthorized) => {
+            Error::new(RemoteAudioError::AccessRevoked)
+        }
+        Some(RemoteConnectError::Unreachable) => {
+            Error::new(RemoteAudioError::unreachable("Remote service unreachable"))
+        }
+        Some(RemoteConnectError::PeerNeedsUpdate { .. } | RemoteConnectError::Protocol(_))
+        | None => Error::new(RemoteAudioError::LibraryUnavailable),
+    }
+}
+
+async fn peer_service_binding_from_record(
+    node: &NodeContext,
+    library_id: Uuid,
+    owner_fingerprint: &str,
+    remote_library_id: Uuid,
+) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
+    build_peer_service_binding(node, library_id, owner_fingerprint, remote_library_id)
+        .await
+        .map_err(peer_service_audio_error)
+}
+
+async fn open_peer_service_record(
+    node: &Arc<NodeContext>,
+    record_id: LibraryRecordId,
+    owner_fingerprint: &str,
+    remote_library_id: Uuid,
+) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+    let hosts = node
+        .cert_validator
+        .read()
+        .await
+        .get_hosts_for_fingerprint(owner_fingerprint)
+        .await;
+    if hosts.is_empty() {
+        return Err((
+            OpenLibraryFailureKind::RemoteUntrusted,
+            anyhow::anyhow!("Fingerprint is no longer trusted"),
+        ));
+    }
+    let library_id = record_id.0;
+    let binding =
+        build_peer_service_binding(node, library_id, owner_fingerprint, remote_library_id)
+            .await
+            .map_err(|error| (remote_open_failure(&error), error))?;
+    let mut params = node
+        .params_for_ui()
+        .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
+    params.library_id = Some(library_id);
+    let params = Arc::new(params);
+    node.attach_ui(&params).await;
+    let generation = match node
+        .set_open_service_catalog(
+            Some(record_id),
+            Arc::clone(&binding) as Arc<dyn ServiceBinding>,
+        )
+        .await
+    {
+        Ok(generation) => generation,
+        Err(error) => {
+            node.close_ui(&params.main_token).await;
+            return Err((OpenLibraryFailureKind::Storage, error));
+        }
+    };
+    listen_local_gui(&params, &params.main_token);
+    Ok(generation)
 }
 
 /// The library records of this node, as they are on disk now.

@@ -67,6 +67,9 @@ class PeerLibrariesDialog extends StatefulWidget {
   final PeerLibraryAdder addLibrary;
   final PeerInitialSyncTracker? trackPeerInitialSync;
 
+  /// Shows the library just opened; the library page by default.
+  final void Function() showLibrary;
+
   const PeerLibrariesDialog({
     super.key,
     required this.client,
@@ -74,7 +77,10 @@ class PeerLibrariesDialog extends StatefulWidget {
     this.loadLibraries = listPeerLibraries,
     this.addLibrary = addRemoteLibrary,
     this.trackPeerInitialSync,
+    this.showLibrary = _showLibraryPage,
   });
+
+  static void _showLibraryPage() => $push('/library');
 
   @override
   State<PeerLibrariesDialog> createState() => _PeerLibrariesDialogState();
@@ -111,6 +117,14 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                 :final libraryId,
                 :final ownerFingerprint,
               )) {
+                if (ownerFingerprint == widget.client.fingerprint) {
+                  paths[libraryId] = record.recordId;
+                }
+              } else if (record.kind
+                  case LibraryRecordKindSummaryRunePeerService(
+                    :final libraryId,
+                    :final ownerFingerprint,
+                  )) {
                 if (ownerFingerprint == widget.client.fingerprint) {
                   paths[libraryId] = record.recordId;
                 }
@@ -152,6 +166,15 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
         ) when libraryId == library.libraryId) {
           record = candidate;
           break;
+        } else if (candidate.kind
+            case LibraryRecordKindSummaryRunePeerService(
+              :final libraryId,
+              :final ownerFingerprint,
+            )
+            when libraryId == library.libraryId &&
+                ownerFingerprint == widget.client.fingerprint) {
+          record = candidate;
+          break;
         }
       }
       if (!mounted || record == null) return;
@@ -173,6 +196,12 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       }
       if (!mounted) return;
       widget.close();
+      // Only a replica copies the library's metadata here: a peer's streaming
+      // service is browsed in place and has no initial sync to wait for.
+      if (record.kind is! LibraryRecordKindSummaryReplica) {
+        widget.showLibrary();
+        return;
+      }
       await (widget.trackPeerInitialSync ??
           (recordId, libraryId, ownerFingerprint) =>
               libraryManager!.trackPeerInitialSync(
@@ -233,9 +262,15 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                       final library = state.libraries[index];
                       final selected = selectedLibraryId == library.libraryId;
                       final path = paths[library.libraryId];
-                      final canSync = library.sync != DeviceSyncLevel.none;
-                      final subtitle = !canSync
+                      final isRemoteService =
+                          library.kind == PeerLibraryKind.remoteService;
+                      final canAdd =
+                          isRemoteService ||
+                          library.sync != DeviceSyncLevel.none;
+                      final subtitle = !canAdd
                           ? s.libraryNotShared
+                          : isRemoteService
+                          ? (library.added ? s.sharedLibraryAdded : '')
                           : library.sync == DeviceSyncLevel.pull
                           ? s.readOnly
                           : library.added
@@ -258,7 +293,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                             else
                               Button(
                                 onPressed:
-                                    busy.contains(library.libraryId) || !canSync
+                                    busy.contains(library.libraryId) || !canAdd
                                     ? null
                                     : () => _add(library),
                                 child: Text(s.addSharedLibrary),

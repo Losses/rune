@@ -224,7 +224,7 @@ impl ServiceRegistry {
             ServiceKind::AppleMusic => {
                 Some(self.hold_apple_music(record_id) as Arc<dyn ServiceBinding>)
             }
-            ServiceKind::Subsonic => None,
+            ServiceKind::Subsonic | ServiceKind::RunePeerService => None,
         }
     }
 
@@ -276,8 +276,8 @@ impl ServiceRegistry {
             )
             .await
             .map(VerifiedSignIn),
-            // Subsonic signs in with the credential of its record.
-            ServiceKind::Subsonic => Err(SignInFailure::Protocol),
+            // Subsonic signs in with the credential of its record; RunePeerService uses device pairing.
+            ServiceKind::Subsonic | ServiceKind::RunePeerService => Err(SignInFailure::Protocol),
         }
     }
 

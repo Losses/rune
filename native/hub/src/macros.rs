@@ -620,6 +620,7 @@ mod node_request_loop_tests {
                 alias: String::new(),
                 connection: DeviceConnectionLevel::None,
                 sync: DeviceSyncLevel::None,
+                kind: PeerLibraryKind::Native,
                 call_id: None,
             },
             binary: Vec::new(),

@@ -24,6 +24,7 @@ pub mod node;
 pub mod request_error;
 mod request_owner;
 pub mod rpc;
+mod rune_peer_service_binding;
 mod service;
 pub mod session;
 mod subsonic_binding;

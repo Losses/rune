@@ -4038,6 +4038,7 @@ mod access_policy_tests {
             connection: peer_lib.connection,
             sync: peer_lib.sync,
             call_id: None,
+            kind: peer_lib.kind,
         };
         let added = add_lib
             .handle(Arc::clone(&client.global_params.config_path), None, &add_lib)

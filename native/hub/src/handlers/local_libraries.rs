@@ -78,6 +78,11 @@ async fn record_summaries(
                 owner_fingerprint,
                 owner_alias,
                 ..
+            }
+            | LibraryRecordKindSummary::RunePeerService {
+                owner_fingerprint,
+                owner_alias,
+                ..
             } => {
                 *owner_alias = aliases
                     .get(owner_fingerprint.as_str())
