@@ -33,8 +33,7 @@ use sea_orm::{
 use tokio_util::sync::CancellationToken;
 
 use ::fsio::{
-    FsIo, FsNode, OpenMode, StorageLocation, is_document_provider_error,
-    is_document_scan_interrupted,
+    FsIo, FsNode, StorageLocation, is_document_provider_error, is_document_scan_interrupted,
 };
 use ::metadata::{
     describe::{FileDescription, describe_file},
@@ -50,7 +49,6 @@ use sea_orm::Condition;
 use sea_orm::DbErr;
 use sea_orm::RuntimeErr;
 use std::collections;
-use std::io;
 use tokio::task;
 
 #[derive(Debug, Clone)]
@@ -318,10 +316,10 @@ async fn sync_file_descriptions_inner(
             let mut prepared = description.clone();
             let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
             let prepared = task::spawn_blocking(move || -> Result<_> {
-                prepared.get_crc(&fs)?;
-                let mut stream = fs.open(&prepared.raw_node.path, OpenMode::Read)?;
                 let mut hasher = Hasher::new();
-                let size = io::copy(&mut stream, &mut hasher)?;
+                let size = prepared.compute_crc_streaming(&fs, |chunk| {
+                    hasher.update(chunk);
+                })?;
                 let size = i64::try_from(size).context("File size exceeds supported range")?;
                 let digest = hasher.finalize().to_hex().to_string();
                 let metadata = if !force && resolved && old_hash.as_ref() == Some(&digest) {
