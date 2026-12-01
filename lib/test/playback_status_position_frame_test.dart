@@ -58,11 +58,11 @@ void main() {
     await tester.pump();
     expect(notified, 2);
 
-    // A ticker drew at 20 fps and sleeps until 39.5 ms from now
-    // (TierFramePace.sleep).
+    // A ticker drew at 20 fps and sleeps until just after the second refresh
+    // from now on a 60 Hz screen (TierFramePace.sleep).
     pace.due(now(), 20);
-    final wait = pace.sleep(20)!;
-    expect(wait, const Duration(microseconds: 39500));
+    final wait = pace.sleep(20, 60)!;
+    expect(wait, const Duration(microseconds: 2 * 16667 + 500));
 
     messages.add(_status(1.2));
     messages.add(_status(1.3));
@@ -77,7 +77,7 @@ void main() {
     // A pause while the ticker sleeps draws at once, its position with it.
     await binding.delayed(const Duration(milliseconds: 11));
     expect(pace.due(now(), 20), isTrue);
-    expect(pace.sleep(20), isNotNull);
+    expect(pace.sleep(20, 60), isNotNull);
     messages.add(_status(1.4));
     expect(binding.hasScheduledFrame, isFalse);
     messages.add(_status(1.4, state: PlaybackState.paused));

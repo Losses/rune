@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:developer';
 
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart';
 
 /// The frames a tier's animations draw on: the visualizer's scene and, on T0
 /// and T1, the player bar's spectrum. They ask the same [TierFramePace]
@@ -30,10 +31,10 @@ class TierFramePace {
 
   /// When, on [_clock], the callbacks of a frame begin when nothing holds
   /// them up, less the frame's time: the least seen at the first [due] of a
-  /// frame. It may be before the frame's time; on flutter-pi a frame's time
-  /// is the refresh that shows it, a refresh after its callbacks run. It
-  /// rises by [_settle] a frame, so that a frame that began oddly early does
-  /// not stay the measure.
+  /// frame. It may be before the frame's time; on the Radxa ZERO 3 the
+  /// callbacks begin about a refresh before it. It rises by [_settle] a
+  /// frame, so that a frame that began oddly early does not stay the
+  /// measure.
   Duration? _begins;
 
   static const Duration _settle = Duration(microseconds: 100);
@@ -57,20 +58,25 @@ class TierFramePace {
   }
 
   /// How long from now a ticker can sleep and still ask in time for the next
-  /// frame that draws at [targetFps]; null when it should not sleep. The
-  /// pace keeps when it wakes ([untilTickersWake]).
+  /// frame that draws at [targetFps] on a screen of [refreshRate]; null when
+  /// it should not sleep. The pace keeps when it wakes ([untilTickersWake]).
   ///
-  /// It wakes [_early] before 0.85 of a period after the last frame drew, on
-  /// the time the frames' callbacks begin ([_begins]). The refreshes in
-  /// between have begun by then (at 20 fps on a 60 Hz screen the second one
-  /// began 6 ms earlier), so it asks for none of them, and the one that
-  /// draws begins 10 ms later.
-  Duration? sleep(int targetFps) {
+  /// It wakes [_afterRefresh] after the refresh before the one that draws
+  /// began, on the time the frames' callbacks begin ([_begins]): it asks for
+  /// none of the refreshes in between, and its timer may fire up to a
+  /// refresh late and still ask in time for the one that draws. Dart's
+  /// timers on Windows fire up to 16 ms late (median 7 ms).
+  Duration? sleep(int targetFps, double refreshRate) {
     final last = _lastDrawn;
     final begins = _begins;
-    if (last == null || begins == null) return null;
+    if (last == null || begins == null || refreshRate <= 0) return null;
+    final refresh = Duration(microseconds: (1e6 / refreshRate).round());
+    // How many refreshes after the last frame that drew the next one draws.
+    final draws = (_period(targetFps).inMicroseconds / refresh.inMicroseconds)
+        .ceil();
+    if (draws <= 1) return null;
     final now = _clock();
-    final wakes = last + _period(targetFps) + begins - _early;
+    final wakes = last + refresh * (draws - 1) + begins + _afterRefresh;
     if (wakes <= now) return null;
     _wakes = wakes;
     return wakes - now;
@@ -90,8 +96,9 @@ class TierFramePace {
     return wait > Duration.zero ? wait : null;
   }
 
-  /// A margin for the timer, which fires late while the UI thread is busy.
-  static const Duration _early = Duration(milliseconds: 3);
+  /// How long after a refresh began a ticker wakes, for a clock read that
+  /// lands a little early.
+  static const Duration _afterRefresh = Duration(microseconds: 500);
 
   static Duration _period(int targetFps) =>
       Duration(microseconds: (850000 / targetFps).round());
@@ -103,17 +110,27 @@ class TierFramePace {
 /// scene's frames, on a Radxa ZERO 3 enough to hold the scene at 17 to 19
 /// fps of its 20.
 class TierTickerSleep {
+  /// [timer] makes the timer that wakes the ticker; a test makes late ones.
+  TierTickerSleep({Timer Function(Duration wait, void Function() wake)? timer})
+    : _makeTimer = timer ?? Timer.new;
+
+  final Timer Function(Duration wait, void Function() wake) _makeTimer;
   Timer? _timer;
 
   /// Called after each tick of [ticker] on [pace]: stops it and starts it
-  /// again in time for the next frame that draws at [targetFps]
-  /// ([TierFramePace.sleep]).
-  void untilDue(Ticker ticker, TierFramePace pace, int targetFps) {
-    final wait = pace.sleep(targetFps);
+  /// again in time for the next frame that draws at [targetFps] on a screen
+  /// of [refreshRate] ([TierFramePace.sleep]).
+  void untilDue(
+    Ticker ticker,
+    TierFramePace pace,
+    int targetFps,
+    double refreshRate,
+  ) {
+    final wait = pace.sleep(targetFps, refreshRate);
     if (wait == null) return;
     ticker.stop();
     _timer?.cancel();
-    _timer = Timer(wait, () {
+    _timer = _makeTimer(wait, () {
       if (!ticker.isActive) ticker.start();
     });
   }
@@ -123,4 +140,11 @@ class TierTickerSleep {
     _timer?.cancel();
     _timer = null;
   }
+}
+
+/// The refresh rate of the screen [context] is on, 60 where the platform does
+/// not say.
+double screenRefreshRate(BuildContext context) {
+  final rate = View.maybeOf(context)?.display.refreshRate ?? 0;
+  return rate > 0 ? rate : 60;
 }

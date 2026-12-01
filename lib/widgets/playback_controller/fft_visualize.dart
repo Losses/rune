@@ -199,18 +199,13 @@ class FFTVisualizeState extends State<FFTVisualize>
     }
   }
 
-  /// The screen's refresh rate, 60 where the platform does not say.
-  double _refreshRate() {
-    final rate = View.maybeOf(context)?.display.refreshRate ?? 0;
-    return rate > 0 ? rate : 60;
-  }
-
   void _onTick(Duration elapsed) {
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
     final targetFps = _targetFps();
-    final ticks = _pace.tick(frameTime, targetFps, _refreshRate());
+    final refreshRate = screenRefreshRate(context);
+    final ticks = _pace.tick(frameTime, targetFps, refreshRate);
     if (targetFps != null) {
-      _sleep.untilDue(_ticker, TierFramePace.shared, targetFps);
+      _sleep.untilDue(_ticker, TierFramePace.shared, targetFps, refreshRate);
     }
     if (ticks == null) return;
     final now = DateTime.now().millisecondsSinceEpoch;

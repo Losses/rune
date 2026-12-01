@@ -1,27 +1,33 @@
+import 'dart:async';
+
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
 
 /// A 60 Hz refresh.
-const _refresh = Duration(microseconds: 16667);
+const _refresh60 = Duration(microseconds: 16667);
 
 /// Runs a ticker that draws at [fps] on a [TierFramePace] and sleeps between
-/// the frames it draws, over [refreshes] refreshes of a 60 Hz screen. Returns
-/// the refreshes it drew on and the refreshes something asked a frame for.
+/// the frames it draws, over [refreshes] refreshes of a [refreshRate] screen.
+/// Returns the refreshes it drew on and the refreshes something asked a
+/// frame for.
 ///
 /// A refresh runs a frame if a frame was asked for before it began. The
-/// frame's time is the refresh's time plus [ahead] (on flutter-pi the next
-/// refresh, the one that shows the frame); its callbacks begin [late] after
-/// the refresh (a UI thread busy with something else). [skew] moves the
-/// pace's clock on a refresh.
+/// frame's time is the refresh's time plus [ahead] (on the Radxa ZERO 3
+/// about the next refresh); its callbacks begin [late] after the refresh (a
+/// UI thread busy with something else). [skew] moves the pace's clock on a
+/// refresh. The ticker's timers fire [timerLate] late.
 Future<(List<int>, List<int>)> _run(
   WidgetTester tester, {
   required int fps,
   required int refreshes,
+  double refreshRate = 60,
   Duration ahead = Duration.zero,
   Duration Function(int refresh)? late,
   Duration Function(int refresh)? skew,
+  Duration timerLate = Duration.zero,
 }) async {
+  final refreshTime = Duration(microseconds: (1e6 / refreshRate).round());
   final binding = tester.binding;
   Duration now() =>
       Duration(microseconds: binding.clock.now().microsecondsSinceEpoch);
@@ -30,7 +36,9 @@ Future<(List<int>, List<int>)> _run(
   final pace = TierFramePace(
     clock: () => now() + (skew?.call(refresh) ?? Duration.zero),
   );
-  final sleep = TierTickerSleep();
+  final sleep = TierTickerSleep(
+    timer: (wait, wake) => Timer(wait + timerLate, wake),
+  );
   final drew = <int>[];
   late final Ticker ticker;
   // As the visualizer and the spectrum do: ask the pace, draw or not, then
@@ -39,14 +47,14 @@ Future<(List<int>, List<int>)> _run(
     if (pace.due(SchedulerBinding.instance.currentFrameTimeStamp, fps)) {
       drew.add(refresh);
     }
-    sleep.untilDue(ticker, pace, fps);
+    sleep.untilDue(ticker, pace, fps, refreshRate);
   });
 
   final asked = <int>[];
   final start = now();
   ticker.start();
   for (refresh = 0; refresh < refreshes; refresh++) {
-    final at = start + _refresh * refresh;
+    final at = start + refreshTime * refresh;
     // Time passes up to the refresh and the timers due before it fire.
     await binding.delayed(at - now());
     if (!binding.hasScheduledFrame) continue;
@@ -82,14 +90,14 @@ void main() {
     expect(asked, drew);
   });
 
-  // flutter-pi times a frame by the refresh that shows it, a refresh after
-  // the one its callbacks run at: the frame's time is ahead of the clock.
+  // On the Radxa ZERO 3 (flutter-pi) a frame's callbacks begin about a
+  // refresh before the frame's time.
   testWidgets('frames timed by the refresh that shows them', (tester) async {
     final (drew, asked) = await _run(
       tester,
       fps: 20,
       refreshes: 13,
-      ahead: _refresh,
+      ahead: _refresh60,
     );
     expect(drew, [0, 3, 6, 9, 12]);
     expect(asked, drew);
@@ -110,6 +118,34 @@ void main() {
           : Duration.zero,
     );
     expect(drew, [0, 3, 6, 9, 12, 15]);
+    expect(asked, drew);
+  });
+
+  // Dart's timers on Windows fire up to 16 ms late (median 7 ms, measured on
+  // a Windows laptop); a ticker that woke for the refresh that draws, 10 ms
+  // before it at 20 fps and 8 ms before it at 30, would miss it.
+  testWidgets('timers that fire 16 ms late still wake in time', (tester) async {
+    for (final (fps, every) in [(20, 3), (30, 2)]) {
+      final (drew, asked) = await _run(
+        tester,
+        fps: fps,
+        refreshes: 13,
+        timerLate: const Duration(milliseconds: 16),
+      );
+      expect(drew, [for (var i = 0; i < 13; i += every) i]);
+      expect(asked, drew);
+    }
+  });
+
+  testWidgets('on a 120 Hz screen a sleeping ticker asks only for the frames '
+      'it draws', (tester) async {
+    final (drew, asked) = await _run(
+      tester,
+      fps: 20,
+      refreshes: 25,
+      refreshRate: 120,
+    );
+    expect(drew, [0, 6, 12, 18, 24]);
     expect(asked, drew);
   });
 

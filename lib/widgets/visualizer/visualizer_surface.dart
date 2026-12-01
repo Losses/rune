@@ -151,7 +151,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     // The renderer draws on TierFramePace.shared's frames; between them the
     // ticker sleeps, on T0 and T1, which draw on fewer frames than refreshes.
     if (profile.tier.number <= 1) {
-      _sleep.untilDue(_ticker, TierFramePace.shared, profile.targetFps);
+      _sleep.untilDue(
+        _ticker,
+        TierFramePace.shared,
+        profile.targetFps,
+        screenRefreshRate(context),
+      );
     }
   }
 
