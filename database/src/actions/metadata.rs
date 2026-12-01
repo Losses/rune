@@ -52,6 +52,10 @@ use sea_orm::RuntimeErr;
 use std::collections;
 use tokio::task;
 
+/// Number of file descriptions committed per write transaction during a scan.
+/// Exposed so regression tests can stage a full committed batch before a failure.
+pub const WRITE_BATCH_SIZE: usize = 64;
+
 fn scan_worker_concurrency(fsio: &FsIo) -> usize {
     if cfg!(target_os = "android") || fsio.storage() != StorageLocation::Local {
         return 2;
@@ -263,7 +267,6 @@ async fn sync_file_descriptions_inner(
     let scan = pass.options;
     let concurrency = scan_worker_concurrency(fsio);
     // Read file contents before taking the write lock. Savepoints isolate bad files.
-    const WRITE_BATCH_SIZE: usize = 64;
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
     for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
