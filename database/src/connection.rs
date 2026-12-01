@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -414,7 +415,22 @@ async fn connect_main_db_from_storage_info(
     } else {
         SqliteJournalMode::Delete
     };
-    let connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
+    let mut connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
+    // Every main DB connection gets a 64 MiB page cache (negative cache_size
+    // is kibibytes) and keeps temporary tables in memory. sqlx already
+    // defaults busy_timeout to 5s; pin it explicitly so waiting on a locked
+    // database cannot regress.
+    connection_options = connection_options
+        .pragma("cache_size", "-65536")
+        .pragma("temp_store", "MEMORY")
+        .busy_timeout(Duration::from_secs(5));
+    if wal_enabled {
+        // WAL is crash-safe with synchronous=NORMAL; checkpoint every ~64MB
+        // (16000 pages) instead of SQLite's 1000-page (~4MB) default.
+        connection_options = connection_options
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("wal_autocheckpoint", "16000");
+    }
 
     let pool = SqlitePool::connect_with(connection_options).await?;
 
@@ -470,6 +486,17 @@ mod journal_mode_tests {
             .await?
             .context("missing journal mode")?
             .try_get::<String>("", "journal_mode")?)
+    }
+
+    async fn pragma_i64(db: &MainDbConnection, name: &str) -> Result<i64> {
+        Ok(db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                format!("PRAGMA {name}"),
+            ))
+            .await?
+            .context("missing pragma row")?
+            .try_get::<i64>("", name)?)
     }
 
     #[tokio::test]
@@ -662,6 +689,45 @@ mod journal_mode_tests {
         )
         .await?;
         assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_main_db_connection_uses_normal_synchronous_and_tuned_pragmas() -> Result<()> {
+        let temp = TempDir::new()?;
+        let key = Uuid::new_v4();
+        let catalog = temp.path().join(key.to_string());
+        let db = connect_main_db_redirected(&catalog, key, "node").await?;
+        assert_eq!(mode(&db).await?.to_ascii_lowercase(), "wal");
+        // synchronous: NORMAL == 1, crash-safe in WAL mode
+        assert_eq!(pragma_i64(&db, "synchronous").await?, 1);
+        assert_eq!(pragma_i64(&db, "wal_autocheckpoint").await?, 16000);
+        // temp_store: MEMORY == 2
+        assert_eq!(pragma_i64(&db, "temp_store").await?, 2);
+        // negative cache_size is kibibytes: -65536 == 64 MiB
+        assert_eq!(pragma_i64(&db, "cache_size").await?, -65536);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_fallback_main_db_connection_keeps_extra_synchronous() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("library").to_string_lossy().into_owned();
+        let fsio = FsIo::new();
+        create_redirect(&fsio, &root).await?;
+        let db = connect_main_db_with_probe(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+            "node",
+            true,
+        )
+        .await?;
+        assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
+        // synchronous: EXTRA == 3, required for crash safety without WAL
+        assert_eq!(pragma_i64(&db, "synchronous").await?, 3);
         db.close().await?;
         Ok(())
     }
