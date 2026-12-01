@@ -43,7 +43,9 @@ use tower_governor::{
     GovernorLayer, governor::GovernorConfigBuilder, key_extractor::PeerIpKeyExtractor,
 };
 
-use ::discovery::{DiscoveryParams, client::parse_certificate, ssl::generate_self_signed_cert};
+use ::discovery::{
+    DiscoveryParams, client::parse_certificate, ssl::generate_self_signed_cert, utils::DeviceInfo,
+};
 
 use crate::{
     library_pool::LibraryHandle,
@@ -202,6 +204,7 @@ pub struct ServerManager {
     sync_auth: Mutex<Option<SyncAuth>>,
     watch_cancel: Mutex<Option<tokio_util_sync::CancellationToken>>,
     watch_handle: Mutex<Option<JoinHandle<()>>>,
+    discovery_device_info: Mutex<Option<Arc<RwLock<DeviceInfo>>>>,
     remote_control_cancel: StdMutex<tokio_util_sync::CancellationToken>,
     certificate: String,
     private_key: String,
@@ -249,6 +252,7 @@ impl ServerManager {
             sync_auth: Mutex::new(None),
             watch_cancel: Mutex::new(None),
             watch_handle: Mutex::new(None),
+            discovery_device_info: Mutex::new(None),
             remote_control_cancel: StdMutex::new(tokio_util_sync::CancellationToken::new()),
             certificate,
             private_key,
@@ -292,12 +296,14 @@ impl ServerManager {
         });
 
         let watch_cancel = tokio_util_sync::CancellationToken::new();
+        let discovery_device_info = Arc::new(RwLock::new(discovery_params.device_info));
+        *self.discovery_device_info.lock().await = Some(Arc::clone(&discovery_device_info));
         let server_state = Arc::new(ServerState {
             node: Arc::downgrade(&node),
             session_cancel: watch_cancel.clone(),
             app_state: app_state.clone(),
             websocket_service: websocket_service.clone(),
-            discovery_device_info: Arc::new(RwLock::new(discovery_params.device_info)),
+            discovery_device_info,
             permission_manager: node.permission_manager.clone(),
             device_scanner: node.device_scanner.clone(),
         });
@@ -561,6 +567,7 @@ impl ServerManager {
 
         node.device_scanner.stop_announcements().await;
         node.device_scanner.stop_listening().await;
+        *self.discovery_device_info.lock().await = None;
         *self.addr.lock().await = None;
         *self.shutdown_handle.lock().await = None;
         self.is_running.store(false, Ordering::SeqCst);
@@ -746,11 +753,40 @@ impl ServerManager {
         } else if !node.device_scanner.is_announcing().await {
             let mut device_info = node.device_info().await?;
             device_info.api_port = addr.port();
+            if let Some(info_lock) = self.discovery_device_info.lock().await.clone() {
+                *info_lock.write().await = device_info.clone();
+            }
             node.device_scanner
                 .start_announcements(device_info, Duration::from_secs(3), None)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Persists a new local device alias and updates the running server and
+    /// active multicast announcements immediately.
+    pub async fn update_device_alias(&self, new_alias: &str) -> Result<String> {
+        let trimmed = new_alias.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Device alias cannot be empty");
+        }
+        let node = self.node()?;
+        let config_path = Path::new(&*node.config_path);
+        update_alias(config_path, trimmed).await?;
+
+        let info_lock = self.discovery_device_info.lock().await.clone();
+        if let Some(info_lock) = info_lock {
+            let updated = {
+                let mut info = info_lock.write().await;
+                info.alias = trimmed.to_owned();
+                info.clone()
+            };
+            node.device_scanner
+                .update_announcement_device_info(&updated)
+                .await;
+        }
+
+        Ok(trimmed.to_owned())
     }
 
     pub async fn get_address(&self) -> Option<SocketAddr> {

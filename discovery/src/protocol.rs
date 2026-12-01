@@ -108,6 +108,7 @@ struct AnnouncementTask {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
     deadline: Option<tokio_time::Instant>,
+    announcement: Arc<tokio::sync::RwLock<serde_json::Value>>,
 }
 
 impl AnnouncementTask {
@@ -431,6 +432,9 @@ impl DiscoveryService {
         info!("Starting device announcements");
         info!("The device fingerprint is: {}", device_info.fingerprint);
 
+        let announcement = Arc::new(tokio::sync::RwLock::new(announcement_message(&device_info)));
+        let task_announcement = Arc::clone(&announcement);
+
         let handle = tokio::spawn(async move {
             let expire = async {
                 match deadline {
@@ -441,10 +445,10 @@ impl DiscoveryService {
             let announce = async {
                 let mut interval = tokio_time::interval(interval);
                 interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                let announcement = announcement_message(&device_info);
                 loop {
                     interval.tick().await;
-                    if let Err(error) = Self::send_announcement(&sockets, &announcement).await {
+                    let payload = task_announcement.read().await.clone();
+                    if let Err(error) = Self::send_announcement(&sockets, &payload).await {
                         error!("Announcement failed: {error}");
                     }
                 }
@@ -460,9 +464,20 @@ impl DiscoveryService {
             cancel,
             handle,
             deadline,
+            announcement,
         });
 
         Ok(())
+    }
+
+    /// Updates the payload sent by an active announcement task.
+    ///
+    /// Does nothing if announcements are not currently running.
+    pub async fn update_announcement_device_info(&self, device_info: &DeviceInfo) {
+        let announcements = self.announcements.lock().await;
+        if let Some(task) = announcements.as_ref().filter(|task| task.is_active()) {
+            *task.announcement.write().await = announcement_message(device_info);
+        }
     }
 
     /// Stops the device announcement service.
@@ -905,6 +920,51 @@ mod endpoint_tests {
             left.is_ok() ^ right.is_ok(),
             "exactly one of two concurrent starts should run announcements"
         );
+        service.stop_announcements().await;
+    }
+
+    #[tokio::test]
+    async fn update_announcement_device_info_refreshes_live_payload() {
+        if !get_multicast_interfaces()
+            .iter()
+            .any(|interface| !interface.ipv4.is_empty())
+        {
+            eprintln!(
+                "skipping update_announcement_device_info_refreshes_live_payload: \
+                 no up, multicast, IPv4 interface on this host"
+            );
+            return;
+        }
+        let service = DiscoveryService::without_store();
+        let mut device_info = DeviceInfo {
+            alias: "Original Name".to_owned(),
+            version: "1".to_owned(),
+            device_model: Some("test-model".to_owned()),
+            device_type: Some(DeviceType::Desktop),
+            fingerprint: "update-alias-fp".to_owned(),
+            api_port: 0,
+            protocol_version: None,
+            capabilities: None,
+        };
+
+        // Updating before announcements start is a safe no-op.
+        service.update_announcement_device_info(&device_info).await;
+
+        service
+            .start_announcements(device_info.clone(), Duration::from_secs(3), None)
+            .await
+            .expect("announcements should start");
+
+        device_info.alias = "Renamed Device".to_owned();
+        service.update_announcement_device_info(&device_info).await;
+
+        {
+            let guard = service.announcements.lock().await;
+            let task = guard.as_ref().expect("announcement task should be active");
+            let payload = task.announcement.read().await;
+            assert_eq!(payload["alias"], "Renamed Device");
+        }
+
         service.stop_announcements().await;
     }
 }
