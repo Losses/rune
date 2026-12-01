@@ -484,6 +484,14 @@ impl SongQuery {
         !self.title.trim().is_empty() && !self.artist.trim().is_empty()
     }
 
+    /// The album name LRCLIB is asked with: trimmed, and `None` when missing or only whitespace.
+    fn trimmed_album(&self) -> Option<&str> {
+        self.album
+            .as_deref()
+            .map(str::trim)
+            .filter(|album| !album.is_empty())
+    }
+
     /// A stable cache key for the song's normalised facts, so equivalent metadata across local,
     /// Subsonic, and Apple Music libraries shares one kept answer and edited tags miss the old
     /// entry.
@@ -573,12 +581,7 @@ fn get_url(base_url: &str, song: &SongQuery) -> String {
         encoded(song.title.trim()),
         encoded(song.artist.trim())
     );
-    if let Some(album) = song
-        .album
-        .as_deref()
-        .map(str::trim)
-        .filter(|album| !album.is_empty())
-    {
+    if let Some(album) = song.trimmed_album() {
         url.push_str(&format!("&album_name={}", encoded(album)));
     }
     if let Some(duration) = song
@@ -678,7 +681,7 @@ async fn find(
 }
 
 fn format_failure_log(lookup_id: u64, song: &SongQuery, error: &LookupError) -> String {
-    let has_album = song.album.as_deref().is_some_and(|album| !album.is_empty());
+    let has_album = song.trimmed_album().is_some();
     let has_duration = song.duration.is_some();
     let cause = single_line(&error.cause);
     format!(
@@ -691,7 +694,7 @@ fn format_failure_log(lookup_id: u64, song: &SongQuery, error: &LookupError) -> 
 }
 
 fn format_held_log(lookup_id: u64, remaining: Duration, song: &SongQuery) -> String {
-    let has_album = song.album.as_deref().is_some_and(|album| !album.is_empty());
+    let has_album = song.trimmed_album().is_some();
     let has_duration = song.duration.is_some();
     let remaining_s = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
     format!(
@@ -1969,5 +1972,40 @@ mod tests {
         );
         assert_privacy_clean(&formatted);
         assert_privacy_clean(&format!("{error:?}"));
+    }
+
+    #[test]
+    fn failure_and_held_logs_report_has_album_as_the_request_sends_it() {
+        let error = LookupError {
+            endpoint: Endpoint::Get,
+            phase: Phase::Send,
+            elapsed: Duration::from_millis(5),
+            kind: FailureKind::Timeout,
+            cause: "timed out".into(),
+            retry_after: None,
+        };
+        let cases: [(Option<&str>, bool); 5] = [
+            (None, false),
+            (Some(""), false),
+            (Some("   "), false),
+            (Some("\t\n "), false),
+            (Some(" Album "), true),
+        ];
+        for (album, expected) in cases {
+            let song = SongQuery {
+                album: album.map(str::to_owned),
+                ..song(200)
+            };
+            let marker = format!("has_album={expected}");
+            let failure = format_failure_log(1, &song, &error);
+            assert!(failure.contains(&marker), "{album:?}: {failure}");
+            let held = format_held_log(2, Duration::from_secs(3), &song);
+            assert!(held.contains(&marker), "{album:?}: {held}");
+            assert_eq!(
+                get_url("https://lrclib.test", &song).contains("&album_name="),
+                expected,
+                "{album:?}"
+            );
+        }
     }
 }
