@@ -327,7 +327,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tierProvider.overrideTier, VisualizerTier.t0);
       expect(tierProvider.effectiveTier, VisualizerTier.t0);
-      expect(find.textContaining('T0 · 0.35x · 20fps'), findsOneWidget);
+      expect(find.text('T0  scale 0.35  20 fps'), findsOneWidget);
 
       await tester.tap(find.text('T3'));
       await tester.pumpAndSettle();

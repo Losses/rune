@@ -377,16 +377,18 @@ class LabPlayBody extends StatelessWidget {
     final tierProvider = _maybeTierProvider(context);
     final profile = tierProvider?.profile;
     final stats = tierProvider?.perfStats;
+    // Fields two spaces apart and units after a space, as the timeline's
+    // marks read (labDescribeMark).
     final effectiveLabel = tierProvider == null
         ? ''
         : stats != null
-            ? '${stats.effectiveTier.shortLabel} · '
-                '${stats.renderScale.toStringAsFixed(2)}x · '
-                '${stats.fps.round()}fps · '
-                '${stats.frameMs.toStringAsFixed(1)}ms'
-            : '${tierProvider.effectiveTier.shortLabel} · '
-                '${profile!.renderScale.toStringAsFixed(2)}x · '
-                '${profile.targetFps}fps';
+            ? '${stats.effectiveTier.shortLabel}  '
+                'scale ${stats.renderScale.toStringAsFixed(2)}  '
+                '${stats.fps.round()} fps  '
+                '${stats.frameMs.toStringAsFixed(1)} ms'
+            : '${tierProvider.effectiveTier.shortLabel}  '
+                'scale ${profile!.renderScale.toStringAsFixed(2)}  '
+                '${profile.targetFps} fps';
 
     // As wide as the widest row of buttons, which the lists and the choice
     // fill without asking for more.
