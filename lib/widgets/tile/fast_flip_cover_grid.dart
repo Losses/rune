@@ -117,13 +117,21 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     _updateTargetSize();
   }
 
+  bool _sameCoverMultiset(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    if (listEquals(a, b)) return true;
+    return listEquals([...a]..sort(), [...b]..sort());
+  }
+
   @override
   void didUpdateWidget(covariant FastFlipCoverGrid oldWidget) {
     super.didUpdateWidget(oldWidget);
     // A list kept on screen while it reloads can give this grid another
     // collection's covers, so the tiles, their images and the flip timer
-    // follow the current paths.
-    if (!listEquals(oldWidget.paths, widget.paths)) {
+    // follow the current paths. Ignore order-only changes from unordered maps
+    // so tiles do not jump or blank out on background cover refreshes, while
+    // still reacting when duplicate counts change (e.g. empty cover slots).
+    if (!_sameCoverMultiset(oldWidget.paths, widget.paths)) {
       _ticker?.stop();
       _initializeGrid();
       _targetSize = null;
@@ -239,7 +247,14 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     final targetSize = size * pixelRatio.ceil();
 
     final generation = _loadGeneration;
-    final resizedImage = await _imageProxy.requestImage(path, targetSize);
+    final ui.Image resizedImage;
+    try {
+      resizedImage = await _imageProxy.requestImage(path, targetSize);
+    } on Object catch (_) {
+      // The manager keeps a failed load until nothing holds it.
+      _imageProxy.release(path, targetSize);
+      return;
+    }
     if (!mounted || generation != _loadGeneration) return;
     _imageCache[path] = resizedImage;
 
