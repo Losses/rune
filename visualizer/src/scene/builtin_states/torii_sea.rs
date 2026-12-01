@@ -1307,8 +1307,8 @@ impl ToriiSeaState {
         for h in 0..spirit_cap {
             self.build_ribbon(ctx, h);
         }
-        for h in spirit_cap..SPIRITS {
-            self.spirit[h].3 = 0.0;
+        for slot in &mut self.spirit[spirit_cap..SPIRITS] {
+            slot.3 = 0.0;
         }
         self.list_torii(ctx);
 

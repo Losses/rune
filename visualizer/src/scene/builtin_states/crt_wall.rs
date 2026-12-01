@@ -354,7 +354,7 @@ fn pile_of(c: &Column) -> Pile {
     let mut y = c.y0;
     let top = y + BLOCK_H;
     let mut n = 0usize;
-    for i in 0..7usize {
+    for (i, slot) in pile.model.iter_mut().enumerate() {
         let narrower =
             (hash2(v2(c.id * 1.3, i as f32 + 0.25)).powf(2.5) * (c.widest + 1) as f32) as usize;
         let mut m = BY_WIDTH[c.widest - narrower.min(c.widest)];
@@ -372,7 +372,7 @@ fn pile_of(c: &Column) -> Pile {
             }
             m = best;
         }
-        pile.model[i] = m;
+        *slot = m;
         y += SIZES[m].1 + STACK_GAP;
         n += 1;
     }

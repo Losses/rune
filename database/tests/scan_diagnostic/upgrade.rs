@@ -127,7 +127,14 @@ async fn nul_terminated_riff_names_keep_catalog_ids_after_upgrade_and_scan() -> 
     let temp = tempfile::tempdir()?;
     let actor = Uuid::new_v4();
     let db = fixtures::memory_database(actor).await?;
-    Migrator::down(&db, Some(1)).await?;
+    // Roll back to before the resolved-music-metadata migration so the legacy
+    // albums/artists tables exist for seeding, regardless of newer migrations.
+    let migrations = Migrator::migrations();
+    let prior = migrations
+        .iter()
+        .position(|m| m.name() == "m20261124_000041_add_resolved_music_metadata")
+        .expect("resolved music metadata migration must be registered");
+    Migrator::down(&db, Some(u32::try_from(migrations.len() - prior)?)).await?;
 
     // Include both spellings to check that normalization preserves existing memberships.
     for (file_id, suffix) in [(1, "\0"), (2, "")] {

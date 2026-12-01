@@ -156,6 +156,8 @@ RequestCapabilities snapshot({
     listClientsRequest: capability,
     listPairedServersRequest: capability,
     getSslCertificateFingerprintRequest: capability,
+    getDeviceAliasRequest: capability,
+    setDeviceAliasRequest: capability,
     getOpenLibraryRequest: capability,
     addTrustedServerRequest: capability,
     removeTrustedClientRequest: capability,
