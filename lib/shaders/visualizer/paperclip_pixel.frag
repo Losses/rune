@@ -1,7 +1,10 @@
 #version 460 core
 #include "prelude.glsl"
 
-// 1:1 GLSL port of HEAD:visualizer/scenes/paperclip/pixel.wgsl.
+// GLSL port of HEAD:visualizer/scenes/paperclip/pixel.wgsl. The port draws
+// one pixel per cell, at the size of the 'lo' pass, and the renderer draws the
+// picture up to the screen texel for texel (SceneSpec.pixelArt); pixel.wgsl
+// drew every pixel of the screen and found its cell.
 
 layout(location = 0) out vec4 fragColor;
 
@@ -37,12 +40,10 @@ float bayer4x4(int ix, int iy) {
 }
 
 void main() {
-  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
 
-  vec2 loSize = clamp(floor(uSize * 0.25 + 0.5), vec2(32.0), max(uSize, vec2(32.0)));
-  vec2 cell = floor(uv * loSize);
-  vec2 loUv = (cell + 0.5) / loSize;
+  vec2 cell = floor(FlutterFragCoord().xy);
+  vec2 loUv = (cell + 0.5) / max(uSize, vec2(1.0));
 
   float levelsParam = rvReadParam(28.0);
   float exposureParam = rvReadParam(29.0);

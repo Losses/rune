@@ -81,6 +81,7 @@ class PassSpec {
     this.t0ShaderAsset,
     this.scale = 1.0,
     this.t0Scale,
+    this.scaleOfScreen = false,
     this.minTier = VisualizerTier.t0,
     this.persistent = false,
     this.frameDivisor = 1,
@@ -105,6 +106,13 @@ class PassSpec {
 
   /// Optional resolution multiplier for T0 alone, where it replaces [scale].
   final double? t0Scale;
+
+  /// Whether [scale] multiplies the screen's render size
+  /// (visualizerRenderSize) instead of the tier-scaled scene size, never
+  /// past the latter. A pass of pixel art draws one pixel per pixel of the
+  /// art, already fewer than any tier's scale would leave; taken from the
+  /// screen, its pixels are as big on every tier.
+  final bool scaleOfScreen;
 
   /// Minimum GPU tier required to run this pass; skipped on lower tiers.
   final VisualizerTier minTier;
@@ -136,6 +144,22 @@ class PassSpec {
     if (tier == VisualizerTier.t0 && t0Scale != null) return t0Scale!;
     return scale;
   }
+
+  /// The size this pass draws at on [tier], for a scene drawn at [sceneSize]
+  /// (tier-scaled) on a screen whose render size is [screenSize].
+  (int, int) sizeFor(
+    VisualizerTier tier, {
+    required (int, int) sceneSize,
+    required (int, int) screenSize,
+  }) {
+    final (width, height) = sceneSize;
+    final (fromWidth, fromHeight) = scaleOfScreen ? screenSize : sceneSize;
+    final passScale = scaleForTier(tier);
+    return (
+      (fromWidth * passScale).round().clamp(32, width),
+      (fromHeight * passScale).round().clamp(32, height),
+    );
+  }
 }
 
 /// Declarative definition of one built-in visualizer scene.
@@ -148,6 +172,7 @@ class SceneSpec {
     this.bloomScale = 1.0,
     this.usesCovers = false,
     this.bypassToneMap = false,
+    this.pixelArt = false,
     this.stateUpdater,
   });
 
@@ -158,5 +183,10 @@ class SceneSpec {
   final double bloomScale;
   final bool usesCovers;
   final bool bypassToneMap;
+
+  /// Whether the scene's picture is pixel art: drawn up to the screen without
+  /// smoothing, so that its pixels keep their sharp edges.
+  final bool pixelArt;
+
   final SceneStateUpdater? stateUpdater;
 }

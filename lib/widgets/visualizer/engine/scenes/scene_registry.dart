@@ -179,16 +179,25 @@ class SceneRegistry {
     displayName: 'Paperclip',
     bloomScale: 0.0,
     bypassToneMap: true,
+    // Its pixels are four of the screen's render size wide on every tier:
+    // the scene is drawn at a quarter of it, one pixel per pixel of the art,
+    // already fewer than T0's 0.35 would leave, and drawn up without
+    // smoothing. Taken from the tier-scaled size they were 11 screen pixels
+    // wide on T0 with blurred edges.
+    pixelArt: true,
     passes: [
       PassSpec(
         id: 'lo',
         shaderAsset: 'lib/shaders/visualizer/paperclip_view.frag',
         scale: 0.25,
+        scaleOfScreen: true,
         inputs: [PassInput.state()],
       ),
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/paperclip_pixel.frag',
+        scale: 0.25,
+        scaleOfScreen: true,
         inputs: [
           PassInput.state(),
           PassInput.buffer('lo'),

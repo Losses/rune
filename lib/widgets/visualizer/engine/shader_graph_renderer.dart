@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/visualizer_tier.dart';
+import '../visualizer_render_size.dart';
 import 'cover_atlas.dart';
 import 'scene_spec.dart';
 import 'scene_uniforms.dart';
@@ -72,6 +73,7 @@ class _CompositeSnapshot {
     required this.leakY,
     required this.bypassToneMap,
     required this.useCompositeShader,
+    required this.pixelArt,
   });
 
   final ui.Image sceneOut;
@@ -101,6 +103,9 @@ class _CompositeSnapshot {
   final double leakY;
   final bool bypassToneMap;
   final bool useCompositeShader;
+
+  /// Whether the scene is pixel art ([SceneSpec.pixelArt]).
+  final bool pixelArt;
 
   void dispose() {
     sceneOut.dispose();
@@ -342,6 +347,7 @@ class ShaderGraphRenderer {
 
     final scale = profile.renderScale.clamp(0.25, 1.0);
     final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
+    final screenSize = visualizerRenderSize(size, devicePixelRatio);
     final aspect = width / height;
 
     final customState = frame.state.isNotEmpty
@@ -461,9 +467,11 @@ class ShaderGraphRenderer {
         continue;
       }
 
-      final passScale = pass.scaleForTier(profile.tier);
-      final passW = (width * passScale).round().clamp(32, width);
-      final passH = (height * passScale).round().clamp(32, height);
+      final (passW, passH) = pass.sizeFor(
+        profile.tier,
+        sceneSize: (width, height),
+        screenSize: screenSize,
+      );
       final shader = _acquireOffscreenShader('${pass.id}:$passAsset', prog);
 
       // Standard uniform layout (22 floats):
@@ -670,6 +678,7 @@ class ShaderGraphRenderer {
         leakY: leakY,
         bypassToneMap: sceneAlreadySdr,
         useCompositeShader: useCompositeShader,
+        pixelArt: spec.pixelArt,
       ),
     );
 
@@ -716,7 +725,8 @@ class ShaderGraphRenderer {
       // size of the rect, while the same image through an ImageShader costs
       // what a solid fill does. The scene is drawn at most at its own size, so
       // bilinear filtering matches mipmapped filtering; the Lab preview can
-      // be smaller than the scene and keeps mipmaps.
+      // be smaller than the scene and keeps mipmaps. Pixel art is drawn up
+      // texel for texel, its pixels as blocks with sharp edges.
       final matrix = Float64List(16)
         ..[0] = size.width / c.sceneOut.width
         ..[5] = size.height / c.sceneOut.height
@@ -727,7 +737,9 @@ class ShaderGraphRenderer {
         ui.TileMode.clamp,
         ui.TileMode.clamp,
         matrix,
-        filterQuality: preview ? ui.FilterQuality.medium : ui.FilterQuality.low,
+        filterQuality: c.pixelArt
+            ? ui.FilterQuality.none
+            : (preview ? ui.FilterQuality.medium : ui.FilterQuality.low),
       );
       canvas.drawRect(
         ui.Offset.zero & size,
