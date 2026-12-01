@@ -270,12 +270,16 @@ pub struct NodeContext {
     /// How many `HiddenLocalSession`s are alive. The session's events stay out of the UI while
     /// any is.
     local_session_hidden: Arc<AtomicUsize>,
-    /// The platform host that plays the current track of this device's own player, if one does,
-    /// so that it gives the visualizer nothing. Changed only under the `current_player` lock,
-    /// which orders the inputs published; that lock is taken first, this one after it.
+    /// The platform host that plays the current track of this device's own player, if one does.
+    /// Cleared whenever the reported path is `None` or a local file, so a stale host never
+    /// lingers for the volume control. Changed only under the `current_player` lock, taken first.
     local_track_host: StdMutex<Option<String>>,
+    /// Whether the visualizer last saw a hosted track on this device's own player. A report
+    /// without a path leaves this as it is so the visualizer inputs do not flap between two
+    /// hosted tracks. Changed only under the `current_player` lock.
+    local_visualizer_hosted: AtomicBool,
     /// Whether this device's own player has a track at all. The volume control goes back to
-    /// Rune's own volume without one, though `local_track_host` keeps what the last track said.
+    /// Rune's own volume without one.
     local_track_loaded: AtomicBool,
     /// The platform hosts on this device that said they have a volume of their own, which the
     /// player's gain sets. Changed only under the `current_player` lock, taken first.
@@ -643,6 +647,7 @@ impl NodeContext {
             local_player_tenure: Arc::default(),
             local_session_hidden,
             local_track_host: StdMutex::new(None),
+            local_visualizer_hosted: AtomicBool::new(false),
             local_track_loaded: AtomicBool::new(false),
             own_volume_hosts: StdMutex::new(HashSet::new()),
             reported_hosted: AtomicBool::new(false),
@@ -1518,12 +1523,10 @@ impl NodeContext {
     /// What `current` gives the visualizer. This device's own player gives nothing while a
     /// platform host plays its track.
     fn visualizer_inputs(&self, current: &CurrentPlayer) -> VisualizerInputs {
-        let hosted = self
-            .local_track_host
-            .lock()
-            .is_ok_and(|host| host.is_some());
         match current {
-            CurrentPlayer::Local if hosted => VisualizerInputs::None,
+            CurrentPlayer::Local if self.local_visualizer_hosted.load(Ordering::Acquire) => {
+                VisualizerInputs::None
+            }
             current => current.visualizer_inputs(),
         }
     }
@@ -1542,30 +1545,32 @@ impl NodeContext {
     /// changes nothing there: the inputs do not come back between two hosted tracks, and stay
     /// away after a hosted track until a file plays.
     ///
-    /// The volume control follows `has_track` as well: without a track it is Rune's own volume,
-    /// whatever the last track was. A paused hosted track, restored at startup too, still counts
-    /// as hosted, because the next play goes to the host.
+    /// The volume control follows `path` and `has_track` strictly: without a hosted path or
+    /// without a track it is Rune's own volume, so a stale host never lingers. A paused hosted
+    /// track, restored at startup too, still carries its `hosted://` path and counts as hosted,
+    /// because the next play goes to the host.
     pub(crate) fn note_local_track(&self, path: Option<&Path>, has_track: bool) -> Result<()> {
-        // The host of the track the path names, none for a file, and nothing without a path.
-        let host = path.map(|path| host_of_path(path).map(str::to_owned));
-        let host_changes = match &host {
-            Some(host) => *self.local_track_host()? != *host,
-            None => false,
-        };
-        if !host_changes && has_track == self.local_track_loaded.load(Ordering::Acquire) {
+        let host = path.and_then(host_of_path).map(str::to_owned);
+        let visualizer_hosted = path.map(|_| host.is_some());
+        let host_changes = *self.local_track_host()? != host;
+        let visualizer_changes = visualizer_hosted
+            .is_some_and(|hosted| hosted != self.local_visualizer_hosted.load(Ordering::Acquire));
+        if !host_changes
+            && !visualizer_changes
+            && has_track == self.local_track_loaded.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         let current = self
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
-        if let Some(host) = host {
-            let hosted = host.is_some();
-            let was_hosted = std::mem::replace(&mut *self.local_track_host()?, host).is_some();
-            if was_hosted != hosted {
-                self.publish_visualizer_inputs(&current)?;
-            }
+        if let Some(hosted) = visualizer_hosted
+            && self.local_visualizer_hosted.swap(hosted, Ordering::AcqRel) != hosted
+        {
+            self.publish_visualizer_inputs(&current)?;
         }
+        *self.local_track_host()? = host;
         self.local_track_loaded.store(has_track, Ordering::Release);
         self.publish_player_host(&current);
         Ok(())

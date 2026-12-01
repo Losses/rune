@@ -5460,11 +5460,69 @@ async fn the_volume_control_follows_whether_the_host_of_the_track_has_a_volume_o
         told()[before..],
         [
             (true, true),
+            // A report without a path clears the host so a stale host never lingers.
+            (false, false),
             (true, false),
             (true, true),
             (false, false),
             (true, true),
             (true, false),
+        ]
+    );
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn note_local_track_clears_hosted_state_on_none_or_local_file() -> Result<()> {
+    use crate::messages::PlayerHostChanged;
+
+    let dir = tempfile::tempdir()?;
+    let heard = Arc::new(Heard::default());
+    let apple = open_apple_with(
+        dir.path(),
+        AppleOptions {
+            heard: Some(heard.clone()),
+            ..AppleOptions::default()
+        },
+    )
+    .await?;
+    let told = || {
+        heard
+            .placed::<PlayerHostChanged>("PlayerHostChanged")
+            .into_iter()
+            .map(|(_, changed)| (changed.hosted, changed.own_volume))
+            .collect::<Vec<_>>()
+    };
+    let before = told().len();
+    let file = Path::new(&apple.fixture.global_params.test_library().media_root).join("a-file.ogg");
+
+    // iOS Apple Music has no own volume.
+    apple
+        .node
+        .note_local_track(Some(Path::new("hosted://appleMusic/i.s1")), true)?;
+    // A missing path even while a track is reported must clear the stale host.
+    apple.node.note_local_track(None, true)?;
+    // Switching from Apple Music to a local file clears hosted and own_volume.
+    apple
+        .node
+        .note_local_track(Some(Path::new("hosted://appleMusic/i.s2")), true)?;
+    apple.node.note_local_track(Some(file.as_path()), true)?;
+    // Stopping clears the host so a later pathless report cannot revive it.
+    apple
+        .node
+        .note_local_track(Some(Path::new("hosted://appleMusic/i.s3")), true)?;
+    apple.node.note_local_track(None, false)?;
+    apple.node.note_local_track(None, true)?;
+
+    assert_eq!(
+        told()[before..],
+        [
+            (true, false),
+            (false, false),
+            (true, false),
+            (false, false),
+            (true, false),
+            (false, false),
         ]
     );
     apple.finish().await

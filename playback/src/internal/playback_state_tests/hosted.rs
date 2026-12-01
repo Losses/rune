@@ -5,6 +5,7 @@ use crate::player::{
 };
 use futures::future::BoxFuture;
 use simple_channel::SimpleReceiver;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 const HOST: &str = "host";
@@ -3686,6 +3687,96 @@ async fn every_track_the_host_played_while_the_player_did_not_hear_counts() -> R
         .map(|key| hosted(key))
         .collect::<Vec<_>>();
     assert_eq!(played, expected);
+
+    player.terminate();
+    let _ = std::fs::remove_file(wav_path);
+    host.check()
+}
+
+#[tokio::test]
+async fn stopping_a_hosted_track_clears_its_path_before_subsequent_progress_reports() -> Result<()>
+{
+    let (mut player, statuses, host, hosted_library, wav_path) = hosted_player(Uuid::new_v4());
+    let hosted = PlayingItem::LibraryTrack {
+        library_id: hosted_library,
+        track: "1440".to_owned(),
+    };
+    player.add_to_playlist_with_sources(
+        vec![(hosted.clone(), PlaybackSource::LibraryStream)],
+        AddMode::AppendToEnd,
+    );
+    player.switch(0);
+    let playing = status_until(&statuses, |status| {
+        status.item.as_ref() == Some(&hosted) && status.state == PlaybackState::Playing
+    })
+    .await?;
+    assert_eq!(
+        playing.path.as_deref(),
+        Some(Path::new("hosted://host/1440"))
+    );
+
+    player.stop();
+    status_until(&statuses, |status| {
+        status.state == PlaybackState::Stopped && status.item.is_none() && status.path.is_none()
+    })
+    .await?;
+
+    // Changing the playback mode emits a progress report; it must not re-emit the stopped hosted
+    // track or its hosted:// path.
+    player.set_playback_mode(PlaybackMode::RepeatAll);
+    let after = status_until(&statuses, |status| {
+        status.playback_mode == PlaybackMode::RepeatAll
+    })
+    .await?;
+    assert_eq!(after.item, None);
+    assert_eq!(after.index, None);
+    assert_eq!(after.path, None);
+    assert_eq!(after.hosted_by, None);
+
+    player.terminate();
+    let _ = std::fs::remove_file(wav_path);
+    host.check()
+}
+
+#[tokio::test]
+async fn clearing_the_playlist_clears_the_hosted_track_before_subsequent_progress_reports()
+-> Result<()> {
+    let (mut player, statuses, host, hosted_library, wav_path) = hosted_player(Uuid::new_v4());
+    let hosted = PlayingItem::LibraryTrack {
+        library_id: hosted_library,
+        track: "1440".to_owned(),
+    };
+    player.add_to_playlist_with_sources(
+        vec![(hosted.clone(), PlaybackSource::LibraryStream)],
+        AddMode::AppendToEnd,
+    );
+    player.switch(0);
+    let playing = status_until(&statuses, |status| {
+        status.item.as_ref() == Some(&hosted) && status.state == PlaybackState::Playing
+    })
+    .await?;
+    assert_eq!(
+        playing.path.as_deref(),
+        Some(Path::new("hosted://host/1440"))
+    );
+
+    player.clear_playlist();
+    status_until(&statuses, |status| {
+        status.state == PlaybackState::Stopped && status.playlist.is_empty()
+    })
+    .await?;
+
+    // Changing the playback mode emits a progress report; it must not re-emit the cleared hosted
+    // track or its hosted:// path.
+    player.set_playback_mode(PlaybackMode::Shuffle);
+    let after = status_until(&statuses, |status| {
+        status.playback_mode == PlaybackMode::Shuffle
+    })
+    .await?;
+    assert_eq!(after.item, None);
+    assert_eq!(after.index, None);
+    assert_eq!(after.path, None);
+    assert_eq!(after.hosted_by, None);
 
     player.terminate();
     let _ = std::fs::remove_file(wav_path);

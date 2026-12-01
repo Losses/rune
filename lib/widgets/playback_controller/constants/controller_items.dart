@@ -369,11 +369,11 @@ List<ControllerEntry> controllerItems = [
               volumeProvider.showsSystemVolumeView
               // The system's volume view, as it is: scaling a platform view is not safe.
               ? const SizedBox(
-                  width: 100,
-                  height: 32,
+                  width: 148,
+                  height: 36,
                   child: VolumeController(
-                    width: 100,
-                    height: 32,
+                    width: 148,
+                    height: 36,
                     vertical: false,
                   ),
                 )

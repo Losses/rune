@@ -2657,6 +2657,8 @@ impl PlayerInternal {
         } else {
             warn!("Stop command received but no track is loaded");
         }
+        self.current_item = None;
+        self.current_track_path = None;
         self.active_stream_failure = None;
         self.output_stale = false;
         self.resume_after_interruption = false;
@@ -3047,6 +3049,8 @@ impl PlayerInternal {
         self.playback_strategy
             .on_playlist_updated(0, UpdateReason::ClearPlaylist);
         self.current_track_index = None;
+        self.current_item = None;
+        self.current_track_path = None;
         self.active_stream_failure = None;
         self.pending_load = None;
         self.restore_position = None;
@@ -3190,7 +3194,7 @@ impl PlayerInternal {
 
     fn send_progress(&mut self) -> Result<()> {
         let id = self.current_item.clone();
-        let index = self.current_playlist_index();
+        let index = id.as_ref().and_then(|_| self.current_playlist_index());
         let path = self.current_track_path.clone();
         let playback_mode = self.playback_mode;
         // A track reports where a seek put it even while its output does not run, so the

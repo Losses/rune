@@ -251,7 +251,10 @@ final class SystemVolume {
 
     /// Registers the system's volume view for Dart's `UiKitView`.
     func registerView(with registrar: any FlutterBaseRegistrar) {
-      registrar.register(SystemVolumeViewFactory(), withId: "ci.not.rune/system_volume_view")
+      registrar.register(
+        SystemVolumeViewFactory(messenger: registrar.messenger()),
+        withId: "ci.not.rune/system_volume_view"
+      )
     }
   #endif
 }
@@ -260,26 +263,115 @@ final class SystemVolume {
   /// Makes the system's volume view: the documented way to let the user change the volume.
   @MainActor
   private final class SystemVolumeViewFactory: NSObject, @preconcurrency FlutterPlatformViewFactory {
+    private let messenger: FlutterBinaryMessenger
+
+    init(messenger: FlutterBinaryMessenger) {
+      self.messenger = messenger
+      super.init()
+    }
+
+    func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+      FlutterStandardMessageCodec.sharedInstance()
+    }
+
     func create(
       withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?
     ) -> FlutterPlatformView {
-      SystemVolumePlatformView(frame: frame)
+      SystemVolumePlatformView(
+        frame: frame, viewIdentifier: viewId, arguments: args, messenger: messenger
+      )
     }
   }
 
   @MainActor
   private final class SystemVolumePlatformView: NSObject, @preconcurrency FlutterPlatformView {
+    private let container: UIView
     private let volumeView: MPVolumeView
+    private nonisolated(unsafe) let channel: FlutterMethodChannel
 
-    init(frame: CGRect) {
-      volumeView = MPVolumeView(frame: frame)
+    init(frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?, messenger: FlutterBinaryMessenger) {
+      let container = UIView(frame: frame)
+      container.backgroundColor = .clear
+      container.clipsToBounds = false
+
+      let volumeView = MPVolumeView(frame: .zero)
       // `showsRouteButton` is deprecated in favour of AVRoutePickerView, but it is what hides the
       // route button this view still shows. Rune has its own output picker, so the view is only
       // the slider.
       volumeView.showsRouteButton = false
+      volumeView.backgroundColor = .clear
+      volumeView.translatesAutoresizingMaskIntoConstraints = false
+
+      // `MPVolumeView` top-aligns its internal slider inside its own bounds and may report no
+      // intrinsic height, so pin it at its natural slider height and center it vertically inside
+      // the container even when Flutter creates the platform view with `CGRect.zero`.
+      let intrinsicHeight = volumeView.intrinsicContentSize.height
+      let fittedHeight = volumeView.sizeThatFits(
+        CGSize(width: max(frame.width, 1), height: .greatestFiniteMagnitude)
+      ).height
+      let sliderHeight: CGFloat
+      if intrinsicHeight.isFinite && intrinsicHeight > 0 {
+        sliderHeight = intrinsicHeight
+      } else if fittedHeight.isFinite && fittedHeight > 0 && fittedHeight < .greatestFiniteMagnitude {
+        sliderHeight = fittedHeight
+      } else {
+        let fallback = UISlider().intrinsicContentSize.height
+        sliderHeight = fallback.isFinite && fallback > 0 ? fallback : 34
+      }
+
+      container.addSubview(volumeView)
+      NSLayoutConstraint.activate([
+        volumeView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+        volumeView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        volumeView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        volumeView.heightAnchor.constraint(equalToConstant: sliderHeight),
+      ])
+
+      self.container = container
+      self.volumeView = volumeView
+      self.channel = FlutterMethodChannel(
+        name: "ci.not.rune/system_volume_view/\(viewId)",
+        binaryMessenger: messenger
+      )
       super.init()
+
+      applyStyle(args)
+      channel.setMethodCallHandler { [weak self] call, result in
+        // Flutter delivers channel calls on the main thread.
+        MainActor.assumeIsolated {
+          guard let self else {
+            result(FlutterMethodNotImplemented)
+            return
+          }
+          if call.method == "updateStyle" {
+            self.applyStyle(call.arguments)
+            result(nil)
+          } else {
+            result(FlutterMethodNotImplemented)
+          }
+        }
+      }
     }
 
-    func view() -> UIView { volumeView }
+    deinit {
+      channel.setMethodCallHandler(nil)
+    }
+
+    private func applyStyle(_ args: Any?) {
+      guard let params = args as? [String: Any] else { return }
+      if let number = params["accentColor"] as? NSNumber {
+        let argb = UInt32(truncatingIfNeeded: number.int64Value)
+        let alpha = CGFloat((argb >> 24) & 0xff) / 255.0
+        let red = CGFloat((argb >> 16) & 0xff) / 255.0
+        let green = CGFloat((argb >> 8) & 0xff) / 255.0
+        let blue = CGFloat(argb & 0xff) / 255.0
+        volumeView.tintColor = UIColor(red: red, green: green, blue: blue, alpha: alpha)
+      }
+      if let isDark = params["isDark"] as? Bool {
+        container.overrideUserInterfaceStyle = isDark ? .dark : .light
+      }
+    }
+
+    func view() -> UIView { container }
   }
 #endif
