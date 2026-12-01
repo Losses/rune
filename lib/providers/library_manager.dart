@@ -598,32 +598,32 @@ class LibraryManagerProvider with ChangeNotifier {
   }
 
   Future<void> waitForAnalyzeToComplete(String recordId) {
+    final existed = _analyzeCompleters[recordId];
+    if (existed != null) return existed.future;
+
     final taskProgress = getAnalyzeTaskProgress(recordId);
     if (taskProgress != null && taskProgress.status != TaskStatus.working) {
       return Future.value();
     }
-    if (taskProgress == null && !_analyzeCompleters.containsKey(recordId)) {
+    if (taskProgress == null) {
       return Future.value();
     }
-
-    final existed = _analyzeCompleters[recordId];
-    if (existed != null) return existed.future;
 
     _analyzeCompleters[recordId] = Completer<void>();
     return _analyzeCompleters[recordId]!.future;
   }
 
   Future<void> waitForDeduplicateToComplete(String recordId) {
+    final existed = _deduplicateCompleters[recordId];
+    if (existed != null) return existed.future;
+
     final taskProgress = getDeduplicateTaskProgress(recordId);
     if (taskProgress != null && taskProgress.status != TaskStatus.working) {
       return Future.value();
     }
-    if (taskProgress == null && !_deduplicateCompleters.containsKey(recordId)) {
+    if (taskProgress == null) {
       return Future.value();
     }
-
-    final existed = _deduplicateCompleters[recordId];
-    if (existed != null) return existed.future;
 
     _deduplicateCompleters[recordId] = Completer<void>();
     return _deduplicateCompleters[recordId]!.future;

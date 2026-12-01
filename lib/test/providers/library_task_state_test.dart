@@ -259,4 +259,58 @@ void main() {
       await failures.close();
     },
   );
+
+  test(
+    'waitForAnalyzeToComplete waits for a newly started run after a prior run finished',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final states = StreamController<LibraryTaskStateChanged>.broadcast();
+      final manager = LibraryManagerProvider(libraryTaskStates: states.stream);
+
+      // Finish an earlier analysis run so the cached status is finished.
+      states.add(
+        const LibraryTaskStateChanged(
+          state: LibraryTaskStateAnalysisEnded(
+            recordId: 'lib-1',
+            runId: 'run-1',
+            progress: 5,
+            total: 5,
+            outcome: AnalysisOutcomeFinished(),
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        manager.getAnalyzeTaskProgress('lib-1')?.status,
+        TaskStatus.finished,
+      );
+
+      // Starting a second run must not let waitForAnalyzeToComplete resolve
+      // prematurely on the previous run's finished state.
+      var completed = false;
+      unawaited(manager.analyzeLibrary('lib-1').catchError((_) {}));
+      final waiter = manager.waitForAnalyzeToComplete('lib-1').then((_) {
+        completed = true;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(completed, isFalse);
+
+      states.add(
+        const LibraryTaskStateChanged(
+          state: LibraryTaskStateAnalysisEnded(
+            recordId: 'lib-1',
+            runId: 'run-2',
+            progress: 5,
+            total: 5,
+            outcome: AnalysisOutcomeFinished(),
+          ),
+        ),
+      );
+      await waiter;
+      expect(completed, isTrue);
+
+      manager.dispose();
+      await states.close();
+    },
+  );
 }
