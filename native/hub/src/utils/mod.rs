@@ -526,9 +526,7 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
     ) -> impl Future<Output = Result<Option<()>>> + Send {
         async move {
             let node = node.current().await?;
-            request
-                .handle((Arc::clone(&node.device_scanner),), None, request)
-                .await
+            request.handle(node, None, request).await
         }
     }
 

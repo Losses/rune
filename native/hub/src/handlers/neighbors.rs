@@ -118,10 +118,13 @@ impl Signal for StartListeningRequest {
         _session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
+        if scanner.is_listening().await {
+            return Ok(None);
+        }
         info!("Start listening for devices with alias: {}", request.alias);
-        let certificate_id = request.alias.clone();
-        let (fingerprint, _, _) =
-            generate_or_load_certificates(Path::new(&*config_path), &certificate_id).await?;
+        let path = Path::new(&*config_path);
+        let certificate_id = get_or_generate_alias(path).await?;
+        let (fingerprint, _, _) = generate_or_load_certificates(path, &certificate_id).await?;
 
         scanner.start_listening(Some(fingerprint)).await?;
 
@@ -130,24 +133,26 @@ impl Signal for StartListeningRequest {
 }
 
 impl ParamsExtractor for StopListeningRequest {
-    type Params = (Arc<DiscoveryService>,);
+    type Params = Arc<NodeContext>;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (Arc::clone(&all_params.device_scanner),)
+        all_params.node.clone()
     }
 }
 
 impl Signal for StopListeningRequest {
-    type Params = (Arc<DiscoveryService>,);
+    type Params = Arc<NodeContext>;
     type Response = ();
 
     async fn handle(
         &self,
-        (scanner,): Self::Params,
+        node: Self::Params,
         _session: Option<Session>,
         _: &Self,
     ) -> anyhow::Result<Option<Self::Response>> {
-        scanner.stop_listening().await;
+        if !node.manager().is_ok_and(|manager| manager.is_running()) {
+            node.device_scanner.stop_listening().await;
+        }
         Ok(None)
     }
 }
