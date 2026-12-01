@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/visualizer_tier.dart';
+import '../../../utils/rune_log.dart';
 import '../visualizer_render_size.dart';
 import 'cover_atlas.dart';
 import 'scene_spec.dart';
@@ -145,8 +147,31 @@ class ShaderGraphRenderer {
   ui.FragmentShader? _heldCompositeShader;
 
   final Map<String, ui.Image> _currentBuffers = {};
+
+  /// A persistent pass's last output as the next frame reads it: a copy made
+  /// with [ui.Picture.toImage] ([_copyForNextFrame]). An image from
+  /// `toImageSync` keeps the drawing it came from, inputs and all, for as
+  /// long as it lives, so a pass that read its own last `toImageSync` image
+  /// held every frame before it: on Neon Street at T3 on an AMD Radeon 780M
+  /// that took 730 MB of GPU memory a second until the memory ran out and
+  /// the frame rate fell to 20. A copy from `toImage` holds no drawing.
   final Map<String, ui.Image> _prevBuffers = {};
+
+  /// Copies for [_prevBuffers] under way, by [_bufferGeneration] and pass.
+  final Set<String> _copiesUnderWay = {};
+
+  /// Counts [resetBuffers], so that a copy finishing after one is dropped.
+  int _bufferGeneration = 0;
   final Map<String, int> _bufferFrameCounts = {};
+
+  /// For tests: called with each pass's id and the images bound to its
+  /// inputs, before it draws.
+  @visibleForTesting
+  void Function(String passId, List<ui.Image> inputs)? debugOnPassInputs;
+
+  /// For tests: called with each image a pass draws.
+  @visibleForTesting
+  void Function(ui.Image image)? debugOnPassImage;
   final List<ui.Image> _retiredImages = [];
 
   ui.Image? _activeBloomImage;
@@ -212,6 +237,57 @@ class ShaderGraphRenderer {
           }
         },
       ),
+    );
+  }
+
+  /// Makes the copy of [image], the last output of the persistent pass
+  /// [passId], that the pass reads on later frames ([_prevBuffers]). The copy
+  /// comes from [ui.Picture.toImage], which holds no drawing; it is usually
+  /// done before the next frame, and until it is the pass reads the copy
+  /// before it. One copy per pass is under way at a time.
+  void _copyForNextFrame(String passId, ui.Image image) {
+    final generation = _bufferGeneration;
+    final key = '$generation:$passId';
+    if (!_copiesUnderWay.add(key)) return;
+    final recorder = ui.PictureRecorder();
+    final shader = ui.ImageShader(
+      image,
+      ui.TileMode.clamp,
+      ui.TileMode.clamp,
+      Float64List(16)
+        ..[0] = 1.0
+        ..[5] = 1.0
+        ..[10] = 1.0
+        ..[15] = 1.0,
+      filterQuality: ui.FilterQuality.none,
+    );
+    ui.Canvas(recorder).drawRect(
+      ui.Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+      ui.Paint()
+        ..shader = shader
+        ..blendMode = ui.BlendMode.src,
+    );
+    shader.dispose();
+    final picture = recorder.endRecording();
+    unawaited(
+      picture
+          .toImage(image.width, image.height)
+          .then(
+            (copy) {
+              if (_disposed || generation != _bufferGeneration) {
+                copy.dispose();
+                return;
+              }
+              _retireImage(_prevBuffers[passId]);
+              _prevBuffers[passId] = copy;
+            },
+            onError: (Object e) =>
+                error$('Could not keep the last frame of $passId: $e'),
+          )
+          .whenComplete(() {
+            picture.dispose();
+            _copiesUnderWay.remove(key);
+          }),
     );
   }
 
@@ -503,12 +579,13 @@ class ShaderGraphRenderer {
         SceneUniforms.bind(shader, stateUniforms);
       }
 
+      final bindings = debugOnPassInputs == null ? null : <ui.Image>[];
       for (var s = 0; s < pass.inputs.length; s++) {
         final input = pass.inputs[s];
         final ui.Image bound = switch (input) {
           PassInputState() => stateImage,
-          PassInputPrev(:final targetId) =>
-            _prevBuffers[targetId] ?? _currentBuffers[targetId] ?? fallback,
+          // Never the pass's own last image: see [_prevBuffers].
+          PassInputPrev(:final targetId) => _prevBuffers[targetId] ?? fallback,
           PassInputBuffer(:final targetId) =>
             _currentBuffers[targetId] ?? _prevBuffers[targetId] ?? fallback,
           PassInputAsset(:final assetIndex) =>
@@ -518,6 +595,7 @@ class ShaderGraphRenderer {
           PassInputCoverAtlas() => _coverAtlas.atlasImage ?? fallback,
           PassInputNoise() => _assets[kNoiseTextureAsset] ?? fallback,
         };
+        bindings?.add(bound);
         // The noise texture is read between texels; everything else is
         // read texel for texel.
         shader.setImageSampler(
@@ -529,20 +607,18 @@ class ShaderGraphRenderer {
         );
       }
 
+      if (bindings != null) debugOnPassInputs!(pass.id, bindings);
+
       final rendered = _drawToImage(shader, passW, passH);
       if (rendered == null) continue;
+      debugOnPassImage?.call(rendered);
 
       activePasses++;
       lastRendered = rendered;
-      final oldCurr = _currentBuffers[pass.id];
+      _retireImage(_currentBuffers[pass.id]);
       if (pass.persistent && profile.enableTrailPasses) {
-        final oldPrev = _prevBuffers[pass.id];
-        if (oldCurr != null) {
-          _prevBuffers[pass.id] = oldCurr;
-          _retireImage(oldPrev);
-        }
+        _copyForNextFrame(pass.id, rendered);
       } else {
-        _retireImage(oldCurr);
         _retireImage(_prevBuffers.remove(pass.id));
       }
       _currentBuffers[pass.id] = rendered;
@@ -917,6 +993,7 @@ class ShaderGraphRenderer {
   }
 
   void resetBuffers() {
+    _bufferGeneration++;
     for (final img in _currentBuffers.values) {
       _retireImage(img);
     }
