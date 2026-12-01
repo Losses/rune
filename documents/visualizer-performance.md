@@ -1,0 +1,185 @@
+# Visualizer performance
+
+This records how the visualizer was moved onto Flutter fragment shaders and tuned for weak hardware, what was learned, and how to continue the work with or without a development board.
+
+The reference device is the Radxa ZERO 3W: RK3566, Mali-G52 through Panfrost (Mesa 22.3), flutter-pi with Skia, a 640 by 480 screen at 60 Hz. The kiosk caps the CPU at 816 MHz and runs the GPU under simple_ondemand with a 400 MHz floor. Numbers below come from that board unless a line says otherwise.
+
+## How a visualizer frame is made
+
+- Rust runs the scene's state update on the CPU, 60 times a second, and sends each frame's data to Dart: audio values, the scene's parameters and its state floats.
+- On a frame that draws, Dart writes the uniforms, packs the state floats into an RGBA8 texture (24 bits per float) and uploads it asynchronously, then draws each pass of the scene with `FragmentShader` into an offscreen image (`Picture.toImageSync`).
+- The last pass is painted onto the canvas. A composite shader runs only when bloom, tone mapping or a transition needs it.
+- The raster thread replays the layer tree and the GPU runs the passes and the composite. Every frame that Flutter produces goes through the raster thread and the GPU, including frames in which nothing visible changed. flutter-pi re-rasterizes the whole screen every frame unless partial repaint is on (`--partial-repaint`).
+
+## Tiers
+
+The renderer has four tiers. A device gets its tier from `gpu-catalog`, a database of GPU benchmark results (uncapped 1080p frames per second) built by `gpu-benchmark` from public GFXBench and Geekbench data, with missing entries imputed. Tiers follow detect-gpu's grading. The Lab page can override the tier on any device.
+
+| | T0 | T1 | T2 | T3 |
+|---|---|---|---|---|
+| Render scale | 0.35 | 0.55 | 0.85 | 1.0 |
+| Size cap | 640 x 480 | 960 x 540 | 1600 x 900 | 1920 x 1080 |
+| Frame rate | 20 | 30 | 60 | 60 |
+| Bloom levels | 0 | 0 | 2 | 3 |
+| HDR pipeline | off | off | on | on |
+| Max raymarch steps | 16 | 28 | 48 | 64 |
+| Shader variant | T0 or lite | lite | full | full |
+
+Rules that apply to tiers:
+
+- T2 and T3 render the full shaders, and shader changes must leave their pixels unchanged.
+- T0 and T1 may look approximately the same when the gain is large. Cuts to visible content at T0 (fewer objects, simpler props) are allowed after measuring what each part costs.
+- A tier's frame rate must divide 60. Frames change only at a refresh, so a rate that does not divide the refresh rate is drawn at the next lower rate that does.
+- A change that is invisible applies to every tier and every platform with a fixed value. A setting is only for trade-offs a person can see.
+
+## What Flutter fragment shaders allow
+
+These limits shaped the port. They hold for the narrowest targets Rune builds (SkSL for Skia on Linux and Windows, GLES 2 runtime stage):
+
+- Fragment stage only: no compute shaders and no storage buffers. Per-frame state updates run in Rust on the CPU.
+- No unsigned integers or bit operations in SkSL and GLES 2. Hashes are written with floats.
+- Simple sampling only: no `textureLoad`, no explicit level of detail, no `textureSize`. A pass that needs a texture's size gets it as a uniform.
+- No uniform structs. Large data goes into a texture.
+- Loops need constant bounds; write a fixed upper bound and break early. SkSL accepts uniform arrays indexed by a loop index.
+- One colour output per pass; no multiple render targets.
+- Shaders are compiled at build time by `impellerc` into `.iplr` files. There is no runtime compilation, so user-supplied shader code cannot run.
+- Offscreen images are premultiplied RGBA8. Float textures and float render targets proved unreliable: Skia truncated them to 8 bits without an error, and Impeller on Vulkan on an Android phone took about 240 MB more memory and dropped frames. State therefore travels as RGBA8 with 24 bits per float, and HDR between passes, where it remains, is encoded into RGBA8.
+- `setImageSampler` takes a filter quality but no wrap mode and generates no mipmaps for the shader; repeat is done with `fract` in the shader, and minification has to be handled in the shader.
+
+## Practices for every platform
+
+### Frames
+
+- Ask for a frame only when something will change on it. Each frame costs raster thread and GPU time whatever it draws.
+- Make tickers with `createTicker` from a `TickerProvider`. A `Ticker` built directly ignores `TickerMode`, so it keeps animating under a covering page. One such ticker in the cover grid turned covers every 8 seconds behind the visualizer: half a second of 60 fps frames that changed no pixel, and one scene frame lost each time.
+- Timers that start work for an animation (loading the next covers, starting a flip) should skip that work while their ticker is muted; image loads finishing also ask for frames.
+- Stop a ticker when nothing moves.
+- Animations that run at a tier's rate draw on the same frames: share one pace (`TierFramePace.shared`) and decide from the frame's vsync time, which every ticker of a frame sees. A frame draws once 0.85 of the period has passed since the last frame that drew.
+- Between the frames a tier draws, the ticker sleeps (`TierTickerSleep`). It wakes 0.5 ms after the refresh before the one that draws began. That leaves up to one refresh of slack for a late timer: Dart timers on Windows fired up to 16 ms late (median 7 ms) in a test of 60 timers.
+- Do not assume a frame's time is at or before the clock. On flutter-pi a frame's callbacks begin about one refresh before its frame time. Measure the offset between the clock and frame times and use its smallest recent value.
+- Draw updates that can wait on frames that draw anyway. A new playback position (ten times a second) waits while the tier's tickers sleep and is drawn with their next frame; a change of state or track draws at once.
+- Do not call `setState` every frame inside a `LayoutBuilder` subtree. The rebuild lays out up to the relayout boundary and repaints the page. Feed per-frame values through `Listenable`s (`CustomPainter(repaint:)`, transitions).
+- Count frames. On a device at T0 the frames presented per second should equal the scene's rate. The cause of each extra frame can be found (see "Finding who asks for a frame").
+
+### Passes and images
+
+- Each offscreen pass (`toImageSync`) costs a render target, a GPU flush point and memory bandwidth. Merge passes where the scene allows, and paint the last pass straight onto the canvas when no composite effect is active.
+- On Panfrost, painting a full-frame image with `drawImageRect` made the frame's fragment job about 20 ms instead of 4.4 ms, independent of the rectangle's size. A `drawRect` whose paint has an `ImageShader` costs what a solid fill does. Use the image shader for full-frame images.
+- Uniforms and the state texture used in one draw must come from the same frame. The texture uploads asynchronously; when the renderer bound the newest uniforms with an older texture, a camera cut drew the new camera over the old frame's lists, which showed as a flash every few seconds at T0. `StatePacker` keeps the uniforms that went with the uploaded texture.
+- An object that keeps images past the frame (a composite snapshot) holds its own clones of the image handles and disposes them itself. Disposing an image another object still draws throws "Image has been disposed".
+- Separate blurs into two passes. The spectrum glow blurs columns, then rows, at a third of the screen's resolution: with the GPU at 400 MHz and nothing else on screen it loads the GPU 20%, and the single-pass version 69%.
+
+### Resolution
+
+- Shading cost follows the number of pixels, and resolution was the change with the largest effect. Per-pass scales (`PassSpec.scale`, `t0Scale`) let a heavy pass run smaller than the scene. CRT Wall and Emoji Tunnel at 0.75 of T0's size saved 13 and 11 ms.
+- Pixel art keeps its art resolution. Paperclip draws its scene at a quarter of the screen, one shader invocation per art pixel, dithers per art pixel, and is scaled up without filtering (`PassSpec.scaleOfScreen`, `SceneSpec.pixelArt`). Applying the tier scale on top made T0's art pixels 11.4 screen pixels wide and blurred their edges.
+- Mali GPUs shade 2 by 2 quads. Skipping every other row saved almost nothing (1.4 of 41 ms); skipping pairs of rows saved 25%.
+
+### Shaders
+
+- Translate from the original line for line. Keep its structure, constants and order of operations, and compare against reference images rendered by the original renderer. A port that reproduces a scene from its description is a new scene.
+- Reduce costly parts only after measuring what each part costs on the target device, in run time over several frames and runs and in cold compile time. Act on the largest measured costs.
+- Put variants for weak tiers behind defines in the same body (`RV_LITE`, `RV_T0`) so the full shader stays identical, and route them with `PassSpec.liteShaderAsset` and `t0ShaderAsset`.
+- When cutting objects at a low tier, keep a subset chosen by a stable property of the object (its absolute index, for example every third gate) and never by its position relative to the camera. A relative choice changes as the camera moves and objects jump.
+- Values read directly from uniforms cost no registers on Bifrost; values computed before a loop and used inside it do. Read table data inside the loop when it is needed. Reading all five squares of Growth's table at each trace step spilled heavily; reading them lazily made it 2.5 times faster and its compile 4 times faster.
+- Splitting a loop that does two unrelated jobs can help (Armillary's ring loop split into lines and marks went from 27.3 to 20.0 ms), and it can also hurt. Measure each split.
+- Single transcendental functions are cheap on the Mali-G52; lookup textures did not beat them. Measured extra cost for 32 calls per pixel at 168 by 126: exp 0.46 ms, sin 0.71, bilinear lookup 0.66, pow 1.05, sin and cos together 2.39, atan2 3.14 (polynomial 2.55, lookup 2.14). A polynomial atan2 saved 1.8 ms in Emoji Tunnel and 1 ms in Armillary.
+- Static instruction and spill counts did not predict run time. Several changes with fewer spills ran slower on the board. Confirm every shader change on the device.
+- Tables a loop walks by its index can come from a uniform array (SkSL allows a loop index as the subscript).
+- Half precision is unavailable through `impellerc`: its SkSL output makes every float highp.
+
+### Compilation
+
+- Check every shader with `impellerc --sksl`. `flutter build` omits the SkSL stage of a shader that SkSL rejects without failing the build (a variable named `packed` is one cause), and the scene then never draws on Skia.
+- `impellerc`'s GLES output declares `precision mediump float`. Desktop NVIDIA drivers honour it, while Skia on the device runs highp. Verify pixel equality with mediump replaced by highp.
+- The first time a device draws with a shader, its driver compiles the shader into a pipeline, and the raster thread waits. For the largest shaders this took seconds on desktops and, before they were reduced, minutes on the board. Compile time grows faster than shader size; on Bifrost it rises with every register spill, because the register allocator spills one value per round and runs again.
+- Shaders are precompiled by `impellerc` at build time. The app does not warm pipelines up at runtime, because warm-up work competes with playback and the interface, most of all on weak devices. Drivers keep their own disk cache after the first compile.
+- Measure cold compile times with the device's real CPU limits. Under the kiosk's 816 MHz cap a cold compile took 2.2 times as long as at 1.8 GHz.
+
+### Assets
+
+- Store PNG files with straight alpha. A PNG stored premultiplied is multiplied again on decode, and its edges turn dark (Emoji Tunnel's atlas did this).
+- The shader samples level 0 of an image. A texture drawn much smaller than its size aliases; filter by the pixel's footprint in the shader (Emoji Tunnel uses a four-tap rotated grid).
+
+### HDR
+
+- Tone mapping inside the scene shader costs no extra pass. Carrying HDR between passes in RGBA8 costs an encode, a decode and a full-screen offscreen pass, and 8-bit encoding loses precision in highlights and in faint glows. T0 and T1 turn the HDR pipeline off and tone-map in the scene shader.
+
+### Correctness of an optimization
+
+- Prove the optimized path runs: count it. A partial-repaint change once passed a stale-pixel check while drawing the full screen on every frame; only the frame cost exposed it.
+- Every test of an optimization must fail when the optimization is undone or broken. Break it on purpose (a mutation) and run the test.
+- When a configured value and a measured one differ (a tier configured at 24 fps that drew 20), report both with the cause before building on either.
+- Give each number its source: where it was measured, or where it is configured.
+
+## Finding who asks for a frame
+
+Extra frames are found by attributing each frame to the call that asked for it. In a temporary build (never committed):
+
+- Subclass `WidgetsFlutterBinding`, create it before `ensureInitialized`, and override `scheduleFrame`: when no frame is pending, record `StackTrace.current`. Release builds keep function names.
+- Override `scheduleFrameCallback` too. In Flutter 3.47 a ticker calls `scheduleFrame` first and then registers its callback with `scheduleNewFrame: false`, so map each callback to the stack that first started it; a later `rescheduling: true` call then names the ticker's owner.
+- Override `handleBeginFrame` to count the recorded cause for the frame that begins.
+- With `addTimingsCallback`, print frames per second, build and raster times, and the counts per cause every two seconds.
+
+## Without a development board
+
+Most correctness work and part of the shader work can be done on a desktop.
+
+- Force T0 or T1 in the Lab and check the frame logic there. Frames that change nothing, frames from hidden pages and frames from updates outside the pace show on any platform. Count frames presented against frames drawn by the scene, and attribute the rest (see above).
+- Write scheduling tests in fake time. `TestWidgetsFlutterBinding` exposes the clock; advance it with `binding.delayed`, check `hasScheduledFrame` at each refresh, and drive frames with `handleBeginFrame` and `handleDrawFrame` to model frame times ahead of the clock, frames that begin late and timers that fire late.
+- `flutter test` runs fragment shaders. A test can render a scene through the real renderer, paint the composite and read pixels back: pixel identity at T2 and T3, the size of pixel art, the absence of filtering.
+- Compile every shader for every backend with `impellerc` (`--sksl`, `--runtime-stage-gles`, `--runtime-stage-gles3`, `--runtime-stage-vulkan`, and Metal on macOS) and confirm each output exists.
+- Get the Mali compiler's statistics without the board. Build Mesa 22.3.6 with `-Dgallium-drivers=panfrost -Dtools=drm-shim` (Python needs setuptools; disable the fortify hardening in a Nix shell, or the disassembler aborts), then run any GL program that compiles the shader with `LD_PRELOAD=libpanfrost_noop_drm_shim.so PAN_GPU_ID=0x7402 BIFROST_MESA_DEBUG=shaderdb`. It prints instruction counts, threads, spills and fills, matching the board line for line and about six times faster. Use these numbers to find candidates; confirm gains on hardware.
+- Measure on a weak device when one is available: an old phone or a laptop with integrated graphics, forced to T0, with a frame counter. Android devices report through `adb logcat`.
+- For questions about platform support (float textures, render target formats, pass throughput), write a small standalone probe app that runs each check, prints a JSON report, and runs unchanged on every platform. Keep it outside the repository.
+- Before replacing a renderer, render reference images from the old one at fixed seeds and song times.
+- When a measurement on the board is needed, send whoever has a board a script that sets the kiosk profile, runs the scene, records and restores the board, and returns plain numbers.
+
+Limits: desktop GPU time does not transfer to the Mali-G52, and the order of costs between parts of a shader can differ. Do not report a board gain measured elsewhere.
+
+## With a development board
+
+### Setting up
+
+- Keep the installed kiosk untouched. Run a development bundle from its own directory (`data/` with `app.so` and assets, `lib/` with `libhub.so` and the engine, its own home directory) using the kiosk's flutter-pi binary and the kiosk's options, including `--partial-repaint`. A `systemd-run` unit with `LD_LIBRARY_PATH` and `LD_PRELOAD` pointing at that bundle works.
+- Build `libhub.so` for arm64 in a Debian bookworm container with the cross toolchain and arm64 development libraries. Never compile large Rust crates on the board.
+- Build `app.so` with the release `gen_snapshot` of the engine that the kiosk runs. For Dart-only changes, replace `app.so` alone.
+- Drive the app without touching it: `linux/embedded/profiling/touch.py` writes taps, long presses and swipes into the touch screen's evdev node, and the app reads them as touches. Read the app's output with `journalctl -a`.
+- Stop the desktop session (lightdm) while measuring.
+
+### Profiles and clocks
+
+- Measure under the kiosk's settings: apply the CPU and GPU profiles (`rune-cpu-cpufreq apply`, `rune-gpu-devfreq apply`) and restore them afterwards.
+- The GPU clock follows load. A lighter scene can run at a lower clock and show the same job time. For A/B comparisons pin the clocks (GPU minimum 800 MHz, memory controller minimum 1056 MHz) or compare load multiplied by frequency.
+- `rune-gpu-devfreq apply` saves the governor present when it runs. After changing the governor by hand, check what restore puts back (the original is simple_ondemand with a 200 MHz floor).
+- The board idles near 62 °C; leave time for heat to settle between long runs.
+
+### Measuring
+
+- Frames on screen: record what the display scans out with `linux/embedded/profiling/drm-scanout-record.c`. It polls the primary plane's framebuffer id every 2 ms, maps the framebuffer's dma-buf when the id changes, and keeps a downsampled copy with the time it saw the change, for a fixed time. `scanout_scan.py` in the same directory reads the recording on a computer with numpy: frames presented, distinct scene frames (it compares the upper part of the screen, above the playback bar), flashes (frames A, X, B where A and B match and X differs from both), single changes far above the median, and frames that changed nothing. The times carry the polling delay, so use intervals between frames only roughly. `drm-scanout-dump.c` writes one framebuffer at full resolution as a screenshot. Build both C tools on the board with the libdrm headers; the build line is at the top of each file.
+- Frames in the app: a temporary build that prints frames per second, build and raster times, the number of scene frames drawn and the time `renderFrame` took, every two seconds.
+- GPU time per job: `perf record -e gpu_scheduler:drm_run_job -e gpu_scheduler:drm_sched_process_job -a`, matched by fence; the main frame's fragment job is the long one. GPU load and frequency come from devfreq.
+- Process and system: `linux/embedded/profiling/measure.sh` reports, for a running process over a time, frames presented (vblank events with a page flip, counted by perf), CPU per thread, system CPU, average CPU and GPU frequency, GPU load and SoC temperature. It lists threads by id, because several of the engine's threads share a name such as `io.flutter.ui`.
+- One shader in isolation: a standalone EGL/GBM program compiled on the board draws one shader per frame from `impellerc --runtime-stage-gles3` output (its vertex shader needs `out vec2 _fragCoord`) with uniforms and a state texture captured from the app, and reports compile and frame times. Interleave variants across runs, and time cold compiles with `MESA_SHADER_CACHE_DISABLE=true`. Set `MESA_SHADER_CACHE_DIR` for benches; the kiosk's Mesa cache is in the user's home and is shared.
+- Confirm every shader change in the app. Skia's GLSL for the same shader ran 25 to 30% longer than `impellerc`'s GLES output in the standalone program, and a shared noise texture that made two scenes faster there made them 12 to 15 ms slower in the app. Swapping a pass's `.iplr` in the bundle gives a quick in-app A/B.
+- Driver diagnostics: `BIFROST_MESA_DEBUG=shaderdb` prints statistics per compiled shader; `PAN_MESA_DEBUG=perf` reports flushes and blits.
+
+### Changing
+
+- One change per measurement, with the same scene, song position, tier and profile, several runs.
+- Ablate before cutting: remove each part of a shader in turn, measure run time and cold compile time, and cut where the measured cost is.
+- After a change that touches frames, record the screen and scan it for flashes and jumps on every scene.
+
+### Cleaning up
+
+- Restore the CPU and GPU profiles, the GPU governor and floor, the memory controller floor, and start lightdm again.
+- Remove the development bundle, recordings and temporary files from the board, and stop every unit and process the run started.
+- Revert temporary instrumentation in the working tree before committing anything.
+
+## Results at T0 on the Radxa ZERO 3W
+
+Scanout recordings of 20 seconds per scene, kiosk settings, with all changes above:
+
+- Scene frames per second: Torii Sea 20.0, Armillary 19.9 to 20.0, Neon Street 20.0 to 20.1, CRT Wall 20.0, Emoji Tunnel 20.0, Growth 19.9, Paperclip 20.1. Before the frame work the scenes drew 17 to 19, apart from Paperclip.
+- Frames presented equal scene frames (399 of 399, 401 of 401, 400 of 400 on the scenes recorded last). Before, 34 to 46 frames a second were presented.
+- No flashes in any recording.
