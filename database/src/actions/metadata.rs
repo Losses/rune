@@ -438,6 +438,7 @@ async fn sync_file_descriptions_inner(
         let batch_txn = main_db.begin().await?;
         store.lock(&batch_txn).await?;
         let mut authored_parents = collections::BTreeSet::new();
+        let mut batch_authors = Vec::new();
         for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
             let description = batch[idx]
                 .as_mut()
@@ -488,6 +489,7 @@ async fn sync_file_descriptions_inner(
             }
             let txn = batch_txn.begin().await?;
             let mut newly_authored_parents = Vec::new();
+            let mut file_authors = Vec::new();
             let result: Result<()> = async {
                 let content_changed = existing.as_ref().is_some_and(|file| {
                     file.content_hash
@@ -548,10 +550,10 @@ async fn sync_file_descriptions_inner(
                             &txn,
                             id,
                             options.cancel_token.as_ref(),
-                            store,
                             metadata.as_ref().map(|(_, resolved)| resolved),
                             &authored_parents,
                             &mut newly_authored_parents,
+                            &mut file_authors,
                         )
                         .await
                         .context("Unable to index file")?,
@@ -565,6 +567,7 @@ async fn sync_file_descriptions_inner(
                 Ok(()) => {
                     txn.commit().await?;
                     authored_parents.extend(newly_authored_parents);
+                    batch_authors.extend(file_authors);
                     outcome.saved += 1;
                 }
                 Err(e) => {
@@ -594,6 +597,8 @@ async fn sync_file_descriptions_inner(
                 }
             }
         }
+        use crate::sync::model::author_sources_on;
+        author_sources_on(&batch_txn, store, &batch_authors).await?;
         resolved_metadata::reconcile_recordings(&batch_txn).await?;
         batch_txn
             .commit()

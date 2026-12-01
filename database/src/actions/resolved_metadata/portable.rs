@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actions::{
     collection::CollectionQueryType,
-    metadata::{MetadataSummary, author_indexed_track_row, get_metadata_summary_by_file_ids},
+    metadata::{MetadataSummary, get_metadata_summary_by_file_ids},
     search::add_term,
     utils::generate_group_name,
 };
@@ -27,7 +27,7 @@ use crate::entities::{
 };
 
 use super::CreditScope;
-use crate::sync::model::ObjectKey;
+use crate::sync::model::{Collection, ObjectKey, PendingAuthor, author_sources_on};
 
 async fn parent_for_tags(
     tx: &DatabaseTransaction,
@@ -120,26 +120,31 @@ pub(in crate::actions) async fn publish_track(
 ) -> Result<bool> {
     let empty = BTreeSet::new();
     let mut newly_authored = Vec::new();
-    publish_track_in_batch(
+    let mut pending_authors = Vec::new();
+    let published = publish_track_in_batch(
         txn,
         file_id,
         cancel_token,
-        store,
         resolved,
         &empty,
         &mut newly_authored,
+        &mut pending_authors,
     )
-    .await
+    .await?;
+    if published {
+        author_sources_on(txn, store, &pending_authors).await?;
+    }
+    Ok(published)
 }
 
 pub(in crate::actions) async fn publish_track_in_batch(
     txn: &DatabaseTransaction,
     file_id: i32,
     cancel_token: Option<&CancellationToken>,
-    store: &crate::sync::SeaOrmSyncStore,
     resolved: Option<&LocalMetadata>,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<bool> {
     let Some(mut summary) = get_metadata_summary_by_file_ids(txn, vec![file_id])
         .await?
@@ -168,9 +173,9 @@ pub(in crate::actions) async fn publish_track_in_batch(
         &summary,
         artist_names,
         cancel_token,
-        store,
         authored_parents,
         newly_authored_parents,
+        pending_authors,
     )
     .await?;
     process_album(txn, &summary).await?;
@@ -178,22 +183,21 @@ pub(in crate::actions) async fn publish_track_in_batch(
         txn,
         &summary,
         cancel_token,
-        store,
         authored_parents,
         newly_authored_parents,
+        pending_authors,
     )
     .await?;
-    let file = media_files::Entity::find_by_id(summary.id)
-        .one(txn)
-        .await?
-        .ok_or_else(|| Error::msg("indexed file missing"))?;
-    author_indexed_track_row(txn, store, file).await?;
+    pending_authors.push(PendingAuthor::Source(ObjectKey {
+        collection: Collection::Tracks,
+        id: summary.file_uuid.parse()?,
+    }));
     author_album_assignment(
         txn,
-        store,
         &summary,
         authored_parents,
         newly_authored_parents,
+        pending_authors,
     )
     .await?;
     Ok(true)
@@ -225,12 +229,11 @@ async fn tag_artists(
 
 async fn author_album_assignment(
     txn: &DatabaseTransaction,
-    store: &crate::sync::SeaOrmSyncStore,
     summary: &MetadataSummary,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<()> {
-    use crate::sync::model::{Collection, ObjectKey, author_source_on};
     let link = track_album_sources::Entity::find()
         .filter(track_album_sources::Column::TrackUuid.eq(&summary.file_uuid))
         .one(txn)
@@ -248,18 +251,13 @@ async fn author_album_assignment(
         id: album_id,
     };
     if !authored_parents.contains(&album_key) {
-        author_source_on(txn, store, album_key.clone()).await?;
+        pending_authors.push(PendingAuthor::Source(album_key.clone()));
         newly_authored_parents.push(album_key);
     }
-    author_source_on(
-        txn,
-        store,
-        ObjectKey {
-            collection: Collection::TrackAlbums,
-            id: track_id,
-        },
-    )
-    .await?;
+    pending_authors.push(PendingAuthor::Source(ObjectKey {
+        collection: Collection::TrackAlbums,
+        id: track_id,
+    }));
     Ok(())
 }
 
@@ -268,11 +266,10 @@ async fn process_artists(
     summary: &MetadataSummary,
     names: collections::BTreeSet<String>,
     cancel_token: Option<&CancellationToken>,
-    store: &crate::sync::SeaOrmSyncStore,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<()> {
-    use crate::sync::model::{Collection, ObjectKey, author_source_on};
     use migration::catalog_identity::{self, ParentKind};
     use sea_orm::QuerySelect;
     anyhow::ensure!(
@@ -309,7 +306,7 @@ async fn process_artists(
                 .ok_or_else(|| Error::msg("missing indexed artist"))?;
             add_term(tx, CollectionQueryType::Artist, row.id, &row.name).await?;
 
-            author_source_on(tx, store, artist_key.clone()).await?;
+            pending_authors.push(PendingAuthor::Source(artist_key.clone()));
             newly_authored_parents.push(artist_key);
         }
 
@@ -326,26 +323,15 @@ async fn process_artists(
     );
     for row in existing {
         if desired.remove(&row.artist_uuid).is_some() {
-            author_source_on(
-                tx,
-                store,
-                ObjectKey {
-                    collection: Collection::FileArtists,
-                    id: row.source_uuid.parse()?,
-                },
-            )
-            .await?;
+            pending_authors.push(PendingAuthor::Source(ObjectKey {
+                collection: Collection::FileArtists,
+                id: row.source_uuid.parse()?,
+            }));
         } else {
-            store
-                .author_on(
-                    tx,
-                    ObjectKey {
-                        collection: Collection::FileArtists,
-                        id: row.source_uuid.parse()?,
-                    },
-                    None,
-                )
-                .await?;
+            pending_authors.push(PendingAuthor::Remove(ObjectKey {
+                collection: Collection::FileArtists,
+                id: row.source_uuid.parse()?,
+            }));
 
             audio_artists::Entity::delete_by_id(row.id).exec(tx).await?;
         }
@@ -361,15 +347,10 @@ async fn process_artists(
         .exec(tx)
         .await?;
 
-        author_source_on(
-            tx,
-            store,
-            ObjectKey {
-                collection: Collection::FileArtists,
-                id,
-            },
-        )
-        .await?;
+        pending_authors.push(PendingAuthor::Source(ObjectKey {
+            collection: Collection::FileArtists,
+            id,
+        }));
     }
     Ok(())
 }
@@ -431,11 +412,10 @@ async fn process_genres(
     tx: &DatabaseTransaction,
     summary: &MetadataSummary,
     cancel_token: Option<&CancellationToken>,
-    store: &crate::sync::SeaOrmSyncStore,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<()> {
-    use crate::sync::model::{Collection, ObjectKey, author_source_on};
     use migration::catalog_identity::{self, ParentKind};
     use sea_orm::QuerySelect;
     anyhow::ensure!(
@@ -473,7 +453,7 @@ async fn process_genres(
                 .ok_or_else(|| Error::msg("missing indexed genre"))?;
             add_term(tx, CollectionQueryType::Genre, row.id, &row.name).await?;
 
-            author_source_on(tx, store, genre_key.clone()).await?;
+            pending_authors.push(PendingAuthor::Source(genre_key.clone()));
             newly_authored_parents.push(genre_key);
         }
 
@@ -490,26 +470,15 @@ async fn process_genres(
     );
     for row in existing {
         if desired.remove(&row.genre_uuid).is_some() {
-            author_source_on(
-                tx,
-                store,
-                ObjectKey {
-                    collection: Collection::FileGenres,
-                    id: row.source_uuid.parse()?,
-                },
-            )
-            .await?;
+            pending_authors.push(PendingAuthor::Source(ObjectKey {
+                collection: Collection::FileGenres,
+                id: row.source_uuid.parse()?,
+            }));
         } else {
-            store
-                .author_on(
-                    tx,
-                    ObjectKey {
-                        collection: Collection::FileGenres,
-                        id: row.source_uuid.parse()?,
-                    },
-                    None,
-                )
-                .await?;
+            pending_authors.push(PendingAuthor::Remove(ObjectKey {
+                collection: Collection::FileGenres,
+                id: row.source_uuid.parse()?,
+            }));
 
             media_file_genres::Entity::delete_by_id(row.id)
                 .exec(tx)
@@ -527,15 +496,10 @@ async fn process_genres(
         .exec(tx)
         .await?;
 
-        author_source_on(
-            tx,
-            store,
-            ObjectKey {
-                collection: Collection::FileGenres,
-                id,
-            },
-        )
-        .await?;
+        pending_authors.push(PendingAuthor::Source(ObjectKey {
+            collection: Collection::FileGenres,
+            id,
+        }));
     }
     Ok(())
 }
