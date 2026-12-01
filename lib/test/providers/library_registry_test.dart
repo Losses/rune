@@ -229,4 +229,33 @@ void main() {
     expect(modes, [null, LibraryInitializeMode.portable]);
     expect(steps, ['bookmark /new/music', 'open record-1']);
   });
+
+  test('open refreshes records when opening a newly added record', () async {
+    var loadCount = 0;
+    final record = _record();
+    final provider = LibraryRegistryProvider(
+      loadRecords: () async {
+        loadCount++;
+        return ListLibraryRecordsResponse(
+          records: loadCount == 1 ? const [] : [record],
+          invalidRecords: const [],
+          open: loadCount == 1
+              ? null
+              : OpenRecord(
+                  recordId: record.recordId,
+                  generation: Uint64(BigInt.one),
+                ),
+          lastOpenRecord: loadCount == 1 ? null : record.recordId,
+        );
+      },
+      openRecord: (recordId, callId) async => _opened(recordId, callId),
+    );
+    addTearDown(provider.dispose);
+    await provider.ready;
+    expect(provider.records, isEmpty);
+
+    await provider.open(record.recordId);
+    expect(loadCount, 2);
+    expect(provider.openRecord?.recordId, record.recordId);
+  });
 }

@@ -209,6 +209,12 @@ class LibraryRegistryProvider extends ChangeNotifier {
       _openRecordId = response.recordId;
       _openGeneration = response.generation.toInt();
       _lastOpenRecordId = response.recordId;
+      if (!_records.any((record) => record.recordId == response.recordId)) {
+        await refresh();
+        _openRecordId ??= response.recordId;
+        _openGeneration ??= response.generation.toInt();
+        _lastOpenRecordId ??= response.recordId;
+      }
       return response;
     } finally {
       _pendingOpens--;

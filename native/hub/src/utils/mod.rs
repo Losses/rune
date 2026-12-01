@@ -437,9 +437,11 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
     ) -> impl Future<Output = Result<Option<AddRemoteLibraryResponse>>> + Send {
         async move {
             let node = node.current().await?;
-            request
+            let response = request
                 .handle(node.config_path.clone(), None, request)
-                .await
+                .await?;
+            publish_library_records_changed(&node).await?;
+            Ok(response)
         }
     }
 
