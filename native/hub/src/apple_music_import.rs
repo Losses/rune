@@ -238,7 +238,6 @@ mod tests {
 
     use super::*;
     use crate::apple_music_binding::Tokens;
-    use crate::service::lrclib::fake::FakeLrclib;
     use crate::service::registry::SystemClock;
     use crate::utils::{Broadcaster, RinfRustSignal};
 
@@ -275,7 +274,6 @@ mod tests {
             dir.path(),
             Arc::new(NoopBroadcaster),
             Arc::new(SystemClock),
-            Arc::new(FakeLrclib::default()).lrclib(),
         );
         binding.sign_in(Tokens::new(SECRET_DEV_TOKEN, SECRET_USER_TOKEN).unwrap());
         (dir, binding)
