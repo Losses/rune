@@ -947,6 +947,20 @@ impl<M: SyncModel> CausalReplica<M> {
         crate::causal_leases::lock_on(tx, self.namespace).await?;
         self.author_batch_locked_on(tx, items).await
     }
+    /// Author a batch of local assignments in one pass, skipping any `Some(v)`
+    /// whose current winning value already equals `v`. Returns `Some(result)`
+    /// for authored items and `None` for skipped unchanged items.
+    pub async fn author_batch_if_changed_on(
+        &self,
+        tx: &DatabaseTransaction,
+        items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
+    ) -> Result<Vec<Option<CommandResult<M>>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::causal_leases::lock_on(tx, self.namespace).await?;
+        self.author_batch_locked_inner(tx, items, true).await
+    }
     /// Author a batch of local assignments in one pass while the caller holds
     /// the namespace writer lock. All items share one metadata read and one
     /// batched flush, producing exactly the stored state of sequential
@@ -956,6 +970,15 @@ impl<M: SyncModel> CausalReplica<M> {
         tx: &DatabaseTransaction,
         items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
     ) -> Result<Vec<CommandResult<M>>> {
+        let results = self.author_batch_locked_inner(tx, items, false).await?;
+        Ok(results.into_iter().flatten().collect())
+    }
+    async fn author_batch_locked_inner(
+        &self,
+        tx: &DatabaseTransaction,
+        items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
+        skip_unchanged: bool,
+    ) -> Result<Vec<Option<CommandResult<M>>>> {
         use protocol::{Candidate, Dot, Event, KeyDelta, ManifestKind, ProjectionChange, Revision};
         if items.is_empty() {
             return Ok(Vec::new());
@@ -963,16 +986,76 @@ impl<M: SyncModel> CausalReplica<M> {
         let (identity, meta) = self.meta_on(tx).await?;
         let mut head = meta.head;
         let mut state_seq = meta.state_seq;
-        let mut revision_counter = u64::try_from(meta.revision_counter)?;
+        let initial_revision = u64::try_from(meta.revision_counter)?;
+        let mut revision_counter = initial_revision;
         let mut old_anchor: [u8; 32] = meta
             .head_anchor
             .clone()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid anchor"))?;
+        // Pre-fetch all live candidates for keys in this batch in bulk per collection.
+        let mut by_collection: collections::BTreeMap<&'static str, collections::BTreeSet<Uuid>> =
+            collections::BTreeMap::new();
+        for (key, value) in &items {
+            ensure!(!key.id.is_nil(), "nil object UUID");
+            M::validate(key, value)?;
+            let tag = M::collection_tag(&key.collection);
+            ensure!(
+                M::collection_from_tag(tag) == Some(key.collection.clone()),
+                "invalid collection tag"
+            );
+            by_collection.entry(tag).or_default().insert(key.id);
+        }
+        let mut prefetched: collections::BTreeMap<(Vec<u8>, Uuid), Vec<Candidate<M>>> =
+            collections::BTreeMap::new();
+        for (tag, ids) in &by_collection {
+            let id_vec: Vec<Uuid> = ids.iter().copied().collect();
+            let grouped = crate::causal_candidates::live_for_objects_on(
+                tx,
+                self.namespace,
+                tag.as_bytes(),
+                state_seq,
+                &id_vec,
+            )
+            .await?;
+            let tag_bytes = tag.as_bytes().to_vec();
+            for (obj_id, rows) in grouped {
+                let mut decoded = Vec::with_capacity(rows.len());
+                let mut bytes = 0_usize;
+                for row in rows {
+                    bytes = bytes
+                        .checked_add(
+                            row.body
+                                .len()
+                                .checked_add(96)
+                                .ok_or_else(|| Error::new(protocol::SyncError::WorkLimit))?,
+                        )
+                        .ok_or_else(|| Error::new(protocol::SyncError::WorkLimit))?;
+                    let candidate: Candidate<M> = protocol::decode_candidate(&row.body)?;
+                    ensure!(
+                        candidate.namespace == self.namespace
+                            && candidate.key.id == obj_id
+                            && M::collection_tag(&candidate.key.collection) == *tag
+                            && candidate.dot.writer_incarnation.as_bytes() == row.writer.as_slice()
+                            && i64::try_from(candidate.dot.counter)? == row.counter
+                            && candidate.revision.actor.as_bytes() == row.author.as_slice()
+                            && i64::try_from(candidate.revision.counter)? == row.revision
+                            && protocol::candidate_digest(&candidate)?.as_slice()
+                                == row.digest.as_slice(),
+                        "stored candidate identity mismatch"
+                    );
+                    decoded.push(candidate);
+                }
+                ensure!(
+                    decoded.len() <= 1024 && bytes <= 4 * 1024 * 1024,
+                    protocol::SyncError::WorkLimit
+                );
+                prefetched.insert((tag_bytes.clone(), obj_id), decoded);
+            }
+        }
         // Live candidates for keys an earlier item of this batch already wrote;
         // their buffered rows are not visible to database reads yet.
-        let mut live: collections::BTreeMap<(Vec<u8>, Uuid), Vec<Candidate<M>>> =
-            collections::BTreeMap::new();
+        let mut live: collections::BTreeMap<(Vec<u8>, Uuid), Vec<Candidate<M>>> = prefetched;
         let mut candidate_rows: Vec<BufferedCandidate<M>> = Vec::new();
         let mut retired: Vec<(i64, Vec<u8>, Dot)> = Vec::new();
         let mut manifest_entries: Vec<(protocol::ManifestRef, Vec<protocol::Fragment>)> =
@@ -982,79 +1065,22 @@ impl<M: SyncModel> CausalReplica<M> {
             collections::BTreeMap::new();
         let mut results = Vec::with_capacity(items.len());
         for (key, value) in items {
-            ensure!(!key.id.is_nil(), "nil object UUID");
-            M::validate(&key, &value)?;
             let tag = M::collection_tag(&key.collection);
-            ensure!(
-                M::collection_from_tag(tag) == Some(key.collection.clone()),
-                "invalid collection tag"
-            );
             let tag_bytes = tag.as_bytes().to_vec();
             let current = if let Some(known) = live.get(&(tag_bytes.clone(), key.id)) {
-                // Enforce the same single-page bound a database page read of
-                // this key would enforce.
-                let mut bytes = 0_usize;
-                for candidate in known {
-                    bytes = bytes
-                        .checked_add(
-                            protocol::canonical_candidate(candidate)?
-                                .len()
-                                .checked_add(96)
-                                .ok_or_else(|| Error::new(protocol::SyncError::WorkLimit))?,
-                        )
-                        .ok_or_else(|| Error::new(protocol::SyncError::WorkLimit))?;
-                }
-                ensure!(
-                    known.len() <= 1024 && bytes <= 4 * 1024 * 1024,
-                    protocol::SyncError::WorkLimit
-                );
+                ensure!(known.len() <= 1024, protocol::SyncError::WorkLimit);
                 known.clone()
             } else {
-                let page = crate::causal_candidates::page_on(
-                    tx,
-                    crate::causal_candidates::CandidatePageRequest {
-                        namespace: self.namespace,
-                        collection: tag.as_bytes(),
-                        state_seq,
-                        lower: Some(key.id),
-                        upper: key.id.as_u128().checked_add(1).map(Uuid::from_u128),
-                        after: None,
-                        max_items: 1024,
-                        max_bytes: 4 * 1024 * 1024,
-                    },
-                )
-                .await?;
-                let mut current = Vec::new();
-                for row in page.rows {
-                    let candidate: Candidate<M> = protocol::decode_candidate(&row.body)?;
-                    if candidate.key.id != key.id {
-                        break;
-                    }
-                    ensure!(
-                        candidate.namespace == self.namespace
-                            && candidate.key == key
-                            && candidate.dot.writer_incarnation.as_bytes() == row.writer.as_slice()
-                            && i64::try_from(candidate.dot.counter)? == row.counter
-                            && candidate.revision.actor.as_bytes() == row.author.as_slice()
-                            && i64::try_from(candidate.revision.counter)? == row.revision
-                            && protocol::candidate_digest(&candidate)?.as_slice()
-                                == row.digest.as_slice(),
-                        "stored candidate identity mismatch"
-                    );
-                    current.push(candidate);
-                }
-                // A page filled by this key cannot be treated as a complete observation.
-                if !page.done
-                    && page
-                        .next
-                        .as_ref()
-                        .is_some_and(|cursor| cursor.object == key.id)
-                {
-                    return Err(protocol::SyncError::WorkLimit.into());
-                }
-                current
+                Vec::new()
             };
             let before = winner(&current)?;
+            if skip_unchanged
+                && value.is_some()
+                && before.as_ref().map(|c| &c.payload) == value.as_ref()
+            {
+                results.push(None);
+                continue;
+            }
             let known: collections::BTreeSet<Dot> =
                 current.iter().map(|candidate| candidate.dot).collect();
             let removed = known.clone();
@@ -1080,14 +1106,14 @@ impl<M: SyncModel> CausalReplica<M> {
             };
             if value.is_none() && removed.is_empty() {
                 live.insert((tag_bytes, key.id), remaining);
-                results.push(CommandResult {
+                results.push(Some(CommandResult {
                     record: receipt,
                     projection: ProjectionChange {
                         key,
                         before: before.clone(),
                         after: before,
                     },
-                });
+                }));
                 continue;
             }
             let mut added = Vec::new();
@@ -1185,10 +1211,14 @@ impl<M: SyncModel> CausalReplica<M> {
                 anchor_after: new_anchor.to_vec(),
             });
             live.insert((tag_bytes, key.id), after_candidates);
-            results.push(CommandResult {
+            results.push(Some(CommandResult {
                 record: receipt,
                 projection: ProjectionChange { key, before, after },
-            });
+            }));
+        }
+        if head == meta.head && state_seq == meta.state_seq && revision_counter == initial_revision
+        {
+            return Ok(results);
         }
         // Flush every buffered write in one batched pass.
         for (tag, (context, state)) in &contexts {

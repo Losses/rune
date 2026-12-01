@@ -384,3 +384,66 @@ pub(crate) async fn body_batch_on(
         .all(tx)
         .await
 }
+
+/// Bulk-load all live candidate rows for a set of object UUIDs within one
+/// collection at `state_seq`, using chunked `IN` queries instead of one
+/// page query per object.
+pub(crate) async fn live_for_objects_on(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    collection: &[u8],
+    state_seq: i64,
+    objects: &[Uuid],
+) -> Result<BTreeMap<Uuid, Vec<CandidateRow>>, DbErr> {
+    if namespace.is_nil() || collection.is_empty() || collection.len() > 128 || state_seq < 0 {
+        return Err(invalid("invalid candidate bulk request"));
+    }
+    let mut grouped = BTreeMap::<Uuid, Vec<CandidateRow>>::new();
+    if objects.is_empty() {
+        return Ok(grouped);
+    }
+    const CHUNK: usize = 64;
+    let ns = namespace.as_bytes().to_vec();
+    let col = collection.to_vec();
+    for chunk in objects.chunks(CHUNK) {
+        let ids: Vec<Vec<u8>> = chunk.iter().map(|id| id.as_bytes().to_vec()).collect();
+        let query = Query::select()
+            .columns(
+                [
+                    "object",
+                    "writer",
+                    "counter",
+                    "author",
+                    "revision",
+                    "body",
+                    "digest",
+                    "live_from",
+                    "live_until",
+                ]
+                .map(Alias::new),
+            )
+            .from(Alias::new("sync_candidates"))
+            .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+            .and_where(Expr::col(Alias::new("collection")).eq(col.clone()))
+            .and_where(Expr::col(Alias::new("live_from")).is_not_null())
+            .and_where(Expr::col(Alias::new("live_from")).lte(state_seq))
+            .cond_where(
+                Condition::any()
+                    .add(Expr::col(Alias::new("live_until")).is_null())
+                    .add(Expr::col(Alias::new("live_until")).gt(state_seq)),
+            )
+            .and_where(Expr::col(Alias::new("object")).is_in(ids))
+            .order_by(Alias::new("object"), Order::Asc)
+            .order_by(Alias::new("writer"), Order::Asc)
+            .order_by(Alias::new("counter"), Order::Asc)
+            .to_owned();
+        let rows = CandidateRow::find_by_statement(tx.get_database_backend().build(&query))
+            .all(tx)
+            .await?;
+        for row in rows {
+            let cur = cursor(&row)?;
+            grouped.entry(cur.object).or_default().push(row);
+        }
+    }
+    Ok(grouped)
+}
