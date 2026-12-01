@@ -9,6 +9,7 @@ import '../l10n/app_localizations.dart';
 import '../utils/api/request_failure.dart';
 import '../utils/api/call_id.dart';
 import '../utils/api/library_registry.dart' as library_api;
+import '../utils/rune_log.dart';
 import '../utils/dialogs/select_library_mode/show_select_library_mode_dialog.dart';
 import '../utils/file_storage/mac_secure_manager.dart';
 
@@ -173,8 +174,8 @@ class LibraryRegistryProvider extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> refresh() async {
-    final response = _loadRecords == null
+  Future<ListLibraryRecordsResponse> _fetchRecords() async {
+    return _loadRecords == null
         ? (await awaitResponse(
             'ListLibraryRecordsRequest',
             ListLibraryRecordsResponse.rustSignalStream,
@@ -183,8 +184,19 @@ class LibraryRegistryProvider extends ChangeNotifier {
                 ListLibraryRecordsRequest(callId: callId).sendSignalToRust(),
           )).message
         : await _loadRecords();
+  }
+
+  Future<void> refresh() async {
+    final response = await _fetchRecords();
     _setRecords(response.records, response.invalidRecords, response.open);
     _lastOpenRecordId = response.lastOpenRecord;
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _reloadRecordList() async {
+    final response = await _fetchRecords();
+    _records = List.unmodifiable(response.records);
+    _invalidRecords = List.unmodifiable(response.invalidRecords);
     if (!_disposed) notifyListeners();
   }
 
@@ -207,10 +219,18 @@ class LibraryRegistryProvider extends ChangeNotifier {
       _openGeneration = response.generation.toInt();
       _lastOpenRecordId = response.recordId;
       if (!_records.any((record) => record.recordId == response.recordId)) {
-        await refresh();
-        _openRecordId ??= response.recordId;
-        _openGeneration ??= response.generation.toInt();
-        _lastOpenRecordId ??= response.recordId;
+        try {
+          await _reloadRecordList();
+          if (!_records.any((record) => record.recordId == response.recordId)) {
+            warn$(
+              'Opened library record ${response.recordId} is still absent after reloading library records',
+            );
+          }
+        } on Object catch (error) {
+          // The library is already open in the hub; do not turn a list-reload
+          // failure into an open failure.
+          warn$('Could not reload library records after opening: $error');
+        }
       }
       return response;
     } finally {
