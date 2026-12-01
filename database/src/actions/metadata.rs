@@ -508,6 +508,7 @@ async fn sync_file_descriptions_inner(
                     .collect()
             };
         let mut authored_parents = collections::BTreeSet::new();
+        let mut parent_cache = resolved_metadata::portable::ParentCache::new();
         let mut batch_authors = Vec::new();
         for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
             let description = batch[idx]
@@ -551,7 +552,9 @@ async fn sync_file_descriptions_inner(
                 continue;
             }
             let txn = batch_txn.begin().await?;
+            let is_new_file = existing.is_none();
             let mut newly_authored_parents = Vec::new();
+            let mut new_parent_cache = Vec::new();
             let mut file_authors = Vec::new();
             let result: Result<()> = async {
                 let content_changed = existing.as_ref().is_some_and(|file| {
@@ -627,10 +630,14 @@ async fn sync_file_descriptions_inner(
                         resolved_metadata::portable::publish_track_in_batch(
                             &txn,
                             id,
+                            Some(&file),
+                            is_new_file,
                             options.cancel_token.as_ref(),
                             metadata.as_ref().map(|(_, resolved)| resolved),
                             &authored_parents,
                             &mut newly_authored_parents,
+                            &parent_cache,
+                            &mut new_parent_cache,
                             &mut file_authors,
                         )
                         .await
@@ -645,6 +652,7 @@ async fn sync_file_descriptions_inner(
                 Ok(()) => {
                     txn.commit().await?;
                     authored_parents.extend(newly_authored_parents);
+                    parent_cache.extend(new_parent_cache);
                     batch_authors.extend(file_authors);
                     outcome.saved += 1;
                 }

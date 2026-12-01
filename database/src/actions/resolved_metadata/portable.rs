@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeSet, HashMap},
 };
 
-use anyhow::{Error, Result};
+use anyhow::Result;
 use metadata::{artist, genre, resolve::LocalMetadata};
 use sea_orm::{
     DatabaseTransaction, ExprTrait, Set,
@@ -14,10 +14,7 @@ use sea_orm::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::actions::{
-    metadata::{MetadataSummary, get_metadata_summary_by_file_ids},
-    utils::generate_group_name,
-};
+use crate::actions::{metadata::get_metadata_summary_by_file_ids, utils::generate_group_name};
 use crate::entities::{
     audio_artists, genres, media_file_genres, media_files,
     music_metadata::{album_evidence, credits, legacy_names},
@@ -27,14 +24,39 @@ use crate::entities::{
 use super::CreditScope;
 use crate::sync::model::{Collection, ObjectKey, PendingAuthor, author_sources_on};
 
+pub(in crate::actions) type ParentCache = HashMap<(u8, String), (Uuid, String)>;
+pub(in crate::actions) type ParentCacheDelta = Vec<((u8, String), (Uuid, String))>;
+
+fn parent_kind_tag(kind: migration::catalog_identity::ParentKind) -> u8 {
+    use migration::catalog_identity::ParentKind;
+    match kind {
+        ParentKind::Album => 0,
+        ParentKind::Artist => 1,
+        ParentKind::Genre => 2,
+    }
+}
+
 async fn parent_for_tags(
     tx: &DatabaseTransaction,
     kind: migration::catalog_identity::ParentKind,
     name: &str,
     track: &str,
+    is_new_file: bool,
+    parent_cache: &ParentCache,
+    new_parent_cache: &mut ParentCacheDelta,
 ) -> Result<(Uuid, String)> {
     use migration::catalog_identity::{ParentKind, parent};
     use sea_orm::sea_query::IntoTableRef;
+
+    let cache_key = (parent_kind_tag(kind), name.to_owned());
+    if is_new_file {
+        if let Some(cached) = parent_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        if let Some((_, cached)) = new_parent_cache.iter().find(|(k, _)| *k == cache_key) {
+            return Ok(cached.clone());
+        }
+    }
 
     // Names in synced payloads define their UUIDs. Retain their original bytes on the wire.
     let (tag, table, identity, label, handle, membership, owner, target) = match kind {
@@ -100,13 +122,17 @@ async fn parent_for_tags(
                 .limit(1),
         )
         .await?;
-    match found {
-        Some(row) => Ok((
+    let resolved = match found {
+        Some(row) => (
             row.try_get::<String>("", "source_uuid")?.parse()?,
             row.try_get("", "name")?,
-        )),
-        None => Ok((canonical, name.to_owned())),
+        ),
+        None => (canonical, name.to_owned()),
+    };
+    if is_new_file {
+        new_parent_cache.push((cache_key, resolved.clone()));
     }
+    Ok(resolved)
 }
 
 pub(in crate::actions) async fn publish_track(
@@ -117,15 +143,21 @@ pub(in crate::actions) async fn publish_track(
     resolved: Option<&LocalMetadata>,
 ) -> Result<bool> {
     let empty = BTreeSet::new();
+    let empty_cache = ParentCache::new();
     let mut newly_authored = Vec::new();
+    let mut new_parent_cache = Vec::new();
     let mut pending_authors = Vec::new();
     let published = publish_track_in_batch(
         txn,
         file_id,
+        None,
+        false,
         cancel_token,
         resolved,
         &empty,
         &mut newly_authored,
+        &empty_cache,
+        &mut new_parent_cache,
         &mut pending_authors,
     )
     .await?;
@@ -135,31 +167,82 @@ pub(in crate::actions) async fn publish_track(
     Ok(published)
 }
 
+struct TrackPublishFields {
+    id: i32,
+    file_uuid: String,
+    track_number: Option<i32>,
+    genre: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(in crate::actions) async fn publish_track_in_batch(
     txn: &DatabaseTransaction,
     file_id: i32,
+    file: Option<&media_files::Model>,
+    is_new_file: bool,
     cancel_token: Option<&CancellationToken>,
     resolved: Option<&LocalMetadata>,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    parent_cache: &ParentCache,
+    new_parent_cache: &mut ParentCacheDelta,
     pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<bool> {
-    let Some(mut summary) = get_metadata_summary_by_file_ids(txn, vec![file_id])
-        .await?
-        .into_iter()
-        .next()
-    else {
-        return Ok(false);
+    let mut fields = if let (Some(file), Some(metadata)) = (file, resolved)
+        && !file.source_uuid.is_empty()
+    {
+        let disc = i32::try_from(metadata.disc.disc_number).ok();
+        let track = metadata
+            .audio
+            .track_number
+            .and_then(|t| i32::try_from(t).ok());
+        let track_number = track.and_then(|t| disc.unwrap_or(0).checked_mul(1000)?.checked_add(t));
+        let mut unique_genres = Vec::new();
+        if let Some(genres) = metadata.audio.base.genres.as_deref() {
+            for g in genres {
+                if !unique_genres.contains(g) {
+                    unique_genres.push(g.clone());
+                }
+            }
+        }
+        TrackPublishFields {
+            id: file.id,
+            file_uuid: file.source_uuid.clone(),
+            track_number,
+            genre: unique_genres.join("\\\\").to_uppercase(),
+        }
+    } else {
+        let Some(mut summary) = get_metadata_summary_by_file_ids(txn, vec![file_id])
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(false);
+        };
+        if summary.file_uuid.is_empty() {
+            let id = Uuid::new_v4().to_string();
+            media_files::Entity::update_many()
+                .col_expr(media_files::Column::SourceUuid, Expr::value(id.clone()))
+                .filter(media_files::Column::Id.eq(summary.id))
+                .exec(txn)
+                .await?;
+            summary.file_uuid = id;
+        }
+        TrackPublishFields {
+            id: summary.id,
+            file_uuid: summary.file_uuid,
+            track_number: summary.track_number,
+            genre: summary.genre,
+        }
     };
-
-    if summary.file_uuid.is_empty() {
+    if fields.file_uuid.is_empty() {
         let id = Uuid::new_v4().to_string();
         media_files::Entity::update_many()
             .col_expr(media_files::Column::SourceUuid, Expr::value(id.clone()))
-            .filter(media_files::Column::Id.eq(summary.id))
+            .filter(media_files::Column::Id.eq(fields.id))
             .exec(txn)
             .await?;
-        summary.file_uuid = id;
+        fields.file_uuid = id;
     }
 
     let artist_names = match resolved {
@@ -168,36 +251,55 @@ pub(in crate::actions) async fn publish_track_in_batch(
     };
     process_artists(
         txn,
-        &summary,
+        &fields,
         artist_names,
+        is_new_file,
         cancel_token,
         authored_parents,
         newly_authored_parents,
+        parent_cache,
+        new_parent_cache,
         pending_authors,
     )
     .await?;
-    process_album(txn, &summary).await?;
+    let album_id = process_album(
+        txn,
+        &fields,
+        is_new_file,
+        authored_parents,
+        parent_cache,
+        new_parent_cache,
+    )
+    .await?;
     process_genres(
         txn,
-        &summary,
+        &fields,
+        is_new_file,
         cancel_token,
         authored_parents,
         newly_authored_parents,
+        parent_cache,
+        new_parent_cache,
         pending_authors,
     )
     .await?;
+    let track_id: Uuid = fields.file_uuid.parse()?;
     pending_authors.push(PendingAuthor::Source(ObjectKey {
         collection: Collection::Tracks,
-        id: summary.file_uuid.parse()?,
+        id: track_id,
     }));
-    author_album_assignment(
-        txn,
-        &summary,
-        authored_parents,
-        newly_authored_parents,
-        pending_authors,
-    )
-    .await?;
+    let album_key = ObjectKey {
+        collection: Collection::Albums,
+        id: album_id,
+    };
+    if !authored_parents.contains(&album_key) {
+        pending_authors.push(PendingAuthor::Source(album_key.clone()));
+        newly_authored_parents.push(album_key);
+    }
+    pending_authors.push(PendingAuthor::Source(ObjectKey {
+        collection: Collection::TrackAlbums,
+        id: track_id,
+    }));
     Ok(true)
 }
 
@@ -225,47 +327,17 @@ async fn tag_artists(
         .collect())
 }
 
-async fn author_album_assignment(
-    txn: &DatabaseTransaction,
-    summary: &MetadataSummary,
-    authored_parents: &BTreeSet<ObjectKey>,
-    newly_authored_parents: &mut Vec<ObjectKey>,
-    pending_authors: &mut Vec<PendingAuthor>,
-) -> Result<()> {
-    let link = track_album_sources::Entity::find()
-        .filter(track_album_sources::Column::TrackUuid.eq(&summary.file_uuid))
-        .one(txn)
-        .await?
-        .ok_or_else(|| Error::msg("missing album assignment"))?;
-    let album = portable_albums::Entity::find()
-        .filter(portable_albums::Column::SourceUuid.eq(&link.album_uuid))
-        .one(txn)
-        .await?
-        .ok_or_else(|| Error::msg("missing album"))?;
-    let album_id = Uuid::parse_str(&album.source_uuid)?;
-    let track_id = Uuid::parse_str(&summary.file_uuid)?;
-    let album_key = ObjectKey {
-        collection: Collection::Albums,
-        id: album_id,
-    };
-    if !authored_parents.contains(&album_key) {
-        pending_authors.push(PendingAuthor::Source(album_key.clone()));
-        newly_authored_parents.push(album_key);
-    }
-    pending_authors.push(PendingAuthor::Source(ObjectKey {
-        collection: Collection::TrackAlbums,
-        id: track_id,
-    }));
-    Ok(())
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn process_artists(
     tx: &DatabaseTransaction,
-    summary: &MetadataSummary,
+    summary: &TrackPublishFields,
     names: collections::BTreeSet<String>,
+    is_new_file: bool,
     cancel_token: Option<&CancellationToken>,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    parent_cache: &ParentCache,
+    new_parent_cache: &mut ParentCacheDelta,
     pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<()> {
     use migration::catalog_identity::{self, ParentKind};
@@ -278,36 +350,49 @@ async fn process_artists(
     let file_id: Uuid = summary.file_uuid.parse()?;
     let mut desired = HashMap::new();
     for name in names {
-        let (id, name) = parent_for_tags(tx, ParentKind::Artist, &name, &summary.file_uuid).await?;
-        portable_artists::Entity::insert(portable_artists::ActiveModel {
-            name: Set(name.clone()),
-            group: Set(generate_group_name(&name)),
-            source_uuid: Set(id.to_string()),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::column(portable_artists::Column::SourceUuid)
-                .do_nothing()
-                .to_owned(),
+        let (id, name) = parent_for_tags(
+            tx,
+            ParentKind::Artist,
+            &name,
+            &summary.file_uuid,
+            is_new_file,
+            parent_cache,
+            new_parent_cache,
         )
-        .exec_without_returning(tx)
         .await?;
         let artist_key = ObjectKey {
             collection: Collection::Artists,
             id,
         };
         if !authored_parents.contains(&artist_key) {
+            portable_artists::Entity::insert(portable_artists::ActiveModel {
+                name: Set(name.clone()),
+                group: Set(generate_group_name(&name)),
+                source_uuid: Set(id.to_string()),
+                ..Default::default()
+            })
+            .on_conflict(
+                OnConflict::column(portable_artists::Column::SourceUuid)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_without_returning(tx)
+            .await?;
             pending_authors.push(PendingAuthor::Source(artist_key.clone()));
             newly_authored_parents.push(artist_key);
         }
 
         desired.insert(id.to_string(), id);
     }
-    let existing = audio_artists::Entity::find()
-        .filter(audio_artists::Column::TrackUuid.eq(&summary.file_uuid))
-        .limit(129)
-        .all(tx)
-        .await?;
+    let existing = if is_new_file {
+        Vec::new()
+    } else {
+        audio_artists::Entity::find()
+            .filter(audio_artists::Column::TrackUuid.eq(&summary.file_uuid))
+            .limit(129)
+            .all(tx)
+            .await?
+    };
     anyhow::ensure!(
         existing.len() <= 128,
         "too many existing artists for a single track"
@@ -346,7 +431,14 @@ async fn process_artists(
     Ok(())
 }
 
-async fn process_album(tx: &DatabaseTransaction, summary: &MetadataSummary) -> Result<()> {
+async fn process_album(
+    tx: &DatabaseTransaction,
+    summary: &TrackPublishFields,
+    is_new_file: bool,
+    authored_parents: &BTreeSet<ObjectKey>,
+    parent_cache: &ParentCache,
+    new_parent_cache: &mut ParentCacheDelta,
+) -> Result<Uuid> {
     use migration::catalog_identity::ParentKind;
     use sea_orm::QuerySelect;
     // Existing devices key their album assignments by the original tag spelling.
@@ -358,21 +450,35 @@ async fn process_album(tx: &DatabaseTransaction, summary: &MetadataSummary) -> R
         .await?
         .flatten()
         .unwrap_or_default();
-    let (album_id, title) =
-        parent_for_tags(tx, ParentKind::Album, &title, &summary.file_uuid).await?;
-    portable_albums::Entity::insert(portable_albums::ActiveModel {
-        group: Set(generate_group_name(&title)),
-        name: Set(title),
-        source_uuid: Set(album_id.to_string()),
-        ..Default::default()
-    })
-    .on_conflict(
-        OnConflict::column(portable_albums::Column::SourceUuid)
-            .do_nothing()
-            .to_owned(),
+    let (album_id, title) = parent_for_tags(
+        tx,
+        ParentKind::Album,
+        &title,
+        &summary.file_uuid,
+        is_new_file,
+        parent_cache,
+        new_parent_cache,
     )
-    .exec_without_returning(tx)
     .await?;
+    let album_key = ObjectKey {
+        collection: Collection::Albums,
+        id: album_id,
+    };
+    if !authored_parents.contains(&album_key) {
+        portable_albums::Entity::insert(portable_albums::ActiveModel {
+            group: Set(generate_group_name(&title)),
+            name: Set(title),
+            source_uuid: Set(album_id.to_string()),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::column(portable_albums::Column::SourceUuid)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(tx)
+        .await?;
+    }
     track_album_sources::Entity::insert(track_album_sources::ActiveModel {
         track_uuid: Set(summary.file_uuid.clone()),
         album_uuid: Set(album_id.to_string()),
@@ -390,15 +496,19 @@ async fn process_album(tx: &DatabaseTransaction, summary: &MetadataSummary) -> R
     )
     .exec_without_returning(tx)
     .await?;
-    Ok(())
+    Ok(album_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_genres(
     tx: &DatabaseTransaction,
-    summary: &MetadataSummary,
+    summary: &TrackPublishFields,
+    is_new_file: bool,
     cancel_token: Option<&CancellationToken>,
     authored_parents: &BTreeSet<ObjectKey>,
     newly_authored_parents: &mut Vec<ObjectKey>,
+    parent_cache: &ParentCache,
+    new_parent_cache: &mut ParentCacheDelta,
     pending_authors: &mut Vec<PendingAuthor>,
 ) -> Result<()> {
     use migration::catalog_identity::{self, ParentKind};
@@ -412,36 +522,49 @@ async fn process_genres(
     let file_id: Uuid = summary.file_uuid.parse()?;
     let mut desired = HashMap::new();
     for name in names {
-        let (id, name) = parent_for_tags(tx, ParentKind::Genre, &name, &summary.file_uuid).await?;
-        genres::Entity::insert(genres::ActiveModel {
-            name: Set(name.clone()),
-            group: Set(generate_group_name(&name)),
-            source_uuid: Set(id.to_string()),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::column(genres::Column::SourceUuid)
-                .do_nothing()
-                .to_owned(),
+        let (id, name) = parent_for_tags(
+            tx,
+            ParentKind::Genre,
+            &name,
+            &summary.file_uuid,
+            is_new_file,
+            parent_cache,
+            new_parent_cache,
         )
-        .exec_without_returning(tx)
         .await?;
         let genre_key = ObjectKey {
             collection: Collection::Genres,
             id,
         };
         if !authored_parents.contains(&genre_key) {
+            genres::Entity::insert(genres::ActiveModel {
+                name: Set(name.clone()),
+                group: Set(generate_group_name(&name)),
+                source_uuid: Set(id.to_string()),
+                ..Default::default()
+            })
+            .on_conflict(
+                OnConflict::column(genres::Column::SourceUuid)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_without_returning(tx)
+            .await?;
             pending_authors.push(PendingAuthor::Source(genre_key.clone()));
             newly_authored_parents.push(genre_key);
         }
 
         desired.insert(id.to_string(), id);
     }
-    let existing = media_file_genres::Entity::find()
-        .filter(media_file_genres::Column::TrackUuid.eq(&summary.file_uuid))
-        .limit(129)
-        .all(tx)
-        .await?;
+    let existing = if is_new_file {
+        Vec::new()
+    } else {
+        media_file_genres::Entity::find()
+            .filter(media_file_genres::Column::TrackUuid.eq(&summary.file_uuid))
+            .limit(129)
+            .all(tx)
+            .await?
+    };
     anyhow::ensure!(
         existing.len() <= 128,
         "too many existing genres for a single track"
