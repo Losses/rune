@@ -131,6 +131,25 @@ async fn project_track_evidence<E: EntityTrait, T>(
     project_synced_track(db, id).await
 }
 
+async fn project_track_row_evidence(
+    db: &DatabaseTransaction,
+    id: Uuid,
+    before: Option<&RowView<media_files::Entity>>,
+    after: Option<&Track>,
+) -> Result<(), DbErr> {
+    if let (Some(before), Some(value)) = (before, after)
+        && before.read::<bool>(media_files::Column::LocalAvailable)?
+        && (value.content_hash.is_none()
+            || (before.read::<Option<String>>(media_files::Column::ContentHash)?
+                == value.content_hash
+                && before.read::<Option<i64>>(media_files::Column::ContentSize)?
+                    == value.content_size))
+    {
+        return Ok(());
+    }
+    project_synced_track(db, id).await
+}
+
 sync_orm::owned_list_mapping! { pub struct MetadataTag, MetadataMap for source_tags::Entity {
     max_items: synced::TAG_LIMIT as u32,
     owners: [source_tags::Column::FileId], constants: {},
@@ -442,7 +461,7 @@ sync_orm::row_policies! {
                         if available == current { return Ok(Vec::new()); }
                         Ok(vec![(media_files::Column::LocalAvailable, available.into())])
                     },
-                    after_project: { run: project_track_evidence, reads: synced::READ_LIMIT, mutations: synced::MUTATION_LIMIT },
+                    after_project: { run: project_track_row_evidence, reads: synced::READ_LIMIT, mutations: synced::MUTATION_LIMIT },
                     references: {
                         cover_art_id => "artworks"
                     },
@@ -814,6 +833,19 @@ impl PendingAuthor {
     }
 }
 
+fn collection_batch_rank(collection: &Collection) -> u8 {
+    match collection {
+        Collection::Artists => 0,
+        Collection::Albums => 1,
+        Collection::Genres => 2,
+        Collection::Tracks => 3,
+        Collection::FileArtists => 4,
+        Collection::FileGenres => 5,
+        Collection::TrackAlbums => 6,
+        _ => 7,
+    }
+}
+
 pub async fn author_sources_on(
     tx: &sea_orm::DatabaseTransaction,
     store: &crate::sync::SeaOrmSyncStore,
@@ -823,43 +855,46 @@ pub async fn author_sources_on(
         return Ok(());
     }
     use std::collections::BTreeMap;
-    // Keep only the final operation for each key while preserving order.
+    // Keep only the final operation for each key, then group by collection
+    // (parents before children) so dot counters within each collection are
+    // contiguous and sync_observed coalesces into a single interval per batch.
     let mut last_index = BTreeMap::new();
     for (idx, item) in pending.iter().enumerate() {
         last_index.insert(item.key(), idx);
     }
-    let mut batch = Vec::with_capacity(last_index.len());
-    let mut derived = Vec::new();
-    for (idx, item) in pending.iter().enumerate() {
-        if last_index.get(item.key()).copied() != Some(idx) {
-            continue;
-        }
+    let mut ordered: Vec<&PendingAuthor> = pending
+        .iter()
+        .enumerate()
+        .filter(|(idx, item)| last_index.get(item.key()).copied() == Some(*idx))
+        .map(|(_, item)| item)
+        .collect();
+    ordered.sort_by_key(|item| collection_batch_rank(&item.key().collection));
+
+    let mut batch = Vec::with_capacity(ordered.len());
+    let mut encoded_rows = Vec::with_capacity(ordered.len());
+    for item in ordered {
         match item {
             PendingAuthor::Source(key) => {
                 let encoded = RuneModel::encode_row_on(tx, key)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("source row missing during authoring"))?;
-                let value = encoded.payload();
-                if store
-                    .get_on(tx, key)
-                    .await?
-                    .is_none_or(|record| record.value.as_ref() != Some(value))
-                {
-                    batch.push((key.clone(), Some(value.clone())));
-                    derived.push(encoded);
-                }
+                let value = encoded.payload().clone();
+                batch.push((key.clone(), Some(value)));
+                encoded_rows.push(Some(encoded));
             }
             PendingAuthor::Remove(key) => {
                 batch.push((key.clone(), None));
+                encoded_rows.push(None);
             }
         }
     }
-    if batch.is_empty() {
-        return Ok(());
-    }
-    store.author_batch_on(tx, batch).await?;
-    for encoded in &derived {
-        RuneModel::project_derived_on(tx, encoded).await?;
+    let authored = store.author_batch_if_changed_on(tx, batch).await?;
+    for (result, encoded) in authored.into_iter().zip(encoded_rows) {
+        if result.is_some()
+            && let Some(encoded) = encoded
+        {
+            RuneModel::project_derived_on(tx, &encoded).await?;
+        }
     }
     Ok(())
 }

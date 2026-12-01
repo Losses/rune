@@ -269,7 +269,17 @@ async fn sync_file_descriptions_inner(
     // Read file contents before taking the write lock. Savepoints isolate bad files.
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
+    use sea_orm::QuerySelect;
     for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
+        let reserved_before: HashSet<(String, String)> = sync_download_jobs::Entity::find()
+            .select_only()
+            .column(Column::Directory)
+            .column(Column::FileName)
+            .into_tuple::<(String, String)>()
+            .all(main_db)
+            .await?
+            .into_iter()
+            .collect();
         let mut to_prepare = Vec::new();
         for (idx, slot) in batch.iter_mut().enumerate() {
             let Some(description) = slot.as_mut() else {
@@ -294,12 +304,8 @@ async fn sync_file_descriptions_inner(
                 continue;
             }
             // The download queue reserves destinations until attachment completes.
-            if sync_download_jobs::Entity::find()
-                .filter(Column::Directory.eq(&description.directory))
-                .filter(Column::FileName.eq(&description.file_name))
-                .one(main_db)
-                .await?
-                .is_some()
+            if reserved_before
+                .contains(&(description.directory.clone(), description.file_name.clone()))
             {
                 rejected.insert((description.directory.clone(), description.file_name.clone()));
                 continue;
@@ -437,18 +443,23 @@ async fn sync_file_descriptions_inner(
         }
         let batch_txn = main_db.begin().await?;
         store.lock(&batch_txn).await?;
+        let reserved_in_txn: HashSet<(String, String)> = sync_download_jobs::Entity::find()
+            .select_only()
+            .column(Column::Directory)
+            .column(Column::FileName)
+            .into_tuple::<(String, String)>()
+            .all(&batch_txn)
+            .await?
+            .into_iter()
+            .collect();
         let mut authored_parents = collections::BTreeSet::new();
         let mut batch_authors = Vec::new();
         for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
             let description = batch[idx]
                 .as_mut()
                 .expect("ready index points to Some description");
-            if sync_download_jobs::Entity::find()
-                .filter(Column::Directory.eq(&description.directory))
-                .filter(Column::FileName.eq(&description.file_name))
-                .one(&batch_txn)
-                .await?
-                .is_some()
+            if reserved_in_txn
+                .contains(&(description.directory.clone(), description.file_name.clone()))
             {
                 rejected.insert((description.directory.clone(), description.file_name.clone()));
                 continue;

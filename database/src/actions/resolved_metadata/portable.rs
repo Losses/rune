@@ -15,9 +15,7 @@ use sea_orm::{
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::{
-    collection::CollectionQueryType,
     metadata::{MetadataSummary, get_metadata_summary_by_file_ids},
-    search::add_term,
     utils::generate_group_name,
 };
 use crate::entities::{
@@ -299,13 +297,6 @@ async fn process_artists(
             id,
         };
         if !authored_parents.contains(&artist_key) {
-            let row = portable_artists::Entity::find()
-                .filter(portable_artists::Column::SourceUuid.eq(id.to_string()))
-                .one(tx)
-                .await?
-                .ok_or_else(|| Error::msg("missing indexed artist"))?;
-            add_term(tx, CollectionQueryType::Artist, row.id, &row.name).await?;
-
             pending_authors.push(PendingAuthor::Source(artist_key.clone()));
             newly_authored_parents.push(artist_key);
         }
@@ -382,12 +373,6 @@ async fn process_album(tx: &DatabaseTransaction, summary: &MetadataSummary) -> R
     )
     .exec_without_returning(tx)
     .await?;
-    let album = portable_albums::Entity::find()
-        .filter(portable_albums::Column::SourceUuid.eq(album_id.to_string()))
-        .one(tx)
-        .await?
-        .ok_or_else(|| Error::msg("missing indexed album"))?;
-    add_term(tx, CollectionQueryType::Album, album.id, &album.name).await?;
     track_album_sources::Entity::insert(track_album_sources::ActiveModel {
         track_uuid: Set(summary.file_uuid.clone()),
         album_uuid: Set(album_id.to_string()),
@@ -446,13 +431,6 @@ async fn process_genres(
             id,
         };
         if !authored_parents.contains(&genre_key) {
-            let row = genres::Entity::find()
-                .filter(genres::Column::SourceUuid.eq(id.to_string()))
-                .one(tx)
-                .await?
-                .ok_or_else(|| Error::msg("missing indexed genre"))?;
-            add_term(tx, CollectionQueryType::Genre, row.id, &row.name).await?;
-
             pending_authors.push(PendingAuthor::Source(genre_key.clone()));
             newly_authored_parents.push(genre_key);
         }

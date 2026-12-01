@@ -47,7 +47,29 @@ async fn scan_real_library() -> Result<()> {
         root.display(),
         temp.path().display()
     );
-    let db = connect_main_db(&fs, temp.path().to_str().unwrap(), None, &node.to_string()).await?;
+    let mut db =
+        connect_main_db(&fs, temp.path().to_str().unwrap(), None, &node.to_string()).await?;
+    let sql_stats = env::var_os("RUNE_SCAN_SQL_PROFILE").map(|_| {
+        let map = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            (u64, u128),
+        >::new()));
+        let sink = Arc::clone(&map);
+        db.set_metric_callback(move |info| {
+            let key = info
+                .statement
+                .sql
+                .split_whitespace()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut guard = sink.lock().unwrap();
+            let entry = guard.entry(key).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += info.elapsed.as_micros();
+        });
+        map
+    });
     let library = fixtures::open_library(db.clone(), node, None).await?;
     library.import_existing(node).await?;
     eprintln!(
@@ -82,6 +104,21 @@ async fn scan_real_library() -> Result<()> {
             media_files::Entity::find().count(&db).await?,
             stage.elapsed().as_secs_f64()
         );
+        if pass == 1
+            && let Some(stats) = &sql_stats
+        {
+            let mut rows: Vec<_> = stats.lock().unwrap().drain().collect();
+            rows.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+            let total_us: u128 = rows.iter().map(|(_, (_, us))| *us).sum();
+            let total_cnt: u64 = rows.iter().map(|(_, (cnt, _))| *cnt).sum();
+            eprintln!(
+                "DIAG sql-profile-metadata total_stmts={total_cnt} total_sql_ms={:.1}",
+                total_us as f64 / 1000.0
+            );
+            for (sql, (cnt, us)) in rows.into_iter().take(25) {
+                eprintln!("  {:>7.1}ms  {:>5}x  {}", us as f64 / 1000.0, cnt, sql);
+            }
+        }
         result?;
         // Optional counterfactual: change only this disposable database's mtime
         // encoding to the format currently expected by the cover scanner.
