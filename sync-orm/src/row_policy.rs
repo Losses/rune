@@ -325,6 +325,14 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
     ) -> Result<(), DbErr> {
         Ok(())
     }
+    /// Replace declared derived rows, such as search documents, for one source row.
+    async fn project_effects_on(
+        _tx: &sea_orm::DatabaseTransaction,
+        _row: &RowView<E>,
+        _value: Option<&Self::Payload>,
+    ) -> Result<(), DbErr> {
+        Ok(())
+    }
     /// Apply application projections after the selected row has changed.
     async fn after_project_on(
         _tx: &sea_orm::DatabaseTransaction,
@@ -364,6 +372,25 @@ pub struct ScanPage<P> {
     pub rows_read: u64,
     pub bytes: u64,
     pub mutations: u64,
+}
+
+/// Proof that a source row was read and encoded by `RowPolicy::encode_row_on`.
+/// The private fields prevent callers from fabricating one without that read.
+pub struct EncodedRow<E: EntityTrait, P> {
+    id: Uuid,
+    row: RowView<E>,
+    payload: P,
+}
+impl<E: EntityTrait, P> EncodedRow<E, P> {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+    pub fn payload(&self) -> &P {
+        &self.payload
+    }
+    pub fn into_payload(self) -> P {
+        self.payload
+    }
 }
 
 pub struct RowPolicy<E: EntityTrait, M: RowMapping<E>>(PhantomData<(E, M)>);
@@ -590,6 +617,15 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         db: &C,
         id: Uuid,
     ) -> Result<Option<M::Payload>, DbErr> {
+        Ok(Self::encode_row_on(db, id)
+            .await?
+            .map(EncodedRow::into_payload))
+    }
+    /// Read a source value together with the selected row it was encoded from.
+    pub async fn encode_row_on<C: ConnectionTrait>(
+        db: &C,
+        id: Uuid,
+    ) -> Result<Option<EncodedRow<E, M::Payload>>, DbErr> {
         if id.is_nil() {
             return Err(DbErr::Custom("nil source UUID".into()));
         }
@@ -600,7 +636,7 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         let mut payload = M::encode(&row)?;
         M::hydrate_on(db, &row, &mut payload).await?;
         M::validate(id, Some(&payload))?;
-        Ok(Some(payload))
+        Ok(Some(EncodedRow { id, row, payload }))
     }
     /// Read a bounded keyset page and assign missing source UUIDs in the same transaction.
     /// The caller persists the returned cursor only when its authoring work commits.
@@ -825,6 +861,47 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         M::after_project_on(db, id, existing.as_ref(), Some(value)).await?;
         Ok(())
     }
+    /// Project only the derived steps for a row the caller just encoded.
+    /// The replicated columns and owned lists already hold the encoded value,
+    /// so an empty local diff writes nothing and re-reads nothing.
+    pub async fn project_derived_on(
+        tx: &sea_orm::DatabaseTransaction,
+        encoded: &EncodedRow<E, M::Payload>,
+    ) -> Result<(), DbErr> {
+        use sea_orm::{IdenStatic, Iterable, PrimaryKeyToColumn};
+        M::validate(encoded.id, Some(&encoded.payload))?;
+        let updates = M::local_updates(Some(&encoded.row), &encoded.payload)?;
+        if updates.is_empty() {
+            M::project_effects_on(tx, &encoded.row, Some(&encoded.payload)).await?;
+            M::after_project_on(tx, encoded.id, Some(&encoded.row), Some(&encoded.payload)).await?;
+            return Ok(());
+        }
+        let mut protected: collections::HashSet<_> =
+            M::columns().iter().map(|c| c.as_str()).collect();
+        protected.insert(M::uuid_column().as_str());
+        for key in <E::PrimaryKey as Iterable>::iter() {
+            protected.insert(key.into_column().as_str());
+        }
+        let mut update = E::update_many()
+            .filter(M::source_filter())
+            .filter(M::uuid_column().eq(encoded.id.to_string()));
+        for (column, value) in updates {
+            if !protected.insert(column.as_str()) {
+                return Err(DbErr::Custom(format!(
+                    "local update overlaps replicated field or identity: {}",
+                    column.as_str()
+                )));
+            }
+            update = update.col_expr(column, Expr::value(value));
+        }
+        update.exec(tx).await?;
+        let updated_row = Self::row_on(tx, encoded.id)
+            .await?
+            .ok_or_else(|| DbErr::Custom("source row missing after local update".into()))?;
+        M::project_effects_on(tx, &updated_row, Some(&encoded.payload)).await?;
+        M::after_project_on(tx, encoded.id, Some(&encoded.row), Some(&encoded.payload)).await?;
+        Ok(())
+    }
 }
 
 /// Declare a typed payload and its field-to-column mapping in one place.
@@ -957,6 +1034,13 @@ macro_rules! row_mapping {
                         tx, &owner, value.map_or(&[], |value| value.$list.as_slice()), budget,
                     ).await?;
                 )*)?
+                Self::project_effects_on(tx, row, value).await?;
+                let _ = (tx, row, value);
+                Ok(())
+            }
+            async fn project_effects_on(
+                tx: &sea_orm::DatabaseTransaction, row: &$crate::row_policy::RowView<$entity>, value: Option<&Self::Payload>,
+            ) -> Result<(), sea_orm::DbErr> {
                 $($(
                     let owner: Vec<sea_orm::Value> = ($effect_owner)(row)?;
                     let maximum = u64::from(<$effect_mapping as $crate::derived_effect::EffectMapping<$effect_entity>>::max_items());

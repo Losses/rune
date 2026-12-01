@@ -30,14 +30,15 @@ fn kind(k: ManifestKind) -> i64 {
 /// complete set of referenced child manifests. A child must already exist;
 /// this child-before-parent rule keeps the graph acyclic. The caller must roll
 /// back its transaction if this returns an error.
-pub async fn publish_on<F>(
-    tx: &DatabaseTransaction,
+/// Validate a complete logical body and its admission limits without taking
+/// any lock. Returns the body's complete set of referenced child digests.
+pub(crate) fn validate_admission<F>(
     namespace: Uuid,
     manifest: &ManifestRef,
     fragments: &[Fragment],
     max_bytes: u64,
     validate: F,
-) -> Result<bool>
+) -> Result<BTreeSet<Digest>>
 where
     F: FnOnce(&[u8]) -> Result<Vec<Digest>>,
 {
@@ -86,7 +87,34 @@ where
         !children.contains(&manifest.manifest_digest),
         "self-referencing manifest"
     );
+    Ok(children)
+}
+
+pub async fn publish_on<F>(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    manifest: &ManifestRef,
+    fragments: &[Fragment],
+    max_bytes: u64,
+    validate: F,
+) -> Result<bool>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<Digest>>,
+{
+    let children = validate_admission(namespace, manifest, fragments, max_bytes, validate)?;
     lock_on(tx, namespace).await?;
+    publish_locked_on(tx, namespace, manifest, fragments, children).await
+}
+
+/// Publish an already validated manifest while the caller already holds the
+/// namespace writer lock; this never acquires the lock itself.
+pub(crate) async fn publish_locked_on(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    manifest: &ManifestRef,
+    fragments: &[Fragment],
+    children: BTreeSet<Digest>,
+) -> Result<bool> {
     let ns = namespace.as_bytes().to_vec();
     let digest = manifest.manifest_digest.to_vec();
     let find = Query::select()
@@ -239,6 +267,110 @@ where
         tx.execute(&q).await?;
     }
     Ok(true)
+}
+
+/// Publish a batch of already validated manifests while the caller already
+/// holds the namespace writer lock; this never acquires the lock itself.
+/// Digests already stored are skipped, and new manifest and fragment rows are
+/// inserted with multi-row statements chunked by 64.
+pub(crate) async fn publish_batch_locked_on(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    entries: &[(ManifestRef, Vec<Fragment>)],
+) -> Result<()> {
+    ensure!(!namespace.is_nil(), "invalid namespace");
+    if entries.is_empty() {
+        return Ok(());
+    }
+    const CHUNK: usize = 64;
+    let ns = namespace.as_bytes().to_vec();
+    // Keep the first occurrence of each digest within the batch itself.
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if seen.insert(entry.0.manifest_digest) {
+            unique.push(entry);
+        }
+    }
+    let mut stored = BTreeSet::new();
+    for chunk in unique.chunks(CHUNK) {
+        let digests = chunk
+            .iter()
+            .map(|(manifest, _)| manifest.manifest_digest.to_vec())
+            .collect::<Vec<_>>();
+        let q = Query::select()
+            .column(Alias::new("digest"))
+            .from(Alias::new("sync_manifests"))
+            .and_where(Expr::col(Alias::new("namespace")).eq(ns.clone()))
+            .and_where(Expr::col(Alias::new("digest")).is_in(digests))
+            .to_owned();
+        for row in tx.query_all(&q).await? {
+            stored.insert(row.try_get_by_index::<Vec<u8>>(0)?);
+        }
+    }
+    let fresh = unique
+        .into_iter()
+        .filter(|(manifest, _)| !stored.contains(manifest.manifest_digest.as_slice()))
+        .collect::<Vec<_>>();
+    for chunk in fresh.chunks(CHUNK) {
+        let mut q = Query::insert();
+        q.into_table(Alias::new("sync_manifests")).columns(
+            [
+                "namespace",
+                "digest",
+                "kind",
+                "content_digest",
+                "encoded_bytes",
+                "item_count",
+                "fragment_count",
+                "metadata",
+            ]
+            .map(Alias::new),
+        );
+        for (manifest, _) in chunk {
+            q.values_panic([
+                ns.clone().into(),
+                manifest.manifest_digest.to_vec().into(),
+                kind(manifest.kind).into(),
+                manifest.content_digest.to_vec().into(),
+                i64::try_from(manifest.encoded_bytes)?.into(),
+                i64::try_from(manifest.item_count)?.into(),
+                i64::from(manifest.fragment_count).into(),
+                Vec::<u8>::new().into(),
+            ]);
+        }
+        tx.execute(&q).await?;
+    }
+    let fragments = fresh
+        .iter()
+        .flat_map(|(_, fragments)| fragments.iter())
+        .collect::<Vec<_>>();
+    for chunk in fragments.chunks(CHUNK) {
+        let mut q = Query::insert();
+        q.into_table(Alias::new("sync_chunks")).columns(
+            [
+                "namespace",
+                "manifest",
+                "ordinal",
+                "offset",
+                "digest",
+                "bytes",
+            ]
+            .map(Alias::new),
+        );
+        for fragment in chunk {
+            q.values_panic([
+                ns.clone().into(),
+                fragment.manifest.manifest_digest.to_vec().into(),
+                i64::from(fragment.ordinal).into(),
+                i64::try_from(fragment.offset)?.into(),
+                fragment.digest.to_vec().into(),
+                fragment.bytes.clone().into(),
+            ]);
+        }
+        tx.execute(&q).await?;
+    }
+    Ok(())
 }
 
 /// Encode an already validated logical body into bounded ordered fragments.

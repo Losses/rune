@@ -1,5 +1,7 @@
 //! Generate protocol dispatch from a single collection registration.
 
+use crate::row_policy::{EncodedRow, RowMapping, RowPolicy};
+use sea_orm::{DatabaseTransaction, DbErr, EntityTrait};
 use std::marker;
 use sync::protocol;
 use sync::protocol::SyncError;
@@ -181,6 +183,19 @@ macro_rules! row_registry {
                     $($collection::$variant => Ok($crate::row_policy::RowPolicy::<$entity, $mapping>::encode_on(db, key.id).await?.map($payload::$value)),)+
                 }
             }
+            /// Read a source value with proof of the row it was encoded from.
+            pub async fn encode_row_on<C: sea_orm::ConnectionTrait>(db: &C, key: &sync::protocol::ObjectKey<Self>) -> Result<Option<$crate::registry::EncodedSource<Self>>, sea_orm::DbErr> {
+                match key.collection {
+                    $($collection::$variant => {
+                        let Some(encoded) = $crate::row_policy::RowPolicy::<$entity, $mapping>::encode_row_on(db, key.id).await? else { return Ok(None); };
+                        Ok(Some($crate::registry::EncodedSource::<Self>::from_row::<$entity, $mapping>($collection::$variant, encoded, $payload::$value)))
+                    },)+
+                }
+            }
+            /// Run only the derived projection steps for an encoded source value.
+            pub async fn project_derived_on(db: &sea_orm::DatabaseTransaction, encoded: &$crate::registry::EncodedSource<Self>) -> Result<(), sea_orm::DbErr> {
+                encoded.project_derived_on(db).await
+            }
         }
     };
 }
@@ -206,6 +221,67 @@ macro_rules! row_policies {
             collections: { $( $variant => { tag: $tag, entity: $entity, mapping: $mapping, value: $value } ),+ }
         } }
     };
+}
+
+/// A registry payload read through `encode_row_on`, bound to the exact source
+/// row it was encoded from. The private projection field fixes the derived
+/// steps to that row's declaration, so callers cannot forge or redirect them.
+pub struct EncodedSource<M: protocol::SyncModel> {
+    key: protocol::ObjectKey<M>,
+    payload: M::Payload,
+    projection: Box<dyn DerivedProjection>,
+}
+
+#[async_trait::async_trait]
+trait DerivedProjection: Send + Sync {
+    async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr>;
+}
+
+struct RowProjection<E: EntityTrait, M: RowMapping<E>> {
+    encoded: EncodedRow<E, M::Payload>,
+}
+
+#[async_trait::async_trait]
+impl<E: EntityTrait + 'static, M: RowMapping<E> + 'static> DerivedProjection for RowProjection<E, M>
+where
+    M::Payload: 'static,
+{
+    async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr> {
+        RowPolicy::<E, M>::project_derived_on(tx, &self.encoded).await
+    }
+}
+
+impl<M: protocol::SyncModel> EncodedSource<M> {
+    /// Bind an unforgeable encoded row to its registry collection. The payload
+    /// wrapper is derived from the encoded value itself, never supplied apart.
+    pub fn from_row<E: EntityTrait + 'static, R: RowMapping<E> + 'static>(
+        collection: M::Collection,
+        encoded: EncodedRow<E, R::Payload>,
+        wrap: fn(R::Payload) -> M::Payload,
+    ) -> Self
+    where
+        R::Payload: 'static,
+    {
+        let key = protocol::ObjectKey {
+            collection,
+            id: encoded.id(),
+        };
+        let payload = wrap(encoded.payload().clone());
+        Self {
+            key,
+            payload,
+            projection: Box::new(RowProjection::<E, R> { encoded }),
+        }
+    }
+    pub fn key(&self) -> &protocol::ObjectKey<M> {
+        &self.key
+    }
+    pub fn payload(&self) -> &M::Payload {
+        &self.payload
+    }
+    pub async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr> {
+        self.projection.project_derived_on(tx).await
+    }
 }
 
 /// A generated registry can project a selected value on the caller's transaction.
