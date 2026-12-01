@@ -25,7 +25,7 @@ void main() {
     expect(
       peerLibrariesState(
         s,
-        const ListPeerLibrariesResponse(libraries: []),
+        const ListPeerLibrariesResponse(libraries: [], canControl: false),
       ).status,
       PeerLibrariesStatus.empty,
     );
@@ -47,7 +47,7 @@ void main() {
     ];
     final rows = peerLibrariesState(
       s,
-      const ListPeerLibrariesResponse(libraries: libraries),
+      const ListPeerLibrariesResponse(libraries: libraries, canControl: false),
     );
     expect(rows.status, PeerLibrariesStatus.rows);
     expect(rows.libraries.map((e) => e.added), [false, true]);

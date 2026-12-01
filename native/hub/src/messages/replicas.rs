@@ -23,6 +23,8 @@ pub struct PeerLibrary {
 pub struct ListPeerLibrariesResponse {
     pub libraries: Vec<PeerLibrary>,
     #[serde(default)]
+    pub can_control: bool,
+    #[serde(default)]
     pub call_id: Option<u64>,
 }
 

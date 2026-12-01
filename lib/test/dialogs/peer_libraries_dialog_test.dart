@@ -116,7 +116,8 @@ class _Harness extends StatelessWidget {
       status: ClientStatus.approved,
     ),
     close: () {},
-    loadLibraries: (_) async => ListPeerLibrariesResponse(libraries: [library]),
+    loadLibraries: (_) async =>
+        ListPeerLibrariesResponse(libraries: [library], canControl: false),
     addLibrary: addLibrary,
   );
 }

@@ -49,7 +49,7 @@ use ::discovery::{
 
 use crate::{
     library_pool::LibraryHandle,
-    messages::{LibraryContentChanged, PeerLibrary},
+    messages::LibraryContentChanged,
     node::NodeContext,
     server::{
         AppState, ServerState,
@@ -212,13 +212,15 @@ pub struct ServerManager {
 }
 
 impl ServerManager {
-    /// Fetch the owned libraries advertised by a trusted paired device.
-    pub async fn list_peer_libraries(
+    /// Fetch the owned libraries advertised by a trusted paired device, along with
+    /// whether the peer allows this device to control its playback.
+    pub(crate) async fn list_peer_libraries(
         &self,
         fingerprint: &str,
-    ) -> Result<Vec<PeerLibrary>, RemoteConnectError> {
+    ) -> Result<super::libraries::PeerLibrariesListing, RemoteConnectError> {
         let node = self.node().map_err(token_error)?;
-        super::libraries::list_peer_libraries(&node, &self.private_key, fingerprint).await
+        super::libraries::list_peer_libraries_with_control(&node, &self.private_key, fingerprint)
+            .await
     }
 
     pub fn node(&self) -> Result<Arc<NodeContext>> {

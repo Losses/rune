@@ -309,6 +309,7 @@ void main() {
                 sync: DeviceSyncLevel.pull,
               ),
             ],
+            canControl: false,
           ),
           addLibrary: (_, _) async =>
               const AddRemoteLibraryResponse(recordId: ''),

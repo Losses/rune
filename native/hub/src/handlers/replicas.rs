@@ -60,13 +60,14 @@ impl Signal for ListPeerLibrariesRequest {
         let manager = manager.ok_or(ExpectedRequestError::Unavailable {
             what: "server manager",
         })?;
-        let libraries = manager
+        let listing = manager
             .list_peer_libraries(&request.fingerprint)
             .await
             .map_err(peer_libraries_error)?;
         Ok(Some(ListPeerLibrariesResponse {
             call_id: None,
-            libraries,
+            libraries: listing.libraries,
+            can_control: listing.can_control,
         }))
     }
 }

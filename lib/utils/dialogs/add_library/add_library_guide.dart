@@ -8,7 +8,6 @@ import '../../../providers/broadcast.dart';
 import '../../../providers/library_manager.dart';
 import '../../../providers/library_registry.dart';
 import '../../../providers/local_folder_picker.dart';
-import '../../../utils/api/device_grants.dart';
 import '../../../utils/api/request_failure.dart';
 import '../../../utils/api/testlibrary_initialized.dart';
 import '../../../utils/api/library_registry.dart';
@@ -44,7 +43,6 @@ class AddLibraryGuideDependencies {
     this.addNeighborManually,
     this.pairedDevices,
     this.loadLibraries,
-    this.loadGrants,
     this.addLibrary,
     this.registerControl,
     this.registerOpenDal,
@@ -62,7 +60,6 @@ class AddLibraryGuideDependencies {
   final Future<bool?> Function(BuildContext)? addNeighborManually;
   final List<ClientSummary>? pairedDevices;
   final PeerLibrariesLoader? loadLibraries;
-  final Future<GetDeviceGrantsResponse> Function(String)? loadGrants;
   final PeerLibraryAdder? addLibrary;
   final Future<RegisterLibraryResponse> Function(String, String)?
   registerControl;
@@ -869,16 +866,12 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       _canControl = false;
     });
     try {
-      final results = await Future.wait([
-        (widget.dependencies.loadLibraries ?? listPeerLibraries)(
-          device.fingerprint,
-        ),
-        (widget.dependencies.loadGrants ?? getDeviceGrants)(device.fingerprint),
-      ]);
+      final response = await (widget.dependencies.loadLibraries ??
+          listPeerLibraries)(device.fingerprint);
       if (!mounted) return;
       setState(() {
-        _libraries = results[0] as ListPeerLibrariesResponse;
-        _canControl = (results[1] as GetDeviceGrantsResponse).grants.control;
+        _libraries = response;
+        _canControl = response.canControl;
         _loading = false;
       });
     } on RequestFailure catch (failure) {

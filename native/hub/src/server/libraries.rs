@@ -10,7 +10,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use axum::{Extension, Json, http::StatusCode};
+use axum::{
+    Extension, Json,
+    http::{StatusCode, header::HeaderName},
+};
 use database::library_registry::{
     LibraryConnectionAccess, LibraryRecord, LibraryRegistry, ProtocolAdapter, RuneForwardMode,
     create_replica,
@@ -567,10 +570,17 @@ fn library_visible_to_peer(
     node.access_policy.library_visible(peer, library_id)
 }
 
+pub(crate) const CAN_CONTROL_HEADER: &str = "x-rune-can-control";
+
+pub(crate) struct PeerLibrariesListing {
+    pub libraries: Vec<PeerLibrary>,
+    pub can_control: bool,
+}
+
 pub(super) async fn list_libraries(
     Extension(manager): Extension<Arc<ServerManager>>,
     Extension(peer): Extension<PeerIdentity>,
-) -> Result<Json<Vec<ListedLibrary>>, StatusCode> {
+) -> Result<([(HeaderName, &'static str); 1], Json<Vec<ListedLibrary>>), StatusCode> {
     let node = manager
         .node()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -578,29 +588,38 @@ pub(super) async fn list_libraries(
         .access_policy
         .grants(&peer.fingerprint)
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let accept_sync = node.sync_settings.read().await.accept_sync;
+    let (accept_sync, accept_remote_control) = {
+        let settings = node.sync_settings.read().await;
+        (settings.accept_sync, settings.accept_remote_control)
+    };
+    let can_control = grants.control && accept_remote_control;
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(
-        registry
-            .catalogs()
-            .filter(|library| matches!(library.protocol, ProtocolAdapter::Native))
-            .filter(|library| library_visible_to_peer(&node, &peer, library))
-            .filter_map(|library| {
-                library
-                    .catalog_library_id()
-                    .map(|library_id| ListedLibrary {
-                        library_id,
-                        alias: library.alias.clone(),
-                        connection: grants.connection_level(library_id),
-                        sync: if accept_sync {
-                            grants.sync_level(library_id)
-                        } else {
-                            SyncLevel::None
-                        },
-                    })
-            })
-            .collect(),
+    let libraries = registry
+        .catalogs()
+        .filter(|library| matches!(library.protocol, ProtocolAdapter::Native))
+        .filter(|library| library_visible_to_peer(&node, &peer, library))
+        .filter_map(|library| {
+            library
+                .catalog_library_id()
+                .map(|library_id| ListedLibrary {
+                    library_id,
+                    alias: library.alias.clone(),
+                    connection: grants.connection_level(library_id),
+                    sync: if accept_sync {
+                        grants.sync_level(library_id)
+                    } else {
+                        SyncLevel::None
+                    },
+                })
+        })
+        .collect();
+    Ok((
+        [(
+            HeaderName::from_static(CAN_CONTROL_HEADER),
+            if can_control { "true" } else { "false" },
+        )],
+        Json(libraries),
     ))
 }
 
@@ -615,11 +634,11 @@ async fn refused_here(node: &NodeContext, fingerprint: &str) -> bool {
         .is_some_and(|peer| peer.status != UserStatus::Approved)
 }
 
-pub(super) async fn list_peer_libraries(
+pub(super) async fn list_peer_libraries_with_control(
     params: &NodeContext,
     private_key: &str,
     fingerprint: &str,
-) -> Result<Vec<PeerLibrary>, RemoteConnectError> {
+) -> Result<PeerLibrariesListing, RemoteConnectError> {
     let hosts = params
         .cert_validator
         .read()
@@ -652,10 +671,15 @@ pub(super) async fn list_peer_libraries(
             )
             .await?
             .error_for_status()?;
+            let can_control = response
+                .headers()
+                .get(CAN_CONTROL_HEADER)
+                .and_then(|value| value.to_str().ok())
+                == Some("true");
             let libraries: Vec<ListedLibrary> = response.json().await?;
             let registry = LibraryRegistry::load(Path::new(&*params.config_path))?;
-            Ok::<_, anyhow::Error>(
-                libraries
+            Ok::<_, anyhow::Error>(PeerLibrariesListing {
+                libraries: libraries
                     .into_iter()
                     .map(|library| PeerLibrary {
                         added: registry
@@ -667,11 +691,12 @@ pub(super) async fn list_peer_libraries(
                         sync: library.sync.into(),
                     })
                     .collect(),
-            )
+                can_control,
+            })
         }
         .await;
         match result {
-            Ok(libraries) => return Ok(libraries),
+            Ok(listing) => return Ok(listing),
             Err(error) => {
                 failure = token_error(error);
                 if !matches!(failure, RemoteConnectError::Unreachable) {
@@ -681,6 +706,17 @@ pub(super) async fn list_peer_libraries(
         }
     }
     Err(failure)
+}
+
+#[cfg(test)]
+pub(super) async fn list_peer_libraries(
+    params: &NodeContext,
+    private_key: &str,
+    fingerprint: &str,
+) -> Result<Vec<PeerLibrary>, RemoteConnectError> {
+    list_peer_libraries_with_control(params, private_key, fingerprint)
+        .await
+        .map(|listing| listing.libraries)
 }
 
 /// Add a Portable replica which can be opened through the normal local library path.

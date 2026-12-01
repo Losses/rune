@@ -643,15 +643,9 @@ void main() {
               context,
               dependencies: AddLibraryGuideDependencies(
                 pairedDevices: const [device],
-                loadLibraries: (_) async =>
-                    const ListPeerLibrariesResponse(libraries: libraries),
-                loadGrants: (_) async => const GetDeviceGrantsResponse(
-                  grants: DeviceGrantsInfo(
-                    control: false,
-                    libraries: [],
-                    administer: false,
-                  ),
-                  libraries: [],
+                loadLibraries: (_) async => const ListPeerLibrariesResponse(
+                  libraries: libraries,
+                  canControl: false,
                 ),
               ),
             ),
@@ -743,14 +737,7 @@ void main() {
                       sync: DeviceSyncLevel.pull,
                     ),
                   ],
-                ),
-                loadGrants: (_) async => const GetDeviceGrantsResponse(
-                  grants: DeviceGrantsInfo(
-                    control: false,
-                    libraries: [],
-                    administer: false,
-                  ),
-                  libraries: [],
+                  canControl: false,
                 ),
                 addLibrary: (library, fingerprint) async {
                   calls.add('add:${library.libraryId}:$fingerprint');
@@ -826,14 +813,7 @@ void main() {
                       sync: DeviceSyncLevel.pull,
                     ),
                   ],
-                ),
-                loadGrants: (_) async => const GetDeviceGrantsResponse(
-                  grants: DeviceGrantsInfo(
-                    control: true,
-                    libraries: [],
-                    administer: false,
-                  ),
-                  libraries: [],
+                  canControl: true,
                 ),
                 registerControl: (fingerprint, alias) async {
                   calls.add('register:$fingerprint:$alias');
