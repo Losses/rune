@@ -421,16 +421,26 @@ async fn connect_main_db_from_storage_info(
     let mut connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
     // Bound both pool size and per-connection page cache so worst-case memory
     // stays <= 64 MiB on desktop (4 x 16 MiB) and <= 16 MiB on mobile (2 x 8 MiB).
+    // For DELETE-mode (portable / network-share) databases, cap the pool at 2 and
+    // allow a longer busy_timeout so SMB/NAS file-lock round-trips do not fail with
+    // SQLITE_BUSY during concurrent maintenance and scans.
     let (max_connections, cache_size_kib): (u32, &str) =
         if cfg!(any(target_os = "ios", target_os = "android")) {
             (2, "-8192")
-        } else {
+        } else if wal_enabled {
             (4, "-16384")
+        } else {
+            (2, "-16384")
         };
+    let busy_timeout = if wal_enabled {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(30)
+    };
     connection_options = connection_options
         .pragma("cache_size", cache_size_kib)
         .pragma("temp_store", "MEMORY")
-        .busy_timeout(Duration::from_secs(5));
+        .busy_timeout(busy_timeout);
     if wal_enabled {
         // WAL is crash-safe with synchronous=NORMAL; checkpoint every ~64MB
         // (16000 pages) instead of SQLite's 1000-page (~4MB) default.
