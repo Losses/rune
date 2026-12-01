@@ -525,13 +525,32 @@ fn auth_probe_diagnostics_report_status_and_probe_outcome_without_misleading_cop
         401,
         Some(&AppleApiError::Server {
             status: 503,
-            errors: Vec::new(),
+            errors: vec![
+                apple_music::ApiError {
+                    id: None,
+                    status: Some("503".into()),
+                    code: Some("40100".into()),
+                    title: Some("SECRET_TITLE_DO_NOT_LOG".into()),
+                    detail: Some("SECRET_DETAIL_TOKEN_VALUE".into()),
+                },
+                apple_music::ApiError {
+                    id: None,
+                    status: None,
+                    code: Some("eyJhbGciOiJFUzI1NiJ9.secret-jwt.sig".into()),
+                    title: None,
+                    detail: None,
+                },
+            ],
         }),
     );
     assert_eq!(outcome, AppleError::Refused);
     assert!(warning.contains("HTTP 401"), "{warning}");
     assert!(warning.contains("status 503"), "{warning}");
+    assert!(warning.contains("40100"), "{warning}");
     assert!(warning.contains("Refused"), "{warning}");
+    assert!(!warning.contains("SECRET_TITLE"), "{warning}");
+    assert!(!warning.contains("SECRET_DETAIL"), "{warning}");
+    assert!(!warning.contains("eyJhbGciOiJFUzI1NiJ9"), "{warning}");
 
     assert_eq!(
         REFUSED_REQUEST_REASON,

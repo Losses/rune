@@ -532,6 +532,8 @@ pub(crate) fn sanitize_path(target: &str) -> String {
             } else if redact_next {
                 redact_next = false;
                 "{id}"
+            } else if is_resource_id_segment(segment) {
+                "{id}"
             } else {
                 redact_next = matches!(
                     segment,
@@ -539,6 +541,7 @@ pub(crate) fn sanitize_path(target: &str) -> String {
                         | "songs"
                         | "albums"
                         | "artists"
+                        | "tracks"
                         | "library-songs"
                         | "library-albums"
                         | "library-artists"
@@ -553,6 +556,15 @@ pub(crate) fn sanitize_path(target: &str) -> String {
         })
         .collect();
     segments.join("/")
+}
+
+/// Defensively detects Apple Music resource IDs even when nested deeper than
+/// one segment after a collection keyword.
+fn is_resource_id_segment(segment: &str) -> bool {
+    segment.bytes().all(|b| b.is_ascii_digit())
+        || ["i.", "p.", "l.", "r.", "a.", "pl.", "ra."]
+            .iter()
+            .any(|prefix| segment.starts_with(prefix) && segment.len() > prefix.len())
 }
 
 /// Logs a concise, secret-free warning when a request fails with an auth or API error.
@@ -662,6 +674,14 @@ mod tests {
         assert_eq!(
             sanitize_path("/v1/me/library/playlists/"),
             "/v1/me/library/playlists/"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/playlists/p.secret123/tracks/i.nested456"),
+            "/v1/me/library/playlists/{id}/tracks/{id}"
+        );
+        assert_eq!(
+            sanitize_path("/v1/catalog/us/playlists/pl.secret/sub/987654"),
+            "/v1/catalog/us/playlists/{id}/sub/{id}"
         );
     }
 }
