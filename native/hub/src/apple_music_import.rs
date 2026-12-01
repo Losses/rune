@@ -3,7 +3,7 @@
 //! Rune once and what Rune changes afterwards stays in Rune: nothing Rune does writes to the
 //! user's Apple account.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use apple_music::models::LibraryPlaylist;
 
 use crate::apple_music_account;
@@ -12,6 +12,24 @@ use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
 
 /// How many songs of the library have their ratings read in one step.
 const RATING_BATCH: usize = 400;
+
+/// Formats a secret-free warning for a single playlist import failure.
+/// Never includes the playlist's name or ID.
+fn playlist_import_failure_warning(
+    index: usize,
+    total: usize,
+    playlist: &LibraryPlaylist,
+    error: &anyhow::Error,
+) -> String {
+    let attributes = playlist.attributes.as_ref();
+    let can_edit = attributes.and_then(|attributes| attributes.can_edit);
+    let has_catalog = attributes.and_then(|attributes| attributes.has_catalog);
+    format!(
+        "Could not import an Apple Music playlist (playlist {index}/{total}, \
+         can_edit={can_edit:?}, has_catalog={has_catalog:?}), trying again at the next \
+         sign-in: {error:#}"
+    )
+}
 
 /// Imports what comes in from Apple once: first the Rune playlists, mixes and likes that a
 /// removed library of the same account left are taken over, with the notes that they were
@@ -83,25 +101,32 @@ async fn import_playlists(
         None => binding
             .read_library_playlists()
             .await
-            .map_err(|error| binding.request_error(error, "Apple Music playlist"))?,
+            .context("reading library playlist list")?,
     };
     // One the user removed before the import was finished stays removed.
-    let imported = binding.rune_playlists.imported_sources().await?;
+    let imported = binding
+        .rune_playlists
+        .imported_sources()
+        .await
+        .context("reading imported playlist sources")?;
+    let total = playlists.len();
     let mut complete = true;
-    for playlist in playlists
-        .iter()
-        .filter(|playlist| !imported.contains(&playlist.id))
-    {
+    for (idx, playlist) in playlists.iter().enumerate() {
+        if imported.contains(&playlist.id) {
+            continue;
+        }
         if binding.token_changes() != changes {
             log::info!("Stopped importing the Apple Music playlists: the sign-in changed");
             return Ok((false, playlists));
         }
+        let index = idx + 1;
         match import_playlist(binding, playlist, changes).await {
             Ok(true) => binding.content_changed(),
             Ok(false) => {}
             Err(error) => {
                 log::warn!(
-                    "Could not import an Apple Music playlist, trying again at the next sign-in: {error:#}"
+                    "{}",
+                    playlist_import_failure_warning(index, total, playlist, &error)
                 );
                 complete = false;
             }
@@ -121,7 +146,7 @@ async fn import_playlist(
     let songs = binding
         .read_library_playlist_songs(&playlist.id)
         .await
-        .map_err(|error| binding.request_error(error, "Apple Music playlist"))?;
+        .context("reading playlist tracks")?;
     if binding.token_changes() != changes {
         return Ok(false);
     }
@@ -142,6 +167,7 @@ async fn import_playlist(
         .rune_playlists
         .import(name, APPLE_MUSIC_PLAYLIST_GROUP, &playlist.id, tracks)
         .await
+        .context("saving imported playlist")
 }
 
 /// Imports the songs the user likes on Apple into Rune's likes. Apple has no list of liked songs,
@@ -154,7 +180,10 @@ async fn import_playlist(
 /// it is not when the sign-in `changes` counts changed meanwhile, which stops it. A step that
 /// fails fails it, and the next sign-in reads everything again.
 async fn import_likes(binding: &AppleMusicBinding, changes: u64) -> Result<bool> {
-    let list = binding.current_songs().await?;
+    let list = binding
+        .read_current_songs()
+        .await
+        .context("reading current library songs")?;
     if binding.token_changes() != changes {
         return Ok(false);
     }
@@ -163,12 +192,17 @@ async fn import_likes(binding: &AppleMusicBinding, changes: u64) -> Result<bool>
         .filter(|(_, song)| is_library_song(song))
         .map(|(track, _)| track.to_owned())
         .collect();
+    let library_song_count = tracks.len();
+    let total_batches = tracks.len().div_ceil(RATING_BATCH);
     let mut liked = Vec::new();
-    for batch in tracks.chunks(RATING_BATCH) {
-        let rated = binding
-            .liked_library_songs(batch)
-            .await
-            .map_err(|error| binding.request_error(error, "Apple Music rating"))?;
+    for (batch_idx, batch) in tracks.chunks(RATING_BATCH).enumerate() {
+        let batch_index = batch_idx + 1;
+        let rated = binding.liked_library_songs(batch).await.with_context(|| {
+            format!(
+                "reading library song ratings for batch {batch_index}/{total_batches} \
+                 ({library_song_count} library songs)"
+            )
+        })?;
         if binding.token_changes() != changes {
             log::info!("Stopped importing the Apple Music likes: the sign-in changed");
             return Ok(false);
@@ -181,7 +215,260 @@ async fn import_likes(binding: &AppleMusicBinding, changes: u64) -> Result<bool>
         );
     }
     if !liked.is_empty() {
-        binding.rune_likes.import(liked).await?;
+        binding
+            .rune_likes
+            .import(liked)
+            .await
+            .context("saving imported likes")?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use apple_music::models::LibraryPlaylistAttributes;
+    use apple_music::test_fixtures::{FixtureServer, Reply};
+    use apple_music::{AppleMusicClient, RetryPolicy};
+    use serde_json::json;
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::apple_music_binding::Tokens;
+    use crate::service::lrclib::fake::FakeLrclib;
+    use crate::service::registry::SystemClock;
+    use crate::utils::{Broadcaster, RinfRustSignal};
+
+    const SECRET_DEV_TOKEN: &str = "secret-dev-token-999";
+    const SECRET_USER_TOKEN: &str = "secret-user-token-999";
+
+    struct NoopBroadcaster;
+
+    impl Broadcaster for NoopBroadcaster {
+        fn broadcast(&self, _signal: &dyn RinfRustSignal) {}
+    }
+
+    fn fast_retry() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+            max_retry_after: Duration::from_secs(1),
+        }
+    }
+
+    fn signed_in_binding(fixtures: &FixtureServer) -> (TempDir, Arc<AppleMusicBinding>) {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = fixtures.base_url.clone();
+        let binding = AppleMusicBinding::new(
+            Uuid::new_v4(),
+            move |tokens| {
+                AppleMusicClient::builder(tokens)
+                    .base_url(base_url.clone())
+                    .storefront("us")
+                    .retry_policy(fast_retry())
+                    .build()
+            },
+            dir.path(),
+            Arc::new(NoopBroadcaster),
+            Arc::new(SystemClock),
+            Arc::new(FakeLrclib::default()).lrclib(),
+        );
+        binding.sign_in(Tokens::new(SECRET_DEV_TOKEN, SECRET_USER_TOKEN).unwrap());
+        (dir, binding)
+    }
+
+    fn playlist_fixture(
+        id: &str,
+        name: &str,
+        can_edit: Option<bool>,
+        has_catalog: Option<bool>,
+    ) -> LibraryPlaylist {
+        LibraryPlaylist {
+            id: id.to_owned(),
+            kind: "library-playlists".to_owned(),
+            href: None,
+            attributes: Some(LibraryPlaylistAttributes {
+                can_edit,
+                has_catalog,
+                name: Some(name.to_owned()),
+                ..LibraryPlaylistAttributes::default()
+            }),
+            relationships: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn playlist_list_failure_logs_direct_apple_error_and_step() {
+        let fixtures = FixtureServer::start().await;
+        fixtures
+            .on(
+                "GET",
+                "/v1/me/library/playlists",
+                Reply::fixture_status(401, "error_unauthorized.json"),
+            )
+            .on(
+                "GET",
+                "/v1/me/storefront",
+                Reply::fixture("storefront.json"),
+            );
+        let (_dir, binding) = signed_in_binding(&fixtures);
+
+        let err = import_playlists(&binding, binding.token_changes(), None)
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("reading library playlist list"), "{text}");
+        assert!(text.contains("Apple Music refused the request"), "{text}");
+        assert!(!text.contains(SECRET_DEV_TOKEN), "{text}");
+        assert!(!text.contains(SECRET_USER_TOKEN), "{text}");
+    }
+
+    #[tokio::test]
+    async fn playlist_tracks_failure_carries_index_attributes_and_redacts_private_fields() {
+        let fixtures = FixtureServer::start().await;
+        fixtures
+            .on(
+                "GET",
+                "/v1/me/library/playlists/p.secretDiary/tracks",
+                Reply::fixture_status(401, "error_unauthorized.json"),
+            )
+            .on(
+                "GET",
+                "/v1/me/storefront",
+                Reply::fixture("storefront.json"),
+            );
+        let (_dir, binding) = signed_in_binding(&fixtures);
+        let playlist = playlist_fixture(
+            "p.secretDiary",
+            "My Secret Diary Playlist",
+            Some(false),
+            Some(true),
+        );
+
+        let err = import_playlist(&binding, &playlist, binding.token_changes())
+            .await
+            .unwrap_err();
+        let warning = playlist_import_failure_warning(2, 5, &playlist, &err);
+        assert!(warning.contains("playlist 2/5"), "{warning}");
+        assert!(warning.contains("can_edit=Some(false)"), "{warning}");
+        assert!(warning.contains("has_catalog=Some(true)"), "{warning}");
+        assert!(warning.contains("reading playlist tracks"), "{warning}");
+        assert!(
+            warning.contains("Apple Music refused the request"),
+            "{warning}"
+        );
+        for secret in [
+            "My Secret Diary Playlist",
+            "p.secretDiary",
+            SECRET_DEV_TOKEN,
+            SECRET_USER_TOKEN,
+        ] {
+            assert!(!warning.contains(secret), "leaked {secret:?}: {warning}");
+        }
+    }
+
+    #[tokio::test]
+    async fn import_likes_distinguishes_current_songs_failure_from_ratings_batch_failure() {
+        // Case 1: current_songs fails with 401 + storefront 401 -> SignedOut.
+        let songs_fail = FixtureServer::start().await;
+        songs_fail
+            .on(
+                "GET",
+                "/v1/me/library/songs",
+                Reply::fixture_status(401, "error_unauthorized.json"),
+            )
+            .on(
+                "GET",
+                "/v1/me/library/playlists",
+                Reply::json(json!({"data": []})),
+            )
+            .on(
+                "GET",
+                "/v1/me/storefront",
+                Reply::fixture_status(401, "error_unauthorized.json"),
+            );
+        let (_dir1, binding1) = signed_in_binding(&songs_fail);
+
+        let err1 = import_likes(&binding1, binding1.token_changes())
+            .await
+            .unwrap_err();
+        let text1 = format!("{err1:#}");
+        assert!(text1.contains("reading current library songs"), "{text1}");
+        assert!(text1.contains("Apple Music is not signed in"), "{text1}");
+        assert!(!text1.contains("batch"), "{text1}");
+        assert!(!text1.contains(SECRET_DEV_TOKEN), "{text1}");
+        assert!(!text1.contains(SECRET_USER_TOKEN), "{text1}");
+
+        // Case 2: current_songs succeeds with RATING_BATCH + 1 library songs,
+        // batch 1 ratings succeed, batch 2 ratings fail with 401 (Refused).
+        let ratings_fail = FixtureServer::start().await;
+        let songs: Vec<_> = (0..(RATING_BATCH + 1))
+            .map(|n| {
+                let id = format!("i.secretSong{n:04}");
+                json!({
+                    "id": id,
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": format!("Secret Song {n}"),
+                        "albumName": "Album",
+                        "artistName": "Artist",
+                        "durationInMillis": 120000,
+                        "playParams": {"id": id, "kind": "song", "isLibrary": true}
+                    }
+                })
+            })
+            .collect();
+        ratings_fail
+            .on(
+                "GET",
+                "/v1/me/library/songs",
+                Reply::json(json!({"data": songs})),
+            )
+            .on(
+                "GET",
+                "/v1/me/library/playlists",
+                Reply::json(json!({"data": []})),
+            );
+        for _ in 0..RATING_BATCH.div_ceil(apple_music::ID_BATCH) {
+            ratings_fail.on(
+                "GET",
+                "/v1/me/ratings/library-songs",
+                Reply::json(json!({"data": []})),
+            );
+        }
+        ratings_fail
+            .on(
+                "GET",
+                "/v1/me/ratings/library-songs",
+                Reply::fixture_status(401, "error_unauthorized.json"),
+            )
+            .on(
+                "GET",
+                "/v1/me/storefront",
+                Reply::fixture("storefront.json"),
+            );
+        let (_dir2, binding2) = signed_in_binding(&ratings_fail);
+
+        let err2 = import_likes(&binding2, binding2.token_changes())
+            .await
+            .unwrap_err();
+        let text2 = format!("{err2:#}");
+        assert!(
+            text2.contains("reading library song ratings for batch 2/2 (401 library songs)"),
+            "{text2}"
+        );
+        assert!(text2.contains("Apple Music refused the request"), "{text2}");
+        for secret in [
+            "i.secretSong",
+            "Secret Song",
+            SECRET_DEV_TOKEN,
+            SECRET_USER_TOKEN,
+        ] {
+            assert!(!text2.contains(secret), "leaked {secret:?}: {text2}");
+        }
+    }
 }

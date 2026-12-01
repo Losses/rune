@@ -12,7 +12,9 @@ use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 use tokio::time;
 
-use crate::error::{ApiError, Error, Result, is_client_not_registered, parse_errors};
+use crate::error::{
+    ApiError, Error, Result, is_client_not_registered, parse_errors, sanitize_error_codes,
+};
 use crate::tokens::TokenSource;
 
 /// The production API host.
@@ -312,8 +314,8 @@ impl AppleMusicClient {
             .await;
         let total = started.elapsed();
         if total > SLOW_REQUEST {
-            // Only the path is logged: the query may carry ids or tokens.
-            let path = target.split('?').next().unwrap_or_default();
+            // Only the sanitized path is logged: queries and ids may be private.
+            let path = sanitize_path(target);
             log::warn!(
                 "Slow Apple Music request: {method} {path} took {total:.1?} over {} attempt(s), \
                  {:.1?} of it waiting to retry",
@@ -342,6 +344,7 @@ impl AppleMusicClient {
         let mut failures = 0u32;
         let mut refresh = Refresh::default();
         let mut rejection = StatusCode::UNAUTHORIZED;
+        let mut rejection_codes: Vec<String> = Vec::new();
         // The tokens of the last request sent, to tell a refresh that brought new ones.
         let mut sent_developer: Option<String> = None;
         let mut sent_user: Option<String> = None;
@@ -368,7 +371,16 @@ impl AppleMusicClient {
             refresh.user = false;
             if unchanged {
                 if refresh.same_token_retried {
-                    refresh.escalate(rejection, auth)?;
+                    if let Err(err) = refresh.escalate(rejection, auth) {
+                        log_request_failure(
+                            &method,
+                            target,
+                            rejection,
+                            attempts.sent,
+                            &rejection_codes,
+                        );
+                        return Err(err);
+                    }
                     continue;
                 }
                 refresh.same_token_retried = true;
@@ -432,7 +444,17 @@ impl AppleMusicClient {
             match status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     rejection = status;
-                    refresh.escalate(status, auth)?;
+                    rejection_codes = sanitize_error_codes(&parse_errors(&bytes));
+                    if let Err(err) = refresh.escalate(status, auth) {
+                        log_request_failure(
+                            &method,
+                            target,
+                            status,
+                            attempts.sent,
+                            &rejection_codes,
+                        );
+                        return Err(err);
+                    }
                 }
                 StatusCode::NOT_FOUND => {
                     let errors = parse_errors(&bytes);
@@ -472,9 +494,12 @@ impl AppleMusicClient {
                     time::sleep(delay).await;
                 }
                 s => {
+                    let errors = parse_errors(&bytes);
+                    let codes = sanitize_error_codes(&errors);
+                    log_request_failure(&method, target, s, attempts.sent, &codes);
                     return Err(Error::Api {
                         status: s.as_u16(),
-                        errors: parse_errors(&bytes),
+                        errors,
                     });
                 }
             }
@@ -491,6 +516,66 @@ impl AppleMusicClient {
     ) -> Result<T> {
         let bytes = self.execute(method, target, body, auth).await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+/// Strips query strings and fragments and redacts dynamic resource IDs from an
+/// Apple Music API target path so it is safe to log.
+pub(crate) fn sanitize_path(target: &str) -> String {
+    let path = target.split(['?', '#']).next().unwrap_or_default();
+    let mut redact_next = false;
+    let segments: Vec<&str> = path
+        .split('/')
+        .map(|segment| {
+            if segment.is_empty() {
+                segment
+            } else if redact_next {
+                redact_next = false;
+                "{id}"
+            } else {
+                redact_next = matches!(
+                    segment,
+                    "playlists"
+                        | "songs"
+                        | "albums"
+                        | "artists"
+                        | "library-songs"
+                        | "library-albums"
+                        | "library-artists"
+                        | "library-playlists"
+                        | "recommendations"
+                        | "playlist-folders"
+                        | "music-videos"
+                        | "stations"
+                );
+                segment
+            }
+        })
+        .collect();
+    segments.join("/")
+}
+
+/// Logs a concise, secret-free warning when a request fails with an auth or API error.
+fn log_request_failure(
+    method: &Method,
+    target: &str,
+    status: StatusCode,
+    attempts: u32,
+    codes: &[String],
+) {
+    let path = sanitize_path(target);
+    let status_code = status.as_u16();
+    if codes.is_empty() {
+        log::warn!(
+            "Apple Music request failed: {method} {path} returned HTTP {status_code} \
+             after {attempts} attempt(s)"
+        );
+    } else {
+        log::warn!(
+            "Apple Music request failed: {method} {path} returned HTTP {status_code} \
+             after {attempts} attempt(s) (codes: {})",
+            codes.join(", ")
+        );
     }
 }
 
@@ -521,5 +606,62 @@ mod tests {
     fn token_headers_are_marked_sensitive() {
         assert!(secret_header("Bearer token").unwrap().is_sensitive());
         assert!(matches!(secret_header("bad\nvalue"), Err(Error::Token(_))));
+    }
+
+    #[test]
+    fn sanitize_path_strips_query_and_redacts_resource_ids() {
+        assert_eq!(
+            sanitize_path("/v1/me/library/playlists/p.secret123/tracks?limit=100&offset=200"),
+            "/v1/me/library/playlists/{id}/tracks"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/playlists/p.secret123"),
+            "/v1/me/library/playlists/{id}"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/playlists?limit=100"),
+            "/v1/me/library/playlists"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/songs/i.private1?include=catalog"),
+            "/v1/me/library/songs/{id}"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/songs?ids=i.private1,i.private2"),
+            "/v1/me/library/songs"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/albums/l.private/tracks"),
+            "/v1/me/library/albums/{id}/tracks"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/artists/r.private/albums"),
+            "/v1/me/library/artists/{id}/albums"
+        );
+        assert_eq!(
+            sanitize_path("/v1/catalog/us/playlists/pl.pm-secret/tracks?limit=100#frag"),
+            "/v1/catalog/us/playlists/{id}/tracks"
+        );
+        assert_eq!(
+            sanitize_path("/v1/catalog/us/artists/8002/view/top-songs?offset=10"),
+            "/v1/catalog/us/artists/{id}/view/top-songs"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/ratings/library-songs?ids=i.1,i.2"),
+            "/v1/me/ratings/library-songs"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/ratings/library-songs/i.1"),
+            "/v1/me/ratings/library-songs/{id}"
+        );
+        assert_eq!(
+            sanitize_path("/v1/me/library/search?term=secret+query&types=library-songs"),
+            "/v1/me/library/search"
+        );
+        assert_eq!(sanitize_path("/v1/me/storefront"), "/v1/me/storefront");
+        assert_eq!(
+            sanitize_path("/v1/me/library/playlists/"),
+            "/v1/me/library/playlists/"
+        );
     }
 }

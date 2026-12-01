@@ -677,15 +677,14 @@ impl fmt::Display for AppleError {
     }
 }
 
+impl std::error::Error for AppleError {}
+
 /// What Apple said about a failed request, without anything that could hold a token or the text
 /// of an answer.
 fn apple_detail(error: &AppleApiError) -> String {
     match error {
         AppleApiError::Api { status, errors } | AppleApiError::Server { status, errors } => {
-            let codes: Vec<&str> = errors
-                .iter()
-                .filter_map(|error| error.code.as_deref())
-                .collect();
+            let codes = apple_music::sanitize_error_codes(errors);
             if codes.is_empty() {
                 format!("status {status}")
             } else {
@@ -714,6 +713,51 @@ fn rejects_tokens(error: &AppleApiError) -> bool {
             | AppleApiError::Token(_)
     )
 }
+
+/// Concise, secret-free description of why a token-rejection probe failed.
+fn token_rejection_detail(error: &AppleApiError) -> &'static str {
+    match error {
+        AppleApiError::Unauthorized => "HTTP 401",
+        AppleApiError::Forbidden => "HTTP 403",
+        AppleApiError::MissingUserToken => "missing user token",
+        AppleApiError::Token(_) => "token source error",
+        _ => "token rejected",
+    }
+}
+
+/// Decides whether a 401 or 403 means the sign-in expired based on the `/v1/me/storefront`
+/// probe result, returning both the [`AppleError`] and a secret-free warning message.
+fn classify_auth_probe(status: u16, probe_error: Option<&AppleApiError>) -> (AppleError, String) {
+    match probe_error {
+        None => (
+            AppleError::Refused,
+            format!(
+                "Apple Music returned HTTP {status}, but /v1/me/storefront probe succeeded; \
+                 treating request as Refused (tokens still work)"
+            ),
+        ),
+        Some(again) if rejects_tokens(again) => (
+            AppleError::SignedOut,
+            format!(
+                "Apple Music returned HTTP {status} and /v1/me/storefront probe failed ({}); \
+                 treating as SignedOut",
+                token_rejection_detail(again),
+            ),
+        ),
+        Some(again) => (
+            AppleError::Refused,
+            format!(
+                "Apple Music returned HTTP {status} and /v1/me/storefront probe failed ({}); \
+                 treating request as Refused",
+                apple_detail(again),
+            ),
+        ),
+    }
+}
+
+/// Diagnostic reason logged when Apple refused one request even though tokens still work.
+const REFUSED_REQUEST_REASON: &str =
+    "Apple refused this request (storefront probe did not reject the tokens)";
 
 /// An error of Apple's client as the binding tells it, without deciding what a 401 or 403
 /// means: [`AppleMusicBinding::judged`] does that by reading with the same tokens.
@@ -1468,7 +1512,7 @@ impl AppleMusicBinding {
             }
             .into(),
             AppleError::NotFound => ExpectedError::NotFound { what }.into(),
-            AppleError::Refused => unavailable("Apple refused the tokens"),
+            AppleError::Refused => unavailable(REFUSED_REQUEST_REASON),
             AppleError::Unavailable(detail) => unavailable(&detail),
             AppleError::Rejected(detail) => {
                 log::warn!("Apple Music rejected a request: {detail}");
@@ -1485,14 +1529,15 @@ impl AppleMusicBinding {
     /// sign-in only when a plain read with the same tokens fails too; otherwise Apple refused
     /// just this request.
     async fn judged(&self, error: AppleApiError) -> AppleError {
-        if matches!(
-            error,
-            AppleApiError::Unauthorized | AppleApiError::Forbidden
-        ) && matches!(self.client.user_storefront().await, Err(ref again) if rejects_tokens(again))
-        {
-            return AppleError::SignedOut;
-        }
-        classified(&error)
+        let status = match error {
+            AppleApiError::Unauthorized => 401,
+            AppleApiError::Forbidden => 403,
+            _ => return classified(&error),
+        };
+        let probe = self.client.user_storefront().await;
+        let (outcome, warning) = classify_auth_probe(status, probe.as_ref().err());
+        log::warn!("{warning}");
+        outcome
     }
 
     /// Runs a call that needs Apple: the sign-in is checked before anything is asked.
@@ -1523,17 +1568,20 @@ impl AppleMusicBinding {
     }
 
     /// The library's songs as Apple lists them now, joining a read under way or starting one,
-    /// with the songs Rune holds in the library.
-    pub(crate) async fn current_songs(&self) -> Result<Arc<AppleSongs>> {
+    /// with the songs Rune holds in the library, keeping Apple's error for background callers.
+    pub(crate) async fn read_current_songs(&self) -> Result<Arc<AppleSongs>, AppleError> {
         self.note_asked(SONGS.name);
         let generation = self.generation();
-        let own = self
-            .lists
-            .songs
-            .current(self.clock.now())
-            .await
-            .map_err(|error| self.request_error(error, "Apple Music song"))?;
+        let own = self.lists.songs.current(self.clock.now()).await?;
         Ok(self.with_held_songs(own, generation).await)
+    }
+
+    /// The library's songs as Apple lists them now, joining a read under way or starting one,
+    /// with the songs Rune holds in the library.
+    pub(crate) async fn current_songs(&self) -> Result<Arc<AppleSongs>> {
+        self.read_current_songs()
+            .await
+            .map_err(|error| self.request_error(error, "Apple Music song"))
     }
 
     /// `own`, the library's songs as Apple lists them, with the songs Rune holds in the library
