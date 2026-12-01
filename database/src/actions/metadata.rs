@@ -45,11 +45,21 @@ use ::metadata::{
 use super::resolved_metadata;
 use super::utils::DatabaseExecutor;
 use blake3::Hasher;
+use futures::stream::{self, StreamExt};
 use sea_orm::Condition;
 use sea_orm::DbErr;
 use sea_orm::RuntimeErr;
 use std::collections;
 use tokio::task;
+
+fn scan_worker_concurrency(fsio: &FsIo) -> usize {
+    if cfg!(target_os = "android") || fsio.storage() != StorageLocation::Local {
+        return 2;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+}
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -251,13 +261,17 @@ async fn sync_file_descriptions_inner(
 ) -> Result<ScanOutcome> {
     let force = pass.force;
     let scan = pass.options;
+    let concurrency = scan_worker_concurrency(fsio);
     // Read file contents before taking the write lock. Savepoints isolate bad files.
-    const WRITE_BATCH_SIZE: usize = 16;
+    const WRITE_BATCH_SIZE: usize = 64;
     let mut outcome = ScanOutcome::default();
     let mut rejected = HashSet::new();
     for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
-        let mut ready = Vec::new();
-        for description in batch.iter_mut().flatten() {
+        let mut to_prepare = Vec::new();
+        for (idx, slot) in batch.iter_mut().enumerate() {
+            let Some(description) = slot.as_mut() else {
+                continue;
+            };
             // Managed copies are verified by file actions and attached after download.
             // Unreferenced old versions must never become newly authored files.
             if Path::new(&description.directory).starts_with(MANAGED_AUDIO_DIRECTORY) {
@@ -287,7 +301,7 @@ async fn sync_file_descriptions_inner(
                 rejected.insert((description.directory.clone(), description.file_name.clone()));
                 continue;
             }
-            let mut existing = media_files::Entity::find()
+            let existing = media_files::Entity::find()
                 .filter(media_files::Column::Directory.eq(&description.directory))
                 .filter(media_files::Column::FileName.eq(&description.file_name))
                 .one(main_db)
@@ -312,45 +326,64 @@ async fn sync_file_descriptions_inner(
                 continue;
             }
 
-            let fs = fsio.clone();
-            let mut prepared = description.clone();
-            let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
-            let prepared = task::spawn_blocking(move || -> Result<_> {
-                let mut hasher = Hasher::new();
-                let size = prepared.compute_crc_streaming(&fs, |chunk| {
-                    hasher.update(chunk);
-                })?;
-                let size = i64::try_from(size).context("File size exceeds supported range")?;
-                let digest = hasher.finalize().to_hex().to_string();
-                let metadata = if !force && resolved && old_hash.as_ref() == Some(&digest) {
-                    None
-                } else {
-                    let root = prepared
-                        .lib_path
-                        .as_deref()
-                        .unwrap_or_else(|| Path::new(""));
-                    let resolved = read_local(&fs, &prepared.raw_node, root)?;
-                    let metadata =
-                        metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
-                    prepared.set_codec_information(
-                        resolved
-                            .audio
-                            .sample_rate
-                            .context("Audio stream has no sample rate")?,
-                        resolved.audio.base.duration_ms.unwrap_or_default() as f64 / 1000.0,
-                    );
-                    Some((
-                        FileMetadata {
-                            path: prepared.raw_node.path.clone(),
-                            metadata,
-                        },
-                        resolved,
-                    ))
-                };
-                Ok((prepared, metadata, digest, size))
+            to_prepare.push((idx, description.clone(), existing, resolved));
+        }
+
+        let prepared_items = stream::iter(to_prepare)
+            .map(|(idx, mut prepared, existing, resolved)| {
+                let fs = fsio.clone();
+                let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
+                async move {
+                    let result = task::spawn_blocking(move || -> Result<_> {
+                        let mut hasher = Hasher::new();
+                        let size = prepared.compute_crc_streaming(&fs, |chunk| {
+                            hasher.update(chunk);
+                        })?;
+                        let size =
+                            i64::try_from(size).context("File size exceeds supported range")?;
+                        let digest = hasher.finalize().to_hex().to_string();
+                        let metadata = if !force && resolved && old_hash.as_ref() == Some(&digest) {
+                            None
+                        } else {
+                            let root = prepared
+                                .lib_path
+                                .as_deref()
+                                .unwrap_or_else(|| Path::new(""));
+                            let resolved = read_local(&fs, &prepared.raw_node, root)?;
+                            let metadata =
+                                metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
+                            prepared.set_codec_information(
+                                resolved
+                                    .audio
+                                    .sample_rate
+                                    .context("Audio stream has no sample rate")?,
+                                resolved.audio.base.duration_ms.unwrap_or_default() as f64 / 1000.0,
+                            );
+                            Some((
+                                FileMetadata {
+                                    path: prepared.raw_node.path.clone(),
+                                    metadata,
+                                },
+                                resolved,
+                            ))
+                        };
+                        Ok((prepared, metadata, digest, size))
+                    })
+                    .await
+                    .context("Metadata worker failed");
+                    (idx, existing, result)
+                }
             })
-            .await
-            .context("Metadata worker failed")?;
+            .buffered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut ready_indices = Vec::new();
+        for (idx, mut existing, joined) in prepared_items {
+            let description = batch[idx]
+                .as_mut()
+                .expect("prepared index points to Some description");
+            let prepared = joined?;
             let (prepared, mut metadata, digest, size) = match prepared {
                 Ok(value) => value,
                 Err(e) if is_document_scan_interrupted(&e) => return Err(e),
@@ -394,14 +427,17 @@ async fn sync_file_descriptions_inner(
             }
             *description = prepared;
 
-            ready.push((description, existing, metadata, digest, size, moved_from));
+            ready_indices.push((idx, existing, metadata, digest, size, moved_from));
         }
-        if ready.is_empty() {
+        if ready_indices.is_empty() {
             continue;
         }
         let batch_txn = main_db.begin().await?;
         store.lock(&batch_txn).await?;
-        for (description, existing, metadata, digest, size, moved_from) in ready {
+        for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
+            let description = batch[idx]
+                .as_mut()
+                .expect("ready index points to Some description");
             if sync_download_jobs::Entity::find()
                 .filter(Column::Directory.eq(&description.directory))
                 .filter(Column::FileName.eq(&description.file_name))
@@ -1366,8 +1402,9 @@ where
     let mut skipped_files = 0;
     let mut scanned_directories = HashSet::new();
 
-    // Read audio files in larger batches for better performance
-    const BATCH_SIZE: usize = 48;
+    // Read audio files in bounded batches aligned with WRITE_BATCH_SIZE.
+    const BATCH_SIZE: usize = 64;
+    let concurrency = scan_worker_concurrency(fsio);
 
     while !scanner.has_ended() {
         // Check if the cancellation token has been triggered
@@ -1386,15 +1423,26 @@ where
             continue;
         }
 
-        let mut descriptions: Vec<Option<FileDescription>> = Vec::with_capacity(files.len());
-        for node in &files {
-            let file = node.clone();
-            let fsio_for_describe = fsio.clone();
-            let root_for_describe = lib_path.to_path_buf();
-            let description = task::spawn_blocking(move || {
-                describe_file(&fsio_for_describe, &file, &Some(root_for_describe))
+        let described = stream::iter(files)
+            .map(|file| {
+                let fsio_for_describe = fsio.clone();
+                let root_for_describe = lib_path.to_path_buf();
+                let path_for_error = file.path.clone();
+                async move {
+                    let result = task::spawn_blocking(move || {
+                        describe_file(&fsio_for_describe, &file, &Some(root_for_describe))
+                    })
+                    .await;
+                    (path_for_error, result)
+                }
             })
-            .await?;
+            .buffered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut descriptions: Vec<Option<FileDescription>> = Vec::with_capacity(described.len());
+        for (node_path, joined) in described {
+            let description = joined?;
             match description {
                 Ok(value) => {
                     scanned_directories.insert(value.directory.clone());
@@ -1402,7 +1450,7 @@ where
                 }
                 Err(error) if is_document_scan_interrupted(&error) => return Err(error),
                 Err(error) => {
-                    pass.note_read_failure(&node.path, &error);
+                    pass.note_read_failure(&node_path, &error);
                     error!("Failed to describe audio file: {error:#}");
                     descriptions.push(None);
                 }
