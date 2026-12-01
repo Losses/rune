@@ -741,10 +741,11 @@ void main() {
       retainedTexts: const [
         'Filesystem self-test',
         'All filesystem layers passed.',
-        'Dart file I/O · 12 ms',
+        'Dart file I/O',
+        '12 ms',
       ],
       afterRestore: (tester) async {
-        await tester.tap(find.text('Dart file I/O · 12 ms'));
+        await tester.tap(find.text('Dart file I/O'));
         await tester.pumpAndSettle();
         expect(find.text('Wrote and read a 1 MiB file.'), findsOneWidget);
         await tester.tap(find.widgetWithText(Button, 'Close'));

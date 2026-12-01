@@ -8,6 +8,7 @@ import '../../../../utils/api/run_fs_self_test.dart';
 import '../../../../utils/get_dir_path.dart';
 import '../../../../utils/router/navigation.dart';
 
+import '../../../../widgets/settings/settings_block_title.dart';
 import '../settings_card.dart';
 
 class FsSelfTestSettings extends StatelessWidget {
@@ -202,13 +203,12 @@ class _FsSelfTestDialogState extends State<FsSelfTestDialog> {
                   padding: const EdgeInsets.symmetric(vertical: 2),
                   child: Expander(
                     leading: _buildStatusIcon(layer),
-                    header: Text(
-                      '${layer.layer} · ${layer.elapsedMs} ms',
-                      style: TextStyle(
-                        color: layer.outcome == FsSelfTestLayerOutcome.skipped
-                            ? Colors.grey
-                            : null,
-                      ),
+                    // The layer and its time as a title and a subtitle, as
+                    // the settings' expanders show theirs; the icon tells a
+                    // skipped layer.
+                    header: SettingsBlockTitle(
+                      title: layer.layer,
+                      subtitle: '${layer.elapsedMs} ms',
                     ),
                     content: SelectableText(
                       layer.detail.isEmpty ? '(no detail)' : layer.detail,
