@@ -131,6 +131,33 @@ pub struct GetSslCertificateFingerprintResponse {
 }
 
 #[derive(Serialize, Deserialize, DartSignal)]
+pub struct GetDeviceAliasRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct GetDeviceAliasResponse {
+    pub alias: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetDeviceAliasRequest {
+    pub alias: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct SetDeviceAliasResponse {
+    pub alias: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, DartSignal)]
 pub struct RemoveTrustedClientRequest {
     pub fingerprint: String,
     #[serde(default)]

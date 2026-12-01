@@ -2,6 +2,8 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/l10n.dart';
+import '../../../utils/api/request_failure.dart';
+import '../../../utils/dialogs/information/error.dart';
 import '../../../widgets/no_shortcuts.dart';
 import '../../../widgets/fingerprint/fingerprint_figure.dart';
 import '../../../providers/broadcast.dart';
@@ -22,6 +24,7 @@ class EditDeviceInformationSettingDialog extends StatefulWidget {
 class EditDeviceInformationSettingDialogState
     extends State<EditDeviceInformationSettingDialog> {
   final TextEditingController deviceNameController = TextEditingController();
+  bool _saving = false;
 
   @override
   void initState() {
@@ -37,9 +40,29 @@ class EditDeviceInformationSettingDialogState
     super.dispose();
   }
 
-  void _updateDeviceName() {
+  Future<void> _updateDeviceName() async {
+    final nextName = deviceNameController.value.text.trim();
+    if (nextName.isEmpty || _saving) return;
+
     final broadcast = Provider.of<BroadcastProvider>(context, listen: false);
-    broadcast.updateDeviceAlias(deviceNameController.value.text);
+    setState(() => _saving = true);
+    try {
+      await broadcast.updateDeviceAlias(nextName);
+      if (mounted) {
+        widget.$close(null);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      await showErrorDialog(
+        context: context,
+        title: S.of(context).unknownError,
+        errorMessage: requestErrorText(S.of(context), error),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
   }
 
   @override
@@ -65,6 +88,7 @@ class EditDeviceInformationSettingDialogState
               label: s.deviceName,
               child: TextBox(
                 controller: deviceNameController,
+                enabled: !_saving,
                 onChanged: (_) => setState(() {}),
               ),
             ),
@@ -77,13 +101,13 @@ class EditDeviceInformationSettingDialogState
         ),
         actions: [
           FilledButton(
-            onPressed: deviceNameController.text.trim().isEmpty
+            onPressed: _saving || deviceNameController.text.trim().isEmpty
                 ? null
                 : _updateDeviceName,
             child: Text(s.edit),
           ),
           Button(
-            onPressed: () => widget.$close(null),
+            onPressed: _saving ? null : () => widget.$close(null),
             child: Text(s.cancel),
           ),
         ],

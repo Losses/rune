@@ -551,10 +551,8 @@ void main() {
         ],
         afterRestore: (tester) async {
           await tester.tap(find.widgetWithText(FilledButton, 'Edit'));
-          await tester.pump();
-          expect(broadcast.deviceAlias, 'typed text');
-          await tester.tap(find.widgetWithText(Button, 'Cancel'));
           await tester.pumpAndSettle();
+          expect(broadcast.deviceAlias, 'typed text');
           expect(find.text('Edit device information'), findsNothing);
         },
       );

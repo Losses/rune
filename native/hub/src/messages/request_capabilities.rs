@@ -153,6 +153,8 @@ pub struct RequestCapabilities {
     pub list_clients_request: RequestCapability,
     pub list_paired_servers_request: RequestCapability,
     pub get_ssl_certificate_fingerprint_request: RequestCapability,
+    pub get_device_alias_request: RequestCapability,
+    pub set_device_alias_request: RequestCapability,
     pub get_open_library_request: RequestCapability,
     pub add_trusted_server_request: RequestCapability,
     pub remove_trusted_client_request: RequestCapability,

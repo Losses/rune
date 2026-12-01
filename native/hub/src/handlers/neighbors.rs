@@ -337,6 +337,61 @@ impl Signal for GetSslCertificateFingerprintRequest {
     }
 }
 
+impl ParamsExtractor for GetDeviceAliasRequest {
+    type Params = Arc<String>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        Arc::clone(&all_params.config_path)
+    }
+}
+
+impl Signal for GetDeviceAliasRequest {
+    type Params = Arc<String>;
+    type Response = GetDeviceAliasResponse;
+
+    async fn handle(
+        &self,
+        config_path: Self::Params,
+        _session: Option<Session>,
+        _: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let alias = get_or_generate_alias(Path::new(&**config_path)).await?;
+        Ok(Some(GetDeviceAliasResponse {
+            call_id: None,
+            alias,
+        }))
+    }
+}
+
+impl ParamsExtractor for SetDeviceAliasRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.node.clone()
+    }
+}
+
+impl Signal for SetDeviceAliasRequest {
+    type Params = Arc<NodeContext>;
+    type Response = SetDeviceAliasResponse;
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        if request.alias.trim().is_empty() {
+            return Err(ExpectedRequestError::invalid_input("Device alias cannot be empty").into());
+        }
+        let alias = node.manager()?.update_device_alias(&request.alias).await?;
+        Ok(Some(SetDeviceAliasResponse {
+            call_id: None,
+            alias,
+        }))
+    }
+}
+
 impl ParamsExtractor for RemoveTrustedClientRequest {
     type Params = Arc<NodeContext>;
 

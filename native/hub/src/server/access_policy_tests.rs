@@ -2814,6 +2814,8 @@ mod access_policy_tests {
             "ListClientsRequest" => RequestAccess::NodeLocal,
             "ListPairedServersRequest" => RequestAccess::NodeLocal,
             "GetSslCertificateFingerprintRequest" => RequestAccess::NodeLocal,
+            "GetDeviceAliasRequest" => RequestAccess::NodeLocal,
+            "SetDeviceAliasRequest" => RequestAccess::NodeLocal,
             "AddTrustedServerRequest" => RequestAccess::NodeLocal,
             "RemoveTrustedClientRequest" => RequestAccess::NodeLocal,
             "UpdateClientStatusRequest" => RequestAccess::NodeLocal,

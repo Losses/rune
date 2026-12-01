@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../utils/settings_manager.dart';
 import '../utils/rune_log.dart';
+import '../utils/api/device_alias.dart';
 import '../utils/api/get_ssl_certificate_fingerprint.dart';
 import '../utils/api/request_failure.dart';
 import '../bindings/bindings.dart';
@@ -60,6 +61,18 @@ class BroadcastProvider extends ChangeNotifier {
 
   Future<void> _initializeDeviceAlias() async {
     try {
+      final hubAlias = (await getDeviceAlias()).trim();
+      if (hubAlias.isNotEmpty) {
+        _deviceAlias = hubAlias;
+        await _settingsManager.setValue(kDeviceAliasKey, hubAlias);
+        notifyListeners();
+        return;
+      }
+    } catch (error) {
+      warn$('Could not load device name from hub: $error');
+    }
+
+    try {
       _deviceAlias = await _settingsManager.getValue<String>(kDeviceAliasKey);
       if (_deviceAlias == null) {
         _deviceAlias = _generateRandomAlias();
@@ -69,14 +82,17 @@ class BroadcastProvider extends ChangeNotifier {
       _deviceAlias ??= _generateRandomAlias();
       warn$('Could not initialize the stored device name: $error');
     }
+    notifyListeners();
   }
 
   Future<void> updateDeviceAlias(String newAlias) async {
-    if (newAlias.trim().isEmpty) return;
+    final trimmed = newAlias.trim();
+    if (trimmed.isEmpty) return;
 
     await _deviceAliasReady;
-    await _settingsManager.setValue(kDeviceAliasKey, newAlias);
-    _deviceAlias = newAlias;
+    final updated = await setDeviceAlias(trimmed);
+    await _settingsManager.setValue(kDeviceAliasKey, updated);
+    _deviceAlias = updated;
     notifyListeners();
   }
 

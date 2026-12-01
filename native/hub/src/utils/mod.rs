@@ -556,6 +556,30 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_get_device_alias_request(
+        &self,
+        node: &NodeSlot,
+        request: &GetDeviceAliasRequest,
+    ) -> impl Future<Output = Result<Option<GetDeviceAliasResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request
+                .handle(node.config_path.clone(), None, request)
+                .await
+        }
+    }
+
+    fn handle_set_device_alias_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetDeviceAliasRequest,
+    ) -> impl Future<Output = Result<Option<SetDeviceAliasResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
     fn handle_visualizer_support_request(
         &self,
         node: &NodeSlot,

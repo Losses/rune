@@ -158,6 +158,16 @@ mod node_request_loop_tests {
             GetSslCertificateFingerprintResponse
         );
         error_handler!(
+            handle_get_device_alias_request,
+            GetDeviceAliasRequest,
+            GetDeviceAliasResponse
+        );
+        error_handler!(
+            handle_set_device_alias_request,
+            SetDeviceAliasRequest,
+            SetDeviceAliasResponse
+        );
+        error_handler!(
             handle_get_open_library_request,
             GetOpenLibraryRequest,
             GetOpenLibraryResponse
@@ -444,6 +454,8 @@ mod node_request_loop_tests {
         let (connect_tx, connect_rx) = signal_channel();
         let (fetch_certificate_tx, fetch_certificate_rx) = signal_channel();
         let (fingerprint_tx, fingerprint_rx) = signal_channel();
+        let (_get_device_alias_tx, get_device_alias_rx) = signal_channel();
+        let (_set_device_alias_tx, set_device_alias_rx) = signal_channel();
         let (visualizer_support_tx, visualizer_support_rx) = signal_channel();
         let (visualizer_presets_tx, visualizer_presets_rx) = signal_channel();
         let (listening_tx, listening_rx) = signal_channel();
@@ -507,6 +519,8 @@ mod node_request_loop_tests {
                 connect_request_receiver: connect_rx,
                 fetch_server_certificate_request_receiver: fetch_certificate_rx,
                 get_ssl_certificate_fingerprint_request_receiver: fingerprint_rx,
+                get_device_alias_request_receiver: get_device_alias_rx,
+                set_device_alias_request_receiver: set_device_alias_rx,
                 visualizer_support_request_receiver: visualizer_support_rx,
                 list_visualizer_presets_request_receiver: visualizer_presets_rx,
                 start_listening_request_receiver: listening_rx,
