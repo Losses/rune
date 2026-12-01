@@ -206,11 +206,22 @@ fn validate_mix_clause(value: &MixClause) -> Result<(), DbErr> {
         Err(DbErr::Custom("invalid mix clause".into()))
     }
 }
+fn search_index_owner_filter(owner: &[sea_orm::Value]) -> Option<sea_orm::sea_query::Expr> {
+    use crate::actions::search::fts5_owner_match;
+    match owner {
+        [
+            sea_orm::Value::String(Some(key)),
+            sea_orm::Value::String(Some(entry_type)),
+        ] => fts5_owner_match(key, entry_type),
+        _ => None,
+    }
+}
 sync_orm::derived_effect_mapping! { pub struct SearchDocument, SearchMap for search_index::Entity {
     max_items: 2,
     owners: [search_index::Column::Key, search_index::Column::EntryType], constants: {},
     fields: { text: Option<String> => search_index::Column::Doc },
     defaults: { search_index::Column::Id => "" },
+    extra_filter: search_index_owner_filter,
 } }
 fn search_documents(name: Option<&str>) -> Result<Vec<SearchDocument>, DbErr> {
     Ok(name

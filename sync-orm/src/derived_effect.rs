@@ -18,6 +18,11 @@ pub trait EffectMapping<E: EntityTrait> {
     fn defaults() -> Vec<(E::Column, Value)>;
     fn validate(item: &Self::Item) -> Result<(), DbErr>;
     fn values(item: &Self::Item) -> Vec<Value>;
+    /// Optional additional filter predicate (e.g. an FTS5 `MATCH` constraint)
+    /// applied alongside the owner equality filters on both reads and deletes.
+    fn extra_filter(_owner: &[Value]) -> Option<Expr> {
+        None
+    }
 }
 pub struct EffectPlan<E: EntityTrait> {
     predicate: Condition,
@@ -101,6 +106,9 @@ impl<E: EntityTrait, M: EffectMapping<E>> DerivedEffect<E, M> {
             owner_model.try_set(column, value.clone())?;
             predicate = predicate.add(column.eq(value));
         }
+        if let Some(extra) = M::extra_filter(owner) {
+            predicate = predicate.add(extra);
+        }
         let existing = E::find()
             .select_only()
             .expr(Expr::val(1))
@@ -164,6 +172,7 @@ macro_rules! derived_effect_mapping {
             fields: { $($field:ident : $ty:ty => $column:expr),* $(,)? },
             defaults: { $($default:expr => $default_value:expr),* $(,)? },
             $(validate: $validate:expr,)?
+            $(extra_filter: $extra_filter:expr,)?
         }
     ) => {
         #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +191,11 @@ macro_rules! derived_effect_mapping {
                 Ok(())
             }
             fn values(item: &Self::Item) -> Vec<sea_orm::Value> { vec![$(<$ty as $crate::row_policy::FieldCodec>::to_column(&item.$field)),*] }
+            $(
+                fn extra_filter(owner: &[sea_orm::Value]) -> Option<sea_orm::sea_query::Expr> {
+                    ($extra_filter)(owner)
+                }
+            )?
         }
     };
 }
