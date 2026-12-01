@@ -406,6 +406,17 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_get_online_lyrics_request(
+        &self,
+        node: &NodeSlot,
+        request: &GetOnlineLyricsRequest,
+    ) -> impl Future<Output = Result<Option<GetOnlineLyricsResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
     fn handle_set_online_lyrics_request(
         &self,
         node: &NodeSlot,

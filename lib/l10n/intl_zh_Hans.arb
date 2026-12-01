@@ -1857,6 +1857,6 @@
   "recentlyPlayed": "最近播放",
   "forYou": "为您推荐",
   "mixesLibraryHomeSubtitle": "发现为您推荐的 Mix 和您保存的 Mix",
-  "onlineLyricsNotice": "此媒体库歌曲的歌词来自 LRCLIB（lrclib.net），这是一个免费、开放的歌词数据库。开启后，Rune 会将每首歌曲的标题、艺术家、专辑和时长发送给 LRCLIB 以查找歌词，不会发送其他任何信息。",
-  "lookUpLyricsOnLrclib": "在 LRCLIB 上查找歌词"
+  "onlineLyrics": "在线歌词",
+  "onlineLyricsSubtitle": "曲目本身没有歌词时从 LRCLIB（lrclib.net）查找歌词。会发送每首曲目的标题、艺术家、专辑和时长，不会发送其他信息。"
 }

@@ -54,6 +54,7 @@ use crate::service::ServicePlayer;
 use crate::service::{
     ServiceBinding,
     covers::ServiceCoverCache,
+    lrclib::OnlineLyrics,
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
 };
 use crate::session::PlayerWrap;
@@ -254,6 +255,10 @@ pub struct NodeContext {
     /// held briefly: an update reconciles the server, which can wait on open connections,
     /// while requests keep reading the settings.
     pub(crate) sync_settings_update: Mutex<()>,
+    /// Device-wide online lyrics consent and LRCLIB cache.
+    pub(crate) online_lyrics: Arc<OnlineLyrics>,
+    /// Serialises consent writes and resets for `online_lyrics`.
+    pub(crate) online_lyrics_update: Mutex<()>,
     pub broadcaster: Arc<dyn Broadcaster>,
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
@@ -598,6 +603,11 @@ impl NodeContext {
         deny_sync_of_libraries_with_background_sync_off(Path::new(config_path), &access_policy)
             .await?;
         keep_service_records_on_this_device(&access_policy, Path::new(config_path));
+        let online_lyrics = Arc::new(OnlineLyrics::new(
+            Path::new(config_path),
+            services.lyrics.clone(),
+            Arc::clone(&services.clock),
+        ));
         let (handoff_playback_events, _) = broadcast::channel(128);
         let node = Arc::new(Self {
             protocol_version: StdMutex::new(PROTOCOL_VERSION),
@@ -624,6 +634,8 @@ impl NodeContext {
             device_scanner: Arc::new(DiscoveryService::without_store()),
             sync_settings: Arc::new(RwLock::new(SyncSettings::load(Path::new(config_path)))),
             sync_settings_update: Mutex::new(()),
+            online_lyrics,
+            online_lyrics_update: Mutex::new(()),
             broadcaster: Arc::new(NodeBroadcaster {
                 current_player: current_player.clone(),
                 #[cfg(target_os = "linux")]
@@ -819,6 +831,18 @@ impl NodeContext {
         if let Ok(session) = self.session() {
             session.item_capabilities_changed();
         }
+    }
+
+    /// Resets device-wide online lyrics consent and deletes the kept LRCLIB cache on disk,
+    /// notifying the UI so open pages refresh. Always broadcasts the disabled state so open UI
+    /// switches stay in sync with in-memory state even if disk cleanup fails.
+    pub(crate) async fn reset_online_lyrics(&self) -> Result<()> {
+        let _guard = self.online_lyrics_update.lock().await;
+        let result = self.online_lyrics.reset().await;
+        self.item_capabilities_changed();
+        self.gui_broadcaster
+            .broadcast(&crate::messages::OnlineLyricsSettingsUpdated { enabled: false });
+        result
     }
 
     /// Starts a handoff. Any pause retry left by an earlier handoff stops at its

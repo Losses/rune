@@ -35,7 +35,7 @@ use crate::request_error::{ExpectedRequestError, player_command_error};
 use crate::request_owner::{Implementation, refuse_libraries_kept_here};
 use crate::rpc::{NamedLibraries, TargetRequest};
 use crate::server::libraries::{cast_library_state, cast_library_states, parse_library_ids};
-use crate::service::{ServiceBinding, unbound_item_slots};
+use crate::service::{ServiceBinding, item_slots};
 use crate::{
     Session, Signal,
     library_pool::{LibraryHandle, LibraryPool},
@@ -142,15 +142,18 @@ pub(crate) fn item_service_slots(
     if open_library.is_some_and(|library| library.library_id == library_id) {
         return Ok(None);
     }
+    let online_lyrics_enabled = node.online_lyrics.allowed();
     if let Some(binding) = held_service_binding(node, library_id)? {
-        return Ok(Some(Implementation::Service(binding).item_slots()));
+        return Ok(Some(
+            Implementation::Service(binding).item_slots(online_lyrics_enabled),
+        ));
     }
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
     Ok(registry
         .record(LibraryRecordId(library_id))
         .ok()
         .and_then(|record| record.protocol.service())
-        .map(|service| unbound_item_slots(Path::new(&*node.config_path), service, library_id)))
+        .map(|service| item_slots(service, online_lyrics_enabled)))
 }
 
 /// The binding of the streaming service library that owns `item`, if one does. The open

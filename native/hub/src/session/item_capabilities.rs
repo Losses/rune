@@ -1,7 +1,6 @@
 //! What the item this device plays supports of the requests answered by the library the item
 //! belongs to, as the UI is told it.
 
-use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
@@ -21,7 +20,7 @@ use crate::{
     node::NodeContext,
     request_owner::Implementation,
     rpc::{Slot, UnsupportedReason},
-    service::{ServiceBinding, unbound_item_slots},
+    service::{ServiceBinding, item_slots},
     utils::{Broadcaster, held_service_binding, load_registry},
 };
 
@@ -127,8 +126,9 @@ fn playing_item_slots(
     library: Option<&ResolvedLibrary>,
     local_library_open: bool,
 ) -> Option<RequestSlots> {
+    let online_lyrics_enabled = node.online_lyrics.allowed();
     if let Some(library) = library {
-        return Some(library.implementation.item_slots());
+        return Some(library.implementation.item_slots(online_lyrics_enabled));
     }
     let library_id = match item {
         Some(PlayingItem::LibraryTrack { library_id, .. }) => *library_id,
@@ -136,12 +136,10 @@ fn playing_item_slots(
         None => return Some(RequestSlots::local()),
     };
     match held_service_binding(node, library_id) {
-        Ok(Some(binding)) => Some(Implementation::Service(binding).item_slots()),
-        Ok(None) => unheld_item_slots(
-            Path::new(&*node.config_path),
-            load_registry(node),
-            library_id,
-        ),
+        Ok(Some(binding)) => {
+            Some(Implementation::Service(binding).item_slots(online_lyrics_enabled))
+        }
+        Ok(None) => unheld_item_slots(load_registry(node), library_id, online_lyrics_enabled),
         Err(error) => {
             warn!("Could not tell what the playing item supports: {error:#}");
             None
@@ -158,13 +156,13 @@ fn record_of(registry: &LibraryRegistry, library_id: Uuid) -> Result<&LibraryRec
 }
 
 /// The item slots of the library `library_id`, which this device holds no binding for, from
-/// the library records as `registry` read them and what `config_dir` keeps for the library. None
+/// the library records as `registry` read them and the device-wide online lyrics setting. None
 /// when the records could not be read: the UI then keeps what it heard rather than hearing that
 /// a local library answers.
 fn unheld_item_slots(
-    config_dir: &Path,
     registry: Result<LibraryRegistry>,
     library_id: Uuid,
+    online_lyrics_enabled: bool,
 ) -> Option<RequestSlots> {
     let registry = match registry {
         Ok(registry) => registry,
@@ -178,7 +176,7 @@ fn unheld_item_slots(
             .protocol
             .service()
             .map_or_else(RequestSlots::local, |service| {
-                unbound_item_slots(config_dir, service, library_id)
+                item_slots(service, online_lyrics_enabled)
             }),
         // The library is gone from this device, as after its record was removed: nothing
         // about the item can be answered.
@@ -230,7 +228,7 @@ mod tests {
             reconnecting: None,
         };
         assert_eq!(
-            each(&item_capability_snapshot(None, &peer.item_slots())),
+            each(&item_capability_snapshot(None, &peer.item_slots(false))),
             [Available; 4]
         );
         // A file played by its path has no liked state, and is read through a local library.

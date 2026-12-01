@@ -2157,10 +2157,6 @@
   "@mixesLibraryHomeSubtitle": {
     "description": "Subtitle for the mixes section in the library home."
   },
-  "onlineLyricsNotice": "The lyrics of this library's songs come from LRCLIB (lrclib.net), a free, open lyrics database. When this is on, Rune sends LRCLIB each song's title, artist, album and length to look up its lyrics. Nothing else is sent.",
-  "@onlineLyricsNotice": {
-    "description": "The body of the Lyrics dialog of a streaming library in Settings, which says where its lyrics come from and what looking them up sends."
-  },
   "emptyLibraryCleanupTitle": "The Library Folder Appears Empty",
   "emptyLibraryCleanupExplanation": "If the folder is temporarily unavailable, keep the tracks and scan again once it returns. If you intentionally removed the files, you can remove {count, plural, one{one missing track} other{{count} missing tracks}} from this library and its synced copies.",
   "@emptyLibraryCleanupExplanation": {
@@ -2174,8 +2170,12 @@
   "emptyLibraryCleanupKeep": "Keep Tracks",
   "emptyLibraryCleanupChanged": "The library or missing tracks changed. Scan again before confirming cleanup.",
   "emptyLibraryCleanupOutcomeUnknown": "Rune did not receive the cleanup result in time. Check your library before trying again.",
-  "lookUpLyricsOnLrclib": "Look Up Lyrics on LRCLIB",
-  "@lookUpLyricsOnLrclib": {
-    "description": "The label of the switch in the Lyrics dialog of a streaming library in Settings that allows or stops looking lyrics up at LRCLIB."
+  "onlineLyrics": "Online Lyrics",
+  "@onlineLyrics": {
+    "description": "The title of the setting under Online Services that enables or disables online lyrics lookup."
+  },
+  "onlineLyricsSubtitle": "Look up lyrics from LRCLIB (lrclib.net) when a track has none of its own. Sends each track's title, artist, album, and duration. Nothing else is sent.",
+  "@onlineLyricsSubtitle": {
+    "description": "The description of the Online Lyrics setting, explaining what metadata is sent to LRCLIB when a track has no lyrics of its own."
   }
 }

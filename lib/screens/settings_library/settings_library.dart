@@ -23,6 +23,7 @@ import '../../providers/library_manager.dart';
 import '../../providers/broadcast.dart';
 import '../../bindings/bindings.dart';
 import '../../utils/api/library_registry.dart';
+import '../../utils/api/online_lyrics.dart';
 import '../../utils/api/get_sync_settings.dart';
 import '../../utils/api/set_sync_settings.dart';
 import '../../utils/api/request_failure.dart';
@@ -30,7 +31,6 @@ import '../../utils/share_sync_messages.dart';
 import '../../utils/library_ui/library_ui_state.dart';
 import '../../utils/dialogs/information/error.dart';
 
-import 'utils/show_online_lyrics_dialog.dart';
 import 'utils/show_reset_library_dialog.dart';
 import 'widgets/share_sync_button.dart';
 
@@ -40,11 +40,13 @@ class SettingsLibraryPage extends StatefulWidget {
     this.loadLibraries,
     this.loadSyncSettings = getSyncSettings,
     this.saveSyncSettings = setSyncSettings,
+    this.onResetOnlineLyrics = resetOnlineLyrics,
   });
 
   final Future<ListLocalLibrariesResponse> Function()? loadLibraries;
   final Future<GetSyncSettingsResponse> Function() loadSyncSettings;
   final Future<void> Function(SyncSettingsChange change) saveSyncSettings;
+  final Future<void> Function() onResetOnlineLyrics;
 
   @override
   State<SettingsLibraryPage> createState() => _SettingsLibraryPageState();
@@ -209,6 +211,17 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                       if (!context.mounted) return;
                       if (result != true) return;
 
+                      try {
+                        await widget.onResetOnlineLyrics();
+                      } catch (error) {
+                        if (!context.mounted) return;
+                        await showErrorDialog(
+                          context: context,
+                          title: S.of(context).onlineLyrics,
+                          errorMessage: requestErrorText(S.of(context), error),
+                        );
+                        return;
+                      }
                       for (final record in registry.records.toList()) {
                         await registry.remove(
                           record.recordId,
@@ -422,23 +435,6 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                   }),
                                   child: Text(S.of(context).switchTo),
                                 ),
-                                // A library whose lyrics come from online
-                                // says whether the user allowed it to look
-                                // them up, which the user changes here.
-                                if (record.onlineLyrics
-                                    case final onlineLyrics?)
-                                  Button(
-                                    onPressed: () => showOnlineLyricsDialog(
-                                      context,
-                                      enabled: onlineLyrics,
-                                      onChanged: (enabled) =>
-                                          registry.setOnlineLyrics(
-                                            record.recordId,
-                                            enabled,
-                                          ),
-                                    ),
-                                    child: Text(S.of(context).lyrics),
-                                  ),
                                 Button(
                                   onPressed:
                                       (initializing &&

@@ -4,17 +4,16 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 use lyric::lrc::parse_lrc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
-use uuid::Uuid;
 
 use crate::messages::{LyricContentLine, LyricContentLineSection};
 use crate::service::online_lyrics::{self, kept_lyrics_folder};
@@ -171,12 +170,34 @@ impl fmt::Debug for Lrclib {
 }
 
 /// The song to find lyrics for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SongQuery {
     pub(crate) title: String,
     pub(crate) artist: String,
     pub(crate) album: Option<String>,
     pub(crate) duration: Option<Duration>,
+}
+
+impl SongQuery {
+    /// Whether this query has enough metadata to ask LRCLIB.
+    pub(crate) fn is_usable(&self) -> bool {
+        !self.title.trim().is_empty() && !self.artist.trim().is_empty()
+    }
+
+    /// A stable cache key for the song's normalised facts, so equivalent metadata across local,
+    /// Subsonic, and Apple Music libraries shares one kept answer and edited tags miss the old
+    /// entry.
+    pub(crate) fn cache_key(&self) -> String {
+        let title = normalised(&self.title);
+        let artist = normalised(&self.artist);
+        let album = self.album.as_deref().map(normalised).unwrap_or_default();
+        let duration = self
+            .duration
+            .filter(|duration| duration.as_secs_f64() > 0.0)
+            .map(|duration| (duration.as_secs_f64().round() as u64).to_string())
+            .unwrap_or_default();
+        serde_json::to_string(&(title, artist, album, duration)).unwrap_or_default()
+    }
 }
 
 /// The lyrics LRCLIB has for a song.
@@ -249,13 +270,21 @@ fn encoded(value: &str) -> String {
 fn get_url(base_url: &str, song: &SongQuery) -> String {
     let mut url = format!(
         "{base_url}/api/get?track_name={}&artist_name={}",
-        encoded(&song.title),
-        encoded(&song.artist)
+        encoded(song.title.trim()),
+        encoded(song.artist.trim())
     );
-    if let Some(album) = song.album.as_deref().filter(|album| !album.is_empty()) {
+    if let Some(album) = song
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|album| !album.is_empty())
+    {
         url.push_str(&format!("&album_name={}", encoded(album)));
     }
-    if let Some(duration) = song.duration {
+    if let Some(duration) = song
+        .duration
+        .filter(|duration| duration.as_secs_f64() > 0.0)
+    {
         url.push_str(&format!(
             "&duration={}",
             duration.as_secs_f64().round() as u64
@@ -267,8 +296,8 @@ fn get_url(base_url: &str, song: &SongQuery) -> String {
 fn search_url(base_url: &str, song: &SongQuery) -> String {
     format!(
         "{base_url}/api/search?track_name={}&artist_name={}",
-        encoded(&song.title),
-        encoded(&song.artist)
+        encoded(song.title.trim()),
+        encoded(song.artist.trim())
     )
 }
 
@@ -396,17 +425,22 @@ impl LyricsCache {
             entries.entry(id).or_insert(kept);
         }
     }
+
+    /// Drops every kept answer in memory, as a reset of the app does.
+    fn clear(&self) {
+        self.entries().clear();
+    }
 }
 
 /// The file the kept answers are in, in the folder of the kept lyrics.
 const LYRICS_FILE: &str = "lyrics";
 
-/// The lyrics of the songs of one service library, looked up at LRCLIB once the user allowed it
-/// for the library on this device, and kept there. Lyrics belong to no account, so a sign-out
-/// keeps them; they go with the library's record.
-pub(crate) struct LibraryLyrics {
+/// Online lyrics looked up at LRCLIB for any track without its own lyrics once the user allowed it
+/// on this device, keyed by normalised song metadata and kept under `config_dir/online-lyrics/`.
+pub(crate) struct OnlineLyrics {
+    config_dir: PathBuf,
     lrclib: Lrclib,
-    /// What LRCLIB answered about each song.
+    /// What LRCLIB answered about each song, keyed by `SongQuery::cache_key`.
     cache: LyricsCache,
     /// Where the answers are kept across restarts.
     store: ListStore,
@@ -414,54 +448,120 @@ pub(crate) struct LibraryLyrics {
     restored: OnceCell<()>,
     /// LRCLIB is not asked again before this, after it asked to be left alone.
     not_before: Mutex<Option<Instant>>,
-    /// Whether the user allowed the lookups. It is kept on disk too, so it outlasts the binding
-    /// that holds this.
+    /// Whether the user allowed online lookups on this device. Persisted in `consent.json`.
     allowed: AtomicBool,
-    /// The clock a wait LRCLIB asked for goes by.
+    /// Incremented whenever lookups are turned off or reset, so in-flight lookups never keep or
+    /// write answers after opt-out.
+    epoch: AtomicU64,
+    /// Serialises opt-out / reset transitions against cache restore and keep/save writes so an
+    /// in-flight task cannot repopulate memory or schedule a disk write after opt-out.
+    lifecycle: Mutex<()>,
+    /// The clock a wait LRCLIB asked for and miss retries go by.
     clock: Arc<dyn Clock>,
 }
 
-impl LibraryLyrics {
-    /// The lyrics of the library `library_id`, kept in `config_dir` and looked up at `lrclib`
-    /// as far as the user allowed it there. It reads that, so it blocks.
-    pub(crate) fn new(
-        config_dir: &Path,
-        library_id: Uuid,
-        lrclib: Lrclib,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+impl OnlineLyrics {
+    /// Device-wide online lyrics kept in `config_dir/online-lyrics/` and looked up at `lrclib`
+    /// once the user allows it. Reads consent from disk and removes any legacy per-library lyrics
+    /// caches without migrating consent, so it blocks.
+    pub(crate) fn new(config_dir: &Path, lrclib: Lrclib, clock: Arc<dyn Clock>) -> Self {
+        online_lyrics::remove_legacy_folders(config_dir);
         Self {
+            config_dir: config_dir.to_owned(),
             lrclib,
             cache: LyricsCache::default(),
-            store: ListStore::new(kept_lyrics_folder(config_dir, library_id), None),
+            store: ListStore::new(kept_lyrics_folder(config_dir), None),
             restored: OnceCell::new(),
             not_before: Mutex::new(None),
-            allowed: AtomicBool::new(online_lyrics::allowed(config_dir, library_id)),
+            allowed: AtomicBool::new(online_lyrics::allowed(config_dir)),
+            epoch: AtomicU64::new(0),
+            lifecycle: Mutex::new(()),
             clock,
         }
     }
 
-    /// Whether the user allowed looking the library's lyrics up.
+    /// Whether the user allowed looking lyrics up online on this device.
     pub(crate) fn allowed(&self) -> bool {
         self.allowed.load(Ordering::SeqCst)
     }
 
-    /// The user allowed or stopped the lookups, which is kept on disk already. The next lookup
-    /// follows it.
+    /// The user allowed or stopped online lyrics lookups, which is kept on disk already. The next
+    /// lookup follows it, and turning it off invalidates any in-flight lookup.
     pub(crate) fn set_allowed(&self, allowed: bool) {
+        let _guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !allowed {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.allowed.store(allowed, Ordering::SeqCst);
     }
 
-    /// The lyrics of `song`, kept under `id`: as kept, or else looked up at LRCLIB. A song it
-    /// has none for is asked about again after a day. Failing to reach it is no answer: it is
-    /// logged and nothing is kept, so the next request asks again, and a wait it asks for holds
-    /// every lookup back. Without the user's leave there are none, and no one is asked.
-    pub(crate) async fn lyrics_of(&self, id: &str, song: &SongQuery) -> Option<Lyrics> {
-        if !self.allowed() {
+    /// Turns online lookups off and deletes the kept consent and cache folder on disk, as a
+    /// factory reset does. Persists `consent = false` before removing the folder so lookups stay
+    /// off on next launch even if directory removal fails, and always attempts folder deletion.
+    pub(crate) async fn reset(&self) -> Result<()> {
+        {
+            let _guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.allowed.store(false, Ordering::SeqCst);
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.cache.clear();
+        }
+        *self
+            .not_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        let config_dir = self.config_dir.clone();
+        let store = self.store.clone();
+        let disk_result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let consent_write_err = if online_lyrics::consent_exists(&config_dir) {
+                online_lyrics::set_allowed(&config_dir, false).err()
+            } else {
+                None
+            };
+            store.clear(None);
+            let folder = kept_lyrics_folder(&config_dir);
+            if folder.exists() {
+                if let Some(err) = consent_write_err {
+                    return Err(anyhow::Error::new(err)
+                        .context("could not disable or delete online lyrics folder"));
+                }
+                anyhow::bail!("could not delete online lyrics folder {}", folder.display());
+            }
+            Ok(())
+        })
+        .await
+        .context("online lyrics reset task failed")?;
+        // Clear memory once more after the disk step so no concurrent restore can leave pre-reset
+        // entries behind in memory.
+        {
+            let _guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.cache.clear();
+        }
+        disk_result
+    }
+
+    /// The lyrics of `song`: as kept under its normalised metadata key, or else looked up at
+    /// LRCLIB. A song it has none for is asked about again after a day. Failing to reach it is no
+    /// answer: it is logged and nothing is kept, so the next request asks again, and a wait it
+    /// asks for holds every lookup back. Without the user's leave there are none, and no one is
+    /// asked.
+    pub(crate) async fn lyrics_of(&self, song: &SongQuery) -> Option<Lyrics> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if !self.allowed() || !song.is_usable() {
             return None;
         }
         self.restored
             .get_or_init(|| async {
+                let restore_epoch = self.epoch.load(Ordering::SeqCst);
+                let restore_generation = self.store.generation();
                 let store = self.store.clone();
                 let stored = tokio::task::spawn_blocking(move || {
                     store.load::<HashMap<String, Kept>>(LYRICS_FILE)
@@ -470,18 +570,30 @@ impl LibraryLyrics {
                 .ok()
                 .flatten();
                 if let Some(stored) = stored {
-                    self.cache.restore(stored);
+                    let _guard = self
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if self.allowed()
+                        && self.epoch.load(Ordering::SeqCst) == restore_epoch
+                        && self.store.generation() == restore_generation
+                    {
+                        self.cache.restore(stored);
+                    }
                 }
             })
             .await;
-        // The user may have stopped the lookups while the answers kept were read.
-        if !self.allowed() {
+        // The user may have stopped or reset lookups while the answers kept were read.
+        if !self.allowed() || self.epoch.load(Ordering::SeqCst) != epoch {
             return None;
         }
-        let now = SystemTime::now()
+        let key = song.cache_key();
+        let now = self
+            .clock
+            .system_time()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        match self.cache.known(id, now) {
+        match self.cache.known(&key, now) {
             Known::Lyrics(lyrics) => return Some(lyrics),
             Known::Missing => return None,
             Known::Unknown => {}
@@ -497,7 +609,19 @@ impl LibraryLyrics {
         let generation = self.store.generation();
         match find(&self.lrclib, song).await {
             Ok(found) => {
-                let kept = self.cache.keep(id, found.clone(), now);
+                // Do not repopulate memory cache or disk if lookups were disabled or reset while
+                // the HTTP request was in flight.
+                let _guard = self
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !self.allowed()
+                    || self.epoch.load(Ordering::SeqCst) != epoch
+                    || self.store.generation() != generation
+                {
+                    return None;
+                }
+                let kept = self.cache.keep(&key, found.clone(), now);
                 self.store.save(generation, LYRICS_FILE, Arc::new(kept));
                 found
             }
@@ -867,12 +991,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let http = Arc::new(FakeLrclib::default());
         http.answer("/api/get", Some((200, SYNCED)));
-        let lyrics = LibraryLyrics::new(
-            dir.path(),
-            Uuid::new_v4(),
-            http.lrclib(),
-            Arc::new(Still(Instant::now())),
-        );
+        let lyrics = OnlineLyrics::new(dir.path(), http.lrclib(), Arc::new(Still(Instant::now())));
         lyrics.set_allowed(true);
         // The answers kept are being read, as the first lookup reads them, until the test lets
         // the read end.
@@ -880,7 +999,7 @@ mod tests {
         let mut restore = Box::pin(lyrics.restored.get_or_init(|| release.notified()));
         assert!(restore.as_mut().now_or_never().is_none());
         let song = song(200);
-        let mut lookup = Box::pin(lyrics.lyrics_of("a", &song));
+        let mut lookup = Box::pin(lyrics.lyrics_of(&song));
         assert!(lookup.as_mut().now_or_never().is_none());
         // The user stops the lookups meanwhile.
         lyrics.set_allowed(false);
@@ -888,6 +1007,164 @@ mod tests {
         restore.await;
         assert_eq!(lookup.await, None);
         assert!(http.asked().is_empty());
+    }
+
+    #[test]
+    fn cache_key_normalises_metadata_and_distinguishes_edited_tags() {
+        let a = SongQuery {
+            title: "  Night & Day ".into(),
+            artist: "Some Artist".into(),
+            album: Some(" The Album ".into()),
+            duration: Some(Duration::from_millis(200_400)),
+        };
+        let b = SongQuery {
+            title: "night & day".into(),
+            artist: " SOME ARTIST ".into(),
+            album: Some("the album".into()),
+            duration: Some(Duration::from_secs(200)),
+        };
+        assert_eq!(a.cache_key(), b.cache_key());
+
+        let edited_title = SongQuery {
+            title: "Night and Day".into(),
+            ..b.clone()
+        };
+        assert_ne!(a.cache_key(), edited_title.cache_key());
+
+        let no_album_a = SongQuery {
+            album: None,
+            ..b.clone()
+        };
+        let no_album_b = SongQuery {
+            album: Some("   ".into()),
+            ..b.clone()
+        };
+        assert_eq!(no_album_a.cache_key(), no_album_b.cache_key());
+        assert_ne!(no_album_a.cache_key(), a.cache_key());
+    }
+
+    #[tokio::test]
+    async fn online_lyrics_deduplicates_equivalent_queries_and_resets_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeLrclib::default());
+        http.answer("/api/get", Some((200, SYNCED)));
+        online_lyrics::set_allowed(dir.path(), true).unwrap();
+        let lyrics = OnlineLyrics::new(dir.path(), http.lrclib(), Arc::new(Still(Instant::now())));
+        assert!(lyrics.allowed());
+
+        let first = song(200);
+        let same_other_case = SongQuery {
+            title: "  NIGHT & DAY ".into(),
+            artist: "some artist".into(),
+            album: Some("the album".into()),
+            duration: Some(Duration::from_millis(199_800)),
+        };
+        assert!(matches!(
+            lyrics.lyrics_of(&first).await,
+            Some(Lyrics::Synced(_))
+        ));
+        assert!(matches!(
+            lyrics.lyrics_of(&same_other_case).await,
+            Some(Lyrics::Synced(_))
+        ));
+        assert_eq!(http.asked().len(), 1);
+
+        // Editing a tag misses the old cache entry and queries LRCLIB again.
+        let edited = SongQuery {
+            album: Some("Deluxe Edition".into()),
+            ..first
+        };
+        assert!(matches!(
+            lyrics.lyrics_of(&edited).await,
+            Some(Lyrics::Synced(_))
+        ));
+        assert_eq!(http.asked().len(), 2);
+
+        // Reset clears in-memory state, disables lookups, and removes the folder.
+        lyrics.reset().await.unwrap();
+        assert!(!lyrics.allowed());
+        assert!(!kept_lyrics_folder(dir.path()).exists());
+        assert!(!online_lyrics::allowed(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn opt_out_or_reset_while_lookup_is_in_flight_does_not_cache_result() {
+        use tokio::sync::Notify;
+
+        struct BlockingLrclib {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl LrclibHttp for BlockingLrclib {
+            fn get<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<HttpAnswer>> {
+                Box::pin(async {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(HttpAnswer {
+                        status: 200,
+                        body: SYNCED.to_owned(),
+                        retry_after: None,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        online_lyrics::set_allowed(dir.path(), true).unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let client = Lrclib::new(
+            Arc::new(BlockingLrclib {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            "https://lrclib.test",
+        );
+        let lyrics = Arc::new(OnlineLyrics::new(
+            dir.path(),
+            client,
+            Arc::new(Still(Instant::now())),
+        ));
+
+        let query = song(200);
+        let lookup = {
+            let lyrics = Arc::clone(&lyrics);
+            let query = query.clone();
+            tokio::spawn(async move { lyrics.lyrics_of(&query).await })
+        };
+
+        started.notified().await;
+        lyrics.set_allowed(false);
+        release.notify_one();
+
+        assert!(lookup.await.unwrap().is_none());
+        // Memory cache must remain empty (Unknown) so re-enabling does not serve stale data
+        // cached after opt-out, and no lyrics.json was written.
+        assert!(matches!(
+            lyrics.cache.known(&query.cache_key(), 0),
+            Known::Unknown
+        ));
+        assert!(!kept_lyrics_folder(dir.path()).join("lyrics.json").exists());
+
+        // Same invariant when reset() runs while a lookup is in flight.
+        online_lyrics::set_allowed(dir.path(), true).unwrap();
+        lyrics.set_allowed(true);
+        let lookup = {
+            let lyrics = Arc::clone(&lyrics);
+            let query = query.clone();
+            tokio::spawn(async move { lyrics.lyrics_of(&query).await })
+        };
+        started.notified().await;
+        lyrics.reset().await.unwrap();
+        release.notify_one();
+
+        assert!(lookup.await.unwrap().is_none());
+        assert!(matches!(
+            lyrics.cache.known(&query.cache_key(), 0),
+            Known::Unknown
+        ));
+        assert!(!kept_lyrics_folder(dir.path()).exists());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::service::covers::cover_cache_root;
 use crate::service::device_records::device_records_folder;
 
 /// The folder, in the configuration folder, that holds the folder of each service library.
-const SERVICE_LIBRARIES: &str = "service-libraries";
+pub(crate) const SERVICE_LIBRARIES: &str = "service-libraries";
 
 /// The folder, in the configuration folder, where each Subsonic library kept its covers before
 /// every service library had a folder of its own.
