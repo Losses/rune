@@ -38,8 +38,8 @@ impl<E: EntityTrait> EffectPlan<E> {
                 return Err(DbErr::Custom("derived rows changed after planning".into()));
             }
         }
-        for row in self.rows {
-            E::insert(row).exec_without_returning(tx).await?;
+        if !self.rows.is_empty() {
+            E::insert_many(self.rows).exec_without_returning(tx).await?;
         }
         Ok(self.work)
     }

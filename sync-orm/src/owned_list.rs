@@ -96,9 +96,10 @@ impl<E: EntityTrait> OwnedListPlan<E> {
                 }
             }
         }
+        let mut new_rows = Vec::new();
         for (key, is_new, fields, active) in self.writes {
             if is_new {
-                E::insert(active).exec(tx).await?;
+                new_rows.push(active);
             } else {
                 let mut update = E::update_many()
                     .filter(self.predicate.clone())
@@ -111,6 +112,13 @@ impl<E: EntityTrait> OwnedListPlan<E> {
                         "owned-list row changed after planning".into(),
                     ));
                 }
+            }
+        }
+        if !new_rows.is_empty() {
+            for chunk in new_rows.chunks(64) {
+                E::insert_many(chunk.to_vec())
+                    .exec_without_returning(tx)
+                    .await?;
             }
         }
         Ok(self.work)

@@ -437,6 +437,7 @@ async fn sync_file_descriptions_inner(
         }
         let batch_txn = main_db.begin().await?;
         store.lock(&batch_txn).await?;
+        let mut authored_parents = collections::BTreeSet::new();
         for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
             let description = batch[idx]
                 .as_mut()
@@ -486,6 +487,7 @@ async fn sync_file_descriptions_inner(
                 continue;
             }
             let txn = batch_txn.begin().await?;
+            let mut newly_authored_parents = Vec::new();
             let result: Result<()> = async {
                 let content_changed = existing.as_ref().is_some_and(|file| {
                     file.content_hash
@@ -515,13 +517,19 @@ async fn sync_file_descriptions_inner(
                     .exec(&txn)
                     .await?;
 
-                let id = author_track(&txn, store, &description.directory, &description.file_name)
-                    .await?;
+                let file = media_files::Entity::find()
+                    .filter(media_files::Column::Directory.eq(&description.directory))
+                    .filter(media_files::Column::FileName.eq(&description.file_name))
+                    .one(&txn)
+                    .await?
+                    .context("scanned file disappeared")?;
+                let id = file.id;
+                // When scan options are present, publish_track authors the track row once
+                // after indexing artists/albums/genres; skip the duplicate pre-authoring pass.
+                if scan.is_none() {
+                    author_track_row(&txn, store, file.clone()).await?;
+                }
                 if let Some((_, resolved)) = &metadata {
-                    let file = media_files::Entity::find_by_id(id)
-                        .one(&txn)
-                        .await?
-                        .context("scanned file disappeared")?;
                     resolved_metadata::store(&txn, &file, resolved, moved_from.as_deref()).await?;
                 }
 
@@ -536,12 +544,14 @@ async fn sync_file_descriptions_inner(
 
                 if let Some(options) = scan {
                     anyhow::ensure!(
-                        resolved_metadata::portable::publish_track(
+                        resolved_metadata::portable::publish_track_in_batch(
                             &txn,
                             id,
                             options.cancel_token.as_ref(),
                             store,
                             metadata.as_ref().map(|(_, resolved)| resolved),
+                            &authored_parents,
+                            &mut newly_authored_parents,
                         )
                         .await
                         .context("Unable to index file")?,
@@ -554,6 +564,7 @@ async fn sync_file_descriptions_inner(
             match result {
                 Ok(()) => {
                     txn.commit().await?;
+                    authored_parents.extend(newly_authored_parents);
                     outcome.saved += 1;
                 }
                 Err(e) => {
@@ -676,23 +687,6 @@ async fn find_moved_file(
     })
     .await??;
     Ok(absent.then(|| (old.clone(), absent_album)))
-}
-
-async fn author_track(
-    txn: &sea_orm::DatabaseTransaction,
-    store: &crate::sync::SeaOrmSyncStore,
-    directory: &str,
-    file_name: &str,
-) -> Result<i32> {
-    let file = media_files::Entity::find()
-        .filter(media_files::Column::Directory.eq(directory))
-        .filter(media_files::Column::FileName.eq(file_name))
-        .one(txn)
-        .await?
-        .context("scanned file missing")?;
-    let id = file.id;
-    author_track_row(txn, store, file).await?;
-    Ok(id)
 }
 
 pub async fn author_track_row(
