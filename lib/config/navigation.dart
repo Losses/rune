@@ -145,6 +145,13 @@ final List<NavigationItem> navigationItems = [
           NavigationItem(
             (context) => S.of(context).devices,
             '/settings/devices',
+            children: [
+              NavigationItem(
+                (context) => S.of(context).customizeDevice,
+                '/settings/device-access',
+                hidden: true,
+              ),
+            ],
           ),
           NavigationItem(
             (context) => S.of(context).playback,
