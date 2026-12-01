@@ -1,12 +1,13 @@
 //! Reconcile normalized identifier evidence without letting a partial tag seed a match.
 
+use crate::entities::media_files;
 use crate::entities::music_metadata::audio as orm_audio;
 use crate::entities::music_metadata::recording_dirty as orm_recording_dirty;
 use crate::entities::music_metadata::recordings as orm_recordings;
 use sea_orm::ExprTrait;
 use sea_orm::sea_query::{
-    Alias, Asterisk, CommonTableExpression, Expr, Func, IntoTableRef, OnConflict, Query,
-    SelectStatement, UnionType, WithClause,
+    Alias, CommonTableExpression, Expr, Func, IntoTableRef, OnConflict, Query, SelectStatement,
+    UnionType, WithClause,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,11 +18,7 @@ use uuid::Uuid;
 
 use crate::entities::music_metadata::recording_sources;
 
-use super::{
-    column,
-    queries::{EVIDENCE, field, recording_evidence},
-    uuid,
-};
+use super::{column, queries::matches_content, uuid};
 
 pub(super) const NAMESPACE: Uuid = Uuid::from_u128(0x59e7e858_d294_50cc_9468_d2b63f436799);
 
@@ -365,31 +362,63 @@ pub(in crate::actions) async fn reconcile(db: &impl ConnectionTrait) -> Result<(
 }
 
 fn related_evidence() -> SelectStatement {
+    use media_files::Column as F;
+    use orm_audio::Column as A;
     use orm_recording_dirty::Column as D;
+    use recording_sources::Column as S;
+
     let keys = Alias::new("keys");
     let kind = Expr::col((keys.clone(), D::Kind));
     let value = Expr::col((keys.clone(), D::Value));
 
-    // Traverse both identifier types until the touched components stop growing.
-    let edges = |from, to, from_kind, to_kind| {
+    // Join each base table directly instead of joining a UNION ALL subquery so SQLite
+    // can probe the partial indexes on recording_mbid / recording_isrc directly.
+    let audio_edges = |from: A, to: A, from_kind: &'static str, to_kind: &'static str| {
         Query::select()
             .expr(Expr::val(to_kind))
-            .column((Alias::new(EVIDENCE), Alias::new(to)))
+            .column(to)
             .from(keys.clone())
-            .inner_join(
-                recording_evidence(),
-                field(EVIDENCE, from).eq(value.clone()),
-            )
+            .inner_join(orm_audio::Entity, column(from).eq(value.clone()))
+            .inner_join(media_files::Entity, column(F::Id).eq(column(A::FileId)))
             .and_where(kind.clone().eq(from_kind))
-            .and_where(field(EVIDENCE, to).is_not_null())
+            .and_where(column(from).is_not_null())
+            .and_where(column(to).is_not_null())
+            .and_where(matches_content())
             .to_owned()
     };
+    let source_edges = |from: S, to: S, from_kind: &'static str, to_kind: &'static str| {
+        Query::select()
+            .expr(Expr::val(to_kind))
+            .column(to)
+            .from(keys.clone())
+            .inner_join(recording_sources::Entity, column(from).eq(value.clone()))
+            .and_where(kind.clone().eq(from_kind))
+            .and_where(column(from).is_not_null())
+            .and_where(column(to).is_not_null())
+            .to_owned()
+    };
+
+    // Traverse both identifier types until the touched components stop growing.
     let seed = Query::select()
         .columns([D::Kind, D::Value])
         .from(orm_recording_dirty::Entity)
         .and_where(D::Kind.ne("recording"))
-        .union(UnionType::Distinct, edges("mbid", "isrc", "mbid", "isrc"))
-        .union(UnionType::Distinct, edges("isrc", "mbid", "isrc", "mbid"))
+        .union(
+            UnionType::Distinct,
+            audio_edges(A::RecordingMbid, A::RecordingIsrc, "mbid", "isrc"),
+        )
+        .union(
+            UnionType::Distinct,
+            source_edges(S::RecordingMbid, S::RecordingIsrc, "mbid", "isrc"),
+        )
+        .union(
+            UnionType::Distinct,
+            audio_edges(A::RecordingIsrc, A::RecordingMbid, "isrc", "mbid"),
+        )
+        .union(
+            UnionType::Distinct,
+            source_edges(S::RecordingIsrc, S::RecordingMbid, "isrc", "mbid"),
+        )
         .to_owned();
     let cte = CommonTableExpression::new()
         .table_name(keys.clone())
@@ -398,19 +427,52 @@ fn related_evidence() -> SelectStatement {
         .to_owned();
 
     // Deduplicate rows that can be reached through both identifier paths.
-    let matches = |identifier, identifier_kind| {
+    let audio_matches = |identifier: A, identifier_kind: &'static str| {
         Query::select()
-            .column((Alias::new(EVIDENCE), Asterisk))
+            .column(A::FileId)
+            .expr_as(column(A::Id), "audio_id")
+            .expr_as(Expr::val(None::<String>), "provider")
+            .expr_as(Expr::val(None::<String>), "resource_id")
+            .column(A::RecordingId)
+            .expr_as(column(A::RecordingMbid), "mbid")
+            .expr_as(column(A::RecordingIsrc), "isrc")
             .from(keys.clone())
-            .inner_join(
-                recording_evidence(),
-                field(EVIDENCE, identifier).eq(value.clone()),
-            )
+            .inner_join(orm_audio::Entity, column(identifier).eq(value.clone()))
+            .inner_join(media_files::Entity, column(F::Id).eq(column(A::FileId)))
             .and_where(kind.clone().eq(identifier_kind))
+            .and_where(column(identifier).is_not_null())
+            .and_where(matches_content())
             .to_owned()
     };
-    matches("mbid", "mbid")
-        .union(UnionType::Distinct, matches("isrc", "isrc"))
+    let source_matches = |identifier: S, identifier_kind: &'static str| {
+        Query::select()
+            .expr_as(Expr::val(None::<i32>), "file_id")
+            .expr_as(Expr::val(None::<String>), "audio_id")
+            .column(S::Provider)
+            .column(S::ResourceId)
+            .column(S::RecordingId)
+            .expr_as(column(S::RecordingMbid), "mbid")
+            .expr_as(column(S::RecordingIsrc), "isrc")
+            .from(keys.clone())
+            .inner_join(
+                recording_sources::Entity,
+                column(identifier).eq(value.clone()),
+            )
+            .and_where(kind.clone().eq(identifier_kind))
+            .and_where(column(identifier).is_not_null())
+            .to_owned()
+    };
+
+    audio_matches(A::RecordingMbid, "mbid")
+        .union(
+            UnionType::Distinct,
+            source_matches(S::RecordingMbid, "mbid"),
+        )
+        .union(UnionType::Distinct, audio_matches(A::RecordingIsrc, "isrc"))
+        .union(
+            UnionType::Distinct,
+            source_matches(S::RecordingIsrc, "isrc"),
+        )
         .with_cte(WithClause::new().recursive(true).cte(cte).to_owned())
         .to_owned()
 }
@@ -510,4 +572,57 @@ async fn attach(db: &impl ConnectionTrait, owner: &Owner, id: Uuid) -> Result<()
     };
     db.execute(&query).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::related_evidence;
+    use sea_orm::{
+        ConnectionTrait, Database, DatabaseBackend, Statement, sea_query::SqliteQueryBuilder,
+    };
+
+    #[tokio::test]
+    async fn related_evidence_uses_partial_indexes_without_scanning_evidence_tables() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migration::up_with_actor(&db, Some("test-node"), None)
+            .await
+            .unwrap();
+
+        let (sql, values) = related_evidence().build(SqliteQueryBuilder);
+        let plan_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {sql}"),
+                values,
+            ))
+            .await
+            .unwrap();
+        let details: Vec<String> = plan_rows
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect();
+        let joined = details.join("\n");
+
+        for index in [
+            "music_metadata_audio_recording_mbid",
+            "music_metadata_audio_recording_isrc",
+            "music_metadata_source_recording_mbid",
+            "music_metadata_source_recording_isrc",
+        ] {
+            assert!(
+                joined.contains(index),
+                "expected index `{index}` in query plan:\n{joined}"
+            );
+        }
+        for table in [
+            "SCAN music_metadata_audio",
+            "SCAN media_files",
+            "SCAN music_metadata_recording_sources",
+        ] {
+            assert!(
+                !joined.contains(table),
+                "unexpected full table scan `{table}` in query plan:\n{joined}"
+            );
+        }
+    }
 }
