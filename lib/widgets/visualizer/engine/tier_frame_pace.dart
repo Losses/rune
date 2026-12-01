@@ -57,18 +57,36 @@ class TierFramePace {
   }
 
   /// How long from now a ticker can sleep and still ask in time for the next
-  /// frame that draws at [targetFps]; null when it should not sleep.
+  /// frame that draws at [targetFps]; null when it should not sleep. The
+  /// pace keeps when it wakes ([untilTickersWake]).
   ///
   /// It wakes [_early] before 0.85 of a period after the last frame drew, on
   /// the time the frames' callbacks begin ([_begins]). The refreshes in
   /// between have begun by then (at 20 fps on a 60 Hz screen the second one
   /// began 6 ms earlier), so it asks for none of them, and the one that
   /// draws begins 10 ms later.
-  Duration? untilWake(int targetFps) {
+  Duration? sleep(int targetFps) {
     final last = _lastDrawn;
     final begins = _begins;
     if (last == null || begins == null) return null;
-    final wait = last + _period(targetFps) + begins - _early - _clock();
+    final now = _clock();
+    final wakes = last + _period(targetFps) + begins - _early;
+    if (wakes <= now) return null;
+    _wakes = wakes;
+    return wakes - now;
+  }
+
+  /// When, on [_clock], the tickers sleeping on this pace wake.
+  Duration? _wakes;
+
+  /// How long from now until the tickers sleeping on this pace wake and ask
+  /// for the next frame that draws; null when none sleeps. An update in no
+  /// hurry asks for its frame then, to be drawn with the tier's frame
+  /// instead of on a refresh in between.
+  Duration? untilTickersWake() {
+    final wakes = _wakes;
+    if (wakes == null) return null;
+    final wait = wakes - _clock();
     return wait > Duration.zero ? wait : null;
   }
 
@@ -89,9 +107,9 @@ class TierTickerSleep {
 
   /// Called after each tick of [ticker] on [pace]: stops it and starts it
   /// again in time for the next frame that draws at [targetFps]
-  /// ([TierFramePace.untilWake]).
+  /// ([TierFramePace.sleep]).
   void untilDue(Ticker ticker, TierFramePace pace, int targetFps) {
-    final wait = pace.untilWake(targetFps);
+    final wait = pace.sleep(targetFps);
     if (wait == null) return;
     ticker.stop();
     _timer?.cancel();
