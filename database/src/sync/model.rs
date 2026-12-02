@@ -871,13 +871,21 @@ pub async fn author_sources_on(
         .collect();
     ordered.sort_by_key(|item| collection_batch_rank(&item.key().collection));
 
+    let source_keys: Vec<ObjectKey> = ordered
+        .iter()
+        .filter_map(|item| match item {
+            PendingAuthor::Source(key) => Some(key.clone()),
+            PendingAuthor::Remove(_) => None,
+        })
+        .collect();
+    let mut encoded_by_key = RuneModel::encode_rows_on(tx, &source_keys).await?;
     let mut batch = Vec::with_capacity(ordered.len());
     let mut encoded_rows = Vec::with_capacity(ordered.len());
     for item in ordered {
         match item {
             PendingAuthor::Source(key) => {
-                let encoded = RuneModel::encode_row_on(tx, key)
-                    .await?
+                let encoded = encoded_by_key
+                    .remove(key)
                     .ok_or_else(|| anyhow::anyhow!("source row missing during authoring"))?;
                 let value = encoded.payload().clone();
                 batch.push((key.clone(), Some(value)));
@@ -890,13 +898,12 @@ pub async fn author_sources_on(
         }
     }
     let authored = store.author_batch_if_changed_on(tx, batch).await?;
-    for (result, encoded) in authored.into_iter().zip(encoded_rows) {
-        if result.is_some()
-            && let Some(encoded) = encoded
-        {
-            RuneModel::project_derived_on(tx, &encoded).await?;
-        }
-    }
+    let changed: Vec<&sync_orm::registry::EncodedSource<RuneModel>> = authored
+        .iter()
+        .zip(&encoded_rows)
+        .filter_map(|(result, encoded)| result.is_some().then_some(encoded.as_ref()).flatten())
+        .collect();
+    RuneModel::project_derived_batch_on(tx, &changed).await?;
     Ok(())
 }
 pub fn blob_reference(hash: Option<&str>, size: Option<i64>) -> Result<Option<BlobRef>, DbErr> {
@@ -1127,6 +1134,177 @@ mod tests {
             ordered::<browse_handles::Entity>(&derived, browse_handles::Column::Id).await?
         );
         assert_eq!(browse_handles::Entity::find().all(&derived).await?.len(), 2);
+        Ok(())
+    }
+
+    /// Seed four local tracks with tags plus two artists, albums, and genres.
+    /// Keys are contiguous per collection, matching the batch visit order.
+    async fn seed_batch(db: &DatabaseConnection) -> anyhow::Result<Vec<ObjectKey>> {
+        let mut keys = Vec::new();
+        for name in ["Aurora", "Borealis"] {
+            let id = catalog_identity::parent(ParentKind::Artist, name);
+            portable_artists::Entity::insert(portable_artists::ActiveModel {
+                source_uuid: Set(id.to_string()),
+                name: Set(name.into()),
+                group: Set("M".into()),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+            keys.push(ObjectKey {
+                collection: Collection::Artists,
+                id,
+            });
+        }
+        for name in ["Nightfall", "Daybreak"] {
+            let id = catalog_identity::parent(ParentKind::Album, name);
+            portable_albums::Entity::insert(portable_albums::ActiveModel {
+                source_uuid: Set(id.to_string()),
+                name: Set(name.into()),
+                group: Set("M".into()),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+            keys.push(ObjectKey {
+                collection: Collection::Albums,
+                id,
+            });
+        }
+        for name in ["Ambient", "Downtempo"] {
+            let id = catalog_identity::parent(ParentKind::Genre, name);
+            genres::Entity::insert(genres::ActiveModel {
+                source_uuid: Set(id.to_string()),
+                name: Set(name.into()),
+                group: Set("M".into()),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+            keys.push(ObjectKey {
+                collection: Collection::Genres,
+                id,
+            });
+        }
+        for index in 0..4_u128 {
+            let track_id = Uuid::from_u128(index + 1);
+            media_files::Entity::insert(media_files::ActiveModel {
+                source_uuid: Set(track_id.to_string()),
+                file_name: Set(format!("song{index}.flac")),
+                directory: Set(String::new()),
+                extension: Set("flac".into()),
+                file_hash: Set(format!("file-hash-{index}")),
+                last_modified: Set("2026-01-01".into()),
+                sample_rate: Set(44100),
+                duration: Set(Decimal::ONE),
+                local_available: Set(true),
+                content_hash: Set(Some(char::from(b'a' + index as u8).to_string().repeat(64))),
+                content_size: Set(Some(1024 + index as i64)),
+                ..Default::default()
+            })
+            .exec_without_returning(db)
+            .await?;
+            let file = media_files::Entity::find()
+                .filter(media_files::Column::SourceUuid.eq(track_id.to_string()))
+                .one(db)
+                .await?
+                .expect("seeded track");
+            for (position, key, value) in [
+                (0, "track_title", format!("Nébula {index}")),
+                (1, "artist", "Aurora".to_owned()),
+            ] {
+                source_tags::Entity::insert(source_tags::ActiveModel {
+                    file_id: Set(file.id),
+                    position: Set(position),
+                    meta_key: Set(key.into()),
+                    meta_value: Set(value),
+                    source_uuid: Set(
+                        Uuid::from_u128(100 + index * 10 + position as u128).to_string()
+                    ),
+                    ..Default::default()
+                })
+                .exec_without_returning(db)
+                .await?;
+            }
+            keys.push(ObjectKey {
+                collection: Collection::Tracks,
+                id: track_id,
+            });
+        }
+        Ok(keys)
+    }
+
+    #[tokio::test]
+    async fn batch_encode_and_derived_projection_match_per_item_projection() -> anyhow::Result<()> {
+        let mut full = fixtures::memory_database(Uuid::new_v4()).await?;
+        let mut batched = fixtures::memory_database(Uuid::new_v4()).await?;
+        let keys = seed_batch(&full).await?;
+        seed_batch(&batched).await?;
+
+        let full_inserts = Arc::new(Mutex::new(0_usize));
+        let captured = Arc::clone(&full_inserts);
+        full.set_metric_callback(move |info| {
+            if info.statement.sql.contains("INSERT INTO \"search_index\"") {
+                *captured.lock().unwrap() += 1;
+            }
+        });
+        let batch_inserts = Arc::new(Mutex::new(0_usize));
+        let captured = Arc::clone(&batch_inserts);
+        batched.set_metric_callback(move |info| {
+            if info.statement.sql.contains("INSERT INTO \"search_index\"") {
+                *captured.lock().unwrap() += 1;
+            }
+        });
+
+        let full_tx = full.begin().await?;
+        for key in &keys {
+            let value = RuneModel::encode_on(&full_tx, key)
+                .await?
+                .expect("seeded source row");
+            RuneModel::project_on(&full_tx, key, Some(&value)).await?;
+        }
+        full_tx.commit().await?;
+
+        let batch_tx = batched.begin().await?;
+        let encoded = RuneModel::encode_rows_on(&batch_tx, &keys).await?;
+        assert_eq!(encoded.len(), keys.len());
+        let encoded_in_order: Vec<_> = keys.iter().map(|key| &encoded[key]).collect();
+        RuneModel::project_derived_batch_on(&batch_tx, &encoded_in_order).await?;
+        batch_tx.commit().await?;
+
+        assert_eq!(
+            ordered::<media_files::Entity>(&full, media_files::Column::Id).await?,
+            ordered::<media_files::Entity>(&batched, media_files::Column::Id).await?
+        );
+        assert_eq!(
+            ordered::<source_tags::Entity>(&full, source_tags::Column::Id).await?,
+            ordered::<source_tags::Entity>(&batched, source_tags::Column::Id).await?
+        );
+        assert_eq!(
+            ordered::<portable_artists::Entity>(&full, portable_artists::Column::Id).await?,
+            ordered::<portable_artists::Entity>(&batched, portable_artists::Column::Id).await?
+        );
+        assert_eq!(
+            ordered::<portable_albums::Entity>(&full, portable_albums::Column::Id).await?,
+            ordered::<portable_albums::Entity>(&batched, portable_albums::Column::Id).await?
+        );
+        assert_eq!(
+            ordered::<genres::Entity>(&full, genres::Column::Id).await?,
+            ordered::<genres::Entity>(&batched, genres::Column::Id).await?
+        );
+        let full_search = search_rows(&full).await?;
+        assert_eq!(full_search, search_rows(&batched).await?);
+        assert_eq!(full_search.len(), 20);
+        assert_eq!(
+            ordered::<browse_handles::Entity>(&full, browse_handles::Column::Id).await?,
+            ordered::<browse_handles::Entity>(&batched, browse_handles::Column::Id).await?
+        );
+        assert_eq!(browse_handles::Entity::find().all(&batched).await?.len(), 4);
+
+        // Per-item projection inserts once per source row; the batch path
+        // inserts once per collection (artists, albums, genres, tracks).
+        assert_eq!(*full_inserts.lock().unwrap(), 10);
+        assert_eq!(*batch_inserts.lock().unwrap(), 4);
         Ok(())
     }
 }
