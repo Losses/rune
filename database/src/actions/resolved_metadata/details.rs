@@ -261,13 +261,16 @@ pub(super) async fn store(
         (DISC, &metadata.disc.base),
         (AUDIO, &metadata.audio.base),
     ] {
-        if base.artwork.is_some() || base.links.is_some() || base.provenance.is_some() {
+        let artwork = encode(&base.artwork)?;
+        let links = encode(&base.links)?;
+        let provenance = encode_provenance(scope, &base.provenance)?;
+        if artwork.is_some() || links.is_some() || provenance.is_some() {
             insert.values([
                 Expr::val(file_id),
                 Expr::val(scope),
-                Expr::val(encode(&base.artwork)?),
-                Expr::val(encode(&base.links)?),
-                Expr::val(encode(&base.provenance)?),
+                Expr::val(artwork),
+                Expr::val(links),
+                Expr::val(provenance),
             ])?;
             has_details = true;
         }
@@ -304,13 +307,16 @@ pub(super) async fn store_fresh_batch(
                 rows: &mut rows,
             }
             .shared(base);
-            if base.artwork.is_some() || base.links.is_some() || base.provenance.is_some() {
+            let artwork = encode(&base.artwork)?;
+            let links = encode(&base.links)?;
+            let provenance = encode_provenance(scope, &base.provenance)?;
+            if artwork.is_some() || links.is_some() || provenance.is_some() {
                 detail_rows.push(DetailRow {
                     file_id,
                     scope,
-                    artwork: encode(&base.artwork)?,
-                    links: encode(&base.links)?,
-                    provenance: encode(&base.provenance)?,
+                    artwork,
+                    links,
+                    provenance,
                 });
             }
         }
@@ -663,4 +669,36 @@ fn append_unique<T: PartialEq>(values: &mut Vec<T>, incoming: Vec<T>) -> bool {
         push(values, value);
     }
     values.len() > previous
+}
+
+/// Persist only the minimal provenance needed at read time.
+///
+/// Currently the only runtime consumer of stored provenance is `title_rank`
+/// for `DISC` titles (`DISCSUBTITLE` / `SETSUBTITLE` / `TSST` alias priority).
+/// Stripping redundant file paths and skipping raw per-field provenance for
+/// `ALBUM` and `AUDIO` avoids bloating `music_metadata_details` by hundreds of
+/// megabytes on large libraries.
+fn encode_provenance(
+    scope: i32,
+    provenance: &Option<MetadataProvenance>,
+) -> Result<Option<String>> {
+    if scope != DISC {
+        return Ok(None);
+    }
+    let Some(sources) = provenance.as_ref().and_then(|map| map.get("title")) else {
+        return Ok(None);
+    };
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let slimmed: Vec<_> = sources
+        .iter()
+        .cloned()
+        .map(|mut source| {
+            source.path = None;
+            source
+        })
+        .collect();
+    let minimal = BTreeMap::from([("title".to_owned(), slimmed)]);
+    encode(&Some(minimal))
 }

@@ -253,10 +253,15 @@ pub struct TrackSegment {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldSource {
     pub kind: MetadataSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
 }
 
@@ -265,9 +270,13 @@ pub struct FieldSource {
 pub struct ArtworkInfo {
     #[serde(rename = "type")]
     pub kind: ArtworkType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
 }
 
@@ -276,6 +285,7 @@ pub struct ArtworkInfo {
 pub struct MetadataLink {
     pub relation: MetadataLinkRelation,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
