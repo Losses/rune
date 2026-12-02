@@ -104,8 +104,6 @@
   },
   "gpu": "画像処理装置",
   "@gpu": {},
-  "cpu": "中央処理装置",
-  "@cpu": {},
   "performanceLevel": "性能水準",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "並行する作業数を選択してください。",

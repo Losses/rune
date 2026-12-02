@@ -104,8 +104,6 @@
   },
   "gpu": "顯示卡",
   "@gpu": {},
-  "cpu": "中央處理器",
-  "@cpu": {},
   "performanceLevel": "性能等級",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "選擇欲同時執行的工作數量。",

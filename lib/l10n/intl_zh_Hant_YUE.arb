@@ -104,8 +104,6 @@
   },
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "性能等級",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "選擇同時執行幾多個任務。",

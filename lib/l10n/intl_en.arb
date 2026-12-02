@@ -128,8 +128,6 @@
       }
     }
   },
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Performance Level",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Choose how many tasks to run simultaneously.",

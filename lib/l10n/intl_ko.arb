@@ -104,8 +104,6 @@
   },
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "성능 수준",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "동시에 실행할 작업 수를 선택하세요.",

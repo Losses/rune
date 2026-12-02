@@ -128,8 +128,6 @@
       }
     }
   },
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "性能水平",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "选择要同时运行的任务量。",

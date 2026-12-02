@@ -104,8 +104,6 @@
   },
   "gpu": "圖形處理器",
   "@gpu": {},
-  "cpu": "中央處理器",
-  "@cpu": {},
   "performanceLevel": "效等",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "擇並行數。",

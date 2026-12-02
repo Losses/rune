@@ -104,8 +104,6 @@
   },
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Niveau de performance",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Choisissez combien de tâches exécuter simultanément.",

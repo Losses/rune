@@ -104,8 +104,6 @@
   },
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Rendimentonivelo",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Elektu kiom da taskoj kuri samtempe.",

@@ -104,8 +104,6 @@
   },
   "gpu": "グラフィックスプロセシングユニット",
   "@gpu": {},
-  "cpu": "セントラルプロセシングユニット",
-  "@cpu": {},
   "performanceLevel": "パフォーマンスレベル",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "同時に実行するタスクのナンバーをチョイスします。",

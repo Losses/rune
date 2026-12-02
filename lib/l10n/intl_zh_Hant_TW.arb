@@ -70,8 +70,6 @@
   "@axiomDesign": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "效能等級",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "選擇同時執行的任務數量。",

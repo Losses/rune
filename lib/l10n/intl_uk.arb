@@ -104,8 +104,6 @@
   },
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Рівень продуктивності",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Виберіть, скільки завдань виконувати одночасно.",
