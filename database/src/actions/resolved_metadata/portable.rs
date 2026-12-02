@@ -27,6 +27,273 @@ use crate::sync::model::{Collection, ObjectKey, PendingAuthor, author_sources_on
 pub(in crate::actions) type ParentCache = HashMap<(u8, String), (Uuid, String)>;
 pub(in crate::actions) type ParentCacheDelta = Vec<((u8, String), (Uuid, String))>;
 
+#[derive(Default)]
+struct PortableBatchBuffer {
+    artists: Vec<portable_artists::ActiveModel>,
+    albums: Vec<portable_albums::ActiveModel>,
+    genres: Vec<genres::ActiveModel>,
+    audio_artists: Vec<audio_artists::ActiveModel>,
+    file_genres: Vec<media_file_genres::ActiveModel>,
+    track_albums: Vec<track_album_sources::ActiveModel>,
+}
+
+impl PortableBatchBuffer {
+    async fn flush_on(self, tx: &DatabaseTransaction) -> Result<()> {
+        const CHUNK: usize = 64;
+        for chunk in self.artists.chunks(CHUNK) {
+            portable_artists::Entity::insert_many(chunk.iter().cloned())
+                .on_conflict(
+                    OnConflict::column(portable_artists::Column::SourceUuid)
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec_without_returning(tx)
+                .await?;
+        }
+        for chunk in self.albums.chunks(CHUNK) {
+            portable_albums::Entity::insert_many(chunk.iter().cloned())
+                .on_conflict(
+                    OnConflict::column(portable_albums::Column::SourceUuid)
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec_without_returning(tx)
+                .await?;
+        }
+        for chunk in self.genres.chunks(CHUNK) {
+            genres::Entity::insert_many(chunk.iter().cloned())
+                .on_conflict(
+                    OnConflict::column(genres::Column::SourceUuid)
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec_without_returning(tx)
+                .await?;
+        }
+        for chunk in self.audio_artists.chunks(CHUNK) {
+            audio_artists::Entity::insert_many(chunk.iter().cloned())
+                .exec_without_returning(tx)
+                .await?;
+        }
+        for chunk in self.file_genres.chunks(CHUNK) {
+            media_file_genres::Entity::insert_many(chunk.iter().cloned())
+                .exec_without_returning(tx)
+                .await?;
+        }
+        for chunk in self.track_albums.chunks(CHUNK) {
+            track_album_sources::Entity::insert_many(chunk.iter().cloned())
+                .exec_without_returning(tx)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Publish a batch of brand-new files in one pass using bulk `insert_many`
+/// statements for parents and memberships. Callers must wrap this in a
+/// savepoint and fall back to per-file `publish_track_in_batch` on error.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::actions) async fn publish_fresh_batch(
+    txn: &DatabaseTransaction,
+    items: &[(&media_files::Model, &LocalMetadata)],
+    cancel_token: Option<&CancellationToken>,
+    authored_parents: &mut BTreeSet<ObjectKey>,
+    parent_cache: &mut ParentCache,
+    pending_authors: &mut Vec<PendingAuthor>,
+) -> Result<()> {
+    use migration::catalog_identity::{self, ParentKind};
+    use sea_orm::QuerySelect;
+
+    if items.is_empty() {
+        return Ok(());
+    }
+    let file_ids: Vec<i32> = items.iter().map(|(file, _)| file.id).collect();
+    let mut album_titles: HashMap<i32, String> = HashMap::with_capacity(file_ids.len());
+    for chunk in file_ids.chunks(64) {
+        let rows = album_evidence::Entity::find()
+            .select_only()
+            .columns([
+                album_evidence::Column::FileId,
+                album_evidence::Column::TagTitle,
+            ])
+            .filter(album_evidence::Column::FileId.is_in(chunk.iter().copied()))
+            .into_tuple::<(i32, Option<String>)>()
+            .all(txn)
+            .await?;
+        for (id, title) in rows {
+            if let Some(title) = title {
+                album_titles.insert(id, title);
+            }
+        }
+    }
+
+    let mut buffer = PortableBatchBuffer::default();
+    let mut new_cache = Vec::new();
+    for (file, metadata) in items {
+        anyhow::ensure!(
+            !cancel_token.is_some_and(CancellationToken::is_cancelled),
+            "operation cancelled"
+        );
+        let file_id: Uuid = file.source_uuid.parse()?;
+        let disc = i32::try_from(metadata.disc.disc_number).ok();
+        let track = metadata
+            .audio
+            .track_number
+            .and_then(|t| i32::try_from(t).ok());
+        let track_number = track.and_then(|t| disc.unwrap_or(0).checked_mul(1000)?.checked_add(t));
+
+        // Artists
+        let artist_names: collections::BTreeSet<String> = metadata.artist_names().collect();
+        anyhow::ensure!(
+            artist_names.len() <= 128,
+            "too many artists for a single track"
+        );
+        let mut desired_artists = HashMap::new();
+        for name in artist_names {
+            let (id, name) = parent_for_tags(
+                txn,
+                ParentKind::Artist,
+                &name,
+                &file.source_uuid,
+                true,
+                parent_cache,
+                &mut new_cache,
+            )
+            .await?;
+            let artist_key = ObjectKey {
+                collection: Collection::Artists,
+                id,
+            };
+            if authored_parents.insert(artist_key.clone()) {
+                buffer.artists.push(portable_artists::ActiveModel {
+                    name: Set(name.clone()),
+                    group: Set(generate_group_name(&name)),
+                    source_uuid: Set(id.to_string()),
+                    ..Default::default()
+                });
+                pending_authors.push(PendingAuthor::Source(artist_key));
+            }
+            desired_artists.insert(id.to_string(), id);
+        }
+        for (parent, parent_id) in desired_artists {
+            let id = catalog_identity::membership(file_id, ParentKind::Artist, parent_id);
+            buffer.audio_artists.push(audio_artists::ActiveModel {
+                track_uuid: Set(file.source_uuid.clone()),
+                artist_uuid: Set(parent),
+                source_uuid: Set(id.to_string()),
+                ..Default::default()
+            });
+            pending_authors.push(PendingAuthor::Source(ObjectKey {
+                collection: Collection::FileArtists,
+                id,
+            }));
+        }
+
+        // Album
+        let tag_title = album_titles.remove(&file.id).unwrap_or_default();
+        let (album_id, album_name) = parent_for_tags(
+            txn,
+            ParentKind::Album,
+            &tag_title,
+            &file.source_uuid,
+            true,
+            parent_cache,
+            &mut new_cache,
+        )
+        .await?;
+        let album_key = ObjectKey {
+            collection: Collection::Albums,
+            id: album_id,
+        };
+        if authored_parents.insert(album_key.clone()) {
+            buffer.albums.push(portable_albums::ActiveModel {
+                group: Set(generate_group_name(&album_name)),
+                name: Set(album_name),
+                source_uuid: Set(album_id.to_string()),
+                ..Default::default()
+            });
+            pending_authors.push(PendingAuthor::Source(album_key));
+        }
+        buffer.track_albums.push(track_album_sources::ActiveModel {
+            track_uuid: Set(file.source_uuid.clone()),
+            album_uuid: Set(album_id.to_string()),
+            track_number: Set(track_number),
+            source_uuid: Set(file.source_uuid.clone()),
+            ..Default::default()
+        });
+
+        // Genres
+        let mut unique_genres = Vec::new();
+        if let Some(genres) = metadata.audio.base.genres.as_deref() {
+            for g in genres {
+                if !unique_genres.contains(g) {
+                    unique_genres.push(g.clone());
+                }
+            }
+        }
+        let genre_str = unique_genres.join("\\\\").to_uppercase();
+        let genre_names: collections::BTreeSet<_> =
+            genre::split_genres(&genre_str).into_iter().collect();
+        anyhow::ensure!(
+            genre_names.len() <= 128,
+            "too many genres for a single track"
+        );
+        let mut desired_genres = HashMap::new();
+        for name in genre_names {
+            let (id, name) = parent_for_tags(
+                txn,
+                ParentKind::Genre,
+                &name,
+                &file.source_uuid,
+                true,
+                parent_cache,
+                &mut new_cache,
+            )
+            .await?;
+            let genre_key = ObjectKey {
+                collection: Collection::Genres,
+                id,
+            };
+            if authored_parents.insert(genre_key.clone()) {
+                buffer.genres.push(genres::ActiveModel {
+                    name: Set(name.clone()),
+                    group: Set(generate_group_name(&name)),
+                    source_uuid: Set(id.to_string()),
+                    ..Default::default()
+                });
+                pending_authors.push(PendingAuthor::Source(genre_key));
+            }
+            desired_genres.insert(id.to_string(), id);
+        }
+        for (parent, parent_id) in desired_genres {
+            let id = catalog_identity::membership(file_id, ParentKind::Genre, parent_id);
+            buffer.file_genres.push(media_file_genres::ActiveModel {
+                track_uuid: Set(file.source_uuid.clone()),
+                genre_uuid: Set(parent),
+                source_uuid: Set(id.to_string()),
+                ..Default::default()
+            });
+            pending_authors.push(PendingAuthor::Source(ObjectKey {
+                collection: Collection::FileGenres,
+                id,
+            }));
+        }
+
+        pending_authors.push(PendingAuthor::Source(ObjectKey {
+            collection: Collection::Tracks,
+            id: file_id,
+        }));
+        pending_authors.push(PendingAuthor::Source(ObjectKey {
+            collection: Collection::TrackAlbums,
+            id: file_id,
+        }));
+    }
+
+    buffer.flush_on(txn).await?;
+    parent_cache.extend(new_cache);
+    Ok(())
+}
+
 fn parent_kind_tag(kind: migration::catalog_identity::ParentKind) -> u8 {
     use migration::catalog_identity::ParentKind;
     match kind {
