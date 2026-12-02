@@ -14,6 +14,11 @@ unexpected_cfgs = { level = "allow", check-cfg = ['cfg(tarpaulin)'] }
 [workspace.lints.clippy]
 absolute_paths = "warn"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # Hub tests create RSA device identities when pairing fresh nodes.
 [profile.test.package.num-bigint-dig]
 opt-level = 3
