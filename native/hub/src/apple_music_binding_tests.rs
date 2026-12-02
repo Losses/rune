@@ -1331,7 +1331,9 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
         Reply::fixture_status(503, "error_server.json"),
     );
     assert_eq!(binding.albums().await.unwrap().len(), 3);
-    until(|| reads() > 1).await;
+    // The failed read runs its whole retry policy (five attempts) before it ends. Wait for
+    // all of them, so a slow runner samples the finished read rather than one still mid-retry.
+    until(|| reads() == 6).await;
     // Once the failed read has ended, asking again starts no other for a minute.
     tokio_time::sleep(Duration::from_millis(300)).await;
     let failed = reads();

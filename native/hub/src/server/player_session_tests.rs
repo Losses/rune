@@ -35,7 +35,7 @@ use crate::messages::{
 use crate::node::{NodeContext, ReconnectConfig};
 use crate::request_owner::{CurrentPlayer, OpenLibrary};
 use crate::rpc::TargetRequest;
-use crate::test_wait::{TEST_DEADLINE, wait_until};
+use crate::test_wait::{HeavyDeadline, TEST_DEADLINE, wait_deadline, wait_until};
 use crate::utils::{
     files_to_playback_request, library_item_metadata, open_library_by_record_on_node,
     playback_implementation_for_item, record_library_item_played,
@@ -8912,7 +8912,7 @@ pub(super) async fn replicate_host_library_at(
     // One session for the whole replication: an incomplete pass resumes its work on the
     // next pass instead of abandoning it, as the background worker does.
     let session = TestPeerSession::default();
-    timeout(TEST_DEADLINE, async {
+    timeout(wait_deadline(), async {
         loop {
             match session
                 .pass(
@@ -11095,6 +11095,7 @@ async fn failed_handoff_resumes_a_source_whose_play_reopens_its_track() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Result<()> {
+    let _heavy = HeavyDeadline::enter();
     use crate::messages::{
         HandoffBlockId, HandoffRequest, MovePlaylistItemRequest, RemoveRequest,
         SetPlaybackModeRequest, TakeBackHandoffBlockRequest,
