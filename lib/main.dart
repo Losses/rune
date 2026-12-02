@@ -39,6 +39,10 @@ import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
 import 'utils/rune_log.dart';
 import 'utils/platform.dart';
+import 'utils/gpu_info.dart';
+import 'utils/msix_package.dart';
+import 'utils/warmup_shaders_mode.dart';
+import 'utils/warmup_shaders_option.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
 import 'utils/close_manager.dart';
@@ -122,6 +126,10 @@ late bool cafeMode;
 
 void main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (warmupShadersAtLaunch(arguments)) {
+    await _warmupShadersAndExit(arguments);
+    return;
+  }
   PlatformDispatcher.instance.onError = (error, stack) {
     if (error is! RequestFailure) return false;
     if (error.needsServiceSignIn) return true;
@@ -394,6 +402,22 @@ void main(List<String> arguments) async {
       }
     });
   }
+}
+
+/// The silent `--warmup-shaders` launch: no Rust hub, no tray, no library,
+/// no window show (the Windows runner keeps its window hidden in this mode).
+/// One frame still renders, because the engine's GPU context must exist for
+/// the 1x1 warmup draws to reach ANGLE's shader compiler and disk cache.
+Future<void> _warmupShadersAndExit(List<String> arguments) async {
+  StorageKeyManager.initialize(profileAtLaunch(arguments));
+  runApp(const SizedBox.shrink());
+  await WidgetsBinding.instance.endOfFrame;
+  await runShaderWarmupMode(
+    start: VisualizerShaderWarmup.instance.start,
+    resolveTier: () => resolveWarmupTier(SettingsManager()),
+    buildSignature: executableBuildSignature(),
+    exitProcess: exit,
+  );
 }
 
 void mainLoop(
@@ -881,6 +905,41 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         ),
       );
     }
+
+    if (Platform.isWindows && isMsixPackage()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_warmupMsixShaders());
+      });
+    }
+  }
+
+  /// MSIX/Store builds cannot run a post-install warmup executable, so the
+  /// first launch of each build warms the shaders at idle instead. The run
+  /// yields between shaders and is a no-op once the build's signature is
+  /// stored; a library scan starting or ending takes the run over or cancels
+  /// it, and the next launch tries again.
+  Future<void> _warmupMsixShaders() async {
+    try {
+      // Let the GPU tier resolve before choosing which shaders to compile.
+      await GpuInfo.getPerformance().timeout(const Duration(seconds: 30));
+    } on Object catch (error) {
+      warn$('Could not resolve the GPU tier for shader warmup: $error');
+    }
+    if (!mounted || _warmupActive) return;
+    final tierProvider = Provider.of<VisualizerTierProvider?>(
+      context,
+      listen: false,
+    );
+    if (tierProvider == null) return;
+    final scenesProvider = Provider.of<VisualizerScenesProvider?>(
+      context,
+      listen: false,
+    );
+    await VisualizerShaderWarmup.instance.start(
+      tier: tierProvider.effectiveTier,
+      disabledScenePaths: scenesProvider?.disabledScenePaths ?? const <String>{},
+      buildSignature: executableBuildSignature(),
+    );
   }
 
   Future<void> _recoverFailedStartupOpen(LibraryOpenStateProvider libraryPath) {
@@ -1011,15 +1070,6 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     }
   }
 
-  static String _buildSignature() {
-    try {
-      final stat = File(Platform.resolvedExecutable).statSync();
-      return '${stat.modified.millisecondsSinceEpoch}:${stat.size}';
-    } catch (_) {
-      return 'unknown';
-    }
-  }
-
   void _updateShaderWarmup() {
     if (!mounted) return;
     final active = _libraryManager?.hasActiveInitializationWork ?? false;
@@ -1040,7 +1090,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
           tier: tierProvider.effectiveTier,
           disabledScenePaths:
               scenesProvider?.disabledScenePaths ?? const <String>{},
-          buildSignature: _buildSignature(),
+          buildSignature: executableBuildSignature(),
         ),
       );
     } else {

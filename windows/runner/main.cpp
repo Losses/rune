@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -14,26 +15,37 @@ auto bdw = bitsdojo_window_configure(BDW_CUSTOM_FRAME | BDW_HIDE_ON_STARTUP);
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
-  // Create a mutex
-  HANDLE hMutex = CreateMutex(NULL, TRUE, L"Rune_SingleInstance_Mutex");
+  std::vector<std::string> command_line_arguments =
+      GetCommandLineArguments();
+  const bool warmup_shaders =
+      std::find(command_line_arguments.begin(), command_line_arguments.end(),
+                "--warmup-shaders") != command_line_arguments.end();
+
+  // The silent shader warmup runs beside a normal instance, so it takes its
+  // own mutex. A second warmup has nothing to add and exits successfully.
+  HANDLE hMutex =
+      CreateMutex(NULL, TRUE, warmup_shaders ? L"Rune_ShaderWarmup_Mutex"
+                                             : L"Rune_SingleInstance_Mutex");
   DWORD dwError = GetLastError();
-  
+
   // If the mutex already exists, it means another instance is running
   if (dwError == ERROR_ALREADY_EXISTS) {
-    // Find the existing window
-    HWND hwnd = ::FindWindow(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Rune");
-    if (hwnd != NULL) {
-      // If the window is minimized, restore it
-      if (::IsIconic(hwnd)) {
-        ::ShowWindow(hwnd, SW_RESTORE);
+    if (!warmup_shaders) {
+      // Find the existing window
+      HWND hwnd = ::FindWindow(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Rune");
+      if (hwnd != NULL) {
+        // If the window is minimized, restore it
+        if (::IsIconic(hwnd)) {
+          ::ShowWindow(hwnd, SW_RESTORE);
+        }
+        // Bring the window to the foreground
+        ::SetForegroundWindow(hwnd);
       }
-      // Bring the window to the foreground
-      ::SetForegroundWindow(hwnd);
     }
     // Release the mutex handle
     ReleaseMutex(hMutex);
     CloseHandle(hMutex);
-    return EXIT_FAILURE;
+    return warmup_shaders ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 
   // Attach to console when present (e.g., 'flutter run') or create a
@@ -48,15 +60,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   flutter::DartProject project(L"data");
 
-  std::vector<std::string> command_line_arguments =
-      GetCommandLineArguments();
-
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
+  // The warmup needs the engine's GPU context but never a visible window:
+  // the window stays unshown, so nothing flashes on screen or in the taskbar.
+  FlutterWindow window(project, /*show_on_first_frame=*/!warmup_shaders);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
-  if (!window.Create(L"Rune", origin, size)) {
+  // A distinct title keeps FindWindow (single-instance activation) from
+  // matching the warmup's hidden window.
+  if (!window.Create(warmup_shaders ? L"Rune Shader Warmup" : L"Rune", origin,
+                     size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
