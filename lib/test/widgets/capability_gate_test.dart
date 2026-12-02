@@ -646,11 +646,11 @@ void main() {
             create: (_) => _LibraryOpenStateProvider(
               openRecord: const LibraryRecordSummary(
                 shareSync: false,
-                recordId: 'local-record',
+                recordId: 'replica-record',
                 alias: 'Music',
-                kind: LibraryRecordKindSummaryLocal(
+                kind: LibraryRecordKindSummaryReplica(
                   libraryId: 'library-id',
-                  path: '/music',
+                  ownerFingerprint: 'owner-fp',
                 ),
               ),
             ),
@@ -668,6 +668,55 @@ void main() {
     await tester.pump();
     expect(offered(), isTrue);
   });
+
+  testWidgets(
+    'offline selection is hidden for local, opendal, and remote-control libraries',
+    (tester) async {
+      final provider = RequestCapabilitiesProvider(
+        changes: const Stream.empty(),
+        initial: snapshot(),
+      );
+      addTearDown(provider.dispose);
+
+      for (final kind in const [
+        LibraryRecordKindSummaryLocal(libraryId: 'library-id', path: '/music'),
+        LibraryRecordKindSummaryOpenDal(
+          libraryId: 'library-id',
+          service: OpenDalServiceKind.webDav,
+          endpoint: 'https://dav.example.com',
+          root: '/music',
+        ),
+        LibraryRecordKindSummaryRemoteControl(fingerprint: 'peer-fp'),
+      ]) {
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<RequestCapabilitiesProvider>.value(
+                value: provider,
+              ),
+              ChangeNotifierProvider<LibraryOpenStateProvider>(
+                create: (_) => _LibraryOpenStateProvider(
+                  openRecord: LibraryRecordSummary(
+                    shareSync: false,
+                    recordId: 'record',
+                    alias: 'Music',
+                    kind: kind,
+                  ),
+                ),
+              ),
+            ],
+            child: const SizedBox(key: Key('menu-host')),
+          ),
+        );
+        expect(
+          supportsOfflineSelection(
+            tester.element(find.byKey(const Key('menu-host'))),
+          ),
+          isFalse,
+        );
+      }
+    },
+  );
 
   testWidgets('PlaybackStatusProvider maps playback states to button icons', (
     tester,

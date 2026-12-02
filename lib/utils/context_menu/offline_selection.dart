@@ -13,12 +13,12 @@ import '../api/request_failure.dart';
 import '../l10n.dart';
 import '../dialogs/information/error.dart';
 
-/// The offline selection is kept in the open library's database, which a service library
-/// does not have on this device. The hub says whether the open library has one.
+/// Offline selection applies only to replica libraries whose remote tracks can
+/// be kept locally via download rules, when the hub advertises support.
 bool supportsOfflineSelection(BuildContext context) {
   final record = context.read<LibraryOpenStateProvider>().openRecord;
   return record != null &&
-      record.kind is! LibraryRecordKindSummaryRemoteControl &&
+      record.kind is LibraryRecordKindSummaryReplica &&
       capabilityForRequest(
             context,
             (capabilities) => capabilities.setDownloadRuleRequest,
