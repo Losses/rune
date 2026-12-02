@@ -97,7 +97,11 @@ pub trait TypedRequest {
 
 rinf::write_interface!();
 
-#[tokio::main(flavor = "current_thread")]
+// Scan/maintenance handlers drive async work through `Handle::block_on` from
+// `spawn_blocking` threads. On a current_thread runtime the single worker must
+// also poll the I/O reactor, so any stall on it freezes both UI RPCs and
+// background scans; a bounded multi-thread runtime keeps the reactor moving.
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     if let Err(e) = default_provider().install_default() {
         panic!("{e:#?}");

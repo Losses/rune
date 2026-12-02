@@ -335,10 +335,8 @@ impl LibraryPool {
         self: &Arc<Self>,
         library_id: Uuid,
     ) -> Result<Option<LibraryHandle>> {
-        if !self.served_library_ids().await?.contains(&library_id) {
-            return Ok(None);
-        }
-        self.acquire(library_id).await.map(Some)
+        self.acquire_served_with_use(library_id, LibraryUse::Request)
+            .await
     }
 
     /// Acquire a served library for background work without counting the pass as user activity.
@@ -346,10 +344,41 @@ impl LibraryPool {
         self: &Arc<Self>,
         library_id: Uuid,
     ) -> Result<Option<LibraryHandle>> {
-        if !self.served_library_ids().await?.contains(&library_id) {
-            return Ok(None);
+        self.acquire_served_with_use(library_id, LibraryUse::Background)
+            .await
+    }
+
+    /// A served library is every catalog in the registry plus any library the UI holds
+    /// open. The record is fetched once and passed down, so acquiring does not read the
+    /// registry a second time in the same call path.
+    async fn acquire_served_with_use(
+        self: &Arc<Self>,
+        library_id: Uuid,
+        library_use: LibraryUse,
+    ) -> Result<Option<LibraryHandle>> {
+        // A library the UI holds open is served without reading the registry at all.
+        if self
+            .entries
+            .lock()
+            .await
+            .get(&library_id)
+            .is_some_and(|entry| entry.ui_users > 0)
+        {
+            return self
+                .acquire_with_use(library_id, library_use)
+                .await
+                .map(Some);
         }
-        self.acquire_background(library_id).await.map(Some)
+        let descriptor = LibraryRegistry::load(&self.config_dir)?
+            .catalog(library_id)
+            .ok()
+            .cloned();
+        let Some(descriptor) = descriptor else {
+            return Ok(None);
+        };
+        self.acquire_with_descriptor(library_id, library_use, Some(descriptor))
+            .await
+            .map(Some)
     }
 
     /// Acquire an existing connection or open the registered library once.
@@ -368,46 +397,77 @@ impl LibraryPool {
         library_id: Uuid,
         library_use: LibraryUse,
     ) -> Result<LibraryHandle> {
+        self.acquire_with_descriptor(library_id, library_use, None)
+            .await
+    }
+
+    /// `descriptor` is a record this call path already fetched; `None` loads it on demand.
+    async fn acquire_with_descriptor(
+        self: &Arc<Self>,
+        library_id: Uuid,
+        library_use: LibraryUse,
+        descriptor: Option<LibraryRecord>,
+    ) -> Result<LibraryHandle> {
         // Keep initialization alive if a worker is cancelled while waiting for it. Dropping
         // the future while migrations are in flight would release the serialization lock
         // before SQLite has necessarily stopped executing the migration statements.
         let pool = self.clone();
-        tokio::spawn(async move { pool.acquire_inner(library_id, library_use).await })
-            .await
-            .context("Library acquisition task failed")?
+        tokio::spawn(async move {
+            pool.acquire_inner(library_id, library_use, descriptor)
+                .await
+        })
+        .await
+        .context("Library acquisition task failed")?
     }
 
     /// Acquire a library for a WebSocket request with request-boundary errors.
     pub async fn acquire_for_request(self: &Arc<Self>, library_id: Uuid) -> Result<LibraryHandle> {
-        let registry = LibraryRegistry::load(&self.config_dir)
-            .context("Could not read the library registry")?;
-        if !registry.catalog(library_id).is_ok() {
+        let descriptor = LibraryRegistry::load(&self.config_dir)
+            .context("Could not read the library registry")?
+            .catalog(library_id)
+            .ok()
+            .cloned();
+        let Some(descriptor) = descriptor else {
             return Err(ExpectedError::NotFound { what: "library" }.into());
-        }
-        self.acquire(library_id).await.map_err(|error| {
-            Error::new(ExpectedRequestError::Unavailable {
-                what: "addressed library",
+        };
+        self.acquire_with_descriptor(library_id, LibraryUse::Request, Some(descriptor))
+            .await
+            .map_err(|error| {
+                Error::new(ExpectedRequestError::Unavailable {
+                    what: "addressed library",
+                })
+                .context(error)
             })
-            .context(error)
-        })
     }
 
     async fn acquire_inner(
         self: &Arc<Self>,
         library_id: Uuid,
         library_use: LibraryUse,
+        descriptor: Option<LibraryRecord>,
     ) -> Result<LibraryHandle> {
         let mut entries = self.entries.lock().await;
-        let descriptor = LibraryRegistry::load(&self.config_dir)?
-            .catalog(library_id)?
-            .clone();
+        // A library that is already open needs no registry read: the handle comes from its
+        // entry, and the access check uses the record this call path already fetched or
+        // the one the entry was opened with.
+        if let Some(entry) = entries.get(&library_id) {
+            let descriptor = descriptor.as_ref().unwrap_or(&entry.resources.descriptor);
+            ensure!(
+                descriptor.access_level() != Some(LibraryAccess::NotShared),
+                "Library access revoked"
+            );
+            return Ok(self.handle_with_use(entry, library_use));
+        }
+        let descriptor = match descriptor {
+            Some(descriptor) => descriptor,
+            None => LibraryRegistry::load(&self.config_dir)?
+                .catalog(library_id)?
+                .clone(),
+        };
         ensure!(
             descriptor.access_level() != Some(LibraryAccess::NotShared),
             "Library access revoked"
         );
-        if let Some(entry) = entries.get(&library_id) {
-            return Ok(self.handle_with_use(entry, library_use));
-        }
         let root = descriptor
             .root(&self.config_dir)
             .context("Catalog has no storage root")?;
@@ -632,7 +692,28 @@ impl LibraryPool {
             })
             .map(|(id, _)| *id)
             .collect();
-        for id in idle {
+        Self::close_entries(&mut entries, idle).await
+    }
+
+    /// Close every library no handle still references, ignoring the idle clock.
+    /// Used at node shutdown so the open library's WAL is folded and its writer
+    /// counter persisted before the process exits; the idle path would skip it
+    /// because releasing the UI refreshes `last_released`.
+    pub(crate) async fn close_all(&self) -> Result<()> {
+        let mut entries = self.entries.lock().await;
+        let (closeable, held): (Vec<_>, Vec<_>) = entries.keys().copied().partition(|id| {
+            entries
+                .get(id)
+                .is_some_and(|entry| Arc::strong_count(&entry.resources) == 1)
+        });
+        for id in held {
+            log::warn!("Library {id} is still in use at shutdown; leaving it open");
+        }
+        Self::close_entries(&mut entries, closeable).await
+    }
+
+    async fn close_entries(entries: &mut HashMap<Uuid, Entry>, ids: Vec<Uuid>) -> Result<()> {
+        for id in ids {
             if let Some(entry) = entries.get(&id) {
                 entry
                     .resources
@@ -1227,6 +1308,55 @@ mod tests {
         assert!(wal_path.exists());
         assert_eq!(wal_path.metadata()?.len(), 0);
         observer.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_checkpoints_wal_of_a_freshly_used_ui_library() -> Result<()> {
+        let f = Fixture::new(true).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let handle = f.pool.acquire_ui(id).await?;
+        let DbPlacement::Redirected { storage_key } = handle.descriptor.db_placement().unwrap()
+        else {
+            panic!("redirected fixture");
+        };
+        handle
+            .main_db
+            .execute_unprepared("CREATE TABLE shutdown_wal_probe (value INTEGER NOT NULL)")
+            .await?;
+        handle
+            .main_db
+            .execute_unprepared("INSERT INTO shutdown_wal_probe (value) VALUES (1)")
+            .await?;
+        let wal_path = f.dir.path().join(storage_key.to_string()).join(".0.db-wal");
+        assert!(wal_path.metadata()?.len() > 0);
+        let database_path = f.dir.path().join(storage_key.to_string()).join(".0.db");
+        let observer = SqliteConnectOptions::new()
+            .filename(database_path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .connect()
+            .await?;
+        // The UI is still registered and the idle clock fresh: the idle path
+        // would keep this library open, shutdown must not.
+        drop(handle);
+        f.pool.close_all().await?;
+        assert!(!f.pool.entries.lock().await.contains_key(&id));
+        assert!(wal_path.exists());
+        assert_eq!(wal_path.metadata()?.len(), 0);
+        observer.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_leaves_a_referenced_library_open() -> Result<()> {
+        let f = Fixture::new(false).await?;
+        let id = f.descriptor.catalog_library_id().unwrap();
+        let held = f.pool.acquire(id).await?;
+        f.pool.close_all().await?;
+        assert!(f.pool.entries.lock().await.contains_key(&id));
+        drop(held);
+        f.pool.close_all().await?;
+        assert!(!f.pool.entries.lock().await.contains_key(&id));
         Ok(())
     }
 

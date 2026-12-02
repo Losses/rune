@@ -3,6 +3,8 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::{Mutex as StdMutex, OnceLock},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +19,101 @@ use crate::credentials::{CredentialRef, CredentialStore, CredentialStoreError};
 use anyhow::Error;
 
 static REGISTRY_WRITE: Mutex<()> = Mutex::const_new(());
+
+/// The registry file's identity for cache validation: its length and modification time,
+/// or `Missing` when the file does not exist. Filesystems with coarse timestamp
+/// granularity can give two different writes the same fingerprint, so `save` replaces
+/// the cache entry itself instead of relying on the fingerprint alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistryFingerprint {
+    Missing,
+    Present { len: u64, mtime: Option<SystemTime> },
+}
+
+impl RegistryFingerprint {
+    /// `None` when the file cannot be stat'ed at all, in which case the cache is bypassed.
+    fn stat(path: &Path) -> Option<Self> {
+        match fs::metadata(path) {
+            Ok(metadata) => Some(Self::Present {
+                len: metadata.len(),
+                mtime: metadata.modified().ok(),
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(Self::Missing),
+            Err(_) => None,
+        }
+    }
+}
+
+struct CachedRegistry {
+    fingerprint: RegistryFingerprint,
+    registry: LibraryRegistry,
+}
+
+/// Process-wide cache of parsed registries keyed by the canonical registry file path.
+/// `load` is sync and runs on runtime threads several times a second, so a hit returns
+/// the cached registry after a single `stat`, without reading or parsing the file.
+static REGISTRY_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedRegistry>>> = OnceLock::new();
+
+fn registry_cache() -> &'static StdMutex<HashMap<PathBuf, CachedRegistry>> {
+    REGISTRY_CACHE.get_or_init(StdMutex::default)
+}
+
+/// The cache key of a registry file: its path under the canonical configuration
+/// directory when that resolves, else the lexically normalized path.
+fn registry_cache_key(path: &Path) -> PathBuf {
+    if let Some(dir) = path.parent().and_then(|dir| fs::canonicalize(dir).ok())
+        && let Some(name) = path.file_name()
+    {
+        return dir.join(name);
+    }
+    path.components().collect()
+}
+
+fn cached_registry(key: &Path, fingerprint: RegistryFingerprint) -> Option<LibraryRegistry> {
+    registry_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .map(|entry| entry.registry.clone())
+}
+
+fn cache_registry(key: PathBuf, fingerprint: RegistryFingerprint, registry: &LibraryRegistry) {
+    registry_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            key,
+            CachedRegistry {
+                fingerprint,
+                registry: registry.clone(),
+            },
+        );
+}
+
+/// Counts actual reads of each registry file, so tests can tell a cache hit apart from a
+/// re-read of unchanged bytes.
+#[cfg(test)]
+static REGISTRY_READS: StdMutex<BTreeMap<PathBuf, usize>> = StdMutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn note_registry_read(key: &Path) {
+    *REGISTRY_READS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(key.to_owned())
+        .or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn registry_reads(key: &Path) -> usize {
+    REGISTRY_READS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
 
 /// A stable, node-local identity for one registry entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -730,7 +827,7 @@ enum LegacyAuthority {
     Hosted { fingerprint: String },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RemovedRedirectedCatalog {
     library_id: Uuid,
     authority: LegacyAuthority,
@@ -749,6 +846,7 @@ fn check_version(data: &[u8]) -> Result<()> {
 }
 
 /// The libraries known to this node, stored under its configuration directory.
+#[derive(Clone)]
 pub struct LibraryRegistry {
     pub libraries: Vec<LibraryRecord>,
     pub invalid: Vec<(LibraryRecordId, InvalidRecord)>,
@@ -794,6 +892,18 @@ impl LibraryRegistry {
 
     fn load_inner(config_dir: &Path, persist_conversion: bool) -> Result<Self> {
         let path = config_dir.join("libraries.json");
+        let key = registry_cache_key(&path);
+        let fingerprint = RegistryFingerprint::stat(&path);
+        // A writer that persists a v2 conversion always reads the file itself, so a plain
+        // load's cache entry cannot stand in for it.
+        if !persist_conversion
+            && let Some(fingerprint) = fingerprint
+            && let Some(cached) = cached_registry(&key, fingerprint)
+        {
+            return Ok(cached);
+        }
+        #[cfg(test)]
+        note_registry_read(&key);
         let mut hidden_records = Vec::new();
         let loaded = match fs::read(&path) {
             Ok(data) => match validate_registry_version(&data) {
@@ -893,7 +1003,7 @@ impl LibraryRegistry {
         }
         let invalid_ids: HashSet<_> = invalid.iter().map(|(id, _)| *id).collect();
         libraries.retain(|record| !invalid_ids.contains(&record.record_id));
-        Ok(Self {
+        let registry = Self {
             libraries,
             invalid,
             invalid_records,
@@ -902,7 +1012,15 @@ impl LibraryRegistry {
             last_open_record,
             removed_redirected_catalogs,
             path,
-        })
+        };
+        // Cache under the fingerprint taken before the read: when the file changes while
+        // it is being read, the stored fingerprint no longer matches and the next load
+        // reads the file again. `save` replaces the entry itself, which also covers its
+        // own writes on filesystems whose timestamps are too coarse for a new fingerprint.
+        if let Some(fingerprint) = fingerprint {
+            cache_registry(key, fingerprint, &registry);
+        }
+        Ok(registry)
     }
     pub fn record(&self, record_id: LibraryRecordId) -> Result<&LibraryRecord> {
         if let Some((_, invalid)) = self.invalid.iter().find(|(id, _)| *id == record_id) {
@@ -1230,7 +1348,13 @@ impl LibraryRegistry {
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result
+        result?;
+        // Replace the cache entry with the state just written, so the next load sees it
+        // immediately even when this write shares its fingerprint with the previous file.
+        if let Some(fingerprint) = RegistryFingerprint::stat(&self.path) {
+            cache_registry(registry_cache_key(&self.path), fingerprint, self);
+        }
+        Ok(())
     }
 }
 
@@ -3303,5 +3427,165 @@ mod tests {
         );
         let loaded = LibraryRegistry::load(dir.path()).unwrap();
         assert_eq!(loaded.last_open_record, Some(valid.record_id));
+    }
+
+    fn cache_key_of(dir: &Path) -> PathBuf {
+        registry_cache_key(&dir.join("libraries.json"))
+    }
+
+    #[test]
+    fn repeated_loads_are_served_from_the_cache_without_reading_the_file() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        // A missing file is cached as well: repeated loads read it only once.
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert_eq!(registry_reads(&key), 1);
+
+        let record = native_record(Uuid::new_v4(), "/music");
+        write_registry_values(dir.path(), vec![to_value(&record)], None);
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.libraries, vec![record.clone()]);
+        assert_eq!(registry_reads(&key), 2);
+        for _ in 0..10 {
+            assert_eq!(
+                LibraryRegistry::load(dir.path()).unwrap().libraries,
+                vec![record.clone()]
+            );
+        }
+        assert_eq!(registry_reads(&key), 2);
+    }
+
+    #[tokio::test]
+    async fn save_refreshes_the_cache_so_the_next_load_is_fresh_without_a_read() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let first = native_record(Uuid::new_v4(), "/first");
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries.push(first.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Same-length write: on filesystems with coarse timestamps the file fingerprint
+        // can stay identical, so only the save-side cache replacement makes this fresh.
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries[0].alias = "Other".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let reads_before_load = registry_reads(&key);
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.libraries.len(), 1);
+        assert_eq!(loaded.libraries[0].record_id, first.record_id);
+        assert_eq!(loaded.libraries[0].alias, "Other");
+        assert_eq!(registry_reads(&key), reads_before_load);
+    }
+
+    #[test]
+    fn external_modification_of_the_file_invalidates_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let first = native_record(Uuid::new_v4(), "/first");
+        write_registry_values(dir.path(), vec![to_value(&first)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone()]
+        );
+        let reads = registry_reads(&key);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone()]
+        );
+        assert_eq!(registry_reads(&key), reads);
+
+        // Different length: the fingerprint no longer matches, so the file is re-read.
+        let second = native_record(Uuid::new_v4(), "/second");
+        write_registry_values(dir.path(), vec![to_value(&first), to_value(&second)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone(), second]
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+        // The re-read state is cached again.
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries.len(),
+            2
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+    }
+
+    #[test]
+    fn external_same_length_rewrite_with_a_new_mtime_invalidates_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let first = native_record(Uuid::new_v4(), "/first");
+        write_registry_values(dir.path(), vec![to_value(&first)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone()]
+        );
+        let reads = registry_reads(&key);
+
+        // Same length, different content: only the modification time tells the writes
+        // apart. Wait out coarse filesystem timestamp granularity so it really changes.
+        let path = dir.path().join("libraries.json");
+        let original_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut changed = first.clone();
+        changed.alias = "Other".into();
+        let mut changed_mtime = original_mtime;
+        for _ in 0..60 {
+            write_registry_values(dir.path(), vec![to_value(&changed)], None);
+            changed_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+            if changed_mtime != original_mtime {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_ne!(changed_mtime, original_mtime);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![changed]
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+    }
+
+    #[test]
+    fn external_deletion_and_recreation_of_the_file_invalidates_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let record = native_record(Uuid::new_v4(), "/music");
+        write_registry_values(dir.path(), vec![to_value(&record)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![record]
+        );
+        let reads = registry_reads(&key);
+        fs::remove_file(dir.path().join("libraries.json")).unwrap();
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+        let recreated = native_record(Uuid::new_v4(), "/music2");
+        write_registry_values(dir.path(), vec![to_value(&recreated)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![recreated]
+        );
+        assert_eq!(registry_reads(&key), reads + 2);
     }
 }

@@ -460,16 +460,17 @@ async fn connect_main_db_from_storage_info(
     let mut connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
     // Bound both pool size and per-connection page cache so worst-case memory
     // stays <= 64 MiB on desktop (4 x 16 MiB) and <= 16 MiB on mobile (2 x 8 MiB).
-    // For DELETE-mode (portable / network-share) databases, cap the pool at 2 and
-    // allow a longer busy_timeout so SMB/NAS file-lock round-trips do not fail with
-    // SQLITE_BUSY during concurrent maintenance and scans.
+    // DELETE-mode (portable / network-share) databases serialize writers against
+    // readers inside SQLite, but readers still run concurrently with each other.
+    // A pool of 2 lets one write transaction plus one busy reader starve every
+    // other acquire, so desktop keeps 4 connections and a longer busy_timeout so
+    // SMB/NAS file-lock round-trips do not fail with SQLITE_BUSY during
+    // concurrent maintenance and scans.
     let (max_connections, cache_size_kib): (u32, &str) =
         if cfg!(any(target_os = "ios", target_os = "android")) {
             (2, "-8192")
-        } else if wal_enabled {
-            (4, "-16384")
         } else {
-            (2, "-16384")
+            (4, "-16384")
         };
     let busy_timeout = if wal_enabled {
         Duration::from_secs(5)
@@ -772,6 +773,17 @@ mod journal_mode_tests {
             -16384
         };
         assert_eq!(pragma_i64(&db, "cache_size").await?, expected_cache);
+        let expected_connections = if cfg!(any(target_os = "ios", target_os = "android")) {
+            2
+        } else {
+            4
+        };
+        assert_eq!(
+            db.get_sqlite_connection_pool()
+                .options()
+                .get_max_connections(),
+            expected_connections
+        );
         db.close().await?;
         Ok(())
     }
@@ -793,6 +805,19 @@ mod journal_mode_tests {
         assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
         // synchronous: EXTRA == 3, required for crash safety without WAL
         assert_eq!(pragma_i64(&db, "synchronous").await?, 3);
+        // Readers run concurrently in DELETE mode; the desktop pool must not
+        // starve behind one writer plus one busy reader.
+        let expected_connections = if cfg!(any(target_os = "ios", target_os = "android")) {
+            2
+        } else {
+            4
+        };
+        assert_eq!(
+            db.get_sqlite_connection_pool()
+                .options()
+                .get_max_connections(),
+            expected_connections
+        );
         db.close().await?;
         Ok(())
     }
