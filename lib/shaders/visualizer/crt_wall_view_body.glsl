@@ -21,6 +21,10 @@ uniform sampler2D uCovers;
 uniform sampler2D uPlastic;
 uniform sampler2D uPlasticTone;
 
+// The cover atlas flags whether anything is playing in its first texel. Every
+// reader wants the same answer, so it is fetched once per fragment.
+bool coversPlaying;
+
 const float BAY = 2.4;
 const float BLOCK = 1.6;
 const float SIDE_GAP = 0.04;
@@ -64,118 +68,98 @@ vec3 sizeOf(int m) {
   return vec3(0.52, 0.7, 0.48);
 }
 
-struct Model {
-  vec3 size;
-  vec4 screen;
-  vec4 panel;
-  vec4 grille;
-  vec3 knob_a;
-  vec3 knob_b;
-  vec2 style;
-};
+// Each part is fetched on its own: every call site is inlined, so a caller
+// that needs only the screen must not build the whole model.
+vec4 modelScreen(int m) {
+  if (m == 0) return vec4(0.03, 0.04, 0.345, 0.36);
+  if (m == 1) return vec4(0.04, 0.05, 0.5, 0.49);
+  if (m == 2) return vec4(0.05, 0.16, 0.81, 0.62);
+  if (m == 3) return vec4(0.025, 0.07, 0.315, 0.3);
+  if (m == 4) return vec4(0.3, 0.05, 0.77, 0.51);
+  if (m == 5) return vec4(0.04, 0.12, 0.54, 0.47);
+  return vec4(0.05, 0.3, 0.47, 0.66);
+}
 
-Model modelOf(int m) {
-  Model mod;
-  vec4 noGrille = vec4(-1.0);
-  if (m == 0) {
-    mod.size = vec3(0.46, 0.4, 0.4);
-    mod.screen = vec4(0.03, 0.04, 0.345, 0.36);
-    mod.panel = vec4(0.36, 0.035, 0.435, 0.365);
-    mod.grille = vec4(0.372, 0.06, 0.423, 0.2);
-    mod.knob_a = vec3(0.3975, 0.305, 0.021);
-    mod.knob_b = vec3(0.3975, 0.24, 0.015);
-    mod.style = vec2(0.0, 0.16);
-  } else if (m == 1) {
-    mod.size = vec3(0.66, 0.54, 0.5);
-    mod.screen = vec4(0.04, 0.05, 0.5, 0.49);
-    mod.panel = vec4(0.52, 0.04, 0.625, 0.5);
-    mod.grille = vec4(0.535, 0.07, 0.61, 0.27);
-    mod.knob_a = vec3(0.5725, 0.43, 0.028);
-    mod.knob_b = vec3(0.5725, 0.35, 0.021);
-    mod.style = vec2(0.0, 0.16);
-  } else if (m == 2) {
-    mod.size = vec3(0.86, 0.66, 0.6);
-    mod.screen = vec4(0.05, 0.16, 0.81, 0.62);
-    mod.panel = vec4(0.045, 0.03, 0.815, 0.135);
-    mod.grille = vec4(0.065, 0.045, 0.5, 0.12);
-    mod.knob_a = vec3(0.62, 0.0825, 0.03);
-    mod.knob_b = vec3(0.72, 0.0825, 0.03);
-    mod.style = vec2(0.0, 0.16);
-  } else if (m == 3) {
-    mod.size = vec3(0.34, 0.32, 0.34);
-    mod.screen = vec4(0.025, 0.07, 0.315, 0.3);
-    mod.panel = vec4(0.02, 0.012, 0.32, 0.058);
-    mod.grille = noGrille;
-    mod.knob_a = vec3(0.235, 0.035, 0.012);
-    mod.knob_b = vec3(0.285, 0.035, 0.012);
-    mod.style = vec2(0.0, 0.08);
-  } else if (m == 4) {
-    mod.size = vec3(0.8, 0.56, 0.5);
-    mod.screen = vec4(0.3, 0.05, 0.77, 0.51);
-    mod.panel = vec4(0.03, 0.18, 0.27, 0.51);
-    mod.grille = noGrille;
-    mod.knob_a = vec3(0.09, 0.1, 0.032);
-    mod.knob_b = vec3(0.21, 0.1, 0.032);
-    mod.style = vec2(1.0, 0.2);
-  } else if (m == 5) {
-    mod.size = vec3(0.58, 0.5, 0.52);
-    mod.screen = vec4(0.04, 0.12, 0.54, 0.47);
-    mod.panel = vec4(0.03, 0.02, 0.55, 0.095);
-    mod.grille = vec4(0.04, 0.035, 0.2, 0.08);
-    mod.knob_a = vec3(0.44, 0.0575, 0.016);
-    mod.knob_b = vec3(0.5, 0.0575, 0.016);
-    mod.style = vec2(0.0, 0.06);
-  } else {
-    mod.size = vec3(0.52, 0.7, 0.48);
-    mod.screen = vec4(0.05, 0.3, 0.47, 0.66);
-    mod.panel = vec4(0.07, 0.04, 0.45, 0.2);
-    mod.grille = noGrille;
-    mod.knob_a = vec3(0.17, 0.25, 0.025);
-    mod.knob_b = vec3(0.35, 0.25, 0.025);
-    mod.style = vec2(1.0, 0.3);
-  }
-  return mod;
+vec4 modelPanel(int m) {
+  if (m == 0) return vec4(0.36, 0.035, 0.435, 0.365);
+  if (m == 1) return vec4(0.52, 0.04, 0.625, 0.5);
+  if (m == 2) return vec4(0.045, 0.03, 0.815, 0.135);
+  if (m == 3) return vec4(0.02, 0.012, 0.32, 0.058);
+  if (m == 4) return vec4(0.03, 0.18, 0.27, 0.51);
+  if (m == 5) return vec4(0.03, 0.02, 0.55, 0.095);
+  return vec4(0.07, 0.04, 0.45, 0.2);
+}
+
+vec4 modelGrille(int m) {
+  if (m == 0) return vec4(0.372, 0.06, 0.423, 0.2);
+  if (m == 1) return vec4(0.535, 0.07, 0.61, 0.27);
+  if (m == 2) return vec4(0.065, 0.045, 0.5, 0.12);
+  if (m == 5) return vec4(0.04, 0.035, 0.2, 0.08);
+  return vec4(-1.0);
+}
+
+vec3 modelKnob(int m, int k) {
+  if (m == 0) return (k == 0) ? vec3(0.3975, 0.305, 0.021) : vec3(0.3975, 0.24, 0.015);
+  if (m == 1) return (k == 0) ? vec3(0.5725, 0.43, 0.028) : vec3(0.5725, 0.35, 0.021);
+  if (m == 2) return (k == 0) ? vec3(0.62, 0.0825, 0.03) : vec3(0.72, 0.0825, 0.03);
+  if (m == 3) return (k == 0) ? vec3(0.235, 0.035, 0.012) : vec3(0.285, 0.035, 0.012);
+  if (m == 4) return (k == 0) ? vec3(0.09, 0.1, 0.032) : vec3(0.21, 0.1, 0.032);
+  if (m == 5) return (k == 0) ? vec3(0.44, 0.0575, 0.016) : vec3(0.5, 0.0575, 0.016);
+  return (k == 0) ? vec3(0.17, 0.25, 0.025) : vec3(0.35, 0.25, 0.025);
+}
+
+// Screen corner radius, as a fraction of the screen's short half-axis.
+float modelRound(int m) {
+  if (m == 3) return 0.08;
+  if (m == 4) return 0.2;
+  if (m == 5) return 0.06;
+  if (m == 6) return 0.3;
+  return 0.16;
+}
+
+// Models 4 and 6 wear a woven panel; the rest are brushed metal.
+bool modelWeave(int m) {
+  return m == 4 || m == 6;
 }
 
 // ---- Bay / Column / Pile / Plan ----
 
 // Small whole numbers (0..7) held three bits each in one float, so a walk
 // keeps a bay's widths and a pile's models in one register each. Every value
-// stays below 2^24, where floats are exact. r8(i) is 1 / 8^i, exact.
-float r8(int i) {
-  if (i == 0) return 1.0;
-  if (i == 1) return 0.125;
-  if (i == 2) return 0.015625;
-  if (i == 3) return 0.001953125;
-  if (i == 4) return 0.000244140625;
-  if (i == 5) return 0.000030517578125;
-  if (i == 6) return 0.000003814697265625;
-  return 0.000000476837158203125;
+// stays below 2^24, where floats are exact.
+// 8^i from three exact power-of-two factors. Every packed read and write
+// inlines this, so three selects cost far less code than eight returns.
+float p8(int i) {
+  float v = (i >= 4) ? 4096.0 : 1.0;
+  int r = i - (i / 4) * 4;
+  v *= (r >= 2) ? 64.0 : 1.0;
+  v *= ((r - (r / 2) * 2) == 1) ? 8.0 : 1.0;
+  return v;
 }
 
+// Dividing by 8^i is exact, as it only shifts the exponent.
 int packedAt(float bits, int i) {
-  float v = floor(bits * r8(i));
+  float v = floor(bits / p8(i));
   return int(v - 8.0 * floor(v * 0.125));
 }
 
 struct Bay {
-  float x0;
-  float x1;
-  float x2;
-  float x3;
-  float x4;
-  float x5;
+  // boundaries 0..3, then 4 and 5
+  vec4 xA;
+  vec2 xB;
   // widest rank of columns 0..4, then the column count
   float w;
 };
 
+// One-hot column selector. GLES has no dynamic indexing, and a branch chain
+// per read and write is inlined into every step of every walk. Multiplying by
+// an exact 0 or 1 and adding an exact 0 leaves every other lane untouched.
+vec4 baySel(int i) {
+  return vec4(float(i == 0), float(i == 1), float(i == 2), float(i == 3));
+}
+
 float bayX(Bay b, int i) {
-  if (i == 0) return b.x0;
-  if (i == 1) return b.x1;
-  if (i == 2) return b.x2;
-  if (i == 3) return b.x3;
-  if (i == 4) return b.x4;
-  return b.x5;
+  return dot(b.xA, baySel(i)) + ((i == 4) ? b.xB.x : 0.0) + ((i >= 5) ? b.xB.y : 0.0);
 }
 
 int bayWidest(Bay b, int i) {
@@ -201,20 +185,16 @@ struct Column {
 };
 
 Column columnIn(Bay bay, float b, float kb, float x) {
-  int j = 0;
+  int cnt = bayCount(bay);
+  // Boundaries rise with index, so the columns left of x form a prefix and
+  // counting them locates the column without a four-step search.
+  vec4 gA = step(bay.xA, vec4(x)) * step(vec4(1.0, 2.0, 3.0, 4.0), vec4(float(cnt))) * vec4(0.0, 1.0, 1.0, 1.0);
+  float g4 = (4 < cnt && x >= bay.xB.x) ? 1.0 : 0.0;
+  int j = int(dot(gA, vec4(1.0)) + g4);
   Column c;
-  c.x0 = bay.x0;
-  c.x1 = bay.x1;
-  c.widest = bayWidest(bay, 0);
-  for (int k = 1; k < 5; k++) {
-    float bxk = bayX(bay, k);
-    if (k < bayCount(bay) && x >= bxk) {
-      j = k;
-      c.x0 = bxk;
-      c.x1 = bayX(bay, k + 1);
-      c.widest = bayWidest(bay, k);
-    }
-  }
+  c.x0 = bayX(bay, j);
+  c.x1 = bayX(bay, j + 1);
+  c.widest = bayWidest(bay, j);
   c.j = j;
   c.id = b * 8.0 + float(j) + kb * 1009.0;
   c.y0 = kb * BLOCK + bayLift(b);
@@ -231,15 +211,13 @@ struct Pile {
   float plinth;
 };
 
+// One-hot set selector, for the same reason as baySel.
+vec4 pileSel(int i) {
+  return vec4(float(i == 0), float(i == 1), float(i == 2), float(i == 3));
+}
+
 float pileY(Pile p, int i) {
-  if (i == 0) return p.yA.x;
-  if (i == 1) return p.yA.y;
-  if (i == 2) return p.yA.z;
-  if (i == 3) return p.yA.w;
-  if (i == 4) return p.yB.x;
-  if (i == 5) return p.yB.y;
-  if (i == 6) return p.yB.z;
-  return p.yB.w;
+  return dot(p.yA, pileSel(i)) + dot(p.yB, pileSel(i - 4));
 }
 
 int pileModel(Pile p, int i) {
@@ -272,22 +250,21 @@ Set setAt(Column c, Pile pile, float y) {
   s.y0 = c.y0;
   s.y1 = s.y0 + BLOCK;
   s.plinth = 0.0;
-  float y0 = pile.yA.x;
-  float y1 = pile.yA.y;
-  int model = pileModel(pile, 0);
   int cnt = pileCount(pile);
-  for (int j = 1; j < 7; j++) {
-    float pyj = pileY(pile, j);
-    if (j < cnt && y >= pyj) {
-      y0 = pyj;
-      y1 = pileY(pile, j + 1);
-      model = pileModel(pile, j);
-    }
-  }
-  float end = pileY(pile, cnt < 7 ? cnt : 7);
   if (cnt == 0 || y < pile.yA.x) {
     return s;
   }
+  // Boundaries rise with index, so the sets below y form a prefix and counting
+  // them locates the set without a six-step search. Lane L of gA is set L, and
+  // lane L of gB is set L + 4; set 0 is the fallback and set 7 is never a step.
+  float fc = float(cnt);
+  vec4 gA = step(pile.yA, vec4(y)) * step(vec4(1.0, 2.0, 3.0, 4.0), vec4(fc)) * vec4(0.0, 1.0, 1.0, 1.0);
+  vec4 gB = step(pile.yB, vec4(y)) * step(vec4(5.0, 6.0, 7.0, 8.0), vec4(fc)) * vec4(1.0, 1.0, 1.0, 0.0);
+  int j = int(dot(gA, vec4(1.0)) + dot(gB, vec4(1.0)));
+  float y0 = pileY(pile, j);
+  float y1 = pileY(pile, j + 1);
+  int model = pileModel(pile, j);
+  float end = pileY(pile, cnt);
   if (y >= end) {
     s.y0 = end;
     return s;
@@ -311,6 +288,53 @@ Set setAt(Column c, Pile pile, float y) {
 
 // ---- Plan readers from uState (crt_wall.rs layout) ----
 
+// Consecutive state floats share their address math and their Float24 decode.
+// Every lane runs exactly the operations rvReadStateF runs on its own, in the
+// same order, so the decoded values are unchanged.
+vec4 rvStateDecode(vec4 t0, vec4 t1, vec4 t2, vec4 t3) {
+  vec4 r = floor(vec4(t0.r, t1.r, t2.r, t3.r) * 255.0 + 0.5);
+  vec4 g = floor(vec4(t0.g, t1.g, t2.g, t3.g) * 255.0 + 0.5);
+  vec4 b = floor(vec4(t0.b, t1.b, t2.b, t3.b) * 255.0 + 0.5);
+  vec4 neg = step(vec4(128.0), r);
+  vec4 expBiased = r - 128.0 * neg;
+  vec4 nz = step(vec4(0.5), expBiased);
+  vec4 mant = (g * 256.0 + b) * (1.0 / 65536.0);
+  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec4(1.0)) - 63.0);
+}
+
+vec4 rvStateV4(float idx) {
+  vec4 k = floor(vec4(idx) + vec4(0.0, 1.0, 2.0, 3.0) + 0.001);
+  vec4 r = floor(k / 256.0);
+  vec4 col = k - r * 256.0;
+  vec4 row = 4.0 + r;
+  vec4 ux = (floor(col + 0.001) + 0.5) / 256.0;
+  vec4 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
+  return rvStateDecode(
+    texture(uState, vec2(ux.x, uy.x)),
+    texture(uState, vec2(ux.y, uy.y)),
+    texture(uState, vec2(ux.z, uy.z)),
+    texture(uState, vec2(ux.w, uy.w)));
+}
+
+vec2 rvStateV2(float idx) {
+  vec2 k = floor(vec2(idx) + vec2(0.0, 1.0) + 0.001);
+  vec2 r = floor(k / 256.0);
+  vec2 col = k - r * 256.0;
+  vec2 row = 4.0 + r;
+  vec2 ux = (floor(col + 0.001) + 0.5) / 256.0;
+  vec2 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
+  vec4 t0 = texture(uState, vec2(ux.x, uy.x));
+  vec4 t1 = texture(uState, vec2(ux.y, uy.y));
+  vec2 rr = floor(vec2(t0.r, t1.r) * 255.0 + 0.5);
+  vec2 gg = floor(vec2(t0.g, t1.g) * 255.0 + 0.5);
+  vec2 bb = floor(vec2(t0.b, t1.b) * 255.0 + 0.5);
+  vec2 neg = step(vec2(128.0), rr);
+  vec2 expBiased = rr - 128.0 * neg;
+  vec2 nz = step(vec2(0.5), expBiased);
+  vec2 mant = (gg * 256.0 + bb) * (1.0 / 65536.0);
+  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec2(1.0)) - 63.0);
+}
+
 int planRow(float b, float kb, float lift, vec2 corner) {
   float bi = b - corner.x;
   float ki = kb - (floor((corner.y - lift) / BLOCK) - float(PLAN_BLOCKS / 2));
@@ -325,16 +349,17 @@ Bay plannedBay(float b, float kb, float lift, vec2 corner, out int rowOut) {
   int r = planRow(b, kb, lift, corner);
   if (r >= 0) {
     float rBase = 676.0 + float(r) * PLAN_STRIDE;
-    vec2 key = rvReadStateV2(rBase);
+    vec2 key = rvStateV2(rBase);
     if (abs(key.x - b) < 0.25 && abs(key.y - kb) < 0.25) {
       rowOut = r;
-      vec4 xA = rvReadStateV4(rBase + 2.0);
-      vec2 xB = rvReadStateV2(rBase + 6.0);
-      // The five widest ranks come packed three bits each, as Bay.w holds them.
-      vec2 w = floor(rvReadStateV2(rBase + 8.0) + 0.5);
+      vec4 xA = rvStateV4(rBase + 2.0);
+      // Boundaries 4 and 5 and the two packed widest words are four consecutive
+      // floats, so one vector read covers all of them.
+      vec4 tail = rvStateV4(rBase + 6.0);
+      vec2 w = floor(tail.zw + 0.5);
       Bay bay;
-      bay.x0 = xA.x; bay.x1 = xA.y; bay.x2 = xA.z; bay.x3 = xA.w;
-      bay.x4 = xB.x; bay.x5 = xB.y;
+      bay.xA = xA;
+      bay.xB = tail.xy;
       bay.w = w.x + 32768.0 * w.y;
       return bay;
     }
@@ -343,10 +368,10 @@ Bay plannedBay(float b, float kb, float lift, vec2 corner, out int rowOut) {
   // used to fill it (nested loops over packed widths/models) was inlined into
   // every trace step and blew up the SkSL/ANGLE/FXC compile on Windows; the
   // plan covers the camera's view, so this only empties far off-screen bays.
+  float e1 = (b + 1.0) * BAY;
   Bay empty;
-  empty.x0 = b * BAY;
-  empty.x1 = (b + 1.0) * BAY;
-  empty.x2 = empty.x1; empty.x3 = empty.x1; empty.x4 = empty.x1; empty.x5 = empty.x1;
+  empty.xA = vec4(b * BAY, e1, e1, e1);
+  empty.xB = vec2(e1, e1);
   empty.w = 0.0;
   return empty;
 }
@@ -361,12 +386,13 @@ Pile plannedPile(int row, Column c) {
     return p;
   }
   float pBase = 676.0 + float(row) * PLAN_STRIDE + 10.0 + float(c.j) * PILE_STRIDE;
-  p.yA = rvReadStateV4(pBase);
-  p.yB = rvReadStateV4(pBase + 4.0);
-  // Models 0..3, then 4..6 with the set count, three bits each.
-  vec2 m = floor(rvReadStateV2(pBase + 8.0) + 0.5);
+  p.yA = rvStateV4(pBase);
+  p.yB = rvStateV4(pBase + 4.0);
+  // Models 0..3, then 4..6 with the set count, three bits each, then plinth.
+  vec4 tail = rvStateV4(pBase + 8.0);
+  vec2 m = floor(tail.xy + 0.5);
   p.m = m.x + 4096.0 * m.y;
-  p.plinth = rvReadStateF(pBase + 10.0);
+  p.plinth = tail.z;
   return p;
 }
 
@@ -416,7 +442,8 @@ Walk newWalk(vec2 corner) {
   Walk w;
   w.corner = corner;
   w.bayKey = vec2(1e9);
-  w.bay.x0 = 0.0; w.bay.x1 = 0.0; w.bay.x2 = 0.0; w.bay.x3 = 0.0; w.bay.x4 = 0.0; w.bay.x5 = 0.0;
+  w.bay.xA = vec4(0.0);
+  w.bay.xB = vec2(0.0);
   w.bay.w = 0.0;
   w.row = -1;
   w.pileKey = 1e9;
@@ -495,26 +522,17 @@ struct Screen {
   float roll;
 };
 
-int weightedChan(float u, float coverW, float coversCount) {
-  float snowW = max(rvReadParam(3.0), 0.0);
-  float scopeW = max(rvReadParam(4.0), 0.0);
-  float coverP = max(rvReadParam(5.0) * coverW * (coversCount > 0.5 ? 1.0 : 0.0), 0.0);
-  float x = u * max(snowW + scopeW + coverP, 1e-3);
+// The two channel picks a screen makes share everything but the step hash, so
+// the weights and the region hash are computed once for both.
+int chanPick(float kk, vec2 id, bool dark, float groupP, float regionU, float snowW, float scopeW, float wSum) {
+  if (dark) {
+    return 3;
+  }
+  float u = (cwHash(id + vec2(kk * 1.7, 9.1)) < groupP) ? regionU : cwHash(id * 2.11 + vec2(kk, 6.6));
+  float x = u * wSum;
   if (x < snowW) return 0;
   if (x < snowW + scopeW) return 1;
   return 2;
-}
-
-int channelOf(Set s, float kk, float stDark, float stSection, float coverW, float coversCount) {
-  float groupP = rvReadParam(9.0);
-  vec2 region = floor(s.centre.xy / vec2(1.8, 1.3));
-  if (cwHash(s.id * 1.37 + vec2(stSection, 4.4)) < stDark) {
-    return 3;
-  }
-  if (cwHash(s.id + vec2(kk * 1.7, 9.1)) < groupP) {
-    return weightedChan(cwHash(region + vec2(stSection * 7.1, 2.3)), coverW, coversCount);
-  }
-  return weightedChan(cwHash(s.id * 2.11 + vec2(kk, 6.6)), coverW, coversCount);
 }
 
 vec2 heroPicture(float heroKind, float heroPick, float coversCount) {
@@ -522,7 +540,7 @@ vec2 heroPicture(float heroKind, float heroPick, float coversCount) {
   int kind = int(floor(heroKind + 0.5));
   bool library = n > 1.5;
   float cell = 1.0 + floor(min(heroPick * float(int(max(n, 2.0)) - 1), max(n, 2.0) - 2.0));
-  bool playing = n > 0.5 && texture(uCovers, vec2(0.0625)).a > 0.5;
+  bool playing = n > 0.5 && coversPlaying;
   if (kind == 1 || kind == 3) {
     if ((kind == 3 || !library) && playing) {
       return vec2(2.0, COVER_AT);
@@ -549,14 +567,22 @@ Screen screenOf(Set s, float count, float stepAge, float stDark, float stSection
   float changeTime = rvReadParam(1.0);
   float h = cwHash(s.id + 2.9);
   float kk = floor(count * share + h);
-  sc.chan = channelOf(s, kk, stDark, stSection, coverW, coversCount);
+  float groupP = rvReadParam(9.0);
+  vec2 region = floor(s.centre.xy / vec2(1.8, 1.3));
+  bool dark = cwHash(s.id * 1.37 + vec2(stSection, 4.4)) < stDark;
+  float regionU = cwHash(region + vec2(stSection * 7.1, 2.3));
+  float snowW = max(rvReadParam(3.0), 0.0);
+  float scopeW = max(rvReadParam(4.0), 0.0);
+  float coverP = max(rvReadParam(5.0) * coverW * (coversCount > 0.5 ? 1.0 : 0.0), 0.0);
+  float wSum = max(snowW + scopeW + coverP, 1e-3);
+  sc.chan = chanPick(kk, s.id, dark, groupP, regionU, snowW, scopeW, wSum);
   sc.seed = cwHash(s.id + vec2(kk * 0.61, 0.0)) * 97.0;
   sc.old_chan = sc.chan;
   sc.old_seed = sc.seed;
   sc.roll = 1.0;
   float before = floor((count - 1.0) * share + h);
   if (stepAge < changeTime && kk != before) {
-    sc.old_chan = channelOf(s, before, stDark, stSection, coverW, coversCount);
+    sc.old_chan = chanPick(before, s.id, dark, groupP, regionU, snowW, scopeW, wSum);
     sc.old_seed = cwHash(s.id + vec2(before * 0.61, 0.0)) * 97.0;
     sc.roll = stepAge / max(changeTime, 1e-4);
   }
@@ -578,7 +604,7 @@ float coverCell(float seed, float coversCount) {
   }
   float nowP = rvReadParam(7.0);
   bool now = fract(seed * 5.31) < nowP;
-  bool playing = texture(uCovers, vec2(0.0625)).a > 0.5;
+  bool playing = coversPlaying;
   if (now && playing) {
     return 0.0;
   }
@@ -1077,15 +1103,15 @@ vec3 calcSpill(vec3 p, vec3 n, Set s, vec2 corner, float count, float stepAge, f
   if (!o.on) {
     return vec3(0.0);
   }
-  Model m = modelOf(o.model);
+  vec4 scr = modelScreen(o.model);
   vec3 low = o.centre - o.halfSz + vec3(0.0, o.plinth, 0.0);
-  vec3 mid = vec3(low.x + 0.5 * (m.screen.x + m.screen.z), low.y + 0.5 * (m.screen.y + m.screen.w), low.z);
+  vec3 mid = vec3(low.x + 0.5 * (scr.x + scr.z), low.y + 0.5 * (scr.y + scr.w), low.z);
   vec3 l = mid - p;
   float r2 = dot(l, l);
   float r = sqrt(r2);
   float cosIn = max(dot(n, l / max(r, 1e-5)), 0.0);
   float cosOut = max(l.z / max(r, 1e-5), 0.0);
-  float area = (m.screen.z - m.screen.x) * (m.screen.w - m.screen.y);
+  float area = (scr.z - scr.x) * (scr.w - scr.y);
   Screen osc = screenOf(o, count, stepAge, stDark, stSection, heroOn, heroId, heroKind, heroPick, coverW, coversCount);
   return screenGlow(osc, stPhosphor, coversCount) * area * cosIn * cosOut / (PI * r2 + 0.02) * rvReadParam(23.0);
 }
@@ -1129,10 +1155,8 @@ vec3 lit(vec3 albedo, vec3 n, vec3 d, float key, float open, float shine, float 
   float diffuse = max(dot(n, KEY_DIR), 0.0) * key;
   vec3 h = normalize(KEY_DIR - d);
   float spec = pow(max(dot(n, h), 0.0), sharp) * (sharp + 8.0) / 25.0 * shine * key * (dot(n, KEY_DIR) > 0.0 ? 1.0 : 0.0);
-  float fill = vec3(0.6, 0.65, 0.75).x;
   vec3 fillCol = vec3(0.6, 0.65, 0.75) * rvReadParam(25.0) * (0.4 + 0.6 * max(n.y, 0.0)) * open;
-  float _unused = fill;
-  return albedo * (stKey * diffuse + fillCol + extra) + stKey * spec + _unused * 0.0;
+  return albedo * (stKey * diffuse + fillCol + extra) + stKey * spec;
 }
 
 float rrect(vec2 p, vec2 b, float r) {
@@ -1141,12 +1165,11 @@ float rrect(vec2 p, vec2 b, float r) {
 }
 
 vec3 shadeFront(
-  vec3 p, vec3 d, Set s, float foot, float key, float quality,
+  vec3 p, vec3 d, Set s, Finish fin, float foot, float key, float quality,
   float count, float stepAge, float stBar, float stDark, float stSection, float stWay,
   float heroOn, vec2 heroId, float heroKind, float heroPick, float coverW, float coversCount,
   vec3 stPhosphor, vec3 stKey, inout vec3 coverLight
 ) {
-  Finish fin = finishOf(s);
   vec3 low = s.centre - s.halfSz;
   vec2 u = p.xy - low.xy - vec2(0.0, s.plinth);
   vec3 ax0;
@@ -1159,10 +1182,10 @@ vec3 shadeFront(
 
   // The model's parts are looked up where they are used, so they are not held
   // in registers across the screen and the skin.
-  vec4 screen = modelOf(s.model).screen;
+  vec4 screen = modelScreen(s.model);
   vec2 sh = 0.5 * (screen.zw - screen.xy);
   vec2 sp = u - 0.5 * (screen.xy + screen.zw);
-  float corner = modelOf(s.model).style.y * min(sh.x, sh.y);
+  float corner = modelRound(s.model) * min(sh.x, sh.y);
   float sd = rrect(sp, sh, corner);
   if (sd < 0.0) {
     vec2 g = sp / sh;
@@ -1241,14 +1264,14 @@ vec3 shadeFront(
     albedo = min(albedo, vec3(0.03));
   }
 
-  vec4 panel = modelOf(s.model).panel;
+  vec4 panel = modelPanel(s.model);
   vec2 ph = 0.5 * (panel.zw - panel.xy);
   vec2 pp = u - 0.5 * (panel.xy + panel.zw);
   bool alongX = ph.x > ph.y;
   float pd = rrect(pp, ph, 0.004);
   if (pd < 0.0 && sd >= ring) {
     plain = false;
-    if (modelOf(s.model).style.x > 0.5) {
+    if (modelWeave(s.model)) {
       float fine = 1.0 - smoothstep(0.0008, 0.003, foot);
       vec2 wv = abs(fract(u / 0.0025) - 0.5) + abs(fract(u.yx / 0.0025) - 0.5);
       float weave = mix(0.5, 0.5 + 0.5 * sin((wv.x - wv.y) * 6.28), fine);
@@ -1279,7 +1302,7 @@ vec3 shadeFront(
     extra *= 0.4;
   }
 
-  vec4 grille = modelOf(s.model).grille;
+  vec4 grille = modelGrille(s.model);
   vec2 gh = 0.5 * (grille.zw - grille.xy);
   vec2 gp = u - 0.5 * (grille.xy + grille.zw);
   if (rrect(gp, gh, 0.003) < 0.0) {
@@ -1301,7 +1324,7 @@ vec3 shadeFront(
 
   float wearP = rvReadParam(17.0);
   for (int k = 0; k < 2; k++) {
-    vec3 kb = (k == 0) ? modelOf(s.model).knob_a : modelOf(s.model).knob_b;
+    vec3 kb = modelKnob(s.model, k);
     vec2 kp = u - kb.xy;
     float kr = length(kp) / kb.z;
     if (kr < 1.0 && cwHash(s.id + float(k) * 5.9) < wearP * 0.08) {
@@ -1346,7 +1369,7 @@ vec3 shadeFront(
 }
 
 vec3 shadeSide(
-  vec3 p, vec3 d, vec3 n0, Set s, float foot, float key, float quality, vec2 corner,
+  vec3 p, vec3 d, vec3 n0, Set s, Finish fin, float foot, float key, float quality, vec2 corner,
   float count, float stepAge, float stDark, float stSection,
   float heroOn, vec2 heroId, float heroKind, float heroPick, float coverW, float coversCount,
   vec3 stPhosphor, vec3 stKey
@@ -1355,7 +1378,6 @@ vec3 shadeSide(
   vec3 ax1;
   faceAxes(n0, ax0, ax1);
   vec3 q = p - s.centre;
-  Finish fin = finishOf(s);
   Skin k = getSkin(p, n0, ax0, ax1, s, fin, foot, quality);
   float open = k.open;
   float behind = p.z - (s.centre.z - s.halfSz.z);
@@ -1420,6 +1442,7 @@ void main() {
   vec2 firstPool = pWin.zw;
   float coversCount = rvReadCore(23.0);
   float quality = rvReadCore(24.0);
+  coversPlaying = texture(uCovers, vec2(0.0625)).a > 0.5;
 
   vec3 cam = s0.xyz;
   float yaw = s0.w;
@@ -1451,38 +1474,42 @@ void main() {
   int viewSteps = int(floor(mix(12.0, 24.0, quality) + 0.5));
   Walk w = newWalk(corner);
   Hit h = traceWith(w, ro, rd, viewSteps, 0.0);
-  if (h.kind == 0) {
-    fragColor = rvFinishScene(vec3(0.0) + keepUniforms, uv);
-    return;
-  }
-
-  vec3 p = ro + rd * h.t;
-  float pixel = 2.0 * lens * invSize.y;
-  float foot = h.t * pixel / max(abs(dot(h.n, rd)), 0.2);
-  float key = keylit(w, p, h, quality) * samplePool(p, firstPool);
   vec3 coverLight = vec3(0.0);
-  vec3 c;
-  if (h.kind == 2) {
-    c = lit(vec3(0.025), h.n, rd, key, 0.5, 0.1, 8.0, vec3(0.0), stKey) * 0.5;
-  } else if (h.n.z < -0.5) {
-    c = shadeFront(
-      p, rd, h.tv, foot, key, quality,
-      count, stepAge, stBar, stDark, stSection, stWay,
-      heroOn, heroId, heroKind, heroPick, coverW, coversCount,
-      stPhosphor, stKey, coverLight
-    );
-  } else {
-    c = shadeSide(
-      p, rd, h.n, h.tv, foot, key, quality, corner,
-      count, stepAge, stDark, stSection,
-      heroOn, heroId, heroKind, heroPick, coverW, coversCount,
-      stPhosphor, stKey
-    );
+  vec3 c = vec3(0.0);
+  float intoDark = 1.0;
+  if (h.kind != 0) {
+    vec3 p = ro + rd * h.t;
+    float pixel = 2.0 * lens * invSize.y;
+    float foot = h.t * pixel / max(abs(dot(h.n, rd)), 0.2);
+    float key = keylit(w, p, h, quality) * samplePool(p, firstPool);
+    if (h.kind == 2) {
+      c = lit(vec3(0.025), h.n, rd, key, 0.5, 0.1, 8.0, vec3(0.0), stKey) * 0.5;
+    } else {
+      // Both faces wear the same finish, so it is built once for either branch.
+      Finish fin = finishOf(h.tv);
+      if (h.n.z < -0.5) {
+        c = shadeFront(
+          p, rd, h.tv, fin, foot, key, quality,
+          count, stepAge, stBar, stDark, stSection, stWay,
+          heroOn, heroId, heroKind, heroPick, coverW, coversCount,
+          stPhosphor, stKey, coverLight
+        );
+      } else {
+        c = shadeSide(
+          p, rd, h.n, h.tv, fin, foot, key, quality, corner,
+          count, stepAge, stDark, stSection,
+          heroOn, heroId, heroKind, heroPick, coverW, coversCount,
+          stPhosphor, stKey
+        );
+      }
+    }
+    if (view > 2.5 && view < 3.5) {
+      intoDark = exp(-0.12 * max(h.t - 3.0, 0.0));
+    }
   }
 
-  float intoDark = 1.0;
-  if (view > 2.5 && view < 3.5) {
-    intoDark = exp(-0.12 * max(h.t - 3.0, 0.0));
-  }
-  fragColor = rvFinishScene((grade(c, colour, r0, r1, r2, r3) + coverLight) * intoDark + keepUniforms, uv);
+  // One finisher call site. A miss passes black through ungraded, as the early
+  // return did.
+  vec3 outCol = (h.kind == 0) ? vec3(0.0) : (grade(c, colour, r0, r1, r2, r3) + coverLight) * intoDark;
+  fragColor = rvFinishScene(outCol + keepUniforms, uv);
 }
