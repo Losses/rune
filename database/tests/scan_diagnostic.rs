@@ -108,7 +108,7 @@ async fn scan_real_library() -> Result<()> {
             && let Some(stats) = &sql_stats
         {
             let mut rows: Vec<_> = stats.lock().unwrap().drain().collect();
-            rows.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+            rows.sort_by_key(|a| std::cmp::Reverse(a.1.1));
             let total_us: u128 = rows.iter().map(|(_, (_, us))| *us).sum();
             let total_cnt: u64 = rows.iter().map(|(_, (cnt, _))| *cnt).sum();
             eprintln!(
