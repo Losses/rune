@@ -1,4 +1,3 @@
-use analysis::utils::computing_device::ComputingDevice;
 use anyhow::Result;
 use database::sync::SeaOrmSyncStore;
 use database::test_fixtures::fixtures;
@@ -70,7 +69,6 @@ async fn failed_metadata_insert_rolls_back_file() -> Result<()> {
         &db,
         Path::new("."),
         1,
-        ComputingDevice::Cpu,
         |_, _| {},
         Some(cancelled),
     )

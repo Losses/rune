@@ -102,12 +102,6 @@
   "@axiomDesign": {
     "description": "Die Designforschungsorganisation, die dieses Projekt unterstützt. Sie sollten den Namen unverändert lassen, ohne Übersetzung."
   },
-  "computingDevice": "Rechengerät",
-  "@computingDevice": {
-    "description": "Ein Einstellungs-Eintragstitel, der es Benutzern ermöglicht, das Hardwaregerät auszuwählen, das für die Durchführung von Audioanalyzeaufgaben verantwortlich ist."
-  },
-  "computingDeviceSubtitle": "Wählen Sie GPU oder CPU für schnellere oder effizientere Verarbeitung.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
   "cpu": "CPU",

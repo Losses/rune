@@ -102,12 +102,6 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "計算装置",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "高速または効率的な処理のために画像処理装置または中央処理装置を選択します。",
-  "@computingDeviceSubtitle": {},
   "gpu": "画像処理装置",
   "@gpu": {},
   "cpu": "中央処理装置",

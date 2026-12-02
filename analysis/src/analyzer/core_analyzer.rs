@@ -23,14 +23,8 @@ use tokio_util::sync::CancellationToken;
 use fsio::FsIo;
 
 use crate::{
-    analyzer::{
-        cpu_sub_analyzer::CpuSubAnalyzer, gpu_sub_analyzer::GpuSubAnalyzer,
-        sub_analyzer::SubAnalyzer,
-    },
-    utils::{
-        audio_description::AudioDescription, audio_metadata_reader::*,
-        computing_device::ComputingDevice,
-    },
+    analyzer::{cpu_sub_analyzer::CpuSubAnalyzer, sub_analyzer::SubAnalyzer},
+    utils::{audio_description::AudioDescription, audio_metadata_reader::*},
 };
 use std::iter;
 use std::mem;
@@ -53,7 +47,6 @@ macro_rules! check_cancellation {
 }
 
 pub struct Analyzer {
-    pub batch_size: usize,
     pub window_size: usize,
     overlap_size: usize,
     pub avg_spectrum: Vec<Complex<f32>>,
@@ -81,24 +74,14 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn new(
-        computing_device: ComputingDevice,
         window_size: usize,
         overlap_size: usize,
-        batch_size: Option<usize>,
         cancel_token: Option<CancellationToken>,
     ) -> Self {
         assert!(window_size >= 2 && window_size.is_multiple_of(2));
         assert!(overlap_size < window_size);
-        let batch_size = if let Some(batch_size) = batch_size {
-            batch_size
-        } else if computing_device == ComputingDevice::Gpu {
-            1024 * 8
-        } else {
-            1
-        };
 
         Analyzer {
-            batch_size,
             window_size,
             overlap_size,
             avg_spectrum: vec![Complex::new(0.0, 0.0); window_size],
@@ -125,11 +108,7 @@ impl Analyzer {
             resampler: None,
             resampler_output_buffer: vec![],
 
-            sub_analyzer: if computing_device == ComputingDevice::Gpu {
-                Arc::new(Mutex::new(GpuSubAnalyzer::new(window_size, batch_size)))
-            } else {
-                Arc::new(Mutex::new(CpuSubAnalyzer::new(window_size)))
-            },
+            sub_analyzer: Arc::new(Mutex::new(CpuSubAnalyzer::new(window_size))),
         }
     }
 
@@ -403,7 +382,7 @@ mod regression_tests {
 
     #[test]
     fn final_window_does_not_retain_track_sized_buffer() {
-        let mut analyzer = Analyzer::new(ComputingDevice::Cpu, 1024, 512, None, None);
+        let mut analyzer = Analyzer::new(1024, 512, None);
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/startup_0.ogg");
         let result = analyzer.process(&FsIo::new(), path).unwrap().unwrap();
         assert!(result.rms.is_finite());
@@ -413,7 +392,7 @@ mod regression_tests {
 
     #[test]
     fn cancelled_analysis_does_not_return_partial_results() {
-        let mut analyzer = Analyzer::new(ComputingDevice::Cpu, 1024, 512, None, None);
+        let mut analyzer = Analyzer::new(1024, 512, None);
         // Cancel after process() enters the decode loop, before its first packet.
         let calls = Cell::new(0);
         analyzer.fn_is_cancelled = Box::new(move || {
@@ -428,8 +407,6 @@ mod regression_tests {
 #[cfg(test)]
 mod streaming_tests {
     use std::mem;
-    use wgpu::Instance;
-    use wgpu::RequestAdapterOptions;
 
     use super::*;
     use std::f32::consts::PI;
@@ -450,7 +427,7 @@ mod streaming_tests {
     fn streaming_is_independent_of_decoder_packet_boundaries() {
         for rate in [8000, 11025, 44100, 48000, 96000] {
             let samples: Vec<f32> = (0..20003).map(|i| (i as f32 * 0.137).sin()).collect();
-            let cpu = || Analyzer::new(ComputingDevice::Cpu, 1024, 512, None, None);
+            let cpu = || Analyzer::new(1024, 512, None);
             let a = run(cpu(), &samples, rate, 17);
             let b = run(cpu(), &samples, rate, 4096);
             assert_eq!(
@@ -467,7 +444,7 @@ mod streaming_tests {
     #[test]
     fn one_sample_clip_is_not_erased_by_hann_endpoint() {
         for rate in [44100, 48000] {
-            let cpu = Analyzer::new(ComputingDevice::Cpu, 1024, 512, None, None);
+            let cpu = Analyzer::new(1024, 512, None);
             let a = run(cpu, &[1.0], rate, 1);
             assert_eq!(a.count, 1);
             assert!(a.avg_spectrum.iter().any(|x| x.re > 0.0));
@@ -475,57 +452,8 @@ mod streaming_tests {
     }
 
     #[test]
-    fn gpu_finishes_all_counted_windows() {
-        if pollster::block_on(
-            Instance::default().request_adapter(&RequestAdapterOptions::default()),
-        )
-        .is_none()
-        {
-            println!("Skipping gpu_finishes_all_counted_windows: no WGPU adapter is available");
-            return;
-        }
-
-        let window = 1024;
-        for (frames, overlap, batch_size, expected_count) in [
-            (1024, 0, 2, 1),   // Partial batch at an exact window boundary.
-            (2048, 0, 2, 2),   // Full batch at EOF.
-            (2305, 0, 2, 3),   // Padded final window leaves a partial batch.
-            (1536, 512, 8, 3), // Overlapping windows, including the padded tail.
-            (5120, 0, 6, 5),   // Exact EOF with five windows in a six-window batch.
-            (6144, 0, 6, 6),   // Full six-window batch.
-        ] {
-            let samples: Vec<f32> = (0..frames * 4)
-                .map(|i| 0.5 * (i as f32 * 0.137).sin())
-                .collect();
-            let analyze = |device| {
-                let analyzer = Analyzer::new(device, window, overlap, Some(batch_size), None);
-                run(analyzer, &samples, 44100, 777)
-            };
-            let cpu = analyze(ComputingDevice::Cpu);
-            let gpu = analyze(ComputingDevice::Gpu);
-
-            assert_eq!(gpu.emitted_samples, frames);
-            assert_eq!(cpu.count, expected_count);
-            assert_eq!(gpu.count, expected_count);
-            assert!(gpu.total_rms > 0.0);
-            for (i, (cpu, gpu)) in cpu.avg_spectrum[..=window / 2]
-                .iter()
-                .zip(&gpu.avg_spectrum)
-                .enumerate()
-            {
-                let cpu = (cpu.re / expected_count as f32).sqrt();
-                let gpu = (gpu.re / expected_count as f32).sqrt();
-                assert!(
-                    (cpu - gpu).abs() < 0.001,
-                    "{frames} frames, overlap {overlap}, bin {i}: CPU {cpu}, GPU {gpu}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn opposite_phase_frames_do_not_cancel_power() {
-        let mut a = Analyzer::new(ComputingDevice::Cpu, 1024, 512, None, None);
+        let mut a = Analyzer::new(1024, 512, None);
         let frame: Vec<f32> = (0..1024)
             .map(|i| (2.0 * PI * 21.0 * i as f32 / 1024.0).sin())
             .collect();

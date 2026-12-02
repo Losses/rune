@@ -114,12 +114,6 @@
   "@axiomDesign": {
     "description": "支持本項目的設計研究機構。您應保留原名，不作翻譯。"
   },
-  "computingDevice": "計算設備",
-  "@computingDevice": {
-    "description": "一個設置條目標題，允許用戶選擇負責執行音訊分析任務的硬體設備。"
-  },
-  "computingDeviceSubtitle": "選擇 GPU 或 CPU 以獲得更快或更高效的處理。",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
   "gpuScore": "GPU 性能分數",

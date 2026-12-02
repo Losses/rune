@@ -1,8 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use num_complex::Complex;
     use realfft::RealFftPlanner;
-    use rustfft::FftPlanner;
+    use rustfft::{FftPlanner, num_complex::Complex};
 
     #[test]
     fn test_rust_fft() {

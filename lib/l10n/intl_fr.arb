@@ -102,12 +102,6 @@
   "@axiomDesign": {
     "description": "L'organisation de recherche en design qui soutient ce projet. Vous devriez garder le nom tel quel, sans traduction."
   },
-  "computingDevice": "Appareil informatique",
-  "@computingDevice": {
-    "description": "Un titre d'entrée des paramètres permettant aux utilisateurs de sélectionner le périphérique matériel responsable des tâches d'analyze audio."
-  },
-  "computingDeviceSubtitle": "Sélectionnez GPU ou CPU pour un traitement plus rapide ou plus efficace.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
   "cpu": "CPU",

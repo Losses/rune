@@ -19,7 +19,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use ::analysis::utils::computing_device::ComputingDevice;
 use ::database::actions::{
     analysis::analysis_audio_library,
     cover_art::scan_cover_arts,
@@ -305,15 +304,6 @@ impl Signal for ScanAudioLibraryRequest {
     }
 }
 
-impl From<ComputingDeviceRequest> for ComputingDevice {
-    fn from(value: ComputingDeviceRequest) -> Self {
-        match value {
-            ComputingDeviceRequest::Cpu => ComputingDevice::Cpu,
-            ComputingDeviceRequest::Gpu => ComputingDevice::Gpu,
-        }
-    }
-}
-
 pub struct EmptyLibraryCleanupParams {
     library: Option<LibraryHandle>,
     node: Arc<NodeContext>,
@@ -538,7 +528,6 @@ impl Signal for AnalyzeAudioLibraryRequest {
         #[cfg(not(target_os = "android"))]
         let analysis_path = fs_path;
         let batch_size = determine_batch_size(dart_signal.workload_factor);
-        let computing_device = dart_signal.computing_device;
         let worker_owner = owner.clone();
         let worker_broadcaster = broadcaster.clone();
         let worker_record = record_id.clone();
@@ -556,7 +545,6 @@ impl Signal for AnalyzeAudioLibraryRequest {
                         &library.main_db,
                         Path::new(&analysis_path),
                         batch_size,
-                        computing_device.into(),
                         move |progress, total| {
                             let state = callback_owner
                                 .lock()
@@ -979,7 +967,6 @@ mod scan_task_tests {
         let capture = Arc::new(Capture::default());
         let request = AnalyzeAudioLibraryRequest {
             call_id: None,
-            computing_device: ComputingDeviceRequest::Cpu,
             workload_factor: 1.0,
         };
         request
@@ -1010,7 +997,6 @@ mod scan_task_tests {
                 &library.main_db,
                 Path::new(&library.media_root),
                 1,
-                ComputingDevice::Cpu,
                 |_, _| {},
                 None,
             )
@@ -1081,7 +1067,6 @@ mod scan_task_tests {
         let capture = Arc::new(Capture::default());
         let request = AnalyzeAudioLibraryRequest {
             call_id: None,
-            computing_device: ComputingDeviceRequest::Cpu,
             workload_factor: 1.0,
         };
         request
@@ -1177,7 +1162,6 @@ mod scan_task_tests {
             let capture = Arc::new(Capture::default());
             let request = AnalyzeAudioLibraryRequest {
                 call_id: None,
-                computing_device: ComputingDeviceRequest::Cpu,
                 workload_factor: 1.0,
             };
             request
@@ -1305,7 +1289,6 @@ mod scan_task_tests {
             .start(&record_id, LibraryTaskKind::Scan)?;
         let request = AnalyzeAudioLibraryRequest {
             call_id: None,
-            computing_device: ComputingDeviceRequest::Cpu,
             workload_factor: 0.5,
         };
         let error = request

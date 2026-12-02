@@ -102,12 +102,6 @@
   "@axiomDesign": {
     "description": "L'organizzazione di ricerca sul design che supporta questo progetto. Dovresti mantenere il nome così com'è, senza traduzione."
   },
-  "computingDevice": "Dispositivo di calcolo",
-  "@computingDevice": {
-    "description": "Un titolo di voce delle impostazioni che permette agli utenti di selezionare il dispositivo hardware responsabile dell'esecuzione dei compiti di analisi audio."
-  },
-  "computingDeviceSubtitle": "Seleziona GPU o CPU per una elaborazione più veloce o efficiente.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
   "cpu": "CPU",

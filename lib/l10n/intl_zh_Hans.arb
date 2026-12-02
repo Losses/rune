@@ -114,12 +114,6 @@
   "@axiomDesign": {
     "description": "支持本项目的设计研究机构。您应保留原名，不作翻译。"
   },
-  "computingDevice": "计算设备",
-  "@computingDevice": {
-    "description": "一个设置条目标题，允许用户选择负责执行音频分析任务的硬件设备。"
-  },
-  "computingDeviceSubtitle": "选择 GPU 或 CPU 以获得更快或更高效的处理。",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
   "gpuScore": "GPU 性能分数",

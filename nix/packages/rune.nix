@@ -154,8 +154,8 @@ flutter.buildFlutterApplication {
     dconf
   ];
 
-  # wgpu, which draws the visualizer, loads the Vulkan loader at run time, so
-  # it is not an ELF dependency and no RUNPATH would find it.
+  # Flutter's graphics backend loads the Vulkan loader at run time, so it is not
+  # an ELF dependency and no RUNPATH would find it.
   extraWrapProgramArgs = lib.optionalString stdenv.hostPlatform.isLinux ''
     --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ vulkan-loader ]}
   '';

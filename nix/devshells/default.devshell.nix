@@ -144,8 +144,8 @@ pkgs.mkShell {
     alias ls=eza
     alias find=fd
     flutter config --jdk-dir "${pinnedJDK}"
-    # The visualizer's wgpu loads the Vulkan loader at run time; without it no
-    # GPU adapter is found and it cannot draw.
+    # Flutter's graphics backend loads the Vulkan loader at run time; without it
+    # it cannot draw.
     export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (with pkgs; [ wayland fontconfig libxkbcommon libx11 libGL vulkan-loader ])}:$LD_LIBRARY_PATH
     # Keep user-installed cargo binaries (protoc-gen-prost, ...) reachable,
     # but AFTER the Nix toolchain so they can never shadow it (the Nix rinf

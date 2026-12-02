@@ -55,7 +55,7 @@ Use Nix package changes to select a new SDK version. The launcher rejects Flutte
 
 ## Select a build architecture and validate packages
 
-Flutter selects the Windows target from the Dart runtime ABI. Use a native Windows ARM64 runner and ARM64 Dart for an ARM64 build. Select `-Arch arm64` in `scripts/windows_build.ps1`. Supply `-DxcDir` or `RUNE_DXC_DIR` with the ARM64 DirectX Shader Compiler files. Use `-Arch x64` for x64.
+Flutter selects the Windows target from the Dart runtime ABI. Use a native Windows ARM64 runner and ARM64 Dart for an ARM64 build. Select `-Arch arm64` in `scripts/windows_build.ps1`. Use `-Arch x64` for x64.
 
 Deliver the complete `build/windows/<arch>/runner/Release` directory. With `-BuildInstaller`, the build script also creates `Output/Rune-<arch>-Setup.exe`. The CI workflow in `.github/workflows/build.yml` creates the MSIX with `msix:create` and validates it through `scripts/test_windows_msix.ps1`.
 

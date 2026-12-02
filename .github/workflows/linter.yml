@@ -65,11 +65,8 @@ jobs:
 
       - name: Run Rust behavior tests
         # Runs every workspace test that currently builds and passes on a
-        # GPU-less Ubuntu runner. Three pre-existing problems are excluded:
+        # GPU-less Ubuntu runner. Two pre-existing problems are excluded:
         #
-        # * The analysis GPU tests need a graphics adapter. This runner has none.
-        #   Remove their --skip flags on a GPU runner, or gate the tests behind a
-        #   feature.
         # * The rune-cli integration tests do not compile because Cargo does not
         #   define env!("CARGO_BIN_EXE_rune-cli") for the hyphenated binary name.
         #   Reproduced with Cargo 1.98.1 (the Nix devshell) and Cargo 1.100.0
@@ -84,9 +81,6 @@ jobs:
         #   --skip.
         run: |
           cargo test --workspace --exclude rune-cli --no-fail-fast -- \
-            --skip gpu_finishes_all_counted_windows \
-            --skip test_fft_cpu_vs_gpu \
-            --skip wgpu_fft:: \
             --skip subsonic_open_search_fetch_and_unsupported_requests
 
   flutter-analyze:

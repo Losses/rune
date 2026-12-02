@@ -102,12 +102,6 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "運算裝置",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "選擇 GPU 抑是 CPU 予運算較緊較有效率。",
-  "@computingDeviceSubtitle": {},
   "gpu": "顯示卡",
   "@gpu": {},
   "cpu": "中央處理器",

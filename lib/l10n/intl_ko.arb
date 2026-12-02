@@ -102,12 +102,6 @@
   "@axiomDesign": {
     "description": "이 프로젝트를 지원하는 디자인 연구 조직입니다. 이름을 번역하지 않고 그대로 유지하세요."
   },
-  "computingDevice": "컴퓨팅 장치",
-  "@computingDevice": {
-    "description": "오디오 분석 작업을 수행할 하드웨어 장치를 선택할 수 있는 설정 항목 제목입니다."
-  },
-  "computingDeviceSubtitle": "빠르거나 효율적인 처리를 위해 GPU 또는 CPU를 선택하세요.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
   "cpu": "CPU",

@@ -526,8 +526,6 @@ class LibraryManagerProvider with ChangeNotifier {
     );
     _analysisInitializeIntent[recordId] = initialize;
     _analyzeCompleters.putIfAbsent(recordId, Completer<void>.new);
-    final computingDevice = 'cpu';
-
     double workloadFactor = 0.75;
 
     String? performanceLevel = await $settingsManager.getValue<String>(
@@ -543,9 +541,6 @@ class LibraryManagerProvider with ChangeNotifier {
     }
 
     AnalyzeAudioLibraryRequest(
-      computingDevice: computingDevice == 'gpu'
-          ? ComputingDeviceRequest.gpu
-          : ComputingDeviceRequest.cpu,
       workloadFactor: workloadFactor,
       callId: requestCallId,
     ).sendSignalToRust();

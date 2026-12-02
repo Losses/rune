@@ -18,7 +18,6 @@ use seq_macro::seq;
 use tokio_util::sync::CancellationToken;
 
 use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_analysis_result};
-use analysis::utils::computing_device::ComputingDevice;
 use uuid::Uuid;
 
 use crate::actions::file::hash_file;
@@ -68,7 +67,6 @@ pub async fn analysis_audio_library<F>(
     main_db: &DatabaseConnection,
     lib_path: &Path,
     batch_size: usize,
-    computing_device: ComputingDevice,
     progress_callback: F,
     cancel_token: Option<CancellationToken>,
 ) -> Result<usize>
@@ -103,7 +101,7 @@ where
         lib_path,
         fsio,
         move |fsio, file, lib_path, cancel_token| {
-            analysis_file(fsio, file, lib_path, computing_device, cancel_token)
+            analysis_file(fsio, file, lib_path, cancel_token)
         },
         |db,
          file: media_files::Model,
@@ -161,7 +159,6 @@ fn analysis_file(
     fsio: &FsIo,
     file: &media_files::Model,
     lib_path: &Path,
-    computing_device: ComputingDevice,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<NormalizedAnalysisResult>> {
     // Construct the full path to the file
@@ -191,7 +188,6 @@ fn analysis_file(
         file_path.to_str().expect("Unable to convert file path"),
         1024, // Example window size
         512,  // Example overlap size
-        computing_device,
         cancel_token,
     )?;
 
@@ -824,7 +820,7 @@ mod tests {
         };
 
         assert!(
-            analysis_file(&fsio, &observed, dir.path(), ComputingDevice::Cpu, None)?.is_none(),
+            analysis_file(&fsio, &observed, dir.path(), None)?.is_none(),
             "analysis must not describe bytes that differ from the observed file"
         );
         Ok(())
