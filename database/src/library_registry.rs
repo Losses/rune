@@ -168,17 +168,25 @@ fn replica_root(config_dir: &Path, library_id: Uuid) -> PathBuf {
     config_dir.join("replicas").join(library_id.to_string())
 }
 
-fn record_credential(record: &LibraryRecord) -> Option<CredentialRef> {
-    match &record.protocol {
+/// Every distinct credential a record references, from its protocol and all its adapters.
+fn record_credentials(record: &LibraryRecord) -> Vec<CredentialRef> {
+    let protocol = match &record.protocol {
         ProtocolAdapter::SubsonicTranslate { credential, .. } => Some(*credential),
-        ProtocolAdapter::AppleMusic => None,
-        _ => record.fs.iter().find_map(|adapter| match adapter {
-            FsAdapter::WebDav { credential, .. } | FsAdapter::S3 { credential, .. } => {
-                Some(*credential)
-            }
-            _ => None,
-        }),
+        _ => None,
+    };
+    let adapters = record.fs.iter().filter_map(|adapter| match adapter {
+        FsAdapter::WebDav { credential, .. } | FsAdapter::S3 { credential, .. } => {
+            Some(*credential)
+        }
+        _ => None,
+    });
+    let mut credentials = Vec::new();
+    for credential in protocol.into_iter().chain(adapters) {
+        if !credentials.contains(&credential) {
+            credentials.push(credential);
+        }
     }
+    credentials
 }
 
 impl LibraryRecord {
@@ -1026,57 +1034,69 @@ impl LibraryRegistry {
     }
 
     /// Remove one node-local record without changing its catalog or storage files.
+    ///
+    /// Every credential the record references is removed before the record. If any of
+    /// them cannot be removed, the record stays registered so the removal can be retried.
+    /// This includes an unreadable credential store: the record cannot be removed until
+    /// the store can be read again.
     pub async fn remove_record(
         config_dir: &Path,
         record_id: LibraryRecordId,
         credentials: &CredentialStore,
     ) -> Result<bool> {
-        let (removed, credential) = Self::update(config_dir, |registry| {
-            let Some(index) = registry
-                .libraries
-                .iter()
-                .position(|record| record.record_id == record_id)
-            else {
-                let Some(index) = registry
-                    .invalid_records
-                    .iter()
-                    .position(|record| record.record_id == record_id)
-                else {
-                    return Ok((false, None));
-                };
-                let record = registry.invalid_records.remove(index);
-                registry.invalid.retain(|(id, _)| *id != record_id);
-                let credential = record_credential(&record);
-                return Ok((true, credential));
-            };
-            let record = registry.libraries.remove(index);
-            if let CatalogPlacement::Redirected(storage_key) = record.catalog
-                && record.local_folder_path().is_some()
-                && let Some(library_id) = record.catalog_library_id()
-            {
-                let authority = local_authority(&record);
-                registry.removed_redirected_catalogs.insert(
-                    storage_key,
-                    RemovedRedirectedCatalog {
-                        library_id,
-                        authority,
-                    },
-                );
-            }
-            let credential = record_credential(&record);
-            if registry.last_open_record == Some(record_id) {
-                registry.last_open_record = None;
-            }
-            Ok((true, credential))
-        })
-        .await?;
-        if let Some(credential) = credential {
+        // The credentials go first: until the record is dropped it remains the durable
+        // reference, so a failed removal can be retried instead of orphaning a secret.
+        let registry = Self::load(config_dir)?;
+        let references = registry
+            .libraries
+            .iter()
+            .chain(registry.invalid_records.iter())
+            .find(|record| record.record_id == record_id)
+            .map(record_credentials)
+            .unwrap_or_default();
+        for credential in references {
             match credentials.remove(credential).await {
                 Ok(()) | Err(CredentialStoreError::CredentialMissing(_)) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(removed)
+        Self::update(config_dir, |registry| {
+            if let Some(index) = registry
+                .libraries
+                .iter()
+                .position(|record| record.record_id == record_id)
+            {
+                let record = registry.libraries.remove(index);
+                if let CatalogPlacement::Redirected(storage_key) = record.catalog
+                    && record.local_folder_path().is_some()
+                    && let Some(library_id) = record.catalog_library_id()
+                {
+                    let authority = local_authority(&record);
+                    registry.removed_redirected_catalogs.insert(
+                        storage_key,
+                        RemovedRedirectedCatalog {
+                            library_id,
+                            authority,
+                        },
+                    );
+                }
+                if registry.last_open_record == Some(record_id) {
+                    registry.last_open_record = None;
+                }
+                return Ok(true);
+            }
+            let Some(index) = registry
+                .invalid_records
+                .iter()
+                .position(|record| record.record_id == record_id)
+            else {
+                return Ok(false);
+            };
+            registry.invalid_records.remove(index);
+            registry.invalid.retain(|(id, _)| *id != record_id);
+            Ok(true)
+        })
+        .await
     }
 
     /// Record an authority's current grant on its replica.
@@ -2494,6 +2514,189 @@ mod tests {
             credentials.get(credential).await,
             Err(CredentialStoreError::CredentialMissing(_))
         ));
+    }
+
+    async fn register_webdav_record(
+        dir: &Path,
+        credentials: &CredentialStore,
+    ) -> (LibraryRecord, CredentialRef) {
+        use crate::credentials::{Credential, Secret};
+
+        let credential = credentials
+            .put(Credential {
+                username: "user".into(),
+                secret: Secret::new(b"secret".to_vec()),
+            })
+            .await
+            .unwrap();
+        let record = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "WebDAV".into(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: vec![FsAdapter::WebDav {
+                endpoint: "http://example.test".into(),
+                root: "/music/".into(),
+                username: "user".into(),
+                credential,
+            }],
+            catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
+        };
+        LibraryRegistry::update(dir, |registry| {
+            registry.libraries.push(record.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (record, credential)
+    }
+
+    #[tokio::test]
+    async fn failed_credential_removal_keeps_record_for_retry() {
+        let dir = TempDir::new().unwrap();
+        let credentials = CredentialStore::open(dir.path());
+        let (record, credential) = register_webdav_record(dir.path(), &credentials).await;
+
+        let key_file = dir.path().join("credentials.key");
+        let key = fs::read(&key_file).unwrap();
+        fs::write(&key_file, &key[..key.len() - 1]).unwrap();
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .record(record.record_id)
+                .unwrap(),
+            &record
+        );
+
+        fs::write(&key_file, &key).unwrap();
+        assert!(credentials.get(credential).await.is_ok());
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert!(matches!(
+            credentials.get(credential).await,
+            Err(CredentialStoreError::CredentialMissing(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn removal_completes_when_credential_is_already_gone() {
+        let dir = TempDir::new().unwrap();
+        let credentials = CredentialStore::open(dir.path());
+        let (record, credential) = register_webdav_record(dir.path(), &credentials).await;
+        credentials.remove(credential).await.unwrap();
+
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert!(
+            !LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_record_removes_every_credential_it_references() {
+        use crate::credentials::{Credential, Secret};
+
+        let dir = TempDir::new().unwrap();
+        let credentials = CredentialStore::open(dir.path());
+        let mut stored = Vec::new();
+        for secret in [b"webdav".as_slice(), b"s3".as_slice()] {
+            stored.push(
+                credentials
+                    .put(Credential {
+                        username: "user".into(),
+                        secret: Secret::new(secret.to_vec()),
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        let record = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "Two remotes".into(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: vec![
+                FsAdapter::WebDav {
+                    endpoint: "http://example.test".into(),
+                    root: "/music/".into(),
+                    username: "user".into(),
+                    credential: stored[0],
+                },
+                FsAdapter::S3 {
+                    endpoint: "http://s3.example.test".into(),
+                    bucket: "music".into(),
+                    region: "us-east-1".into(),
+                    root: "/".into(),
+                    access_key_id: "key".into(),
+                    credential: stored[1],
+                },
+            ],
+            catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
+        };
+        fs::write(
+            dir.path().join("libraries.json"),
+            serde_json::to_vec(&saved_registry(std::slice::from_ref(&record))).unwrap(),
+        )
+        .unwrap();
+        let retained = vec![(record.record_id, InvalidRecord::OpenDalInvalid)];
+        assert_eq!(LibraryRegistry::load(dir.path()).unwrap().invalid, retained);
+
+        let key_file = dir.path().join("credentials.key");
+        let key = fs::read(&key_file).unwrap();
+        fs::write(&key_file, &key[..key.len() - 1]).unwrap();
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .is_err()
+        );
+        assert_eq!(LibraryRegistry::load(dir.path()).unwrap().invalid, retained);
+        fs::write(&key_file, &key).unwrap();
+        for credential in &stored {
+            assert!(credentials.get(*credential).await.is_ok());
+        }
+
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .invalid
+                .is_empty()
+        );
+        for credential in &stored {
+            assert!(matches!(
+                credentials.get(*credential).await,
+                Err(CredentialStoreError::CredentialMissing(_))
+            ));
+        }
     }
 
     #[tokio::test]
