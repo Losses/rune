@@ -280,6 +280,123 @@ struct BufferedJournalRow {
     event_manifest: Vec<u8>,
     anchor_after: Vec<u8>,
 }
+/// Pure-CPU encoding work for one authored key event, planned by the sequential
+/// state pass and carried out without touching the database.
+struct PendingEncode<M: SyncModel> {
+    sequence: i64,
+    state: i64,
+    collection: M::Collection,
+    tag: Vec<u8>,
+    candidate: Option<protocol::Candidate<M>>,
+    event: protocol::Event<M>,
+}
+struct EncodedItem<M: SyncModel> {
+    sequence: i64,
+    state: i64,
+    collection: M::Collection,
+    tag: Vec<u8>,
+    candidate: Option<BufferedCandidate<M>>,
+    event_digest: protocol::Digest,
+    manifest: protocol::ManifestRef,
+    fragments: Vec<protocol::Fragment>,
+}
+fn encode_one<M: SyncModel>(namespace: Uuid, item: PendingEncode<M>) -> Result<EncodedItem<M>> {
+    let PendingEncode {
+        sequence,
+        state,
+        collection,
+        tag,
+        candidate,
+        event,
+    } = item;
+    let candidate = match candidate {
+        Some(candidate) => {
+            let body = protocol::canonical_candidate(&candidate)?;
+            let digest = protocol::candidate_digest_bytes(&body)?;
+            Some(BufferedCandidate {
+                tag: tag.clone(),
+                candidate,
+                body,
+                digest: digest.to_vec(),
+                state,
+            })
+        }
+        None => None,
+    };
+    let event_bytes = protocol::canonical_event(&event)?;
+    let event_digest = protocol::event_digest_bytes(&event_bytes)?;
+    ensure!(
+        !namespace.is_nil() && (event_bytes.len() as u64) <= protocol::MAX_LOGICAL_BYTES,
+        "key event exceeds logical size limit"
+    );
+    let (manifest, fragments) = crate::causal_manifests::fragment_body(
+        protocol::ManifestKind::KeyEvent,
+        &event_bytes,
+        1,
+        1024 * 1024,
+    )?;
+    Ok(EncodedItem {
+        sequence,
+        state,
+        collection,
+        tag,
+        candidate,
+        event_digest,
+        manifest,
+        fragments,
+    })
+}
+/// Encode planned items in input order, spreading large batches over contiguous
+/// chunks on scoped threads. The first failure in input order is the one returned.
+fn encode_pending<M: SyncModel>(
+    namespace: Uuid,
+    pending: Vec<PendingEncode<M>>,
+) -> Result<Vec<EncodedItem<M>>> {
+    const PARALLEL_MIN_ITEMS: usize = 32;
+    const MAX_WORKERS: usize = 8;
+    if pending.len() < PARALLEL_MIN_ITEMS {
+        return pending
+            .into_iter()
+            .map(|item| encode_one(namespace, item))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_WORKERS);
+    let chunk_len = pending.len().div_ceil(workers);
+    let total = pending.len();
+    let mut source = pending.into_iter();
+    let mut chunks: Vec<Vec<PendingEncode<M>>> = Vec::with_capacity(workers);
+    loop {
+        let chunk: Vec<PendingEncode<M>> = source.by_ref().take(chunk_len).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|item| encode_one(namespace, item))
+                        .collect::<Result<Vec<EncodedItem<M>>>>()
+                })
+            })
+            .collect();
+        let mut encoded = Vec::with_capacity(total);
+        for handle in handles {
+            let part = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("batch encoding worker panicked"))??;
+            encoded.extend(part);
+        }
+        Ok(encoded)
+    })
+}
 struct DeltaApply<'a, M: SyncModel> {
     delta: &'a protocol::MergeDelta<M>,
     event: &'a protocol::Event<M>,
@@ -982,7 +1099,7 @@ impl<M: SyncModel> CausalReplica<M> {
         items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
         skip_unchanged: bool,
     ) -> Result<Vec<Option<CommandResult<M>>>> {
-        use protocol::{Candidate, Dot, Event, KeyDelta, ManifestKind, ProjectionChange, Revision};
+        use protocol::{Candidate, Dot, Event, KeyDelta, ProjectionChange, Revision};
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -1066,6 +1183,7 @@ impl<M: SyncModel> CausalReplica<M> {
         let mut journal_rows: Vec<BufferedJournalRow> = Vec::new();
         let mut contexts: collections::BTreeMap<&'static str, (Context, i64)> =
             collections::BTreeMap::new();
+        let mut pending_encodes: Vec<PendingEncode<M>> = Vec::new();
         let mut results = Vec::with_capacity(items.len());
         for (key, value) in items {
             let tag = M::collection_tag(&key.collection);
@@ -1120,7 +1238,6 @@ impl<M: SyncModel> CausalReplica<M> {
                 continue;
             }
             let mut added = Vec::new();
-            let mut added_body = None;
             if let Some(payload) = value {
                 let allocated = self
                     .writer
@@ -1137,7 +1254,6 @@ impl<M: SyncModel> CausalReplica<M> {
                     revision,
                     payload,
                 };
-                added_body = Some(protocol::canonical_candidate(&candidate)?);
                 added.push(candidate);
             }
             let mut after_candidates = remaining;
@@ -1160,25 +1276,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 removed: removed.iter().copied().collect(),
                 added: added.clone(),
             });
-            let event_bytes = protocol::canonical_event(&event)?;
-            let digest = protocol::event_digest_bytes(&event_bytes)?;
-            let new_anchor = protocol::next_anchor::<M>(
-                old_anchor,
-                u64::try_from(sequence)?,
-                &key.collection,
-                digest,
-            )?;
-            old_anchor = new_anchor;
             if let Some(candidate) = added.first() {
-                let body = added_body.expect("candidate body serialized above");
-                let candidate_digest = protocol::candidate_digest_bytes(&body)?;
-                candidate_rows.push(BufferedCandidate {
-                    tag: tag_bytes.clone(),
-                    candidate: candidate.clone(),
-                    body,
-                    digest: candidate_digest.to_vec(),
-                    state,
-                });
                 let entry = contexts
                     .entry(tag)
                     .or_insert_with(|| (Context::default(), state));
@@ -1191,25 +1289,13 @@ impl<M: SyncModel> CausalReplica<M> {
             for dot in &removed {
                 retired.push((state, tag_bytes.clone(), *dot));
             }
-            ensure!(
-                !self.namespace.is_nil()
-                    && (event_bytes.len() as u64) <= protocol::MAX_LOGICAL_BYTES,
-                "key event exceeds logical size limit"
-            );
-            let (manifest, fragments) = crate::causal_manifests::fragment_body(
-                ManifestKind::KeyEvent,
-                &event_bytes,
-                1,
-                1024 * 1024,
-            )?;
-            manifest_entries.push((manifest.clone(), fragments));
-            journal_rows.push(BufferedJournalRow {
+            pending_encodes.push(PendingEncode {
                 sequence,
                 state,
+                collection: key.collection.clone(),
                 tag: tag_bytes.clone(),
-                event_digest: digest.to_vec(),
-                event_manifest: manifest.manifest_digest.to_vec(),
-                anchor_after: new_anchor.to_vec(),
+                candidate: added.into_iter().next(),
+                event,
             });
             live.insert((tag_bytes, key.id), after_candidates);
             results.push(Some(CommandResult {
@@ -1220,6 +1306,29 @@ impl<M: SyncModel> CausalReplica<M> {
         if head == meta.head && state_seq == meta.state_seq && revision_counter == initial_revision
         {
             return Ok(results);
+        }
+        // Encode every planned event, then chain anchors in the original order.
+        for item in encode_pending(self.namespace, pending_encodes)? {
+            let new_anchor = protocol::next_anchor::<M>(
+                old_anchor,
+                u64::try_from(item.sequence)?,
+                &item.collection,
+                item.event_digest,
+            )?;
+            old_anchor = new_anchor;
+            if let Some(row) = item.candidate {
+                candidate_rows.push(row);
+            }
+            let event_manifest = item.manifest.manifest_digest.to_vec();
+            manifest_entries.push((item.manifest, item.fragments));
+            journal_rows.push(BufferedJournalRow {
+                sequence: item.sequence,
+                state: item.state,
+                tag: item.tag,
+                event_digest: item.event_digest.to_vec(),
+                event_manifest,
+                anchor_after: new_anchor.to_vec(),
+            });
         }
         // Flush every buffered write in one batched pass.
         for (tag, (context, state)) in &contexts {
@@ -2743,8 +2852,11 @@ mod tests {
         Ok(out)
     }
 
-    #[tokio::test]
-    async fn author_batch_locked_on_matches_sequential_author_on() -> Result<()> {
+    /// Author `items` both sequentially and as one batch, then require identical
+    /// receipts, projections, and stored rows.
+    async fn assert_batch_matches_sequential(
+        items: Vec<(ObjectKey<Model>, Option<Note>)>,
+    ) -> Result<()> {
         let namespace = Uuid::new_v4();
         let author = Uuid::new_v4();
         let replica_id = Uuid::new_v4();
@@ -2772,39 +2884,6 @@ mod tests {
             writer_id,
         )
         .await?;
-
-        let note = |text: &str| {
-            Some(Note {
-                text: text.to_string(),
-            })
-        };
-        let key = |collection: Collection, id: Uuid| ObjectKey { collection, id };
-        let ids = [
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        ];
-        let items: Vec<(ObjectKey<Model>, Option<Note>)> = vec![
-            (key(Collection::Notes, ids[0]), note("first")),
-            (key(Collection::Other, ids[1]), note("other")),
-            (key(Collection::Notes, ids[2]), note("second")),
-            // Overwrite a key written earlier in the same batch.
-            (key(Collection::Notes, ids[0]), note("overwrite")),
-            (key(Collection::Third, ids[3]), note("third")),
-            (key(Collection::Other, ids[1]), note("other again")),
-            (key(Collection::Notes, ids[4]), note("fourth")),
-            // Delete a key written earlier in the same batch.
-            (key(Collection::Notes, ids[2]), None),
-            (key(Collection::Other, ids[5]), note("fifth")),
-            (key(Collection::Third, ids[3]), None),
-            // No-op delete of a key that never existed.
-            (key(Collection::Notes, ids[5]), None),
-            (key(Collection::Other, ids[2]), note("last")),
-        ];
-        assert!(items.len() >= 10);
 
         // Sequential path: one locking transaction per item.
         let mut results_seq = Vec::with_capacity(items.len());
@@ -3005,5 +3084,73 @@ mod tests {
             .await?
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn author_batch_locked_on_matches_sequential_author_on() -> Result<()> {
+        let note = |text: &str| {
+            Some(Note {
+                text: text.to_string(),
+            })
+        };
+        let key = |collection: Collection, id: Uuid| ObjectKey { collection, id };
+        let ids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let items: Vec<(ObjectKey<Model>, Option<Note>)> = vec![
+            (key(Collection::Notes, ids[0]), note("first")),
+            (key(Collection::Other, ids[1]), note("other")),
+            (key(Collection::Notes, ids[2]), note("second")),
+            // Overwrite a key written earlier in the same batch.
+            (key(Collection::Notes, ids[0]), note("overwrite")),
+            (key(Collection::Third, ids[3]), note("third")),
+            (key(Collection::Other, ids[1]), note("other again")),
+            (key(Collection::Notes, ids[4]), note("fourth")),
+            // Delete a key written earlier in the same batch.
+            (key(Collection::Notes, ids[2]), None),
+            (key(Collection::Other, ids[5]), note("fifth")),
+            (key(Collection::Third, ids[3]), None),
+            // No-op delete of a key that never existed.
+            (key(Collection::Notes, ids[5]), None),
+            (key(Collection::Other, ids[2]), note("last")),
+        ];
+        assert!(items.len() >= 10);
+        assert_batch_matches_sequential(items).await
+    }
+
+    /// Large enough to take the parallel encoding branch, including overwrites
+    /// and deletes of keys authored earlier in the same batch.
+    #[tokio::test]
+    async fn author_batch_locked_on_parallel_encoding_matches_sequential() -> Result<()> {
+        let collections = [Collection::Notes, Collection::Other, Collection::Third];
+        let key = |index: usize, id: Uuid| ObjectKey {
+            collection: collections[index % collections.len()].clone(),
+            id,
+        };
+        let ids: Vec<Uuid> = (0..64).map(|_| Uuid::new_v4()).collect();
+        let mut items: Vec<(ObjectKey<Model>, Option<Note>)> = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            items.push((
+                key(index, *id),
+                Some(Note {
+                    text: format!("note {index}"),
+                }),
+            ));
+        }
+        for (index, id) in ids.iter().take(16).enumerate() {
+            let value = (index < 8).then(|| Note {
+                text: format!("overwrite {index}"),
+            });
+            items.push((key(index, *id), value));
+        }
+        // No-op delete of a key that never existed.
+        items.push((key(0, Uuid::new_v4()), None));
+        assert!(items.len() >= 32);
+        assert_batch_matches_sequential(items).await
     }
 }

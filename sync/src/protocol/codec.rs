@@ -60,13 +60,19 @@ fn sorted_json(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     }
     Ok(())
 }
-fn encode(v: Value) -> Result<Vec<u8>> {
+fn encode(v: &Value) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    sorted_json(&v, &mut out)?;
+    sorted_json(v, &mut out)?;
     Ok(out)
 }
 fn hex(d: &Digest) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(d.len() * 2);
+    for b in d {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 0x0f)] as char);
+    }
+    out
 }
 fn lp(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let len = u32::try_from(bytes.len()).map_err(|_| SyncError::LogicalLimit)?;
@@ -126,8 +132,16 @@ fn candidate_value<M: SyncModel>(c: &Candidate<M>) -> Result<Value> {
         json!({"model":{"model":c.model.model,"schema":c.model.schema},"namespace":c.namespace,"key":key_value(&c.key),"dot":dot_value(c.dot),"revision":revision_value(c.revision),"payload":serde_json::to_value(&c.payload).map_err(err)?}),
     )
 }
+/// Canonical candidate value, already checked against the encoded size limit.
+fn checked_candidate_value<M: SyncModel>(c: &Candidate<M>) -> Result<Value> {
+    let value = candidate_value(c)?;
+    if encode(&value)?.len() as u64 > MAX_CANDIDATE_BYTES {
+        return Err(SyncError::LogicalLimit);
+    }
+    Ok(value)
+}
 pub fn canonical_candidate<M: SyncModel>(c: &Candidate<M>) -> Result<Vec<u8>> {
-    let bytes = encode(candidate_value(c)?)?;
+    let bytes = encode(&candidate_value(c)?)?;
     if bytes.len() as u64 > MAX_CANDIDATE_BYTES {
         return Err(SyncError::LogicalLimit);
     }
@@ -201,8 +215,7 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
                         "candidate revision differs from operation".into(),
                     ));
                 }
-                canonical_candidate(c)?;
-                added.push(candidate_value(c)?);
+                added.push(checked_candidate_value(c)?);
             }
             let removed: Vec<_> = k.removed.iter().copied().map(dot_value).collect();
             json!({"kind":"key","key":key_value(&k.key),"author":revision_value(k.author),"removed":removed,"added":added})
@@ -213,7 +226,7 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
             if !M::collections().contains(&m.collection) {
                 return Err(SyncError::Invalid("unknown collection".into()));
             }
-            canonical_context(&m.observed)?;
+            let observed_bytes = canonical_context(&m.observed)?;
             let observed = causal_context(&m.observed)?;
             if m.added.is_empty() && observed.is_empty() {
                 return Err(SyncError::Invalid("empty merge event".into()));
@@ -243,14 +256,13 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
                 {
                     return Err(SyncError::Invalid("invalid merge additions".into()));
                 }
-                canonical_candidate(c)?;
-                added.push(candidate_value(c)?);
+                added.push(checked_candidate_value(c)?);
                 previous = Some(cursor);
             }
-            json!({"kind":"merge","collection":M::collection_tag(&m.collection),"added":added,"observed":serde_json::from_slice::<Value>(&canonical_context(&m.observed)?).map_err(err)?})
+            json!({"kind":"merge","collection":M::collection_tag(&m.collection),"added":added,"observed":serde_json::from_slice::<Value>(&observed_bytes).map_err(err)?})
         }
     };
-    let bytes = encode(value)?;
+    let bytes = encode(&value)?;
     if bytes.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
@@ -527,7 +539,7 @@ pub fn decode_event<M: SyncModel>(bytes: &[u8]) -> Result<Event<M>> {
                 .iter()
                 .map(candidate_from_value)
                 .collect::<Result<Vec<_>>>()?;
-            let observed = decode_context(&encode(m["observed"].clone())?)?;
+            let observed = decode_context(&encode(&m["observed"])?)?;
             Event::Merge(Box::new(MergeDelta {
                 collection,
                 added,
@@ -575,7 +587,7 @@ pub fn canonical_context(context: &ExactContext) -> Result<Vec<u8>> {
         }
         writers.push(json!({"writer_incarnation":w.writer_incarnation,"prefix":w.prefix,"exceptions":exceptions}));
     }
-    let bytes = encode(json!({"writers":writers}))?;
+    let bytes = encode(&json!({"writers":writers}))?;
     if bytes.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
@@ -689,7 +701,7 @@ pub fn canonical_context_root<M: SyncModel>(root: &ContextRoot<M>) -> Result<Vec
         }
         refs.push(json!({"collection":tag,"context":{"digest":hex(&item.context.digest),"manifest":manifest(m)}}));
     }
-    let bytes = encode(json!({"scope":hex(&digest),"contexts":refs}))?;
+    let bytes = encode(&json!({"scope":hex(&digest),"contexts":refs}))?;
     if bytes.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
@@ -768,7 +780,7 @@ impl<M: SyncModel> RangeHasher<M> {
         {
             return Err(SyncError::LogicalLimit);
         }
-        let bounds = encode(range(&parent)?)?;
+        let bounds = encode(&range(&parent)?)?;
         let mut hash = PortableHasher::new();
         hash_lp(&mut hash, b"sync.range")?;
         hash_lp(&mut hash, M::model_id().as_bytes())?;
@@ -835,7 +847,7 @@ impl<M: SyncModel> RangeHasher<M> {
             .map(|b| format!("{b:02x}"))
             .collect();
         encode(
-            json!({"version":2,"model":M::model_id(),"schema":M::schema_id(),"scope":hex(&self.scope_digest),"parent":range(&self.parent)?,"candidates_expected":self.candidates_expected,"candidate_bytes_expected":self.candidate_bytes_expected,"candidates_seen":self.candidates_seen,"candidate_bytes_seen":self.candidate_bytes_seen,"last_candidate":self.last_candidate,"hash":hash}),
+            &json!({"version":2,"model":M::model_id(),"schema":M::schema_id(),"scope":hex(&self.scope_digest),"parent":range(&self.parent)?,"candidates_expected":self.candidates_expected,"candidate_bytes_expected":self.candidate_bytes_expected,"candidates_seen":self.candidates_seen,"candidate_bytes_seen":self.candidate_bytes_seen,"last_candidate":self.last_candidate,"hash":hash}),
         )
     }
     /// Restore only for the caller's pinned scope/range; invalid state is rejected.
@@ -866,7 +878,7 @@ impl<M: SyncModel> RangeHasher<M> {
             || parse_digest(&m["scope"])? != scope_id(scope)?
             || decode_range::<M>(&m["parent"])? != *parent
             || !scope.collections.contains(&parent.collection)
-            || encode(value.clone())? != bytes
+            || encode(&value)? != bytes
         {
             return Err(SyncError::Invalid(
                 "invalid range checkpoint identity".into(),
