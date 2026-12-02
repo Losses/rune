@@ -84,6 +84,16 @@ fn scan_worker_concurrency(fsio: &FsIo) -> usize {
         .unwrap_or(4)
 }
 
+fn scan_read_batch_size(fsio: &FsIo) -> usize {
+    // Remote backends (e.g. WebDAV/S3) stream full files over the network to hash
+    // and parse metadata. Use small batches so scan progress updates frequently
+    // instead of appearing stuck at 0 while waiting for 64 remote files.
+    if fsio.storage() != StorageLocation::Local {
+        return 4;
+    }
+    64
+}
+
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
     pub path: PathBuf,
@@ -1852,8 +1862,9 @@ where
     let mut skipped_files = 0;
     let mut scanned_directories = HashSet::new();
 
-    // Read audio files in bounded batches aligned with WRITE_BATCH_SIZE.
-    const BATCH_SIZE: usize = 64;
+    // Read audio files in bounded batches: 64 locally for throughput, 4 on remote
+    // storage so progress updates promptly over slow links like WebDAV.
+    let batch_size = scan_read_batch_size(fsio);
     let concurrency = scan_worker_concurrency(fsio);
 
     while !scanner.has_ended() {
@@ -1865,8 +1876,8 @@ where
             return Ok(processed_files);
         }
 
-        debug!("Reading metadata for the next {} files", BATCH_SIZE);
-        let files = scanner.read_files(BATCH_SIZE);
+        debug!("Reading metadata for the next {} files", batch_size);
+        let files = scanner.read_files(batch_size);
         total_files_scanned += files.len();
 
         if files.is_empty() {

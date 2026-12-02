@@ -222,27 +222,54 @@ impl OpenDalFsIo {
         visited: &mut HashSet<String>,
         nodes: &mut Vec<FsNode>,
     ) -> Result<(), FileIoError> {
-        let key = directory_key(key);
-        if !visited.insert(key.clone()) {
+        const LIST_CONCURRENCY: usize = 4;
+        let root_key = directory_key(key);
+        if !visited.insert(root_key.clone()) {
             return Ok(());
         }
-        let entries = self.run("list", self.operator.list(&key))?;
-        let current = key.trim_matches('/');
-        let mut seen = HashSet::new();
-        for entry in entries {
-            let entry_key = normalize_key(entry.path())?;
-            let normalized = entry_key.trim_matches('/');
-            if normalized == current || !seen.insert(normalized.to_string()) {
-                continue;
+        let operator = self.operator.clone();
+        let mut pending = std::collections::VecDeque::from([root_key]);
+        self.handle.block_on(async {
+            let mut in_flight = task::JoinSet::new();
+            loop {
+                while in_flight.len() < LIST_CONCURRENCY {
+                    let Some(dir_key) = pending.pop_front() else {
+                        break;
+                    };
+                    let op = operator.clone();
+                    in_flight.spawn(async move {
+                        let entries = op
+                            .list(&dir_key)
+                            .await
+                            .map_err(|error| map_open_error(&error, "list"))?;
+                        Ok::<_, FileIoError>((dir_key, entries))
+                    });
+                }
+                let Some(joined) = in_flight.join_next().await else {
+                    break;
+                };
+                let (dir_key, entries) = joined.map_err(|_| remote_error("list"))??;
+                let current = dir_key.trim_matches('/');
+                let mut seen = HashSet::new();
+                for entry in entries {
+                    let entry_key = normalize_key(entry.path())?;
+                    let normalized = entry_key.trim_matches('/');
+                    if normalized == current || !seen.insert(normalized.to_string()) {
+                        continue;
+                    }
+                    let node = Self::listed_node(&entry)?;
+                    let directory = node.is_dir;
+                    nodes.push(node);
+                    if directory {
+                        let next_key = directory_key(&entry_key);
+                        if visited.insert(next_key.clone()) {
+                            pending.push_back(next_key);
+                        }
+                    }
+                }
             }
-            let node = Self::listed_node(&entry)?;
-            let directory = node.is_dir;
-            nodes.push(node);
-            if directory {
-                self.list_recursive(&entry_key, visited, nodes)?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn list_one(&self, key: &str) -> Result<Vec<FsNode>, FileIoError> {
