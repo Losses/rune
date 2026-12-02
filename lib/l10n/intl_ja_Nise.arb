@@ -1823,5 +1823,9 @@
   "appleMusicPrivacyNotice": "音楽 App 一度開、私事保護通知同意後、再試行。",
   "recentlyPlayed": "最近再生",
   "forYou": "貴方向",
-  "mixesLibraryHomeSubtitle": "發現為您推薦的調和構成和您保存的調和構成"
+  "mixesLibraryHomeSubtitle": "發現為您推薦的調和構成和您保存的調和構成",
+  "mediaServerPortInUse": "港 {port} 他 App 或 Rune 窓既使用中。閉之、後再有効化媒体通信管理機。",
+  "mediaServerStartFailed": "媒体通信管理機起動不能。網設定確認後、再試行。",
+  "broadcastPortInUse": "港 {port} 他 App 既使用中、局所網広播不能。他装置依然住所接続可能。其 App 閉後、再有効化広播。",
+  "broadcastStartFailed": "局所網広播不能。網接続確認後、再試行。"
 }

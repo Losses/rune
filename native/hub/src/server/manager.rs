@@ -49,7 +49,9 @@ use ::discovery::{
 
 use crate::{
     library_pool::LibraryHandle,
-    messages::{LibraryContentChanged, MediaServerStatus, MediaServerStatusUpdated},
+    messages::{
+        LibraryContentChanged, MediaServerFailure, MediaServerStatus, MediaServerStatusUpdated,
+    },
     node::NodeContext,
     server::{
         AppState, ServerState,
@@ -210,6 +212,32 @@ fn status_from_u8(value: u8) -> MediaServerStatus {
     }
 }
 
+fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+pub(crate) fn classify_server_start_error(error: &anyhow::Error, port: u16) -> MediaServerFailure {
+    if is_addr_in_use(error) {
+        MediaServerFailure::ServerPortInUse { port }
+    } else {
+        MediaServerFailure::ServerStartFailed
+    }
+}
+
+pub(crate) fn classify_broadcast_start_error(error: &anyhow::Error) -> MediaServerFailure {
+    if is_addr_in_use(error) {
+        MediaServerFailure::BroadcastPortInUse {
+            port: ::discovery::protocol::MULTICAST_PORT,
+        }
+    } else {
+        MediaServerFailure::BroadcastStartFailed
+    }
+}
+
 #[derive(Debug)]
 pub struct ServerManager {
     node: Weak<NodeContext>,
@@ -303,7 +331,7 @@ impl ServerManager {
     /// initialization. Marks the server as [`MediaServerStatus::Starting`] before returning
     /// and broadcasts [`MediaServerStatusUpdated`] when startup succeeds or fails.
     pub async fn spawn_startup(self: &Arc<Self>, node: Arc<NodeContext>, broadcast: bool) {
-        self.set_status(MediaServerStatus::Starting, None);
+        self.set_status(MediaServerStatus::Starting, false, None);
         let manager = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let result = async {
@@ -321,8 +349,10 @@ impl ServerManager {
             .await;
             if let Err(error) = result {
                 log::warn!("Could not start the media server: {error:#}");
-                let detail = (!node.token.is_cancelled()).then(|| format!("{error:#}"));
-                manager.set_status(MediaServerStatus::Stopped, detail);
+                let failure = (!node.token.is_cancelled()).then(|| {
+                    classify_server_start_error(&error, ::discovery::endpoint::DEFAULT_DEVICE_PORT)
+                });
+                manager.set_status(MediaServerStatus::Stopped, false, failure);
             }
         });
         *self.startup_handle.lock().await = Some(handle);
@@ -340,7 +370,7 @@ impl ServerManager {
         addr: SocketAddr,
         discovery_params: DiscoveryParams,
         broadcast: bool,
-        suppress_error_broadcast: bool,
+        emit_startup_failure: bool,
     ) -> Result<()> {
         let node = self.node()?;
         let _start_guard = self.start_lock.lock().await;
@@ -348,13 +378,19 @@ impl ServerManager {
         if self.is_running() {
             return Err(anyhow::anyhow!("Server already running"));
         }
-        self.set_status(MediaServerStatus::Starting, None);
+        self.set_status(MediaServerStatus::Starting, false, None);
         let outcome = self
-            .serve_inner(&node, addr, discovery_params, broadcast)
+            .serve_inner(
+                &node,
+                addr,
+                discovery_params,
+                broadcast,
+                emit_startup_failure,
+            )
             .await;
         if let Err(error) = outcome {
-            if !suppress_error_broadcast {
-                self.set_status(MediaServerStatus::Stopped, None);
+            if !emit_startup_failure {
+                self.set_status(MediaServerStatus::Stopped, false, None);
             }
             return Err(error);
         }
@@ -371,6 +407,7 @@ impl ServerManager {
         addr: SocketAddr,
         discovery_params: DiscoveryParams,
         broadcast: bool,
+        emit_startup_failure: bool,
     ) -> Result<()> {
         self.start_worker().await?;
         let mut device_info = discovery_params.device_info.clone();
@@ -533,7 +570,7 @@ impl ServerManager {
             }
         }));
         *self.watch_cancel.lock().await = Some(watch_cancel);
-        let mut discovery_ok = true;
+        let mut broadcast_failure = None;
         if !node.device_scanner.is_listening().await
             && let Err(error) = node
                 .device_scanner
@@ -541,10 +578,12 @@ impl ServerManager {
                 .await
         {
             log::warn!("Could not start paired-device discovery: {error}");
-            discovery_ok = false;
+            if broadcast {
+                broadcast_failure = Some(classify_broadcast_start_error(&error));
+            }
         }
         if broadcast
-            && discovery_ok
+            && broadcast_failure.is_none()
             && !node.device_scanner.is_announcing().await
             && let Err(error) = node
                 .device_scanner
@@ -552,11 +591,18 @@ impl ServerManager {
                 .await
         {
             log::warn!("Could not announce paired-device service: {error}");
+            broadcast_failure = Some(classify_broadcast_start_error(&error));
         }
+        let broadcasting = node.device_scanner.is_announcing().await;
+        let startup_failure = if emit_startup_failure && !node.token.is_cancelled() {
+            broadcast_failure
+        } else {
+            None
+        };
         *self.server_handle.lock().await = Some(server_handle);
         *self.addr.lock().await = Some(addr);
         *self.shutdown_handle.lock().await = Some(shutdown_handle);
-        self.set_status(MediaServerStatus::Running, None);
+        self.set_status(MediaServerStatus::Running, broadcasting, startup_failure);
         Ok(())
     }
 
@@ -654,7 +700,7 @@ impl ServerManager {
         *self.discovery_device_info.lock().await = None;
         *self.addr.lock().await = None;
         *self.shutdown_handle.lock().await = None;
-        self.set_status(MediaServerStatus::Stopped, None);
+        self.set_status(MediaServerStatus::Stopped, false, None);
 
         match first_error {
             Some(error) => Err(error),
@@ -810,13 +856,19 @@ impl ServerManager {
         self.status() == MediaServerStatus::Running
     }
 
-    fn set_status(&self, status: MediaServerStatus, error: Option<String>) {
-        let previous = status_from_u8(self.status.swap(status_to_u8(status), Ordering::SeqCst));
-        if (previous != status || error.is_some())
-            && let Ok(node) = self.node()
-        {
-            node.broadcaster
-                .broadcast(&MediaServerStatusUpdated { status, error });
+    fn set_status(
+        &self,
+        status: MediaServerStatus,
+        broadcasting: bool,
+        startup_failure: Option<MediaServerFailure>,
+    ) {
+        self.status.store(status_to_u8(status), Ordering::SeqCst);
+        if let Ok(node) = self.node() {
+            node.broadcaster.broadcast(&MediaServerStatusUpdated {
+                status,
+                broadcasting,
+                startup_failure,
+            });
         }
     }
 
@@ -848,6 +900,7 @@ impl ServerManager {
         };
         if !enabled {
             node.device_scanner.stop_announcements().await;
+            self.set_status(self.status(), false, None);
         } else if !node.device_scanner.is_announcing().await {
             let mut device_info = node.device_info().await?;
             device_info.api_port = addr.port();
@@ -857,6 +910,7 @@ impl ServerManager {
             node.device_scanner
                 .start_announcements(device_info, Duration::from_secs(3), None)
                 .await?;
+            self.set_status(self.status(), true, None);
         }
         Ok(())
     }

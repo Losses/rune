@@ -1823,5 +1823,9 @@
   "appleMusicPrivacyNotice": "음악 앱을 한 번 열어 개인정보 보호 고지에 동의한 다음 다시 시도하세요.",
   "recentlyPlayed": "최근 재생",
   "forYou": "회원님을 위한 추천",
-  "mixesLibraryHomeSubtitle": "나를 위한 믹스와 보관한 믹스를 찾아보세요"
+  "mixesLibraryHomeSubtitle": "나를 위한 믹스와 보관한 믹스를 찾아보세요",
+  "mediaServerPortInUse": "포트 {port}은(는) 다른 앱이나 Rune 창에서 이미 사용 중입니다. 해당 앱을 닫은 다음 미디어 서버를 다시 켜세요.",
+  "mediaServerStartFailed": "미디어 서버를 시작할 수 없습니다. 네트워크 설정을 확인한 다음 다시 시도하세요.",
+  "broadcastPortInUse": "포트 {port}은(는) 다른 앱에서 이미 사용 중이므로 이 기기를 로컬 네트워크에 브로드캐스트할 수 없습니다. 다른 기기는 주소로 계속 연결할 수 있습니다. 해당 앱을 닫은 다음 브로드캐스트를 다시 켜세요.",
+  "broadcastStartFailed": "이 기기를 로컬 네트워크에 브로드캐스트할 수 없습니다. 네트워크 연결을 확인한 다음 다시 시도하세요."
 }

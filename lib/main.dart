@@ -150,9 +150,9 @@ void main(List<String> arguments) async {
   }
   await initializeRust(assignRustSignal);
   MediaServerStatusUpdated.rustSignalStream.listen((signal) {
-    final error = signal.message.error;
-    if (error != null) {
-      _noticeMediaServerStartupError(error);
+    final failure = signal.message.startupFailure;
+    if (failure != null) {
+      _noticeMediaServerStartupFailure(failure);
     }
   });
   // Start device-level sharing and sync before any library is open. A
@@ -513,7 +513,7 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 /// The notices of the running app, for the failures caught outside the widget
 /// tree. [RuneLifecycle] owns them.
 NoticeQueue? _notices;
-String? _pendingMediaServerStartupError;
+MediaServerFailure? _pendingMediaServerStartupFailure;
 
 /// Shows a failure nobody waits for. Failures that read the same are shown
 /// once.
@@ -526,22 +526,24 @@ void _noticeRequestFailure(RequestFailure failure) {
   );
 }
 
-/// Shows an asynchronous media server startup failure once the root overlay is
-/// available.
-void _noticeMediaServerStartupError(String error) {
+/// Shows an asynchronous media server or broadcast startup failure once the
+/// root overlay is available.
+void _noticeMediaServerStartupFailure(MediaServerFailure failure) {
   final notices = _notices;
   final context = rootNavigatorKey.currentContext;
   if (notices == null || context == null || !context.mounted) {
-    _pendingMediaServerStartupError = error;
+    _pendingMediaServerStartupFailure = failure;
     return;
   }
-  final title = S.of(context).mediaServer;
+  final s = S.of(context);
+  final title = mediaServerFailureTitle(s, failure);
+  final message = mediaServerFailureMessage(s, failure);
   notices.add(
-    '$title: $error',
+    '$title: $message',
     (dialogContext) => showErrorDialog(
       context: dialogContext,
       title: title,
-      errorMessage: error,
+      errorMessage: message,
     ),
   );
 }
@@ -713,12 +715,12 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
     );
-    final pendingMediaServerError = _pendingMediaServerStartupError;
-    if (pendingMediaServerError != null) {
-      _pendingMediaServerStartupError = null;
+    final pendingMediaServerFailure = _pendingMediaServerStartupFailure;
+    if (pendingMediaServerFailure != null) {
+      _pendingMediaServerStartupFailure = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        _noticeMediaServerStartupError(pendingMediaServerError);
+        _noticeMediaServerStartupFailure(pendingMediaServerFailure);
       });
     }
     final registry = context.read<LibraryRegistryProvider>();

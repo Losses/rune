@@ -34,6 +34,7 @@ class SyncSettingsChange {
                   ? MediaServerStatus.running
                   : MediaServerStatus.stopped),
         broadcast: broadcast,
+        broadcasting: broadcast ?? (mediaServer == false ? false : null),
         acceptRemoteControl: acceptRemoteControl,
         acceptSync: acceptSync,
         autoDeviceSync: autoDeviceSync,

@@ -1821,5 +1821,9 @@
   "appleMusicPrivacyNotice": "Öffnen Sie die App „Musik“ einmal und stimmen Sie dem Datenschutzhinweis zu, dann versuchen Sie es erneut.",
   "recentlyPlayed": "Zuletzt gespielt",
   "forYou": "Für Sie",
-  "mixesLibraryHomeSubtitle": "Entdecken Sie Mixes, die für Sie gemacht sind, und Ihre eigenen"
+  "mixesLibraryHomeSubtitle": "Entdecken Sie Mixes, die für Sie gemacht sind, und Ihre eigenen",
+  "mediaServerPortInUse": "Port {port} wird bereits von einer anderen App oder einem anderen Rune-Fenster verwendet. Schließen Sie diese und aktivieren Sie den Medienserver erneut.",
+  "mediaServerStartFailed": "Der Medienserver konnte nicht gestartet werden. Überprüfen Sie Ihre Netzwerkeinstellungen und versuchen Sie es erneut.",
+  "broadcastPortInUse": "Port {port} wird bereits von einer anderen App verwendet, sodass dieses Gerät nicht im lokalen Netzwerk übertragen werden kann. Andere Geräte können weiterhin über die Adresse eine Verbindung herstellen. Schließen Sie die App und aktivieren Sie „Übertragung aktivieren“ erneut.",
+  "broadcastStartFailed": "Dieses Gerät konnte nicht im lokalen Netzwerk übertragen werden. Überprüfen Sie Ihre Netzwerkverbindung und versuchen Sie es erneut."
 }

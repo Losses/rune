@@ -74,7 +74,7 @@ pub struct DiscoveredDevice {
 /// Devices send announcements to this IPv4 multicast group address.
 const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 /// Port number used for multicast communication in device discovery.
-const MULTICAST_PORT: u16 = 57863;
+pub const MULTICAST_PORT: u16 = 57863;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeviceList {

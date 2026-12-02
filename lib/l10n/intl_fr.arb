@@ -1823,5 +1823,9 @@
   "appleMusicPrivacyNotice": "Ouvrez une fois l’app Musique et acceptez son avis de confidentialité, puis réessayez.",
   "recentlyPlayed": "Écoutés récemment",
   "forYou": "Pour vous",
-  "mixesLibraryHomeSubtitle": "Retrouvez les mixes faits pour vous et ceux que vous gardez"
+  "mixesLibraryHomeSubtitle": "Retrouvez les mixes faits pour vous et ceux que vous gardez",
+  "mediaServerPortInUse": "Le port {port} est déjà utilisé par une autre application ou fenêtre Rune. Fermez-la, puis réactivez le serveur multimédia.",
+  "mediaServerStartFailed": "Le serveur multimédia n’a pas pu démarrer. Vérifiez vos paramètres réseau, puis réessayez.",
+  "broadcastPortInUse": "Le port {port} est déjà utilisé par une autre application ; cet appareil ne peut pas être diffusé sur le réseau local. Les autres appareils peuvent toujours se connecter par adresse. Fermez cette application, puis réactivez la diffusion.",
+  "broadcastStartFailed": "Impossible de diffuser cet appareil sur le réseau local. Vérifiez votre connexion réseau, puis réessayez."
 }

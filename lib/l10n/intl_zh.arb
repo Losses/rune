@@ -1850,5 +1850,9 @@
   "forYou": "為您推薦",
   "mixesLibraryHomeSubtitle": "發現為您推薦的 Mix 和您保存的 Mix",
   "onlineLyrics": "線上歌詞",
-  "onlineLyricsSubtitle": "曲目本身沒有歌詞時從 LRCLIB（lrclib.net）查找歌詞。會發送每首曲目的標題、藝術家、專輯和時長，不會發送其他資訊。"
+  "onlineLyricsSubtitle": "曲目本身沒有歌詞時從 LRCLIB（lrclib.net）查找歌詞。會發送每首曲目的標題、藝術家、專輯和時長，不會發送其他資訊。",
+  "mediaServerPortInUse": "連接埠 {port} 已被其他應用程式或 Rune 視窗使用。關閉該程式後，再重新開啟媒體伺服器。",
+  "mediaServerStartFailed": "媒體伺服器無法啟動。請檢查網路設定，然後重試。",
+  "broadcastPortInUse": "連接埠 {port} 已被其他應用程式使用，無法在區域網路廣播此裝置。其他裝置仍可透過位址連線。關閉該應用程式後，再重新開啟廣播。",
+  "broadcastStartFailed": "無法在區域網路廣播此裝置。請檢查網路連線，然後重試。"
 }

@@ -85,8 +85,36 @@ Future<T> awaitResponse<T>(
   }
 }
 
+String mediaServerFailureTitle(
+  AppLocalizations s,
+  MediaServerFailure failure,
+) => switch (failure) {
+  MediaServerFailureServerPortInUse() ||
+  MediaServerFailureServerStartFailed() => s.mediaServer,
+  MediaServerFailureBroadcastPortInUse() ||
+  MediaServerFailureBroadcastStartFailed() => s.enableBroadcast,
+  _ => s.mediaServer,
+};
+
+String mediaServerFailureMessage(
+  AppLocalizations s,
+  MediaServerFailure failure,
+) => switch (failure) {
+  MediaServerFailureServerPortInUse(:final port) => s.mediaServerPortInUse(
+    port,
+  ),
+  MediaServerFailureServerStartFailed() => s.mediaServerStartFailed,
+  MediaServerFailureBroadcastPortInUse(:final port) => s.broadcastPortInUse(
+    port,
+  ),
+  MediaServerFailureBroadcastStartFailed() => s.broadcastStartFailed,
+  _ => s.unknownError,
+};
+
 String requestFailureMessage(AppLocalizations s, RequestFailure failure) =>
     switch (failure.cause) {
+      RequestFailureCauseMediaServerFailed(:final failure) =>
+        mediaServerFailureMessage(s, failure),
       RequestFailureCauseLibraryTaskAlreadyRunning(:final task) =>
         '${switch (task) {
           LibraryTaskKind.scan => s.scanning,

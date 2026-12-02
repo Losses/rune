@@ -99,13 +99,24 @@ pub enum MediaServerStatus {
     Running,
 }
 
-/// Broadcast whenever the media server changes runtime state, or when an
-/// asynchronous startup attempt fails.
+/// Typed failures for starting the local media server or its LAN broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub enum MediaServerFailure {
+    ServerPortInUse { port: u16 },
+    ServerStartFailed,
+    BroadcastPortInUse { port: u16 },
+    BroadcastStartFailed,
+}
+
+/// Broadcast whenever the media server or its LAN broadcast changes runtime
+/// state, or when an asynchronous startup attempt fails.
 #[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
 pub struct MediaServerStatusUpdated {
     pub status: MediaServerStatus,
-    /// Present when an asynchronous startup attempt failed and fell back to `Stopped`.
-    pub error: Option<String>,
+    pub broadcasting: bool,
+    /// Present when an asynchronous startup attempt failed (either the server
+    /// itself or its LAN broadcast).
+    pub startup_failure: Option<MediaServerFailure>,
 }
 
 crate::implement_rinf_rust_signal_trait!(MediaServerStatusUpdated);
@@ -122,6 +133,7 @@ pub struct GetSyncSettingsResponse {
     pub media_server: bool,
     pub media_server_status: MediaServerStatus,
     pub broadcast: bool,
+    pub broadcasting: bool,
     pub accept_remote_control: bool,
     pub accept_sync: bool,
     pub auto_device_sync: bool,

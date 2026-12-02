@@ -2169,5 +2169,33 @@
   "onlineLyricsSubtitle": "Look up lyrics from LRCLIB (lrclib.net) when a track has none of its own. Sends each track's title, artist, album, and duration. Nothing else is sent.",
   "@onlineLyricsSubtitle": {
     "description": "The description of the Online Lyrics setting, explaining what metadata is sent to LRCLIB when a track has no lyrics of its own."
+  },
+  "mediaServerPortInUse": "Port {port} is already in use by another app or Rune window. Close it, then turn on Media Server again.",
+  "@mediaServerPortInUse": {
+    "description": "Shown in an error dialog when the local Media Server cannot bind its TCP port.",
+    "placeholders": {
+      "port": {
+        "type": "int",
+        "example": "7863"
+      }
+    }
+  },
+  "mediaServerStartFailed": "Media Server could not start. Check your network settings, then try again.",
+  "@mediaServerStartFailed": {
+    "description": "Shown in an error dialog when the local Media Server fails to start for a reason other than a port conflict."
+  },
+  "broadcastPortInUse": "Port {port} is already in use by another app, so this device cannot broadcast on the local network. Other devices can still connect by address. Close that app, then turn on Enable Broadcast again.",
+  "@broadcastPortInUse": {
+    "description": "Shown in an error dialog when LAN broadcast cannot bind its multicast UDP port.",
+    "placeholders": {
+      "port": {
+        "type": "int",
+        "example": "57863"
+      }
+    }
+  },
+  "broadcastStartFailed": "This device could not broadcast on the local network. Check your network connection, then try again.",
+  "@broadcastStartFailed": {
+    "description": "Shown in an error dialog when LAN broadcast fails to start for a reason other than a port conflict."
   }
 }

@@ -1823,5 +1823,9 @@
   "appleMusicPrivacyNotice": "請先拍開一擺「音樂」App 並同意伊的隱私權聲明，了後閣試一擺。",
   "recentlyPlayed": "最近播放",
   "forYou": "為您推薦",
-  "mixesLibraryHomeSubtitle": "揣為您準備的 Mix 清單佮您家己存的"
+  "mixesLibraryHomeSubtitle": "揣為您準備的 Mix 清單佮您家己存的",
+  "mediaServerPortInUse": "連接埠 {port} 已經予其他應用程式抑是 Rune 視窗占去矣。關掉彼个程式了後，閣重新拍開媒體伺服器。",
+  "mediaServerStartFailed": "媒體伺服器無法度啟動。請檢查網路設定，了後閣試一擺。",
+  "broadcastPortInUse": "連接埠 {port} 已經予其他應用程式占去矣，無法度佇區域網路廣播這台設備。其他設備猶是會當用位址連線。關掉彼个應用程式了後，閣重新拍開廣播。",
+  "broadcastStartFailed": "無法度佇區域網路廣播這台設備。請檢查網路連線，了後閣試一擺。"
 }

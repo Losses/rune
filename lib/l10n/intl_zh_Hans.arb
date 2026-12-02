@@ -1850,5 +1850,9 @@
   "forYou": "为您推荐",
   "mixesLibraryHomeSubtitle": "发现为您推荐的 Mix 和您保存的 Mix",
   "onlineLyrics": "在线歌词",
-  "onlineLyricsSubtitle": "曲目本身没有歌词时从 LRCLIB（lrclib.net）查找歌词。会发送每首曲目的标题、艺术家、专辑和时长，不会发送其他信息。"
+  "onlineLyricsSubtitle": "曲目本身没有歌词时从 LRCLIB（lrclib.net）查找歌词。会发送每首曲目的标题、艺术家、专辑和时长，不会发送其他信息。",
+  "mediaServerPortInUse": "端口 {port} 已被其他应用或 Rune 窗口占用。关闭该程序后，再重新开启媒体服务器。",
+  "mediaServerStartFailed": "媒体服务器无法启动。请检查网络设置，然后重试。",
+  "broadcastPortInUse": "端口 {port} 已被其他应用占用，无法在局域网广播此设备。其他设备仍可通过地址连接。关闭该应用后，再重新开启广播。",
+  "broadcastStartFailed": "无法在局域网广播此设备。请检查网络连接，然后重试。"
 }

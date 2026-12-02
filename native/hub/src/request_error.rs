@@ -4,7 +4,7 @@ use thiserror::Error as ThisError;
 
 use crate::access_policy::Denial;
 use crate::messages::{
-    CastLibraryState, FileDialogFailure, LibraryOpenErrorKind, LibraryTaskKind,
+    CastLibraryState, FileDialogFailure, LibraryOpenErrorKind, LibraryTaskKind, MediaServerFailure,
     OpenLibraryFailureKind, ProtocolUpdateSide, RegisterLibraryFailureKind,
     RemoveLibraryRecordFailureKind, RequestErrorKind, RequestFailureCause,
     ScrobbleAuthenticationFailure,
@@ -96,6 +96,8 @@ pub enum ExpectedRequestError {
     },
     #[error("File dialog request failed: {failure:?}")]
     FileDialog { failure: FileDialogFailure },
+    #[error("Media server failed: {failure:?}")]
+    MediaServer { failure: MediaServerFailure },
 }
 
 impl ExpectedRequestError {
@@ -266,6 +268,12 @@ pub fn classify(error: &Error) -> RequestErrorKind {
                     FileDialogFailure::Unavailable => RequestErrorKind::Unavailable,
                     FileDialogFailure::AlreadyExists => RequestErrorKind::Conflict,
                 },
+                ExpectedRequestError::MediaServer { failure } => match failure {
+                    MediaServerFailure::ServerPortInUse { .. }
+                    | MediaServerFailure::BroadcastPortInUse { .. } => RequestErrorKind::Conflict,
+                    MediaServerFailure::ServerStartFailed
+                    | MediaServerFailure::BroadcastStartFailed => RequestErrorKind::Unavailable,
+                },
             };
         }
     }
@@ -344,6 +352,9 @@ pub fn request_failure_cause(error: &Error) -> Option<RequestFailureCause> {
                 }
                 ExpectedRequestError::FileDialog { failure } => {
                     return Some(RequestFailureCause::FileDialogFailed { failure: *failure });
+                }
+                ExpectedRequestError::MediaServer { failure } => {
+                    return Some(RequestFailureCause::MediaServerFailed { failure: *failure });
                 }
                 ExpectedRequestError::Unsupported {
                     reason: UnsupportedReason::NotImplemented,

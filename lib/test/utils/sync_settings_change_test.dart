@@ -7,6 +7,7 @@ const _settings = GetSyncSettingsResponse(
   mediaServer: true,
   mediaServerStatus: MediaServerStatus.running,
   broadcast: false,
+  broadcasting: false,
   acceptRemoteControl: true,
   acceptSync: false,
   autoDeviceSync: true,

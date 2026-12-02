@@ -8,7 +8,7 @@ use crate::{
         SetDownloadRuleRequest, SetDownloadRuleResponse, SyncShareLibraryRequest,
         SyncShareLibraryResponse,
     },
-    server::ServerManager,
+    server::{ServerManager, classify_broadcast_start_error, classify_server_start_error},
     utils::{
         Broadcaster, GlobalParams, ParamsExtractor, require_library, sync_settings::SyncSettings,
     },
@@ -149,12 +149,14 @@ impl Signal for crate::messages::GetSyncSettingsRequest {
             .map_or(crate::messages::MediaServerStatus::Stopped, |manager| {
                 manager.status()
             });
+        let broadcasting = node.device_scanner.is_announcing().await;
         Ok(Some(Self::Response {
             call_id: None,
             request_id: request.request_id.clone(),
             media_server: settings.media_server,
             media_server_status,
             broadcast: settings.broadcast,
+            broadcasting,
             accept_remote_control: settings.accept_remote_control,
             accept_sync: settings.accept_sync,
             auto_device_sync: settings.auto_device_sync,
@@ -178,6 +180,10 @@ async fn start_media_server(
             broadcast,
         )
         .await
+        .map_err(|error| {
+            let failure = classify_server_start_error(&error, DEFAULT_DEVICE_PORT);
+            error.context(ExpectedRequestError::MediaServer { failure })
+        })
 }
 
 /// Changes the sync settings and makes the media server match them. Every writer of the
@@ -196,12 +202,13 @@ pub(crate) async fn update_sync_settings(
     node: &NodeContext,
     change: impl Fn(&mut SyncSettings),
 ) -> Result<()> {
-    update_sync_settings_inner(node, true, change).await
+    update_sync_settings_inner(node, true, false, change).await
 }
 
 async fn update_sync_settings_inner(
     node: &NodeContext,
     reconcile_media_server: bool,
+    explicit_broadcast: bool,
     change: impl Fn(&mut SyncSettings),
 ) -> Result<()> {
     let _update = node.sync_settings_update.lock().await;
@@ -241,16 +248,20 @@ async fn update_sync_settings_inner(
             )),
         });
     }
-    if (reconcile_media_server || next.broadcast != current.broadcast)
+    if !started
+        && (reconcile_media_server || explicit_broadcast || next.broadcast != current.broadcast)
         && let Some(manager) = manager
         && let Err(broadcast_error) = manager.set_broadcast(next.broadcast).await
     {
         // Announcing needs a multicast-capable network. A device without one must still be
         // able to change its other settings, so only a request that turns announcing on
         // fails when it cannot start.
-        if current.broadcast {
+        if !explicit_broadcast && current.broadcast {
             log::warn!("Could not announce this device: {broadcast_error:#}");
         } else {
+            let failure = classify_broadcast_start_error(&broadcast_error);
+            let broadcast_error =
+                broadcast_error.context(ExpectedRequestError::MediaServer { failure });
             let restore = if started {
                 manager.stop().await
             } else {
@@ -310,29 +321,34 @@ impl Signal for crate::messages::SetSyncSettingsRequest {
         _: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
-        update_sync_settings_inner(&node, request.media_server.is_some(), |settings| {
-            if let Some(media_server) = request.media_server {
-                settings.media_server = media_server;
-            }
-            if let Some(broadcast) = request.broadcast {
-                settings.broadcast = broadcast;
-            }
-            if let Some(accept_remote_control) = request.accept_remote_control {
-                settings.accept_remote_control = accept_remote_control;
-            }
-            if let Some(accept_sync) = request.accept_sync {
-                settings.accept_sync = accept_sync;
-            }
-            if let Some(auto_device_sync) = request.auto_device_sync {
-                settings.auto_device_sync = auto_device_sync;
-            }
-            if let Some(auto_share_sync) = request.auto_share_sync {
-                settings.auto_share_sync = auto_share_sync;
-            }
-            if let Some(missing_host_file) = request.missing_host_file {
-                settings.missing_host_file = missing_host_file.into();
-            }
-        })
+        update_sync_settings_inner(
+            &node,
+            request.media_server.is_some(),
+            request.broadcast.is_some(),
+            |settings| {
+                if let Some(media_server) = request.media_server {
+                    settings.media_server = media_server;
+                }
+                if let Some(broadcast) = request.broadcast {
+                    settings.broadcast = broadcast;
+                }
+                if let Some(accept_remote_control) = request.accept_remote_control {
+                    settings.accept_remote_control = accept_remote_control;
+                }
+                if let Some(accept_sync) = request.accept_sync {
+                    settings.accept_sync = accept_sync;
+                }
+                if let Some(auto_device_sync) = request.auto_device_sync {
+                    settings.auto_device_sync = auto_device_sync;
+                }
+                if let Some(auto_share_sync) = request.auto_share_sync {
+                    settings.auto_share_sync = auto_share_sync;
+                }
+                if let Some(missing_host_file) = request.missing_host_file {
+                    settings.missing_host_file = missing_host_file.into();
+                }
+            },
+        )
         .await?;
         Ok(Some(Self::Response {
             call_id: None,

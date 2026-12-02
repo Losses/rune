@@ -1821,5 +1821,9 @@
   "appleMusicPrivacyNotice": "請先打開一次「音樂」App 並同意佢嘅私隱聲明，然後再試一次。",
   "recentlyPlayed": "最近播放",
   "forYou": "為你推介",
-  "mixesLibraryHomeSubtitle": "搵吓為你而設嘅混音同你儲起嘅混音"
+  "mixesLibraryHomeSubtitle": "搵吓為你而設嘅混音同你儲起嘅混音",
+  "mediaServerPortInUse": "連接埠 {port} 已經畀其他應用程式或者 Rune 視窗用緊。閂咗佢之後，再重新開返媒體伺服器。",
+  "mediaServerStartFailed": "媒體伺服器啟動唔到。請檢查網絡設定，然後再試一次。",
+  "broadcastPortInUse": "連接埠 {port} 已經畀其他應用程式用緊，喺區域網絡廣播唔到呢部裝置。其他裝置仲可以用地址連線。閂咗嗰個應用程式之後，再重新開返廣播。",
+  "broadcastStartFailed": "喺區域網絡廣播唔到呢部裝置。請檢查網絡連線，然後再試一次。"
 }
