@@ -35,6 +35,7 @@ class _Broadcast extends ChangeNotifier implements BroadcastProvider {
 
 GetSyncSettingsResponse _settings({
   bool mediaServer = true,
+  MediaServerStatus? mediaServerStatus,
   bool broadcast = true,
   bool acceptRemoteControl = false,
   bool acceptSync = true,
@@ -42,6 +43,9 @@ GetSyncSettingsResponse _settings({
 }) => GetSyncSettingsResponse(
   requestId: 'loaded',
   mediaServer: mediaServer,
+  mediaServerStatus:
+      mediaServerStatus ??
+      (mediaServer ? MediaServerStatus.running : MediaServerStatus.stopped),
   broadcast: broadcast,
   acceptRemoteControl: acceptRemoteControl,
   acceptSync: acceptSync,
@@ -91,6 +95,8 @@ Future<void> _pumpPage(
   WidgetTester tester, {
   required Future<GetSyncSettingsResponse> Function() load,
   required Future<void> Function(SyncSettingsChange) save,
+  Stream<MediaServerStatusUpdated>? statusUpdates,
+  bool settle = true,
 }) async {
   final registry = LibraryRegistryProvider(
     loadRecords: () async => const ListLibraryRecordsResponse(
@@ -122,13 +128,18 @@ Future<void> _pumpPage(
         home: SettingsDevicesPage(
           loadSyncSettings: load,
           saveSyncSettings: save,
+          mediaServerStatusUpdates: statusUpdates,
         ),
       ),
     ),
   );
   // Lets the screen size provider's debounce fire while the page is mounted.
   await tester.pump(const Duration(seconds: 1));
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+  }
 }
 
 void main() {
@@ -301,6 +312,9 @@ void main() {
       stored = GetSyncSettingsResponse(
         requestId: 'changed elsewhere',
         mediaServer: !stored.mediaServer,
+        mediaServerStatus: !stored.mediaServer
+            ? MediaServerStatus.running
+            : MediaServerStatus.stopped,
         broadcast: !stored.broadcast,
         acceptRemoteControl: stored.acceptRemoteControl,
         acceptSync: !stored.acceptSync,
@@ -374,4 +388,108 @@ void main() {
     expect(saved.map(_fields), [_only('autoDeviceSync', false)]);
     expect(_switch(tester, _autoDeviceSync).checked, isFalse);
   });
+
+  testWidgets(
+    'starting Media Server shows busy state and updates on live status events',
+    (tester) async {
+      final statusUpdates =
+          StreamController<MediaServerStatusUpdated>.broadcast();
+      addTearDown(statusUpdates.close);
+
+      await _pumpPage(
+        tester,
+        load: () async => _settings(
+          mediaServer: true,
+          mediaServerStatus: MediaServerStatus.starting,
+        ),
+        save: (_) async {},
+        statusUpdates: statusUpdates.stream,
+        settle: false,
+      );
+
+      final mediaServerBox = find.widgetWithText(
+        SettingsBoxToggle,
+        _mediaServer,
+      );
+      expect(
+        find.descendant(
+          of: mediaServerBox,
+          matching: find.byType(ProgressRing),
+        ),
+        findsOneWidget,
+      );
+      expect(_switch(tester, _mediaServer).checked, isFalse);
+      expect(_switch(tester, _mediaServer).onChanged, isNull);
+      for (final title in [_broadcast, _remoteControl, _sync]) {
+        expect(_switch(tester, title).onChanged, isNull, reason: title);
+      }
+
+      statusUpdates.add(
+        const MediaServerStatusUpdated(status: MediaServerStatus.running),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: mediaServerBox,
+          matching: find.byType(ProgressRing),
+        ),
+        findsNothing,
+      );
+      expect(_switch(tester, _mediaServer).checked, isTrue);
+      expect(_switch(tester, _mediaServer).onChanged, isNotNull);
+      for (final title in [_broadcast, _remoteControl, _sync]) {
+        expect(_switch(tester, title).onChanged, isNotNull, reason: title);
+      }
+    },
+  );
+
+  testWidgets(
+    'temporary startup failure shows switch off, busy on retry, and rolls back on error',
+    (tester) async {
+      final pending = Completer<void>();
+      await _pumpPage(
+        tester,
+        load: () async => _settings(
+          mediaServer: true,
+          mediaServerStatus: MediaServerStatus.stopped,
+        ),
+        save: (_) => pending.future,
+      );
+
+      final mediaServerBox = find.widgetWithText(
+        SettingsBoxToggle,
+        _mediaServer,
+      );
+      expect(_switch(tester, _mediaServer).checked, isFalse);
+      expect(_switch(tester, _mediaServer).onChanged, isNotNull);
+      expect(_switch(tester, _broadcast).onChanged, isNull);
+
+      await _tap(tester, _mediaServer);
+      await tester.pump();
+
+      expect(
+        find.descendant(
+          of: mediaServerBox,
+          matching: find.byType(ProgressRing),
+        ),
+        findsOneWidget,
+      );
+      expect(_switch(tester, _mediaServer).onChanged, isNull);
+
+      pending.completeError(Exception('Address already in use'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: mediaServerBox,
+          matching: find.byType(ProgressRing),
+        ),
+        findsNothing,
+      );
+      expect(find.textContaining('Address already in use'), findsOneWidget);
+      expect(_switch(tester, _mediaServer).checked, isFalse);
+      expect(_switch(tester, _mediaServer).onChanged, isNotNull);
+    },
+  );
 }

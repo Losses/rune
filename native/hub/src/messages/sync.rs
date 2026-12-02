@@ -91,6 +91,25 @@ impl From<MissingHostFilePolicy> for MetadataMissingHostFilePolicy {
     }
 }
 
+/// Runtime lifecycle state of the local media server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub enum MediaServerStatus {
+    Stopped,
+    Starting,
+    Running,
+}
+
+/// Broadcast whenever the media server changes runtime state, or when an
+/// asynchronous startup attempt fails.
+#[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
+pub struct MediaServerStatusUpdated {
+    pub status: MediaServerStatus,
+    /// Present when an asynchronous startup attempt failed and fell back to `Stopped`.
+    pub error: Option<String>,
+}
+
+crate::implement_rinf_rust_signal_trait!(MediaServerStatusUpdated);
+
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct GetSyncSettingsRequest {
     pub request_id: String,
@@ -101,6 +120,7 @@ pub struct GetSyncSettingsRequest {
 pub struct GetSyncSettingsResponse {
     pub request_id: String,
     pub media_server: bool,
+    pub media_server_status: MediaServerStatus,
     pub broadcast: bool,
     pub accept_remote_control: bool,
     pub accept_sync: bool,

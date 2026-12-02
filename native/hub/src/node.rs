@@ -82,9 +82,7 @@ use crate::{
 };
 use ::visualizer::{Visualizer, VisualizerInputs};
 use database::library_registry::{LibraryRecordId, LibraryRegistry};
-use discovery::DiscoveryParams;
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
-use discovery::endpoint::DEFAULT_DEVICE_PORT;
 use discovery::protocol_version::{PROTOCOL_VERSION, ProtocolVersion};
 use discovery::utils::DeviceInfo;
 
@@ -729,20 +727,7 @@ impl NodeContext {
             (settings.media_server, settings.broadcast)
         };
         if media_server {
-            let result = async {
-                let device_info = node.device_info().await?;
-                manager
-                    .start(
-                        ([0, 0, 0, 0], DEFAULT_DEVICE_PORT).into(),
-                        DiscoveryParams { device_info },
-                        broadcast,
-                    )
-                    .await
-            }
-            .await;
-            if let Err(error) = result {
-                log::warn!("Could not start the media server: {error:#}");
-            }
+            manager.spawn_startup(node.clone(), broadcast).await;
         }
         node.publish_capabilities()?;
         Ok(node)
@@ -2207,6 +2192,7 @@ impl NodeContext {
         LibraryTaskOwner::shutdown(&self.library_tasks, self.broadcaster.as_ref()).await;
         let mut result = session_result;
         if let Some(manager) = self.server_manager.get() {
+            manager.wait_startup().await;
             if manager.is_running() {
                 result = result.and(manager.stop().await);
             }

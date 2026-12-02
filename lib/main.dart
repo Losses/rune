@@ -149,6 +149,12 @@ void main(List<String> arguments) async {
     }
   }
   await initializeRust(assignRustSignal);
+  MediaServerStatusUpdated.rustSignalStream.listen((signal) {
+    final error = signal.message.error;
+    if (error != null) {
+      _noticeMediaServerStartupError(error);
+    }
+  });
   // Start device-level sharing and sync before any library is open. A
   // failure here is not fatal: opening a library retries and reports it.
   try {
@@ -507,6 +513,7 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 /// The notices of the running app, for the failures caught outside the widget
 /// tree. [RuneLifecycle] owns them.
 NoticeQueue? _notices;
+String? _pendingMediaServerStartupError;
 
 /// Shows a failure nobody waits for. Failures that read the same are shown
 /// once.
@@ -516,6 +523,26 @@ void _noticeRequestFailure(RequestFailure failure) {
   _notices?.add(
     requestFailureMessage(S.of(context), failure),
     (context) => showRequestFailureDialog(context, failure),
+  );
+}
+
+/// Shows an asynchronous media server startup failure once the root overlay is
+/// available.
+void _noticeMediaServerStartupError(String error) {
+  final notices = _notices;
+  final context = rootNavigatorKey.currentContext;
+  if (notices == null || context == null || !context.mounted) {
+    _pendingMediaServerStartupError = error;
+    return;
+  }
+  final title = S.of(context).mediaServer;
+  notices.add(
+    '$title: $error',
+    (dialogContext) => showErrorDialog(
+      context: dialogContext,
+      title: title,
+      errorMessage: error,
+    ),
   );
 }
 
@@ -686,6 +713,14 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
     );
+    final pendingMediaServerError = _pendingMediaServerStartupError;
+    if (pendingMediaServerError != null) {
+      _pendingMediaServerStartupError = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _noticeMediaServerStartupError(pendingMediaServerError);
+      });
+    }
     final registry = context.read<LibraryRegistryProvider>();
     _automaticSignIn = AutomaticDeviceSignIn(
       signIns: context.read<DeviceSignIns>(),

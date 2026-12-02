@@ -71,6 +71,7 @@ GetSyncSettingsResponse _settings({bool autoShareSync = true}) =>
     GetSyncSettingsResponse(
       requestId: 'loaded',
       mediaServer: false,
+      mediaServerStatus: MediaServerStatus.stopped,
       broadcast: true,
       acceptRemoteControl: true,
       acceptSync: false,

@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -49,7 +49,7 @@ use ::discovery::{
 
 use crate::{
     library_pool::LibraryHandle,
-    messages::LibraryContentChanged,
+    messages::{LibraryContentChanged, MediaServerStatus, MediaServerStatusUpdated},
     node::NodeContext,
     server::{
         AppState, ServerState,
@@ -190,13 +190,34 @@ impl JwtClaims {
     }
 }
 
+const STATUS_STOPPED: u8 = 0;
+const STATUS_STARTING: u8 = 1;
+const STATUS_RUNNING: u8 = 2;
+
+fn status_to_u8(status: MediaServerStatus) -> u8 {
+    match status {
+        MediaServerStatus::Stopped => STATUS_STOPPED,
+        MediaServerStatus::Starting => STATUS_STARTING,
+        MediaServerStatus::Running => STATUS_RUNNING,
+    }
+}
+
+fn status_from_u8(value: u8) -> MediaServerStatus {
+    match value {
+        STATUS_STARTING => MediaServerStatus::Starting,
+        STATUS_RUNNING => MediaServerStatus::Running,
+        _ => MediaServerStatus::Stopped,
+    }
+}
+
 #[derive(Debug)]
 pub struct ServerManager {
     node: Weak<NodeContext>,
     server_handle: Mutex<Option<JoinHandle<()>>>,
+    startup_handle: Mutex<Option<JoinHandle<()>>>,
     start_lock: Mutex<()>,
     addr: Mutex<Option<SocketAddr>>,
-    is_running: AtomicBool,
+    status: AtomicU8,
     shutdown_handle: Mutex<Option<Handle>>,
     sync_cancel: Mutex<Option<tokio_util_sync::CancellationToken>>,
     sync_handle: Mutex<Option<JoinHandle<()>>>,
@@ -244,9 +265,10 @@ impl ServerManager {
         Ok(Self {
             node: Arc::downgrade(&node),
             server_handle: Mutex::new(None),
+            startup_handle: Mutex::new(None),
             start_lock: Mutex::new(()),
             addr: Mutex::new(None),
-            is_running: AtomicBool::new(false),
+            status: AtomicU8::new(STATUS_STOPPED),
             shutdown_handle: Mutex::new(None),
             sync_cancel: Mutex::new(None),
             sync_handle: Mutex::new(None),
@@ -274,7 +296,43 @@ impl ServerManager {
         discovery_params: DiscoveryParams,
         broadcast: bool,
     ) -> pin::Pin<Box<dyn future::Future<Output = Result<()>> + Send>> {
-        Box::pin(self.serve(addr, discovery_params, broadcast))
+        Box::pin(self.serve(addr, discovery_params, broadcast, false))
+    }
+
+    /// Starts the media server asynchronously during node startup without blocking
+    /// initialization. Marks the server as [`MediaServerStatus::Starting`] before returning
+    /// and broadcasts [`MediaServerStatusUpdated`] when startup succeeds or fails.
+    pub async fn spawn_startup(self: &Arc<Self>, node: Arc<NodeContext>, broadcast: bool) {
+        self.set_status(MediaServerStatus::Starting, None);
+        let manager = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let result = async {
+                let device_info = node.device_info().await?;
+                manager
+                    .clone()
+                    .serve(
+                        ([0, 0, 0, 0], ::discovery::endpoint::DEFAULT_DEVICE_PORT).into(),
+                        DiscoveryParams { device_info },
+                        broadcast,
+                        true,
+                    )
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                log::warn!("Could not start the media server: {error:#}");
+                let detail = (!node.token.is_cancelled()).then(|| format!("{error:#}"));
+                manager.set_status(MediaServerStatus::Stopped, detail);
+            }
+        });
+        *self.startup_handle.lock().await = Some(handle);
+    }
+
+    /// Waits for any in-flight background startup task to settle.
+    pub async fn wait_startup(&self) {
+        if let Some(handle) = self.startup_handle.lock().await.take() {
+            let _ = handle.await;
+        }
     }
 
     async fn serve(
@@ -282,14 +340,39 @@ impl ServerManager {
         addr: SocketAddr,
         discovery_params: DiscoveryParams,
         broadcast: bool,
+        suppress_error_broadcast: bool,
     ) -> Result<()> {
         let node = self.node()?;
         let _start_guard = self.start_lock.lock().await;
         anyhow::ensure!(!node.token.is_cancelled(), "node is shutting down");
-        self.start_worker().await?;
-        if self.is_running.load(Ordering::SeqCst) {
+        if self.is_running() {
             return Err(anyhow::anyhow!("Server already running"));
         }
+        self.set_status(MediaServerStatus::Starting, None);
+        let outcome = self
+            .serve_inner(&node, addr, discovery_params, broadcast)
+            .await;
+        if let Err(error) = outcome {
+            if !suppress_error_broadcast {
+                self.set_status(MediaServerStatus::Stopped, None);
+            }
+            return Err(error);
+        }
+        if node.token.is_cancelled() {
+            self.stop().await?;
+            anyhow::bail!("node is shutting down");
+        }
+        Ok(())
+    }
+
+    async fn serve_inner(
+        self: &Arc<Self>,
+        node: &Arc<NodeContext>,
+        addr: SocketAddr,
+        discovery_params: DiscoveryParams,
+        broadcast: bool,
+    ) -> Result<()> {
+        self.start_worker().await?;
         let mut device_info = discovery_params.device_info.clone();
         let websocket_service = node.websocket_service.clone();
 
@@ -301,7 +384,7 @@ impl ServerManager {
         let discovery_device_info = Arc::new(RwLock::new(discovery_params.device_info));
         *self.discovery_device_info.lock().await = Some(Arc::clone(&discovery_device_info));
         let server_state = Arc::new(ServerState {
-            node: Arc::downgrade(&node),
+            node: Arc::downgrade(node),
             session_cancel: watch_cancel.clone(),
             app_state: app_state.clone(),
             websocket_service: websocket_service.clone(),
@@ -450,6 +533,7 @@ impl ServerManager {
             }
         }));
         *self.watch_cancel.lock().await = Some(watch_cancel);
+        let mut discovery_ok = true;
         if !node.device_scanner.is_listening().await
             && let Err(error) = node
                 .device_scanner
@@ -457,8 +541,10 @@ impl ServerManager {
                 .await
         {
             log::warn!("Could not start paired-device discovery: {error}");
+            discovery_ok = false;
         }
         if broadcast
+            && discovery_ok
             && !node.device_scanner.is_announcing().await
             && let Err(error) = node
                 .device_scanner
@@ -470,11 +556,7 @@ impl ServerManager {
         *self.server_handle.lock().await = Some(server_handle);
         *self.addr.lock().await = Some(addr);
         *self.shutdown_handle.lock().await = Some(shutdown_handle);
-        self.is_running.store(true, Ordering::SeqCst);
-        if node.token.is_cancelled() {
-            self.stop().await?;
-            anyhow::bail!("node is shutting down");
-        }
+        self.set_status(MediaServerStatus::Running, None);
         Ok(())
     }
 
@@ -542,7 +624,7 @@ impl ServerManager {
 
     pub async fn stop(&self) -> Result<()> {
         let node = self.node()?;
-        if !self.is_running.load(Ordering::SeqCst) {
+        if !self.is_running() {
             return Err(anyhow::anyhow!("Server not running"));
         }
 
@@ -572,7 +654,7 @@ impl ServerManager {
         *self.discovery_device_info.lock().await = None;
         *self.addr.lock().await = None;
         *self.shutdown_handle.lock().await = None;
-        self.is_running.store(false, Ordering::SeqCst);
+        self.set_status(MediaServerStatus::Stopped, None);
 
         match first_error {
             Some(error) => Err(error),
@@ -720,8 +802,22 @@ impl ServerManager {
         ))
     }
 
+    pub fn status(&self) -> MediaServerStatus {
+        status_from_u8(self.status.load(Ordering::SeqCst))
+    }
+
     pub fn is_running(&self) -> bool {
-        self.is_running.load(Ordering::SeqCst)
+        self.status() == MediaServerStatus::Running
+    }
+
+    fn set_status(&self, status: MediaServerStatus, error: Option<String>) {
+        let previous = status_from_u8(self.status.swap(status_to_u8(status), Ordering::SeqCst));
+        if (previous != status || error.is_some())
+            && let Ok(node) = self.node()
+        {
+            node.broadcaster
+                .broadcast(&MediaServerStatusUpdated { status, error });
+        }
     }
 
     /// The token open remote-control sessions end on. A session takes it before it reads the
@@ -974,6 +1070,7 @@ mod lifecycle_tests {
     use std::net::SocketAddr;
     use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
     use tokio::net::TcpSocket;
     use tokio::task;
     use tokio::time as tokio_time;

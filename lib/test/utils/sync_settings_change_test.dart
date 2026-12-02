@@ -5,6 +5,7 @@ import 'package:rune/utils/api/set_sync_settings.dart';
 const _settings = GetSyncSettingsResponse(
   requestId: 'loaded',
   mediaServer: true,
+  mediaServerStatus: MediaServerStatus.running,
   broadcast: false,
   acceptRemoteControl: true,
   acceptSync: false,

@@ -302,8 +302,10 @@ impl DiscoveryService {
                 Err(e) => {
                     last_error = Some(e);
                     retries -= 1;
-                    tokio_time::sleep(backoff).await;
-                    backoff *= 2;
+                    if retries > 0 {
+                        tokio_time::sleep(backoff).await;
+                        backoff *= 2;
+                    }
                 }
             }
         }
@@ -321,6 +323,7 @@ impl DiscoveryService {
     ///                                or an error if no valid multicast interfaces are found or socket initialization fails.
     async fn try_init_sockets() -> Result<Vec<Arc<UdpSocket>>> {
         let mut sockets = Vec::new();
+        let mut last_error = None;
 
         // Create socket for each multicast-capable interface
         for iface in get_multicast_interfaces() {
@@ -328,7 +331,7 @@ impl DiscoveryService {
                 let interface_ip = ipv4_net.addr();
 
                 // Use blocking task for socket configuration as socket2 is blocking
-                let socket = task::spawn_blocking(move || {
+                let socket_result = task::spawn_blocking(move || {
                     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
                     socket.set_nonblocking(true)?;
 
@@ -349,7 +352,19 @@ impl DiscoveryService {
 
                     Ok::<_, anyhow::Error>(socket)
                 })
-                .await??; // Handle both task join errors and socket errors
+                .await?;
+
+                let socket = match socket_result {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        debug!(
+                            "Skipping multicast interface {} ({interface_ip}): {error}",
+                            iface.name
+                        );
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
 
                 // Convert the standard socket to a Tokio UdpSocket for async operations
                 let std_socket = socket.into();
@@ -361,7 +376,9 @@ impl DiscoveryService {
         }
 
         if sockets.is_empty() {
-            return Err(anyhow!("No valid multicast interfaces found"));
+            return Err(
+                last_error.unwrap_or_else(|| anyhow!("No valid multicast interfaces found"))
+            );
         }
 
         Ok(sockets)
