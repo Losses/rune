@@ -63,6 +63,7 @@ import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
+import 'widgets/visualizer/engine/shader_warmup.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
@@ -700,6 +701,8 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   late final RemoteLibraryReconnectNotice _remoteReconnect;
   late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
+  LibraryManagerProvider? _libraryManager;
+  bool _warmupActive = false;
   String? _noticeOpenRecordId;
   StreamSubscription<RustSignalPack<RequestFailedResponse>>?
   _requestFailureSubscription;
@@ -950,6 +953,17 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       libraryPath.addListener(_libraryChanged);
     }
 
+    final libraryManager = Provider.of<LibraryManagerProvider?>(
+      context,
+      listen: false,
+    );
+    if (_libraryManager != libraryManager) {
+      _libraryManager?.removeListener(_updateShaderWarmup);
+      _libraryManager = libraryManager;
+      libraryManager?.addListener(_updateShaderWarmup);
+      _updateShaderWarmup();
+    }
+
     status = Provider.of<PlaybackStatusProvider>(context, listen: false);
     license = Provider.of<LicenseProvider>(context, listen: false);
 
@@ -976,6 +990,11 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       subscription.cancel();
     }
     _libraryState?.removeListener(_libraryChanged);
+    _libraryManager?.removeListener(_updateShaderWarmup);
+    if (_warmupActive) {
+      VisualizerShaderWarmup.instance.cancel();
+      _warmupActive = false;
+    }
     _remoteReconnect.dispose();
     license.removeListener(_updateLicense);
     status.removeListener(_throttleUpdateTray);
@@ -989,6 +1008,43 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     if (recordId != _noticeOpenRecordId) {
       _noticeOpenRecordId = recordId;
       _remoteReconnect.clear();
+    }
+  }
+
+  static String _buildSignature() {
+    try {
+      final stat = File(Platform.resolvedExecutable).statSync();
+      return '${stat.modified.millisecondsSinceEpoch}:${stat.size}';
+    } catch (_) {
+      return 'unknown';
+    }
+  }
+
+  void _updateShaderWarmup() {
+    if (!mounted) return;
+    final active = _libraryManager?.hasActiveInitializationWork ?? false;
+    if (active == _warmupActive) return;
+    _warmupActive = active;
+    if (active) {
+      final tierProvider = Provider.of<VisualizerTierProvider?>(
+        context,
+        listen: false,
+      );
+      final scenesProvider = Provider.of<VisualizerScenesProvider?>(
+        context,
+        listen: false,
+      );
+      if (tierProvider == null) return;
+      unawaited(
+        VisualizerShaderWarmup.instance.start(
+          tier: tierProvider.effectiveTier,
+          disabledScenePaths:
+              scenesProvider?.disabledScenePaths ?? const <String>{},
+          buildSignature: _buildSignature(),
+        ),
+      );
+    } else {
+      VisualizerShaderWarmup.instance.cancel();
     }
   }
 
