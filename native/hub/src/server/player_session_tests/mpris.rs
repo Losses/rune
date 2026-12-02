@@ -27,7 +27,7 @@ fn mpris_follows_the_selected_jukebox_and_restores_local_playback() -> Result<()
             <policy context="default">
                 <allow send_destination="*"/>
                 <allow receive_sender="*"/>
-                <allow own="*"/>
+                <allow own_prefix="org.mpris.MediaPlayer2.rune_player"/>
             </policy>
         </busconfig>"#,
     )?;
@@ -75,7 +75,7 @@ async fn check_mpris_selection(local_paused: bool) -> Result<()> {
         .find(|record| record.library_id == Some(library_id))
         .context("local library record")?;
     let bus_name = format!(
-        "org.mpris.MediaPlayer2.rune_player_{}_local",
+        "org.mpris.MediaPlayer2.rune_player.instance_{}_local",
         node.node_id.replace('-', "_")
     );
     let mut local_title = None;
