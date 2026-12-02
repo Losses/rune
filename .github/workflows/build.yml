@@ -1,5 +1,9 @@
 name: Build
 
+env:
+  # Managed by ./scripts/bump_flutter.sh (single source of truth: .flutter-version)
+  FLUTTER_VERSION: "3.47.6"
+
 on:
   workflow_dispatch:
     inputs:
@@ -50,6 +54,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Compile every bundled shader for every runtime stage
@@ -380,7 +385,7 @@ jobs:
 
       - name: Setup Flutter
         run: |
-          git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
           echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
           echo "$HOME/flutter/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
           "$HOME/flutter/bin/flutter" --version
@@ -510,7 +515,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.47.4"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -629,7 +634,7 @@ jobs:
 
       - name: Setup Flutter
         run: |
-          git clone --depth 1 -b stable https://github.com/flutter/flutter.git $HOME/flutter
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git $HOME/flutter
           echo "$HOME/flutter/bin" >> $GITHUB_PATH
           echo "$HOME/flutter/bin/cache/dart-sdk/bin" >> $GITHUB_PATH
           $HOME/flutter/bin/flutter --version
@@ -745,7 +750,7 @@ jobs:
 
       - name: Setup Flutter
         run: |
-          git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
           echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
           echo "$HOME/flutter/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
           "$HOME/flutter/bin/flutter" --version
@@ -839,6 +844,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -986,6 +992,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -1093,6 +1100,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -1187,6 +1195,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
