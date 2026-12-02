@@ -2548,6 +2548,10 @@ pub(crate) async fn service_binding_for_library(
     }
 }
 
+/// Builds the binding of a peer's streaming service: connects to the peer and fetches its
+/// service info. Its callers box it: held inline, the future is large enough to grow every
+/// future that resolves an item's binding until a deep one, such as a handoff, overflows its
+/// stack.
 async fn build_peer_service_binding(
     node: &NodeContext,
     library_id: Uuid,
@@ -2600,9 +2604,14 @@ async fn peer_service_binding_from_record(
     owner_fingerprint: &str,
     remote_library_id: Uuid,
 ) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
-    build_peer_service_binding(node, library_id, owner_fingerprint, remote_library_id)
-        .await
-        .map_err(peer_service_audio_error)
+    Box::pin(build_peer_service_binding(
+        node,
+        library_id,
+        owner_fingerprint,
+        remote_library_id,
+    ))
+    .await
+    .map_err(peer_service_audio_error)
 }
 
 async fn open_peer_service_record(
@@ -2624,10 +2633,14 @@ async fn open_peer_service_record(
         ));
     }
     let library_id = record_id.0;
-    let binding =
-        build_peer_service_binding(node, library_id, owner_fingerprint, remote_library_id)
-            .await
-            .map_err(|error| (remote_open_failure(&error), error))?;
+    let binding = Box::pin(build_peer_service_binding(
+        node,
+        library_id,
+        owner_fingerprint,
+        remote_library_id,
+    ))
+    .await
+    .map_err(|error| (remote_open_failure(&error), error))?;
     let mut params = node
         .params_for_ui()
         .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
