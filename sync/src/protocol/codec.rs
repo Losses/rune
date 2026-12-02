@@ -134,7 +134,10 @@ pub fn canonical_candidate<M: SyncModel>(c: &Candidate<M>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub fn candidate_digest<M: SyncModel>(c: &Candidate<M>) -> Result<Digest> {
-    tagged("sync.candidate", &canonical_candidate(c)?)
+    candidate_digest_bytes(&canonical_candidate(c)?)
+}
+pub fn candidate_digest_bytes(canonical: &[u8]) -> Result<Digest> {
+    tagged("sync.candidate", canonical)
 }
 /// Deterministic displayed-value ordering. All surviving candidates remain stored.
 pub fn candidate_rank<M: SyncModel>(c: &Candidate<M>) -> Result<(Revision, Digest, Dot)> {
@@ -254,7 +257,10 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub fn event_digest<M: SyncModel>(e: &Event<M>) -> Result<Digest> {
-    tagged("sync.event", &canonical_event(e)?)
+    event_digest_bytes(&canonical_event(e)?)
+}
+pub fn event_digest_bytes(canonical: &[u8]) -> Result<Digest> {
+    tagged("sync.event", canonical)
 }
 pub fn scope_id<M: SyncModel>(scope: &Scope<M>) -> Result<Digest> {
     validate_model::<M>()?;

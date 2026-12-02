@@ -291,6 +291,9 @@ struct DeltaApply<'a, M: SyncModel> {
 pub(crate) fn winner<M: SyncModel>(
     values: &[protocol::Candidate<M>],
 ) -> Result<Option<protocol::Candidate<M>>> {
+    if values.len() == 1 {
+        return Ok(Some(values[0].clone()));
+    }
     type CandidateRank = (protocol::Revision, protocol::Digest, protocol::Dot);
     let mut best: Option<(CandidateRank, &protocol::Candidate<M>)> = None;
     for candidate in values {
@@ -1117,6 +1120,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 continue;
             }
             let mut added = Vec::new();
+            let mut added_body = None;
             if let Some(payload) = value {
                 let allocated = self
                     .writer
@@ -1133,7 +1137,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     revision,
                     payload,
                 };
-                protocol::canonical_candidate(&candidate)?;
+                added_body = Some(protocol::canonical_candidate(&candidate)?);
                 added.push(candidate);
             }
             let mut after_candidates = remaining;
@@ -1157,7 +1161,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 added: added.clone(),
             });
             let event_bytes = protocol::canonical_event(&event)?;
-            let digest = protocol::event_digest(&event)?;
+            let digest = protocol::event_digest_bytes(&event_bytes)?;
             let new_anchor = protocol::next_anchor::<M>(
                 old_anchor,
                 u64::try_from(sequence)?,
@@ -1166,8 +1170,8 @@ impl<M: SyncModel> CausalReplica<M> {
             )?;
             old_anchor = new_anchor;
             if let Some(candidate) = added.first() {
-                let body = protocol::canonical_candidate(candidate)?;
-                let candidate_digest = protocol::candidate_digest(candidate)?;
+                let body = added_body.expect("candidate body serialized above");
+                let candidate_digest = protocol::candidate_digest_bytes(&body)?;
                 candidate_rows.push(BufferedCandidate {
                     tag: tag_bytes.clone(),
                     candidate: candidate.clone(),
@@ -1187,20 +1191,17 @@ impl<M: SyncModel> CausalReplica<M> {
             for dot in &removed {
                 retired.push((state, tag_bytes.clone(), *dot));
             }
+            ensure!(
+                !self.namespace.is_nil()
+                    && (event_bytes.len() as u64) <= protocol::MAX_LOGICAL_BYTES,
+                "key event exceeds logical size limit"
+            );
             let (manifest, fragments) = crate::causal_manifests::fragment_body(
                 ManifestKind::KeyEvent,
                 &event_bytes,
                 1,
                 1024 * 1024,
             )?;
-            let children = crate::causal_manifests::validate_admission(
-                self.namespace,
-                &manifest,
-                &fragments,
-                protocol::MAX_LOGICAL_BYTES,
-                |_| Ok(vec![]),
-            )?;
-            ensure!(children.is_empty(), "key event references child manifests");
             manifest_entries.push((manifest.clone(), fragments));
             journal_rows.push(BufferedJournalRow {
                 sequence,
