@@ -2,7 +2,9 @@
 //!
 //! Work is advanced under caller transactions; immutable candidate values remain
 //! in the primary retained candidate relation and are never copied into a source table.
-use crate::causal_leases::{create_build_locked_on, lock_on};
+use crate::causal_leases::{
+    DEFAULT_CHECKPOINT_BYTES, checkpoint_bounded_on, create_build_locked_on, lock_on,
+};
 use anyhow::{Result, ensure};
 use blake3::Hasher;
 use sea_orm::{
@@ -2407,7 +2409,7 @@ async fn admit_snapshot_locked_on<M: SyncModel>(
             && ttl_ms > 0
             && ttl_ms <= protocol::MAX_SNAPSHOT_TTL_MS as i64
             && limits.max_rows_scanned > 0
-            && limits.max_rows_scanned <= 1024
+            && limits.max_rows_scanned <= protocol::MAX_SOURCE_STEP_ROWS
             && limits.max_mutations > 0
             && limits.max_mutations <= protocol::MAX_MUTATIONS
             && limits.max_bytes > 0
@@ -2550,7 +2552,17 @@ async fn admit_snapshot_locked_on<M: SyncModel>(
     if required > limits.max_bytes {
         return Err(SyncError::LimitTooSmall { required }.into());
     }
-    crate::causal_leases::checkpoint_on(tx, namespace, request_id, None, encoded, now_ms).await?;
+    checkpoint_bounded_on(
+        tx,
+        namespace,
+        request_id,
+        None,
+        encoded,
+        now_ms,
+        DEFAULT_CHECKPOINT_BYTES,
+        None,
+    )
+    .await?;
     Ok(SnapshotAdmission::Building(Box::new(state)))
 }
 
@@ -3038,8 +3050,17 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             next.len(),
             checkpoint_bound
         );
-        crate::causal_leases::checkpoint_on(tx, namespace, id, Some(&expected), next, now_ms)
-            .await?;
+        checkpoint_bounded_on(
+            tx,
+            namespace,
+            id,
+            Some(&expected),
+            next,
+            now_ms,
+            DEFAULT_CHECKPOINT_BYTES,
+            None,
+        )
+        .await?;
         if ready.is_some() {
             crate::causal_leases::complete_child_on(tx, namespace, id).await?;
         }
@@ -3411,8 +3432,17 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
             u64::try_from(next.len())? <= checkpoint_bound,
             "split checkpoint exceeded bound"
         );
-        crate::causal_leases::checkpoint_on(tx, namespace, id, Some(&expected), next, now_ms)
-            .await?;
+        checkpoint_bounded_on(
+            tx,
+            namespace,
+            id,
+            Some(&expected),
+            next,
+            now_ms,
+            DEFAULT_CHECKPOINT_BYTES,
+            None,
+        )
+        .await?;
         if result.is_some() {
             crate::causal_leases::complete_child_on(tx, namespace, id).await?;
         }
@@ -3515,6 +3545,8 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
     })
 }
 
+/// Advance one bounded build step. The caller must already hold the namespace
+/// lock (`lock_on`) in this transaction.
 async fn advance_snapshot_step_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     state: &mut SnapshotWork<M>,
@@ -3523,7 +3555,6 @@ async fn advance_snapshot_step_on<M: SyncModel>(
     use protocol::{ManifestKind, SyncError};
     let limits = state.work_limits();
     let ns = state.source.namespace;
-    crate::causal_leases::lock_on(tx, ns).await?;
     let lease =
         crate::causal_leases::building_on(tx, ns, state.cursor.operation_id, now_ms).await?;
     let expected = serde_json::to_vec(state)?;
@@ -3722,6 +3753,7 @@ async fn advance_snapshot_step_on<M: SyncModel>(
         encoded,
         now_ms,
         limits.max_bytes,
+        Some(state.ttl_ms),
     )
     .await?;
     Ok(None)

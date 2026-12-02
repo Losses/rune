@@ -133,7 +133,7 @@ fn source_work(mut limits: p::WorkLimits) -> p::Result<p::WorkLimits> {
     }
     // A pass budget is an upper bound. Each durable continuation can consume
     // a smaller unit without rejecting a caller's larger valid allowance.
-    limits.max_rows_scanned = cmp::min(limits.max_rows_scanned, 1024);
+    limits.max_rows_scanned = cmp::min(limits.max_rows_scanned, p::MAX_SOURCE_STEP_ROWS);
     limits.max_bytes = cmp::min(limits.max_bytes, p::DEFAULT_LOGICAL_BYTES);
     Ok(limits)
 }
