@@ -35,9 +35,22 @@ float stateLens() { return uHead[0].w; }
 vec3 stateAim() { return uHead[1].xyz; }
 float stateRoll() { return uHead[1].w; }
 vec3 statePaper() { return uHead[2].xyz; }
-vec4 stateBound(int g) { return rvReadStateV4(12.0 + float(g) * 4.0); }
+vec4 stateBound(int g) {
+  if (g == 0) return uHead[3];
+  if (g == 1) return uHead[4];
+  if (g == 2) return uHead[5];
+  if (g == 3) return uHead[6];
+  if (g == 4) return uHead[7];
+  if (g == 5) return uHead[8];
+  if (g == 6) return uHead[9];
+  if (g == 7) return uHead[10];
+  return uHead[11];
+}
 vec4 statePt(int g, int i) { return rvReadStateV4(48.0 + float(g * 32 + i) * 4.0); }
-vec3 pointAt(int g, int i) { return statePt(g, i).xyz; }
+vec3 pointAt(int g, int i) {
+  float base = 48.0 + float(g * 32 + i) * 4.0;
+  return vec3(rvReadStateF(base), rvReadStateF(base + 1.0), rvReadStateF(base + 2.0));
+}
 
 float paperHash(vec2 p) {
   vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
@@ -344,13 +357,21 @@ float shadeBy(vec2 pf, int g, vec3 at, float quality) {
     return 0.0;
   }
   float near = 1e9;
-  int stride = (quality > 0.5) ? 2 : 4;
-  for (int i = 0; i < 25; i += 2) {
-    if (stride == 4 && (i == 2 || i == 6 || i == 10 || i == 14 || i == 18 || i == 22)) {
-      continue;
+  vec3 prev = pointAt(g, 0) + at;
+  if (quality > 0.5) {
+    for (int i = 0; i < 25; i += 2) {
+      int nextIdx = (i + 2 < 25) ? (i + 2) : 25;
+      vec3 nextPt = pointAt(g, nextIdx) + at;
+      near = min(near, shadowEdge(pf, prev, nextPt, WIRE_R));
+      prev = nextPt;
     }
-    int nextIdx = (i + stride < 25) ? (i + stride) : 25;
-    near = min(near, shadowEdge(pf, pointAt(g, i) + at, pointAt(g, nextIdx) + at, WIRE_R));
+  } else {
+    for (int i = 0; i < 25; i += 4) {
+      int nextIdx = (i + 4 < 25) ? (i + 4) : 25;
+      vec3 nextPt = pointAt(g, nextIdx) + at;
+      near = min(near, shadowEdge(pf, prev, nextPt, WIRE_R));
+      prev = nextPt;
+    }
   }
   for (int e = 0; e < 2; e++) {
     vec3 c = pointAt(g, 26 + e) + at;

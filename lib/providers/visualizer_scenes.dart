@@ -87,6 +87,7 @@ class VisualizerScenesProvider extends ChangeNotifier {
   Set<String> _disabled = const {};
   bool _log = false;
   String? _lastScene;
+  String? _pendingScene;
   bool? _gpu;
   bool _loaded = false;
   bool _sceneShowing = false;
@@ -237,7 +238,36 @@ class VisualizerScenesProvider extends ChangeNotifier {
   void setLastScene(String path) {
     if (path == _lastScene) return;
     _lastScene = path;
+    if (path == kCoverWallScenePath) {
+      _clearPendingScene();
+    } else {
+      // Mark the scene as initializing until it draws its first frame, so a
+      // hang or crash during its first compile is caught on the next launch.
+      _pendingScene = path;
+      $settingsManager.setValue(kVisualizerScenePendingKey, path);
+    }
     $settingsManager.setValue(kVisualizerLastSceneKey, path);
+  }
+
+  /// Marks [path] as actively compiling/initializing so that if the raster
+  /// thread hangs or crashes before its first frame draws, the next launch
+  /// falls back to the cover wall.
+  void markScenePending(String path) {
+    if (path.isEmpty || path == kCoverWallScenePath) return;
+    if (_pendingScene == path) return;
+    _pendingScene = path;
+    $settingsManager.setValue(kVisualizerScenePendingKey, path);
+  }
+
+  /// Called when the scene at [path] has drawn a frame: it initialized safely,
+  /// so the next launch may resume it again.
+  void markSceneRendered(String path) {
+    if (_pendingScene == path) _clearPendingScene();
+  }
+
+  void _clearPendingScene() {
+    _pendingScene = null;
+    $settingsManager.removeValue<String>(kVisualizerScenePendingKey);
   }
 
   void setLog(bool log) {
@@ -263,6 +293,24 @@ class VisualizerScenesProvider extends ChangeNotifier {
       _lastScene = await $settingsManager.getValue<String>(
         kVisualizerLastSceneKey,
       );
+      final pending = await $settingsManager.getValue<String>(
+        kVisualizerScenePendingKey,
+      );
+      final resume = resolveResumeScene(
+        lastScene: _lastScene,
+        pendingScene: pending,
+      );
+      if (resume != _lastScene) {
+        _lastScene = resume;
+        await $settingsManager.setValue(
+          kVisualizerLastSceneKey,
+          resume ?? kCoverWallScenePath,
+        );
+      }
+      if (pending != null) {
+        _pendingScene = null;
+        await $settingsManager.removeValue<String>(kVisualizerScenePendingKey);
+      }
       // Rust answers once the library is open, which can take a while (or
       // wait for the user to pick one); until then the cover wall page shows
       // the plain wall. Signals sent before that wait for it. Rust sends the
@@ -449,6 +497,24 @@ bool sceneSupportsVisualizerInputs(
   VisualizerInputs.spectrumOnly => needs == VisualizerSceneInputs.spectrum,
   VisualizerInputs.full => true,
 };
+
+/// The scene the visualizer resumes on startup. [pendingScene] is the scene the
+/// previous run selected but that never drew its first frame: it hung or crashed
+/// during its first shader compile. When it is the same as [lastScene], resuming
+/// it would hang again, so fall back to the cover wall. Otherwise resume the last
+/// scene unchanged.
+String? resolveResumeScene({
+  required String? lastScene,
+  required String? pendingScene,
+}) {
+  if (lastScene == null) return null;
+  if (pendingScene != null &&
+      pendingScene == lastScene &&
+      lastScene != kCoverWallScenePath) {
+    return kCoverWallScenePath;
+  }
+  return lastScene;
+}
 
 /// The order of the scenes and the unchecked ones, from what was saved
 /// (`storedOrder` is null on the first run) and the scenes Rust lists now.

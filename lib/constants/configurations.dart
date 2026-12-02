@@ -213,9 +213,22 @@ const kVisualizerLabPipStashAtKey = 'visualizer_lab_pip_stash_at';
 /// paths), which the visualizer resumes after a restart.
 const kVisualizerLastSceneKey = 'visualizer_last_scene';
 
+/// The path of a scene that was selected but had not drawn its first frame yet.
+/// It is set when a scene starts initializing and cleared once it renders. If it
+/// is still set on the next launch, that scene hung or crashed during its first
+/// compile, so the visualizer falls back to the cover wall instead of resuming
+/// it and hanging again.
+const kVisualizerScenePendingKey = 'visualizer_scene_pending';
+
 /// Manual visualizer performance tier override (`t0`, `t1`, `t2`, `t3`), or
 /// unset for automatic GPU-detected tiering.
 const kVisualizerTierOverrideKey = 'visualizer_tier_override';
+
+/// Which build and GPU tier the visualizer's shaders were already compiled
+/// for, as `'<build signature>:<tier>'` (see `VisualizerShaderWarmup`). While
+/// a library scan runs, the warmup compiles every shader the visualizer may
+/// draw so the first scene does not stutter; this records that it is done.
+const kVisualizerShadersWarmedKey = 'visualizer_shaders_warmed';
 
 /// Per-profile multiplier for the application's interface, as an integer percent.
 const kInterfaceScaleKey = 'interface_scale';

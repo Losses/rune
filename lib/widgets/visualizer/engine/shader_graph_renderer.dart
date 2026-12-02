@@ -117,6 +117,23 @@ class _CompositeSnapshot {
   }
 }
 
+/// What a drawn frame was made of: two frames with the same key draw the same
+/// picture, so the second need not run the passes again. The images compare by
+/// identity, a new state texture or cover is a new picture.
+typedef _DrawnKey = ({
+  int frameIndex,
+  String sceneId,
+  ui.Image? stateImage,
+  int width,
+  int height,
+  VisualizerTier tier,
+  int transKind,
+  int transSeed,
+  double transProgress,
+  ui.Image? atlas,
+  ui.Image? cover,
+});
+
 /// Executes any declarative [SceneSpec] render graph using Flutter
 /// [ui.FragmentProgram] shaders and [TierProfile] complexity budgets, painting
 /// the final composite pass directly to a [ui.Canvas] to avoid a full-screen
@@ -190,6 +207,15 @@ class ShaderGraphRenderer {
   final TierFramePace _pace;
   bool _disposed = false;
 
+  /// The key of the last frame drawn, to skip drawing the same picture twice.
+  _DrawnKey? _drawnKey;
+
+  /// The engine frame whose state was last packed into [_statePacker], so a
+  /// frame presented again (a clock beat, a high-refresh tick) is not packed
+  /// and uploaded anew.
+  int? _packedFrameIndex;
+  String? _packedSceneId;
+
   CoverAtlas get coverAtlas => _coverAtlas;
 
   double get _latestAspect {
@@ -199,27 +225,33 @@ class ShaderGraphRenderer {
   }
 
   /// Preload common post/bloom shaders and a scene's pass programs + assets.
+  ///
+  /// The loads are independent, so they run together: awaiting them one by one
+  /// made a scene switch wait for each program and texture in series.
   Future<void> prepareScene(
     SceneSpec spec, {
     VisualizerTier tier = VisualizerTier.t3,
   }) async {
-    await _coverAtlas.ensureFallbackPixel();
     final profile = TierProfile.forTier(tier);
+    final loads = <Future<void>>[
+      _coverAtlas.ensureFallbackPixel(),
+      _ensureProgram(kCompositeShaderAsset),
+    ];
     if (profile.enableHdrPipeline && profile.bloomLevels > 0) {
-      await _ensureProgram(kBloomShaderAsset);
-      await _ensureProgram(kBloomUpShaderAsset);
+      loads.add(_ensureProgram(kBloomShaderAsset));
+      loads.add(_ensureProgram(kBloomUpShaderAsset));
     }
-    await _ensureProgram(kCompositeShaderAsset);
     for (final pass in spec.passes) {
       if (pass.minTier.number > tier.number) continue;
-      await _ensureProgram(pass.shaderAssetForTier(tier));
+      loads.add(_ensureProgram(pass.shaderAssetForTier(tier)));
     }
     for (final asset in spec.assets) {
-      await _ensureAsset(asset);
+      loads.add(_ensureAsset(asset));
     }
     if (spec.passes.any((p) => p.inputs.any((i) => i is PassInputNoise))) {
-      await _ensureAsset(kNoiseTextureAsset);
+      loads.add(_ensureAsset(kNoiseTextureAsset));
     }
+    await Future.wait(loads);
   }
 
   /// Update album covers asynchronously from Rust `VisualizerCoversSignal`.
@@ -317,9 +349,11 @@ class ShaderGraphRenderer {
   }
 
   /// Render one frame for [spec] and [frame] at logical viewport [size] and
-  /// [devicePixelRatio] under [profile], if the frame at [frameTime] (its
-  /// vsync time, `SchedulerBinding.currentFrameTimeStamp`) draws at the
-  /// tier's rate.
+  /// [devicePixelRatio] under [profile]. T0 and T1 draw only on the frames
+  /// [frameTime] (its vsync time, `SchedulerBinding.currentFrameTimeStamp`)
+  /// picks at the tier's rate; T2 and T3 draw whenever the frame, its state
+  /// texture or the covers differ from the last one drawn, so a frame presented
+  /// twice is not drawn twice and a new one is drawn on the next refresh.
   void renderFrame({
     required SceneSpec spec,
     required VisualizerFrameSignal frame,
@@ -346,11 +380,36 @@ class ShaderGraphRenderer {
     }
 
     // The frames this tier draws (TierFramePace), the same ones the player
-    // bar's spectrum draws on T0 and T1.
-    if (!_pace.due(frameTime, profile.targetFps)) {
+    // bar's spectrum draws on T0 and T1. T2 and T3 draw at the engine's own
+    // rate: they draw whenever a new frame or state texture arrives (the key
+    // below), not on the pace's period, which beats against both the engine's
+    // clock and the screen's refresh (60 fps drawn as 48 on a 144 Hz screen).
+    final due = _pace.due(frameTime, profile.targetFps);
+    if (!due && profile.targetFps < 60) {
       return;
     }
     final nowUs = DateTime.now().microsecondsSinceEpoch;
+
+    final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
+    final drawnKey = (
+      frameIndex: frame.frameIndex,
+      sceneId: spec.id,
+      stateImage: _statePacker.image,
+      width: width,
+      height: height,
+      tier: profile.tier,
+      transKind: transKind,
+      transSeed: frame.transitionSeed,
+      transProgress: frame.transitionProgress,
+      atlas: _coverAtlas.atlasImage,
+      cover: _coverAtlas.playingCoverImage,
+    );
+    // Nothing new since the last frame drawn: the same engine frame, state
+    // texture, covers and size. Drawing it again would run every pass over
+    // the same picture, the repeated frames of a clock beat, for nothing.
+    if (drawnKey == _drawnKey) {
+      return;
+    }
 
     final fallback = _coverAtlas.fallbackPixel;
     if (fallback == null) {
@@ -422,28 +481,8 @@ class ShaderGraphRenderer {
     final sw = Stopwatch()..start();
 
     final scale = profile.renderScale.clamp(0.25, 1.0);
-    final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
     final screenSize = visualizerRenderSize(size, devicePixelRatio);
     final aspect = width / height;
-
-    final customState = frame.state.isNotEmpty
-        ? frame.state
-        : (spec.stateUpdater != null
-              ? spec.stateUpdater!(
-                  time: frame.time,
-                  dt: frame.dt,
-                  energy: frame.energy,
-                  bass: frame.bass,
-                  mid: frame.mid,
-                  treble: frame.treble,
-                  beat: frame.beat,
-                  phase: frame.phase,
-                  onset: frame.onset,
-                  tier: profile.tier,
-                  inputs: frame.inputs,
-                  params: frame.params,
-                )
-              : const <double>[]);
 
     final rawPost = frame.post;
     final normalizedPost = <double>[
@@ -467,48 +506,76 @@ class ShaderGraphRenderer {
 
     final seedNorm = (frame.seed & 0xFFFF) / 65535.0;
     final songSeedNorm = (frame.songSeed & 0xFFFF) / 65535.0;
-    _sceneUniforms.write(
-      params: frame.params,
-      inputs: frame.inputs,
-      shot: frame.shot,
-      look: frame.look,
-      post: normalizedPost,
-      core: [
-        frame.time,
-        frame.dt,
-        frame.songTime,
-        seedNorm,
-        frame.accentR,
-        frame.accentG,
-        frame.accentB,
-        frame.hasAccent ? 1.0 : 0.0,
-        frame.energy,
-        frame.bass,
-        frame.mid,
-        frame.treble,
-        frame.beat,
-        frame.phase,
-        frame.bpm,
-        frame.onset,
-        profile.tier.number.toDouble(),
-        profile.maxRaymarchSteps.toDouble(),
-        scale,
-        aspect,
-        frame.frameIndex.toDouble(),
-        frame.firstFrame ? 1.0 : 0.0,
-        songSeedNorm,
-        frame.coversCount.toDouble(),
-        frame.quality,
-      ],
-      state: customState,
-    );
-    _statePacker.writeFrame(
-      spectrum: frame.spectrum,
-      waveform: frame.waveform,
-      music: frame.musicFloats,
-      customState: customState,
-    );
-    _statePacker.scheduleUpload(() {}, uniforms: _sceneUniforms.values);
+    // Pack and upload only a frame the engine has not sent before: a frame
+    // presented again on a later tick (a clock beat, a high-refresh screen)
+    // already sits in the packer, and re-packing it would queue a redundant
+    // upload of the same bytes.
+    final frameIsNew =
+        frame.frameIndex != _packedFrameIndex || spec.id != _packedSceneId;
+    if (frameIsNew) {
+      final customState = frame.state.isNotEmpty
+          ? frame.state
+          : (spec.stateUpdater != null
+                ? spec.stateUpdater!(
+                    time: frame.time,
+                    dt: frame.dt,
+                    energy: frame.energy,
+                    bass: frame.bass,
+                    mid: frame.mid,
+                    treble: frame.treble,
+                    beat: frame.beat,
+                    phase: frame.phase,
+                    onset: frame.onset,
+                    tier: profile.tier,
+                    inputs: frame.inputs,
+                    params: frame.params,
+                  )
+                : const <double>[]);
+      _sceneUniforms.write(
+        params: frame.params,
+        inputs: frame.inputs,
+        shot: frame.shot,
+        look: frame.look,
+        post: normalizedPost,
+        core: [
+          frame.time,
+          frame.dt,
+          frame.songTime,
+          seedNorm,
+          frame.accentR,
+          frame.accentG,
+          frame.accentB,
+          frame.hasAccent ? 1.0 : 0.0,
+          frame.energy,
+          frame.bass,
+          frame.mid,
+          frame.treble,
+          frame.beat,
+          frame.phase,
+          frame.bpm,
+          frame.onset,
+          profile.tier.number.toDouble(),
+          profile.maxRaymarchSteps.toDouble(),
+          scale,
+          aspect,
+          frame.frameIndex.toDouble(),
+          frame.firstFrame ? 1.0 : 0.0,
+          songSeedNorm,
+          frame.coversCount.toDouble(),
+          frame.quality,
+        ],
+        state: customState,
+      );
+      _statePacker.writeFrame(
+        spectrum: frame.spectrum,
+        waveform: frame.waveform,
+        music: frame.musicFloats,
+        customState: customState,
+      );
+      _statePacker.scheduleUpload(() {}, uniforms: _sceneUniforms.values);
+      _packedFrameIndex = frame.frameIndex;
+      _packedSceneId = spec.id;
+    }
     // The texture and the uniform block that went with it: the same frame.
     final stateImage = _statePacker.image;
     final stateUniforms = _statePacker.uniforms;
@@ -758,6 +825,7 @@ class ShaderGraphRenderer {
       ),
     );
 
+    _drawnKey = drawnKey;
     onFrameReady(aspect);
 
     sw.stop();
@@ -989,6 +1057,9 @@ class ShaderGraphRenderer {
     _lastTransitionSeed = null;
     _lastTransitionProgress = -1.0;
     _activeSceneId = null;
+    _drawnKey = null;
+    _packedFrameIndex = null;
+    _packedSceneId = null;
     resetBuffers();
   }
 

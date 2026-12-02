@@ -36,15 +36,23 @@ class StatePacker {
   bool _uploading = false;
   bool _disposed = false;
 
+  /// The latest frame written while an upload was in flight, kept so it
+  /// uploads the moment that one lands instead of being dropped until the
+  /// next frame signal. Only the newest is kept: frames written between two
+  /// uploads coalesce into it.
+  Uint8List? _pendingBytes;
+  Float32List? _pendingUniforms;
+  int _pendingHeight = 0;
+  void Function()? _pendingOnUploaded;
+
   /// Latest uploaded `256xH` RGBA8 image ready for `setImageSampler`.
   ui.Image? get image => _currentImage;
 
   /// The scene uniform block (`SceneUniforms.values`) of the frame whose
   /// state [image] holds. The image reaches the GPU a frame or more after its
-  /// frame was written, and no upload starts while one is in flight, so a
-  /// shader must take its uniforms from here: the latest frame's uniforms
-  /// with an older frame's texture put, for one frame after a camera cut, a
-  /// new camera over old tile lists and object rows.
+  /// frame was written, so a shader must take its uniforms from here: the
+  /// latest frame's uniforms with an older frame's texture put, for one frame
+  /// after a camera cut, a new camera over old tile lists and object rows.
   Float32List? get uniforms => _currentUniforms;
   Float32List? _currentUniforms;
 
@@ -184,26 +192,38 @@ class StatePacker {
     }
   }
 
-  /// Kick off an asynchronous RGBA8 texture upload if none is in flight,
-  /// carrying a copy of the frame's scene [uniforms] that becomes [uniforms]
-  /// together with the image.
+  /// Kick off an asynchronous RGBA8 texture upload carrying a copy of the
+  /// frame's scene [uniforms] that becomes [uniforms] together with the image.
+  /// While an upload is in flight the frame is kept as pending (replacing any
+  /// older pending one) and uploads as soon as that one lands, so a frame is
+  /// never silently dropped to a stale texture.
   void scheduleUpload(
     void Function() onUploaded, {
     required Float32List uniforms,
   }) {
-    if (_disposed || _uploading) return;
-    _uploading = true;
+    if (_disposed) return;
     final uploadHeight = _activeHeight;
     final byteLen = kStateTextureWidth * uploadHeight * 4;
     final copy = Uint8List.fromList(Uint8List.sublistView(_bytes, 0, byteLen));
-    unawaited(
-      _uploadAsync(
-        copy,
-        Float32List.fromList(uniforms),
-        uploadHeight,
-        onUploaded,
-      ),
-    );
+    final uniformsCopy = Float32List.fromList(uniforms);
+    if (_uploading) {
+      _pendingBytes = copy;
+      _pendingUniforms = uniformsCopy;
+      _pendingHeight = uploadHeight;
+      _pendingOnUploaded = onUploaded;
+      return;
+    }
+    _beginUpload(copy, uniformsCopy, uploadHeight, onUploaded);
+  }
+
+  void _beginUpload(
+    Uint8List bytes,
+    Float32List uniforms,
+    int height,
+    void Function() onUploaded,
+  ) {
+    _uploading = true;
+    unawaited(_uploadAsync(bytes, uniforms, height, onUploaded));
   }
 
   Future<void> _uploadAsync(
@@ -240,11 +260,24 @@ class StatePacker {
       descriptor?.dispose();
       immutable?.dispose();
       _uploading = false;
+      final pendingBytes = _pendingBytes;
+      final pendingUniforms = _pendingUniforms;
+      if (!_disposed && pendingBytes != null && pendingUniforms != null) {
+        final height = _pendingHeight;
+        final onPending = _pendingOnUploaded ?? () {};
+        _pendingBytes = null;
+        _pendingUniforms = null;
+        _pendingOnUploaded = null;
+        _beginUpload(pendingBytes, pendingUniforms, height, onPending);
+      }
     }
   }
 
   void dispose() {
     _disposed = true;
+    _pendingBytes = null;
+    _pendingUniforms = null;
+    _pendingOnUploaded = null;
     _currentImage?.dispose();
     _currentImage = null;
   }

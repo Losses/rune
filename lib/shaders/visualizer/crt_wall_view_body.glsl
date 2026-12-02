@@ -1,6 +1,9 @@
 #include "prelude.glsl"
 
-// 1:1 GLSL port of HEAD:visualizer/scenes/crt-wall/{state.wgsl,wall.wgsl,view.wgsl}.
+// GLSL port of HEAD:visualizer/scenes/crt-wall/{state.wgsl,wall.wgsl,view.wgsl}.
+// The wall layout comes only from the Rust plan in uState; the procedural
+// bay/pile generators were dropped because their nested loops, inlined into
+// every trace step, made the SkSL/ANGLE/FXC compile hang on Windows.
 
 layout(location = 0) out vec4 fragColor;
 
@@ -49,36 +52,6 @@ float cwHash(vec2 p) {
   vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
-}
-
-int byWidth(int i) {
-  if (i == 0) return 3;
-  if (i == 1) return 0;
-  if (i == 2) return 6;
-  if (i == 3) return 5;
-  if (i == 4) return 1;
-  if (i == 5) return 4;
-  return 2;
-}
-
-float widthByRank(int r) {
-  if (r == 0) return 0.34;
-  if (r == 1) return 0.46;
-  if (r == 2) return 0.52;
-  if (r == 3) return 0.58;
-  if (r == 4) return 0.66;
-  if (r == 5) return 0.8;
-  return 0.86;
-}
-
-float heightByRank(int r) {
-  if (r == 0) return 0.32;
-  if (r == 1) return 0.4;
-  if (r == 2) return 0.7;
-  if (r == 3) return 0.5;
-  if (r == 4) return 0.54;
-  if (r == 5) return 0.56;
-  return 0.66;
 }
 
 vec3 sizeOf(int m) {
@@ -168,19 +141,7 @@ Model modelOf(int m) {
 
 // Small whole numbers (0..7) held three bits each in one float, so a walk
 // keeps a bay's widths and a pile's models in one register each. Every value
-// stays below 2^24, where floats are exact.
-float p8(int i) {
-  if (i == 0) return 1.0;
-  if (i == 1) return 8.0;
-  if (i == 2) return 64.0;
-  if (i == 3) return 512.0;
-  if (i == 4) return 4096.0;
-  if (i == 5) return 32768.0;
-  if (i == 6) return 262144.0;
-  return 2097152.0;
-}
-
-// 1 / p8(i), exact.
+// stays below 2^24, where floats are exact. r8(i) is 1 / 8^i, exact.
 float r8(int i) {
   if (i == 0) return 1.0;
   if (i == 1) return 0.125;
@@ -225,88 +186,8 @@ int bayCount(Bay b) {
   return packedAt(b.w, 5);
 }
 
-void setBayX(inout Bay b, int i, float v) {
-  if (i == 0) b.x0 = v;
-  else if (i == 1) b.x1 = v;
-  else if (i == 2) b.x2 = v;
-  else if (i == 3) b.x3 = v;
-  else if (i == 4) b.x4 = v;
-  else b.x5 = v;
-}
-
-void setBayW(inout Bay b, int i, int v) {
-  int k = i < 4 ? i : 4;
-  b.w += float(v - packedAt(b.w, k)) * p8(k);
-}
-
 float bayLift(float b) {
   return cwHash(vec2(b, 3.7)) * BLOCK;
-}
-
-Bay bayOf(float b, float kb) {
-  float seed = b * 7.3 + kb * 1.71;
-  Bay bay;
-  bay.x0 = 0.0; bay.x1 = 0.0; bay.x2 = 0.0; bay.x3 = 0.0; bay.x4 = 0.0; bay.x5 = 0.0;
-  bay.w = 0.0;
-  float widths0 = 0.0; float widths1 = 0.0; float widths2 = 0.0; float widths3 = 0.0; float widths4 = 0.0;
-  float used = 0.0;
-  int n = 0;
-  for (int j = 0; j < 5; j++) {
-    int c = int(floor(pow(max(cwHash(vec2(seed, float(j) + 0.5)), 0.0), 1.25) * 7.0));
-    int fits = 0;
-    for (int r = 1; r < 7; r++) {
-      if (used + widthByRank(r) + SIDE_GAP <= BAY) {
-        fits = r;
-      }
-    }
-    if (c > fits) c = fits;
-    float w = widthByRank(c) + SIDE_GAP;
-    if (used + w > BAY) {
-      break;
-    }
-    setBayW(bay, j, c);
-    if (j == 0) widths0 = w;
-    else if (j == 1) widths1 = w;
-    else if (j == 2) widths2 = w;
-    else if (j == 3) widths3 = w;
-    else widths4 = w;
-    used += w;
-    n++;
-  }
-  int first = int(floor(cwHash(vec2(seed, 7.7)) * 5.0));
-  for (int rnd = 0; rnd < 2; rnd++) {
-    for (int kk = 0; kk < 10; kk++) {
-      int j = kk - (kk / 5) * 5;
-      if (kk >= first && kk < first + 5 && j < n) {
-        int curW = bayWidest(bay, j);
-        if (curW < 6) {
-          float grow = widthByRank(curW + 1) - widthByRank(curW);
-          if (used + grow <= BAY) {
-            setBayW(bay, j, curW + 1);
-            if (j == 0) widths0 += grow;
-            else if (j == 1) widths1 += grow;
-            else if (j == 2) widths2 += grow;
-            else if (j == 3) widths3 += grow;
-            else widths4 += grow;
-            used += grow;
-          }
-        }
-      }
-    }
-  }
-  float spare = (BAY - used) / float(n > 0 ? n : 1);
-  float x = b * BAY;
-  for (int j = 0; j < 5; j++) {
-    setBayX(bay, j, x);
-    if (j < n) {
-      float wj = (j == 0) ? widths0 : ((j == 1) ? widths1 : ((j == 2) ? widths2 : ((j == 3) ? widths3 : widths4)));
-      x += wj + spare;
-    }
-  }
-  bay.x5 = x;
-  setBayX(bay, n, (b + 1.0) * BAY);
-  bay.w += float(n) * p8(5);
-  return bay;
 }
 
 struct Column {
@@ -361,72 +242,12 @@ float pileY(Pile p, int i) {
   return p.yB.w;
 }
 
-void setPileY(inout Pile p, int i, float v) {
-  if (i == 0) p.yA.x = v;
-  else if (i == 1) p.yA.y = v;
-  else if (i == 2) p.yA.z = v;
-  else if (i == 3) p.yA.w = v;
-  else if (i == 4) p.yB.x = v;
-  else if (i == 5) p.yB.y = v;
-  else if (i == 6) p.yB.z = v;
-  else p.yB.w = v;
-}
-
 int pileModel(Pile p, int i) {
   return packedAt(p.m, i < 6 ? i : 6);
 }
 
-void setPileModel(inout Pile p, int i, int m) {
-  int k = i < 6 ? i : 6;
-  p.m += float(m - packedAt(p.m, k)) * p8(k);
-}
-
 int pileCount(Pile p) {
   return packedAt(p.m, 7);
-}
-
-Pile pileOf(Column c) {
-  Pile pile;
-  pile.yA = vec4(0.0);
-  pile.yB = vec4(0.0);
-  pile.m = 0.0;
-  pile.plinth = 0.0;
-  float y = c.y0;
-  float top = y + BLOCK;
-  int n = 0;
-  for (int i = 0; i < 7; i++) {
-    int narrower = int(floor(pow(max(cwHash(vec2(c.id * 1.3, float(i) + 0.25)), 0.0), 2.5) * float(c.widest + 1)));
-    int pickIdx = c.widest - (narrower < c.widest ? narrower : c.widest);
-    int m = byWidth(pickIdx);
-    if (y + sizeOf(m).y + STACK_GAP > top) {
-      int best = 99;
-      float tallest = 0.0;
-      for (int w = 0; w < 7; w++) {
-        float h = heightByRank(w);
-        if (w <= c.widest && y + h + STACK_GAP <= top && h > tallest) {
-          tallest = h;
-          best = byWidth(w);
-        }
-      }
-      if (best == 99) {
-        break;
-      }
-      m = best;
-    }
-    setPileModel(pile, i, m);
-    y += sizeOf(m).y + STACK_GAP;
-    n++;
-  }
-  pile.m += float(n) * p8(7);
-  pile.plinth = (n > 0) ? ((top - y) / float(n)) : 0.0;
-  y = c.y0;
-  for (int i = 0; i < 8; i++) {
-    setPileY(pile, i, y);
-    if (i < n) {
-      y += sizeOf(pileModel(pile, i)).y + pile.plinth + STACK_GAP;
-    }
-  }
-  return pile;
 }
 
 struct Set {
@@ -518,15 +339,28 @@ Bay plannedBay(float b, float kb, float lift, vec2 corner, out int rowOut) {
       return bay;
     }
   }
-  return bayOf(b, kb);
+  // Outside the plan window the bay is empty. The procedural generator that
+  // used to fill it (nested loops over packed widths/models) was inlined into
+  // every trace step and blew up the SkSL/ANGLE/FXC compile on Windows; the
+  // plan covers the camera's view, so this only empties far off-screen bays.
+  Bay empty;
+  empty.x0 = b * BAY;
+  empty.x1 = (b + 1.0) * BAY;
+  empty.x2 = empty.x1; empty.x3 = empty.x1; empty.x4 = empty.x1; empty.x5 = empty.x1;
+  empty.w = 0.0;
+  return empty;
 }
 
 Pile plannedPile(int row, Column c) {
+  Pile p;
+  p.yA = vec4(0.0);
+  p.yB = vec4(0.0);
+  p.m = 0.0;
+  p.plinth = 0.0;
   if (row < 0) {
-    return pileOf(c);
+    return p;
   }
   float pBase = 676.0 + float(row) * PLAN_STRIDE + 10.0 + float(c.j) * PILE_STRIDE;
-  Pile p;
   p.yA = rvReadStateV4(pBase);
   p.yB = rvReadStateV4(pBase + 4.0);
   // Models 0..3, then 4..6 with the set count, three bits each.

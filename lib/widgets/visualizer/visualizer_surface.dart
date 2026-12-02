@@ -50,6 +50,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   int _sentHeight = 0;
   double _sentQuality = -1;
   String? _preparedSceneId;
+  // Whether the prepared scene has drawn a frame this run. Reset on a scene
+  // switch; the startup hang guard clears its pending marker once this is set.
+  bool _sceneRendered = false;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
 
@@ -67,6 +70,9 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         if (_disposed) return;
         _controller.textureAspect.value = aspect;
         _controller.frameTick.value = _controller.frameTick.value + 1;
+        _sceneRendered = true;
+        final renderedPath = _controller.scenePath.value;
+        if (renderedPath != null) _scenes.markSceneRendered(renderedPath);
         if (!_hasFrame.value) {
           _hasFrame.value = true;
         }
@@ -89,6 +95,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
+        _sceneRendered = false;
+        _scenes.markScenePending(
+          _controller.scenePath.value ?? 'builtin:${spec.displayName}',
+        );
         unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
       }
     });
@@ -112,6 +122,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void _clearToCoverWall() {
     _latestFrame = null;
     _preparedSceneId = null;
+    _sceneRendered = false;
     _renderer.clearVisualState();
     final changed =
         _hasFrame.value ||
@@ -286,6 +297,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       _controller.sceneName.value = path.isEmpty ? null : status.presetName;
       if (path.isNotEmpty) {
         _scenes.setLastScene(path);
+        if (_sceneRendered) _scenes.markSceneRendered(path);
         _controller.stopWaiting();
       }
       _scenes.sceneShowing = path.isEmpty
