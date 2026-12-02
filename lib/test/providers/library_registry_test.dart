@@ -82,6 +82,169 @@ void main() {
   );
 
   test(
+    'opening a newly added record refreshes records so openRecord is populated',
+    () async {
+      const added = LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'replica-record-2',
+        alias: 'Bedroom Library',
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-lib-1',
+          ownerFingerprint: 'peer-fp',
+        ),
+      );
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () async {
+          loads++;
+          return ListLibraryRecordsResponse(
+            records: loads == 1 ? [_record()] : [_record(), added],
+            invalidRecords: const [],
+            open: loads == 1
+                ? null
+                : OpenRecord(
+                    recordId: added.recordId,
+                    generation: Uint64.fromBigInt(BigInt.from(9)),
+                  ),
+            lastOpenRecord: loads == 1 ? null : added.recordId,
+          );
+        },
+        openRecord: (recordId, callId) async => _opened(recordId, callId),
+      );
+      addTearDown(provider.dispose);
+
+      await provider.ready;
+      expect(provider.openRecord, isNull);
+
+      await provider.open(added.recordId);
+      expect(loads, 2);
+      expect(provider.openRecord?.recordId, added.recordId);
+    },
+  );
+
+  test(
+    'a failing record-list reload after open does not turn open into a failure',
+    () async {
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () async {
+          loads++;
+          if (loads == 1) return _listed();
+          throw StateError('list failed');
+        },
+        openRecord: (recordId, callId) async => _opened(recordId, callId),
+      );
+      addTearDown(provider.dispose);
+      await provider.ready;
+
+      final response = await provider.open('newly-added');
+      expect(response.recordId, 'newly-added');
+      expect(loads, 2);
+      expect(provider.openRecordId, 'newly-added');
+      expect(provider.openGeneration, 9);
+    },
+  );
+
+  test(
+    'closing while the post-open record-list reload is in flight keeps the library closed',
+    () async {
+      const added = LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'replica-record-2',
+        alias: 'Bedroom Library',
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-lib-1',
+          ownerFingerprint: 'peer-fp',
+        ),
+      );
+      final reloadCompleter = Completer<ListLibraryRecordsResponse>();
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () {
+          loads++;
+          if (loads == 1) return Future.value(_listed());
+          return reloadCompleter.future;
+        },
+        openRecord: (recordId, callId) async => _opened(recordId, callId),
+      );
+      addTearDown(provider.dispose);
+      await provider.ready;
+
+      final openFuture = provider.open(added.recordId);
+      await Future<void>.delayed(Duration.zero);
+      provider.onClosed();
+      reloadCompleter.complete(
+        ListLibraryRecordsResponse(
+          records: [_record(), added],
+          invalidRecords: const [],
+          open: null,
+          lastOpenRecord: added.recordId,
+        ),
+      );
+      await openFuture;
+
+      expect(provider.openRecordId, isNull);
+      expect(provider.openGeneration, isNull);
+      expect(provider.records.map((r) => r.recordId), [
+        'record-1',
+        added.recordId,
+      ]);
+    },
+  );
+
+  test(
+    'a newer open completing while an earlier post-open reload is in flight is not rolled back',
+    () async {
+      const added = LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'replica-record-2',
+        alias: 'Bedroom Library',
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-lib-1',
+          ownerFingerprint: 'peer-fp',
+        ),
+      );
+      final reloadCompleter = Completer<ListLibraryRecordsResponse>();
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () {
+          loads++;
+          if (loads == 1) return Future.value(_listed());
+          return reloadCompleter.future;
+        },
+        openRecord: (recordId, callId) async => OpenLibraryResponse(
+          callId: Uint64.fromBigInt(BigInt.from(callId)),
+          recordId: recordId,
+          generation: Uint64.fromBigInt(
+            BigInt.from(recordId == added.recordId ? 5 : 6),
+          ),
+        ),
+      );
+      addTearDown(provider.dispose);
+      await provider.ready;
+
+      final firstOpen = provider.open(added.recordId);
+      await Future<void>.delayed(Duration.zero);
+      await provider.open('record-1');
+      reloadCompleter.complete(
+        ListLibraryRecordsResponse(
+          records: [_record(), added],
+          invalidRecords: const [],
+          open: OpenRecord(
+            recordId: added.recordId,
+            generation: Uint64.fromBigInt(BigInt.from(5)),
+          ),
+          lastOpenRecord: added.recordId,
+        ),
+      );
+      await firstOpen;
+
+      expect(provider.openRecordId, 'record-1');
+      expect(provider.openGeneration, 6);
+    },
+  );
+
+  test(
     'removing the open record closes it before removing its record',
     () async {
       final sequence = <String>[];
