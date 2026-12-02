@@ -1180,7 +1180,11 @@ async fn run_loop(
                         };
                         let operation = sync_one(&global, &library, &notify, &endpoint, options);
                         if metadata {
-                            tokio_time::timeout(Duration::from_secs(60), operation).await.map_err(|_| anyhow::anyhow!("peer operation timed out"))?
+                            // The coordinator yields on its own bounded time slice
+                            // well before this outer guard; if the guard still fires,
+                            // resume the preserved session on the next sweep instead
+                            // of failing a healthy large-library sync.
+                            metadata_pass_bounded(Duration::from_secs(60), operation).await
                         } else {
                             operation.await
                         }
@@ -1494,6 +1498,18 @@ fn classify_peer_pass(result: Result<bool>) -> Result<PeerPass> {
             Ok(PeerPass::LibraryNotServed)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// A resumable metadata pass yields on slice expiry rather than reporting a
+/// peer failure; the preserved session continues on the next sweep.
+async fn metadata_pass_bounded(
+    slice: Duration,
+    operation: impl std::future::Future<Output = Result<bool>>,
+) -> Result<bool> {
+    match tokio_time::timeout(slice, operation).await {
+        Ok(result) => result,
+        Err(_) => Ok(false),
     }
 }
 
@@ -2322,6 +2338,33 @@ mod tests {
     enum ContentionPhase {
         Discovery,
         Cleanup,
+    }
+
+    #[tokio::test]
+    async fn metadata_pass_slice_expiry_yields_incomplete_not_error() {
+        let yielded = metadata_pass_bounded(Duration::from_millis(20), future::pending())
+            .await
+            .unwrap();
+        assert!(!yielded);
+        assert_eq!(
+            classify_peer_pass(Ok(yielded)).unwrap(),
+            PeerPass::Incomplete
+        );
+        assert_eq!(
+            PeerPass::Incomplete.retry_delay(),
+            Duration::from_millis(100)
+        );
+        assert!(
+            metadata_pass_bounded(Duration::from_secs(5), async { Ok(true) })
+                .await
+                .unwrap()
+        );
+        let error = metadata_pass_bounded(Duration::from_secs(5), async {
+            Err(anyhow::anyhow!("peer down"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "peer down");
     }
 
     struct SchedulerContention {

@@ -41,6 +41,7 @@ pub struct Coordinator<M: SyncModel> {
     object_bytes: Vec<u8>,
     recovery: Recovery,
     pass: PassUsage,
+    pass_deadline: std::time::Instant,
     phase: Phase<M>,
 }
 #[derive(Clone)]
@@ -224,6 +225,7 @@ impl<M: SyncModel> Coordinator<M> {
             object_bytes: Vec::new(),
             recovery: Recovery::Refresh,
             pass: PassUsage::default(),
+            pass_deadline: Self::pass_deadline(),
             phase: Phase::Source,
         })
     }
@@ -233,8 +235,12 @@ impl<M: SyncModel> Coordinator<M> {
         self.recovery = Recovery::Abort;
         self.phase = Phase::CleanupStage;
     }
+    fn pass_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_millis(DEFAULT_PASS_TIME_SLICE_MS)
+    }
     pub fn start_pass(&mut self) {
         self.pass = PassUsage::default();
+        self.pass_deadline = Self::pass_deadline();
     }
     pub fn pass_usage(&self) -> PassUsage {
         self.pass
@@ -326,6 +332,7 @@ impl<M: SyncModel> Coordinator<M> {
                         .encoded_bytes
                         .checked_add(reserve)
                         .is_none_or(|v| v > self.limits.work.max_bytes)
+                    || std::time::Instant::now() >= self.pass_deadline
                 {
                     return Ok(SessionAdvance::BudgetExhausted);
                 }
@@ -1407,6 +1414,64 @@ mod tests {
             matches!(c.advance(&*store,&*store,&*store,&peer,&*store).await,Err(SyncError::LimitTooSmall {required}) if required>10000)
         );
         assert_eq!(c.pass_usage().requests, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_pass_time_slice_yields_and_resumes_without_error() {
+        let source = test_store(2);
+        let target = test_store(3);
+        let key = ObjectKey {
+            collection: Collection::One,
+            id: Uuid::from_u128(100),
+        };
+        source
+            .write_local(key.clone(), Some("seed".to_string()))
+            .await
+            .unwrap();
+        let limits = SessionLimits {
+            pages: PageLimits {
+                max_scanned: 8,
+                max_bytes: 16 * 1024,
+            },
+            stages: StageLimits {
+                max_total_bytes: DEFAULT_STAGE_BYTES,
+                max_stages: DEFAULT_STAGES,
+                max_event_bytes: DEFAULT_LOGICAL_BYTES,
+                max_event_items: DEFAULT_LOGICAL_ITEMS,
+                max_fragment_bytes: DEFAULT_PAGE_BYTES,
+            },
+            apply: ApplyLimits {
+                max_projection_items: 8,
+                max_projection_bytes: 16 * 1024,
+                max_mutations: 128,
+            },
+            work: WorkLimits {
+                max_requests: 64,
+                max_bytes: 256 * 1024,
+                max_depth: 16,
+                max_rows_scanned: 64,
+                max_mutations: 128,
+            },
+        };
+        let mut c = Coordinator::new(test_scope(), limits).unwrap();
+        let peer = StorePeer(source.clone());
+        c.pass_deadline = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        for _ in 0..3 {
+            assert!(matches!(
+                c.advance(&*target, &*target, &*target, &peer, &*source)
+                    .await,
+                Ok(SessionAdvance::BudgetExhausted)
+            ));
+            assert_eq!(c.pass_usage(), PassUsage::default());
+            assert!(matches!(c.phase, Phase::Source));
+        }
+        c.start_pass();
+        let progress = run_session(&mut c, &source, &target).await.unwrap();
+        assert_eq!(progress.sequence, 1);
+        assert_eq!(
+            target.get(&key).await.unwrap().unwrap().value,
+            Some("seed".to_string())
+        );
     }
 
     fn test_identity(replica: u128, generation: u128) -> StoreIdentity {

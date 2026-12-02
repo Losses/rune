@@ -21,10 +21,45 @@ pub(crate) struct Reconciliation<M: SyncModel> {
     pub(crate) remote: SnapshotDescriptor<M>,
     pub(crate) local: SnapshotDescriptor<M>,
     pub(crate) pending: Vec<PendingRange<M>>,
-    pub(crate) completed: Vec<RangeSummary<M>>,
+    /// Disjoint, non-adjacent coverage intervals; adjacent commits coalesce so
+    /// this stays O(collections) for ordered walks instead of O(committed leaves).
+    pub(crate) completed: Vec<KeyRange<M>>,
+    /// Sliding local lease expiry, refreshed as the adapter renews its pin.
+    /// Kept apart from `local` so the descriptor stays immutable for equality.
+    pub(crate) local_expires: u64,
     pub(crate) revision: u64,
     pub(crate) source_live: Vec<(M::Collection, crate::causal::Context)>,
     promotion: Promotion,
+}
+/// Whether `outer` fully covers `inner` (bounds are exclusive-up, None = unbounded).
+pub(crate) fn range_contains<M: SyncModel>(outer: &KeyRange<M>, inner: &KeyRange<M>) -> bool {
+    outer.collection == inner.collection
+        && outer
+            .lower
+            .is_none_or(|lo| inner.lower.is_some_and(|hi| hi >= lo))
+        && outer
+            .upper
+            .is_none_or(|hi| inner.upper.is_some_and(|lo| lo <= hi))
+}
+/// Whether two intervals in the same collection overlap or are adjacent.
+fn ranges_touch<M: SyncModel>(a: &KeyRange<M>, b: &KeyRange<M>) -> bool {
+    a.collection == b.collection
+        && a.lower.is_none_or(|lo| b.upper.is_none_or(|hi| lo <= hi))
+        && b.lower.is_none_or(|lo| a.upper.is_none_or(|hi| lo <= hi))
+}
+/// Record committed coverage, coalescing touching intervals. Existing entries
+/// are pairwise non-touching, so a single merge pass preserves that invariant.
+fn record_completed<M: SyncModel>(completed: &mut Vec<KeyRange<M>>, range: KeyRange<M>) {
+    let mut merged = range;
+    completed.retain(|existing| {
+        if !ranges_touch(existing, &merged) {
+            return true;
+        }
+        merged.lower = merged.lower.and_then(|a| existing.lower.map(|b| a.min(b)));
+        merged.upper = merged.upper.zip(existing.upper).map(|(a, b)| a.max(b));
+        false
+    });
+    completed.push(merged);
 }
 /// Receiver-only volatile work. It contains no accepted records or history.
 #[derive(Clone)]
@@ -121,16 +156,16 @@ impl<M: SyncModel> ReceiverLedger<M> {
                 .and_then(|n| n.checked_add(local_bytes))
                 .and_then(|n| n.checked_add(128))
                 .ok_or(SyncError::StageQuota)?;
-            for summary in session
+            for encoded in session
                 .pending
                 .iter()
-                .map(|p| &p.summary)
-                .chain(session.completed.iter())
+                .map(|p| serde_json::to_vec(&p.summary))
+                .chain(session.completed.iter().map(serde_json::to_vec))
             {
                 count = count.checked_add(1).ok_or(SyncError::StageQuota)?;
                 bytes = bytes
                     .checked_add(
-                        serde_json::to_vec(summary)
+                        encoded
                             .map_err(|e| SyncError::Storage(e.to_string()))?
                             .len() as u64
                             + 64,
@@ -192,6 +227,17 @@ impl<M: SyncModel> ReceiverLedger<M> {
             .find(|s| s.id == session)
             .ok_or(SyncError::StaleWork)?;
         Ok((active.remote.clone(), active.local.clone()))
+    }
+    /// Slide the session's local retention forward after the adapter renewed its
+    /// durable pin. Never moves expiry backwards; idle sessions still expire.
+    pub fn renew_local_expiry(&mut self, session: Uuid, expires_unix_ms: u64) -> Result<()> {
+        let active = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session)
+            .ok_or(SyncError::StaleWork)?;
+        active.local_expires = active.local_expires.max(expires_unix_ms);
+        Ok(())
     }
     pub fn begin_stage(
         &mut self,
@@ -300,8 +346,9 @@ impl<M: SyncModel> ReceiverLedger<M> {
         Ok(())
     }
     pub fn expire(&mut self, now: u64) {
-        self.sessions
-            .retain(|s| s.local.expires_unix_ms > now && s.remote.expires_unix_ms > now);
+        // Remote validity is enforced by the source server on every read; the
+        // receiver only drops sessions whose local pin has gone idle past its TTL.
+        self.sessions.retain(|s| s.local_expires > now);
         self.completed_sessions.retain(|(_, _, until)| *until > now);
         self.completed_events
             .retain(|(_, _, _, _, until)| *until > now);
@@ -440,6 +487,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
         self.sessions.push(Reconciliation {
             id,
             remote: remote.clone(),
+            local_expires: local.expires_unix_ms,
             local,
             pending,
             completed: Vec::new(),
@@ -488,7 +536,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
         if active
             .completed
             .iter()
-            .any(|summary| &summary.range == range)
+            .any(|completed| range_contains(completed, range))
         {
             Ok(Some(self.progress(session)?))
         } else {
@@ -682,7 +730,12 @@ impl<M: SyncModel> ReceiverLedger<M> {
             .iter_mut()
             .find(|s| s.id == session)
             .ok_or(SyncError::StaleWork)?;
-        if active.completed.contains(&source) {
+        if source.snapshot_id == active.remote.snapshot_id
+            && active
+                .completed
+                .iter()
+                .any(|completed| range_contains(completed, &source.range))
+        {
             return self.progress(session);
         }
         let p = active
@@ -708,7 +761,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
             .checked_add(1)
             .ok_or(SyncError::ClockExhausted)?;
         active.pending.retain(|p| p.summary.range != source.range);
-        active.completed.push(source);
+        record_completed(&mut active.completed, source.range);
         active.revision = revision;
         self.progress(session)
     }
@@ -930,7 +983,12 @@ impl<M: SyncModel> ReceiverLedger<M> {
             .iter_mut()
             .find(|s| s.id == token.session)
             .ok_or(SyncError::StaleWork)?;
-        if active.completed.contains(&token.summary) {
+        if token.summary.snapshot_id == active.remote.snapshot_id
+            && active
+                .completed
+                .iter()
+                .any(|completed| range_contains(completed, &token.range))
+        {
             return self.progress(token.session);
         }
         if active.revision != token.ledger_revision
@@ -973,7 +1031,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
             .ok_or(SyncError::StaleWork)?
             .1 = source_live;
         active.pending.retain(|p| p.summary.range != token.range);
-        active.completed.push(token.summary.clone());
+        record_completed(&mut active.completed, token.range.clone());
         active.revision = revision;
         self.progress(token.session)
     }
@@ -1095,7 +1153,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
                 scope_id: scope_id(&active.remote.scope)?,
             },
             through: active.remote.head.clone(),
-            expires_unix_ms: active.remote.expires_unix_ms,
+            expires_unix_ms: active.local_expires,
         })
     }
     /// Invoke only after the checkpoint transaction commits under the session lock.

@@ -260,6 +260,7 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
                 lock_on(&tx, self.inner.store.namespace()).await?;
                 let transaction_started = Instant::now();
                 let ns = self.inner.store.namespace();
+                causal_snapshot::renew_on::<M>(&tx, ns, snapshot, now() as i64).await?;
                 let value =
                     summarize_locked_on(&tx, ns, snapshot, range, now() as i64, limits, resume)
                         .await?;
@@ -287,6 +288,7 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
                 lock_on(&tx, self.inner.store.namespace()).await?;
                 let transaction_started = Instant::now();
                 let ns = self.inner.store.namespace();
+                causal_snapshot::renew_on::<M>(&tx, ns, snapshot, now() as i64).await?;
                 let value =
                     split_locked_on(&tx, ns, snapshot, range, now() as i64, limits, resume).await?;
                 tx.commit().await?;
@@ -310,6 +312,7 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
             let result: Result<p::LeafPage<M>> = async {
                 let tx = self.inner.store.connection().begin().await?;
                 let ns = self.inner.store.namespace();
+                causal_snapshot::renew_on::<M>(&tx, ns, snapshot, now() as i64).await?;
                 let value =
                     causal_snapshot::leaf_on(&tx, ns, snapshot, now() as i64, range, after, limits)
                         .await?;
@@ -331,6 +334,7 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
             let result: Result<p::Fragment> = async {
                 let tx = self.inner.store.connection().begin().await?;
                 let ns = self.inner.store.namespace();
+                causal_snapshot::renew_on::<M>(&tx, ns, snapshot, now() as i64).await?;
                 let value = causal_snapshot::fragment_on::<M>(
                     &tx,
                     ns,
@@ -1026,9 +1030,13 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 let mut ledger = self.ledger().await;
                 let (_, local) = ledger.descriptors(session)?;
                 let tx = self.inner.store.connection().begin().await?;
+                let ns = self.inner.store.namespace();
+                let expiry =
+                    causal_snapshot::renew_on::<M>(&tx, ns, local.snapshot_id, now() as i64)
+                        .await?;
                 let pinned = crate::causal_source::summary_ready_on::<M>(
                     &tx,
-                    self.inner.store.namespace(),
+                    ns,
                     local.snapshot_id,
                     &source.range,
                     now() as i64,
@@ -1036,6 +1044,7 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 .await?;
                 let result = ledger.accept_equal_range(session, source, &pinned)?;
                 tx.commit().await?;
+                ledger.renew_local_expiry(session, u64::try_from(expiry)?)?;
                 Ok(result)
             }
             .await
@@ -1075,6 +1084,13 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 crate::causal_leases::lock_on(&tx, self.inner.store.namespace()).await?;
                 let mutation_start = mutations_on(&tx).await?;
                 causal_snapshot::descriptor_on::<M>(
+                    &tx,
+                    self.inner.store.namespace(),
+                    local.snapshot_id,
+                    now() as i64,
+                )
+                .await?;
+                let expiry = causal_snapshot::renew_on::<M>(
                     &tx,
                     self.inner.store.namespace(),
                     local.snapshot_id,
@@ -1152,6 +1168,7 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 check_mutations_on(&tx, mutation_start, limits.max_mutations).await?;
                 tx.commit().await?;
                 let coverage = ledger.finalize_range(&input.token)?;
+                ledger.renew_local_expiry(session, u64::try_from(expiry)?)?;
                 drop(ledger);
                 if !projection.changes.is_empty() {
                     (self.notify)();
@@ -1193,6 +1210,9 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 )
                 .await?;
                 let ns = self.inner.store.namespace();
+                let expiry =
+                    causal_snapshot::renew_on::<M>(&tx, ns, local.snapshot_id, now() as i64)
+                        .await?;
                 let mut observed = Context::default();
                 let collection = match &token.step {
                     p::PromotionStep::Arrivals {
@@ -1276,6 +1296,7 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 check_mutations_on(&tx, mutation_start, limits.max_mutations).await?;
                 tx.commit().await?;
                 ledger.finalize_promotion(&token)?;
+                ledger.renew_local_expiry(session, u64::try_from(expiry)?)?;
                 let done = ledger.promotion_done(session)?;
                 drop(ledger);
                 if !projection.changes.is_empty() {
@@ -1297,7 +1318,6 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                 if let Some(progress) = ledger.completed_session(session) {
                     return Ok(progress);
                 }
-                let admission = ledger.prepare_completion(session)?;
                 let (remote, local) = ledger.descriptors(session)?;
                 let tx = self.inner.store.connection().begin().await?;
                 crate::causal_leases::lock_on(&tx, self.inner.store.namespace()).await?;
@@ -1308,6 +1328,15 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                     now() as i64,
                 )
                 .await?;
+                let expiry = causal_snapshot::renew_on::<M>(
+                    &tx,
+                    self.inner.store.namespace(),
+                    local.snapshot_id,
+                    now() as i64,
+                )
+                .await?;
+                ledger.renew_local_expiry(session, u64::try_from(expiry)?)?;
+                let admission = ledger.prepare_completion(session)?;
                 let identity = self.inner.store.identity_on(&tx).await?;
                 let progress = causal_progress::initialize_checkpoint_on(
                     &tx,

@@ -1,6 +1,6 @@
 //! Atomic in-memory implementation of the causal protocol.
 use super::memory_core::MemoryCore;
-use super::receiver::ReceiverLedger;
+use super::receiver::{ReceiverLedger, range_contains};
 use super::*;
 use crate::causal::Context;
 use chrono::Utc;
@@ -238,9 +238,7 @@ impl<M: SyncModel> MemorySyncStore<M> {
         state
             .completed_work
             .retain(|work| snapshot_ids.contains(&work.snapshot_id()));
-        state.sessions.retain(|session| {
-            session.local.expires_unix_ms > now && session.remote.expires_unix_ms > now
-        });
+        state.sessions.retain(|session| session.local_expires > now);
         state
             .completed_sessions
             .retain(|(_, _, deadline)| *deadline > now);
@@ -1018,6 +1016,25 @@ fn view_mut<M: SyncModel>(state: &mut State<M>, id: Uuid) -> Result<&mut Snapsho
     }
     Ok(view)
 }
+/// Slide a ready view's expiry on activity, mirroring the durable lease renewal.
+/// Kept separate from `view_mut` so descriptor equality checks stay stable.
+fn renew_view<M: SyncModel>(state: &mut State<M>, id: Uuid) -> Result<u64> {
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+    let view = state
+        .snapshots
+        .iter_mut()
+        .find(|v| v.descriptor.snapshot_id == id)
+        .ok_or(SyncError::SnapshotExpired)?;
+    if !view.ready || now >= view.descriptor.expires_unix_ms {
+        return Err(SyncError::SnapshotExpired);
+    }
+    if view.descriptor.expires_unix_ms - now > DEFAULT_SNAPSHOT_TTL_MS / 2 {
+        return Ok(view.descriptor.expires_unix_ms);
+    }
+    view.descriptor.expires_unix_ms =
+        now.saturating_add(DEFAULT_SNAPSHOT_TTL_MS.min(MAX_SNAPSHOT_TTL_MS));
+    Ok(view.descriptor.expires_unix_ms)
+}
 impl<M: SyncModel> SnapshotSource<M> for MemorySyncStore<M> {
     fn release_request(&self, request_id: Uuid) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -1334,6 +1351,7 @@ impl<M: SyncModel> SnapshotSource<M> for MemorySyncStore<M> {
             validate_work(limits)?;
             let mut s = self.lock()?;
             let generation = s.core.identity.generation;
+            renew_view(&mut s, snapshot)?;
             let view = view_mut(&mut s, snapshot)?;
             if !view
                 .descriptor
@@ -1439,6 +1457,7 @@ impl<M: SyncModel> SnapshotSource<M> for MemorySyncStore<M> {
             validate_work(limits)?;
             let mut s = self.lock()?;
             let generation = s.core.identity.generation;
+            renew_view(&mut s, snapshot)?;
             let view = view_mut(&mut s, snapshot)?;
             if !view
                 .descriptor
@@ -1565,6 +1584,7 @@ impl<M: SyncModel> SnapshotSource<M> for MemorySyncStore<M> {
                 return Err(SyncError::Invalid("invalid page limits".into()));
             }
             let mut s = self.lock()?;
+            renew_view(&mut s, snapshot)?;
             let view = view_mut(&mut s, snapshot)?;
             if !view
                 .descriptor
@@ -1652,6 +1672,7 @@ impl<M: SyncModel> SnapshotSource<M> for MemorySyncStore<M> {
                 return Err(SyncError::Invalid("invalid fragment limit".into()));
             }
             let mut s = self.lock()?;
+            renew_view(&mut s, snapshot)?;
             let view = view_mut(&mut s, snapshot)?;
             let (_, bytes) = view
                 .objects
@@ -1741,17 +1762,25 @@ impl<M: SyncModel> SnapshotSink<M> for MemorySyncStore<M> {
                 .iter()
                 .find(|s| s.id == session)
                 .ok_or(SyncError::StaleWork)?;
-            if active.completed.contains(&source) {
+            if source.snapshot_id == active.remote.snapshot_id
+                && active
+                    .completed
+                    .iter()
+                    .any(|completed| range_contains(completed, &source.range))
+            {
                 return state.receiver.progress(session);
             }
             let local_id = active.local.snapshot_id;
+            let expiry = renew_view(&mut state, local_id)?;
             let local = view_mut(&mut state, local_id)?
                 .summary_cache
                 .iter()
                 .find(|summary| summary.range == source.range)
                 .cloned()
                 .ok_or(SyncError::StaleWork)?;
-            state.receiver.accept_equal_range(session, source, &local)
+            let result = state.receiver.accept_equal_range(session, source, &local)?;
+            state.receiver.renew_local_expiry(session, expiry)?;
+            Ok(result)
         })
     }
 
@@ -1780,7 +1809,7 @@ impl<M: SyncModel> SnapshotSink<M> for MemorySyncStore<M> {
             if active
                 .completed
                 .iter()
-                .any(|summary| summary.range == range)
+                .any(|completed| range_contains(completed, &range))
             {
                 return Ok((
                     state.receiver.progress(session)?,
@@ -1791,6 +1820,9 @@ impl<M: SyncModel> SnapshotSink<M> for MemorySyncStore<M> {
                     },
                 ));
             }
+            let local_id = active.local.snapshot_id;
+            let expiry = renew_view(&mut state, local_id)?;
+            state.receiver.renew_local_expiry(session, expiry)?;
             let prepared = state.receiver.prepare_range(session, &range)?;
             if prepared.candidates.len() as u64 + 1 > limits.max_mutations {
                 return Err(SyncError::WorkLimit);
@@ -1826,6 +1858,9 @@ impl<M: SyncModel> SnapshotSink<M> for MemorySyncStore<M> {
                     causal_changes: 0,
                 });
             };
+            let (_, local_desc) = state.receiver.descriptors(session)?;
+            let expiry = renew_view(&mut state, local_desc.snapshot_id)?;
+            state.receiver.renew_local_expiry(session, expiry)?;
             let (collection, observed) = match &token.step {
                 PromotionStep::Arrivals {
                     collection,
@@ -1920,6 +1955,8 @@ impl<M: SyncModel> SnapshotSink<M> for MemorySyncStore<M> {
                 }
                 _ => active.remote.head.clone(),
             };
+            let expiry = renew_view(&mut s, active.local.snapshot_id)?;
+            s.receiver.renew_local_expiry(session, expiry)?;
             let token = s.receiver.prepare_completion(session)?;
             s.receiver.finalize_completion(&token, progress.clone())?;
             s.accepted_anchors.push((key.clone(), progress.clone()));
@@ -3992,7 +4029,7 @@ mod tests {
             .unwrap();
         let mut state = b.lock().unwrap();
         let active = state.sessions.iter_mut().find(|s| s.id == session).unwrap();
-        active.completed = vec![remote.roots[0].clone(); MAX_RECEIVER_METADATA_ITEMS - 1];
+        active.completed = vec![remote.roots[0].range.clone(); MAX_RECEIVER_METADATA_ITEMS - 1];
         let root = remote.roots[0].range.clone();
         let mut left = remote.roots[0].clone();
         left.range.upper = Some(Uuid::from_u128(10));
@@ -4005,6 +4042,495 @@ mod tests {
         assert_eq!(
             state.receiver.progress(session).unwrap().outstanding_ranges,
             1
+        );
+    }
+    async fn coalescing_session() -> (
+        MemorySyncStore<Model>,
+        Uuid,
+        SnapshotDescriptor<Model>,
+        RangeSummary<Model>,
+    ) {
+        let a = store(2);
+        let b = store(3);
+        let scope = Scope {
+            collections: [Collection::Notes].into_iter().collect(),
+        };
+        let work = WorkLimits {
+            max_requests: 10,
+            max_bytes: 65536,
+            max_depth: 10,
+            max_rows_scanned: 10,
+            max_mutations: 10,
+        };
+        let WorkOutcome::Ready(remote) = a
+            .open_snapshot(Uuid::from_u128(91), scope.clone(), work, None)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let WorkOutcome::Ready(local) = b
+            .open_snapshot(Uuid::from_u128(92), scope, work, None)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let session = b
+            .begin_reconciliation(Uuid::from_u128(901), remote.clone(), local)
+            .await
+            .unwrap();
+        let root = remote.roots[0].clone();
+        (b, session, remote, root)
+    }
+    fn equal_summary(
+        state: &State<Model>,
+        session: Uuid,
+        summary: &RangeSummary<Model>,
+    ) -> RangeSummary<Model> {
+        let active = state.sessions.iter().find(|s| s.id == session).unwrap();
+        RangeSummary {
+            snapshot_id: active.local.snapshot_id,
+            ..summary.clone()
+        }
+    }
+    #[tokio::test]
+    async fn completed_coverage_coalesces_over_thousands_of_leaves() {
+        let (b, session, _remote, root) = coalescing_session().await;
+        let mut state = b.lock().unwrap();
+        let mut rest = root.range.clone();
+        let mut committed = Vec::new();
+        for i in 1..=6000u128 {
+            let boundary = Uuid::from_u128(i);
+            let mut leaf = root.clone();
+            leaf.range = KeyRange {
+                collection: Collection::Notes,
+                lower: rest.lower,
+                upper: Some(boundary),
+            };
+            let mut tail = root.clone();
+            tail.range = KeyRange {
+                collection: Collection::Notes,
+                lower: Some(boundary),
+                upper: None,
+            };
+            state
+                .receiver
+                .split_range(session, rest.clone(), vec![leaf.clone(), tail.clone()])
+                .unwrap();
+            let local = equal_summary(&state, session, &leaf);
+            state
+                .receiver
+                .accept_equal_range(session, leaf.clone(), &local)
+                .unwrap();
+            let active = state.sessions.iter().find(|s| s.id == session).unwrap();
+            assert_eq!(active.completed.len(), 1);
+            assert_eq!(active.completed[0].lower, None);
+            assert_eq!(active.completed[0].upper, Some(boundary));
+            rest = tail.range;
+            committed.push(leaf);
+        }
+        let retry = &committed[3000];
+        let local = equal_summary(&state, session, retry);
+        let progress = state
+            .receiver
+            .accept_equal_range(session, retry.clone(), &local)
+            .unwrap();
+        assert_eq!(progress.outstanding_ranges, 1);
+        assert!(
+            state
+                .receiver
+                .completed_range(session, &retry.range)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            state
+                .receiver
+                .completed_range(session, &rest)
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[tokio::test]
+    async fn completed_coverage_merges_out_of_order_fragments() {
+        let (b, session, _remote, root) = coalescing_session().await;
+        let mut state = b.lock().unwrap();
+        let bounds = [
+            Uuid::from_u128(10),
+            Uuid::from_u128(20),
+            Uuid::from_u128(30),
+        ];
+        let mut children = Vec::new();
+        let mut lower = None;
+        for upper in bounds.map(Some).into_iter().chain([None]) {
+            let mut child = root.clone();
+            child.range = KeyRange {
+                collection: Collection::Notes,
+                lower,
+                upper,
+            };
+            children.push(child);
+            lower = upper;
+        }
+        state
+            .receiver
+            .split_range(session, root.range.clone(), children.clone())
+            .unwrap();
+        for (index, expected_len) in [(1usize, 1usize), (3, 2), (0, 2), (2, 1)] {
+            let local = equal_summary(&state, session, &children[index]);
+            state
+                .receiver
+                .accept_equal_range(session, children[index].clone(), &local)
+                .unwrap();
+            let active = state.sessions.iter().find(|s| s.id == session).unwrap();
+            assert_eq!(active.completed.len(), expected_len);
+        }
+        let active = state.sessions.iter().find(|s| s.id == session).unwrap();
+        assert_eq!(active.completed[0].lower, None);
+        assert_eq!(active.completed[0].upper, None);
+        assert!(active.pending.is_empty());
+    }
+    #[tokio::test]
+    async fn finalize_range_retry_dedups_after_coalescing() {
+        let (b, session, _remote, root) = coalescing_session().await;
+        let mut state = b.lock().unwrap();
+        let mut leaf = root.clone();
+        leaf.range.upper = Some(Uuid::from_u128(10));
+        let mut tail = root.clone();
+        tail.range.lower = Some(Uuid::from_u128(10));
+        state
+            .receiver
+            .split_range(
+                session,
+                root.range.clone(),
+                vec![leaf.clone(), tail.clone()],
+            )
+            .unwrap();
+        let active = state.sessions.iter_mut().find(|s| s.id == session).unwrap();
+        active
+            .pending
+            .iter_mut()
+            .find(|p| p.summary.range == leaf.range)
+            .unwrap()
+            .leaf_done = true;
+        let token = RangeAdmission {
+            session,
+            range: leaf.range.clone(),
+            ledger_revision: active.revision,
+            summary: leaf.clone(),
+        };
+        state.receiver.finalize_range(&token).unwrap();
+        let mut leaf2 = root.clone();
+        leaf2.range.lower = Some(Uuid::from_u128(10));
+        leaf2.range.upper = Some(Uuid::from_u128(20));
+        let mut tail2 = root.clone();
+        tail2.range.lower = Some(Uuid::from_u128(20));
+        state
+            .receiver
+            .split_range(session, tail.range.clone(), vec![leaf2.clone(), tail2])
+            .unwrap();
+        let active = state.sessions.iter_mut().find(|s| s.id == session).unwrap();
+        active
+            .pending
+            .iter_mut()
+            .find(|p| p.summary.range == leaf2.range)
+            .unwrap()
+            .leaf_done = true;
+        let token2 = RangeAdmission {
+            session,
+            range: leaf2.range.clone(),
+            ledger_revision: active.revision,
+            summary: leaf2.clone(),
+        };
+        state.receiver.finalize_range(&token2).unwrap();
+        let active = state.sessions.iter().find(|s| s.id == session).unwrap();
+        assert_eq!(active.completed.len(), 1);
+        assert_eq!(active.completed[0].upper, Some(Uuid::from_u128(20)));
+        let progress = state.receiver.finalize_range(&token).unwrap();
+        assert_eq!(progress.outstanding_ranges, 1);
+        let mut foreign = token.clone();
+        foreign.summary.snapshot_id = Uuid::from_u128(999);
+        assert!(matches!(
+            state.receiver.finalize_range(&foreign),
+            Err(SyncError::StaleWork)
+        ));
+    }
+    #[tokio::test]
+    async fn sink_activity_renews_expiring_view_and_session() {
+        let (b, session, _remote, root) = coalescing_session().await;
+        let now = Utc::now().timestamp_millis().max(0) as u64;
+        let local_id = {
+            let mut state = b.lock().unwrap();
+            let active = state.sessions.iter_mut().find(|s| s.id == session).unwrap();
+            active.local_expires = now + 1_000;
+            let id = active.local.snapshot_id;
+            let view = state
+                .snapshots
+                .iter_mut()
+                .find(|v| v.descriptor.snapshot_id == id)
+                .unwrap();
+            view.descriptor.expires_unix_ms = now + 1_000;
+            id
+        };
+        b.accept_equal_range(session, root.clone()).await.unwrap();
+        let state = b.lock().unwrap();
+        let view = state
+            .snapshots
+            .iter()
+            .find(|v| v.descriptor.snapshot_id == local_id)
+            .unwrap();
+        assert!(view.descriptor.expires_unix_ms >= now + DEFAULT_SNAPSHOT_TTL_MS - 1_000);
+        let active = state.sessions.iter().find(|s| s.id == session).unwrap();
+        assert_eq!(active.local_expires, view.descriptor.expires_unix_ms);
+    }
+    #[tokio::test]
+    async fn source_reads_renew_expiring_view_and_idle_views_expire() {
+        let a = store(2);
+        let scope = Scope {
+            collections: [Collection::Notes].into_iter().collect(),
+        };
+        let work = WorkLimits {
+            max_requests: 10,
+            max_bytes: 65536,
+            max_depth: 10,
+            max_rows_scanned: 10,
+            max_mutations: 10,
+        };
+        let WorkOutcome::Ready(descriptor) = a
+            .open_snapshot(Uuid::from_u128(91), scope, work, None)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let id = descriptor.snapshot_id;
+        let range = descriptor.roots[0].range.clone();
+        let now = Utc::now().timestamp_millis().max(0) as u64;
+        {
+            let mut state = a.lock().unwrap();
+            let view = state
+                .snapshots
+                .iter_mut()
+                .find(|v| v.descriptor.snapshot_id == id)
+                .unwrap();
+            view.descriptor.expires_unix_ms = now + 1_000;
+        }
+        let pages = PageLimits {
+            max_scanned: 10,
+            max_bytes: 65536,
+        };
+        a.leaf(id, range.clone(), None, pages).await.unwrap();
+        {
+            let state = a.lock().unwrap();
+            let view = state
+                .snapshots
+                .iter()
+                .find(|v| v.descriptor.snapshot_id == id)
+                .unwrap();
+            assert!(view.descriptor.expires_unix_ms >= now + DEFAULT_SNAPSHOT_TTL_MS - 1_000);
+        }
+        {
+            let mut state = a.lock().unwrap();
+            let view = state
+                .snapshots
+                .iter_mut()
+                .find(|v| v.descriptor.snapshot_id == id)
+                .unwrap();
+            view.descriptor.expires_unix_ms = now - 1;
+        }
+        assert!(matches!(
+            a.leaf(id, range, None, pages).await,
+            Err(SyncError::SnapshotExpired)
+        ));
+    }
+    struct CountingSink {
+        inner: Arc<MemorySyncStore<Model>>,
+        commits: AtomicUsize,
+        equals: AtomicUsize,
+    }
+    impl SnapshotSink<Model> for CountingSink {
+        fn cancel_reconciliation(&self, session: Uuid) -> BoxFuture<'_, ()> {
+            self.inner.cancel_reconciliation(session)
+        }
+        fn discard_range(&self, session: Uuid, range: KeyRange<Model>) -> BoxFuture<'_, ()> {
+            self.inner.discard_range(session, range)
+        }
+        fn begin_reconciliation(
+            &self,
+            request_id: Uuid,
+            remote: SnapshotDescriptor<Model>,
+            local: SnapshotDescriptor<Model>,
+        ) -> BoxFuture<'_, Uuid> {
+            self.inner.begin_reconciliation(request_id, remote, local)
+        }
+        fn coverage(
+            &self,
+            session: Uuid,
+            ledger_revision: Option<u64>,
+            after: u64,
+            limits: PageLimits,
+        ) -> BoxFuture<'_, CoveragePage<Model>> {
+            self.inner.coverage(session, ledger_revision, after, limits)
+        }
+        fn split_range(
+            &self,
+            session: Uuid,
+            parent: KeyRange<Model>,
+            children: Vec<RangeSummary<Model>>,
+        ) -> BoxFuture<'_, CoverageProgress> {
+            self.inner.split_range(session, parent, children)
+        }
+        fn accept_equal_range(
+            &self,
+            session: Uuid,
+            source: RangeSummary<Model>,
+        ) -> BoxFuture<'_, CoverageProgress> {
+            self.equals.fetch_add(1, Ordering::Relaxed);
+            self.inner.accept_equal_range(session, source)
+        }
+        fn leaf_progress(
+            &self,
+            session: Uuid,
+            range: KeyRange<Model>,
+        ) -> BoxFuture<'_, LeafProgress<Model>> {
+            self.inner.leaf_progress(session, range)
+        }
+        fn stage_leaf_page(
+            &self,
+            session: Uuid,
+            page: LeafPage<Model>,
+        ) -> BoxFuture<'_, LeafProgress<Model>> {
+            self.inner.stage_leaf_page(session, page)
+        }
+        fn commit_complete_range(
+            &self,
+            session: Uuid,
+            range: KeyRange<Model>,
+            limits: ApplyLimits,
+        ) -> BoxFuture<'_, (CoverageProgress, ProjectionBatch<Model>)> {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+            self.inner.commit_complete_range(session, range, limits)
+        }
+        fn promote_step(
+            &self,
+            session: Uuid,
+            limits: ApplyLimits,
+        ) -> BoxFuture<'_, PromoteProgress> {
+            self.inner.promote_step(session, limits)
+        }
+        fn complete_reconciliation(&self, session: Uuid) -> BoxFuture<'_, ReceiveProgress> {
+            self.inner.complete_reconciliation(session)
+        }
+    }
+    // End-to-end scale regression: 30,000 items committed as >5,000 small leaves
+    // through the real coordinator. Before the coalescing fix the receiver's
+    // completed ledger grew O(N) and deterministically hit SyncError::StageQuota
+    // past MAX_RECEIVER_METADATA_ITEMS. Also proves active pins renew during
+    // progress and bounded passes yield (BudgetExhausted) instead of failing.
+    // The in-memory core clones itself on every write, so populating 30k items
+    // is O(N^2); run this with `--release -- --ignored`. The fast default-suite
+    // coverage is `completed_coverage_coalesces_over_thousands_of_leaves`.
+    #[tokio::test]
+    #[ignore = "large in-memory scale regression; run with --release -- --ignored"]
+    async fn large_library_sync_coalesces_renews_and_yields_at_scale() {
+        let source = Arc::new(store(2));
+        let target = Arc::new(store(3));
+        const ITEMS: u128 = 30_000;
+        for n in 1..=ITEMS {
+            source
+                .write_local(key(n), Some(Value { n: n as u32 }))
+                .await
+                .unwrap();
+        }
+        let sink = CountingSink {
+            inner: target.clone(),
+            commits: 0.into(),
+            equals: 0.into(),
+        };
+        let mut limits = session_limits();
+        limits.pages.max_scanned = 6;
+        limits.apply.max_projection_items = 6;
+        limits.apply.max_mutations = 65536;
+        limits.work.max_requests = 64;
+        limits.work.max_rows_scanned = 4096;
+        limits.work.max_depth = 16;
+        limits.work.max_mutations = 65536;
+        let peer = StorePeer(source.clone());
+        let mut coordinator = Coordinator::new(scope(), limits).unwrap();
+        let mut yields = 0_usize;
+        let mut steps = 0_usize;
+        let mut backdated_at: Option<u64> = None;
+        let mut local_id = None;
+        let mut renewal_verified = false;
+        loop {
+            steps += 1;
+            assert!(steps < 2_000_000, "scale session did not complete");
+            match coordinator
+                .advance(&*target, &sink, &*target, &peer, &*source)
+                .await
+                .unwrap()
+            {
+                SessionAdvance::Complete(_) => break,
+                SessionAdvance::BudgetExhausted => {
+                    yields += 1;
+                    coordinator.start_pass();
+                }
+                SessionAdvance::Incomplete => (),
+                SessionAdvance::Cancelled => panic!("scale session cancelled"),
+            }
+            if backdated_at.is_none() && sink.commits.load(Ordering::Relaxed) >= 1 {
+                let now = Utc::now().timestamp_millis().max(0) as u64;
+                let mut state = target.lock().unwrap();
+                let ids: Vec<Uuid> = state.sessions.iter().map(|s| s.local.snapshot_id).collect();
+                for session in state.sessions.iter_mut() {
+                    session.local_expires = now + 1_000;
+                }
+                for id in ids {
+                    if let Some(view) = state
+                        .snapshots
+                        .iter_mut()
+                        .find(|v| v.descriptor.snapshot_id == id)
+                    {
+                        view.descriptor.expires_unix_ms = now + 1_000;
+                        local_id = Some(id);
+                    }
+                }
+                if local_id.is_some() {
+                    backdated_at = Some(now);
+                }
+            }
+            if let (Some(at), Some(id)) = (backdated_at, local_id)
+                && !renewal_verified
+            {
+                let state = target.lock().unwrap();
+                if let Some(view) = state
+                    .snapshots
+                    .iter()
+                    .find(|v| v.descriptor.snapshot_id == id)
+                {
+                    renewal_verified = view.descriptor.expires_unix_ms >= at + 500_000;
+                }
+            }
+        }
+        let leaves = sink.commits.load(Ordering::Relaxed) + sink.equals.load(Ordering::Relaxed);
+        assert!(leaves > 5_000, "expected >5,000 leaves, got {leaves}");
+        assert!(yields > 0, "expected bounded passes to yield");
+        assert!(
+            renewal_verified,
+            "active pin was not renewed during progress"
+        );
+        assert_eq!(
+            target.head().await.unwrap().sequence,
+            source.head().await.unwrap().sequence
+        );
+        assert_eq!(
+            target.lock().unwrap().core.base(&Collection::Notes),
+            source.lock().unwrap().core.base(&Collection::Notes)
+        );
+        assert_eq!(
+            target.get(&key(ITEMS)).await.unwrap().unwrap().value,
+            Some(Value { n: ITEMS as u32 })
         );
     }
     #[tokio::test]

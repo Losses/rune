@@ -65,6 +65,9 @@ pub const DEFAULT_MUTATIONS: u64 = 65_536;
 pub const MAX_MUTATIONS: u64 = 1_048_576;
 pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 600_000;
 pub const MAX_SNAPSHOT_TTL_MS: u64 = 86_400_000;
+/// Wall-clock budget for one coordinator pass; expiry yields like any other
+/// exhausted budget so long syncs resume instead of failing.
+pub const DEFAULT_PASS_TIME_SLICE_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(

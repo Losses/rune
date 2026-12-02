@@ -123,6 +123,71 @@ pub async fn descriptor_on<M: SyncModel>(
     Ok((lease, descriptor))
 }
 
+/// Slide a ready view's lease forward on activity so a long healthy sync never
+/// outlives its pin. The stored descriptor is rewritten in the same transaction
+/// to preserve the `descriptor.expires_unix_ms == lease.expires_at_ms` invariant,
+/// and child work leases inherit the new expiry. Throttled to write only when at
+/// most half the TTL remains; abandoned views still expire after the full TTL.
+/// Returns the effective expiry (unchanged when the throttle skips the write).
+pub async fn renew_on<M: SyncModel>(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    id: Uuid,
+    now_ms: i64,
+) -> Result<i64> {
+    let ttl = i64::try_from(protocol::DEFAULT_SNAPSHOT_TTL_MS)?;
+    let lease = causal_leases::load_on(tx, namespace, id)
+        .await?
+        .ok_or(protocol::SyncError::SnapshotExpired)?;
+    if lease.status != 1 || lease.expires_at_ms <= now_ms || lease.descriptor.is_none() {
+        return Err(protocol::SyncError::SnapshotExpired.into());
+    }
+    if lease.expires_at_ms - now_ms > ttl / 2 {
+        return Ok(lease.expires_at_ms);
+    }
+    // Renewal is a write: serialize and re-validate so a concurrent revocation wins.
+    causal_leases::lock_on(tx, namespace).await?;
+    let lease = causal_leases::load_on(tx, namespace, id)
+        .await?
+        .ok_or(protocol::SyncError::SnapshotExpired)?;
+    if lease.status != 1 || lease.expires_at_ms <= now_ms || lease.descriptor.is_none() {
+        return Err(protocol::SyncError::SnapshotExpired.into());
+    }
+    if lease.expires_at_ms - now_ms > ttl / 2 {
+        return Ok(lease.expires_at_ms);
+    }
+    let max_ttl = i64::try_from(protocol::MAX_SNAPSHOT_TTL_MS)?;
+    let new_expiry = now_ms.saturating_add(std::cmp::min(ttl, max_ttl));
+    let mut descriptor: SnapshotDescriptor<M> = serde_json::from_slice(
+        lease
+            .descriptor
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing descriptor"))?,
+    )?;
+    descriptor.expires_unix_ms = u64::try_from(new_expiry)?;
+    let update = Query::update()
+        .table(Alias::new("sync_leases"))
+        .value(Alias::new("expires_at_ms"), new_expiry)
+        .value(Alias::new("descriptor"), serde_json::to_vec(&descriptor)?)
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+        .and_where(Expr::col(Alias::new("id")).eq(id.as_bytes().to_vec()))
+        .and_where(Expr::col(Alias::new("status")).eq(1))
+        .to_owned();
+    ensure!(
+        tx.execute(&update).await?.rows_affected() == 1,
+        protocol::SyncError::SnapshotExpired
+    );
+    let children = Query::update()
+        .table(Alias::new("sync_leases"))
+        .value(Alias::new("expires_at_ms"), new_expiry)
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+        .and_where(Expr::col(Alias::new("parent_lease")).eq(id.as_bytes().to_vec()))
+        .and_where(Expr::col(Alias::new("status")).ne(2))
+        .to_owned();
+    tx.execute(&children).await?;
+    Ok(new_expiry)
+}
+
 /// Read candidates from a valid pinned view. This helper has no live-row
 /// fallback and returns a bounded page at the captured state position.
 pub async fn leaf_on<M: SyncModel>(

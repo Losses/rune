@@ -1485,6 +1485,207 @@ async fn committed_range_survives_receiver_restart_before_completion() -> Result
     Ok(())
 }
 
+async fn lease_expiry(db: &sea_orm::DatabaseConnection, namespace: Uuid, id: Uuid) -> Result<i64> {
+    let row = db
+        .query_one(
+            &Query::select()
+                .column(Alias::new("expires_at_ms"))
+                .from(Alias::new("sync_leases"))
+                .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+                .and_where(Expr::col(Alias::new("id")).eq(id.as_bytes().to_vec()))
+                .to_owned(),
+        )
+        .await?
+        .context("missing lease")?;
+    Ok(row.try_get_by_index(0)?)
+}
+
+#[tokio::test]
+async fn sink_activity_renews_expiring_local_lease() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let (db, endpoint, _projection) = setup(namespace).await?;
+    let source = p::MemorySyncStore::<Notes>::new(
+        p::StoreIdentity {
+            namespace,
+            model: p::ModelId {
+                model: "endpoint-notes".into(),
+                schema: "1".into(),
+            },
+            replica: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+        },
+        p::LocalAuthor {
+            author: Uuid::new_v4(),
+            writer_incarnation: Uuid::new_v4(),
+        },
+    )?;
+    let key = p::ObjectKey {
+        collection: 1,
+        id: Uuid::new_v4(),
+    };
+    source
+        .write_local(key.clone(), Some(Note("renewed range".into())))
+        .await?;
+    let scope = p::Scope {
+        collections: [1].into_iter().collect(),
+    };
+    let work = p::WorkLimits {
+        max_requests: 1024,
+        max_bytes: 1024 * 1024,
+        max_depth: 32,
+        max_rows_scanned: 1024,
+        max_mutations: 65536,
+    };
+    let request = Uuid::new_v4();
+    let mut resume = None;
+    let remote = loop {
+        match p::SnapshotSource::open_snapshot(&source, request, scope.clone(), work, resume)
+            .await?
+        {
+            p::WorkOutcome::Ready(descriptor) => break descriptor,
+            p::WorkOutcome::Incomplete { cursor } => resume = Some(cursor),
+        }
+    };
+    let local_identity = endpoint.identity().await?;
+    // Backdate creation so only ~100s of the 600s TTL remains: the next sink
+    // activity must slide the lease instead of letting a healthy sync expire.
+    let wall = wallclock_ms()?;
+    let tx = db.begin().await?;
+    let local = causal_snapshot::open_bounded_on(
+        &tx,
+        local_identity,
+        scope.clone(),
+        wall - 500_000,
+        600_000,
+        work,
+    )
+    .await?;
+    tx.commit().await?;
+    let session = endpoint
+        .begin_reconciliation(Uuid::new_v4(), remote.clone(), local.clone())
+        .await?;
+    let before = lease_expiry(&db, namespace, local.snapshot_id).await?;
+    assert!(before - wall < 300_000);
+    let range = remote.roots[0].range.clone();
+    let pages = p::PageLimits {
+        max_scanned: 128,
+        max_bytes: 65536,
+    };
+    for context in &remote.contexts {
+        let manifest = context.context.manifest.clone();
+        let stage = endpoint
+            .begin_stage(
+                p::StageDescriptor {
+                    origin: p::StageOrigin::SnapshotContext {
+                        session,
+                        snapshot_id: remote.snapshot_id,
+                        collection: context.collection,
+                    },
+                    manifest: manifest.clone(),
+                },
+                session_limits().stages,
+            )
+            .await?;
+        for ordinal in 0..manifest.fragment_count {
+            let fragment = p::SnapshotSource::read_fragment(
+                &source,
+                remote.snapshot_id,
+                manifest.clone(),
+                ordinal,
+                pages.max_bytes,
+            )
+            .await?;
+            endpoint.stage_fragment(stage.stage, fragment).await?;
+        }
+    }
+    let mut after = None;
+    loop {
+        let page =
+            p::SnapshotSource::leaf(&source, remote.snapshot_id, range.clone(), after, pages)
+                .await?;
+        endpoint.stage_leaf_page(session, page.clone()).await?;
+        if page.done {
+            break;
+        }
+        after = page.next;
+    }
+    let (coverage, changed) = endpoint
+        .commit_complete_range(session, range.clone(), limits())
+        .await?;
+    assert!(coverage.complete);
+    assert_eq!(changed.changes.len(), 1);
+    let after_expiry = lease_expiry(&db, namespace, local.snapshot_id).await?;
+    assert!(after_expiry >= wallclock_ms()? + 500_000);
+    // The stored descriptor was rewritten in the same transaction, so the
+    // expiry equality invariant still holds for subsequent reads.
+    let tx = db.begin().await?;
+    causal_snapshot::descriptor_on::<Notes>(&tx, namespace, local.snapshot_id, wallclock_ms()?)
+        .await?;
+    tx.commit().await?;
+    while !endpoint.promote_step(session, limits()).await?.done {}
+    endpoint.complete_reconciliation(session).await?;
+    assert_eq!(
+        endpoint.get(&key).await?.unwrap().value,
+        Some(Note("renewed range".into()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_lease_expires_and_renewal_is_throttled_and_capped() -> Result<()> {
+    let namespace = Uuid::new_v4();
+    let (db, endpoint, _projection) = setup(namespace).await?;
+    let identity = endpoint.identity().await?;
+    let scope: p::Scope<Notes> = p::Scope {
+        collections: [1].into_iter().collect(),
+    };
+    let work = p::WorkLimits {
+        max_requests: 1024,
+        max_bytes: 1024 * 1024,
+        max_depth: 32,
+        max_rows_scanned: 1024,
+        max_mutations: 65536,
+    };
+    let tx = db.begin().await?;
+    let descriptor =
+        causal_snapshot::open_bounded_on(&tx, identity, scope.clone(), 0, 600_000, work).await?;
+    tx.commit().await?;
+    let id = descriptor.snapshot_id;
+    // More than half the TTL remains: renewal is throttled to a no-op.
+    let tx = db.begin().await?;
+    assert_eq!(
+        causal_snapshot::renew_on::<Notes>(&tx, namespace, id, 100_000).await?,
+        600_000
+    );
+    // At most half remains: the lease slides a full TTL forward.
+    assert_eq!(
+        causal_snapshot::renew_on::<Notes>(&tx, namespace, id, 300_000).await?,
+        900_000
+    );
+    // Reads stay valid past the original expiry.
+    causal_snapshot::descriptor_on::<Notes>(&tx, namespace, id, 800_000).await?;
+    tx.commit().await?;
+    // A long healthy sync keeps sliding without ever exceeding the TTL cap.
+    let mut now = 300_000_i64;
+    for _ in 0..20 {
+        now += 200_000;
+        let tx = db.begin().await?;
+        let expiry = causal_snapshot::renew_on::<Notes>(&tx, namespace, id, now).await?;
+        // Activity keeps more than half the TTL ahead, never beyond one TTL.
+        assert!(expiry - now > 300_000 && expiry - now <= 600_000);
+        causal_snapshot::descriptor_on::<Notes>(&tx, namespace, id, now).await?;
+        tx.commit().await?;
+    }
+    // Abandoned for a full TTL: the view expires and cannot be revived.
+    let tx = db.begin().await?;
+    let expired = causal_snapshot::renew_on::<Notes>(&tx, namespace, id, now + 600_000).await;
+    assert!(
+        expired.unwrap_err().downcast_ref::<p::SyncError>() == Some(&p::SyncError::SnapshotExpired)
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn floor_respects_pins_and_commits_atomically() -> Result<()> {
     use sync_orm::causal_compaction::{FloorStep, maintenance_step_on};
