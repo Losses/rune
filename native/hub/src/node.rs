@@ -1053,14 +1053,23 @@ impl NodeContext {
             link.close();
             return Err(error).context("Pause previously attached renderer");
         }
+        let id = link.id();
+        // Detach can take this link while the local player is pausing or while the
+        // renderer refreshes. Only acknowledge the attachment this request installed.
+        let still_attached = || -> Result<_> {
+            self.renderer_link()?
+                .filter(|link| link.id() == id && !link.is_closed())
+                .ok_or_else(|| ExpectedRequestError::PlayerChanged.into())
+        };
         let previous_player = self.current_player_snapshot()?;
         self.install_renderer_link(link, alias)?;
         self.transition_current_player(previous_player, self.current_player()?)
             .await?;
+        let link = still_attached()?;
         self.publish_capabilities()?;
-        if let Some(link) = self.renderer_link()?
-            && let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await
-        {
+        let refreshed = link.call(&RefreshSessionRequest { call_id: None }).await;
+        still_attached()?;
+        if let Err(error) = refreshed {
             log::warn!("Renderer attached, but its state refresh failed: {error:#}");
         }
         Ok(())
