@@ -13,7 +13,7 @@ use metadata::model::{ReleaseSecondaryType, ReleaseType};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait, FromQueryResult,
     QueryFilter,
-    sea_query::{Alias, Order, Query, SelectStatement},
+    sea_query::{Alias, Condition, Expr, Order, Query, SelectStatement, SimpleExpr, Value},
 };
 use uuid::Uuid;
 
@@ -287,9 +287,22 @@ struct CreditRow {
     artist_id: Option<String>,
 }
 
+/// How many ids one `IN (...)` list holds before [`chunked_in`] starts another.
+const ID_CHUNK: usize = 500;
+
+/// `column IN (values)` as OR-ed chunks, so a large list stays within SQLite's limits.
+/// An empty list keeps nothing, as an empty `IN` does.
+fn chunked_in<V: Into<Value> + Clone>(column: impl ColumnTrait, values: &[V]) -> SimpleExpr {
+    let mut condition = Condition::any().add(column.is_in(values.iter().take(ID_CHUNK).cloned()));
+    for chunk in values.chunks(ID_CHUNK).skip(1) {
+        condition = condition.add(column.is_in(chunk.iter().cloned()));
+    }
+    Expr::from(condition)
+}
+
 /// Selects with each row the release its song is on, joining the song by `file_id`, and keeps
-/// the rows of the releases `releases` selects, in release, disc and track order.
-fn by_release(query: &mut SelectStatement, file_id: impl ColumnTrait, releases: SelectStatement) {
+/// the rows of the releases `release_ids` names, in release, disc and track order.
+fn by_release(query: &mut SelectStatement, file_id: impl ColumnTrait, release_ids: &[String]) {
     query
         .column(discs::Column::AlbumId.as_column_ref())
         .inner_join(
@@ -300,11 +313,38 @@ fn by_release(query: &mut SelectStatement, file_id: impl ColumnTrait, releases: 
             discs::Entity,
             column(discs::Column::Id).eq(column(audio::Column::DiscId)),
         )
-        .and_where(column(discs::Column::AlbumId).in_subquery(releases))
+        .and_where(chunked_in(discs::Column::AlbumId, release_ids))
         .order_by(discs::Column::DiscNumber.as_column_ref(), Order::Asc)
         .order_by_expr(audio::Column::TrackNumber.is_null(), Order::Asc)
         .order_by(audio::Column::TrackNumber.as_column_ref(), Order::Asc)
         .order_by(audio::Column::FileId.as_column_ref(), Order::Asc);
+}
+
+/// The album artist credits of the releases `release_ids` names, in release, disc and track
+/// order. Drives from the releases' discs so only their credits are read, not every album
+/// credit of the library.
+fn album_artist_credits(release_ids: &[String]) -> SelectStatement {
+    use credits::Column as C;
+    Query::select()
+        .column(discs::Column::AlbumId.as_column_ref())
+        .columns([C::CreditedAs, C::ArtistId].map(|c| c.as_column_ref()))
+        .from(discs::Entity)
+        .inner_join(
+            audio::Entity,
+            column(audio::Column::DiscId).eq(column(discs::Column::Id)),
+        )
+        .inner_join(
+            credits::Entity,
+            column(C::FileId).eq(column(audio::Column::FileId)),
+        )
+        .and_where(chunked_in(discs::Column::AlbumId, release_ids))
+        .and_where(C::Scope.eq(CreditScope::Album as i32))
+        .and_where(C::Role.eq(PRIMARY_ARTIST))
+        .order_by(discs::Column::DiscNumber.as_column_ref(), Order::Asc)
+        .order_by_expr(audio::Column::TrackNumber.is_null(), Order::Asc)
+        .order_by(audio::Column::TrackNumber.as_column_ref(), Order::Asc)
+        .order_by(audio::Column::FileId.as_column_ref(), Order::Asc)
+        .to_owned()
 }
 
 async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<ArtistCatalog>> {
@@ -323,20 +363,49 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
     };
 
     // The artist's songs are those `lib::artist` lists, and its releases those they are on.
+    // Both lists are read once here and passed on as ids, so the artist's credits are
+    // located once instead of in every query below.
     let songs = Query::select()
         .column(media_files::Column::Id)
         .from(media_files::Entity)
         .and_where(artist_uuid_condition(Uuid::parse_str(&artist.id)?))
         .and_where(not_verified_duplicate())
         .to_owned();
-    let release_query = Query::select()
-        .column(discs::Column::AlbumId.as_column_ref())
-        .from(audio::Entity)
-        .inner_join(
-            discs::Entity,
-            column(discs::Column::Id).eq(column(audio::Column::DiscId)),
+    let all_song_ids: Vec<i32> = db
+        .query_all(&songs)
+        .await?
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut release_ids: Vec<String> = db
+        .query_all(
+            &Query::select()
+                .column(discs::Column::AlbumId.as_column_ref())
+                .from(audio::Entity)
+                .inner_join(
+                    discs::Entity,
+                    column(discs::Column::Id).eq(column(audio::Column::DiscId)),
+                )
+                .and_where(chunked_in(audio::Column::FileId, &all_song_ids))
+                .to_owned(),
         )
-        .and_where(column(audio::Column::FileId).in_subquery(songs.clone()))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "album_id"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    release_ids.sort();
+    release_ids.dedup();
+
+    // The same selections as id lists, for the queries that take a selection.
+    let song_query = Query::select()
+        .column(media_files::Column::Id)
+        .from(media_files::Entity)
+        .and_where(chunked_in(media_files::Column::Id, &all_song_ids))
+        .to_owned();
+    let release_query = Query::select()
+        .column(discs::Column::AlbumId)
+        .from(discs::Entity)
+        .and_where(chunked_in(discs::Column::AlbumId, &release_ids))
         .to_owned();
 
     // Every song of those releases, and the files of all the songs.
@@ -345,7 +414,7 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         .expr_as(column(media_files::Column::Id), "file_id")
         .from(media_files::Entity)
         .and_where(not_verified_duplicate());
-    by_release(&mut tracks, media_files::Column::Id, release_query.clone());
+    by_release(&mut tracks, media_files::Column::Id, &release_ids);
     let tracks: Vec<TrackRow> = query_models(db, &tracks).await?;
     let release_files = Query::select()
         .column(audio::Column::FileId.as_column_ref())
@@ -354,13 +423,13 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
             discs::Entity,
             column(discs::Column::Id).eq(column(audio::Column::DiscId)),
         )
-        .and_where(column(discs::Column::AlbumId).in_subquery(release_query.clone()))
+        .and_where(chunked_in(discs::Column::AlbumId, &release_ids))
         .to_owned();
     let files: HashMap<i32, media_files::Model> = media_files::Entity::find()
         .filter(
-            media_files::Column::Id
-                .in_subquery(songs.clone())
-                .or(media_files::Column::Id.in_subquery(release_files)),
+            Condition::any()
+                .add(chunked_in(media_files::Column::Id, &all_song_ids))
+                .add(media_files::Column::Id.in_subquery(release_files)),
         )
         .filter(not_verified_duplicate())
         .all(db)
@@ -368,12 +437,7 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         .into_iter()
         .map(|file| (file.id, file))
         .collect();
-    let mut song_ids = db
-        .query_all(&songs)
-        .await?
-        .iter()
-        .map(|row| row.try_get::<i32>("", "id"))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut song_ids = all_song_ids;
     song_ids.retain(|id| files.contains_key(id));
 
     // What each release is, as the album collection names it and its summary resolves it.
@@ -402,7 +466,7 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         .and_where(V::Scope.eq(CreditScope::Album as i32))
         .and_where(V::Field.eq(SECONDARY_TYPES))
         .and_where(V::Qualifier.is_in(SECTION_FLAGS.map(ReleaseSecondaryType::as_str)));
-    by_release(&mut flags, V::FileId, release_query.clone());
+    by_release(&mut flags, V::FileId, &release_ids);
     flags.order_by(V::Position.as_column_ref(), Order::Asc);
     let mut flagged: BTreeMap<(String, ReleaseSecondaryType), bool> = BTreeMap::new();
     for row in query_models::<FlagRow>(db, &flags).await? {
@@ -414,16 +478,8 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
     }
 
     // A release credits the album artists of all its songs.
-    use credits::Column as C;
-    let mut album_artists = Query::select();
-    album_artists
-        .columns([C::CreditedAs, C::ArtistId].map(|c| c.as_column_ref()))
-        .from(credits::Entity)
-        .and_where(C::Scope.eq(CreditScope::Album as i32))
-        .and_where(C::Role.eq(PRIMARY_ARTIST));
-    by_release(&mut album_artists, C::FileId, release_query.clone());
     let mut credited: HashMap<String, Vec<ReleaseArtist>> = HashMap::new();
-    for row in query_models::<CreditRow>(db, &album_artists).await? {
+    for row in query_models::<CreditRow>(db, &album_artist_credits(&release_ids)).await? {
         let credit = ReleaseArtist {
             credited_as: row.credited_as,
             artist_id: row.artist_id,
@@ -486,7 +542,7 @@ async fn load_catalog(db: &DatabaseConnection, artist_id: i32) -> Result<Option<
         releases,
         files,
         songs: song_ids,
-        song_query: songs,
+        song_query,
         release_query,
     }))
 }
@@ -695,6 +751,62 @@ pub async fn artist_track_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_in_splits_large_lists_and_empty_keeps_none() {
+        use sea_orm::sea_query::SqliteQueryBuilder;
+        let render = |expr: SimpleExpr| Query::select().expr(expr).to_string(SqliteQueryBuilder);
+        let none: [i32; 0] = [];
+        assert!(render(chunked_in(media_files::Column::Id, &none)).contains("1 = 2"));
+        let ids: Vec<i32> = (0..1200).collect();
+        assert_eq!(
+            render(chunked_in(media_files::Column::Id, &ids))
+                .matches("IN (")
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn album_artist_credits_drive_from_the_releases_discs() {
+        use crate::test_fixtures::fixtures;
+        use sea_orm::{ConnectionTrait, Database, Statement};
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        fixtures::migrate(&db, Uuid::new_v4()).await.unwrap();
+        let query = album_artist_credits(&["release-1".to_owned(), "release-2".to_owned()]);
+        let statement = db.get_database_backend().build(&query);
+        let plan: Vec<String> = db
+            .query_all_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                format!("EXPLAIN QUERY PLAN {}", statement.sql),
+                statement
+                    .values
+                    .unwrap_or_else(|| sea_orm::Values(Vec::new())),
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect();
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN music_metadata_credits")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN music_metadata_audio")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN music_metadata_discs")),
+            "{plan:?}"
+        );
+    }
 
     fn ann() -> PageArtist {
         PageArtist {

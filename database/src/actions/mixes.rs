@@ -695,19 +695,22 @@ fn album_alias_condition(ids: Vec<i32>) -> Expr {
         .to_owned();
 
     // Read membership from the audio's resolved edition, including a migrated edition UUID.
-    let tracks = Query::select()
+    // A UNION keeps each branch on its own index; an OR of the two would scan the audio.
+    let mut by_edition = Query::select()
         .column(Audio::FileId.as_column_ref())
         .from(catalog_audio::Entity)
         .inner_join(
             discs::Entity,
             column(Audio::DiscId).eq(column(discs::Column::Id)),
         )
-        .and_where(
-            column(discs::Column::AlbumId)
-                .in_subquery(uuids)
-                .or(column(Audio::Id).in_subquery(linked)),
-        )
+        .and_where(column(discs::Column::AlbumId).in_subquery(uuids))
         .to_owned();
+    let by_source = Query::select()
+        .column(Audio::FileId.as_column_ref())
+        .from(catalog_audio::Entity)
+        .and_where(column(Audio::Id).in_subquery(linked))
+        .to_owned();
+    let tracks = by_edition.union(UnionType::Distinct, by_source).to_owned();
     column(media_files::Column::Id).in_subquery(tracks)
 }
 
@@ -787,6 +790,8 @@ fn artist_tracks_condition(targets: SelectStatement) -> SimpleExpr {
     use recording_credits::Column as G;
 
     // Catalog artist links, file credits and recording credits share the same UUID.
+    // The IS NOT NULL terms let SQLite use the partial artist indexes; an IN test is
+    // never true for NULL, so they keep the meaning.
     let matches = |artist: Expr| artist.in_subquery(targets.clone());
     let recorded = Query::select()
         .column(A::Id.as_column_ref())
@@ -795,6 +800,7 @@ fn artist_tracks_condition(targets: SelectStatement) -> SimpleExpr {
             catalog_audio::Entity,
             column(A::RecordingId).eq(column(G::RecordingId)),
         )
+        .and_where(column(G::ArtistId).is_not_null())
         .and_where(matches(column(G::ArtistId)))
         .to_owned();
     let credited = Query::select()
@@ -805,6 +811,7 @@ fn artist_tracks_condition(targets: SelectStatement) -> SimpleExpr {
             column(A::FileId).eq(column(C::FileId)),
         )
         .and_where(C::Scope.eq(2))
+        .and_where(column(C::ArtistId).is_not_null())
         .and_where(matches(column(C::ArtistId)))
         .to_owned();
     let tracks = Query::select()
@@ -932,23 +939,33 @@ pub(super) fn mix_asset_eligibility(
 ) -> Condition {
     let mut filter = Condition::all().add(not_verified_duplicate());
     if let Some(liked) = filter_liked {
-        let likes = Query::select()
-            .expr(Expr::val(1))
-            .from(media_file_likes::Entity)
-            .and_where(
-                Expr::col((
-                    media_file_likes::Entity,
-                    media_file_likes::Column::TrackUuid,
-                ))
-                .equals((media_files::Entity, media_files::Column::SourceUuid)),
-            )
-            .and_where(
-                Expr::col((media_file_likes::Entity, media_file_likes::Column::Liked)).eq(true),
-            )
-            .to_owned();
+        // The literal 1 (not a bound value) lets SQLite use the partial index
+        // idx_media_file_likes_liked, whose WHERE clause must be implied at plan time.
+        let liked_flag = Expr::col((media_file_likes::Entity, media_file_likes::Column::Liked))
+            .eq(Expr::cust("1"));
         filter = filter.add(if liked {
-            Expr::exists(likes)
+            // An IN list can drive the query from the liked tracks alone, instead of
+            // testing every file of the library.
+            let liked_tracks = Query::select()
+                .column(media_file_likes::Column::TrackUuid)
+                .from(media_file_likes::Entity)
+                .and_where(liked_flag)
+                .to_owned();
+            Expr::col((media_files::Entity, media_files::Column::SourceUuid))
+                .in_subquery(liked_tracks)
         } else {
+            let likes = Query::select()
+                .expr(Expr::val(1))
+                .from(media_file_likes::Entity)
+                .and_where(
+                    Expr::col((
+                        media_file_likes::Entity,
+                        media_file_likes::Column::TrackUuid,
+                    ))
+                    .equals((media_files::Entity, media_files::Column::SourceUuid)),
+                )
+                .and_where(liked_flag)
+                .to_owned();
             Expr::not_exists(likes)
         });
     }
@@ -1851,5 +1868,91 @@ mod recommendation_failure_tests {
     fn recommendation_lookup_failure_is_propagated() {
         let result = recommendation_file_ids(Err(anyhow::anyhow!("injected lookup failure")));
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod query_plan_tests {
+    use super::*;
+    use crate::test_fixtures::fixtures;
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    async fn plan_of(query: &SelectStatement) -> Vec<String> {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        fixtures::migrate(&db, Uuid::new_v4()).await.unwrap();
+        let statement = db.get_database_backend().build(query);
+        db.query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            format!("EXPLAIN QUERY PLAN {}", statement.sql),
+            statement
+                .values
+                .unwrap_or_else(|| sea_orm::Values(Vec::new())),
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get::<String>("", "detail").unwrap())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn artist_credits_are_located_by_the_scope_artist_index() {
+        let query = Query::select()
+            .column(media_files::Column::Id)
+            .from(media_files::Entity)
+            .and_where(artist_uuid_condition(Uuid::nil()))
+            .to_owned();
+        let plan = plan_of(&query).await;
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("music_metadata_credits_scope_artist")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("music_metadata_recording_credits_artist")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN music_metadata_credits")),
+            "{plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn album_membership_reads_both_branches_by_index() {
+        let query = Query::select()
+            .column(media_files::Column::Id)
+            .from(media_files::Entity)
+            .and_where(album_alias_condition(vec![1]))
+            .to_owned();
+        let plan = plan_of(&query).await;
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN music_metadata_audio")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("SCAN music_metadata_discs")),
+            "{plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_liked_filter_uses_the_partial_likes_index() {
+        let query = media_files::Entity::find()
+            .filter(mix_asset_eligibility(Some(true), None, None))
+            .into_query();
+        let plan = plan_of(&query).await;
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("idx_media_file_likes_liked")),
+            "{plan:?}"
+        );
     }
 }

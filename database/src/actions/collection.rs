@@ -176,11 +176,12 @@ macro_rules! collection_query {
         ) -> Result<Vec<(String, Vec<($item_entity::Model, HashSet<i32>)>)>, sea_orm::DbErr> {
             use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
             use std::collections::{HashMap, HashSet};
-            use $crate::actions::cover_art::get_magic_cover_art_id;
-            use $crate::get_entity_to_cover_ids;
 
-            // Step 0: Get the magic coverart ID
-            let magic_cover_art_id = get_magic_cover_art_id(db).await;
+            // The cover relation is no longer queried: no caller consumes the
+            // cover IDs returned by `get_groups`, and covers are resolved
+            // separately when baked into a response. Keep the relation
+            // parameters referenced so callers' entity imports stay in use.
+            let _ = <$related_entity::Column>::$relation_column_name;
 
             // Step 1: Fetch entities belonging to the specified groups
             let entities: Vec<$item_entity::Model> = $item_entity::Entity::find()
@@ -190,34 +191,19 @@ macro_rules! collection_query {
                 .all(db)
                 .await?;
 
-            // Step 2: Collect entity IDs
-            let entity_ids: Vec<i32> = entities.iter().map(|x| x.id).collect();
-
-            // Step 3: Get entity to cover IDs mapping
-            let entity_to_cover_ids = get_entity_to_cover_ids!(
-                db,
-                entity_ids,
-                $item_entity,
-                $related_entity,
-                $relation_column_name,
-                magic_cover_art_id
-            )?;
-
-            // Step 4: Group entities by their group and associate cover IDs
+            // Step 2: Group entities by their group. No caller consumes the cover
+            // IDs here (covers are resolved separately when baked into a
+            // response), so the entity-to-cover join is skipped entirely.
             let mut grouped_entities: HashMap<String, Vec<($item_entity::Model, HashSet<i32>)>> =
                 HashMap::new();
             for entity in entities {
-                let cover_ids = entity_to_cover_ids
-                    .get(&entity.id)
-                    .cloned()
-                    .unwrap_or_default();
                 grouped_entities
                     .entry(entity.group.clone())
                     .or_default()
-                    .push((entity, cover_ids));
+                    .push((entity, HashSet::new()));
             }
 
-            // Step 5: Prepare the final result
+            // Step 3: Prepare the final result
             let result = groups
                 .into_iter()
                 .map(|group| {
