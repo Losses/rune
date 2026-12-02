@@ -21,7 +21,7 @@ mod tracks;
 pub(in crate::actions) use tracks::release_durations;
 pub use tracks::{disc_track_ids, release_track_metadata};
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use metadata::{
@@ -175,6 +175,9 @@ pub(super) async fn contains(db: &impl ConnectionTrait, file_id: i32) -> Result<
         .is_some())
 }
 
+/// Rows per multi-row INSERT statement issued while reconciling a batch.
+pub(super) const INSERT_CHUNK: usize = 64;
+
 /// Catalog work one scan batch has already written for its earlier files.
 ///
 /// Entries are recorded only once every write for a file succeeded, so a caller that rolls
@@ -183,6 +186,7 @@ pub(super) async fn contains(db: &impl ConnectionTrait, file_id: i32) -> Result<
 pub(super) struct StoreBatchCache {
     ensured_discs: HashSet<(Uuid, i32)>,
     queued_scopes: HashSet<String>,
+    editions: HashMap<(String, release_group::ReleaseKeys), Uuid>,
 }
 
 #[cfg(test)]
@@ -234,20 +238,29 @@ async fn store_on(
         anyhow::bail!("expected local album source");
     };
     let keys = release_group::ReleaseKeys::from_track(metadata);
+    // A fresh file has no previous audio row, so its edition depends only on the
+    // directory and its release keys; an identical earlier file already resolved it.
+    let edition_key = (!managed && moved_from.is_none() && is_new_file)
+        .then(|| (directory_path.clone(), keys.clone()));
     let managed_key = if managed {
         Some(release_group::managed_key(db, source_uuid, &keys).await?)
     } else {
         None
     };
-    let album_id = release_group::album_id(
-        db,
-        directory_path,
-        managed_key.as_deref(),
-        file_id,
-        &keys,
-        moved_from,
-    )
-    .await?;
+    let album_id = match edition_key.as_ref().and_then(|key| cache.editions.get(key)) {
+        Some(&id) => id,
+        None => {
+            release_group::album_id(
+                db,
+                directory_path,
+                managed_key.as_deref(),
+                file_id,
+                &keys,
+                moved_from,
+            )
+            .await?
+        }
+    };
     let scope = if managed {
         db.query_one(
             Query::select()
@@ -381,6 +394,9 @@ async fn store_on(
     details::store(db, file_id, metadata, is_new_file).await?;
     cache.ensured_discs.insert(disc_key);
     cache.queued_scopes.insert(scope.clone());
+    if let Some(key) = edition_key {
+        cache.editions.insert(key, album_id);
+    }
     Ok(scope)
 }
 
@@ -969,6 +985,7 @@ mod tests {
         Database, DatabaseConnection, EntityTrait, Iterable, QueryOrder, Set,
         entity::prelude::Decimal,
     };
+    use std::sync::{Arc, Mutex};
 
     const DIRECTORY: &str = "/library/fresh album";
     const EDITION: Uuid = Uuid::from_u128(0x2f1d4c9a_7b3e_4f52_9a1c_6d8e0f123456);
@@ -1164,7 +1181,7 @@ mod tests {
     async fn batch_store_persists_what_per_file_store_persists() -> Result<()> {
         let metadata = [track(1), track(2)];
         let per_file = migrated().await?;
-        let batched = migrated().await?;
+        let mut batched = migrated().await?;
         let mut sources = Vec::new();
         for db in [&per_file, &batched] {
             seed_edition(db).await?;
@@ -1189,9 +1206,33 @@ mod tests {
         }
         assert_eq!(cache.ensured_discs.len(), 1);
         assert_eq!(cache.queued_scopes.len(), 1);
+        assert_eq!(cache.editions.len(), 1);
 
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&statements);
+        batched.set_metric_callback(move |info| {
+            sink.lock().unwrap().push(info.statement.sql.clone());
+        });
         reconcile_recordings(&per_file).await?;
         reconcile_recordings(&batched).await?;
+
+        // Two tracks fit one chunk, so each reconcile insert must carry both rows.
+        let inserts = |table: &str| {
+            statements
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with(&format!("INSERT INTO \"{table}\"")))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let recording_inserts = inserts("music_metadata_recordings");
+        let track_inserts = inserts("music_metadata_release_tracks");
+        assert_eq!(recording_inserts.len(), 2, "{recording_inserts:?}");
+        assert_eq!(track_inserts.len(), 1, "{track_inserts:?}");
+        for sql in recording_inserts.iter().chain(&track_inserts) {
+            assert!(sql.contains("), ("), "expected a multi-row insert: {sql}");
+        }
 
         // Both runs must have persisted evidence, not just agreeing empty tables.
         assert_eq!(audio_rows(&per_file).await?.len(), 2);
@@ -1263,6 +1304,73 @@ mod tests {
             rows::<orm_track_release_keys::Entity>(&per_file).await?,
             rows::<orm_track_release_keys::Entity>(&batched).await?,
             "release keys"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edition_lookup_runs_once_per_directory_and_release_keys() -> Result<()> {
+        let metadata = [track(1), track(2)];
+        let mut databases = Vec::new();
+        let mut files = Vec::new();
+        let mut statements = Vec::new();
+        for _ in 0..2 {
+            let mut db = migrated().await?;
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = Arc::clone(&calls);
+            db.set_metric_callback(move |info| {
+                sink.lock().unwrap().push(info.statement.sql.clone());
+            });
+            files.push([
+                insert_file(&db, "01.flac", Uuid::new_v5(&EDITION, b"one")).await?,
+                insert_file(&db, "02.flac", Uuid::new_v5(&EDITION, b"two")).await?,
+            ]);
+            databases.push(db);
+            statements.push(calls);
+        }
+        let batched_statements = statements.pop().context("batched statements")?;
+        let per_file_statements = statements.pop().context("per-file statements")?;
+        let batched_files = files.pop().context("batched files")?;
+        let per_file_files = files.pop().context("per-file files")?;
+        let batched = &databases[1];
+        let per_file = &databases[0];
+
+        for (file, metadata) in per_file_files.iter().zip(&metadata) {
+            let tx = per_file.begin().await?;
+            store(&tx, file, metadata, None).await?;
+            tx.commit().await?;
+        }
+        let mut cache = StoreBatchCache::default();
+        for (file, metadata) in batched_files.iter().zip(&metadata) {
+            let tx = batched.begin().await?;
+            store_in_batch(&tx, file, metadata, None, true, &mut cache).await?;
+            tx.commit().await?;
+        }
+        assert_eq!(cache.editions.len(), 1);
+
+        let edition_selects = |calls: &Arc<Mutex<Vec<String>>>| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| {
+                    sql.contains("SELECT DISTINCT") && sql.contains("\"music_metadata_editions\"")
+                })
+                .count()
+        };
+        assert_eq!(edition_selects(&per_file_statements), 2);
+        assert_eq!(edition_selects(&batched_statements), 1);
+
+        // The cached lookup must resolve to the same single edition, not a second one.
+        assert_eq!(rows::<orm_albums::Entity>(per_file).await?.len(), 1);
+        assert_eq!(rows::<orm_albums::Entity>(batched).await?.len(), 1);
+        assert_eq!(rows::<orm_discs::Entity>(per_file).await?.len(), 1);
+        assert_eq!(rows::<orm_discs::Entity>(batched).await?.len(), 1);
+        assert_eq!(
+            rows::<orm_track_release_keys::Entity>(per_file)
+                .await?
+                .len(),
+            rows::<orm_track_release_keys::Entity>(batched).await?.len(),
         );
         Ok(())
     }

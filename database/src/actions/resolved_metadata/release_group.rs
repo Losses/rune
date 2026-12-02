@@ -49,7 +49,7 @@ static INITIAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid initial disc marker")
 });
 
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ReleaseKeys(BTreeMap<String, String>);
 
 impl ReleaseKeys {

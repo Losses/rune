@@ -42,18 +42,20 @@ pub(super) fn isrc(value: &str) -> Option<String> {
 }
 
 pub(super) async fn ensure_exists(db: &impl ConnectionTrait, id: Uuid) -> Result<()> {
-    db.execute(
-        Query::insert()
-            .into_table(orm_recordings::Entity)
-            .columns([orm_recordings::Column::Id])
-            .values_panic([Expr::val(id.to_string())])
-            .on_conflict(
-                OnConflict::column(orm_recordings::Column::Id)
-                    .do_nothing()
-                    .to_owned(),
-            ),
-    )
-    .await?;
+    ensure_batch(db, &[id]).await
+}
+
+pub(super) async fn ensure_batch(db: &impl ConnectionTrait, ids: &[Uuid]) -> Result<()> {
+    use orm_recordings::Column as R;
+    for chunk in ids.chunks(super::INSERT_CHUNK) {
+        let mut insert = Query::insert();
+        insert.into_table(orm_recordings::Entity).columns([R::Id]);
+        for id in chunk {
+            insert.values_panic([Expr::val(id.to_string())]);
+        }
+        db.execute(insert.on_conflict(OnConflict::column(R::Id).do_nothing().to_owned()))
+            .await?;
+    }
     Ok(())
 }
 
@@ -347,14 +349,22 @@ pub(in crate::actions) async fn reconcile(db: &impl ConnectionTrait) -> Result<(
     )
     .await?;
     let mut known = BTreeSet::new();
+    let mut projections = Vec::new();
+    let mut attachments = Vec::new();
     for entry in &evidence {
         let (id, mbid, isrc) = classify(entry, &by_mbid, &by_isrc);
         if known.insert(id) {
-            update_projection(db, id, mbid, isrc).await?;
+            projections.push((id, mbid, isrc));
         }
         if id != entry.current {
-            attach(db, &entry.owner, id).await?;
+            attachments.push((&entry.owner, id));
         }
+    }
+    // Persist every projected identity before reassigning any owner so each link
+    // finds its recording row, as the former per-entry interleaving guaranteed.
+    update_projections(db, &projections).await?;
+    for (owner, id) in attachments {
+        attach(db, owner, id).await?;
     }
     db.execute(Query::delete().from_table(orm_recording_dirty::Entity))
         .await?;
@@ -523,35 +533,41 @@ fn classify<'a>(
     (entry.fallback(), None, None)
 }
 
-async fn update_projection(
+async fn update_projections(
     db: &impl ConnectionTrait,
-    id: Uuid,
-    mbid: Option<&str>,
-    isrc: Option<&str>,
+    projections: &[(Uuid, Option<&str>, Option<&str>)],
 ) -> Result<()> {
     use orm_recordings::Column as R;
     let legacy_isrc = Func::coalesce([
         column(R::LegacyIsrc),
         Expr::col((Alias::new("excluded"), R::LegacyIsrc)),
     ]);
-    db.execute(
-        Query::insert()
-            .into_table(orm_recordings::Entity)
-            .columns([R::Id, R::MusicbrainzId, R::Isrc, R::LegacyIsrc])
-            .values([
+    for chunk in projections.chunks(super::INSERT_CHUNK) {
+        let mut insert = Query::insert();
+        insert.into_table(orm_recordings::Entity).columns([
+            R::Id,
+            R::MusicbrainzId,
+            R::Isrc,
+            R::LegacyIsrc,
+        ]);
+        for (id, mbid, isrc) in chunk {
+            insert.values([
                 Expr::val(id.to_string()),
-                Expr::val(mbid),
-                Expr::val(isrc),
+                Expr::val(*mbid),
+                Expr::val(*isrc),
                 Expr::val(isrc.filter(|_| mbid.is_none())),
-            ])?
-            .on_conflict(
+            ])?;
+        }
+        db.execute(
+            insert.on_conflict(
                 OnConflict::column(R::Id)
                     .update_columns([R::MusicbrainzId, R::Isrc])
-                    .value(R::LegacyIsrc, legacy_isrc)
+                    .value(R::LegacyIsrc, legacy_isrc.clone())
                     .to_owned(),
             ),
-    )
-    .await?;
+        )
+        .await?;
+    }
     Ok(())
 }
 
