@@ -3,6 +3,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
 import '../../../bindings/bindings.dart';
+import '../../../providers/library_manager.dart';
 import '../../../providers/library_registry.dart';
 import '../../../utils/api/library_registry.dart';
 import '../../../utils/api/request_failure.dart';
@@ -21,6 +22,12 @@ typedef PeerLibraryAdder =
     Future<AddRemoteLibraryResponse> Function(
       PeerLibrary library,
       String fingerprint,
+    );
+typedef PeerInitialSyncTracker =
+    Future<void> Function(
+      String recordId,
+      String libraryId,
+      String ownerFingerprint,
     );
 
 class PeerLibraryRow extends StatelessWidget {
@@ -58,6 +65,7 @@ class PeerLibrariesDialog extends StatefulWidget {
   final void Function() close;
   final PeerLibrariesLoader loadLibraries;
   final PeerLibraryAdder addLibrary;
+  final PeerInitialSyncTracker? trackPeerInitialSync;
 
   const PeerLibrariesDialog({
     super.key,
@@ -65,6 +73,7 @@ class PeerLibrariesDialog extends StatefulWidget {
     required this.close,
     this.loadLibraries = listPeerLibraries,
     this.addLibrary = addRemoteLibrary,
+    this.trackPeerInitialSync,
   });
 
   @override
@@ -146,18 +155,31 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
         }
       }
       if (!mounted || record == null) return;
-      setState(() {
-        paths[library.libraryId] = record!.recordId;
-        response = response!.copyWith(
-          libraries: response!.libraries
-              .map(
-                (e) => e.libraryId == library.libraryId
-                    ? e.copyWith(added: true)
-                    : e,
-              )
-              .toList(),
+      // Resolved before the dialog closes: a fresh replica's initial metadata
+      // sync is shown full-screen, as a new local library's first scan is.
+      final libraryManager = widget.trackPeerInitialSync == null
+          ? Provider.of<LibraryManagerProvider>(context, listen: false)
+          : null;
+      try {
+        await openLibraryWithSubsonicRelogin(context, registry, record.recordId);
+      } catch (error) {
+        if (!mounted) return;
+        await showFailedToInitializeLibrary(
+          context,
+          libraryFailureMessage(S.of(context), error),
         );
-      });
+        $$replace('/');
+        return;
+      }
+      if (!mounted) return;
+      widget.close();
+      await (widget.trackPeerInitialSync ??
+          (recordId, libraryId, ownerFingerprint) =>
+              libraryManager!.trackPeerInitialSync(
+                recordId,
+                libraryId: libraryId,
+                ownerFingerprint: ownerFingerprint,
+              ))(record.recordId, library.libraryId, widget.client.fingerprint);
     } on RequestFailure catch (error) {
       if (mounted) await _showError(error);
     } catch (error) {

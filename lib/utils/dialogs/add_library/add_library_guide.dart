@@ -49,6 +49,7 @@ class AddLibraryGuideDependencies {
     this.detectOpenDal,
     this.openRecord,
     this.scanLibrary,
+    this.trackPeerInitialSync,
     this.pickLocalFolder,
     this.testLocalLibrary,
     this.registerLocal,
@@ -73,6 +74,12 @@ class AddLibraryGuideDependencies {
   detectOpenDal;
   final Future<void> Function(String)? openRecord;
   final Future<void> Function(String)? scanLibrary;
+  final Future<void> Function(
+    String recordId,
+    String libraryId,
+    String ownerFingerprint,
+  )?
+  trackPeerInitialSync;
   final Future<String?> Function(BuildContext context)? pickLocalFolder;
   final Future<bool> Function(String)? testLocalLibrary;
   final Future<RegisterLibraryResponse> Function(
@@ -889,12 +896,26 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   Future<void> _sync(PeerLibrary library) async {
     final device = _device!;
     setState(() => _busy.add(library.libraryId));
+    // Resolved before any await: opening the record closes the guide.
+    final libraryManager = widget.dependencies.trackPeerInitialSync == null
+        ? Provider.of<LibraryManagerProvider>(context, listen: false)
+        : null;
     try {
       final result = await (widget.dependencies.addLibrary ?? addRemoteLibrary)(
         library,
         device.fingerprint,
       );
-      await _openRecord(result.recordId);
+      // A brand-new replica starts empty: its initial metadata sync is shown
+      // full-screen, as a new local library's first scan is.
+      if (await _openRecord(result.recordId, deferRootToScan: true)) {
+        await (widget.dependencies.trackPeerInitialSync ??
+            (recordId, libraryId, ownerFingerprint) =>
+                libraryManager!.trackPeerInitialSync(
+                  recordId,
+                  libraryId: libraryId,
+                  ownerFingerprint: ownerFingerprint,
+                ))(result.recordId, library.libraryId, device.fingerprint);
+      }
     } catch (error) {
       if (mounted) {
         await showErrorDialog(

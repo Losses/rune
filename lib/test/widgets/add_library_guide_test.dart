@@ -746,6 +746,8 @@ void main() {
                   );
                 },
                 openRecord: (recordId) async => calls.add('open:$recordId'),
+                trackPeerInitialSync: (recordId, libraryId, owner) async =>
+                    calls.add('track:$recordId:$libraryId:$owner'),
               ),
             ),
             child: const Text('Open guide'),
@@ -772,7 +774,11 @@ void main() {
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
 
-    expect(calls, ['add:shared:peer', 'open:replica-record']);
+    expect(calls, [
+      'add:shared:peer',
+      'open:replica-record',
+      'track:replica-record:shared:peer',
+    ]);
   });
 
   testWidgets('Control Playback registers remote control', (tester) async {

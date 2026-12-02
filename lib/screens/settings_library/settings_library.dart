@@ -32,6 +32,7 @@ import '../../utils/library_ui/library_ui_state.dart';
 import '../../utils/dialogs/information/error.dart';
 
 import 'utils/show_reset_library_dialog.dart';
+import 'widgets/peer_sync_button.dart';
 import 'widgets/share_sync_button.dart';
 
 class SettingsLibraryPage extends StatefulWidget {
@@ -464,6 +465,11 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                         },
                                   child: Text(S.of(context).removeLibrary),
                                 ),
+                                if (record.kind
+                                    case LibraryRecordKindSummaryReplica(
+                                      :final libraryId,
+                                    ))
+                                  PeerSyncButton(libraryId: libraryId),
                                 if (record case LibraryRecordSummary(
                                   shareSync: true,
                                   kind: LibraryRecordKindSummaryOpenDal(

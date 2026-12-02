@@ -78,15 +78,58 @@ void main() {
       expect(addCalls, 0);
     },
   );
+
+  testWidgets(
+    'adding a peer library opens its record and tracks the initial sync',
+    (tester) async {
+      var closed = false;
+      final calls = <String>[];
+      const record = LibraryRecordSummary(
+        recordId: 'replica-record',
+        alias: 'Shared Music',
+        shareSync: false,
+        syncAccess: LibraryAccessSummary.read,
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'shared-library',
+          ownerFingerprint: 'peer-fingerprint',
+        ),
+      );
+      await _pumpDialog(
+        tester,
+        _Harness(
+          library: const PeerLibrary(
+            libraryId: 'shared-library',
+            alias: 'Shared Music',
+            added: false,
+            connection: DeviceConnectionLevel.view,
+            sync: DeviceSyncLevel.pull,
+          ),
+          registry: _Libraries(const [record]),
+          addLibrary: (_, _) async =>
+              const AddRemoteLibraryResponse(recordId: 'replica-record'),
+          close: () => closed = true,
+          trackPeerInitialSync: (recordId, libraryId, owner) async =>
+              calls.add('track:$recordId:$libraryId:$owner'),
+        ),
+      );
+
+      await tester.tap(find.text('Shared Music'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+
+      expect(closed, isTrue);
+      expect(calls, ['track:replica-record:shared-library:peer-fingerprint']);
+    },
+  );
 }
 
 Future<void> _pumpDialog(WidgetTester tester, Widget harness) async {
+  final registry = harness is _Harness ? harness.registry : _Libraries(const []);
   await tester.pumpWidget(
     MultiProvider(
       providers: [
-        ChangeNotifierProvider<LibraryRegistryProvider>.value(
-          value: _Libraries(),
-        ),
+        ChangeNotifierProvider<LibraryRegistryProvider>.value(value: registry),
         ChangeNotifierProvider(
           create: (_) => ScreenSizeProvider.withWriter(null, (_) async {}),
         ),
@@ -102,10 +145,22 @@ Future<void> _pumpDialog(WidgetTester tester, Widget harness) async {
 }
 
 class _Harness extends StatelessWidget {
-  const _Harness({required this.library, required this.addLibrary});
+  _Harness({
+    required this.library,
+    required this.addLibrary,
+    LibraryRegistryProvider? registry,
+    void Function()? close,
+    this.trackPeerInitialSync,
+  }) : registry = registry ?? _Libraries(),
+       close = close ?? _noop;
 
   final PeerLibrary library;
   final PeerLibraryAdder addLibrary;
+  final LibraryRegistryProvider registry;
+  final void Function() close;
+  final PeerInitialSyncTracker? trackPeerInitialSync;
+
+  static void _noop() {}
 
   @override
   Widget build(BuildContext context) => PeerLibrariesDialog(
@@ -115,16 +170,31 @@ class _Harness extends StatelessWidget {
       deviceModel: 'Desktop',
       status: ClientStatus.approved,
     ),
-    close: () {},
+    close: close,
     loadLibraries: (_) async =>
         ListPeerLibrariesResponse(libraries: [library], canControl: false),
     addLibrary: addLibrary,
+    trackPeerInitialSync: trackPeerInitialSync,
   );
 }
 
 class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
+  _Libraries([this._records = const []]);
+
+  final List<LibraryRecordSummary> _records;
+
   @override
-  List<LibraryRecordSummary> get records => const [];
+  List<LibraryRecordSummary> get records => _records;
+
+  @override
+  Future<void> refresh() async {}
+
+  @override
+  Future<OpenLibraryResponse> open(String recordId) async => OpenLibraryResponse(
+    callId: Uint64.fromBigInt(BigInt.one),
+    recordId: recordId,
+    generation: Uint64.fromBigInt(BigInt.one),
+  );
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

@@ -47,8 +47,29 @@ class _ScanningPageState extends State<ScanningPage>
 
     final recordId = libraryPath.openRecord?.recordId;
     final progress = libraryManager.getScanTaskProgress(recordId);
+    final peerSync = libraryManager.getPeerInitialSync(recordId);
 
     final count = progress?.progress ?? 0;
+
+    // A freshly added replica shows its initial metadata sync here. It can be
+    // left at any time: the sync keeps running in the background.
+    void openAnyway() {
+      libraryManager.cancelPeerInitialSync(recordId ?? '');
+      if ($hasLibraryNavigator) {
+        $replace('/library');
+      } else {
+        $$replace('/library');
+      }
+    }
+
+    void leave() {
+      libraryManager.cancelPeerInitialSync(recordId ?? '');
+      if ($hasLibraryNavigator) {
+        $replace('/library');
+      } else {
+        $$replace('/');
+      }
+    }
 
     return AnimatedMeshGradient(
       colors: [
@@ -69,7 +90,66 @@ class _ScanningPageState extends State<ScanningPage>
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                if (progress?.status == TaskStatus.failed ||
+                if (peerSync != null &&
+                    (peerSync.retrying ||
+                        peerSync.status == TaskStatus.failed ||
+                        peerSync.status == TaskStatus.cancelled)) ...[
+                  // The hub retries the pass by itself; the page only offers
+                  // to leave it.
+                  Text(
+                    S.of(context).peerMetadataSyncRetrying,
+                    style: const TextStyle(color: Colors.white, height: 1.4),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      FilledButton(
+                        onPressed: openAnyway,
+                        child: Text(S.of(context).openSharedLibrary),
+                      ),
+                      const SizedBox(width: 12),
+                      Button(
+                        onPressed: leave,
+                        child: Text(S.of(context).cancel),
+                      ),
+                    ],
+                  ),
+                ] else if (peerSync != null) ...[
+                  Text(
+                    S.of(context).thisMightTakeAFewMinutes,
+                    style: typography.title?.apply(
+                      fontWeightDelta: -20,
+                      color: Colors.white,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: ProgressRing(),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        S.of(context).syncing,
+                        style: typography.bodyLarge?.apply(
+                          color: Colors.white,
+                          fontWeightDelta: -50,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Button(
+                    onPressed: openAnyway,
+                    child: Text(S.of(context).openSharedLibrary),
+                  ),
+                ] else if (progress?.status == TaskStatus.failed ||
                     progress?.status == TaskStatus.cancelled) ...[
                   Text(
                     progress?.failure != null

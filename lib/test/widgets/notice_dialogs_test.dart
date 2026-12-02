@@ -29,7 +29,7 @@ final _s = AppLocalizationsEn();
 
 void main() {
   testWidgets(
-    'only the current replica shows one retry notice until recovery',
+    'a peer metadata sync retry shows no modal dialog, only the inline state',
     (tester) async {
       await _pumpApp(
         tester,
@@ -58,24 +58,23 @@ void main() {
         await _frames(tester);
       }
 
-      final warning = find.text(_s.peerMetadataSyncRetrying);
       await report('other owner', true);
-      expect(warning, findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
       await report('owner', true);
-      expect(warning, findsOneWidget);
+      expect(find.byType(ContentDialog), findsNothing);
+      expect(find.text(_s.peerMetadataSyncRetrying), findsNothing);
       await report('owner', true);
-      expect(warning, findsOneWidget);
+      expect(find.byType(ContentDialog), findsNothing);
       await report('owner', false);
-      expect(warning, findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
       await report('owner', true);
-      expect(warning, findsOneWidget);
-      await _close(tester);
-      await report('owner', true);
-      expect(warning, findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
     },
   );
 
-  testWidgets('a queued retry notice follows the open replica', (tester) async {
+  testWidgets('peer metadata sync retries on any open replica show no dialog', (
+    tester,
+  ) async {
     LibraryRecordSummary replica(String id) => LibraryRecordSummary(
       recordId: id,
       alias: id,
@@ -100,16 +99,6 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    _receive(
-      'RequestFailedResponse',
-      const RequestFailedResponse(
-        request: 'SetVisualizerLogRequest',
-        kind: RequestErrorKind.unavailable,
-        detail: 'not running',
-      ).bincodeSerialize(),
-    );
-    await _showNotice(tester);
-    expect(find.text(_s.requestUnavailable), findsOneWidget);
 
     for (final id in ['first replica', 'second replica']) {
       _receive(
@@ -125,10 +114,19 @@ void main() {
     open = 'second replica';
     final context = tester.element(find.byType(RuneLifecycle));
     await context.read<LibraryRegistryProvider>().refresh();
-    await tester.tap(find.text(_s.close));
     await _frames(tester);
-    expect(find.text(_s.peerMetadataSyncRetrying), findsOneWidget);
-    await _close(tester);
+    expect(find.byType(ContentDialog), findsNothing);
+    expect(find.text(_s.peerMetadataSyncRetrying), findsNothing);
+    _receive(
+      'PeerMetadataSyncStatusUpdated',
+      PeerMetadataSyncStatusUpdated(
+        libraryId: 'second replica',
+        ownerFingerprint: 'owner',
+        retrying: false,
+      ).bincodeSerialize(),
+    );
+    await _frames(tester);
+    expect(find.byType(ContentDialog), findsNothing);
   });
 
   for (final (kind, message) in [

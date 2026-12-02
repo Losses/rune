@@ -1,13 +1,17 @@
 import 'dart:async';
 
+import 'package:animated_flip_counter/animated_flip_counter.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/l10n/app_localizations.dart';
+import 'package:rune/l10n/app_localizations_en.dart';
 import 'package:rune/providers/library_open_state.dart';
 import 'package:rune/screens/welcome/scanning.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/library_manager.dart';
+
+final _s = AppLocalizationsEn();
 
 class FakeLibraryPath extends ChangeNotifier
     implements LibraryOpenStateProvider {
@@ -243,6 +247,79 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 100));
   });
+
+  testWidgets(
+    'a replica initial sync shows a syncing state with an open-anyway escape',
+    (tester) async {
+      final statuses =
+          StreamController<PeerMetadataSyncStatusUpdated>.broadcast(sync: true);
+      final routes = <String>[];
+      final manager = LibraryManagerProvider(
+        sendScanRequest: (_) {},
+        navigate: routes.add,
+        peerMetadataStatuses: statuses.stream,
+      );
+      addTearDown(statuses.close);
+      addTearDown(manager.dispose);
+      final syncFuture = manager.trackPeerInitialSync(
+        'test-record',
+        libraryId: 'peer-lib',
+        ownerFingerprint: 'owner',
+      );
+      expect(routes, ['/scanning']);
+
+      Future<void> pumpPage() => tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<LibraryOpenStateProvider>(
+              create: (_) => FakeLibraryPath(),
+            ),
+            ChangeNotifierProvider<LibraryManagerProvider>.value(value: manager),
+          ],
+          child: FluentApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: const ScanningPage(),
+          ),
+        ),
+      );
+      await pumpPage();
+      await tester.pump();
+      // The syncing state, not the scan counter, with a way out.
+      expect(find.text(_s.syncing), findsOneWidget);
+      expect(find.byType(AnimatedFlipCounter), findsNothing);
+      expect(find.widgetWithText(Button, _s.openSharedLibrary), findsOneWidget);
+
+      // A retrying pass says so and still offers the escape.
+      statuses.add(
+        PeerMetadataSyncStatusUpdated(
+          libraryId: 'peer-lib',
+          ownerFingerprint: 'owner',
+          retrying: true,
+        ),
+      );
+      await tester.pump();
+      expect(find.text(_s.peerMetadataSyncRetrying), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, _s.openSharedLibrary), findsOneWidget);
+      expect(find.widgetWithText(Button, _s.cancel), findsOneWidget);
+      expect(routes, ['/scanning']);
+
+      // A completed pass leaves for the library.
+      statuses.add(
+        PeerMetadataSyncStatusUpdated(
+          libraryId: 'peer-lib',
+          ownerFingerprint: 'owner',
+          retrying: false,
+        ),
+      );
+      await tester.pump();
+      expect(await syncFuture, TaskStatus.finished);
+      expect(routes, ['/scanning', '/library']);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 100));
+    },
+  );
 
   testWidgets('scanning screen shows the reported cover-art phase', (
     tester,
