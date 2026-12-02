@@ -278,6 +278,119 @@ pub(super) async fn store(
     Ok(())
 }
 
+struct DetailRow {
+    file_id: i32,
+    scope: i32,
+    artwork: Option<String>,
+    links: Option<String>,
+    provenance: Option<String>,
+}
+
+pub(super) async fn store_fresh_batch(
+    db: &DatabaseTransaction,
+    items: &[(i32, &LocalMetadata)],
+) -> Result<()> {
+    let mut value_rows: Vec<(i32, Vec<Value>)> = Vec::new();
+    let mut detail_rows: Vec<DetailRow> = Vec::new();
+    for &(file_id, metadata) in items {
+        let mut rows = Vec::new();
+        for (scope, base) in [
+            (ALBUM, &metadata.album.base),
+            (DISC, &metadata.disc.base),
+            (AUDIO, &metadata.audio.base),
+        ] {
+            Values {
+                scope,
+                rows: &mut rows,
+            }
+            .shared(base);
+            if base.artwork.is_some() || base.links.is_some() || base.provenance.is_some() {
+                detail_rows.push(DetailRow {
+                    file_id,
+                    scope,
+                    artwork: encode(&base.artwork)?,
+                    links: encode(&base.links)?,
+                    provenance: encode(&base.provenance)?,
+                });
+            }
+        }
+        {
+            let mut values = Values {
+                scope: ALBUM,
+                rows: &mut rows,
+            };
+            values.list("labels", metadata.album.labels.as_deref());
+            for (&kind, &enabled) in &metadata.album.release_secondary_types {
+                values.add(
+                    "release_secondary_types",
+                    kind.as_str(),
+                    [if enabled { "1" } else { "0" }],
+                );
+            }
+            values.add(
+                "extra_resources",
+                "scans",
+                metadata
+                    .album
+                    .extra_resources
+                    .iter()
+                    .flatten()
+                    .map(|resource| resource.path.as_str()),
+            );
+        }
+        for (algorithm, value) in metadata.audio.fingerprints.iter().flatten() {
+            Values {
+                scope: AUDIO,
+                rows: &mut rows,
+            }
+            .add("fingerprints", algorithm, [value.as_str()]);
+        }
+        for row in rows {
+            value_rows.push((file_id, row));
+        }
+    }
+    for chunk in value_rows.chunks(128) {
+        use orm_values::Column as C;
+        let mut insert = Query::insert();
+        insert.into_table(orm_values::Entity).columns([
+            C::FileId,
+            C::Scope,
+            C::Field,
+            C::Qualifier,
+            C::Position,
+            C::Value,
+        ]);
+        for (file_id, row) in chunk {
+            insert.values(
+                std::iter::once(Expr::val(*file_id)).chain(row.iter().cloned().map(Expr::val)),
+            )?;
+        }
+        db.execute(&insert).await?;
+    }
+    for chunk in detail_rows.chunks(64) {
+        use orm_details::Column as DetailColumn;
+        let mut insert = Query::insert();
+        insert.into_table(orm_details::Entity).columns([
+            DetailColumn::FileId,
+            DetailColumn::Scope,
+            DetailColumn::Artwork,
+            DetailColumn::Links,
+            DetailColumn::Provenance,
+        ]);
+        for row in chunk {
+            insert.values([
+                Expr::val(row.file_id),
+                Expr::val(row.scope),
+                Expr::val(row.artwork.clone()),
+                Expr::val(row.links.clone()),
+                Expr::val(row.provenance.clone()),
+            ])?;
+        }
+        db.execute(&insert).await?;
+    }
+    Ok(())
+}
+
 fn encode<T: Serialize>(value: &Option<T>) -> Result<Option<String>> {
     Ok(value.as_ref().map(serde_json::to_string).transpose()?)
 }

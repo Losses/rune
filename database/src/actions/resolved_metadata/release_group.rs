@@ -730,3 +730,39 @@ pub(super) async fn store(
     db.execute(&insert).await?;
     Ok(())
 }
+
+pub(super) async fn store_fresh_batch(
+    db: &DatabaseTransaction,
+    items: &[(i32, Uuid, ReleaseKeys)],
+) -> Result<()> {
+    use orm_track_release_keys::Column as K;
+    let mut flat: Vec<(i32, String, &str, &str)> = Vec::new();
+    for (file_id, album, keys) in items {
+        if keys.0.is_empty() {
+            continue;
+        }
+        let album_str = album.to_string();
+        for (field, value) in &keys.0 {
+            flat.push((*file_id, album_str.clone(), field.as_str(), value.as_str()));
+        }
+    }
+    for chunk in flat.chunks(128) {
+        let mut insert = Query::insert();
+        insert.into_table(orm_track_release_keys::Entity).columns([
+            K::FileId,
+            K::AlbumId,
+            K::Field,
+            K::Value,
+        ]);
+        for (file_id, album, field, value) in chunk {
+            insert.values([
+                Expr::val(*file_id),
+                Expr::val(album.as_str()),
+                Expr::val(*field),
+                Expr::val(*value),
+            ])?;
+        }
+        db.execute(&insert).await?;
+    }
+    Ok(())
+}

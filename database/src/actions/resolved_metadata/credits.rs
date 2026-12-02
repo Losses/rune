@@ -78,6 +78,42 @@ pub(super) async fn store(
     insert(db, &rows).await
 }
 
+pub(super) async fn store_fresh_batch(
+    db: &DatabaseTransaction,
+    items: &[(i32, &LocalMetadata)],
+) -> Result<()> {
+    let mut rows = Vec::new();
+    for &(file_id, metadata) in items {
+        let album_artist =
+            super::artist_identity::primary(db, &metadata.album.base, "musicbrainz:album-artist")
+                .await?;
+        let audio_artist =
+            super::artist_identity::primary(db, &metadata.audio.base, "musicbrainz:artist").await?;
+        for (scope, base, identified) in [
+            (CreditScope::Album, &metadata.album.base, album_artist),
+            (CreditScope::Disc, &metadata.disc.base, None),
+            (CreditScope::Audio, &metadata.audio.base, audio_artist),
+        ] {
+            for (position, credit) in base.credits.iter().flatten().enumerate() {
+                let artist = credit.artist_id.map(|id| id.to_string()).or_else(|| {
+                    identified
+                        .clone()
+                        .filter(|_| credit.role == "Primary Artist")
+                });
+                rows.push(bind(
+                    file_id,
+                    scope,
+                    position.try_into()?,
+                    credit,
+                    artist,
+                    "",
+                )?);
+            }
+        }
+    }
+    insert(db, &rows).await
+}
+
 async fn insert(db: &DatabaseTransaction, rows: &[[Value; 14]]) -> Result<()> {
     use orm_credits::Column as C;
     for rows in rows.chunks(64) {
