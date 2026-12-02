@@ -54,7 +54,7 @@ use tokio::task;
 
 /// Number of file descriptions committed per write transaction during a scan.
 /// Exposed so regression tests can stage a full committed batch before a failure.
-pub const WRITE_BATCH_SIZE: usize = 64;
+pub const WRITE_BATCH_SIZE: usize = 256;
 
 fn scan_worker_concurrency(fsio: &FsIo) -> usize {
     if cfg!(target_os = "android") || fsio.storage() != StorageLocation::Local {
@@ -356,6 +356,7 @@ async fn sync_file_descriptions_inner(
         let prepared_items = stream::iter(to_prepare)
             .map(|(idx, mut prepared, existing, resolved)| {
                 let fs = fsio.clone();
+                let fs_disc = fsio.clone();
                 let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
                 async move {
                     let result = task::spawn_blocking(move || -> Result<_> {
@@ -395,6 +396,15 @@ async fn sync_file_descriptions_inner(
                     })
                     .await
                     .context("Metadata worker failed");
+                    let result = match result {
+                        Ok(Ok((prepared, mut metadata, digest, size))) => {
+                            if let Some((_, resolved)) = &mut metadata {
+                                resolved.discover_resources(&fs_disc).await;
+                            }
+                            Ok(Ok((prepared, metadata, digest, size)))
+                        }
+                        other => other,
+                    };
                     (idx, existing, result)
                 }
             })
@@ -425,24 +435,23 @@ async fn sync_file_descriptions_inner(
             }
             unpacked.push((idx, existing, prepared, metadata, digest, size));
         }
-        let moved_hashes: HashSet<String> = if new_digests.is_empty() {
-            HashSet::new()
-        } else {
+        let mut moved_hashes: HashSet<String> = HashSet::new();
+        if !new_digests.is_empty() {
             let digest_vec: Vec<String> = new_digests.into_iter().collect();
-            media_files::Entity::find()
-                .select_only()
-                .column(media_files::Column::ContentHash)
-                .filter(media_files::Column::ContentHash.is_in(digest_vec))
-                .into_tuple::<Option<String>>()
-                .all(main_db)
-                .await?
-                .into_iter()
-                .flatten()
-                .collect()
-        };
+            for chunk in digest_vec.chunks(64) {
+                let rows = media_files::Entity::find()
+                    .select_only()
+                    .column(media_files::Column::ContentHash)
+                    .filter(media_files::Column::ContentHash.is_in(chunk.iter().cloned()))
+                    .into_tuple::<Option<String>>()
+                    .all(main_db)
+                    .await?;
+                moved_hashes.extend(rows.into_iter().flatten());
+            }
+        }
 
         let mut ready_indices = Vec::new();
-        for (idx, mut existing, prepared, mut metadata, digest, size) in unpacked {
+        for (idx, mut existing, prepared, metadata, digest, size) in unpacked {
             let description = batch[idx]
                 .as_mut()
                 .expect("prepared index points to Some description");
@@ -460,9 +469,6 @@ async fn sync_file_descriptions_inner(
                 outcome.failed += 1;
                 rejected.insert((description.directory.clone(), description.file_name.clone()));
                 continue;
-            }
-            if let Some((_, resolved)) = &mut metadata {
-                resolved.discover_resources(fsio).await;
             }
             let mut moved_from = None;
             let release_track = metadata.as_ref().and_then(|(_, resolved)| {
