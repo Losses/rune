@@ -95,8 +95,21 @@ pub async fn ensure_magic_cover_art_id(main_db: &DatabaseConnection) -> Result<i
 pub static COVER_TEMP_DIR: Lazy<PathBuf> =
     Lazy::new(|| env::temp_dir().join("rune").join("cover_arts"));
 
-fn bake_cover_art_by_cover_arts(
+/// Minimum interval between `scan_cover_arts` progress callbacks.
+const SCAN_PROGRESS_THROTTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn bake_cover_art_by_cover_arts(
     _fsio: &FsIo,
+    cover_arts: Vec<media_cover_art::Model>,
+) -> Result<HashMap<i32, String>> {
+    // BLAKE3 hashing and disk I/O are blocking; keep them off the Tokio worker.
+    task::spawn_blocking(move || bake_cover_arts_to_temp_dir(cover_arts)).await?
+}
+
+/// Synchronously bake verified cover art bodies into the temp dir.
+/// The file name is the BLAKE3 digest of the bytes, so an existing file whose
+/// size matches the body is already baked and never needs to be re-read.
+fn bake_cover_arts_to_temp_dir(
     cover_arts: Vec<media_cover_art::Model>,
 ) -> Result<HashMap<i32, String>> {
     let mut cover_art_id_to_path: HashMap<i32, String> = HashMap::new();
@@ -115,16 +128,49 @@ fn bake_cover_art_by_cover_arts(
         {
             continue;
         }
-        let path: PathBuf = COVER_TEMP_DIR.clone().join(digest);
+        let path: PathBuf = COVER_TEMP_DIR.clone().join(&digest);
+        let expected_len = cover_art.binary.len() as u64;
 
-        if fs::read(&path).ok().as_deref() != Some(cover_art.binary.as_slice()) {
-            fs::write(&path, &cover_art.binary)?;
+        let already_baked = fs::metadata(&path)
+            .ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() == expected_len);
+        if !already_baked {
+            write_file_atomically(&path, &cover_art.binary)?;
         }
 
         cover_art_id_to_path.insert(id, path.to_str().unwrap_or_default().to_string());
     }
 
     Ok(cover_art_id_to_path)
+}
+
+/// Write `bytes` via a unique temp file in the same directory and rename it
+/// into place, so concurrent readers never observe a half-written cover file.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp_path = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cover"),
+        Uuid::new_v4()
+    ));
+    fs::write(&temp_path, bytes)?;
+    match fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            // Some platforms refuse to replace an existing destination; a
+            // concurrent bake may already have landed the same
+            // content-addressed file, which is fine.
+            if fs::metadata(path).ok().is_some_and(|meta| {
+                meta.is_file() && meta.len() > 0 && meta.len() == bytes.len() as u64
+            }) {
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        }
+    }
 }
 
 pub async fn bake_cover_art_by_cover_art_ids(
@@ -137,7 +183,7 @@ pub async fn bake_cover_art_by_cover_art_ids(
         .all(main_db)
         .await?;
 
-    bake_cover_art_by_cover_arts(fsio, cover_arts)
+    bake_cover_art_by_cover_arts(fsio, cover_arts).await
 }
 
 pub async fn bake_cover_art_by_media_files(
@@ -160,7 +206,7 @@ pub async fn bake_cover_art_by_media_files(
             .iter()
             .map(|row| (row.id, row.source_uuid.clone()))
             .collect();
-        let baked = bake_cover_art_by_cover_arts(fsio, artwork)?;
+        let baked = bake_cover_art_by_cover_arts(fsio, artwork).await?;
         for (id, uuid) in identity {
             if let Some(path) = baked.get(&id) {
                 paths.insert(uuid, path.clone());
@@ -235,6 +281,7 @@ where
     use futures::{StreamExt, stream};
     let mut cursor = 0;
     let mut processed = 0;
+    let mut last_progress_at: Option<std::time::Instant> = None;
     progress(0, total);
     loop {
         let rows = media_files::Entity::find()
@@ -294,7 +341,17 @@ where
                 None => {}
             }
             processed += 1;
-            progress(processed, total);
+            // Throttle progress to at most one callback per interval, but always
+            // report the first and the final item.
+            let now = std::time::Instant::now();
+            if processed == 1
+                || processed == total
+                || last_progress_at
+                    .is_none_or(|last| now.duration_since(last) >= SCAN_PROGRESS_THROTTLE)
+            {
+                progress(processed, total);
+                last_progress_at = Some(now);
+            }
         }
         // Cancellation stops further inspection, not the work already confirmed.
         for (id, error) in assign_inspected_batch(db, store, inspected).await? {

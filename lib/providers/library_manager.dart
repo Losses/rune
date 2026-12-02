@@ -246,7 +246,9 @@ class LibraryManagerProvider with ChangeNotifier {
           TaskStatus.working,
           getScanTaskProgress(recordId)?.initialize ?? false,
         );
-        CollectionCache().clearAll();
+        // The cache is not cleared per progress tick; `LibraryTaskStateScanEnded`
+        // clears it when the scan finishes, is cancelled, or fails, and
+        // `LibraryContentChanged` clears it whenever content actually changes.
       case LibraryTaskStateScanEnded(
         :final recordId,
         :final runId,
@@ -570,6 +572,12 @@ class LibraryManagerProvider with ChangeNotifier {
   ScanTaskProgress? getScanTaskProgress(String? recordId) {
     return _scanTasks[recordId];
   }
+
+  /// Whether any library scan is running right now, from the last task state
+  /// seen (or the scan request itself): true from a scan's start until it
+  /// finished, was cancelled, or failed.
+  bool get isScanning =>
+      _scanTasks.values.any((task) => task.status == TaskStatus.working);
 
   AnalyzeTaskProgress? getAnalyzeTaskProgress(String recordId) {
     return _analyzeTasks[recordId];
