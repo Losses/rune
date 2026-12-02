@@ -1,10 +1,10 @@
 import 'dart:io';
 import 'dart:async';
 
-import 'package:get_storage/get_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../utils/storage_key_manager.dart';
+import 'atomic_json_storage.dart';
 import 'rune_log.dart';
 
 const storageName = 'rune';
@@ -30,7 +30,7 @@ class SettingsManager {
   static final SettingsManager _instance = SettingsManager._internal();
   factory SettingsManager() => _instance;
 
-  late GetStorage _storage;
+  late AtomicJsonStorage _storage;
   bool _initialized = false;
   Future<void>? _initFuture;
 
@@ -46,9 +46,9 @@ class SettingsManager {
     final path = await getSettingsPath();
     info$("Initializing config file at: $path");
 
-    _storage = GetStorage(storageName, path);
+    _storage = AtomicJsonStorage(storageName, path);
 
-    await _storage.initStorage;
+    await _storage.init();
 
     _initialized = true;
   }

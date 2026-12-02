@@ -1,8 +1,8 @@
 import 'dart:io';
 
-import 'package:get_storage/get_storage.dart';
 import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
 
+import '../atomic_json_storage.dart';
 import '../settings_manager.dart';
 
 import '../../utils/rune_log.dart';
@@ -13,7 +13,7 @@ class MacSecureManager {
   static final MacSecureManager _instance = MacSecureManager._internal();
   factory MacSecureManager() => _instance;
 
-  late GetStorage _storage;
+  late AtomicJsonStorage _storage;
   bool _initialized = false;
   Future<void>? completed;
 
@@ -28,9 +28,9 @@ class MacSecureManager {
     final path = await getSettingsPath();
     info$("Initializing secure bookmarks at: $path");
 
-    _storage = GetStorage(storageKey, path);
+    _storage = AtomicJsonStorage(storageKey, path);
 
-    await _storage.initStorage;
+    await _storage.init();
 
     await loadBookmark();
 
@@ -55,7 +55,7 @@ class MacSecureManager {
 
     final secureBookmarks = SecureBookmarks();
 
-    final dirs = _storage.getKeys<Iterable<dynamic>>().toList();
+    final dirs = _storage.getKeys().toList();
 
     for (final dir in dirs) {
       // A folder that was deleted, or sits on a drive that is not plugged in,
