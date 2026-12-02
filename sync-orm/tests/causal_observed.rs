@@ -219,6 +219,8 @@ async fn observed_terminal_interval_and_same_state_union() -> Result<()> {
     Ok(())
 }
 
+type CandidateRow = (Vec<u8>, i64, i64, Option<i64>, Option<i64>);
+
 /// The stored state a failed authoring command must leave untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredState {
@@ -226,7 +228,7 @@ struct StoredState {
     state_seq: i64,
     revision_counter: i64,
     journal_rows: i64,
-    candidates: Vec<(Vec<u8>, i64, i64, Option<i64>, Option<i64>)>,
+    candidates: Vec<CandidateRow>,
 }
 
 async fn stored_state(

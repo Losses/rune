@@ -501,6 +501,64 @@ async fn refused_requests_with_working_tokens_are_not_an_expired_sign_in() {
     assert_eq!(fixtures.seen_for("GET", "/v1/me/storefront").len(), 2);
 }
 
+#[test]
+fn auth_probe_diagnostics_report_status_and_probe_outcome_without_misleading_copy() {
+    let (outcome, warning) = classify_auth_probe(401, None);
+    assert_eq!(outcome, AppleError::Refused);
+    assert!(warning.contains("HTTP 401"), "{warning}");
+    assert!(warning.contains("/v1/me/storefront"), "{warning}");
+    assert!(warning.contains("succeeded"), "{warning}");
+    assert!(warning.contains("Refused"), "{warning}");
+
+    let (outcome, warning) = classify_auth_probe(403, Some(&AppleApiError::Forbidden));
+    assert_eq!(outcome, AppleError::SignedOut);
+    assert!(warning.contains("HTTP 403"), "{warning}");
+    assert!(warning.contains("/v1/me/storefront"), "{warning}");
+    assert!(warning.contains("SignedOut"), "{warning}");
+
+    let (outcome, warning) = classify_auth_probe(401, Some(&AppleApiError::Unauthorized));
+    assert_eq!(outcome, AppleError::SignedOut);
+    assert!(warning.contains("HTTP 401"), "{warning}");
+    assert!(warning.contains("SignedOut"), "{warning}");
+
+    let (outcome, warning) = classify_auth_probe(
+        401,
+        Some(&AppleApiError::Server {
+            status: 503,
+            errors: vec![
+                apple_music::ApiError {
+                    id: None,
+                    status: Some("503".into()),
+                    code: Some("40100".into()),
+                    title: Some("SECRET_TITLE_DO_NOT_LOG".into()),
+                    detail: Some("SECRET_DETAIL_TOKEN_VALUE".into()),
+                },
+                apple_music::ApiError {
+                    id: None,
+                    status: None,
+                    code: Some("eyJhbGciOiJFUzI1NiJ9.secret-jwt.sig".into()),
+                    title: None,
+                    detail: None,
+                },
+            ],
+        }),
+    );
+    assert_eq!(outcome, AppleError::Refused);
+    assert!(warning.contains("HTTP 401"), "{warning}");
+    assert!(warning.contains("status 503"), "{warning}");
+    assert!(warning.contains("40100"), "{warning}");
+    assert!(warning.contains("Refused"), "{warning}");
+    assert!(!warning.contains("SECRET_TITLE"), "{warning}");
+    assert!(!warning.contains("SECRET_DETAIL"), "{warning}");
+    assert!(!warning.contains("eyJhbGciOiJFUzI1NiJ9"), "{warning}");
+
+    assert_eq!(
+        REFUSED_REQUEST_REASON,
+        "Apple refused this request (storefront probe did not reject the tokens)"
+    );
+    assert!(!REFUSED_REQUEST_REASON.contains("refused the tokens"));
+}
+
 #[tokio::test]
 async fn new_tokens_keep_the_lists_and_read_them_again_under_the_new_sign_in() {
     let fixtures = FixtureServer::start().await;

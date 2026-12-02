@@ -8,6 +8,7 @@ use midas2::{
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::f64::consts::PI;
 
 fn make_sample_mar_df(n: usize, seed: u64) -> DataFrame {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -19,7 +20,7 @@ fn make_sample_mar_df(n: usize, seed: u64) -> DataFrame {
     let randn = |rng: &mut StdRng| -> f64 {
         let u1: f64 = rng.random::<f64>().max(1e-12);
         let u2: f64 = rng.random::<f64>();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
     };
 
     for _ in 0..n {
@@ -419,7 +420,7 @@ fn finite_difference_gradient_check() {
         .unwrap();
     let ae_eps = 1e-3f32;
     for layer_idx in 0..ae.layers.len() {
-        for wi in 0..ae.layers[layer_idx].weight.len() {
+        for (wi, &ag) in ae_gw[layer_idx].iter().enumerate() {
             let mut ae_p = ae.clone();
             ae_p.layers[layer_idx].weight[wi] += ae_eps;
             let mut ae_m = ae.clone();
@@ -431,13 +432,12 @@ fn finite_difference_gradient_check() {
                 .loss_and_param_gradients(&x, &x, &mask, rows, &loss_fn, &mut rng)
                 .unwrap();
             let ng = (lp - lm) / (2.0 * ae_eps);
-            let ag = ae_gw[layer_idx][wi];
             assert!(
                 (ng - ag).abs() < 1e-3,
                 "AE layer {layer_idx} weight {wi} grad mismatch: num={ng}, ana={ag}"
             );
         }
-        for bi in 0..ae.layers[layer_idx].bias.len() {
+        for (bi, &ag) in ae_gb[layer_idx].iter().enumerate() {
             let mut ae_p = ae.clone();
             ae_p.layers[layer_idx].bias[bi] += ae_eps;
             let mut ae_m = ae.clone();
@@ -449,7 +449,6 @@ fn finite_difference_gradient_check() {
                 .loss_and_param_gradients(&x, &x, &mask, rows, &loss_fn, &mut rng)
                 .unwrap();
             let ng = (lp - lm) / (2.0 * ae_eps);
-            let ag = ae_gb[layer_idx][bi];
             assert!(
                 (ng - ag).abs() < 1e-3,
                 "AE layer {layer_idx} bias {bi} grad mismatch: num={ng}, ana={ag}"
@@ -481,7 +480,7 @@ fn finite_difference_gradient_check() {
     let (gi, gw, gb) = lin.backward(&lx, &go, 2);
     assert_eq!(l_out.len(), 4);
     assert_eq!(gb.len(), 2);
-    for wi in 0..lin.weight.len() {
+    for (wi, &g) in gw.iter().enumerate() {
         let mut lp = lin.clone();
         lp.weight[wi] += eps;
         let mut lm = lin.clone();
@@ -490,9 +489,8 @@ fn finite_difference_gradient_check() {
         let fm: f32 = lm.forward(&lx, 2).iter().zip(&go).map(|(a, b)| a * b).sum();
         let ng = (fp - fm) / (2.0 * eps);
         assert!(
-            (ng - gw[wi]).abs() < 1e-3,
-            "Linear weight grad mismatch at {wi}: num={ng}, ana={}",
-            gw[wi]
+            (ng - g).abs() < 1e-3,
+            "Linear weight grad mismatch at {wi}: num={ng}, ana={g}"
         );
     }
     for xi in 0..lx.len() {
@@ -578,7 +576,7 @@ fn mask_indicators_and_block_corrupt_eliminate_block_shrinkage() {
     let n = 400usize;
     let mut x1 = Vec::with_capacity(n);
     let mut x2 = Vec::with_capacity(n);
-    let mut y_cols = vec![Vec::with_capacity(n); 5];
+    let mut y_cols = (0..5).map(|_| Vec::with_capacity(n)).collect::<Vec<_>>();
 
     for i in 0..n {
         let v1 = (rng.random::<f64>() - 0.5) * 4.0;
