@@ -677,7 +677,7 @@ async fn assign_track(db: &DatabaseTransaction, album: Uuid, track: Candidate) -
     let disc = super::ensure_disc(db, album, track.disc).await?;
     super::tracks::prepare_move(db, track.file_id, &disc).await?;
     // Move evidence before the old disc's removal can cascade into its release.
-    store(db, track.file_id, album, track.keys).await?;
+    store(db, track.file_id, album, track.keys, false).await?;
     db.execute(
         Query::update()
             .table(orm_audio::Entity)
@@ -693,13 +693,18 @@ pub(super) async fn store(
     file_id: i32,
     album: Uuid,
     keys: ReleaseKeys,
+    is_new_file: bool,
 ) -> Result<()> {
-    db.execute(
-        Query::delete()
-            .from_table(orm_track_release_keys::Entity)
-            .and_where(Expr::col(orm_track_release_keys::Column::FileId).eq(Expr::val(file_id))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_track_release_keys::Entity)
+                .and_where(
+                    Expr::col(orm_track_release_keys::Column::FileId).eq(Expr::val(file_id)),
+                ),
+        )
+        .await?;
+    }
     if keys.0.is_empty() {
         return Ok(());
     }

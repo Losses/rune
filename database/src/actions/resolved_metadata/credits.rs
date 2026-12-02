@@ -34,6 +34,7 @@ pub(super) async fn store(
     db: &DatabaseTransaction,
     file_id: i32,
     metadata: &LocalMetadata,
+    is_new_file: bool,
 ) -> Result<()> {
     let album_artist =
         super::artist_identity::primary(db, &metadata.album.base, "musicbrainz:album-artist")
@@ -64,14 +65,16 @@ pub(super) async fn store(
     }
 
     // The caller's scan transaction replaces the evidence and its links together.
-    db.execute(
-        Query::delete()
-            .from_table(orm_credits::Entity)
-            .and_where(Expr::col(orm_credits::Column::FileId).eq(Expr::val(file_id)))
-            .and_where(Expr::col(orm_credits::Column::SourceKind).eq(Expr::val("audio_tag")))
-            .and_where(Expr::col(orm_credits::Column::SourceProvider).eq(Expr::val(""))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_credits::Entity)
+                .and_where(Expr::col(orm_credits::Column::FileId).eq(Expr::val(file_id)))
+                .and_where(Expr::col(orm_credits::Column::SourceKind).eq(Expr::val("audio_tag")))
+                .and_where(Expr::col(orm_credits::Column::SourceProvider).eq(Expr::val(""))),
+        )
+        .await?;
+    }
     insert(db, &rows).await
 }
 

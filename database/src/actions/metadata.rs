@@ -509,6 +509,7 @@ async fn sync_file_descriptions_inner(
             };
         let mut authored_parents = collections::BTreeSet::new();
         let mut parent_cache = resolved_metadata::portable::ParentCache::new();
+        let mut store_cache = resolved_metadata::StoreBatchCache::default();
         let mut batch_authors = Vec::new();
         for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
             let description = batch[idx]
@@ -555,6 +556,7 @@ async fn sync_file_descriptions_inner(
             let is_new_file = existing.is_none();
             let mut newly_authored_parents = Vec::new();
             let mut new_parent_cache = Vec::new();
+            let mut file_store_cache = store_cache.clone();
             let mut file_authors = Vec::new();
             let result: Result<()> = async {
                 let content_changed = existing.as_ref().is_some_and(|file| {
@@ -613,7 +615,15 @@ async fn sync_file_descriptions_inner(
                     author_track_row(&txn, store, file.clone()).await?;
                 }
                 if let Some((_, resolved)) = &metadata {
-                    resolved_metadata::store(&txn, &file, resolved, moved_from.as_deref()).await?;
+                    resolved_metadata::store_in_batch(
+                        &txn,
+                        &file,
+                        resolved,
+                        moved_from.as_deref(),
+                        is_new_file,
+                        &mut file_store_cache,
+                    )
+                    .await?;
                 }
 
                 // Analysis describes the bytes it read, so a changed source
@@ -653,6 +663,7 @@ async fn sync_file_descriptions_inner(
                     txn.commit().await?;
                     authored_parents.extend(newly_authored_parents);
                     parent_cache.extend(new_parent_cache);
+                    store_cache = file_store_cache;
                     batch_authors.extend(file_authors);
                     outcome.saved += 1;
                 }

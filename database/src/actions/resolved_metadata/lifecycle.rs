@@ -58,6 +58,15 @@ pub(super) async fn queue_discs(db: &impl ConnectionTrait, discs: SelectStatemen
     Ok(())
 }
 
+pub(super) async fn queue_disc(db: &impl ConnectionTrait, disc: &str) -> Result<()> {
+    let discs = Query::select()
+        .column(discs::Column::Id)
+        .from(discs::Entity)
+        .and_where(discs::Column::Id.eq(disc))
+        .to_owned();
+    queue_discs(db, discs).await
+}
+
 pub(super) async fn queue_audio_move(
     db: &impl ConnectionTrait,
     file: i32,

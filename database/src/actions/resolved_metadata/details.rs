@@ -163,6 +163,7 @@ pub(super) async fn store(
     db: &DatabaseTransaction,
     file_id: i32,
     metadata: &LocalMetadata,
+    is_new_file: bool,
 ) -> Result<()> {
     let mut rows = Vec::new();
     for (scope, base) in [
@@ -209,12 +210,14 @@ pub(super) async fn store(
     }
 
     // Replace ordered tag values as a batch, keeping below SQLite's bind limit.
-    db.execute(
-        Query::delete()
-            .from_table(orm_values::Entity)
-            .and_where(Expr::col(orm_values::Column::FileId).eq(Expr::val(file_id))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_values::Entity)
+                .and_where(Expr::col(orm_values::Column::FileId).eq(Expr::val(file_id))),
+        )
+        .await?;
+    }
     for rows in rows.chunks(128) {
         use orm_values::Column as C;
         let mut insert = Query::insert();
@@ -235,12 +238,14 @@ pub(super) async fn store(
     }
 
     // Keep the structured, rarely filtered fields away from the scalar evidence.
-    db.execute(
-        Query::delete()
-            .from_table(orm_details::Entity)
-            .and_where(Expr::col(orm_details::Column::FileId).eq(Expr::val(file_id))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_details::Entity)
+                .and_where(Expr::col(orm_details::Column::FileId).eq(Expr::val(file_id))),
+        )
+        .await?;
+    }
     use orm_details::Column as DetailColumn;
     let mut insert = Query::insert();
     insert.into_table(orm_details::Entity).columns([
