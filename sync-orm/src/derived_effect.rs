@@ -3,8 +3,8 @@
 use crate::owned_list::{ListBudget, ListWork};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, QueryFilter,
-    QuerySelect, Value,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IdenStatic,
+    QueryFilter, QuerySelect, QueryTrait, Value,
 };
 use std::{collections::BTreeSet, marker::PhantomData};
 
@@ -158,6 +158,139 @@ impl<E: EntityTrait, M: EffectMapping<E>> DerivedEffect<E, M> {
                 mutations,
             },
         })
+    }
+    /// Replace derived rows for many owners in one pass. Existing rows are
+    /// checked in bulk (one query per 32 owners), only owners that actually
+    /// hold rows are deleted, and all new rows are inserted in chunks of 64.
+    pub async fn apply_batch_on(
+        tx: &sea_orm::DatabaseTransaction,
+        items: Vec<(Vec<Value>, Vec<M::Item>)>,
+        budget_per_owner: ListBudget,
+    ) -> Result<(), DbErr> {
+        Self::validate_mapping()?;
+        if budget_per_owner.max_reads < u64::from(M::max_items()) + 1 {
+            return Err(DbErr::Custom(
+                "derived effect read budget cannot cover bound".into(),
+            ));
+        }
+        let columns = M::owners();
+        let mut owners: Vec<Vec<Value>> = Vec::with_capacity(items.len());
+        let mut predicates: Vec<Condition> = Vec::with_capacity(items.len());
+        let mut rows: Vec<E::ActiveModel> = Vec::new();
+        for (owner, owner_items) in &items {
+            if columns.len() != owner.len() {
+                return Err(DbErr::Custom("derived owner value count mismatch".into()));
+            }
+            if owners.contains(owner) {
+                return Err(DbErr::Custom("duplicate derived effect owner".into()));
+            }
+            if owner_items.len() > M::max_items() as usize {
+                return Err(DbErr::Custom(
+                    "derived effect exceeds declared bound".into(),
+                ));
+            }
+            let mut predicate = Condition::all();
+            for (column, value) in columns
+                .iter()
+                .copied()
+                .zip(owner.iter().cloned())
+                .chain(M::constants())
+            {
+                predicate = predicate.add(column.eq(value));
+            }
+            if let Some(extra) = M::extra_filter(owner) {
+                predicate = predicate.add(extra);
+            }
+            predicates.push(predicate);
+            for item in owner_items {
+                M::validate(item)?;
+                let fields = M::fields();
+                let values = M::values(item);
+                if fields.len() != values.len() {
+                    return Err(DbErr::Custom("derived effect field count mismatch".into()));
+                }
+                let mut model = <E::ActiveModel as ActiveModelTrait>::default();
+                for (column, value) in columns
+                    .iter()
+                    .copied()
+                    .zip(owner.iter().cloned())
+                    .chain(M::constants())
+                    .chain(fields.into_iter().zip(values))
+                    .chain(M::defaults())
+                {
+                    model.try_set(column, value)?;
+                }
+                rows.push(model);
+            }
+            owners.push(owner.clone());
+        }
+        let mut existing = vec![0_u64; owners.len()];
+        for (chunk_index, chunk) in owners.chunks(32).enumerate() {
+            let base = chunk_index * 32;
+            let mut condition = Condition::any();
+            for offset in 0..chunk.len() {
+                condition = condition.add(predicates[base + offset].clone());
+            }
+            let mut query = E::find().select_only();
+            for column in &columns {
+                query = query.column(*column);
+            }
+            let limit = chunk.len() as u64 * (u64::from(M::max_items()) + 1);
+            let query = query.filter(condition).limit(limit);
+            let found = tx
+                .query_all_raw(query.build(tx.get_database_backend()))
+                .await?;
+            // A full page is never legitimate: the chunk holds at most
+            // chunk.len() * max_items rows, so saturation means an owner
+            // overflowed its bound or the page was truncated.
+            if found.len() as u64 == limit {
+                return Err(DbErr::Custom(
+                    "existing derived rows exceed declared bound".into(),
+                ));
+            }
+            for row in found {
+                let values: Vec<Value> = columns
+                    .iter()
+                    .zip(chunk[0].iter())
+                    .map(|(column, sample)| {
+                        crate::row_policy::column_value(&row, column.as_str(), sample.clone())
+                    })
+                    .collect::<Result<_, _>>()?;
+                let offset = chunk
+                    .iter()
+                    .position(|owner| *owner == values)
+                    .ok_or_else(|| DbErr::Custom("derived owner mismatch in bulk read".into()))?;
+                existing[base + offset] += 1;
+            }
+        }
+        for (index, owner_items) in items.iter().map(|(_, items)| items).enumerate() {
+            if existing[index] > u64::from(M::max_items()) {
+                return Err(DbErr::Custom(
+                    "existing derived rows exceed declared bound".into(),
+                ));
+            }
+            let mutations = existing[index] + owner_items.len() as u64;
+            if mutations > budget_per_owner.max_mutations {
+                return Err(DbErr::Custom(
+                    "derived effect mutation budget exceeded".into(),
+                ));
+            }
+            if existing[index] != 0 {
+                let result = E::delete_many()
+                    .filter(predicates[index].clone())
+                    .exec(tx)
+                    .await?;
+                if result.rows_affected != existing[index] {
+                    return Err(DbErr::Custom("derived rows changed after planning".into()));
+                }
+            }
+        }
+        for chunk in rows.chunks(64) {
+            E::insert_many(chunk.to_vec())
+                .exec_without_returning(tx)
+                .await?;
+        }
+        Ok(())
     }
 }
 

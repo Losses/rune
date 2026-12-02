@@ -83,7 +83,11 @@ impl<E: EntityTrait> RowView<E> {
     }
 }
 /// Use the declared codec's SQL value type, including nullable values.
-fn column_value(row: &sea_orm::QueryResult, name: &str, sample: Value) -> Result<Value, DbErr> {
+pub(crate) fn column_value(
+    row: &sea_orm::QueryResult,
+    name: &str,
+    sample: Value,
+) -> Result<Value, DbErr> {
     macro_rules! read {
         ($ty:ty) => {
             row.try_get::<Option<$ty>>("", name)?.into()
@@ -318,6 +322,17 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
     ) -> Result<u64, DbErr> {
         Ok(0)
     }
+    /// Hydrate many encoded rows, batching owned-list reads where declared.
+    async fn hydrate_many_on<C: ConnectionTrait>(
+        db: &C,
+        rows: &mut [(RowView<E>, Self::Payload)],
+    ) -> Result<u64, DbErr> {
+        let mut reads = 0;
+        for (row, payload) in rows {
+            reads += Self::hydrate_on(db, row, payload).await?;
+        }
+        Ok(reads)
+    }
     async fn project_children_on(
         _tx: &sea_orm::DatabaseTransaction,
         _row: &RowView<E>,
@@ -331,6 +346,16 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
         _row: &RowView<E>,
         _value: Option<&Self::Payload>,
     ) -> Result<(), DbErr> {
+        Ok(())
+    }
+    /// Replace declared derived rows for a batch of source rows.
+    async fn project_effects_batch_on(
+        tx: &sea_orm::DatabaseTransaction,
+        items: &[(&RowView<E>, Option<&Self::Payload>)],
+    ) -> Result<(), DbErr> {
+        for (row, value) in items {
+            Self::project_effects_on(tx, row, *value).await?;
+        }
         Ok(())
     }
     /// Apply application projections after the selected row has changed.
@@ -638,6 +663,39 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         M::validate(id, Some(&payload))?;
         Ok(Some(EncodedRow { id, row, payload }))
     }
+    /// Read many source values with chunked selects and batched hydration,
+    /// using the same mapping and validation as `encode_row_on`.
+    pub async fn encode_rows_on<C: ConnectionTrait>(
+        db: &C,
+        ids: &[Uuid],
+    ) -> Result<collections::BTreeMap<Uuid, EncodedRow<E, M::Payload>>, DbErr> {
+        let unique: collections::BTreeSet<Uuid> = ids.iter().copied().collect();
+        if unique.contains(&Uuid::nil()) {
+            return Err(DbErr::Custom("nil source UUID".into()));
+        }
+        let unique: Vec<Uuid> = unique.into_iter().collect();
+        let mut encoded = collections::BTreeMap::new();
+        for chunk in unique.chunks(64) {
+            let query = Self::select()
+                .filter(M::uuid_column().is_in(chunk.iter().map(|id| id.to_string())));
+            let rows = db
+                .query_all_raw(query.build(db.get_database_backend()))
+                .await?;
+            let mut pairs = Vec::with_capacity(rows.len());
+            for row in rows {
+                let row = RowView::<E>::new(row);
+                let payload = M::encode(&row)?;
+                pairs.push((row, payload));
+            }
+            M::hydrate_many_on(db, &mut pairs).await?;
+            for (row, payload) in pairs {
+                let id = row.read::<Uuid>(M::uuid_column())?;
+                M::validate(id, Some(&payload))?;
+                encoded.insert(id, EncodedRow { id, row, payload });
+            }
+        }
+        Ok(encoded)
+    }
     /// Read a bounded keyset page and assign missing source UUIDs in the same transaction.
     /// The caller persists the returned cursor only when its authoring work commits.
     pub async fn scan_on(
@@ -902,6 +960,56 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
         M::after_project_on(tx, encoded.id, Some(&encoded.row), Some(&encoded.payload)).await?;
         Ok(())
     }
+    /// Project only the derived steps for a batch of rows the caller just
+    /// encoded. Targeted local updates and re-reads happen only for rows with
+    /// a non-empty local diff; effect replacement is batched across the batch.
+    pub async fn project_derived_batch_on(
+        tx: &sea_orm::DatabaseTransaction,
+        encoded: &[&EncodedRow<E, M::Payload>],
+    ) -> Result<(), DbErr> {
+        use sea_orm::{IdenStatic, Iterable, PrimaryKeyToColumn};
+        let mut updated: collections::BTreeMap<usize, RowView<E>> = collections::BTreeMap::new();
+        for (index, source) in encoded.iter().enumerate() {
+            M::validate(source.id, Some(&source.payload))?;
+            let updates = M::local_updates(Some(&source.row), &source.payload)?;
+            if updates.is_empty() {
+                continue;
+            }
+            let mut protected: collections::HashSet<_> =
+                M::columns().iter().map(|c| c.as_str()).collect();
+            protected.insert(M::uuid_column().as_str());
+            for key in <E::PrimaryKey as Iterable>::iter() {
+                protected.insert(key.into_column().as_str());
+            }
+            let mut update = E::update_many()
+                .filter(M::source_filter())
+                .filter(M::uuid_column().eq(source.id.to_string()));
+            for (column, value) in updates {
+                if !protected.insert(column.as_str()) {
+                    return Err(DbErr::Custom(format!(
+                        "local update overlaps replicated field or identity: {}",
+                        column.as_str()
+                    )));
+                }
+                update = update.col_expr(column, Expr::value(value));
+            }
+            update.exec(tx).await?;
+            let row = Self::row_on(tx, source.id)
+                .await?
+                .ok_or_else(|| DbErr::Custom("source row missing after local update".into()))?;
+            updated.insert(index, row);
+        }
+        let mut effect_items = Vec::with_capacity(encoded.len());
+        for (index, source) in encoded.iter().enumerate() {
+            let row = updated.get(&index).unwrap_or(&source.row);
+            effect_items.push((row, Some(&source.payload)));
+        }
+        M::project_effects_batch_on(tx, &effect_items).await?;
+        for source in encoded {
+            M::after_project_on(tx, source.id, Some(&source.row), Some(&source.payload)).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Declare a typed payload and its field-to-column mapping in one place.
@@ -1021,6 +1129,28 @@ macro_rules! row_mapping {
                 let _ = (db, row, value);
                 Ok(reads)
             }
+            async fn hydrate_many_on<C: sea_orm::ConnectionTrait>(
+                db: &C, rows: &mut [($crate::row_policy::RowView<$entity>, Self::Payload)],
+            ) -> Result<u64, sea_orm::DbErr> {
+                #[allow(unused_mut)]
+                let mut reads = 0;
+                $($(
+                    let mut owners = Vec::with_capacity(rows.len());
+                    for (row, _) in rows.iter() {
+                        owners.push(($list_owner)(row)?);
+                    }
+                    let mut lists = $crate::owned_list::OwnedListPolicy::<$list_entity, $list_mapping>::read_many_on(
+                        db, &owners, $crate::owned_list::OwnedListPolicy::<$list_entity, $list_mapping>::read_ceiling(),
+                    ).await?;
+                    for (row, value) in rows.iter_mut() {
+                        let owner: Vec<sea_orm::Value> = ($list_owner)(row)?;
+                        value.$list = lists.remove(&owner).unwrap_or_default();
+                        reads += value.$list.len() as u64;
+                    }
+                )*)?
+                let _ = (db, rows);
+                Ok(reads)
+            }
             async fn project_children_on(
                 tx: &sea_orm::DatabaseTransaction, row: &$crate::row_policy::RowView<$entity>, value: Option<&Self::Payload>,
             ) -> Result<(), sea_orm::DbErr> {
@@ -1050,6 +1180,25 @@ macro_rules! row_mapping {
                     ).await?.apply_on(tx).await?;
                 )*)?
                 let _ = (tx, row, value);
+                Ok(())
+            }
+            async fn project_effects_batch_on(
+                tx: &sea_orm::DatabaseTransaction,
+                items: &[(&$crate::row_policy::RowView<$entity>, Option<&Self::Payload>)],
+            ) -> Result<(), sea_orm::DbErr> {
+                $($(
+                    let maximum = u64::from(<$effect_mapping as $crate::derived_effect::EffectMapping<$effect_entity>>::max_items());
+                    let mut batch = Vec::with_capacity(items.len());
+                    for (row, value) in items {
+                        let owner: Vec<sea_orm::Value> = ($effect_owner)(*row)?;
+                        batch.push((owner, ($derive)(*row, *value)?));
+                    }
+                    $crate::derived_effect::DerivedEffect::<$effect_entity, $effect_mapping>::apply_batch_on(
+                        tx, batch,
+                        $crate::owned_list::ListBudget { max_reads: maximum + 1, max_mutations: maximum * 2 },
+                    ).await?;
+                )*)?
+                let _ = (tx, items);
                 Ok(())
             }
             $(fn local_updates(before: Option<&$crate::row_policy::RowView<$entity>>, value: &Self::Payload) -> Result<Vec<(<$entity as sea_orm::EntityTrait>::Column, sea_orm::Value)>, sea_orm::DbErr> {

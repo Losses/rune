@@ -196,6 +196,57 @@ macro_rules! row_registry {
             pub async fn project_derived_on(db: &sea_orm::DatabaseTransaction, encoded: &$crate::registry::EncodedSource<Self>) -> Result<(), sea_orm::DbErr> {
                 encoded.project_derived_on(db).await
             }
+            /// Read many source values with one batched encode per collection.
+            pub async fn encode_rows_on<C: sea_orm::ConnectionTrait>(db: &C, keys: &[sync::protocol::ObjectKey<Self>]) -> Result<std::collections::BTreeMap<sync::protocol::ObjectKey<Self>, $crate::registry::EncodedSource<Self>>, sea_orm::DbErr> {
+                let mut grouped: Vec<($collection, Vec<uuid::Uuid>)> = Vec::new();
+                for key in keys {
+                    if let Some((_, ids)) = grouped.iter_mut().find(|(collection, _)| *collection == key.collection) {
+                        ids.push(key.id);
+                    } else {
+                        grouped.push((key.collection, vec![key.id]));
+                    }
+                }
+                let mut result = std::collections::BTreeMap::new();
+                for (collection, ids) in grouped {
+                    match collection {
+                        $($collection::$variant => {
+                            let rows = $crate::row_policy::RowPolicy::<$entity, $mapping>::encode_rows_on(db, &ids).await?;
+                            for (id, encoded) in rows {
+                                let key = sync::protocol::ObjectKey { collection: $collection::$variant, id };
+                                result.insert(key, $crate::registry::EncodedSource::<Self>::from_row::<$entity, $mapping>($collection::$variant, encoded, $payload::$value));
+                            }
+                        })+
+                    }
+                }
+                Ok(result)
+            }
+            /// Run only the derived projection steps for a batch of encoded
+            /// source values, one batched projection per collection. Collections
+            /// are visited in first-appearance order so the caller's ordering
+            /// across collections is preserved.
+            pub async fn project_derived_batch_on(db: &sea_orm::DatabaseTransaction, encoded: &[&$crate::registry::EncodedSource<Self>]) -> Result<(), sea_orm::DbErr> {
+                let mut grouped: Vec<($collection, Vec<&$crate::registry::EncodedSource<Self>>)> = Vec::new();
+                for source in encoded {
+                    let collection = source.key().collection;
+                    if let Some((_, sources)) = grouped.iter_mut().find(|(seen, _)| *seen == collection) {
+                        sources.push(*source);
+                    } else {
+                        grouped.push((collection, vec![*source]));
+                    }
+                }
+                for (collection, sources) in grouped {
+                    match collection {
+                        $($collection::$variant => {
+                            let mut rows = Vec::with_capacity(sources.len());
+                            for source in sources {
+                                rows.push(source.encoded_row::<$entity, $mapping>().ok_or_else(|| sea_orm::DbErr::Custom("collection/encoded row mismatch".into()))?);
+                            }
+                            $crate::row_policy::RowPolicy::<$entity, $mapping>::project_derived_batch_on(db, &rows).await?;
+                        })+
+                    }
+                }
+                Ok(())
+            }
         }
     };
 }
@@ -235,6 +286,7 @@ pub struct EncodedSource<M: protocol::SyncModel> {
 #[async_trait::async_trait]
 trait DerivedProjection: Send + Sync {
     async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr>;
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 struct RowProjection<E: EntityTrait, M: RowMapping<E>> {
@@ -248,6 +300,9 @@ where
 {
     async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr> {
         RowPolicy::<E, M>::project_derived_on(tx, &self.encoded).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -278,6 +333,19 @@ impl<M: protocol::SyncModel> EncodedSource<M> {
     }
     pub fn payload(&self) -> &M::Payload {
         &self.payload
+    }
+    /// Borrow the encoded row when this source was read through the given
+    /// collection mapping. Returns `None` for any other mapping.
+    pub fn encoded_row<E: EntityTrait + 'static, R: RowMapping<E> + 'static>(
+        &self,
+    ) -> Option<&EncodedRow<E, R::Payload>>
+    where
+        R::Payload: 'static,
+    {
+        self.projection
+            .as_any()
+            .downcast_ref::<RowProjection<E, R>>()
+            .map(|projection| &projection.encoded)
     }
     pub async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr> {
         self.projection.project_derived_on(tx).await

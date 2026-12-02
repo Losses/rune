@@ -7,7 +7,7 @@ use sea_orm::{
 };
 use std::iter;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
 };
 
@@ -245,6 +245,99 @@ impl<E: EntityTrait, M: OwnedListMapping<E>> OwnedListPolicy<E, M> {
         }
         Self::validate_items(&items)?;
         Ok(items)
+    }
+    /// Read many owners' lists with the same bounds and ordering as `read_on`.
+    /// Single-column owners use one `IN (...)` query per 64 owners; multi-column
+    /// owners fall back to per-owner reads. Every requested owner gets an entry,
+    /// empty when it holds no rows.
+    pub async fn read_many_on<C: ConnectionTrait>(
+        db: &C,
+        owners: &[Vec<Value>],
+        max_reads: u64,
+    ) -> Result<HashMap<Vec<Value>, Vec<M::Item>>, DbErr> {
+        Self::validate_mapping()?;
+        if max_reads < Self::read_ceiling() {
+            return Err(DbErr::Custom(
+                "owned-list read budget cannot cover bound".into(),
+            ));
+        }
+        let columns = M::owners();
+        let mut unique: Vec<Vec<Value>> = Vec::new();
+        for owner in owners {
+            if owner.len() != columns.len() {
+                return Err(DbErr::Custom("owner value count mismatch".into()));
+            }
+            if !unique.contains(owner) {
+                unique.push(owner.clone());
+            }
+        }
+        let mut result: HashMap<Vec<Value>, Vec<M::Item>> = HashMap::new();
+        if columns.len() != 1 {
+            for owner in &unique {
+                result.insert(owner.clone(), Self::read_on(db, owner, max_reads).await?);
+            }
+            return Ok(result);
+        }
+        let column = columns[0];
+        for chunk in unique.chunks(64) {
+            let mut condition =
+                Condition::all().add(column.is_in(chunk.iter().map(|owner| owner[0].clone())));
+            for (constant, value) in M::constants() {
+                condition = condition.add(constant.eq(value));
+            }
+            let mut query = Self::select()
+                .column(column)
+                .filter(condition)
+                .order_by_asc(column);
+            if let Some(order) = M::order_column() {
+                query = query.order_by_asc(order);
+            }
+            let limit = chunk.len() as u64 * (u64::from(M::max_items()) + 1);
+            let query = query.order_by_asc(M::key_column()).limit(limit);
+            let rows = db
+                .query_all_raw(query.build(db.get_database_backend()))
+                .await?;
+            // A full page is never legitimate: the chunk holds at most
+            // chunk.len() * max_items rows, so saturation means an owner
+            // overflowed its bound or the page was truncated.
+            if rows.len() as u64 == limit {
+                return Err(DbErr::Custom(
+                    "existing owned list exceeds declared bound".into(),
+                ));
+            }
+            let sample = chunk[0][0].clone();
+            let mut grouped: HashMap<Vec<Value>, Vec<M::Item>> = HashMap::new();
+            for row in rows {
+                let value = crate::row_policy::column_value(&row, column.as_str(), sample.clone())?;
+                let owner = chunk
+                    .iter()
+                    .find(|owner| owner[0] == value)
+                    .ok_or_else(|| DbErr::Custom("owned-list owner mismatch in bulk read".into()))?
+                    .clone();
+                let item = M::encode(&RowView::new(row))?;
+                grouped.entry(owner).or_default().push(item);
+            }
+            for (owner, items) in grouped {
+                if items.len() > M::max_items() as usize {
+                    return Err(DbErr::Custom(
+                        "existing owned list exceeds declared bound".into(),
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                for item in &items {
+                    M::validate(item)?;
+                    if !seen.insert(M::key(item)) {
+                        return Err(DbErr::Custom("duplicate owned-list key".into()));
+                    }
+                }
+                Self::validate_items(&items)?;
+                result.insert(owner, items);
+            }
+        }
+        for owner in unique {
+            result.entry(owner).or_default();
+        }
+        Ok(result)
     }
     /// Prepare a bounded diff before any source mutation.
     pub async fn prepare_on(
