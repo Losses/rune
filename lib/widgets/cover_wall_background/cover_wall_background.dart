@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math' show min;
+
 import '../../utils/api/request_failure.dart';
 import 'dart:ui' as ui;
 
@@ -18,6 +21,21 @@ import 'utils/cover_wall_background_painter.dart';
 import 'constants/max_random_grid_config_size.dart';
 
 const coverCount = '40';
+
+/// How many covers are decoded at once. Decoding all 40-160 at once stalls
+/// the frame thread on that many concurrent file reads and decodes.
+const maxConcurrentDecodes = 4;
+
+/// Upper bound for one cover's decode size. The largest tile on the wall is
+/// [maxRandomGridConfigSize] grid cells wide, so this only trims decodes on
+/// very large or high-DPR walls, where the extra pixels are never visible.
+const maxDecodeSize = 1024;
+
+/// Decoded covers are published in one setState per this many images, or
+/// per [flushInterval], plus a final setState when every load has settled —
+/// not one rebuild per image.
+const flushBatchSize = 8;
+const flushInterval = Duration(milliseconds: 100);
 
 class CoverWallBackground extends StatefulWidget {
   final int seed;
@@ -45,6 +63,13 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
   int size = 0;
   late double pixelRatio;
   int _loadGeneration = 0;
+  // The working copy the loads write into; it becomes [images] at a flush.
+  List<ui.Image?> _working = [];
+  // Decoded by the current generation but not yet shown, and replaced
+  // images still shown until the next flush disposes them.
+  final List<ui.Image> _unflushed = [];
+  final Set<ui.Image> _retired = {};
+  Timer? _flushTimer;
 
   @override
   void initState() {
@@ -66,8 +91,14 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
 
   @override
   void dispose() {
-    for (final image in images) {
-      image?.dispose();
+    _flushTimer?.cancel();
+    final owned = <ui.Image>{
+      ...images.whereType<ui.Image>(),
+      ..._unflushed,
+      ..._retired,
+    };
+    for (final image in owned) {
+      image.dispose();
     }
     super.dispose();
   }
@@ -106,53 +137,117 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
     _loadAllImages();
   }
 
-  _loadAllImages() {
+  /// The decode size for the wall under [constraints]: the largest tile is
+  /// [maxRandomGridConfigSize] grid cells wide, capped at [maxDecodeSize].
+  int _decodeSizeFor(BoxConstraints constraints) => min(
+        nearestPowerOfTwo(
+          calculateCoverWallGridSize(constraints).ceil() *
+              maxRandomGridConfigSize *
+              pixelRatio.ceil(),
+        ),
+        maxDecodeSize,
+      );
+
+  void _loadAllImages() {
     if (paths.isEmpty || !context.mounted) return;
 
     // We need BoxConstraints for this calculation
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return;
 
-    final constraints = BoxConstraints(
-      maxWidth: box.size.width,
-      maxHeight: box.size.height,
-    );
-
-    final nextSize = nearestPowerOfTwo(
-      calculateCoverWallGridSize(constraints).ceil() *
-          maxRandomGridConfigSize *
-          pixelRatio.ceil(),
+    final nextSize = _decodeSizeFor(
+      BoxConstraints(
+        maxWidth: box.size.width,
+        maxHeight: box.size.height,
+      ),
     );
 
     if (size == nextSize) return;
+
+    // Publish whatever the previous generation decoded but never flushed,
+    // so its retired images are disposed before the new working copy
+    // references the same slots again.
+    _flush(_loadGeneration);
+
     size = nextSize;
     final generation = ++_loadGeneration;
 
     final pathsList = paths.toList();
-    for (int i = 0; i < pathsList.length; i += 1) {
+    _working = List<ui.Image?>.generate(
+      pathsList.length,
+      (i) => i < images.length ? images[i] : null,
+    );
+
+    var nextIndex = 0;
+
+    Future<void> loadOne(int i) async {
       final path = pathsList[i];
-
-      Future<ui.Image> load() async {
-        if (widget.loadImage != null) return widget.loadImage!(path, nextSize);
-        final processedPath = await processCoverArtPath(path);
-        return loadAndResizeImage(processedPath, nextSize);
+      try {
+        final ui.Image image;
+        if (widget.loadImage != null) {
+          image = await widget.loadImage!(path, nextSize);
+        } else {
+          final processedPath = await processCoverArtPath(path);
+          image = await loadAndResizeImage(processedPath, nextSize);
+        }
+        if (!mounted || generation != _loadGeneration) {
+          image.dispose();
+          return;
+        }
+        final previous = _working[i];
+        _working[i] = image;
+        _unflushed.add(image);
+        if (previous != null) _retired.add(previous);
+        if (_unflushed.length >= flushBatchSize) {
+          _flush(generation);
+        } else {
+          _scheduleFlush(generation);
+        }
+      } catch (error) {
+        error$('Error loading image: $error');
       }
+    }
 
-      load()
-          .then((image) {
-            if (!mounted || generation != _loadGeneration) {
-              image.dispose();
-              return;
-            }
-            final previous = images[i];
-            setState(() {
-              images = List.of(images)..[i] = image;
-            });
-            previous?.dispose();
-          })
-          .catchError((error) {
-            error$('Error loading image: $error');
-          });
+    // A small pool of workers keeps at most [maxConcurrentDecodes] covers
+    // decoding at once instead of all of them.
+    Future<void> worker() async {
+      while (nextIndex < pathsList.length &&
+          mounted &&
+          generation == _loadGeneration) {
+        final i = nextIndex;
+        nextIndex += 1;
+        await loadOne(i);
+      }
+    }
+
+    final workers = List<Future<void>>.generate(
+      min(maxConcurrentDecodes, pathsList.length),
+      (_) => worker(),
+    );
+    unawaited(Future.wait(workers).then((_) => _flush(generation)));
+  }
+
+  void _scheduleFlush(int generation) {
+    if (_flushTimer?.isActive ?? false) return;
+    _flushTimer = Timer(flushInterval, () => _flush(generation));
+  }
+
+  /// Publishes the decoded covers in a single setState, then disposes the
+  /// images they replaced. After setState the widget rebuilds before it
+  /// paints again, so the retired images are safe to dispose here.
+  void _flush(int generation) {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    if (!mounted || generation != _loadGeneration) return;
+    if (_unflushed.isEmpty && _retired.isEmpty) return;
+    final retired = List.of(_retired);
+    _retired.clear();
+    _unflushed.clear();
+    setState(() {
+      images = List.of(_working);
+    });
+    for (final image in retired) {
+      image.dispose();
     }
   }
 
@@ -164,11 +259,7 @@ class _CoverWallBackgroundState extends State<CoverWallBackground> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final requiredSize = nearestPowerOfTwo(
-          calculateCoverWallGridSize(constraints).ceil() *
-              maxRandomGridConfigSize *
-              pixelRatio.ceil(),
-        );
+        final requiredSize = _decodeSizeFor(constraints);
         if (requiredSize != size) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _loadAllImages();

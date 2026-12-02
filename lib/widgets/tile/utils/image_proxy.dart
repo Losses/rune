@@ -16,7 +16,11 @@ class ImageProxy {
 
   ui.Image? getCachedImage(String path, int size) {
     final key = ImageKey(path, size);
-    return manager.getCachedImage(key);
+    // The caller keeps the returned image, so the manager must count this
+    // proxy as a holder: the image may not be disposed while we hold it.
+    final image = manager.getCachedImage(key, this);
+    if (image != null) requestedImages.add(key);
+    return image;
   }
 
   /// Lets go of one image the proxy requested, so that the manager may drop

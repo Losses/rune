@@ -1,10 +1,16 @@
 import 'dart:io';
+import 'dart:math' show min;
 
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/nearest_power_of_two.dart';
 import '../../utils/process_cover_art_path.dart';
 import '../../widgets/tile/fancy_cover.dart';
+
+/// Upper bound for the fallback decode size used when no [CoverArt.size] is
+/// given. Cover art files can be 6356x6295 (~152 MB RGBA), and Image.file
+/// decodes the full file when no cache dimension is set.
+const int maxFallbackDecodeSize = 1024;
 
 class EmptyCoverArt extends StatelessWidget {
   final double? size;
@@ -85,10 +91,19 @@ class _CoverArtState extends State<CoverArt> {
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
 
-    int? cachedSize;
-
-    if (widget.size != null && widget.size!.isFinite) {
-      cachedSize = nearestPowerOfTwo((widget.size! * pixelRatio).floor());
+    // cacheHeight alone bounds the decode while keeping the aspect ratio:
+    // setting both cacheWidth and cacheHeight would stretch the image to
+    // exactly those dimensions. Without any bound (size == null), Image.file
+    // decodes the full-resolution file, so fall back to a bounded size.
+    final logicalSize = widget.size;
+    final int cachedSize;
+    if (logicalSize != null && logicalSize.isFinite) {
+      cachedSize = nearestPowerOfTwo((logicalSize * pixelRatio).floor());
+    } else {
+      cachedSize = min(
+        nearestPowerOfTwo((256 * pixelRatio).ceil()),
+        maxFallbackDecodeSize,
+      );
     }
 
     if (widget.path == '' || widget.path == null) {
@@ -130,7 +145,7 @@ class _CoverArtState extends State<CoverArt> {
           height: widget.size ?? double.infinity,
           fit: BoxFit.cover,
           cacheHeight: cachedSize,
-          filterQuality: FilterQuality.high,
+          filterQuality: FilterQuality.medium,
         );
       },
     );
