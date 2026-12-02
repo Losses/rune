@@ -528,7 +528,7 @@ impl<M: SyncModel> Coordinator<M> {
                         {
                             self.phase = Phase::Equal;
                         } else if (item.candidate_count.max(summary.candidate_count)
-                            > u64::from(self.limits.apply.max_projection_items.min(128))
+                            > u64::from(self.limits.apply.max_projection_items)
                             || item.candidate_bytes.max(summary.candidate_bytes)
                                 > DEFAULT_PAGE_BYTES
                                     .min(self.limits.apply.max_projection_bytes / 2)
