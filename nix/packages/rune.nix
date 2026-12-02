@@ -20,7 +20,7 @@
 }:
 
 let
-  version = "2.0.1017";
+  version = "2.0.1018";
 
   metaCommon = {
     description = "Experience timeless melodies with a music player that blends classic design with modern technology";

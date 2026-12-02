@@ -57,6 +57,37 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.18" date="2026-12-02">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Replace wgpu and GPU FFT with a CPU state engine and Flutter FragmentProgram visualizer shaders, with GPU tier budgets and low-end T0/T1 optimizations.</li>
+          <li>Detect the renderer GPU and show its benchmark score and visualizer tier on the About page.</li>
+          <li>Offer online lyrics as a device-wide service for every track by @XMLHexagram in https://github.com/Losses/rune/pull/1032.</li>
+          <li>Support gitignore-style .runeignore rules during library scans.</li>
+          <li>Accelerate library scanning, metadata authoring, and FTS5 search with batch writes, single-pass hashing, and SQLite tuning.</li>
+          <li>Automate multi-platform Steam releases on version tag pushes by @abc1763613206 in https://github.com/Losses/rune/pull/1023.</li>
+          <li>Align Android native libraries to 16KB page sizes.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Improve media server launch behavior, port conflict notices, one-way device pairing, and live alias updates.</li>
+          <li>Fix Android SAF library playback, portable index loading, revoked folder scans, and MediaSession metadata retention by @CircleCrop (#1016, #1017, #1019, #1020), @mofeisi2333 (#963, #1018).</li>
+          <li>Fix iOS and iPadOS controller shortcut hints, stale hosted track state, and system volume view layout by @XMLHexagram (#1030, #1031).</li>
+          <li>Register Linux MPRIS sessions under the Flatpak player name by @FFDVDGD in https://github.com/Losses/rune/pull/1034.</li>
+          <li>Fall back to English when the system locale is unsupported by @abc1763613206 in https://github.com/Losses/rune/pull/1024.</li>
+          <li>Stabilize the flip cover grid, reload newly added library records, and restrict offline selection menus to replica libraries by @XMLHexagram (#1025, #1026).</li>
+          <li>Recover WAL databases after unclean shutdowns, tune SQLite pools for SMB portable libraries, and parallelize OpenDAL remote scans with progress updates.</li>
+          <li>Remove library credentials before dropping library records and fail async-read streams when the underlying reader errors by @Ovler-Young (#776, #783).</li>
+          <li>Improve Apple Music 401/403 and LRCLIB lyrics lookup diagnostics by @XMLHexagram (#1027, #1029).</li>
+          <li>Update souvlaki to 0.9.3 with Now Playing fixes and drop the unused vendored core-graphics patch.</li>
+        </ul>
+        <p>Security</p>
+        <ul>
+          <li>Verify the controller of relayed interconnect control requests by @shaonianche in https://github.com/Losses/rune/pull/1015.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.17" date="2026-11-27">
       <description>
         <p>Features</p>
