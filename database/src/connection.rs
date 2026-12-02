@@ -211,6 +211,7 @@ fn open_sqlite_options(path: &Path) -> SqliteConnectOptions {
         .filename(path)
         .create_if_missing(false)
         .synchronous(SqliteSynchronous::Extra)
+        .busy_timeout(Duration::from_secs(5))
 }
 
 async fn set_delete_mode(path: &Path, exclusive: bool) -> Result<()> {
@@ -309,29 +310,67 @@ async fn configure_journal_mode(
     }
 }
 
-/// The migrations the SQLite database at [path] records; none for a new,
-/// empty file.
-async fn recorded_migrations(path: &Path) -> Result<Vec<String>> {
-    let mut connection = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .connect()
-        .await?;
+async fn query_recorded_migrations(connection: &mut sqlx::SqliteConnection) -> Result<Vec<String>> {
     let table: Option<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'seaql_migrations'",
     )
-    .fetch_optional(&mut connection)
+    .fetch_optional(&mut *connection)
     .await?;
     let versions = match table {
         Some(_) => {
             sqlx::query_scalar("SELECT version FROM seaql_migrations")
-                .fetch_all(&mut connection)
+                .fetch_all(&mut *connection)
                 .await?
         }
         None => Vec::new(),
     };
-    connection.close().await?;
     Ok(versions)
+}
+
+/// The migrations the SQLite database at [path] records; none for a new,
+/// empty file.
+async fn recorded_migrations(path: &Path) -> Result<Vec<String>> {
+    let readonly_result: Result<Vec<String>> = async {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let versions = query_recorded_migrations(&mut connection).await;
+        let _ = connection.close().await;
+        versions
+    }
+    .await;
+
+    match readonly_result {
+        Ok(versions) => Ok(versions),
+        Err(readonly_err) => {
+            // After an unclean shutdown (e.g. force-quit mid-scan) in WAL mode,
+            // SQLite cannot perform WAL recovery on a read-only connection and
+            // fails with SQLITE_READONLY_RECOVERY / SQLITE_CANTOPEN. Reopening
+            // without read_only lets SQLite replay committed WAL frames while
+            // we still only run SELECT queries and refuse newer schemas before
+            // migrating.
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if !PathBuf::from(wal_os).exists() {
+                return Err(readonly_err);
+            }
+            warn!(
+                "Read-only migration check failed on WAL database ({readonly_err:#}); retrying with WAL recovery"
+            );
+            let mut connection = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5))
+                .connect()
+                .await?;
+            let versions = query_recorded_migrations(&mut connection).await;
+            let _ = connection.close().await;
+            versions
+        }
+    }
 }
 
 /// A library database written by a newer Rune records migrations this
@@ -755,6 +794,91 @@ mod journal_mode_tests {
         // synchronous: EXTRA == 3, required for crash safety without WAL
         assert_eq!(pragma_i64(&db, "synchronous").await?, 3);
         db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_database_recovers_after_unclean_shutdown_without_shm() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("library").to_string_lossy().into_owned();
+        let fsio = FsIo::new();
+        create_redirect(&fsio, &root).await?;
+        let storage_info = get_storage_info(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+        )?;
+        let db_path = storage_info.get_main_db_path();
+
+        // Open normally in WAL mode and commit a write while keeping frames in -wal.
+        let db = connect_main_db(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+            "node",
+        )
+        .await?;
+        assert_eq!(mode(&db).await?.to_ascii_lowercase(), "wal");
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "PRAGMA wal_autocheckpoint = 0".to_string(),
+        ))
+        .await?;
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "CREATE TABLE IF NOT EXISTS crash_probe (id INTEGER PRIMARY KEY, val TEXT)".to_string(),
+        ))
+        .await?;
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO crash_probe (id, val) VALUES (1, 'survived')".to_string(),
+        ))
+        .await?;
+
+        // Snapshot .0.db and .0.db-wal WITHOUT .0.db-shm while the live connection
+        // still holds uncheckpointed WAL frames (exact state left by SIGKILL/force-quit).
+        let mut wal_path = db_path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        let wal_path = PathBuf::from(wal_path);
+        assert!(wal_path.exists(), "WAL file must exist before snapshot");
+        let db_bytes = fs::read(&db_path)?;
+        let wal_bytes = fs::read(&wal_path)?;
+        db.close().await?;
+
+        // Restore the uncheckpointed .0.db + .0.db-wal with no .0.db-shm.
+        let mut shm_path = db_path.as_os_str().to_os_string();
+        shm_path.push("-shm");
+        let _ = fs::remove_file(PathBuf::from(shm_path));
+        fs::write(&db_path, db_bytes)?;
+        fs::write(&wal_path, wal_bytes)?;
+
+        // Reopening must recover cleanly instead of failing on read-only migration check.
+        let reopened = connect_main_db(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+            "node",
+        )
+        .await?;
+        let integrity: String = reopened
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA integrity_check".to_string(),
+            ))
+            .await?
+            .context("integrity_check row")?
+            .try_get("", "integrity_check")?;
+        assert_eq!(integrity, "ok");
+        let recovered: String = reopened
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT val FROM crash_probe WHERE id = 1".to_string(),
+            ))
+            .await?
+            .context("crash_probe row")?
+            .try_get("", "val")?;
+        assert_eq!(recovered, "survived");
+        reopened.close().await?;
         Ok(())
     }
 }
