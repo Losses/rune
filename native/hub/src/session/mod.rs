@@ -871,8 +871,10 @@ impl PlayerSession {
             .await
             .set_host_bridge(Arc::new(hosted::JsonHostBridge::to_app()));
         let controls = if os_media_controls {
+            // Flatpak grants org.mpris.MediaPlayer2.rune_player.*; a UUID can start with a digit,
+            // so give the instance component a letter prefix.
             match MediaControlManager::with_name(&format!(
-                "rune_player_{}_{}",
+                "rune_player.instance_{}_{}",
                 node.node_id.replace('-', "_"),
                 name
             ))
