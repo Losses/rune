@@ -20,19 +20,20 @@ use crate::apple_music_translate::mix_collections::{RECENTLY_PLAYED_GROUP, UNTIT
 use crate::backends::remote::open_remote_library_for_fingerprint;
 use crate::macros::{RequestSlots, capability_snapshot};
 use crate::messages::{
-    AddItemToMixRequest, AddItemToPlaylistRequest, CallerQueue, CapabilityReason,
-    CollectionGroup, CollectionType, ComplexQuery, ComplexQueryRequest, CreatePlaylistRequest,
-    ExcludedItems, FetchAllMixesRequest, FetchMixQueriesRequest, GetMixByIdRequest,
-    RemoveMixRequest, UpdateMixRequest, FetchAllPlaylistsRequest,
-    FetchCollectionByIdsRequest, FetchCollectionGroupSummaryRequest, FetchCollectionGroupsRequest,
-    FetchMediaFileByIdsRequest, FetchMediaFilesRequest, FetchParsedMediaFileRequest,
-    FetchPlaylistOccurrencesRequest, GetLyricByTrackIdRequest, GetLyricByTrackIdResponse,
-    GetMediaFilesCountRequest, GetPlaylistByIdRequest, GetPrimaryColorByTrackIdRequest,
+    AddItemToMixRequest, AddItemToPlaylistRequest, BuildCollectionM3u8Request,
+    BuildCollectionM3u8Response, CallerQueue, CapabilityReason, CollectionGroup, CollectionType,
+    ComplexQuery, ComplexQueryRequest, CreatePlaylistRequest, ExcludedItems, FetchAllMixesRequest,
+    FetchAllPlaylistsRequest, FetchCollectionByIdsRequest, FetchCollectionGroupSummaryRequest,
+    FetchCollectionGroupsRequest, FetchMediaFileByIdsRequest, FetchMediaFilesRequest,
+    FetchMixQueriesRequest, FetchParsedMediaFileRequest, FetchPlaylistOccurrencesRequest,
+    GetLyricByTrackIdRequest, GetLyricByTrackIdResponse, GetMediaFilesCountRequest,
+    GetMixByIdRequest, GetPlaylistByIdRequest, GetPrimaryColorByTrackIdRequest,
     LibraryContentChanged, LibraryHomeListMode, LibraryHomeQuery, LibraryTaskState,
     LibraryTaskStateChanged, MixQuery, MixQueryRequest, PlayingItemRef,
-    RemoveItemFromPlaylistRequest, RemovePlaylistRequest, ReorderPlaylistItemPositionRequest,
-    RequestCapability, RequestFailureCause, ResolveMixQueryRequest, SearchCollectionSummaryRequest,
-    SearchMediaFileSummaryRequest, SetLikedRequest, UpdatePlaylistRequest,
+    RemoveItemFromPlaylistRequest, RemoveMixRequest, RemovePlaylistRequest,
+    ReorderPlaylistItemPositionRequest, RequestCapability, RequestFailureCause,
+    ResolveMixQueryRequest, SearchCollectionSummaryRequest, SearchMediaFileSummaryRequest,
+    SetLikedRequest, UpdateMixRequest, UpdatePlaylistRequest,
 };
 use crate::node::NodeContext;
 use crate::request_error::{ExpectedRequestError, classify, request_failure_cause};
@@ -1786,6 +1787,7 @@ fn apple_music_slots_translate_browsing_and_leave_the_rest_unsupported() {
         ReorderPlaylistItemPositionRequest::slot(&slots),
         RemoveItemFromPlaylistRequest::slot(&slots),
         FetchPlaylistOccurrencesRequest::slot(&slots),
+        BuildCollectionM3u8Request::slot(&slots),
         // Rune's own mixes, kept on this device, and the ones Apple recommends.
         FetchAllMixesRequest::slot(&slots),
         GetMixByIdRequest::slot(&slots),
@@ -1864,6 +1866,7 @@ async fn apple_music_capabilities_show_browsing_and_hide_the_rest() -> Result<()
         capabilities.create_playlist_request,
         capabilities.add_item_to_playlist_request,
         capabilities.fetch_playlist_occurrences_request,
+        capabilities.build_collection_m3u8_request,
         capabilities.fetch_all_mixes_request,
         capabilities.create_mix_request,
         capabilities.add_item_to_mix_request,
@@ -1893,6 +1896,100 @@ async fn apple_music_capabilities_show_browsing_and_hide_the_rest() -> Result<()
             reason: CapabilityReason::DeviceOnly,
         }
     );
+    apple.finish().await
+}
+
+#[tokio::test]
+async fn apple_music_collection_export_answers_the_gui_with_ordered_m3u8() -> Result<()> {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time;
+
+    use super::gui_listener_tests::start;
+
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple_with(dir.path(), recommending()).await?;
+    let album = apple.binding.intern(AppleIdKind::Album, "l.alb1")?;
+    let artist = apple.binding.intern(AppleIdKind::Artist, "r.art1")?;
+    let playlist = apple
+        .binding
+        .intern(AppleIdKind::Playlist, "catalog:pl.cat1")?;
+    let stored = create_mix(&apple, "Later", vec![query("lib::album", album)]).await?;
+    let groups = mix_groups(&apple, &["Made for You"]).await?;
+    let recommended = groups[0].collections[0].id;
+
+    // Only the first track is in the first page; the continuation has the second.
+    let mut first = apple.fake.catalog_song("900").context("Dawn Chorus")?;
+    let url = "https://music.apple.com/it/album/dawn/1500?i=900";
+    first["attributes"]["url"] = json!(url);
+    *apple.fake.respond_path.lock().unwrap() = Some((
+        "/v1/catalog/it/playlists/pl.cat1/tracks".into(),
+        200,
+        json!({ "data": [first], "next": "/v1/catalog/it/songs?ids=777" }).to_string(),
+    ));
+    let catalog = concat!(
+        "#EXTM3U\n#EXTINF:100,Dawn Singer - Dawn Chorus\n",
+        "https://music.apple.com/it/album/dawn/1500?i=900\n",
+        "#EXTINF:100,Catalog Artist - Catalog Tune\nhttps://music.apple.com/it/song/777\n",
+    );
+    let library = concat!(
+        "#EXTM3U\n#EXTINF:200,Artist One - First Light\nhttps://music.apple.com/it/song/ci.s1\n",
+        "#EXTINF:200,Artist One - Second Wind\nhttps://music.apple.com/it/song/ci.s2\n",
+    );
+    let mut gui = start::<BuildCollectionM3u8Request>(&apple.ui);
+
+    // Each page is below the HTTP timeout, but together they exceed the old GUI deadline.
+    // Let real I/O reach each held response before advancing the clock so only that page waits.
+    let paths = ["/v1/catalog/it/playlists/pl.cat1/tracks", "/v1/catalog/it/songs"];
+    let releases = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+    *apple.fake.hold_once.lock().unwrap() = Some((paths[0].into(), releases[0].clone()));
+    let started = time::Instant::now();
+    gui.send(BuildCollectionM3u8Request {
+        collection_type: CollectionType::Playlist,
+        collection_id: playlist,
+        call_id: Some(1),
+    });
+    for (index, release) in releases.iter().enumerate() {
+        wait_until(paths[index], || async {
+            Ok(apple.fake.hold_once.lock().unwrap().is_none().then_some(()))
+        })
+        .await?;
+        if let Some((path, next)) = paths.get(index + 1).zip(releases.get(index + 1)) {
+            *apple.fake.hold_once.lock().unwrap() = Some(((*path).into(), next.clone()));
+        }
+        time::pause();
+        time::advance(Duration::from_secs(16)).await;
+        time::resume();
+        release.notify_one();
+    }
+    let result: BuildCollectionM3u8Response = gui.receive("BuildCollectionM3u8Response").await;
+    assert!(started.elapsed() > Duration::from_secs(30));
+    assert_eq!(result.call_id, Some(1));
+    assert_eq!(result.contents, catalog);
+
+    for (index, (collection_type, collection_id, expected)) in [
+        (CollectionType::Album, album, library),
+        (CollectionType::Artist, artist, library),
+        (CollectionType::Mix, stored.id, library),
+        (CollectionType::Mix, recommended, catalog),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = Some(index as u64 + 2);
+        gui.send(BuildCollectionM3u8Request {
+            collection_type,
+            collection_id,
+            call_id,
+        });
+        let result: BuildCollectionM3u8Response = gui.receive("BuildCollectionM3u8Response").await;
+        assert_eq!(result.call_id, call_id);
+        assert_eq!(
+            result.contents, expected,
+            "{collection_type:?} #{collection_id}"
+        );
+    }
+    gui.stop().await;
     apple.finish().await
 }
 
@@ -7657,6 +7754,38 @@ async fn mix_pages_of_a_long_rune_playlist_fill_across_its_lookup_steps() -> Res
     // once, in the lookup of its step, and for no song of the list at all.
     assert_eq!(asked_by_id(&apple, "i.gone1"), (2, 1));
     assert_eq!(asked_by_id(&apple, "i.gone2"), (2, 1));
+
+    let exported = apple
+        .run(&BuildCollectionM3u8Request {
+            collection_type: CollectionType::Playlist,
+            collection_id: long,
+            call_id: None,
+        })
+        .await?
+        .contents;
+    let lines: Vec<_> = exported.lines().collect();
+    assert_eq!(lines.len(), 1 + 72 * 2);
+    assert_eq!(lines[0], "#EXTM3U");
+    for (position, pair) in lines[1..].as_chunks::<2>().0.iter().enumerate() {
+        match position {
+            10 => assert_eq!(
+                *pair,
+                ["#EXTINF:-1,i.gone1", "apple-music:library-song/i.gone1"]
+            ),
+            66 => assert_eq!(
+                *pair,
+                ["#EXTINF:-1,i.gone2", "apple-music:library-song/i.gone2"]
+            ),
+            _ => {
+                let n = position - usize::from(position > 10) - usize::from(position > 66);
+                assert_eq!(pair[0], format!("#EXTINF:200,Artist Two - Extra {n}"));
+                assert_eq!(
+                    pair[1],
+                    format!("https://music.apple.com/it/song/ci.x{n:04}")
+                );
+            }
+        }
+    }
     apple.finish().await
 }
 
@@ -7691,6 +7820,60 @@ async fn a_song_taken_for_missing_is_found_again_once_it_is_listed() -> Result<(
         titles().await?,
         [Some("First Light".to_owned()), Some("Ninth Moon".to_owned())]
     );
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apple_music_playlist_export_reports_a_failed_song_lookup() -> Result<()> {
+    use super::gui_listener_tests::start;
+    use crate::messages::{RequestErrorKind, RequestFailedResponse};
+
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple(dir.path()).await?;
+    let night = make_rune_playlist(&apple, "Night Drive", "Mood").await?;
+    apple.fake.old_songs.store(true, Ordering::SeqCst);
+    let id = apple.binding.intern_track("i.lost")?;
+    let listed = apple
+        .run(&FetchMediaFileByIdsRequest {
+            call_id: None,
+            ids: vec![id],
+            bake_cover_arts: false,
+        })
+        .await?;
+    assert_eq!(listed.media_files[0].title, "Lost Song");
+    add_song(&apple, night.id, "i.lost", None).await?;
+    apple.fake.old_songs.store(false, Ordering::SeqCst);
+    apple.binding.sign_out();
+    apple
+        .binding
+        .sign_in(Tokens::new(DEVELOPER_TOKEN, USER_TOKEN).context("tokens")?);
+
+    let mut gui = start::<BuildCollectionM3u8Request>(&apple.ui);
+    *apple.fake.respond_path.lock().unwrap() =
+        Some(("/v1/me/library/songs".into(), 500, String::new()));
+    let request = |call_id| BuildCollectionM3u8Request {
+        collection_type: CollectionType::Playlist,
+        collection_id: night.id,
+        call_id: Some(call_id),
+    };
+    gui.send(request(17));
+    let failure: RequestFailedResponse = gui.receive("RequestFailedResponse").await;
+    assert_eq!(failure.call_id, Some(17));
+    assert_eq!(failure.kind, RequestErrorKind::Unavailable);
+
+    // A failed read does not mark the song missing. Try again with Apple answering that it
+    // really is gone; this time the export keeps the metadata recorded when it was added.
+    *apple.fake.respond_path.lock().unwrap() = None;
+    let before = asked_by_id(&apple, "i.lost").1;
+    gui.send(request(18));
+    let result: BuildCollectionM3u8Response = gui.receive("BuildCollectionM3u8Response").await;
+    assert_eq!(result.call_id, Some(18));
+    assert_eq!(asked_by_id(&apple, "i.lost").1, before + 1);
+    assert_eq!(
+        result.contents,
+        "#EXTM3U\n#EXTINF:-1,Old Artist - Lost Song\napple-music:library-song/i.lost\n"
+    );
+    gui.stop().await;
     apple.finish().await
 }
 
@@ -7783,6 +7966,56 @@ async fn an_entry_whose_song_is_gone_plays_its_catalog_copy_or_keeps_its_name() 
     assert_eq!(
         mix_tracks(apple.run(&mix("lib::playlist", night.id)).await?),
         ["catalog:777"]
+    );
+    let exported = apple
+        .run(&BuildCollectionM3u8Request {
+            collection_type: CollectionType::Playlist,
+            collection_id: night.id,
+            call_id: None,
+        })
+        .await?
+        .contents;
+    assert_eq!(
+        exported,
+        concat!(
+            "#EXTM3U\n#EXTINF:100,Catalog Artist - Catalog Tune\nhttps://music.apple.com/it/song/777\n",
+            "#EXTINF:-1,Old Artist - Lost Song\napple-music:library-song/i.lost\n",
+        )
+    );
+    let playlist_query = query("lib::playlist", night.id);
+    let single = create_mix(&apple, "Night Drive Mix", vec![playlist_query.clone()]).await?;
+    let dawn = apple.binding.intern_track("i.s1")?;
+    let catalog_copy = apple.binding.intern_track("catalog:777")?;
+    let union = create_mix(
+        &apple,
+        "More Night Drive",
+        vec![
+            playlist_query,
+            query("lib::track", dawn),
+            query("lib::track", catalog_copy),
+        ],
+    )
+    .await?;
+    let export_mix = async |id| {
+        Ok::<_, anyhow::Error>(
+            apple
+                .run(&BuildCollectionM3u8Request {
+                    collection_type: CollectionType::Mix,
+                    collection_id: id,
+                    call_id: None,
+                })
+                .await?
+                .contents,
+        )
+    };
+    assert_eq!(export_mix(single.id).await?, exported);
+    // A union keeps its single-tracks-first order and does not repeat a resolved track.
+    assert_eq!(
+        export_mix(union.id).await?,
+        format!(
+            "#EXTM3U\n#EXTINF:200,Artist One - First Light\nhttps://music.apple.com/it/song/ci.s1\n{}",
+            exported.strip_prefix("#EXTM3U\n").context("header")?
+        )
     );
     apple.finish().await
 }

@@ -20,8 +20,9 @@ use anyhow::Error;
 use anyhow::{Context, Result};
 
 use crate::library_pool::LibraryHandle;
+use crate::rpc::UnsupportedReason;
 use crate::utils::{GlobalParams, ParamsExtractor, process_cover_art_map, require_library};
-use crate::{Session, Signal, messages::*};
+use crate::{Session, Signal, TypedRequest, messages::*};
 use ::database::actions::playlists::{get_all_playlists, get_playlist_by_id};
 use std::collections;
 use tokio::fs;
@@ -32,6 +33,30 @@ type PlaylistArgs = Option<LibraryHandle>;
 
 fn playlist_args(params: &GlobalParams) -> PlaylistArgs {
     params.library.clone()
+}
+
+impl ParamsExtractor for BuildCollectionM3u8Request {
+    type Params = ();
+
+    fn extract_params(&self, _: &GlobalParams) -> Self::Params {}
+}
+
+impl Signal for BuildCollectionM3u8Request {
+    type Params = ();
+    type Response = BuildCollectionM3u8Response;
+
+    async fn handle(
+        &self,
+        _: Self::Params,
+        _: Option<Session>,
+        _: &Self,
+    ) -> Result<Option<Self::Response>> {
+        Err(ExpectedRequestError::Unsupported {
+            request: Self::wire_name(),
+            reason: UnsupportedReason::NotImplemented,
+        }
+        .into())
+    }
 }
 
 impl ParamsExtractor for FetchAllPlaylistsRequest {

@@ -196,6 +196,7 @@ pub struct RequestCapabilities {
     pub relayed_load_resolved_items_request: RequestCapability,
     pub relayed_playlist_revision_request: RequestCapability,
     pub get_online_lyrics_request: RequestCapability,
+    pub build_collection_m3u8_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -203,9 +204,9 @@ impl RequestCapabilities {
     /// out: those appended since protocol 2.0, the two artist page requests of 2.1, the request
     /// that pauses and reports what it stopped, the three service library requests and the one
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
-    /// request, the two relayed control requests, and the request that reads the online lyrics
-    /// setting.
-    const APPENDED_SINCE_2_0: usize = 13;
+    /// request, the two relayed control requests, the request that reads the online lyrics
+    /// setting and the collection export request.
+    const APPENDED_SINCE_2_0: usize = 14;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -317,6 +318,7 @@ mod tests {
             current.relayed_load_resolved_items_request,
             current.relayed_playlist_revision_request,
             current.get_online_lyrics_request,
+            current.build_collection_m3u8_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -336,6 +338,7 @@ mod tests {
                 relayed_load_resolved_items_request: TOO_OLD,
                 relayed_playlist_revision_request: TOO_OLD,
                 get_online_lyrics_request: TOO_OLD,
+                build_collection_m3u8_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -364,6 +367,7 @@ mod tests {
             current.relayed_load_resolved_items_request,
             current.relayed_playlist_revision_request,
             current.get_online_lyrics_request,
+            current.build_collection_m3u8_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -380,6 +384,7 @@ mod tests {
                 relayed_load_resolved_items_request: TOO_OLD,
                 relayed_playlist_revision_request: TOO_OLD,
                 get_online_lyrics_request: TOO_OLD,
+                build_collection_m3u8_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -445,6 +450,10 @@ mod tests {
             },
             RequestCapabilities {
                 get_online_lyrics_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                build_collection_m3u8_request: refused,
                 ..current.clone()
             },
         ];

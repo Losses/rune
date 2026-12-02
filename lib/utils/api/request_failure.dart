@@ -34,10 +34,12 @@ class RequestFailure implements Exception {
   String toString() => 'RequestFailure($request, $kind: $detail)';
 }
 
+/// Waits for the reply with the sent call id. A null [timeout] delegates the
+/// deadline to the hub; use it only for requests bounded there.
 Future<T> awaitResponse<T>(
   String request,
   Stream<T> responses, {
-  Duration timeout = const Duration(seconds: 30),
+  Duration? timeout = const Duration(seconds: 30),
   Stream<RequestFailedResponse>? failures,
   required int? Function(T value) responseCallId,
   required void Function(Uint64 callId) send,
@@ -78,7 +80,9 @@ Future<T> awaitResponse<T>(
           );
   try {
     send(callId);
-    return await result.future.timeout(timeout);
+    return await (timeout == null
+        ? result.future
+        : result.future.timeout(timeout));
   } finally {
     await responseSubscription.cancel();
     await failureSubscription.cancel();

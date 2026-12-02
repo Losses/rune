@@ -62,6 +62,13 @@ final _subsonic = snapshot().copyWith(
 /// What a library of files declares: every control works.
 final _files = snapshot();
 
+const _appleMusicRecord = LibraryRecordSummary(
+  shareSync: false,
+  recordId: 'apple-music-record',
+  alias: 'Apple Music',
+  kind: LibraryRecordKindSummaryAppleMusic(),
+);
+
 /// A library that another device cannot play.
 final _keptHere = _subsonic.copyWith(
   castResolvedItemsRequest: const RequestCapabilityHidden(),
@@ -276,6 +283,27 @@ Future<Set<String>> _exportEntries(
 final _desktop = Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
 void main() {
+  testWidgets(
+    'offers a playlist file for Apple Music without a directory tree',
+    (tester) async {
+      final capabilities = snapshot().copyWith(
+        getAnalyzeCountRequest: const RequestCapabilityHidden(),
+        castResolvedItemsRequest: const RequestCapabilityDisabled(
+          reason: CapabilityReason.deviceOnly,
+        ),
+        fetchDirectoryTreeRequest: const RequestCapabilityHidden(),
+        buildCollectionM3u8Request: const RequestCapabilityAvailable(),
+      );
+      final entries = await _exportEntries(
+        tester,
+        record: _appleMusicRecord,
+        capabilities: _declared(_appleMusicRecord, capabilities),
+      );
+      expect(entries, containsAll([_playlistFile, 'Cover Art Wall']));
+    },
+    skip: !_desktop,
+  );
+
   group('a Subsonic library', () {
     testWidgets('leaves roaming out of a collection menu and keeps Play On', (
       tester,
@@ -361,6 +389,19 @@ void main() {
       expect(
         await _exportEntries(tester, record: folderRecord),
         contains(_playlistFile),
+      );
+    }, skip: !_desktop);
+
+    testWidgets('keeps the playlist file without a hub exporter', (
+      tester,
+    ) async {
+      expect(
+        await _exportEntries(
+          tester,
+          record: folderRecord,
+          capabilities: _declared(folderRecord, _files),
+        ),
+        containsAll([_playlistFile, 'Cover Art Wall']),
       );
     }, skip: !_desktop);
   });

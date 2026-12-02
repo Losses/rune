@@ -1,5 +1,7 @@
 //! Endpoint methods of [`AppleMusicClient`].
 
+use std::collections::HashSet;
+
 use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
 use reqwest::Method;
@@ -123,7 +125,7 @@ impl AppleMusicClient {
         T: DeserializeOwned + Send + 'static,
     {
         let client = self.clone();
-        stream::try_unfold(Some(first), move |current| {
+        stream::try_unfold((Some(first), HashSet::new()), move |(current, mut seen)| {
             let client = client.clone();
             let carry = carry.clone();
             async move {
@@ -133,11 +135,13 @@ impl AppleMusicClient {
                 let page: Page<T> = client
                     .execute_json(Method::GET, &current, None, auth)
                     .await?;
+                seen.insert(current);
                 let next = page
                     .next
-                    .map(|n| carry_query(&n, &carry))
-                    .filter(|n| *n != current && !page.data.is_empty());
-                Ok(Some((page.data, next)))
+                    .filter(|next| !next.is_empty())
+                    .map(|next| carry_query(&next, &carry))
+                    .filter(|next| !seen.contains(next));
+                Ok(Some((page.data, (next, seen))))
             }
         })
         .boxed()
@@ -181,9 +185,9 @@ impl AppleMusicClient {
                 .execute_json(Method::GET, &first, None, Auth::User)
                 .await?;
             let total = page.meta.as_ref().and_then(|meta| meta.total);
-            let step = page.next.as_deref().and_then(next_offset);
-            let rest = match (page.next.as_deref(), total, step) {
-                _ if page.data.is_empty() => stream::empty().boxed(),
+            let next = page.next.as_deref().filter(|next| !next.is_empty());
+            let step = next.and_then(next_offset);
+            let rest = match (next, total, step) {
                 (Some(_), Some(total), Some(step)) if step > 0 => {
                     let offsets = (1..)
                         .map_while(move |n: u32| step.checked_mul(n))
@@ -628,7 +632,7 @@ impl AppleMusicClient {
             else {
                 continue;
             };
-            if let Some(next) = tracks.next.take().filter(|_| !tracks.data.is_empty()) {
+            if let Some(next) = tracks.next.take().filter(|next| !next.is_empty()) {
                 let rest: Vec<Song> = self
                     .paged(Auth::Developer, next, Vec::new())
                     .try_collect()
@@ -714,13 +718,7 @@ impl AppleMusicClient {
     /// the pages Apple gives, following `next` for at most [`CATALOG_ARTIST_ALBUMS_MAX_PAGES`]
     /// pages. No page size is asked for: Apple documents none for this relationship.
     pub async fn catalog_artist_albums(&self, id: &str) -> Result<Vec<Album>> {
-        let storefront = self.storefront().await?;
-        let path = format!(
-            "/v1/catalog/{}/artists/{}/albums",
-            segment(&storefront),
-            segment(id)
-        );
-        let mut pages = self.page_stream::<Album>(Auth::Developer, path, Vec::new());
+        let mut pages = self.catalog_artist_album_pages(id).await?;
         let mut albums = Vec::new();
         let mut read = 0;
         while let Some(page) = pages.try_next().await? {
@@ -735,6 +733,21 @@ impl AppleMusicClient {
             }
         }
         Ok(albums)
+    }
+
+    /// Every page of a catalog artist's albums, in Apple's order, for reads that must not be
+    /// truncated to the browsing limit.
+    pub async fn catalog_artist_album_pages(
+        &self,
+        id: &str,
+    ) -> Result<BoxStream<'static, Result<Vec<Album>>>> {
+        let storefront = self.storefront().await?;
+        let path = format!(
+            "/v1/catalog/{}/artists/{}/albums",
+            segment(&storefront),
+            segment(id)
+        );
+        Ok(self.page_stream(Auth::Developer, path, Vec::new()))
     }
 
     /// Reads a catalog artist with the release views `views`, asking Apple for its texts in

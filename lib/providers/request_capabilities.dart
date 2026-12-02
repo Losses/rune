@@ -175,9 +175,17 @@ bool canOpenArtistPage(BuildContext context, {bool listen = false}) =>
 bool canStartRoaming(BuildContext context) =>
     _libraryAnswers(context, (p) => p.getAnalyzeCountRequest);
 
-/// Whether the open library is made of files that a playlist file can list. The
-/// directory tree stands for that: only a library of files has one.
+/// Whether the open library can build its own M3U8 text in the hub.
+bool canBuildCollectionM3u8(BuildContext context) => _libraryAnswers(
+  context,
+  (p) => p.buildCollectionM3u8Request,
+  whenUnknown: false,
+);
+
+/// Whether the open library can export a playlist file, either in the hub or
+/// through the existing file-library export (identified by its directory tree).
 bool canExportPlaylistFile(BuildContext context) =>
+    canBuildCollectionM3u8(context) ||
     _libraryAnswers(context, (p) => p.fetchDirectoryTreeRequest);
 
 /// Whether the open library can be played on another device.

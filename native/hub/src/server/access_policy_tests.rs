@@ -2833,6 +2833,7 @@ mod access_policy_tests {
             "SignOutServiceLibraryRequest" => RequestAccess::NodeLocal,
             "GetOnlineLyricsRequest" => RequestAccess::NodeLocal,
             "SetOnlineLyricsRequest" => RequestAccess::NodeLocal,
+            "BuildCollectionM3u8Request" => RequestAccess::NodeLocal,
             "GetOpenLibraryRequest" => RequestAccess::Control,
             _ => return None,
         })
