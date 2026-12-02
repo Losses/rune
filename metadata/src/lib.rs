@@ -6,6 +6,7 @@ mod credit_roles;
 mod delimiters;
 pub mod describe;
 pub mod genre;
+pub mod ignore;
 pub mod model;
 pub mod reader;
 mod release_type;
