@@ -300,10 +300,18 @@ impl AndroidFsIo {
         let std_file = with_saf(Operation::Item("open cache database"), |_| {
             db_file.open("rw")
         })?;
-        let native_path = native_sqlite_path(root_uri, &std_file, db_path)?;
+        let sqlite_path = match native_sqlite_path(root_uri, &std_file, db_path) {
+            Ok(path) => path,
+            // A provider with no writable local view keeps the descriptor
+            // route, so opening its library does not fail outright.
+            Err(FileIoError::NotSupported(_)) => {
+                PathBuf::from(format!("/proc/self/fd/{}", std_file.as_raw_fd()))
+            }
+            Err(error) => return Err(error),
+        };
 
         let db =
-            Connection::open(&native_path).map_err(|e| FileIoError::Database(e.to_string()))?;
+            Connection::open(&sqlite_path).map_err(|e| FileIoError::Database(e.to_string()))?;
 
         // Schema v2 caches entry metadata (filename/is_dir/size) so listings
         // don't need a provider IPC per entry. Old caches lack these columns;
