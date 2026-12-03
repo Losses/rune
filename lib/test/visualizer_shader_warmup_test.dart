@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:rune/constants/configurations.dart';
@@ -25,6 +27,19 @@ class _InMemorySettings implements SettingsManager {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// The persisted per-shader progress: the signature and the warmed assets.
+Future<(String?, Set<String>)> _persistedProgress(
+  _InMemorySettings settings,
+) async {
+  final stored = await settings.getValue<String>(kVisualizerShadersWarmedKey);
+  if (stored == null) return (null, <String>{});
+  final map = jsonDecode(stored) as Map<String, Object?>;
+  return (
+    map['signature'] as String,
+    (map['assets'] as List).cast<String>().toSet(),
+  );
 }
 
 void main() {
@@ -100,18 +115,64 @@ void main() {
       );
       expect(assets, contains('lib/shaders/visualizer/torii_sea.frag'));
     });
+
+    test('the slowest FXC shaders compile after every fast scene', () {
+      final assets = VisualizerShaderWarmup.shaderAssetsForTier(
+        VisualizerTier.t3,
+        const {},
+      );
+      final slowAssets = <String>{
+        for (final spec in [SceneRegistry.crtWall, SceneRegistry.paperclip])
+          for (final pass in spec.passes)
+            pass.shaderAssetForTier(VisualizerTier.t3),
+      };
+      // Every CRT Wall and Paperclip pass sits at the tail of the list.
+      expect(
+        assets.sublist(assets.length - slowAssets.length).toSet(),
+        slowAssets,
+      );
+      const crtWallView = 'lib/shaders/visualizer/crt_wall_view.frag';
+      const paperclipView = 'lib/shaders/visualizer/paperclip_view.frag';
+      const fastAssets = [
+        kCompositeShaderAsset,
+        kBloomShaderAsset,
+        kBloomUpShaderAsset,
+        'lib/shaders/visualizer/armillary.frag',
+        'lib/shaders/visualizer/emoji_tunnel.frag',
+        'lib/shaders/visualizer/torii_sea.frag',
+        'lib/shaders/visualizer/growth_view.frag',
+        'lib/shaders/visualizer/neon_street_grade.frag',
+      ];
+      for (final fast in fastAssets) {
+        expect(
+          assets.indexOf(fast),
+          lessThan(assets.indexOf(crtWallView)),
+          reason: fast,
+        );
+        expect(
+          assets.indexOf(fast),
+          lessThan(assets.indexOf(paperclipView)),
+          reason: fast,
+        );
+      }
+    });
   });
 
   group('start and cancel', () {
-    test('cancel stops the remaining shaders and does not persist', () async {
+    test('cancel keeps the compiled shaders persisted and the next start '
+        'compiles only the remaining ones', () async {
       final settings = _InMemorySettings();
       final compiled = <String>[];
       final warmup = VisualizerShaderWarmup.forTesting(settings);
       warmup.pauseBetweenShaders = Duration.zero;
+      var cancelOnce = true;
       warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
         compiled.add(asset);
-        // The scan ended while the first shader compiled.
-        warmup.cancel();
+        if (cancelOnce) {
+          cancelOnce = false;
+          // The scan ended while the first shader compiled.
+          warmup.cancel();
+        }
       };
       await warmup.start(
         tier: VisualizerTier.t3,
@@ -122,16 +183,56 @@ void main() {
         VisualizerTier.t3,
         const {},
       );
-      expect(compiled, isNotEmpty);
-      expect(compiled.length, lessThan(all.length));
-      expect(
-        await settings.getValue<String>(kVisualizerShadersWarmedKey),
-        isNull,
+      expect(compiled, [all.first]);
+      final (signature, warmed) = await _persistedProgress(settings);
+      expect(signature, 'build-a:t3');
+      expect(warmed, {all.first});
+
+      // A fresh instance resumes from the persisted progress, as after an
+      // app restart.
+      compiled.clear();
+      final resumed = recordingWarmup(settings, compiled);
+      await resumed.start(
+        tier: VisualizerTier.t3,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
       );
+      expect(compiled, all.skip(1));
+      final (resumeSignature, resumeWarmed) = await _persistedProgress(
+        settings,
+      );
+      expect(resumeSignature, 'build-a:t3');
+      expect(resumeWarmed, all.toSet());
+    });
+
+    test('each shader is persisted as soon as it compiles', () async {
+      final settings = _InMemorySettings();
+      final compiled = <String>[];
+      final warmup = VisualizerShaderWarmup.forTesting(settings);
+      warmup.pauseBetweenShaders = Duration.zero;
+      warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
+        // Everything compiled before this shader is already on disk.
+        final (signature, warmed) = await _persistedProgress(settings);
+        if (compiled.isNotEmpty) {
+          expect(signature, 'build-a:t3');
+          expect(warmed, compiled.toSet());
+        }
+        compiled.add(asset);
+      };
+      await warmup.start(
+        tier: VisualizerTier.t3,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
+      );
+      final all = VisualizerShaderWarmup.shaderAssetsForTier(
+        VisualizerTier.t3,
+        const {},
+      );
+      expect(compiled, all);
     });
 
     test(
-      'finishing all shaders persists the signature; a second start is a no-op',
+      'finishing all shaders persists them; a second start is a no-op',
       () async {
         final settings = _InMemorySettings();
         final compiled = <String>[];
@@ -146,10 +247,9 @@ void main() {
           const {},
         );
         expect(compiled, all);
-        expect(
-          await settings.getValue<String>(kVisualizerShadersWarmedKey),
-          'build-a:t3',
-        );
+        final (signature, warmed) = await _persistedProgress(settings);
+        expect(signature, 'build-a:t3');
+        expect(warmed, all.toSet());
 
         compiled.clear();
         await warmup.start(
@@ -162,7 +262,7 @@ void main() {
     );
 
     test(
-      'changing the tier or the build signature re-runs the warmup',
+      'changing the tier or the build signature resets the progress',
       () async {
         final settings = _InMemorySettings();
         final compiled = <String>[];
@@ -172,10 +272,6 @@ void main() {
           disabledScenePaths: const {},
           buildSignature: 'build-a',
         );
-        expect(
-          await settings.getValue<String>(kVisualizerShadersWarmedKey),
-          'build-a:t3',
-        );
 
         compiled.clear();
         await warmup.start(
@@ -183,11 +279,15 @@ void main() {
           disabledScenePaths: const {},
           buildSignature: 'build-a',
         );
-        expect(compiled, isNotEmpty);
-        expect(
-          await settings.getValue<String>(kVisualizerShadersWarmedKey),
-          'build-a:t2',
+        final t2Assets = VisualizerShaderWarmup.shaderAssetsForTier(
+          VisualizerTier.t2,
+          const {},
         );
+        // The whole T2 set compiles again, not just the T3/T2 difference.
+        expect(compiled, t2Assets);
+        final (t2Signature, t2Warmed) = await _persistedProgress(settings);
+        expect(t2Signature, 'build-a:t2');
+        expect(t2Warmed, t2Assets.toSet());
 
         compiled.clear();
         await warmup.start(
@@ -195,42 +295,112 @@ void main() {
           disabledScenePaths: const {},
           buildSignature: 'build-b',
         );
-        expect(compiled, isNotEmpty);
-        expect(
-          await settings.getValue<String>(kVisualizerShadersWarmedKey),
-          'build-b:t2',
-        );
+        expect(compiled, t2Assets);
+        final (bSignature, bWarmed) = await _persistedProgress(settings);
+        expect(bSignature, 'build-b:t2');
+        expect(bWarmed, t2Assets.toSet());
       },
     );
 
+    test('one failing shader does not stop the rest; the next start retries '
+        'only that shader', () async {
+      final settings = _InMemorySettings();
+      final compiled = <String>[];
+      final attempted = <String>[];
+      final warmup = VisualizerShaderWarmup.forTesting(settings);
+      warmup.pauseBetweenShaders = Duration.zero;
+      warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
+        attempted.add(asset);
+        if (asset == kCompositeShaderAsset) {
+          throw StateError('shader failed to compile');
+        }
+        compiled.add(asset);
+      };
+      await warmup.start(
+        tier: VisualizerTier.t0,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
+      );
+      final all = VisualizerShaderWarmup.shaderAssetsForTier(
+        VisualizerTier.t0,
+        const {},
+      );
+      expect(compiled, all.where((asset) => asset != kCompositeShaderAsset));
+      final (signature, warmed) = await _persistedProgress(settings);
+      expect(signature, 'build-a:t0');
+      expect(warmed, all.where((a) => a != kCompositeShaderAsset).toSet());
+
+      attempted.clear();
+      await warmup.start(
+        tier: VisualizerTier.t0,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
+      );
+      expect(attempted, [kCompositeShaderAsset]);
+    });
+  });
+
+  group('legacy persisted value', () {
+    test('a plain signature string still skips a completed warmup', () async {
+      final settings = _InMemorySettings();
+      await settings.setValue<String>(
+        kVisualizerShadersWarmedKey,
+        'build-a:t3',
+      );
+      final compiled = <String>[];
+      final warmup = recordingWarmup(settings, compiled);
+      await warmup.start(
+        tier: VisualizerTier.t3,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
+      );
+      expect(compiled, isEmpty);
+    });
+
     test(
-      'one failing shader does not stop the rest or the persistence',
+      'a plain signature string of another build warms everything again',
       () async {
         final settings = _InMemorySettings();
+        await settings.setValue<String>(
+          kVisualizerShadersWarmedKey,
+          'old-build:t3',
+        );
         final compiled = <String>[];
-        final warmup = VisualizerShaderWarmup.forTesting(settings);
-        warmup.pauseBetweenShaders = Duration.zero;
-        warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
-          if (asset == kCompositeShaderAsset) {
-            throw StateError('shader failed to compile');
-          }
-          compiled.add(asset);
-        };
+        final warmup = recordingWarmup(settings, compiled);
         await warmup.start(
-          tier: VisualizerTier.t0,
+          tier: VisualizerTier.t3,
           disabledScenePaths: const {},
           buildSignature: 'build-a',
         );
         final all = VisualizerShaderWarmup.shaderAssetsForTier(
-          VisualizerTier.t0,
+          VisualizerTier.t3,
           const {},
         );
-        expect(compiled, all.where((asset) => asset != kCompositeShaderAsset));
-        expect(
-          await settings.getValue<String>(kVisualizerShadersWarmedKey),
-          'build-a:t0',
-        );
+        expect(compiled, all);
+        final (signature, warmed) = await _persistedProgress(settings);
+        expect(signature, 'build-a:t3');
+        expect(warmed, all.toSet());
       },
     );
+
+    test('a malformed stored value warms everything again', () async {
+      final settings = _InMemorySettings();
+      await settings.setValue<String>(
+        kVisualizerShadersWarmedKey,
+        '{"signature": 42}',
+      );
+      final compiled = <String>[];
+      final warmup = recordingWarmup(settings, compiled);
+      await warmup.start(
+        tier: VisualizerTier.t3,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
+      );
+      final all = VisualizerShaderWarmup.shaderAssetsForTier(
+        VisualizerTier.t3,
+        const {},
+      );
+      expect(compiled, all);
+    });
   });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -18,8 +19,9 @@ import 'shader_graph_renderer.dart';
 ///
 /// The run starts when a scan starts and is cancelled the moment the scan
 /// ends (`cancel`), so no compilation work outlives the wait it piggybacks
-/// on. Which shaders were compiled is remembered per build and GPU tier in
-/// [kVisualizerShadersWarmedKey], so a later scan skips them.
+/// on. Each compiled shader is remembered per build and GPU tier in
+/// [kVisualizerShadersWarmedKey] right away, so a later scan resumes where
+/// an interrupted run stopped instead of starting over.
 class VisualizerShaderWarmup {
   VisualizerShaderWarmup._(this._settings);
 
@@ -59,7 +61,39 @@ class VisualizerShaderWarmup {
   static String signatureFor(String buildSignature, VisualizerTier tier) =>
       '$buildSignature:${tier.name}';
 
-  /// Starts compiling the shaders [tier] may draw, unless they were already
+  /// The persisted progress: the signature it belongs to, the shader assets
+  /// already compiled for it, and whether it is a legacy marker meaning every
+  /// shader of that signature was warmed.
+  static ({String signature, Set<String> assets, bool complete})?
+  _decodeProgress(String? stored) {
+    if (stored == null) return null;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(stored);
+    } on FormatException {
+      decoded = null;
+    }
+    if (decoded is Map<String, Object?>) {
+      final signature = decoded['signature'];
+      final assets = decoded['assets'];
+      if (signature is String && assets is List) {
+        return (
+          signature: signature,
+          assets: assets.whereType<String>().toSet(),
+          complete: false,
+        );
+      }
+      return null;
+    }
+    // Before per-shader progress, the key held the plain signature string
+    // once every shader was warmed.
+    return (signature: stored, assets: <String>{}, complete: true);
+  }
+
+  static String _encodeProgress(String signature, Set<String> assets) =>
+      jsonEncode({'signature': signature, 'assets': assets.toList()});
+
+  /// Starts compiling the shaders [tier] may draw, skipping the ones already
   /// warmed for this build and tier. Safe to call again while a run is in
   /// progress: a run for a different signature replaces it, one for the same
   /// signature is left alone.
@@ -69,10 +103,15 @@ class VisualizerShaderWarmup {
     required String buildSignature,
   }) async {
     final signature = signatureFor(buildSignature, tier);
-    final warmed = await _settings.getValue<String>(
-      kVisualizerShadersWarmedKey,
+    final assets = shaderAssetsForTier(tier, disabledScenePaths);
+    final progress = _decodeProgress(
+      await _settings.getValue<String>(kVisualizerShadersWarmedKey),
     );
-    if (warmed == signature) return;
+    if (progress != null &&
+        progress.signature == signature &&
+        (progress.complete || assets.every(progress.assets.contains))) {
+      return;
+    }
     if (_running) {
       if (_activeSignature == signature) return;
       // A different warmup is in flight: stop it and let it wind down first.
@@ -83,11 +122,7 @@ class VisualizerShaderWarmup {
     _cancelled = false;
     _running = true;
     _activeSignature = signature;
-    final run = _warmUp(
-      tier: tier,
-      disabledScenePaths: disabledScenePaths,
-      signature: signature,
-    );
+    final run = _warmUp(tier: tier, assets: assets, signature: signature);
     _activeRun = run;
     try {
       await run;
@@ -101,16 +136,23 @@ class VisualizerShaderWarmup {
   }
 
   /// Stops the current run immediately: no further shader is compiled after
-  /// the one in flight, and nothing is persisted.
+  /// the one in flight. Shaders already compiled stay persisted, so the next
+  /// run resumes with the remaining ones.
   void cancel() {
     _cancelled = true;
   }
+
+  /// Scenes whose FXC compilation dominates a cold warmup (minutes each on
+  /// ANGLE/D3D11); they compile last so even a short run warms every fast
+  /// scene first.
+  static const Set<String> _slowSceneIds = {'crt_wall', 'paperclip'};
 
   /// The shader assets [tier] may draw, deduplicated and in a stable order:
   /// the composite pass, the bloom passes when the tier's profile has them,
   /// then every pass of every built-in scene that is not disabled and whose
   /// [PassSpec.minTier] the tier reaches, each resolved to the asset the tier
-  /// actually uses ([PassSpec.shaderAssetForTier]).
+  /// actually uses ([PassSpec.shaderAssetForTier]). The slowest scenes
+  /// (CRT Wall, Paperclip) come last.
   static List<String> shaderAssetsForTier(
     VisualizerTier tier,
     Set<String> disabledScenePaths,
@@ -129,7 +171,11 @@ class VisualizerShaderWarmup {
       add(kBloomShaderAsset);
       add(kBloomUpShaderAsset);
     }
-    for (final spec in SceneRegistry.all) {
+    final scenes = [
+      ...SceneRegistry.all.where((spec) => !_slowSceneIds.contains(spec.id)),
+      ...SceneRegistry.all.where((spec) => _slowSceneIds.contains(spec.id)),
+    ];
+    for (final spec in scenes) {
       // The scene list's paths are the Rust locations, `builtin:<name>` for a
       // built-in scene, where the name is the scene's display name.
       if (disabledScenePaths.contains('builtin:${spec.displayName}')) {
@@ -168,10 +214,24 @@ class VisualizerShaderWarmup {
 
   Future<void> _warmUp({
     required VisualizerTier tier,
-    required Set<String> disabledScenePaths,
+    required List<String> assets,
     required String signature,
   }) async {
-    final assets = shaderAssetsForTier(tier, disabledScenePaths);
+    // Re-read after a replaced run wound down: it may have persisted more
+    // shaders since `start` checked.
+    final progress = _decodeProgress(
+      await _settings.getValue<String>(kVisualizerShadersWarmedKey),
+    );
+    if (progress != null &&
+        progress.signature == signature &&
+        progress.complete) {
+      return;
+    }
+    final warmed = progress != null && progress.signature == signature
+        ? progress.assets
+        : <String>{};
+    final remaining = assets.where((asset) => !warmed.contains(asset)).toList();
+    if (remaining.isEmpty) return;
     final ui.Image fallback;
     try {
       fallback = await _createFallbackImage();
@@ -180,7 +240,7 @@ class VisualizerShaderWarmup {
       return;
     }
     try {
-      for (final asset in assets) {
+      for (final asset in remaining) {
         if (_cancelled) return;
         final samplerCount = _samplerCountFor(asset, tier);
         try {
@@ -196,6 +256,13 @@ class VisualizerShaderWarmup {
             }
             await _drawOnce(shader);
           }
+          // Persist each compiled shader at once, so a cancelled or timed-out
+          // run loses at most the shader in flight.
+          warmed.add(asset);
+          await _settings.setValue<String>(
+            kVisualizerShadersWarmedKey,
+            _encodeProgress(signature, warmed),
+          );
         } catch (e) {
           // One bad shader must not stop the rest of the warmup.
           warn$('Visualizer shader warmup: could not compile $asset: $e');
@@ -207,8 +274,6 @@ class VisualizerShaderWarmup {
     } finally {
       fallback.dispose();
     }
-    if (_cancelled) return;
-    await _settings.setValue<String>(kVisualizerShadersWarmedKey, signature);
   }
 
   /// A 1x1 opaque black image to bind to every sampler slot of a shader being

@@ -27,12 +27,11 @@ Future<VisualizerTier> resolveWarmupTier(SettingsManager settings) async {
 }
 
 /// The signature of [VisualizerShaderWarmup.start].
-typedef ShaderWarmupStart =
-    Future<void> Function({
-      required VisualizerTier tier,
-      required Set<String> disabledScenePaths,
-      required String buildSignature,
-    });
+typedef ShaderWarmupStart = Future<void> Function({
+  required VisualizerTier tier,
+  required Set<String> disabledScenePaths,
+  required String buildSignature,
+});
 
 /// Runs one silent warmup pass, then exits with code 0 whatever happened: a
 /// failed shader or a stuck step must never fail an installer or hang it.
@@ -42,7 +41,9 @@ Future<void> runShaderWarmupMode({
   required Future<VisualizerTier> Function() resolveTier,
   required String buildSignature,
   required void Function(int code) exitProcess,
-  Duration timeout = const Duration(minutes: 5),
+  // A cold FXC compile of the slowest scenes (CRT Wall, Paperclip) can take
+  // minutes each on a laptop CPU; 15 minutes lets a full pass finish.
+  Duration timeout = const Duration(minutes: 15),
   Duration settleDelay = const Duration(seconds: 1),
 }) async {
   try {
