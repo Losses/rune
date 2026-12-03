@@ -2258,8 +2258,12 @@ impl HandoffRequest {
                 node.detach_renderer().await?;
                 if let Some(source) = &attached {
                     // The failed target already has its own session back. Attaching over it
-                    // directly would pause that restored session again.
-                    node.attach_renderer(source.fingerprint()).await?;
+                    // directly would pause that restored session again. If a reconnect replaced
+                    // the source link, resume through that replacement before returning the error.
+                    if let Err(attach_error) = node.attach_renderer(source.fingerprint()).await {
+                        resume_handoff_source(node, paused).await?;
+                        return Err(attach_error);
+                    }
                 }
             }
             resume_handoff_source(node, paused).await?;
