@@ -6502,7 +6502,7 @@ mod lifecycle_tests {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &replica
                 .global_params
                 .test_library()
@@ -7385,7 +7385,7 @@ mod lifecycle_tests {
                     missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                     cancel_token: None,
                 },
-                |_| {},
+                |_, _| {},
                 &b.global_params.test_library().library_sync.record_store(),
             )
             .await?;
@@ -8319,7 +8319,7 @@ mod lifecycle_tests {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &params.test_library().library_sync.record_store(),
         )
         .await?;

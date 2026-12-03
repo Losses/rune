@@ -71,7 +71,7 @@ pub async fn scan_library(
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         store,
     )
     .await
@@ -119,7 +119,7 @@ pub async fn cleanup_scan(
             missing_host_file: policy,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         store,
     )
     .await

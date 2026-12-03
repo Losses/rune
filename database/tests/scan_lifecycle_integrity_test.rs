@@ -146,7 +146,7 @@ async fn run_scan(
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         store,
     )
     .await?;

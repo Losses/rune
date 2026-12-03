@@ -770,7 +770,7 @@ async fn attachment_keeps_player_references_across_scans() -> Result<()> {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &store.record_store(),
         )
         .await?;

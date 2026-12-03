@@ -3293,7 +3293,7 @@ async fn webdav_lyric_requests_do_not_panic_in_the_async_runtime() -> Result<()>
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         &library.library_sync.record_store(),
     )
     .await?;
@@ -3391,7 +3391,7 @@ async fn webdav_lyric_sidecar_is_read_through_the_library_backend() -> Result<()
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         &library.library_sync.record_store(),
     )
     .await?;
@@ -13952,7 +13952,7 @@ async fn assert_opendal_library_scan(service_kind: OpenDalServiceKind) -> Result
                     missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                     cancel_token: None,
                 },
-                |_| {},
+                |_, _| {},
                 &store,
             ))
         })
