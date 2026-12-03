@@ -38,7 +38,7 @@ use playback::{
         Player, PlayerCommandError, PlayerStatus, PlayingItem, PlaylistStatus, QueueEntry,
         TakeBackBlockResult, UnavailableReason,
     },
-    stream_audio::{StreamAudio, StreamAudios},
+    stream_audio::{StreamAudios, WeakStreamAudio},
 };
 use scrobbling::{
     ScrobblingTrack,
@@ -76,7 +76,7 @@ use crate::{
         },
         record_library_item_played, report_item_played_through,
     },
-    visualizer::{feed_cover_bytes, playing_cover_changed},
+    visualizer::{FeedChartStep, StreamFeedChart, feed_cover_bytes, playing_cover_changed},
 };
 use store::{SessionState, StoredPlaybackOwner};
 use tokio::task;
@@ -120,6 +120,9 @@ pub struct PlayerSession {
     /// Wakes the persistence task when the playback owner changes, so the owner reaches the
     /// session store whether or not any player event follows.
     playback_owner_changed: Arc<Notify>,
+    /// The chart of the streamed track the session plays, as it goes to the controllers: shared
+    /// by the event loop and the session shown again, so that they analyse a download once.
+    stream_feed_chart: Arc<StreamFeedChart>,
 }
 
 /// Asks the event loop to show this session in the UI again once it has handled everything the
@@ -780,6 +783,7 @@ impl PlayerSession {
         let mut item_state = ItemEventState {
             re_show: true,
             stream_audios,
+            stream_feed_chart: Arc::clone(&self.stream_feed_chart),
             ..ItemEventState::default()
         };
         handle_status_event(
@@ -914,6 +918,7 @@ impl PlayerSession {
             rename_queue: Arc::new(Notify::new()),
             item_capabilities_changed: Arc::new(Notify::new()),
             playback_owner_changed: Arc::new(Notify::new()),
+            stream_feed_chart: Arc::default(),
         });
         session.start_events(node, show_receiver).await;
         // The restored queue is the queue the persisted revision describes: restore is no
@@ -1015,11 +1020,13 @@ impl PlayerSession {
         });
         let (late_cover_tx, mut late_cover_rx) = mpsc::unbounded_channel();
         let stream_audios = self.player.lock().await.stream_audios();
+        let stream_feed_chart = Arc::clone(&self.stream_feed_chart);
         let event_task = tokio::spawn(async move {
             let mut item_state = ItemEventState {
                 late_covers: Some(late_cover_tx),
                 late_names: Some(rename_items.clone()),
                 stream_audios,
+                stream_feed_chart,
                 ..ItemEventState::default()
             };
             // The requests to show the session again that are still waiting, and the status
@@ -1425,11 +1432,11 @@ struct ItemEventState {
     re_show: bool,
     /// The audio of the streamed tracks the player plays, which the visualizer analyses.
     stream_audios: Option<Arc<StreamAudios>>,
-    /// The audio of `last_item` as the visualizer was last given it, the same handle while the
-    /// audio is the same, so that the visualizer can tell a new download from the one it had.
-    stream_audio: Option<(StreamAudio, Arc<dyn visualizer::WholeAudio>)>,
-    /// The audio of `last_item` whose chart went to the controllers last.
-    feed_chart_audio: Option<StreamAudio>,
+    /// The audio of `last_item` as the visualizer was last given it, which does not keep the
+    /// audio.
+    stream_audio: Option<Arc<dyn visualizer::WholeAudio>>,
+    /// The chart of the streamed track the session plays, as it goes to the controllers.
+    stream_feed_chart: Arc<StreamFeedChart>,
 }
 
 /// What one status report is, for the system's Now Playing.
@@ -1800,9 +1807,7 @@ async fn handle_status_event(
     }
     let item_changed = value.item != item_state.last_item;
     if item_changed {
-        // The audio of the track before goes, and with it the file of its download.
         item_state.stream_audio = None;
-        item_state.feed_chart_audio = None;
         item_state.metadata = PlayingItemMetadataSummary::default();
         item_state.cover = None;
         item_state.library = None;
@@ -1905,10 +1910,7 @@ async fn handle_status_event(
     match &stream {
         Some((id, _)) => node.visualizer().set_stream_playback(
             id.clone(),
-            item_state
-                .stream_audio
-                .as_ref()
-                .map(|(_, audio)| Arc::clone(audio)),
+            item_state.stream_audio.clone(),
             value.position,
             playing,
         ),
@@ -1961,8 +1963,15 @@ async fn handle_status_event(
     item_state.feed_controller_count = attached_controllers;
     if attached_controllers == 0 {
         item_state.feed_item = None;
-        item_state.feed_chart_audio = None;
     }
+    // Only the chart of the download playing goes to controllers, and only while there are any:
+    // the analysis of another stops.
+    let feed_download = stream
+        .as_ref()
+        .and_then(|(_, audio)| audio.as_ref())
+        .map(WeakStreamAudio::id)
+        .filter(|_| attached_controllers > 0);
+    item_state.stream_feed_chart.keep_only(feed_download);
     let feed_item = value.item.as_ref().and_then(playing_item_ref);
     let feed_item_changed = feed_item
         .as_ref()
@@ -1972,14 +1981,16 @@ async fn handle_status_event(
     if attached_controllers > 0
         && let Some(item) = &feed_item
         && let Some((id, Some(audio))) = &stream
-        && (controller_set_changed
-            || item_state
-                .feed_chart_audio
-                .as_ref()
-                .is_none_or(|sent| !sent.is(audio)))
+        && (controller_set_changed || !item_state.stream_feed_chart.holds(audio.id()))
     {
-        item_state.feed_chart_audio = Some(audio.clone());
-        send_stream_feed_chart(node, broadcaster, item.clone(), id.clone(), audio.clone());
+        send_stream_feed_chart(
+            node,
+            broadcaster,
+            &item_state.stream_feed_chart,
+            item.clone(),
+            id.clone(),
+            audio.clone(),
+        );
     }
     if attached_controllers > 0
         && (item_changed || controller_set_changed || feed_item_changed)
@@ -2150,61 +2161,90 @@ async fn run_mpris(
 
 /// The streamed track the player reports, with its id for the visualizer and the player's
 /// download of it, if the player has one: a track with an empty path is one the player streams.
-/// Keeps the download in `item_state`, as the visualizer is given it.
+/// Keeps the download in `item_state` as the visualizer is given it, one handle per download, and
+/// clears it for anything else.
 fn playing_stream(
     item_state: &mut ItemEventState,
     value: &PlayerStatus,
     file_path: Option<&Path>,
-) -> Option<(String, Option<StreamAudio>)> {
-    let item = value.item.as_ref()?;
-    if !file_path.is_some_and(|path| path.as_os_str().is_empty()) {
-        return None;
-    }
-    let id = crate::visualizer::stream_id(item)?;
-    let audio = item_state
-        .stream_audios
-        .as_ref()
-        .and_then(|audios| audios.get(item));
-    item_state.stream_audio = match (audio.as_ref(), item_state.stream_audio.take()) {
-        (Some(audio), Some(kept)) if kept.0.is(audio) => Some(kept),
-        (Some(audio), _) => Some((
+) -> Option<(String, Option<WeakStreamAudio>)> {
+    let stream = streamed_item(value, file_path).and_then(|item| {
+        let id = crate::visualizer::stream_id(item)?;
+        let audio = item_state
+            .stream_audios
+            .as_ref()
+            .and_then(|audios| audios.get(item));
+        Some((id, audio))
+    });
+    let audio = stream.as_ref().and_then(|(_, audio)| audio.as_ref());
+    item_state.stream_audio = match (audio, item_state.stream_audio.take()) {
+        (Some(audio), Some(kept)) if kept.id() == audio.id() => Some(kept),
+        (Some(audio), _) => Some(Arc::new(crate::visualizer::PlayerStreamAudio(
             audio.clone(),
-            Arc::new(crate::visualizer::PlayerStreamAudio(audio.clone())),
-        )),
+        ))),
         (None, _) => None,
     };
-    Some((id, audio))
+    stream
 }
 
-/// Sends the controllers the chart of the streamed track `item` (`id` to the visualizer), from
-/// the chart the visualizer kept of it, else from the player's download `audio` once it is whole.
+/// The item of `value` if the player streams it: its path is empty.
+fn streamed_item<'a>(value: &'a PlayerStatus, file_path: Option<&Path>) -> Option<&'a PlayingItem> {
+    let item = value.item.as_ref()?;
+    file_path
+        .is_some_and(|path| path.as_os_str().is_empty())
+        .then_some(item)
+}
+
+/// Sends the controllers the chart of the streamed track `item` (`id` to the visualizer): the
+/// chart `feed_chart` has of the player's download `audio`, else the one the visualizer kept of
+/// the track, else one analysed from the download once it is whole. A download whose analysis
+/// runs gets no other.
 fn send_stream_feed_chart(
     node: &Arc<NodeContext>,
     broadcaster: &Arc<dyn Broadcaster>,
+    feed_chart: &Arc<StreamFeedChart>,
     item: PlayingItemRef,
     id: String,
-    audio: StreamAudio,
+    audio: WeakStreamAudio,
 ) {
+    let download = audio.id();
+    // The visualizer's chart of the track, which it kept when it stopped, saves an analysis.
     let source = visualizer::ChartSource::Stream {
         id: id.clone(),
         audio: None,
     };
-    if let Some(chart) = node.visualizer().cached_chart(&source).ok().flatten() {
-        broadcaster.broadcast(&VisualizerFeedChart { item, chart });
-        return;
-    }
-    let broadcaster = Arc::clone(broadcaster);
+    let cached = (!feed_chart.holds(download))
+        .then(|| node.visualizer().cached_chart(&source).ok().flatten())
+        .flatten();
+    let cancel = match feed_chart.step(download, cached, Arc::clone(broadcaster)) {
+        FeedChartStep::Wait => return,
+        FeedChartStep::Send(chart) => {
+            broadcaster.broadcast(&VisualizerFeedChart { item, chart });
+            return;
+        }
+        FeedChartStep::Analyse(cancel) => cancel,
+    };
+    let feed_chart = Arc::clone(feed_chart);
     let weak_node = Arc::downgrade(node);
     tokio::spawn(async move {
-        let Some(chart) = crate::visualizer::analyze_stream_chart(audio, id).await else {
+        let chart = crate::visualizer::analyze_stream_chart(audio, id, cancel).await;
+        let waiting = feed_chart.finish(download, chart.as_deref());
+        let Some(chart) = chart else {
             return;
         };
-        if weak_node
-            .upgrade()
-            .and_then(|node| node.session().ok())
-            .is_some_and(|session| !session.attached_controllers().is_empty())
+        if waiting.is_empty()
+            || !weak_node
+                .upgrade()
+                .and_then(|node| node.session().ok())
+                .is_some_and(|session| !session.attached_controllers().is_empty())
         {
-            broadcaster.broadcast(&VisualizerFeedChart { item, chart });
+            return;
+        }
+        for broadcaster in waiting {
+            broadcaster.broadcast(&VisualizerFeedChart {
+                item: item.clone(),
+                chart: chart.clone(),
+            });
         }
     });
 }
@@ -3048,3 +3088,6 @@ mod test_access {
 
 #[cfg(test)]
 mod now_playing_tests;
+
+#[cfg(test)]
+mod stream_tests;

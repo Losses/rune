@@ -9472,6 +9472,7 @@ mod faulty_player {
         PlaylistStatus, TakeBackBlockResult,
     };
     use playback::pcm_tap::PcmTap;
+    use playback::stream_audio::StreamAudios;
     use playback::{InternalLog, PlayerCommand, SimpleReceiver};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot::{self, Receiver};
@@ -9622,6 +9623,9 @@ mod faulty_player {
         }
         fn pcm_tap(&self) -> Arc<PcmTap> {
             self.0.pcm_tap()
+        }
+        fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+            self.0.stream_audios()
         }
         fn set_adaptive_switching_enabled(&mut self, enabled: bool) {
             self.0.set_adaptive_switching_enabled(enabled)
@@ -9807,6 +9811,9 @@ mod faulty_player {
         }
         fn pcm_tap(&self) -> Arc<PcmTap> {
             self.0.pcm_tap()
+        }
+        fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+            self.0.stream_audios()
         }
         fn set_adaptive_switching_enabled(&mut self, enabled: bool) {
             self.0.set_adaptive_switching_enabled(enabled)

@@ -21,6 +21,7 @@ pub(crate) struct SourceHandle {
     pub(super) content_length: Option<u64>,
     pub(super) seek_tx: mpsc::Sender<u64>,
     pub(super) notify_read: NotifyRead,
+    pub(super) interrupted: Interrupted,
 }
 
 impl SourceHandle {
@@ -32,12 +33,18 @@ impl SourceHandle {
         self.downloaded.contiguous_end(position)
     }
 
-    /// Whether the downloaded bytes are one run from the start to the end of the content: its
-    /// known length, else the end of the last byte downloaded. A stream of unknown length can end
-    /// with a hole a seek left, which nothing downloads again.
+    /// Whether every byte of the content is downloaded. With a known length, the downloaded
+    /// ranges cover all of it. A stream of unknown length has no end to check the ranges
+    /// against: it is whole only when it ran from its start to its end in one request, with no
+    /// chunk error, reconnect or seek along the way (see [`Interrupted`]), and one run of bytes.
     pub(crate) fn has_all_content(&self) -> bool {
-        let end = self.content_length.unwrap_or_else(|| self.downloaded.end());
-        self.downloaded.next_gap(0..end).is_none()
+        match self.content_length {
+            Some(length) => self.downloaded.next_gap(0..length).is_none(),
+            None => {
+                !self.interrupted.get()
+                    && self.downloaded.next_gap(0..self.downloaded.end()).is_none()
+            }
+        }
     }
 
     pub(crate) fn is_stream_complete(&self) -> bool {
@@ -216,6 +223,24 @@ impl PositionReached {
     }
 }
 
+/// Whether the download left its single request from the start: a chunk error it skipped, a
+/// reconnect or a seek. With a known length the downloaded ranges tell whether bytes are
+/// missing; with an unknown length nothing else does, since the end of what was downloaded may
+/// not be the end of the content (a body cut short, a seek past the end) and a reconnect to a
+/// server without ranges starts the content again at the writer's position.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Interrupted(Arc<AtomicBool>);
+
+impl Interrupted {
+    pub(super) fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Downloaded(Arc<AssertUnwindSafe<RwLock<RangeSet<u64>>>>);
 
@@ -233,12 +258,7 @@ impl Downloaded {
 
     /// One past the last downloaded byte, or 0 when nothing is downloaded.
     pub(super) fn end(&self) -> u64 {
-        self.0
-            .read()
-            .iter()
-            .map(|range| range.end)
-            .max()
-            .unwrap_or(0)
+        self.0.read().iter().map(|range| range.end).max().unwrap_or(0)
     }
 
     pub(super) fn next_gap(&self, range: Range<u64>) -> Option<Range<u64>> {
@@ -368,9 +388,7 @@ mod tests {
         let failure = io::Error::new(io::ErrorKind::UnexpectedEof, TypedCause);
         status.set_failed_with(failure);
 
-        let reported = status
-            .failure_error()
-            .expect("the failure is kept for reads");
+        let reported = status.failure_error().expect("the failure is kept for reads");
         assert_eq!(reported.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(reported.to_string(), "the typed cause");
         // The original error survives inside the shared handle: an io error does not report a
@@ -383,16 +401,12 @@ mod tests {
 
         // The first failure is what happened; a later teardown error must not overwrite it.
         status.set_failed_with(io::Error::new(io::ErrorKind::BrokenPipe, "teardown noise"));
-        let reported = status
-            .failure_error()
-            .expect("the failure is kept for reads");
+        let reported = status.failure_error().expect("the failure is kept for reads");
         assert_eq!(reported.to_string(), "the typed cause");
 
         // Every read position gets its own handle over the shared failure, and the original
         // error itself is still inside it for whoever inspects deeper.
-        let second = status
-            .failure_error()
-            .expect("the failure is kept for reads");
+        let second = status.failure_error().expect("the failure is kept for reads");
         assert_eq!(second.kind(), io::ErrorKind::UnexpectedEof);
         assert!(
             second
@@ -408,9 +422,7 @@ mod tests {
     fn an_interrupted_failure_does_not_report_as_interrupted() {
         let status = DownloadStatus::default();
         status.set_failed_with(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        let reported = status
-            .failure_error()
-            .expect("the failure is kept for reads");
+        let reported = status.failure_error().expect("the failure is kept for reads");
         assert_ne!(reported.kind(), io::ErrorKind::Interrupted);
     }
 

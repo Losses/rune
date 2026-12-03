@@ -109,3 +109,17 @@ the 0.22.4 panic), run from this directory with
 
 Remove this copy once upstream releases the fixes below and the workspace moves to
 reqwest 0.13.
+- Download completion (`Completion` and `StreamDownload::completion` in `src/lib.rs`,
+  `SourceHandle::has_all_content` and `Interrupted` in `src/source/handle.rs`, and
+  `handle_bytes`, `handle_reconnect` and `seek` in `src/source/mod.rs`): a reader other than the
+  stream's own, such as Rune's analysis of a streamed track's whole audio, can wait for the
+  download task to end and ask whether it left every byte of the content in the storage, also
+  after the stream is dropped. The task is done only once it is gone, after it recorded how it
+  ended (its own token, not the cancellation token, which a drop cancels while the task may still
+  be finishing), so what `is_complete` says no longer changes once `is_finished` is true. With a
+  known length the downloaded ranges must cover the content, holes a seek left included. A
+  stream of unknown length is whole only if it ran from its start to its end in one request: a
+  chunk error the downloader skipped, a reconnect (which may start a server without ranges over
+  at the writer's position) or a seek makes it incomplete, since its end may not be the
+  content's. Playback is unchanged. Tests: the `completion_*` tests in
+  `src/source/lifecycle_tests.rs`.

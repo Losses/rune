@@ -72,15 +72,16 @@ pub fn analyze_chart_file(fsio: &FsIo, path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 /// [`analyze_chart_file`] of audio that is no file here, such as the whole of a streamed track
-/// (see [`chart_analyzer::analyze_source`]); `name` names it.
+/// (see [`chart_analyzer::analyze_source`]); `name` names it. It stops, with an error, once
+/// `cancel` is set.
 pub fn analyze_chart_source(
     reader: Box<dyn MediaSource>,
     extension: Option<&str>,
     name: &str,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<Vec<u8>> {
-    let cancelled = AtomicBool::new(false);
     Chart::from_analysis(chart_analyzer::analyze_source(
-        reader, extension, name, &cancelled,
+        reader, extension, name, cancel,
     )?)
     .encode()
 }
@@ -2175,6 +2176,78 @@ mod tests {
         };
         assert_eq!((last.bucket, last.columns_version), (4800, old));
         assert_eq!((first.bucket, first.columns_version), (0, new));
+    }
+
+    /// Audio that is never whole, for the playback of a streamed track.
+    #[derive(Debug)]
+    struct PendingAudio(u64);
+
+    impl WholeAudio for PendingAudio {
+        fn id(&self) -> u64 {
+            self.0
+        }
+
+        fn whole(&self) -> Whole {
+            Whole::Pending
+        }
+
+        fn extension(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_streamed_track_is_a_new_song_by_its_id_not_by_its_download() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        let stream = |id: &str, download: Option<u64>| {
+            visualizer.set_stream_playback(
+                id.into(),
+                download.map(|id| Arc::new(PendingAudio(id)) as Arc<dyn WholeAudio>),
+                Duration::ZERO,
+                true,
+            );
+        };
+        stream("library/a", None);
+        let a = song();
+        // The player's download comes, and another download of the same track: the same song.
+        stream("library/a", Some(1));
+        stream("library/a", Some(2));
+        assert_eq!(song(), a);
+        // Another track is another song, and so is a file after it and a stream after a file.
+        stream("library/b", Some(3));
+        let b = song();
+        assert_ne!(b, a);
+        visualizer.set_playback(Some(Path::new("/music/a.flac")), Duration::ZERO, true, None);
+        let file = song();
+        assert_ne!(file, b);
+        stream("library/b", Some(3));
+        assert_ne!(song(), file);
+    }
+
+    #[test]
+    fn a_streamed_track_does_not_take_the_playback_from_a_remote_feed() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        visualizer.set_feed_playback(Some(feed_item("remote")), Duration::ZERO, true);
+        let remote = song();
+        visualizer.set_stream_playback(
+            "library/a".into(),
+            Some(Arc::new(PendingAudio(1))),
+            Duration::ZERO,
+            true,
+        );
+        assert_eq!(song(), remote);
+        assert!(visualizer.is_feed_playback());
+        // Once the feed lets go, this device's stream is a new song.
+        visualizer.release_feed();
+        let released = song();
+        visualizer.set_stream_playback("library/a".into(), None, Duration::ZERO, true);
+        assert_ne!(song(), released);
+        assert!(matches!(
+            lock(&visualizer.shared.playback).source,
+            ChartSource::Stream { .. }
+        ));
     }
 
     #[test]
