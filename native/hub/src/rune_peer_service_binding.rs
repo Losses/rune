@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Error, Result};
@@ -25,7 +25,7 @@ use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use playback::player::{
     AudioPlaybackNote, AudioRequest, AudioSourceMode, RemoteAudioError, RemoteAudioSource,
-    ServiceTarget, UnavailableReason,
+    ServiceTarget, UnavailableReason, validate_audio_response,
 };
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, header};
@@ -128,6 +128,17 @@ fn stream_playback_error(
         *stored = Some(reason);
     }
     Error::new(failure)
+}
+
+/// The availability of a peer's track as this device sees it: whatever the peer holds is streamed
+/// from it, but a track the peer itself cannot play stays unplayable.
+fn remote_audio_availability(peer: AudioAvailability) -> AudioAvailability {
+    match peer {
+        AudioAvailability::Unavailable => AudioAvailability::Unavailable,
+        AudioAvailability::Local
+        | AudioAvailability::RemoteOnly
+        | AudioAvailability::ImportPending => AudioAvailability::RemoteOnly,
+    }
 }
 
 /// Authenticated HTTP & WebSocket transport to one remote streaming library on a paired Rune Device.
@@ -733,9 +744,11 @@ impl PeerServiceTransport {
         let config_str = self.config_path.to_string_lossy().into_owned();
         let mut last_err = RemoteConnectError::Unreachable;
         for (host, port) in endpoints {
+            // Pinned to the record's owner: the address only chooses where to reach it.
             match connect_remote_with_min_minor(
                 &host,
                 port,
+                Some(&self.owner_fingerprint),
                 &config_str,
                 validator.clone(),
                 &self.sync_tokens,
@@ -884,6 +897,21 @@ struct PeerServiceAudioRequest {
     transport: Arc<PeerServiceTransport>,
     track: String,
     failure_reason: Arc<Mutex<Option<UnavailableReason>>>,
+    /// The track's length, as the `Content-Range` of the range probe named it.
+    size: Arc<OnceLock<u64>>,
+}
+
+/// The total length named by a `Content-Range: bytes {first}-{last}/{total}` header.
+fn content_range_total(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .rsplit_once('/')?
+        .1
+        .parse()
+        .ok()
 }
 
 impl AudioRequest for PeerServiceAudioRequest {
@@ -891,6 +919,7 @@ impl AudioRequest for PeerServiceAudioRequest {
         let transport = Arc::clone(&self.transport);
         let track = self.track.clone();
         let failure_reason = Arc::clone(&self.failure_reason);
+        let size = Arc::clone(&self.size);
         Box::pin(async move {
             let response = transport
                 .stream(&track, Some((0, Some(0))))
@@ -899,6 +928,17 @@ impl AudioRequest for PeerServiceAudioRequest {
             // Only `206 Partial Content` proves the peer honored the byte range probe; a `200 OK`
             // response already carries the full audio stream even if `Accept-Ranges` is present.
             if response.status() == StatusCode::PARTIAL_CONTENT {
+                // Every later range answer is checked against this length, so a probe that does
+                // not name it cannot be streamed by range.
+                let Some(total) = content_range_total(&response) else {
+                    return Err(stream_playback_error(
+                        PeerStreamError::Protocol(
+                            "Remote audio probe named no track length".to_owned(),
+                        ),
+                        &failure_reason,
+                    ));
+                };
+                let _ = size.set(total);
                 return Ok(AudioSourceMode::Ranged);
             }
             if response.status() != StatusCode::OK {
@@ -932,11 +972,30 @@ impl AudioRequest for PeerServiceAudioRequest {
         let transport = Arc::clone(&self.transport);
         let track = self.track.clone();
         let failure_reason = Arc::clone(&self.failure_reason);
+        let size = Arc::clone(&self.size);
         Box::pin(async move {
-            transport
+            let response = transport
                 .stream(&track, range)
                 .await
-                .map_err(|err| stream_playback_error(err, &failure_reason))
+                .map_err(|err| stream_playback_error(err, &failure_reason))?;
+            if range.is_none() {
+                return Ok(response);
+            }
+            // The downloader writes a ranged answer at the offset it asked for, so the answer
+            // must name exactly that range of the probed track before any of it is read.
+            let checked = match size.get().copied() {
+                Some(size) => validate_audio_response(&response, size, range),
+                None => Err(Error::new(RemoteAudioError::unreachable(
+                    "Remote audio range requested before a probe named the track length",
+                ))),
+            };
+            if let Err(error) = checked {
+                if let Ok(mut reason) = failure_reason.lock() {
+                    reason.get_or_insert(UnavailableReason::classify(&error));
+                }
+                return Err(error);
+            }
+            Ok(response)
         })
     }
 }
@@ -1146,7 +1205,7 @@ impl RunePeerServiceBinding {
             .unwrap_or_else(PoisonError::into_inner);
         for file in files {
             file.library_id = local.clone();
-            file.audio_availability = AudioAvailability::RemoteOnly;
+            file.audio_availability = remote_audio_availability(file.audio_availability);
             file.audio_origin = AudioOrigin::Remote;
             file.path.clear();
             let cover_token = raw_cover_map
@@ -1260,6 +1319,11 @@ impl RunePeerServiceBinding {
             return Ok(existing);
         }
         let remote = self.transport.track_summary(track).await?;
+        if remote.track != track {
+            return Err(remote_connect_to_expected(RemoteConnectError::Protocol(
+                "track-summary answered for another track".to_owned(),
+            )));
+        }
         Ok(self.cache_remote_summary(remote))
     }
 }
@@ -1385,6 +1449,7 @@ impl ServiceBinding for RunePeerServiceBinding {
                     transport: Arc::clone(&self.transport),
                     track: track.to_owned(),
                     failure_reason: Arc::clone(&failure_reason),
+                    size: Arc::new(OnceLock::new()),
                 }),
                 url: "https://rune-peer-service.invalid/stream".to_owned(),
                 extension: "audio".to_owned(),
@@ -1401,8 +1466,13 @@ impl ServiceBinding for RunePeerServiceBinding {
                 return;
             }
             if let Ok(list) = self.transport.track_summaries(&tracks).await {
+                // The answer may reorder or omit tracks, but a summary the batch did not ask for
+                // is not cached.
+                let requested: HashSet<&str> = tracks.iter().map(String::as_str).collect();
                 for s in list {
-                    self.cache_remote_summary(s);
+                    if requested.contains(s.track.as_str()) {
+                        self.cache_remote_summary(s);
+                    }
                 }
             }
         })
@@ -1548,7 +1618,7 @@ async fn forward_search_media_file_summary(
 ) -> Result<SearchMediaFileSummaryResponse> {
     let mut resp = binding.transport.call_ws(request).await?;
     for summary in &mut resp.result {
-        summary.audio_availability = AudioAvailability::RemoteOnly;
+        summary.audio_availability = remote_audio_availability(summary.audio_availability);
     }
     Ok(resp)
 }
@@ -1996,6 +2066,12 @@ mod tests {
         } else {
             Some("cover-42".into())
         };
+        // A peer that answers a track's lookup with another track's summary.
+        let track = if track == "svc:mismatch" {
+            "svc:unrequested".to_owned()
+        } else {
+            track
+        };
         Json(RemoteServiceTrackSummary {
             track,
             title: "Mock Song".into(),
@@ -2013,8 +2089,13 @@ mod tests {
         AxumPath(_id): AxumPath<Uuid>,
         Json(req): Json<RemoteServiceTrackSummariesRequest>,
     ) -> Json<Vec<RemoteServiceTrackSummary>> {
-        let list = req
-            .tracks
+        let mut tracks = req.tracks;
+        // A peer that answers in another order, and with a summary the batch did not ask for.
+        if tracks.iter().any(|t| t == "svc:with-extra") {
+            tracks.reverse();
+            tracks.insert(1, "svc:unrequested".into());
+        }
+        let list = tracks
             .into_iter()
             .filter(|t| t != "svc:missing")
             .map(|track| RemoteServiceTrackSummary {
@@ -2069,6 +2150,44 @@ mod tests {
                 .unwrap();
         }
         let total = state.audio_bytes.len();
+        // A peer that honors the range probe but answers a seek with another range, with a range
+        // of a shorter track, or with the whole track.
+        let seeking = headers
+            .get(axum_header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|range| range != "bytes=0-0");
+        // A peer whose range answers name no complete length.
+        if track == "svc:no-total" && headers.contains_key(axum_header::RANGE) {
+            return Response::builder()
+                .status(AxumStatus::PARTIAL_CONTENT)
+                .header(axum_header::CONTENT_RANGE, "bytes 0-0/*")
+                .header(axum_header::CONTENT_LENGTH, 1)
+                .body(Body::from(state.audio_bytes[..1].to_vec()))
+                .unwrap();
+        }
+        if seeking && track == "svc:wrong-range" {
+            return Response::builder()
+                .status(AxumStatus::PARTIAL_CONTENT)
+                .header(axum_header::CONTENT_RANGE, format!("bytes 0-99/{total}"))
+                .header(axum_header::CONTENT_LENGTH, 100)
+                .body(Body::from(state.audio_bytes[..100].to_vec()))
+                .unwrap();
+        }
+        if seeking && track == "svc:short-total" {
+            return Response::builder()
+                .status(AxumStatus::PARTIAL_CONTENT)
+                .header(axum_header::CONTENT_RANGE, "bytes 100-199/200")
+                .header(axum_header::CONTENT_LENGTH, 100)
+                .body(Body::from(state.audio_bytes[100..200].to_vec()))
+                .unwrap();
+        }
+        if seeking && track == "svc:full-on-seek" {
+            return Response::builder()
+                .status(AxumStatus::OK)
+                .header(axum_header::CONTENT_LENGTH, total)
+                .body(Body::from(state.audio_bytes.clone()))
+                .unwrap();
+        }
         if state.supports_range
             && let Some(range) = headers
                 .get(axum_header::RANGE)
@@ -2138,22 +2257,40 @@ mod tests {
                     let mut cover_art_map = HashMap::new();
                     cover_art_map.insert(101, "cover-42".into());
                     let resp = FetchMediaFilesResponse {
-                        media_files: vec![MediaFile {
-                            id: 101,
-                            // Deliberately return an unrelated library_id, local origin, and path
-                            // to verify the binding sanitizes and rewrites them unconditionally.
-                            library_id: Uuid::new_v4().to_string(),
-                            track: "svc:101".into(),
-                            path: "/etc/passwd".into(),
-                            artist: "Mock Artist".into(),
-                            album: "Mock Album".into(),
-                            title: "Mock Song".into(),
-                            duration: 180.5,
-                            cover_art_id: Some(42),
-                            track_number: Some(3),
-                            audio_availability: AudioAvailability::Local,
-                            audio_origin: AudioOrigin::Host,
-                        }],
+                        media_files: vec![
+                            MediaFile {
+                                id: 101,
+                                // Deliberately return an unrelated library_id, local origin, and
+                                // path to verify the binding sanitizes and rewrites them
+                                // unconditionally.
+                                library_id: Uuid::new_v4().to_string(),
+                                track: "svc:101".into(),
+                                path: "/etc/passwd".into(),
+                                artist: "Mock Artist".into(),
+                                album: "Mock Album".into(),
+                                title: "Mock Song".into(),
+                                duration: 180.5,
+                                cover_art_id: Some(42),
+                                track_number: Some(3),
+                                audio_availability: AudioAvailability::Local,
+                                audio_origin: AudioOrigin::Host,
+                            },
+                            // A track the peer cannot stream must stay unplayable here.
+                            MediaFile {
+                                id: 102,
+                                library_id: Uuid::new_v4().to_string(),
+                                track: "svc:102".into(),
+                                path: String::new(),
+                                artist: "Mock Artist".into(),
+                                album: "Mock Album".into(),
+                                title: "Mock Unavailable Song".into(),
+                                duration: 60.0,
+                                cover_art_id: None,
+                                track_number: Some(4),
+                                audio_availability: AudioAvailability::Unavailable,
+                                audio_origin: AudioOrigin::Host,
+                            },
+                        ],
                         cover_art_map,
                         call_id: req.call_id,
                     };
@@ -2176,13 +2313,21 @@ mod tests {
                 "SearchMediaFileSummaryRequest" => {
                     let req: SearchMediaFileSummaryRequest = rinf::deserialize(&payload).unwrap();
                     let resp = SearchMediaFileSummaryResponse {
-                        result: vec![MediaFileSummary {
-                            id: 101,
-                            name: "Mock Song".into(),
-                            cover_art_id: Some(42),
-                            // Deliberately claim Local to verify the client forces RemoteOnly.
-                            audio_availability: AudioAvailability::Local,
-                        }],
+                        result: vec![
+                            MediaFileSummary {
+                                id: 101,
+                                name: "Mock Song".into(),
+                                cover_art_id: Some(42),
+                                // Deliberately claim Local to verify the client forces RemoteOnly.
+                                audio_availability: AudioAvailability::Local,
+                            },
+                            MediaFileSummary {
+                                id: 102,
+                                name: "Mock Unavailable Song".into(),
+                                cover_art_id: None,
+                                audio_availability: AudioAvailability::Unavailable,
+                            },
+                        ],
                         call_id: req.call_id,
                     };
                     Some((
@@ -2440,6 +2585,274 @@ mod tests {
         Ok((node, own_fp, own_cert, own_key))
     }
 
+    /// A peer service binding on a fresh mock peer that this node trusts at its address.
+    struct MockPeer {
+        node: Arc<NodeContext>,
+        binding: Arc<RunePeerServiceBinding>,
+        handle: axum_server::Handle,
+        port: u16,
+        server_fp: String,
+        client_dir: tempfile::TempDir,
+        _server_dir: tempfile::TempDir,
+    }
+
+    impl MockPeer {
+        async fn spawn(state: MockRemoteServerState) -> Result<Self> {
+            let server_dir = tempfile::tempdir()?;
+            let client_dir = tempfile::tempdir()?;
+            let remote_library_id = state.library_id;
+            let (node, own_fp, own_cert, own_key) = setup_client_node(client_dir.path()).await?;
+            let (addr, _server_cert_pem, server_fp, handle) =
+                spawn_mock_server(server_dir.path(), state, &own_cert, &own_fp).await?;
+            node.cert_validator
+                .read()
+                .await
+                .add_trusted_domains(vec![format!("127.0.0.1:{}", addr.port())], &server_fp)
+                .await?;
+            let transport = Arc::new(PeerServiceTransport::new(
+                server_fp.clone(),
+                remote_library_id,
+                own_fp,
+                own_key,
+                client_dir.path().to_path_buf(),
+                Arc::clone(&node.cert_validator),
+                node.sync_tokens.clone(),
+            ));
+            let info = transport.service_info().await?;
+            let binding = RunePeerServiceBinding::new(
+                Uuid::new_v4(),
+                remote_library_id,
+                Arc::clone(&transport),
+                &info,
+                client_dir.path(),
+                Arc::clone(&node.gui_broadcaster),
+            );
+            Ok(Self {
+                node,
+                binding,
+                handle,
+                port: addr.port(),
+                server_fp,
+                client_dir,
+                _server_dir: server_dir,
+            })
+        }
+
+        async fn shutdown(self) -> Result<()> {
+            self.handle.shutdown();
+            self.node.shutdown().await
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_connection_is_pinned_to_the_record_owner_not_the_address() -> Result<()> {
+        let peer = MockPeer::spawn(MockRemoteServerState::new(Uuid::new_v4())).await?;
+        let other_fp = format!("{}-other", peer.server_fp);
+        let connect = |expected: Option<String>| {
+            let node = Arc::clone(&peer.node);
+            let config = peer.client_dir.path().to_str().unwrap().to_owned();
+            let port = peer.port;
+            async move {
+                let validator = node.cert_validator.read().await.clone();
+                connect_remote_with_min_minor(
+                    "127.0.0.1",
+                    port,
+                    expected.as_deref(),
+                    &config,
+                    validator,
+                    &node.sync_tokens,
+                    PROTOCOL_VERSION,
+                    REMOTE_SERVICE_MIN_MINOR,
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+
+        // The address is trusted for the device that serves it; a record of another device never
+        // reaches it, even though resolving the address alone would.
+        connect(None).await?;
+        connect(Some(peer.server_fp.clone())).await?;
+        assert!(matches!(
+            connect(Some(other_fp.clone())).await,
+            Err(RemoteConnectError::UntrustedEndpoint)
+        ));
+
+        // Once the address is also trusted for the record's owner, only the owner's certificate
+        // is accepted there: the device actually serving it is refused.
+        peer.node
+            .cert_validator
+            .read()
+            .await
+            .add_trusted_domains(vec![format!("127.0.0.1:{}", peer.port)], &other_fp)
+            .await?;
+        assert!(connect(Some(other_fp.clone())).await.is_err());
+        let foreign = PeerServiceTransport::new(
+            other_fp,
+            Uuid::new_v4(),
+            String::new(),
+            String::new(),
+            peer.client_dir.path().to_path_buf(),
+            Arc::clone(&peer.node.cert_validator),
+            peer.node.sync_tokens.clone(),
+        );
+        assert!(foreign.ensure_ws().await.is_err());
+
+        peer.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn ranged_peer_audio_must_answer_the_asked_range_of_the_probed_track() -> Result<()> {
+        let state = MockRemoteServerState::new(Uuid::new_v4());
+        let audio_bytes = state.audio_bytes.clone();
+        let peer = MockPeer::spawn(state).await?;
+
+        let ServiceTarget::Stream(audio) = peer.binding.playback_source("svc:101").await? else {
+            anyhow::bail!("expected ServiceTarget::Stream");
+        };
+        assert!(matches!(
+            audio.request.prepare().await?,
+            AudioSourceMode::Ranged
+        ));
+        let closed = audio.request.get(Some((100, Some(199)))).await?;
+        assert_eq!(&closed.bytes().await?[..], &audio_bytes[100..200]);
+        let open_ended = audio.request.get(Some((100, None))).await?;
+        assert_eq!(&open_ended.bytes().await?[..], &audio_bytes[100..]);
+        assert!(audio.failure_reason.lock().unwrap().is_none());
+
+        // A seek answered with another interval, with an interval of a shorter track than the
+        // probe named, or with the whole track is refused before any byte reaches the downloader.
+        for (track, range) in [
+            ("svc:wrong-range", (100, Some(199))),
+            ("svc:short-total", (100, None)),
+            ("svc:full-on-seek", (100, Some(199))),
+            ("svc:full-on-seek", (100, None)),
+        ] {
+            let ServiceTarget::Stream(audio) = peer.binding.playback_source(track).await? else {
+                anyhow::bail!("expected ServiceTarget::Stream");
+            };
+            assert!(matches!(
+                audio.request.prepare().await?,
+                AudioSourceMode::Ranged
+            ));
+            assert!(
+                audio.request.get(Some(range)).await.is_err(),
+                "{track} {range:?}"
+            );
+            assert_eq!(
+                *audio.failure_reason.lock().unwrap(),
+                Some(UnavailableReason::SourceUnreachable),
+                "{track} {range:?}"
+            );
+        }
+
+        // A probe that names no track length leaves nothing to check a range answer against, so
+        // the track is not streamed by range at all.
+        let ServiceTarget::Stream(audio) = peer.binding.playback_source("svc:no-total").await?
+        else {
+            anyhow::bail!("expected ServiceTarget::Stream");
+        };
+        assert!(audio.request.prepare().await.is_err());
+        assert_eq!(
+            *audio.failure_reason.lock().unwrap(),
+            Some(UnavailableReason::SourceUnreachable)
+        );
+        assert!(audio.request.get(Some((100, Some(199)))).await.is_err());
+        assert!(audio.request.get(Some((100, None))).await.is_err());
+
+        peer.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn tracks_the_peer_cannot_stream_stay_unavailable() -> Result<()> {
+        let peer = MockPeer::spawn(MockRemoteServerState::new(Uuid::new_v4())).await?;
+
+        let files = forward_fetch_media_files(
+            &peer.binding,
+            &FetchMediaFilesRequest {
+                cursor: 0,
+                page_size: 20,
+                bake_cover_arts: false,
+                call_id: Some(1),
+            },
+        )
+        .await?;
+        let availability: Vec<_> = files
+            .media_files
+            .iter()
+            .map(|file| (file.id, file.audio_availability))
+            .collect();
+        assert_eq!(
+            availability,
+            [
+                (101, AudioAvailability::RemoteOnly),
+                (102, AudioAvailability::Unavailable),
+            ]
+        );
+
+        let summaries = forward_search_media_file_summary(
+            &peer.binding,
+            &SearchMediaFileSummaryRequest {
+                n: 5,
+                call_id: Some(2),
+            },
+        )
+        .await?;
+        let availability: Vec<_> = summaries
+            .result
+            .iter()
+            .map(|summary| (summary.id, summary.audio_availability))
+            .collect();
+        assert_eq!(
+            availability,
+            [
+                (101, AudioAvailability::RemoteOnly),
+                (102, AudioAvailability::Unavailable),
+            ]
+        );
+
+        peer.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn only_requested_track_summaries_are_cached() -> Result<()> {
+        let peer = MockPeer::spawn(MockRemoteServerState::new(Uuid::new_v4())).await?;
+        let binding = &peer.binding;
+
+        // The batch answer comes back reordered, without `svc:missing`, and with a summary
+        // nobody asked for.
+        binding
+            .read_tracks(vec![
+                "svc:with-extra".into(),
+                "svc:missing".into(),
+                "svc:batch2".into(),
+            ])
+            .await;
+        assert_eq!(
+            binding
+                .cached_summary("svc:with-extra")
+                .context("requested track should be cached")?
+                .title,
+            "Batch svc:with-extra"
+        );
+        assert_eq!(
+            binding
+                .cached_summary("svc:batch2")
+                .context("requested track should be cached")?
+                .title,
+            "Batch svc:batch2"
+        );
+        assert!(binding.cached_summary("svc:missing").is_none());
+        assert!(binding.cached_summary("svc:unrequested").is_none());
+
+        // A single lookup answered with another track's summary is refused, and caches neither.
+        assert!(binding.lyric_query("svc:mismatch").await.is_err());
+        assert!(binding.cached_summary("svc:mismatch").is_none());
+        assert!(binding.cached_summary("svc:unrequested").is_none());
+
+        peer.shutdown().await
+    }
+
     #[tokio::test]
     async fn end_to_end_remote_service_discovery_browse_search_lyrics_cover_and_range_stream()
     -> Result<()> {
@@ -2518,7 +2931,7 @@ mod tests {
             })
             .await?
             .context("FetchMediaFilesResponse")?;
-        assert_eq!(files_resp.media_files.len(), 1);
+        assert_eq!(files_resp.media_files.len(), 2);
         assert_eq!(
             files_resp.media_files[0].library_id,
             record_uuid.to_string()
@@ -2550,7 +2963,7 @@ mod tests {
             })
             .await?
             .context("SearchMediaFileSummaryResponse")?;
-        assert_eq!(summary_resp.result.len(), 1);
+        assert_eq!(summary_resp.result.len(), 2);
         assert_eq!(
             summary_resp.result[0].audio_availability,
             AudioAvailability::RemoteOnly
@@ -2777,6 +3190,7 @@ mod tests {
         let ws_err = connect_remote_with_min_minor(
             "127.0.0.1",
             old_addr.port(),
+            Some(&old_fp),
             client_dir.path().to_str().unwrap(),
             node.cert_validator.read().await.clone(),
             &node.sync_tokens,

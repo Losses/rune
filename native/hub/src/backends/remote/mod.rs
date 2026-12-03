@@ -782,6 +782,7 @@ pub(crate) async fn connect_remote_with_version(
     connect_remote_with_min_minor(
         host,
         port,
+        None,
         config_path,
         validator,
         sync_tokens,
@@ -791,9 +792,14 @@ pub(crate) async fn connect_remote_with_version(
     .await
 }
 
+/// Connect to the peer at `host:port`. With `expected_fingerprint`, the peer must be that device:
+/// the endpoint must still be one of its trusted addresses, and only its certificate and token are
+/// accepted. Without it, the peer is whichever device the address is trusted for.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_remote_with_min_minor(
     host: &str,
     port: u16,
+    expected_fingerprint: Option<&str>,
     config_path: &str,
     validator: CertValidator,
     sync_tokens: &SyncTokenStore,
@@ -801,23 +807,36 @@ pub(crate) async fn connect_remote_with_min_minor(
     min_peer_minor: u32,
 ) -> result::Result<RemoteStream, RemoteConnectError> {
     tokio_time::timeout(Duration::from_secs(10), async {
-        let entries = validator.clone_trusted_entries().await;
-        if !entries.iter().any(|(_, hosts)| {
-            hosts.iter().any(|candidate| {
-                candidate
-                    .parse::<DeviceAddress>()
-                    .is_ok_and(|address| address.host() == host && address.port() == port)
-            })
-        }) {
-            return Err(RemoteConnectError::UntrustedEndpoint);
-        }
-        let server_fingerprint =
+        let is_endpoint = |candidate: &String| {
+            candidate
+                .parse::<DeviceAddress>()
+                .is_ok_and(|address| address.host() == host && address.port() == port)
+        };
+        let server_fingerprint = if let Some(expected) = expected_fingerprint {
+            if !validator
+                .get_hosts_for_fingerprint(expected)
+                .await
+                .iter()
+                .any(is_endpoint)
+            {
+                return Err(RemoteConnectError::UntrustedEndpoint);
+            }
+            expected.to_owned()
+        } else {
+            let entries = validator.clone_trusted_entries().await;
+            if !entries
+                .iter()
+                .any(|(_, hosts)| hosts.iter().any(is_endpoint))
+            {
+                return Err(RemoteConnectError::UntrustedEndpoint);
+            }
             trusted_fingerprint(&validator, host, port)
                 .await
                 .map_err(|error| {
                     error!("Could not identify trusted renderer at {host}:{port}: {error:#}");
                     protocol(error)
-                })?;
+                })?
+        };
         let alias = get_or_generate_alias(config_path.as_ref())
             .await
             .map_err(protocol)?;

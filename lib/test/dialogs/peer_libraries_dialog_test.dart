@@ -188,6 +188,62 @@ void main() {
       expect(calls, ['library']);
     },
   );
+
+  testWidgets(
+    'an added peer library opens the record of its own kind when a replica '
+    'shares its library id',
+    (tester) async {
+      final calls = <String>[];
+      final registry = _Libraries(const [
+        LibraryRecordSummary(
+          recordId: 'service-record',
+          alias: 'Streaming Library',
+          shareSync: false,
+          syncAccess: LibraryAccessSummary.read,
+          kind: LibraryRecordKindSummaryRunePeerService(
+            libraryId: 'shared-id',
+            ownerFingerprint: 'peer-fingerprint',
+          ),
+        ),
+        // Listed last, so it would win a lookup by library id alone.
+        LibraryRecordSummary(
+          recordId: 'replica-record',
+          alias: 'Replica',
+          shareSync: false,
+          syncAccess: LibraryAccessSummary.read,
+          kind: LibraryRecordKindSummaryReplica(
+            libraryId: 'shared-id',
+            ownerFingerprint: 'peer-fingerprint',
+          ),
+        ),
+      ]);
+      await _pumpDialog(
+        tester,
+        _Harness(
+          library: const PeerLibrary(
+            libraryId: 'shared-id',
+            alias: 'Streaming Library',
+            added: true,
+            connection: DeviceConnectionLevel.none,
+            sync: DeviceSyncLevel.none,
+            kind: PeerLibraryKind.remoteService,
+          ),
+          registry: registry,
+          addLibrary: (_, _) async =>
+              throw StateError('an added library is opened, not added'),
+          showLibrary: () => calls.add('library'),
+        ),
+      );
+
+      await tester.tap(find.text('Streaming Library'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      expect(registry.opened, ['service-record']);
+      expect(calls, ['library']);
+    },
+  );
 }
 
 Future<void> _pumpDialog(WidgetTester tester, Widget harness) async {
@@ -254,6 +310,7 @@ class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
   _Libraries([this._records = const []]);
 
   final List<LibraryRecordSummary> _records;
+  final opened = <String>[];
 
   @override
   List<LibraryRecordSummary> get records => _records;
@@ -262,12 +319,14 @@ class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
   Future<void> refresh() async {}
 
   @override
-  Future<OpenLibraryResponse> open(String recordId) async =>
-      OpenLibraryResponse(
-        callId: Uint64.fromBigInt(BigInt.one),
-        recordId: recordId,
-        generation: Uint64.fromBigInt(BigInt.one),
-      );
+  Future<OpenLibraryResponse> open(String recordId) async {
+    opened.add(recordId);
+    return OpenLibraryResponse(
+      callId: Uint64.fromBigInt(BigInt.one),
+      recordId: recordId,
+      generation: Uint64.fromBigInt(BigInt.one),
+    );
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

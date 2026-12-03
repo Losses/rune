@@ -91,7 +91,9 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
   RequestFailure? failure;
   bool failed = false;
   String? selectedLibraryId;
-  final paths = <String, String>{};
+  /// The local record of each added library, by its kind and id: a replica
+  /// and a streaming service record of one peer may share a library id.
+  final paths = <(PeerLibraryKind, String), String>{};
   final busy = <String>{};
 
   @override
@@ -118,7 +120,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                 :final ownerFingerprint,
               )) {
                 if (ownerFingerprint == widget.client.fingerprint) {
-                  paths[libraryId] = record.recordId;
+                  paths[(PeerLibraryKind.native, libraryId)] = record.recordId;
                 }
               } else if (record.kind
                   case LibraryRecordKindSummaryRunePeerService(
@@ -126,7 +128,8 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                     :final ownerFingerprint,
                   )) {
                 if (ownerFingerprint == widget.client.fingerprint) {
-                  paths[libraryId] = record.recordId;
+                  paths[(PeerLibraryKind.remoteService, libraryId)] =
+                      record.recordId;
                 }
               }
             }
@@ -228,7 +231,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       return;
     }
     widget.close();
-    $push('/library');
+    widget.showLibrary();
   }
 
   @override
@@ -254,7 +257,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                     itemBuilder: (context, index) {
                       final library = state.libraries[index];
                       final selected = selectedLibraryId == library.libraryId;
-                      final path = paths[library.libraryId];
+                      final path = paths[(library.kind, library.libraryId)];
                       final isRemoteService =
                           library.kind == PeerLibraryKind.remoteService;
                       final canAdd =
