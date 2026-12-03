@@ -52,6 +52,19 @@ $descendant = [int](Get-Content $pidPath)
 Start-Sleep -Seconds 1
 Assert (-not (Get-Process -Id $descendant -ErrorAction SilentlyContinue)) 'Descendant survived timeout'
 if ($IsWindows) {
+    # A silent but CPU-busy command (single-crate codegen) must survive a short
+    # stall budget; only a tree with no output AND no CPU work may be killed.
+    $caught = $null
+    try {
+        Run-Mock busy @'
+$spin = [Diagnostics.Stopwatch]::StartNew()
+$x = 0
+while ($spin.Elapsed.TotalSeconds -lt 12) { $x += 1 }
+[Console]::Out.WriteLine("done-$x")
+'@ 5
+    } catch { $caught = $_ }
+    Assert ($null -eq $caught) "CPU-active silent command was killed as stalled: $caught"
+    Assert ((Get-Content -Raw (Result busy).stdout).Contains('done-')) 'Busy command output missing'
     $snapshots = @(Get-Content (Get-ChildItem $root -Filter 'timeout-*.processes.jsonl').FullName | ForEach-Object { $_ | ConvertFrom-Json })
     Assert (@($snapshots.processes.pid) -contains $descendant) 'Snapshot missing descendant'
     Assert (@($snapshots | Where-Object { $_.availableRamBytes -gt 0 -and $_.disks.Count -gt 0 }).Count -gt 0) 'RAM/disk snapshot missing'

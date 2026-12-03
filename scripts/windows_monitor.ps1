@@ -1,9 +1,12 @@
 # Requires PowerShell 7 (the GitHub Actions pwsh shell).
 # Commands run in a child pwsh so .bat/.cmd shims retain PowerShell's argument
 # semantics. Output goes to independent files, never a blocking parent pipeline.
+# TimeoutSeconds is a stall budget, not a wall-clock deadline: a stage is killed
+# only after that many seconds with neither new output nor CPU activity in the
+# process tree (a single-crate codegen can legitimately stay silent for hours).
 
 function Write-MonitorSnapshot {
-    param([int]$RootId, [string]$Path, [hashtable]$Previous)
+    param([int]$RootId, [string]$Path, [hashtable]$Previous, [string]$ProgressPath)
     try {
         $all = @(Get-CimInstance Win32_Process -OperationTimeoutSec 5 -ErrorAction Stop)
         $ids = [Collections.Generic.HashSet[int]]::new()
@@ -26,6 +29,12 @@ function Write-MonitorSnapshot {
                     cpuSeconds = $cpu; cpuDeltaSeconds = $delta; workingSetBytes = $item.WorkingSetSize }
             }
         )
+        if ($ProgressPath) {
+            $activity = 0.0
+            foreach ($row in $rows) { if ($null -ne $row.cpuDeltaSeconds) { $activity += $row.cpuDeltaSeconds } }
+            # Touch only on real CPU work so a locked/idle tree still counts as stalled.
+            if ($activity -gt 0.5) { Set-Content -LiteralPath $ProgressPath -Value $activity }
+        }
         $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5 -ErrorAction Stop
         $disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -OperationTimeoutSec 5 -ErrorAction Stop |
             Select-Object DeviceID, FreeSpace, Size)
@@ -83,6 +92,10 @@ try {
     $sampler = $null
     $readers = @()
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $stallClock = [Diagnostics.Stopwatch]::StartNew()
+    $lastStdoutLength = -1
+    $lastStderrLength = -1
+    $lastProgressUtc = [DateTime]::MinValue
     $nextHeartbeat = 0.0
     $failure = $null
     $exitCode = $null
@@ -90,6 +103,7 @@ try {
     $helper = $PSCommandPath
     $snapshotRequest = "$prefix.snapshot-request"
     $snapshotDone = "$prefix.snapshot-done"
+    $progressPath = "$prefix.progress"
     try {
         $outputFiles = @()
         $copies = @()
@@ -112,7 +126,8 @@ try {
         # CIM queries are isolated: slow WMI cannot delay heartbeats or deadlines.
         if ($IsWindows) {
             $samplerSpec = @{ helper = $helper; rootId = $process.Id; path = $snapshot
-                interval = $HeartbeatSeconds; request = $snapshotRequest; done = $snapshotDone } | ConvertTo-Json -Compress
+                interval = $HeartbeatSeconds; request = $snapshotRequest; done = $snapshotDone
+                progress = $progressPath } | ConvertTo-Json -Compress
             $sampler64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($samplerSpec))
             $samplerCode = @"
 `$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$sampler64')) | ConvertFrom-Json
@@ -122,7 +137,7 @@ try {
 while (Get-Process -Id `$s.rootId -ErrorAction SilentlyContinue) {
     `$requested = Test-Path -LiteralPath `$s.request
     if (`$requested -or [DateTime]::UtcNow -ge `$next) {
-        Write-MonitorSnapshot -RootId `$s.rootId -Path `$s.path -Previous `$previous
+        Write-MonitorSnapshot -RootId `$s.rootId -Path `$s.path -Previous `$previous -ProgressPath `$s.progress
         `$next = [DateTime]::UtcNow.AddSeconds(`$s.interval)
         if (`$requested) { Set-Content -LiteralPath `$s.done -Value done; break }
     }
@@ -140,17 +155,31 @@ while (Get-Process -Id `$s.rootId -ErrorAction SilentlyContinue) {
         }
         $buffer = [char[]]::new($ForwardCharacters)
         while ($true) {
+            $stdoutLength = (Get-Item -LiteralPath $stdout).Length
+            $stderrLength = (Get-Item -LiteralPath $stderr).Length
+            if ($stdoutLength -ne $lastStdoutLength -or $stderrLength -ne $lastStderrLength) {
+                $lastStdoutLength = $stdoutLength
+                $lastStderrLength = $stderrLength
+                $stallClock.Restart()
+            }
+            if ($sampler -and (Test-Path -LiteralPath $progressPath)) {
+                $progressUtc = (Get-Item -LiteralPath $progressPath).LastWriteTimeUtc
+                if ($progressUtc -ne $lastProgressUtc) {
+                    $lastProgressUtc = $progressUtc
+                    $stallClock.Restart()
+                }
+            }
             if ($clock.Elapsed.TotalSeconds -ge $nextHeartbeat) {
-                $line = "[$([DateTime]::UtcNow.ToString('o'))][monitor:$Stage] heartbeat elapsed=$([int]$clock.Elapsed.TotalSeconds)s pid=$($process.Id) stdoutBytes=$((Get-Item -LiteralPath $stdout).Length) stderrBytes=$((Get-Item -LiteralPath $stderr).Length)"
+                $line = "[$([DateTime]::UtcNow.ToString('o'))][monitor:$Stage] heartbeat elapsed=$([int]$clock.Elapsed.TotalSeconds)s pid=$($process.Id) stdoutBytes=$stdoutLength stderrBytes=$stderrLength stalled=$([int]$stallClock.Elapsed.TotalSeconds)s"
                 Write-Host $line
                 Add-Content -LiteralPath $events -Value $line
                 $nextHeartbeat = $clock.Elapsed.TotalSeconds + $HeartbeatSeconds
             }
             $process.Refresh()
             if ($process.HasExited) { $exitCode = $process.ExitCode; break }
-            if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            if ($stallClock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
                 $timedOut = $true
-                throw "Stage '$Stage' timed out after $TimeoutSeconds seconds; logs: $prefix.*"
+                throw "Stage '$Stage' timed out after $TimeoutSeconds seconds without output or CPU progress; logs: $prefix.*"
             }
             # At most one bounded chunk per stream per tick, even for an
             # unbroken line or a flood. Files preserve all bytes, console does not.
