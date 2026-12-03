@@ -1767,6 +1767,7 @@ mod lifecycle_tests {
             "GetOnlineLyricsRequest",
             "SetOnlineLyricsRequest",
             "SyncShareLibraryRequest",
+            "SyncAppleMusicLibraryRequest",
             "ListPeerLibrariesRequest",
             "AddRemoteLibraryRequest",
             "ListControllersRequest",

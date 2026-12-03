@@ -192,8 +192,8 @@ impl ServiceRegistry {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The Apple Music binding this device holds for `record_id`, whose own state tests read.
-    #[cfg(test)]
+    /// The Apple Music binding this device holds for `record_id`, signed in or not yet. None
+    /// when it holds none, as for a library neither opened nor signed in since the app started.
     pub(crate) fn apple_music_binding(
         &self,
         record_id: LibraryRecordId,

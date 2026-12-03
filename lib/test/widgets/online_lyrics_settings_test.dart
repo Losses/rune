@@ -46,6 +46,9 @@ class _Broadcast extends ChangeNotifier implements BroadcastProvider {
 
 class _LibraryManager extends ChangeNotifier implements LibraryManagerProvider {
   @override
+  bool isAppleMusicSyncing(String libraryId) => false;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
@@ -222,7 +225,11 @@ void main() {
           )
           .map((button) => (button.child as Text).data)
           .toList();
-      expect(buttons, [_strings.switchTo, _strings.removeLibrary]);
+      expect(buttons, [
+        _strings.switchTo,
+        _strings.removeLibrary,
+        _strings.syncNow,
+      ]);
       await tester.pump(const Duration(seconds: 1));
     },
   );

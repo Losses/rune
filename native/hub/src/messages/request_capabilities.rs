@@ -198,6 +198,7 @@ pub struct RequestCapabilities {
     pub get_online_lyrics_request: RequestCapability,
     pub build_collection_m3u8_request: RequestCapability,
     pub compact_library_database_request: RequestCapability,
+    pub sync_apple_music_library_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -206,8 +207,9 @@ impl RequestCapabilities {
     /// that pauses and reports what it stopped, the three service library requests and the one
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
     /// request, the two relayed control requests, the request that reads the online lyrics
-    /// setting, the collection export request, and the local database maintenance request.
-    const APPENDED_SINCE_2_0: usize = 15;
+    /// setting, the collection export request, the local database maintenance request, and the
+    /// request that syncs an Apple Music library.
+    const APPENDED_SINCE_2_0: usize = 16;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -321,6 +323,7 @@ mod tests {
             current.get_online_lyrics_request,
             current.build_collection_m3u8_request,
             current.compact_library_database_request,
+            current.sync_apple_music_library_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -342,6 +345,7 @@ mod tests {
                 get_online_lyrics_request: TOO_OLD,
                 build_collection_m3u8_request: TOO_OLD,
                 compact_library_database_request: TOO_OLD,
+                sync_apple_music_library_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -372,6 +376,7 @@ mod tests {
             current.get_online_lyrics_request,
             current.build_collection_m3u8_request,
             current.compact_library_database_request,
+            current.sync_apple_music_library_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -390,6 +395,7 @@ mod tests {
                 get_online_lyrics_request: TOO_OLD,
                 build_collection_m3u8_request: TOO_OLD,
                 compact_library_database_request: TOO_OLD,
+                sync_apple_music_library_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -463,6 +469,10 @@ mod tests {
             },
             RequestCapabilities {
                 compact_library_database_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                sync_apple_music_library_request: refused,
                 ..current.clone()
             },
         ];

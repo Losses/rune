@@ -2832,6 +2832,7 @@ mod access_policy_tests {
             "RegisterServiceLibraryRequest" => RequestAccess::NodeLocal,
             "SignInServiceLibraryRequest" => RequestAccess::NodeLocal,
             "SignOutServiceLibraryRequest" => RequestAccess::NodeLocal,
+            "SyncAppleMusicLibraryRequest" => RequestAccess::NodeLocal,
             "GetOnlineLyricsRequest" => RequestAccess::NodeLocal,
             "SetOnlineLyricsRequest" => RequestAccess::NodeLocal,
             "BuildCollectionM3u8Request" => RequestAccess::NodeLocal,

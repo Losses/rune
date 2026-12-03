@@ -11035,3 +11035,64 @@ mod artist_page {
     use super::*;
     include!("apple_music_artist_tests.rs");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_of_an_apple_music_library_is_asked_by_its_record() -> Result<()> {
+    use crate::messages::{AppleMusicSyncFailure, SyncAppleMusicLibraryRequest};
+    use crate::utils::sync_apple_music_library_on_node;
+    use database::library_registry::LibraryRegistry;
+
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple(dir.path()).await?;
+    let failure = |library_id: String| {
+        let node = apple.node.clone();
+        async move {
+            sync_apple_music_library_on_node(
+                &SyncAppleMusicLibraryRequest {
+                    library_id,
+                    call_id: None,
+                },
+                &node,
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(
+        failure("not a record".into()).await,
+        Some(AppleMusicSyncFailure::NotFound)
+    );
+    assert_eq!(
+        failure(Uuid::new_v4().to_string()).await,
+        Some(AppleMusicSyncFailure::NotFound)
+    );
+    let local = LibraryRegistry::load(Path::new(&*apple.node.config_path))?
+        .libraries
+        .iter()
+        .find(|record| record.protocol.service().is_none())
+        .map(|record| record.record_id.0.to_string())
+        .context("the fixture's local library")?;
+    assert_eq!(
+        failure(local).await,
+        Some(AppleMusicSyncFailure::NotAppleMusic)
+    );
+    // Signed in, the library's binding syncs.
+    let synced = failure(apple.record.0.to_string()).await;
+    assert!(
+        !matches!(
+            synced,
+            Some(
+                AppleMusicSyncFailure::NotFound
+                    | AppleMusicSyncFailure::NotAppleMusic
+                    | AppleMusicSyncFailure::SignInRequired
+            )
+        ),
+        "{synced:?}"
+    );
+    apple.node.services.sign_out(apple.record);
+    assert_eq!(
+        failure(apple.record.0.to_string()).await,
+        Some(AppleMusicSyncFailure::SignInRequired)
+    );
+    apple.finish().await
+}

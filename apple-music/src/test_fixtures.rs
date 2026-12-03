@@ -194,6 +194,17 @@ impl FixtureServer {
         self
     }
 
+    /// Answers `METHOD path` with `reply` from now on, in place of every reply queued for it, as
+    /// a test that changes what the server holds between requests does.
+    pub fn set(&self, method: &str, path: &str, reply: Reply) -> &Self {
+        let mut state = self.state.lock().unwrap();
+        let queue = state.routes.entry(format!("{method} {path}")).or_default();
+        queue.clear();
+        queue.push_back(reply);
+        drop(state);
+        self
+    }
+
     /// Answers `METHOD path?query` exactly, before any reply queued for the path.
     pub fn on_target(&self, method: &str, target: &str, reply: Reply) -> &Self {
         self.state

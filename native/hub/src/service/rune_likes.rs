@@ -1,7 +1,8 @@
 //! The songs liked in a streaming service's library, kept on this device in the library's records
 //! folder (see `device_records`), as Rune's playlists and mixes are. Liking and unliking in Rune
-//! change this store only: nothing Rune does writes to the service's account. What the service
-//! has liked comes in once (see `RuneLikes::imported`).
+//! change this store only: nothing is written to the service's account but by a sync the user
+//! asks for (see `apple_music_sync`). What the service has liked comes in once (see
+//! `RuneLikes::imported`).
 //!
 //! A song is named by the service's key of it, never by the id the UI knows it by: those are
 //! given afresh each time the app runs. A like belongs to the song, not to one copy of it: a song
@@ -122,24 +123,19 @@ impl RuneLikes {
     /// counts once its song is known by more keys; one that is so already stays where it is.
     pub(crate) async fn set_liked<K: AsRef<str>>(&self, keys: &[K], liked: bool) -> Result<()> {
         let keys: Vec<String> = keys.iter().map(|key| key.as_ref().to_owned()).collect();
+        self.set_many(vec![(keys, liked)]).await
+    }
+
+    /// Likes or unlikes each song of `songs`, given by its keys, as `set_liked` does, in order,
+    /// in one write.
+    pub(crate) async fn set_many(&self, songs: Vec<(Vec<String>, bool)>) -> Result<()> {
+        if songs.is_empty() {
+            return Ok(());
+        }
         self.store
             .change(move |likes| {
-                for (at, key) in keys.iter().enumerate() {
-                    match likes.iter().position(|like| like.id == *key) {
-                        Some(index) if likes[index].liked == liked => {}
-                        Some(index) => {
-                            likes.remove(index);
-                            likes.push(StoredLike {
-                                id: key.clone(),
-                                liked,
-                            });
-                        }
-                        None if at == 0 => likes.push(StoredLike {
-                            id: key.clone(),
-                            liked,
-                        }),
-                        None => {}
-                    }
+                for (keys, liked) in songs {
+                    set_in(likes, &keys, liked);
                 }
                 Ok(())
             })
@@ -194,6 +190,27 @@ impl RuneLikes {
     /// being removed.
     pub(crate) async fn close(&self) {
         self.store.close().await;
+    }
+}
+
+/// Likes or unlikes in `likes` the song `keys` name (see `RuneLikes::set_liked`).
+fn set_in(likes: &mut Vec<StoredLike>, keys: &[String], liked: bool) {
+    for (at, key) in keys.iter().enumerate() {
+        match likes.iter().position(|like| like.id == *key) {
+            Some(index) if likes[index].liked == liked => {}
+            Some(index) => {
+                likes.remove(index);
+                likes.push(StoredLike {
+                    id: key.clone(),
+                    liked,
+                });
+            }
+            None if at == 0 => likes.push(StoredLike {
+                id: key.clone(),
+                liked,
+            }),
+            None => {}
+        }
     }
 }
 
@@ -351,5 +368,26 @@ mod tests {
         // Once both keys are known, the unlike made last decides.
         assert!(!likes.is_liked(&["i.1", "catalog:1"]).await.unwrap());
         assert!(!likes.is_liked(&["catalog:1", "i.1"]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn many_songs_set_at_once_end_as_set_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one_folder, one) = store(dir.path());
+        let (many_folder, many) = store(dir.path());
+        let songs = vec![
+            (vec!["i.1".to_owned(), "catalog:1".to_owned()], true),
+            (vec!["catalog:2".to_owned()], true),
+            (vec!["catalog:1".to_owned(), "i.1".to_owned()], false),
+            (vec!["i.3".to_owned()], false),
+        ];
+        for (keys, liked) in &songs {
+            one.set_liked(keys, *liked).await.unwrap();
+        }
+        many.set_many(songs).await.unwrap();
+        many.set_many(Vec::new()).await.unwrap();
+        assert_eq!(written(&many_folder), written(&one_folder));
+        assert!(!many.is_liked(&["i.1", "catalog:1"]).await.unwrap());
+        assert!(many.is_liked(&["catalog:2"]).await.unwrap());
     }
 }

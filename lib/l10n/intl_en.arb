@@ -2178,6 +2178,102 @@
   "appleMusicAccountUnavailableIOS": "The Apple Account on this device cannot use Apple Music. Check the account in the Music app, then try again.",
   "appleMusicAccountUnavailableAndroid": "The Apple Account in the Apple Music app cannot use Apple Music. Check the account in the Apple Music app, then try again.",
   "appleMusicPrivacyNotice": "Open the Music app once and agree to its privacy notice, then try again.",
+  "appleMusicSyncSignInRequired": "Apple Music needs you to sign in again. Switch to this library to sign in, then try again.",
+  "@appleMusicSyncSignInRequired": {
+    "description": "Shown when Sync Now of an Apple Music library failed because Apple Music needs the user to sign in again."
+  },
+  "appleMusicSyncRefused": "Apple Music refused a change Rune asked for. Try again later.",
+  "@appleMusicSyncRefused": {
+    "description": "Shown when Sync Now of an Apple Music library failed because Apple Music refused a request though the sign-in works."
+  },
+  "appleMusicSyncInterrupted": "The sync stopped because the library's sign-in changed or the library was removed. Try again.",
+  "@appleMusicSyncInterrupted": {
+    "description": "Shown when Sync Now of an Apple Music library stopped because the sign-in changed or the library was removed while it ran."
+  },
+  "appleMusicSyncLocalRecordsUnavailable": "Rune could not read or save this library's data on this device. Try again.",
+  "@appleMusicSyncLocalRecordsUnavailable": {
+    "description": "Shown when Sync Now of an Apple Music library failed because what Rune keeps of the library on this device could not be read or written."
+  },
+  "appleMusicSyncFinished": "Sync Finished",
+  "@appleMusicSyncFinished": {
+    "description": "Title of the dialog that tells what a finished Apple Music sync could not change on Apple Music."
+  },
+  "appleMusicSyncLocalOnlyIntro": "Apple Music does not let apps remove songs from playlists, or reorder, rename, move or delete playlists, so these changes stay in Rune only.",
+  "@appleMusicSyncLocalOnlyIntro": {
+    "description": "First paragraph of the dialog after an Apple Music sync, before the lines that count the changes that stay in Rune only."
+  },
+  "appleMusicSyncLocalOnlyRemovals": "{count, plural, one{{count} song you removed from playlists in Rune is still on Apple Music.} other{{count} songs you removed from playlists in Rune are still on Apple Music.}}",
+  "@appleMusicSyncLocalOnlyRemovals": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyReorders": "{count, plural, one{{count} playlist you reordered in Rune keeps its old order on Apple Music.} other{{count} playlists you reordered in Rune keep their old order on Apple Music.}}",
+  "@appleMusicSyncLocalOnlyReorders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRenames": "{count, plural, one{{count} playlist you renamed in Rune keeps its old name on Apple Music.} other{{count} playlists you renamed in Rune keep their old names on Apple Music.}}",
+  "@appleMusicSyncLocalOnlyRenames": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRegroups": "{count, plural, one{{count} playlist you moved to another group in Rune stays in its old folder on Apple Music.} other{{count} playlists you moved to other groups in Rune stay in their old folders on Apple Music.}}",
+  "@appleMusicSyncLocalOnlyRegroups": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyDeletedPlaylists": "{count, plural, one{{count} playlist you deleted in Rune is still on Apple Music.} other{{count} playlists you deleted in Rune are still on Apple Music.}}",
+  "@appleMusicSyncLocalOnlyDeletedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyKeptPlaylists": "{count, plural, one{{count} playlist deleted on Apple Music was kept in Rune because you changed it.} other{{count} playlists deleted on Apple Music were kept in Rune because you changed them.}}",
+  "@appleMusicSyncLocalOnlyKeptPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncReadOnlyPlaylistEdits": "{count, plural, one{{count} song added in Rune to playlists Apple Music does not let you change was kept in Rune only.} other{{count} songs added in Rune to playlists Apple Music does not let you change were kept in Rune only.}}",
+  "@appleMusicSyncReadOnlyPlaylistEdits": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncUnsyncedTracks": "{count, plural, one{{count} song is not in the Apple Music catalog, so it could not be added to Apple Music.} other{{count} songs are not in the Apple Music catalog, so they could not be added to Apple Music.}}",
+  "@appleMusicSyncUnsyncedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncFailedItems": "{count, plural, one{{count} item could not be synced and will be tried again at the next sync.} other{{count} items could not be synced and will be tried again at the next sync.}}",
+  "@appleMusicSyncFailedItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "recentlyPlayed": "Recently Played",
   "@recentlyPlayed": {
     "description": "The name of the group of what was played lately that a streaming service recommends, whatever title it gives the group."

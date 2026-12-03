@@ -12,6 +12,7 @@ mod apple_music_binding;
 mod apple_music_classes;
 mod apple_music_held;
 mod apple_music_import;
+mod apple_music_sync;
 mod apple_music_translate;
 #[macro_use]
 mod macros;

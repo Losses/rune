@@ -14,8 +14,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::Result;
 use apple_music::models::{
     Album, Artist, ArtistWithViews, Artwork, CatalogSearchType, LibraryAlbum, LibraryArtist,
-    LibraryEntry, LibraryPlaylist, LibrarySearchType, LibrarySong, Playlist, Recommendation,
-    Relationship, Resource, Song, SongWithArtists, View,
+    LibraryEntry, LibraryPlaylist, LibraryPlaylistFolder, LibrarySearchType, LibrarySong, Playlist,
+    PlaylistFolderChild, Recommendation, Relationship, Resource, Song, SongWithArtists, TrackKind,
+    TrackRef, View,
 };
 use apple_music::{
     AppleMusicClient, CATALOG_SEARCH_LIMIT, CATALOG_SONGS_BATCH, Error as AppleApiError,
@@ -43,6 +44,7 @@ use crate::{
     apple_music_classes::ClassStore,
     apple_music_held::{self, HeldStore, catalog_album_of},
     apple_music_import,
+    apple_music_sync::SyncSlot,
     apple_music_translate::artist_page::{ArtistReads, classify_in_background},
     apple_music_translate::search::{CatalogFound, KeptSearches, LibraryFound},
     macros::RequestSlots,
@@ -496,6 +498,13 @@ impl AppleSongs {
             .iter()
             .find(|(_, library_id)| *library_id == track)
             .map(|(catalog_id, _)| catalog_id.as_str())
+    }
+
+    /// The library copies noted of catalog songs: each catalog id with its library song.
+    pub(crate) fn twins(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.twins
+            .iter()
+            .map(|(catalog_id, library_id)| (catalog_id.as_str(), library_id.as_str()))
     }
 
     /// Whether `track`, or the library song a catalog track stands for, is listed.
@@ -1078,11 +1087,13 @@ pub(crate) struct AppleMusicBinding {
     client: AppleMusicClient,
     tokens: Arc<SessionTokens>,
     lists: AppleLists,
-    /// Rune's own playlists, kept on this device. Apple's own are never written to.
+    /// Rune's own playlists, kept on this device. Apple's own are written to only by a sync the
+    /// user asks for (see `apple_music_sync`).
     pub(crate) rune_playlists: RunePlaylists,
     /// Rune's own mixes, kept on this device beside the mixes Apple recommends.
     pub(crate) rune_mixes: RuneMixes,
-    /// The songs liked in Rune, kept on this device. Nothing is written to Apple.
+    /// The songs liked in Rune, kept on this device. Apple's likes are written only by a sync the
+    /// user asks for (see `apple_music_sync`).
     pub(crate) rune_likes: RuneLikes,
     /// What Rune's playlists, mixes and likes add to the library (see `apple_music_held`).
     pub(crate) held: HeldStore,
@@ -1116,6 +1127,9 @@ pub(crate) struct AppleMusicBinding {
     reach: Mutex<Reach>,
     /// When the last change the UI is still to be told of came; none when it was told.
     content_change: Mutex<Option<tokio_time::Instant>>,
+    /// The sync with the user's Apple Music account under way, if any, and the lock that keeps
+    /// a sync and an import from running beside each other (see `apple_music_sync`).
+    pub(crate) sync: SyncSlot,
     /// The clock the kept lists age by.
     clock: Arc<dyn Clock>,
 }
@@ -1248,6 +1262,7 @@ impl AppleMusicBinding {
                 song_artists_waited: AtomicBool::new(false),
                 reach: Mutex::default(),
                 content_change: Mutex::default(),
+                sync: SyncSlot::default(),
                 clock,
             }
         })
@@ -1299,7 +1314,11 @@ impl AppleMusicBinding {
         tokio::spawn(async move {
             loop {
                 binding.import_again.store(false, Ordering::SeqCst);
-                apple_music_import::import(&binding).await;
+                {
+                    // Never beside a sync, which changes what an import does.
+                    let _alone = binding.sync.lock.lock().await;
+                    apple_music_import::import(&binding).await;
+                }
                 // A sign-in that came meanwhile has its import next, with no gap in which none
                 // is under way.
                 if binding.import_again.load(Ordering::SeqCst) {
@@ -1574,6 +1593,37 @@ impl AppleMusicBinding {
         let generation = self.generation();
         let own = self.lists.songs.current(self.clock.now()).await?;
         Ok(self.with_held_songs(own, generation).await)
+    }
+
+    /// Reads the library's lists again as Apple has them now, as a sync does first: the songs,
+    /// answered with those Rune holds, then the albums, the artists, the catalog artists of the
+    /// songs and the recommendations. A list that cannot be read keeps what was kept, and is
+    /// logged; only the songs, which a sync needs, or a sign-in Apple rejects fail it.
+    pub(crate) async fn refresh_for_sync(&self) -> Result<Arc<AppleSongs>, AppleError> {
+        let songs = self.read_current_songs().await?;
+        let now = self.clock.now();
+        let lists = &self.lists;
+        let (albums, artists, song_artists, recommendations) = futures::join!(
+            lists.albums.current(now).map(Result::err),
+            lists.artists.current(now).map(Result::err),
+            lists.song_artists.current(now).map(Result::err),
+            lists.recommendations.current(now).map(Result::err),
+        );
+        for (name, error) in [
+            (ALBUMS.name, albums),
+            (ARTISTS.name, artists),
+            (SONG_ARTISTS.name, song_artists),
+            (RECOMMENDATIONS.name, recommendations),
+        ] {
+            match error {
+                None => {}
+                Some(AppleError::SignedOut) => return Err(AppleError::SignedOut),
+                Some(error) => log::warn!(
+                    "Could not read the Apple Music {name} again for a sync, keeping those kept: {error}"
+                ),
+            }
+        }
+        Ok(songs)
     }
 
     /// The library's songs as Apple lists them now, joining a read under way or starting one,
@@ -2940,6 +2990,108 @@ impl AppleMusicBinding {
         id: &str,
     ) -> Result<Vec<LibrarySong>, AppleError> {
         self.call(self.playlist_songs(id)).await
+    }
+
+    /// The ratings of the library songs `ids` and of the catalog songs `catalog_ids`, read from
+    /// Apple as they are now: each song Apple holds a rating for, with its value. A song without
+    /// one is absent.
+    pub(crate) async fn song_ratings(
+        &self,
+        ids: &[String],
+        catalog_ids: &[String],
+    ) -> Result<(HashMap<String, i8>, HashMap<String, i8>), AppleError> {
+        let values = |ratings: Vec<apple_music::models::Rating>| {
+            ratings
+                .into_iter()
+                .filter_map(|rating| Some((rating.id, rating.attributes?.value?)))
+                .collect::<HashMap<_, _>>()
+        };
+        let library = self.call(self.client.library_song_ratings(ids)).await?;
+        let catalog = self
+            .call(self.client.catalog_song_ratings(catalog_ids))
+            .await?;
+        Ok((values(library), values(catalog)))
+    }
+
+    /// Likes the song `song` on Apple: a rating of `1`.
+    pub(crate) async fn like_on_apple(&self, song: &TrackRef) -> Result<(), AppleError> {
+        match song.kind {
+            TrackKind::LibrarySong => {
+                self.call(self.client.set_library_song_rating(&song.id, 1))
+                    .await
+            }
+            TrackKind::CatalogSong => {
+                self.call(self.client.set_catalog_song_rating(&song.id, 1))
+                    .await
+            }
+        }
+    }
+
+    /// Removes the rating of the song `song` on Apple. The caller asks it only of a like.
+    pub(crate) async fn remove_rating_on_apple(&self, song: &TrackRef) -> Result<(), AppleError> {
+        match song.kind {
+            TrackKind::LibrarySong => {
+                self.call(self.client.delete_library_song_rating(&song.id))
+                    .await
+            }
+            TrackKind::CatalogSong => {
+                self.call(self.client.delete_catalog_song_rating(&song.id))
+                    .await
+            }
+        }
+        .map(drop)
+    }
+
+    /// The root folder of the library's playlists.
+    pub(crate) async fn read_playlist_root_folder(
+        &self,
+    ) -> Result<LibraryPlaylistFolder, AppleError> {
+        self.call(self.client.library_playlist_root_folder()).await
+    }
+
+    /// The folders and playlists in the playlist folder `id`.
+    pub(crate) async fn read_playlist_folder_children(
+        &self,
+        id: &str,
+    ) -> Result<Vec<PlaylistFolderChild>, AppleError> {
+        self.call(self.client.library_playlist_folder_children(id))
+            .await
+    }
+
+    /// Makes a playlist folder named `name` in the folder `parent`, or in the root folder.
+    pub(crate) async fn create_playlist_folder(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<LibraryPlaylistFolder, AppleError> {
+        self.call(self.client.create_library_playlist_folder(name, parent))
+            .await
+    }
+
+    /// Makes a library playlist with the first batch of `tracks` (see
+    /// `AppleMusicClient::create_library_playlist`).
+    pub(crate) async fn create_library_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        parent: Option<&str>,
+        tracks: &[TrackRef],
+    ) -> Result<LibraryPlaylist, AppleError> {
+        self.call(
+            self.client
+                .create_library_playlist(name, description, parent, tracks),
+        )
+        .await
+    }
+
+    /// Appends `tracks` to the end of the library playlist `id`.
+    pub(crate) async fn append_to_library_playlist(
+        &self,
+        id: &str,
+        tracks: &[TrackRef],
+    ) -> Result<(), AppleError> {
+        self.call(self.client.add_library_playlist_tracks(id, tracks))
+            .await
     }
 
     /// The library songs among `ids` the user rated liked on Apple.

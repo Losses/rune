@@ -1,0 +1,149 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:rune/bindings/bindings.dart';
+import 'package:rune/l10n/app_localizations.dart';
+import 'package:rune/utils/apple_music_sync_messages.dart';
+
+final _en = lookupAppLocalizations(const Locale('en'));
+
+/// A summary of a sync that changed [changed] items both ways, with the other
+/// counts given.
+AppleMusicSyncSummary _summary({
+  int changed = 0,
+  int unsyncedTracks = 0,
+  int failedItems = 0,
+  int localOnlyRemovals = 0,
+  int localOnlyReorders = 0,
+  int localOnlyRenames = 0,
+  int localOnlyRegroups = 0,
+  int localOnlyDeletedPlaylists = 0,
+  int localOnlyKeptPlaylists = 0,
+  int readOnlyPlaylistEdits = 0,
+}) => AppleMusicSyncSummary(
+  likesPushed: changed,
+  unlikesPushed: changed,
+  likesPulled: changed,
+  unlikesPulled: changed,
+  playlistsCreated: changed,
+  playlistsPulled: changed,
+  playlistsRemoved: changed,
+  playlistsUpdated: changed,
+  tracksPushed: changed,
+  tracksPulled: changed,
+  tracksRemoved: changed,
+  holdingTracksPushed: changed,
+  unsyncedTracks: unsyncedTracks,
+  failedItems: failedItems,
+  localOnlyRemovals: localOnlyRemovals,
+  localOnlyReorders: localOnlyReorders,
+  localOnlyRenames: localOnlyRenames,
+  localOnlyRegroups: localOnlyRegroups,
+  localOnlyDeletedPlaylists: localOnlyDeletedPlaylists,
+  localOnlyKeptPlaylists: localOnlyKeptPlaylists,
+  readOnlyPlaylistEdits: readOnlyPlaylistEdits,
+);
+
+void main() {
+  group('the report of an Apple Music sync', () {
+    test('is nothing when both sides were made the same', () {
+      expect(appleMusicSyncReport(_en, _summary()), isNull);
+      expect(appleMusicSyncReport(_en, _summary(changed: 7)), isNull);
+    });
+
+    test('says why changes stay in Rune, then counts each kind of them', () {
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(
+            changed: 3,
+            localOnlyRemovals: 2,
+            localOnlyReorders: 1,
+            localOnlyRenames: 1,
+            localOnlyRegroups: 2,
+            localOnlyDeletedPlaylists: 1,
+            localOnlyKeptPlaylists: 1,
+            readOnlyPlaylistEdits: 3,
+            unsyncedTracks: 1,
+            failedItems: 4,
+          ),
+        ),
+        'Apple Music does not let apps remove songs from playlists, or '
+        'reorder, rename, move or delete playlists, so these changes stay in '
+        'Rune only.\n'
+        '\n'
+        '2 songs you removed from playlists in Rune are still on Apple Music.\n'
+        '1 playlist you reordered in Rune keeps its old order on Apple Music.\n'
+        '1 playlist you renamed in Rune keeps its old name on Apple Music.\n'
+        '2 playlists you moved to other groups in Rune stay in their old '
+        'folders on Apple Music.\n'
+        '1 playlist you deleted in Rune is still on Apple Music.\n'
+        '1 playlist deleted on Apple Music was kept in Rune because you '
+        'changed it.\n'
+        '3 songs added in Rune to playlists Apple Music does not let you '
+        'change were kept in Rune only.\n'
+        '1 song is not in the Apple Music catalog, so it could not be added '
+        'to Apple Music.\n'
+        '4 items could not be synced and will be tried again at the next '
+        'sync.',
+      );
+    });
+
+    test('leaves out the kinds that did not happen', () {
+      expect(
+        appleMusicSyncReport(_en, _summary(localOnlyRenames: 3)),
+        '${_en.appleMusicSyncLocalOnlyIntro}\n'
+        '\n'
+        '3 playlists you renamed in Rune keep their old names on Apple Music.',
+      );
+    });
+
+    test('of items that were not synced alone does not speak of Apple '
+        'Music limits', () {
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(changed: 2, failedItems: 1, unsyncedTracks: 2),
+        ),
+        '2 songs are not in the Apple Music catalog, so they could not be '
+        'added to Apple Music.\n'
+        '1 item could not be synced and will be tried again at the next sync.',
+      );
+    });
+
+    test('is written in the language of the app', () {
+      final zhHans = lookupAppLocalizations(
+        const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
+      );
+      expect(
+        appleMusicSyncReport(zhHans, _summary(localOnlyRemovals: 1)),
+        '${zhHans.appleMusicSyncLocalOnlyIntro}\n'
+        '\n'
+        '您在 Rune 中从播放列表移除的 1 首歌曲仍在 Apple Music 中。',
+      );
+    });
+  });
+
+  group('the message of a failed Apple Music sync', () {
+    test('says what to do for each failure', () {
+      expect(
+        {
+          for (final failure in AppleMusicSyncFailure.values)
+            failure: appleMusicSyncFailureMessage(_en, failure),
+        },
+        {
+          AppleMusicSyncFailure.notFound: _en.requestItemMissing,
+          AppleMusicSyncFailure.notAppleMusic: _en.requestInvalid,
+          AppleMusicSyncFailure.signInRequired:
+              _en.appleMusicSyncSignInRequired,
+          AppleMusicSyncFailure.unavailable: _en.appleMusicUnreachable,
+          AppleMusicSyncFailure.refused: _en.appleMusicSyncRefused,
+          AppleMusicSyncFailure.unexpectedResponse:
+              _en.appleMusicUnexpectedResponse,
+          AppleMusicSyncFailure.interrupted: _en.appleMusicSyncInterrupted,
+          AppleMusicSyncFailure.localRecordsUnavailable:
+              _en.appleMusicSyncLocalRecordsUnavailable,
+        },
+      );
+    });
+  });
+}

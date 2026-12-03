@@ -5,6 +5,9 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../utils/apple_music_sign_in.dart';
+import '../../utils/apple_music_sync_messages.dart';
+import '../../utils/device_sign_in.dart';
+import '../../utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import '../../utils/dialogs/failed_to_initialize_library.dart';
 import '../../utils/library_sign_in.dart';
 import '../../utils/l10n.dart';
@@ -30,8 +33,10 @@ import '../../utils/api/request_failure.dart';
 import '../../utils/share_sync_messages.dart';
 import '../../utils/library_ui/library_ui_state.dart';
 import '../../utils/dialogs/information/error.dart';
+import '../../utils/dialogs/information/information.dart';
 
 import 'utils/show_reset_library_dialog.dart';
+import 'widgets/apple_music_sync_button.dart';
 import 'widgets/peer_sync_button.dart';
 import 'widgets/share_sync_button.dart';
 
@@ -166,6 +171,76 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
       title: S.of(context).syncNow,
       errorMessage: message,
     );
+  }
+
+  /// Syncs the Apple Music library of [recordId] with the user's Apple Music
+  /// account, and tells here how it went: the hub announces nothing about a
+  /// sync it was asked for but the content it changed, which reloads the page.
+  ///
+  /// A library that says it is not signed in signs in first, and a sync that
+  /// finds its sign-in rejected signs in again and runs once more. A sign-in
+  /// that needs the user tells them why itself, so the sync then ends without
+  /// a word. A sync that failed shows why. One that ended shows only what it
+  /// could not make the same on Apple Music, if anything.
+  Future<void> _syncAppleMusicLibrary(String recordId) async {
+    final libraryManager = context.read<LibraryManagerProvider>();
+    final signedIn = context
+        .read<LibraryRegistryProvider>()
+        .records
+        .where((record) => record.recordId == recordId)
+        .firstOrNull
+        ?.signedIn;
+    if (signedIn == false && !await _signInAppleMusicLibrary(recordId)) {
+      return;
+    }
+    if (!mounted) return;
+
+    SyncAppleMusicLibraryResponse response;
+    try {
+      response = await libraryManager.syncAppleMusicLibrary(recordId);
+      if (!mounted) return;
+      if (response.failure == AppleMusicSyncFailure.signInRequired &&
+          context.read<DeviceSignIns>().canSignIn(recordId)) {
+        if (!await _signInAppleMusicLibrary(recordId)) return;
+        if (!mounted) return;
+        response = await libraryManager.syncAppleMusicLibrary(recordId);
+        if (!mounted) return;
+      }
+    } catch (error) {
+      if (!mounted) return;
+      await showErrorDialog(
+        context: context,
+        title: S.of(context).syncNow,
+        errorMessage: requestErrorText(S.of(context), error),
+      );
+      return;
+    }
+    if (!mounted) return;
+
+    if (response.failure case final failure?) {
+      await showErrorDialog(
+        context: context,
+        title: S.of(context).syncNow,
+        errorMessage: appleMusicSyncFailureMessage(S.of(context), failure),
+      );
+      return;
+    }
+    final report = appleMusicSyncReport(S.of(context), response.summary);
+    if (report == null) return;
+    await showInformationDialog(
+      context: context,
+      title: S.of(context).appleMusicSyncFinished,
+      subtitle: report,
+    );
+  }
+
+  /// Signs the Apple Music library of [recordId] in on this device, and answers
+  /// whether its sync can go on. A device that cannot sign it in leaves the
+  /// sync to say what it finds.
+  Future<bool> _signInAppleMusicLibrary(String recordId) async {
+    final device = context.read<DeviceSignIns>();
+    if (!device.canSignIn(recordId)) return true;
+    return signInOnDeviceAgain(context, device, recordId);
   }
 
   @override
@@ -494,6 +569,13 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                     libraryId: libraryId,
                                     onPressed: () =>
                                         _syncShareLibrary(libraryId),
+                                  ),
+                                if (record.kind
+                                    is LibraryRecordKindSummaryAppleMusic)
+                                  AppleMusicSyncButton(
+                                    libraryId: record.recordId,
+                                    onPressed: () =>
+                                        _syncAppleMusicLibrary(record.recordId),
                                   ),
                                 if (isCurrentLibrary) ...[
                                   const ScanLibraryButton(),

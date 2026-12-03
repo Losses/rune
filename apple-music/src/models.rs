@@ -826,6 +826,98 @@ impl CatalogSearchType {
     }
 }
 
+/// Attributes of a library playlist folder.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryPlaylistFolderAttributes {
+    /// Folder name.
+    pub name: Option<String>,
+    /// When the folder was added.
+    pub date_added: Option<String>,
+}
+
+/// A folder of the user's library playlists. The root folder, which holds the playlists and
+/// folders that are in no other folder, is read with
+/// [`crate::AppleMusicClient::library_playlist_root_folder`].
+pub type LibraryPlaylistFolder = Resource<LibraryPlaylistFolderAttributes>;
+
+impl LibraryPlaylistFolder {
+    /// The folder's name, empty when Apple gives none.
+    pub fn name(&self) -> &str {
+        self.attributes
+            .as_ref()
+            .and_then(|attributes| attributes.name.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// An item of a library playlist folder: a folder in it, or a playlist.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaylistFolderChild {
+    /// A folder in the folder.
+    Folder(LibraryPlaylistFolder),
+    /// A playlist in the folder, boxed as it is much larger than a folder.
+    Playlist(Box<LibraryPlaylist>),
+    /// Any other resource type, kept as raw JSON.
+    Other(Value),
+}
+
+impl<'de> Deserialize<'de> for PlaylistFolderChild {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = Value::deserialize(d)?;
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        Ok(match kind {
+            "library-playlist-folders" => {
+                PlaylistFolderChild::Folder(serde_json::from_value(value).map_err(Error::custom)?)
+            }
+            "library-playlists" => PlaylistFolderChild::Playlist(Box::new(
+                serde_json::from_value(value).map_err(Error::custom)?,
+            )),
+            _ => PlaylistFolderChild::Other(value),
+        })
+    }
+}
+
+/// The kind of song a playlist write names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackKind {
+    /// A song of the user's library, by its library id (`i.`).
+    #[serde(rename = "library-songs")]
+    LibrarySong,
+    /// A song of the catalog, by its catalog id.
+    #[serde(rename = "songs")]
+    CatalogSong,
+}
+
+/// A song a playlist write names: `{"id": ..., "type": "library-songs" | "songs"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrackRef {
+    /// The song's library id or catalog id, as `kind` says.
+    pub id: String,
+    /// Which kind of id `id` is.
+    #[serde(rename = "type")]
+    pub kind: TrackKind,
+}
+
+impl TrackRef {
+    /// A song of the user's library.
+    pub fn library(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: TrackKind::LibrarySong,
+        }
+    }
+
+    /// A song of the catalog.
+    pub fn catalog(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: TrackKind::CatalogSong,
+        }
+    }
+}
+
 /// What a catalog search found, one page per requested type. Types that were not
 /// requested or matched nothing are empty.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -942,6 +1034,32 @@ mod tests {
             "id": "1", "type": "albums",
             "attributes": {"name": name, "isSingle": is_single}
         }))
+    }
+
+    #[test]
+    fn folder_children_are_told_apart_by_type() {
+        let children: Vec<PlaylistFolderChild> = read(json!([
+            {"id": "p.folder", "type": "library-playlist-folders", "attributes": {"name": "Work"}},
+            {"id": "p.list", "type": "library-playlists", "attributes": {"name": "Focus"}},
+            {"id": "x", "type": "something-else"}
+        ]));
+        let PlaylistFolderChild::Folder(folder) = &children[0] else {
+            panic!("{:?}", children[0]);
+        };
+        assert_eq!(folder.name(), "Work");
+        assert!(matches!(&children[1], PlaylistFolderChild::Playlist(p) if p.id == "p.list"));
+        assert!(matches!(&children[2], PlaylistFolderChild::Other(_)));
+        let unnamed: LibraryPlaylistFolder =
+            read(json!({"id": "p.f", "type": "library-playlist-folders"}));
+        assert_eq!(unnamed.name(), "");
+    }
+
+    #[test]
+    fn track_refs_name_their_kind_as_apple_does() {
+        assert_eq!(
+            serde_json::to_value([TrackRef::library("i.1"), TrackRef::catalog("100")]).unwrap(),
+            json!([{"id": "i.1", "type": "library-songs"}, {"id": "100", "type": "songs"}])
+        );
     }
 
     #[test]
