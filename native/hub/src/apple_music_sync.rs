@@ -46,6 +46,7 @@ pub(crate) mod state;
 mod tests;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -476,8 +477,10 @@ impl SyncRun<'_> {
                 "The Apple Music library is signed in to another account than at the last sync; \
                  this sync joins both sides as a first one does"
             );
+            // A Rune playlist asked of Apple and not heard back about may be of this account.
             *next = SyncState {
                 account_reset: true,
+                pending_creates: mem::take(&mut next.pending_creates),
                 ..SyncState::default()
             };
             self.summary.account_changed = true;
@@ -610,7 +613,7 @@ impl SyncRun<'_> {
         let reset = self.next().account_reset;
         let (before_reset, unbased): (Vec<_>, Vec<_>) = unbased
             .into_iter()
-            .partition(|(_, from)| reset && !apple.contains_key(from));
+            .partition(|(_, from)| reset && !self.unsure && !apple.contains_key(from));
         for (_, from) in before_reset {
             self.next().deleted_apple_playlists.insert(from);
         }
@@ -622,12 +625,15 @@ impl SyncRun<'_> {
             .chain(unbased.iter().map(|(_, from)| from.clone()))
             .filter(|id| !apple.contains_key(id))
             .collect();
-        let doubtful = !missing.is_empty() && (apple.is_empty() || missing.len() > 1);
-        // Those listed again wait no more; those not reached below keep waiting.
+        // A library that read empty though it held songs tells no deletion at all.
+        let doubtful =
+            self.unsure || (!missing.is_empty() && (apple.is_empty() || missing.len() > 1));
+        // Those listed again, or whose Rune playlist is gone, wait no more; those not reached
+        // below keep waiting.
         let pending_before = self.next().pending_deletes.clone();
         self.next()
             .pending_deletes
-            .retain(|id| !apple.contains_key(id));
+            .retain(|id| missing.contains(id));
 
         let mut bound_apple = HashSet::new();
         let mut bound_rune = HashSet::new();
@@ -646,7 +652,8 @@ impl SyncRun<'_> {
                     bump(&mut self.summary.local_only_deleted_playlists, 1);
                 }
                 (None, Some(playlist)) => {
-                    let may_delete = !doubtful || pending_before.contains(&base.apple_id);
+                    let may_delete =
+                        !self.unsure && (!doubtful || pending_before.contains(&base.apple_id));
                     if self.gone_on_apple(&base.apple_id, may_delete).await? {
                         self.apple_deleted(&base, playlist, &seen.keys).await?;
                     }
@@ -667,7 +674,7 @@ impl SyncRun<'_> {
             match apple.get(&from) {
                 Some(apple) => self.merge_playlist(None, apple, playlist, seen).await?,
                 None => {
-                    let may_delete = !doubtful || pending_before.contains(&from);
+                    let may_delete = !self.unsure && (!doubtful || pending_before.contains(&from));
                     if self.gone_on_apple(&from, may_delete).await? {
                         // What Rune made of it since it came in is not known: Rune keeps it as
                         // its own.
@@ -814,34 +821,73 @@ impl SyncRun<'_> {
                         && in_folder(candidate)
                 })
                 .collect();
-            // One whose songs could not be read may be the answer: nothing is made until the
-            // next sync tells.
-            if candidates
-                .iter()
-                .any(|candidate| !seen.tracks.contains_key(&candidate.id))
-            {
-                bound_rune.insert(playlist.id.clone());
-                continue;
-            }
-            let answers: Vec<&LibraryPlaylist> = candidates
-                .into_iter()
-                .filter(|candidate| {
-                    let held: Vec<String> = seen.tracks[&candidate.id]
+            let held = |candidate: &LibraryPlaylist| -> Option<Vec<String>> {
+                let tracks = seen.tracks.get(&candidate.id)?;
+                Some(
+                    tracks
                         .iter()
                         .map(|(track, _)| seen.keys.key(track))
-                        .collect();
-                    answers_create(&held, &create.tracks)
+                        .collect(),
+                )
+            };
+            // One whose songs could not be read may be the answer, as may one read empty when
+            // it was asked with songs, as Apple answers a playlist it is still making: nothing is
+            // made, nor are they brought in, until the next sync tells. One read empty twice is
+            // empty, and no answer.
+            let empty_before = self.next().pending_empty.clone();
+            let unread: Vec<&LibraryPlaylist> = candidates
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    held(candidate).is_none_or(|held| {
+                        held.is_empty()
+                            && !create.tracks.is_empty()
+                            && !empty_before.contains(&candidate.id)
+                    })
                 })
                 .collect();
-            let answer = match answers.as_slice() {
-                [answer] => (*answer).clone(),
-                [] => continue,
-                // Two that answer cannot be told apart: neither is taken, nor another made.
+            if !unread.is_empty() {
+                bound_rune.insert(playlist.id.clone());
+                for candidate in unread {
+                    bound_apple.insert(candidate.id.clone());
+                    if seen.tracks.contains_key(&candidate.id) {
+                        self.next().pending_empty.insert(candidate.id.clone());
+                    }
+                }
+                continue;
+            }
+            for candidate in &candidates {
+                self.next().pending_empty.remove(&candidate.id);
+            }
+            let answers: Vec<(&LibraryPlaylist, Vec<String>)> = candidates
+                .into_iter()
+                .filter_map(|candidate| Some((candidate, held(candidate)?)))
+                .filter(|(_, held)| answers_create(held, &create.tracks))
+                .collect();
+            // Of several, the one holding just the songs asked is it.
+            let exact: Vec<&LibraryPlaylist> = answers
+                .iter()
+                .filter(|(_, held)| *held == create.tracks)
+                .map(|(candidate, _)| *candidate)
+                .collect();
+            let answer = match (answers.as_slice(), exact.as_slice()) {
+                ([], _) => continue,
+                ([(answer, _)], _) | (_, [answer]) => (*answer).clone(),
+                // Those that answer cannot be told apart: none is taken, nor brought in, nor
+                // another made, until the next sync tells.
                 _ => {
                     bound_rune.insert(playlist.id.clone());
+                    bound_apple.extend(answers.iter().map(|(candidate, _)| candidate.id.clone()));
                     continue;
                 }
             };
+            // The others that answer are not brought in this time either.
+            bound_apple.extend(
+                answers
+                    .iter()
+                    .filter(|(candidate, _)| candidate.id != answer.id)
+                    .map(|(candidate, _)| candidate.id.clone()),
+            );
             self.check()?;
             if !self
                 .binding
@@ -1314,6 +1360,7 @@ impl SyncRun<'_> {
     /// unlikes are of the account before.
     async fn sync_likes(&mut self, seen: &Seen) -> Result<(), Stop> {
         let binding = self.binding;
+        let failed_before = self.summary.failed_items;
         let keys = &seen.keys;
         let likes = binding.rune_likes.list().await?;
         let rune: HashMap<String, RuneLike> = rune_likes(&likes, keys);
@@ -1507,10 +1554,13 @@ impl SyncRun<'_> {
                 self.note_like(&mut liked, key, like);
             }
         }
+        let whole = self.summary.failed_items == failed_before;
         let next = self.next();
         if next.likes.is_none() {
             next.likes = Some(liked);
-            // The likes are noted whole under the account signed in now.
+        }
+        // Every like was synced under the account signed in now.
+        if whole {
             next.account_reset = false;
         }
         next.kept_likes = kept;
@@ -1734,7 +1784,9 @@ pub(crate) async fn note_import(
             appended: Vec::new(),
         });
     }
+    // Since another account signed in, only a sync notes the likes.
     if state.likes.is_none()
+        && !state.account_reset
         && let Some(liked) = liked
     {
         state.likes = Some(liked.iter().map(|track| keys.key(track)).collect());
