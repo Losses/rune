@@ -191,7 +191,7 @@ fn another_download_cancels_the_analysis_of_the_one_before() {
     // The first one's chart, if it got that far, goes nowhere.
     assert!(feed.finish(1, &first, Some(b"old")).is_empty());
     assert!(!second.is_cancelled());
-    // No download, or no controllers: the second stops as well.
+    // No download plays any more: the second stops as well.
     feed.keep_only(None);
     assert!(second.is_cancelled());
     assert!(!feed.holds(2));
@@ -203,7 +203,7 @@ fn a_cancelled_analysis_does_not_end_the_next_one_of_the_same_download() {
     for other in [None, Some(9)] {
         let feed = StreamFeedChart::<u32>::default();
         let first = analysis(feed.step(1, None, 10, true));
-        // The controllers go (or another download plays a moment), and come back.
+        // Nothing, or another download, plays a moment, and then this one again.
         feed.keep_only(other);
         assert!(first.is_cancelled());
         let second = analysis(feed.step(1, None, 20, true));
@@ -452,6 +452,21 @@ fn controllers_leaving_stop_the_analysis_and_coming_back_start_it_again() {
 }
 
 #[test]
+fn a_session_shown_again_without_controllers_stops_nothing() {
+    let feed = StreamFeedChart::<u32>::default();
+    let running = analysis(feed.step(1, None, 10, true));
+    let mut asked = Some(1);
+    // A re-show that sees no controllers, of this download or another: only the event loop
+    // decides, so the analysis runs on.
+    for playing in [Some(1), Some(2), None] {
+        follow_feed_download(&feed, true, &mut asked, playing, false);
+        assert!(!running.is_cancelled(), "{playing:?}");
+        assert!(feed.holds(1), "{playing:?}");
+        assert_eq!(asked, None);
+    }
+}
+
+#[test]
 fn a_kept_chart_is_forgotten_once_another_download_or_none_plays_without_controllers() {
     for next in [Some(2), None] {
         let feed = StreamFeedChart::<u32>::default();
@@ -478,7 +493,7 @@ async fn cancelling_an_analysis_wakes_its_wait_for_the_download() {
     });
     tokio::task::yield_now().await;
     assert!(!waiting.is_finished());
-    // The controllers go: the analysis is cancelled, and its wait ends at once.
+    // No download plays any more: the analysis is cancelled, and its wait ends at once.
     feed.keep_only(None);
     let woken = tokio::time::timeout(Duration::from_secs(1), waiting)
         .await
