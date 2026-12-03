@@ -282,6 +282,9 @@ pub struct AppleMusicSyncSummary {
     /// what that sync saw was set aside, and both sides were joined as at a first sync, without
     /// removing anything from Rune.
     pub account_changed: bool,
+    /// Songs appended to Apple Music playlists that Apple did not show afterwards: they stay in
+    /// Rune, and are not sent again.
+    pub unconfirmed_tracks: u32,
 }
 
 /// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of

@@ -136,6 +136,7 @@ async fn import_playlists(
     for (idx, playlist) in playlists.iter().enumerate() {
         if imported.contains(&playlist.id)
             || synced.deleted_apple_playlists.contains(&playlist.id)
+            || is_asked_for(playlist, synced)
             || apple_music_sync::is_holding_playlist(
                 playlist,
                 synced.holding_playlist_id.as_deref(),
@@ -168,6 +169,20 @@ async fn import_playlists(
         playlists,
         made,
     ))
+}
+
+/// Whether `playlist` may be one a sync asked Apple to make and never heard back about (see
+/// `SyncState::pending_creates`), which the next sync binds to its Rune playlist rather than
+/// bring in. An import does not read the folders, so the name alone tells.
+fn is_asked_for(playlist: &LibraryPlaylist, synced: &SyncState) -> bool {
+    let name = playlist
+        .attributes
+        .as_ref()
+        .and_then(|attributes| attributes.name.as_deref());
+    synced
+        .pending_creates
+        .iter()
+        .any(|create| Some(create.name.as_str()) == name)
 }
 
 /// Imports one playlist for the sign-in `changes` counted; answers whether it was made, which it

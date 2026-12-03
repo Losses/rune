@@ -47,6 +47,8 @@ String? appleMusicSyncReport(
   final notSynced = [
     if (summary.localOnlyLikes > 0)
       s.appleMusicSyncLocalOnlyLikes(summary.localOnlyLikes),
+    if (summary.unconfirmedTracks > 0)
+      s.appleMusicSyncUnconfirmedTracks(summary.unconfirmedTracks),
     if (summary.unsyncedTracks > 0)
       s.appleMusicSyncUnsyncedTracks(summary.unsyncedTracks),
     if (summary.failedItems > 0)

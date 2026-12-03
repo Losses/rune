@@ -2421,6 +2421,14 @@
   "@appleMusicSyncAccountChanged": {
     "description": "First paragraph of the dialog after an Apple Music sync that found another Apple Music account signed in than at the last sync."
   },
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, one{{count} song was sent to Apple Music, but Apple Music does not show it, so it stays in Rune only.} other{{count} songs were sent to Apple Music, but Apple Music does not show them, so they stay in Rune only.}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "assistantNothingPlaying": "Nothing is playing right now.",
   "@assistantNothingPlaying": {
     "description": "The assistant media card when no track is playing."
