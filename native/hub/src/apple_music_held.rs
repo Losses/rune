@@ -387,6 +387,7 @@ fn held_entry(song: &Song, album: Option<&str>) -> LibrarySong {
             play_params: Some(play_params),
             release_date: attributes.release_date.clone(),
             track_number: attributes.track_number,
+            url: attributes.url.clone(),
         }
     });
     let relationships = album.map(|id| LibrarySongRelationships {

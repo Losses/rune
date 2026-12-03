@@ -237,6 +237,9 @@ pub struct LibrarySongAttributes {
     pub release_date: Option<String>,
     /// Track number.
     pub track_number: Option<u32>,
+    /// Apple Music web URL, when this list entry represents a catalog song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Relationships of a library song, present when requested with `include`.

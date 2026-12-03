@@ -1,5 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../utils/build_collection_query.dart';
 import '../utils/query_list.dart';
 import '../utils/router/query_tracks_parameter.dart';
 import '../utils/router/artist_section_parameter.dart';
@@ -74,12 +75,7 @@ final Map<String, WidgetBuilder> routes = {
     }
 
     return query_tracks.QueryTracksPage(
-      queries: QueryList(
-        [
-          ("lib::album", arguments.id.toString()),
-          ("sort::track_number", "true")
-        ],
-      ),
+      queries: QueryList(buildAlbumTrackQuery(arguments.id)),
       title: arguments.title,
       mode: null,
     );

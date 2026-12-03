@@ -141,6 +141,7 @@ RequestCapabilities snapshot({
     complexQueryRequest: capability,
     searchForRequest: capability,
     fetchDirectoryTreeRequest: capability,
+    buildCollectionM3u8Request: const RequestCapabilityHidden(),
     authenticateSingleServiceRequest: capability,
     authenticateMultipleServiceRequest: capability,
     logoutSingleServiceRequest: capability,

@@ -178,7 +178,8 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
             LibraryRecordKindSummaryReplica() ||
             LibraryRecordKindSummarySubsonic() ||
             LibraryRecordKindSummaryOpenDal() ||
-            LibraryRecordKindSummaryAppleMusic() => true,
+            LibraryRecordKindSummaryAppleMusic() ||
+            LibraryRecordKindSummaryRunePeerService() => true,
             _ => false,
           },
         )
@@ -338,6 +339,16 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                               null,
                               appleMusicSubtitleText(S.of(context)),
                             ),
+                          LibraryRecordKindSummaryRunePeerService(
+                            :final ownerAlias,
+                            :final ownerFingerprint,
+                          ) =>
+                            LibraryRowState(
+                              null,
+                              ownerAlias ??
+                                  aliases[ownerFingerprint] ??
+                                  S.of(context).runeDevice,
+                            ),
                           _ => libraryRowState(
                             itemPath,
                             registeredLibraries,
@@ -374,7 +385,9 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                           LibraryRecordKindSummaryReplica() ||
                           LibraryRecordKindSummarySubsonic() ||
                           LibraryRecordKindSummaryOpenDal() ||
-                          LibraryRecordKindSummaryAppleMusic() => record.alias,
+                          LibraryRecordKindSummaryAppleMusic() ||
+                          LibraryRecordKindSummaryRunePeerService() =>
+                            record.alias,
                           _ => localFolderName(itemPath),
                         };
 
@@ -392,7 +405,8 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                           title: SettingsTileTitle(
                             icon: switch (record.kind) {
                               LibraryRecordKindSummarySubsonic() ||
-                              LibraryRecordKindSummaryAppleMusic() =>
+                              LibraryRecordKindSummaryAppleMusic() ||
+                              LibraryRecordKindSummaryRunePeerService() =>
                                 Symbols.music_note,
                               LibraryRecordKindSummaryOpenDal() =>
                                 Symbols.cloud,

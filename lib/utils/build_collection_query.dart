@@ -17,3 +17,9 @@ List<(String, String)> buildCollectionQuery(
   }
   return [(typeToOperator[collectionType]!, id.toString())];
 }
+
+/// The tracks of an album in disc and track order, for browsing and playback.
+List<(String, String)> buildAlbumTrackQuery(int id) => [
+  ...buildCollectionQuery(CollectionType.album, id),
+  ('sort::track_number', 'true'),
+];

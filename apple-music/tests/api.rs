@@ -608,6 +608,43 @@ async fn catalog_playlist_and_album_tracks_follow_next_and_skip_music_videos() {
 }
 
 #[tokio::test]
+async fn catalog_playlist_follows_an_empty_page_and_does_not_repeat_a_cursor() {
+    let server = FixtureServer::start().await;
+    let base = "/v1/catalog/us/playlists/pl.example/tracks";
+    let second = format!("{base}?offset=1");
+    let third = format!("{base}?offset=2");
+    for (target, data, next) in [
+        (
+            base,
+            json!([{ "id": "t1", "type": "songs" }]),
+            second.as_str(),
+        ),
+        (&second, json!([]), third.as_str()),
+        (
+            &third,
+            json!([{ "id": "t2", "type": "songs" }]),
+            second.as_str(),
+        ),
+    ] {
+        server.on_target(
+            "GET",
+            target,
+            Reply::json(json!({ "data": data, "next": next })),
+        );
+    }
+    let c = client(&server, TestTokens::new());
+    let songs = c.catalog_playlist_tracks("pl.example").await.unwrap();
+    assert_eq!(
+        songs
+            .iter()
+            .map(|song| song.id.as_str())
+            .collect::<Vec<_>>(),
+        ["t1", "t2"]
+    );
+    assert_eq!(server.seen().len(), 3);
+}
+
+#[tokio::test]
 async fn a_catalog_artists_albums_are_read_for_at_most_twenty_pages() {
     let server = FixtureServer::start().await;
     let base = "/v1/catalog/us/artists/8002/albums";
@@ -631,6 +668,37 @@ async fn a_catalog_artists_albums_are_read_for_at_most_twenty_pages() {
 
     assert_eq!(albums.len(), 20);
     assert_eq!(server.seen().len(), 20);
+}
+
+#[tokio::test]
+async fn the_complete_artist_album_listing_crosses_the_browsing_page_limit() {
+    let server = FixtureServer::start().await;
+    let base = "/v1/catalog/us/artists/8002/albums";
+    let target = |page: usize| match page {
+        0 => base.to_owned(),
+        n => format!("{base}?offset={n}"),
+    };
+    for page in 0..22 {
+        server.on_target(
+            "GET",
+            &target(page),
+            Reply::json(json!({
+                "data": [{"id": format!("a{page}"), "type": "albums"}],
+                "next": (page < 21).then(|| target(page + 1)),
+            })),
+        );
+    }
+    let c = client(&server, TestTokens::without_user());
+    let albums = c
+        .catalog_artist_album_pages("8002")
+        .await
+        .unwrap()
+        .try_concat()
+        .await
+        .unwrap();
+    assert_eq!(albums.len(), 22);
+    assert_eq!(albums.last().unwrap().id, "a21");
+    assert_eq!(server.seen().len(), 22);
 }
 
 #[test]

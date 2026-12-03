@@ -589,7 +589,7 @@ impl RendererLink {
 }
 
 /// Turn a reply frame the hub waited for into its typed outcome.
-fn renderer_reply(name: String, body: Vec<u8>) -> Result<(String, Vec<u8>)> {
+pub(crate) fn renderer_reply(name: String, body: Vec<u8>) -> Result<(String, Vec<u8>)> {
     if name != "RemoteRequestFailed" {
         return Ok((name, body));
     }
@@ -771,7 +771,7 @@ fn chart_item(item: &PlayingItemRef) -> ChartItem {
     item.clone().into()
 }
 
-async fn connect_remote_with_version(
+pub(crate) async fn connect_remote_with_version(
     host: &str,
     port: u16,
     config_path: &str,
@@ -779,24 +779,64 @@ async fn connect_remote_with_version(
     sync_tokens: &SyncTokenStore,
     local_version: ProtocolVersion,
 ) -> result::Result<RemoteStream, RemoteConnectError> {
+    connect_remote_with_min_minor(
+        host,
+        port,
+        None,
+        config_path,
+        validator,
+        sync_tokens,
+        local_version,
+        0,
+    )
+    .await
+}
+
+/// Connect to the peer at `host:port`. With `expected_fingerprint`, the peer must be that device:
+/// the endpoint must still be one of its trusted addresses, and only its certificate and token are
+/// accepted. Without it, the peer is whichever device the address is trusted for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_remote_with_min_minor(
+    host: &str,
+    port: u16,
+    expected_fingerprint: Option<&str>,
+    config_path: &str,
+    validator: CertValidator,
+    sync_tokens: &SyncTokenStore,
+    local_version: ProtocolVersion,
+    min_peer_minor: u32,
+) -> result::Result<RemoteStream, RemoteConnectError> {
     tokio_time::timeout(Duration::from_secs(10), async {
-        let entries = validator.clone_trusted_entries().await;
-        if !entries.iter().any(|(_, hosts)| {
-            hosts.iter().any(|candidate| {
-                candidate
-                    .parse::<DeviceAddress>()
-                    .is_ok_and(|address| address.host() == host && address.port() == port)
-            })
-        }) {
-            return Err(RemoteConnectError::UntrustedEndpoint);
-        }
-        let server_fingerprint =
+        let is_endpoint = |candidate: &String| {
+            candidate
+                .parse::<DeviceAddress>()
+                .is_ok_and(|address| address.host() == host && address.port() == port)
+        };
+        let server_fingerprint = if let Some(expected) = expected_fingerprint {
+            if !validator
+                .get_hosts_for_fingerprint(expected)
+                .await
+                .iter()
+                .any(is_endpoint)
+            {
+                return Err(RemoteConnectError::UntrustedEndpoint);
+            }
+            expected.to_owned()
+        } else {
+            let entries = validator.clone_trusted_entries().await;
+            if !entries
+                .iter()
+                .any(|(_, hosts)| hosts.iter().any(is_endpoint))
+            {
+                return Err(RemoteConnectError::UntrustedEndpoint);
+            }
             trusted_fingerprint(&validator, host, port)
                 .await
                 .map_err(|error| {
                     error!("Could not identify trusted renderer at {host}:{port}: {error:#}");
                     protocol(error)
-                })?;
+                })?
+        };
         let alias = get_or_generate_alias(config_path.as_ref())
             .await
             .map_err(protocol)?;
@@ -878,6 +918,11 @@ async fn connect_remote_with_version(
             }
             Err(error) => return Err(map_websocket_connect_error(error, local_version)),
         };
+        let peer_alias = response
+            .headers()
+            .get(DEVICE_ALIAS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let peer_version = response
             .headers()
             .get(PROTOCOL_VERSION_HEADER)
@@ -886,10 +931,10 @@ async fn connect_remote_with_version(
         if !peer_version.is_some_and(|peer| {
             matches!(
                 compatibility(local_version, peer),
-                Compatibility::Compatible { .. }
+                Compatibility::Compatible { peer_minor } if peer_minor >= min_peer_minor
             )
         }) {
-            return Err(incompatible_peer(local_version, peer_version, None));
+            return Err(incompatible_peer(local_version, peer_version, peer_alias));
         }
         Ok(stream)
     })

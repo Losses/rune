@@ -22,6 +22,7 @@ void main() {
             added: false,
             connection: DeviceConnectionLevel.view,
             sync: DeviceSyncLevel.pull,
+            kind: PeerLibraryKind.native,
           ),
           addLibrary: (_, _) async => throw const RequestFailure(
             'AddRemoteLibraryRequest',
@@ -55,6 +56,7 @@ void main() {
             added: false,
             connection: DeviceConnectionLevel.view,
             sync: DeviceSyncLevel.none,
+            kind: PeerLibraryKind.native,
           ),
           addLibrary: (_, _) async {
             addCalls++;
@@ -103,6 +105,7 @@ void main() {
             added: false,
             connection: DeviceConnectionLevel.view,
             sync: DeviceSyncLevel.pull,
+            kind: PeerLibraryKind.native,
           ),
           registry: _Libraries(const [record]),
           addLibrary: (_, _) async =>
@@ -122,10 +125,131 @@ void main() {
       expect(calls, ['track:replica-record:shared-library:peer-fingerprint']);
     },
   );
+
+  testWidgets(
+    'a remote service peer library can be added without sync access and '
+    'opens without an initial sync',
+    (tester) async {
+      var addCalls = 0;
+      var closed = false;
+      final calls = <String>[];
+      const record = LibraryRecordSummary(
+        recordId: 'service-rec-1',
+        alias: 'Streaming Library',
+        shareSync: false,
+        syncAccess: LibraryAccessSummary.read,
+        kind: LibraryRecordKindSummaryRunePeerService(
+          libraryId: 'remote-service-library',
+          ownerFingerprint: 'peer-fingerprint',
+        ),
+      );
+      const staleReplica = LibraryRecordSummary(
+        recordId: 'unrelated-replica',
+        alias: 'Unrelated Replica',
+        shareSync: false,
+        syncAccess: LibraryAccessSummary.read,
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-service-library',
+          ownerFingerprint: 'peer-fingerprint',
+        ),
+      );
+      await _pumpDialog(
+        tester,
+        _Harness(
+          library: const PeerLibrary(
+            libraryId: 'remote-service-library',
+            alias: 'Streaming Library',
+            added: false,
+            connection: DeviceConnectionLevel.none,
+            sync: DeviceSyncLevel.none,
+            kind: PeerLibraryKind.remoteService,
+          ),
+          registry: _Libraries(const [staleReplica, record]),
+          addLibrary: (_, _) async {
+            addCalls++;
+            return const AddRemoteLibraryResponse(recordId: 'service-rec-1');
+          },
+          close: () => closed = true,
+          trackPeerInitialSync: (recordId, libraryId, owner) async =>
+              calls.add('track:$recordId:$libraryId:$owner'),
+          showLibrary: () => calls.add('library'),
+        ),
+      );
+
+      await tester.tap(find.text('Streaming Library'));
+      await tester.pumpAndSettle();
+
+      final addButton = find.widgetWithText(Button, 'Add');
+      expect(tester.widget<Button>(addButton).onPressed, isNotNull);
+      await tester.tap(addButton);
+      await tester.pumpAndSettle();
+      expect(addCalls, 1);
+      expect(closed, isTrue);
+      expect(calls, ['library']);
+    },
+  );
+
+  testWidgets(
+    'an added peer library opens the record of its own kind when a replica '
+    'shares its library id',
+    (tester) async {
+      final calls = <String>[];
+      final registry = _Libraries(const [
+        LibraryRecordSummary(
+          recordId: 'service-record',
+          alias: 'Streaming Library',
+          shareSync: false,
+          syncAccess: LibraryAccessSummary.read,
+          kind: LibraryRecordKindSummaryRunePeerService(
+            libraryId: 'shared-id',
+            ownerFingerprint: 'peer-fingerprint',
+          ),
+        ),
+        // Listed last, so it would win a lookup by library id alone.
+        LibraryRecordSummary(
+          recordId: 'replica-record',
+          alias: 'Replica',
+          shareSync: false,
+          syncAccess: LibraryAccessSummary.read,
+          kind: LibraryRecordKindSummaryReplica(
+            libraryId: 'shared-id',
+            ownerFingerprint: 'peer-fingerprint',
+          ),
+        ),
+      ]);
+      await _pumpDialog(
+        tester,
+        _Harness(
+          library: const PeerLibrary(
+            libraryId: 'shared-id',
+            alias: 'Streaming Library',
+            added: true,
+            connection: DeviceConnectionLevel.none,
+            sync: DeviceSyncLevel.none,
+            kind: PeerLibraryKind.remoteService,
+          ),
+          registry: registry,
+          addLibrary: (_, _) async =>
+              throw StateError('an added library is opened, not added'),
+          showLibrary: () => calls.add('library'),
+        ),
+      );
+
+      await tester.tap(find.text('Streaming Library'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      expect(registry.opened, ['service-record']);
+      expect(calls, ['library']);
+    },
+  );
 }
 
 Future<void> _pumpDialog(WidgetTester tester, Widget harness) async {
-  final registry = harness is _Harness ? harness.registry : _Libraries(const []);
+  final registry = harness is _Harness
+      ? harness.registry
+      : _Libraries(const []);
   await tester.pumpWidget(
     MultiProvider(
       providers: [
@@ -151,7 +275,9 @@ class _Harness extends StatelessWidget {
     LibraryRegistryProvider? registry,
     void Function()? close,
     this.trackPeerInitialSync,
-  }) : registry = registry ?? _Libraries(),
+    void Function()? showLibrary,
+  }) : showLibrary = showLibrary ?? _noop,
+       registry = registry ?? _Libraries(),
        close = close ?? _noop;
 
   final PeerLibrary library;
@@ -159,6 +285,7 @@ class _Harness extends StatelessWidget {
   final LibraryRegistryProvider registry;
   final void Function() close;
   final PeerInitialSyncTracker? trackPeerInitialSync;
+  final void Function() showLibrary;
 
   static void _noop() {}
 
@@ -175,6 +302,7 @@ class _Harness extends StatelessWidget {
         ListPeerLibrariesResponse(libraries: [library], canControl: false),
     addLibrary: addLibrary,
     trackPeerInitialSync: trackPeerInitialSync,
+    showLibrary: showLibrary,
   );
 }
 
@@ -182,6 +310,7 @@ class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
   _Libraries([this._records = const []]);
 
   final List<LibraryRecordSummary> _records;
+  final opened = <String>[];
 
   @override
   List<LibraryRecordSummary> get records => _records;
@@ -190,11 +319,14 @@ class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
   Future<void> refresh() async {}
 
   @override
-  Future<OpenLibraryResponse> open(String recordId) async => OpenLibraryResponse(
-    callId: Uint64.fromBigInt(BigInt.one),
-    recordId: recordId,
-    generation: Uint64.fromBigInt(BigInt.one),
-  );
+  Future<OpenLibraryResponse> open(String recordId) async {
+    opened.add(recordId);
+    return OpenLibraryResponse(
+      callId: Uint64.fromBigInt(BigInt.one),
+      recordId: recordId,
+      generation: Uint64.fromBigInt(BigInt.one),
+    );
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

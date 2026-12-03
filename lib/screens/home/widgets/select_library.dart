@@ -38,7 +38,8 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
             LibraryRecordKindSummaryReplica() ||
             LibraryRecordKindSummarySubsonic() ||
             LibraryRecordKindSummaryOpenDal() ||
-            LibraryRecordKindSummaryAppleMusic() => true,
+            LibraryRecordKindSummaryAppleMusic() ||
+            LibraryRecordKindSummaryRunePeerService() => true,
             _ => false,
           },
         )
@@ -108,14 +109,17 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                           LibraryRecordKindSummaryReplica() ||
                           LibraryRecordKindSummarySubsonic() ||
                           LibraryRecordKindSummaryOpenDal() ||
-                          LibraryRecordKindSummaryAppleMusic() => record.alias,
+                          LibraryRecordKindSummaryAppleMusic() ||
+                          LibraryRecordKindSummaryRunePeerService() =>
+                            record.alias,
                           _ => localFolderName(itemPath),
                         };
 
                         return SettingsButton(
                           icon: switch (record.kind) {
                             LibraryRecordKindSummarySubsonic() ||
-                            LibraryRecordKindSummaryAppleMusic() =>
+                            LibraryRecordKindSummaryAppleMusic() ||
+                            LibraryRecordKindSummaryRunePeerService() =>
                               Symbols.music_note,
                             LibraryRecordKindSummaryOpenDal() => Symbols.cloud,
                             _ => Symbols.folder,
@@ -128,6 +132,10 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                             ) => endpoint,
                             LibraryRecordKindSummaryAppleMusic() =>
                               appleMusicSubtitleText(S.of(context)),
+                            LibraryRecordKindSummaryRunePeerService(
+                              :final ownerAlias,
+                            ) =>
+                              ownerAlias ?? S.of(context).runeDevice,
                             _ => describeLibraryPath(S.of(context), itemPath),
                           },
                           onPressed: () async {

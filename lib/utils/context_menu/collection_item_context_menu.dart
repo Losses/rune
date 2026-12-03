@@ -520,6 +520,7 @@ MenuFlyout buildLargeScreenCollectionItemContextMenu(
               leading: const Icon(Symbols.list_alt),
               text: Text(S.of(context).exportM3u8),
               onPressed: () async {
+                final buildInHub = canBuildCollectionM3u8(context);
                 final host = Navigator.of(context).context;
                 Flyout.of(context).close();
 
@@ -540,7 +541,9 @@ MenuFlyout buildLargeScreenCollectionItemContextMenu(
 
                 if (!host.mounted) return;
                 await _handleCollectionRequest(host, () async {
-                  final playlist = await buildM3u8(type, id);
+                  final playlist = buildInHub
+                      ? await buildCollectionM3u8(type, id)
+                      : await buildM3u8(type, id);
                   final file = File(path);
                   await file.writeAsString(playlist);
                 });

@@ -11,6 +11,7 @@ import 'dialogs/information/error.dart';
 import 'l10n.dart';
 
 import 'query_list.dart';
+import 'build_collection_query.dart';
 import 'build_query.dart';
 import 'playing_item.dart';
 import 'settings_manager.dart';
@@ -116,7 +117,11 @@ Future<void> startPlayingQueries(
 Future<QueryList> _buildCollectionQueries(
   CollectionType collectionType,
   int id,
-) async => QueryList(await buildQuery(collectionType, id));
+) async => QueryList(
+  collectionType == CollectionType.album
+      ? buildAlbumTrackQuery(id)
+      : await buildQuery(collectionType, id),
+);
 
 Future<int> castCollection(
   CollectionType collectionType,
@@ -211,7 +216,7 @@ Future<void> addToQueue(
   List<int> fallbackFileIds = const [],
 ]) async {
   await addQueriesToQueue(
-    QueryList(await buildQuery(collectionType, id)),
+    await _buildCollectionQueries(collectionType, id),
     fallbackFileIds,
   );
 }
