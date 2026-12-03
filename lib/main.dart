@@ -315,7 +315,7 @@ void main(List<String> arguments) async {
   hasStartupLibrary = shouldOpenLibraryAtStartup(initialPath, libraryRegistry);
   await findSystemLocale();
 
-  $closeManager;
+  await $closeManager.initialize();
   await localNotifier.setup(
     appName: 'Rune',
     shortcutPolicy: ShortcutPolicy.requireCreate,
