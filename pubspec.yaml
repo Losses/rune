@@ -77,6 +77,7 @@ dependencies:
   intl: ^0.20.2
   bitsdojo_window: ^0.1.6
   flutter_window_close: ^1.2.0
+  window_manager: ^0.5.2
   flutter_staggered_grid_view: ^0.7.0
   local_notifier: ^0.1.6
   system_tray:
