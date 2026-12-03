@@ -273,6 +273,17 @@ async fn local_write_before_first_head_publication_reaches_every_hub_s3() -> Res
 async fn local_write_before_first_head_publication_reaches_every_hub_on(
     backend: ShareBackend,
 ) -> Result<()> {
+    timeout(
+        TEST_DEADLINE * 3,
+        local_write_before_first_head_publication_reaches_every_hub_inner(backend),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{backend:?} pre-head publication test timed out"))?
+}
+
+async fn local_write_before_first_head_publication_reaches_every_hub_inner(
+    backend: ShareBackend,
+) -> Result<()> {
     let namespace = Uuid::new_v4();
     let (_fixture, session) = real_share(backend).await;
     // This test is about the window before a head, not about creating the share, so the
