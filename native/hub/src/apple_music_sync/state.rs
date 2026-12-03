@@ -43,9 +43,9 @@ pub(crate) struct SyncState {
     /// Whether a sync was made, after which an import adds nothing to the state.
     #[serde(default)]
     pub(crate) synced: bool,
-    /// The Apple playlists bound to Rune's that Apple no longer listed, many at once, or listed
-    /// none at all, which a sync does not believe at once: they are deleted in Rune only when
-    /// the next sync finds them missing again and Apple answers 404 for each.
+    /// The Apple playlists bound to Rune's that Apple no longer listed, which a sync does not
+    /// believe at once: they are deleted in Rune only when the next sync finds them missing again
+    /// and Apple answers 404 for each.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) pending_deletes: BTreeSet<String>,
     /// The Apple playlists bound to Rune's that read empty while they held songs, as Apple
@@ -58,10 +58,19 @@ pub(crate) struct SyncState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_creates: Vec<PendingCreate>,
     /// Whether the library was signed in to another account than the one this state was of,
-    /// since which no sync went through the likes to their end: until one does, nothing is
-    /// unliked on Apple, as Rune's unlikes were made under the account before.
+    /// since which no sync went through the likes to their end and noted them: until one does,
+    /// nothing is unliked on Apple, as Rune's unlikes were made under the account before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) account_reset: bool,
+    /// Whether the library's own list of songs gave songs at the last sync, apart from the songs
+    /// of the playlists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) library_songs: bool,
+    /// Whether the last sync read the library's own list of songs empty though the one before
+    /// read songs: not believed at once, as Apple answers so for a while, but once the next sync
+    /// reads it empty again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) library_read_empty: bool,
 }
 
 /// A Rune playlist a sync asked Apple to make, as it was asked.
@@ -102,6 +111,8 @@ impl Default for SyncState {
             pending_empty: BTreeSet::new(),
             pending_creates: Vec::new(),
             account_reset: false,
+            library_songs: false,
+            library_read_empty: false,
         }
     }
 }
@@ -148,18 +159,17 @@ impl AccountMark {
     }
 
     /// Whether a library that holds `songs` and `playlists` is of another account than this
-    /// marks: it holds ids, and none of them is one of the mark's. A mark without ids cannot
-    /// tell, nor an empty library, as Apple answers for a while for one it is still making
-    /// consistent: both count as the same account.
+    /// marks: none of its ids is one of the mark's, and of one kind at least both hold ids. A
+    /// kind one side holds none of cannot tell, as Apple answers a list empty for a while, nor
+    /// can a mark without ids or an empty library: they count as the same account.
     pub(crate) fn tells_another(
         &self,
         songs: &std::collections::HashSet<&str>,
         playlists: &std::collections::HashSet<&str>,
     ) -> bool {
-        let known = !self.songs.is_empty() || !self.playlists.is_empty();
-        let holds_any = !songs.is_empty() || !playlists.is_empty();
-        known
-            && holds_any
+        let comparable = (!self.songs.is_empty() && !songs.is_empty())
+            || (!self.playlists.is_empty() && !playlists.is_empty());
+        comparable
             && !self.songs.iter().any(|id| songs.contains(id.as_str()))
             && !self
                 .playlists
@@ -454,6 +464,14 @@ mod tests {
         // Nor a mark of an empty library.
         let blank = AccountMark::of([], []);
         assert!(!blank.tells_another(&set(&["i.9"]), &set(&[])));
+        // Nor a kind one side holds none of: songs read empty with a mark of songs alone, or
+        // playlists listed none with a mark of playlists alone.
+        let songs_only = AccountMark::of(["i.1"], []);
+        assert!(!songs_only.tells_another(&set(&[]), &set(&["p.new"])));
+        assert!(songs_only.tells_another(&set(&["i.9"]), &set(&["p.new"])));
+        let playlists_only = AccountMark::of([], ["p.a"]);
+        assert!(!playlists_only.tells_another(&set(&["i.9"]), &set(&[])));
+        assert!(playlists_only.tells_another(&set(&["i.9"]), &set(&["p.z"])));
     }
 
     #[test]

@@ -300,9 +300,10 @@ struct SyncRun<'a> {
     /// Whether the library read empty though it held songs at the last sync, which a sync does
     /// not sync likes nor the songs of mixes on.
     unsure: bool,
-    /// Whether the library's songs alone read empty though it held songs at the last sync: its
-    /// playlists are synced, but not the likes nor the songs of mixes, which a song's library id
-    /// is needed for.
+    /// Whether the library's own list of songs read empty though it gave songs at the last sync
+    /// (see `SyncState::library_read_empty`): what Apple has of its playlists comes into Rune,
+    /// but nothing is written to Apple, and the likes and the songs of mixes are not synced, as
+    /// a song's library id is needed for each.
     songs_unread: bool,
 }
 
@@ -458,12 +459,6 @@ impl SyncRun<'_> {
             .iter()
             .map(|playlist| playlist.id.as_str())
             .collect();
-        let songs_unread = library.is_empty()
-            && self
-                .next()
-                .account
-                .as_ref()
-                .is_some_and(|account| !account.songs.is_empty());
         if library.is_empty() && listed.is_empty() {
             // Apple answers an empty library for a while, as when it makes the library
             // consistent again, which tells nothing of the account: the mark stays, and while a
@@ -494,13 +489,23 @@ impl SyncRun<'_> {
                 ..SyncState::default()
             };
             self.summary.account_changed = true;
-        } else if songs_unread {
-            // The song list alone read empty, as it does for a while too: the mark stays, and
-            // the likes and the songs of mixes are left to a sync that reads the songs.
+        }
+        // The library's own list of songs read empty though it gave songs at the last sync, as
+        // it does for a while too, whatever the playlists hold: the mark stays, and the likes,
+        // the songs of mixes and what is written to Apple are left to a sync that reads the
+        // songs. Read empty again, the library is believed empty.
+        let own = self.binding.sync.library_songs_read();
+        let next = self.next();
+        if !other && own == Some(0) && next.library_songs && !next.library_read_empty {
+            next.library_read_empty = true;
             self.songs_unread = true;
             return;
         }
-        self.next().account = Some(mark);
+        next.library_read_empty = false;
+        if let Some(own) = own {
+            next.library_songs = own > 0;
+        }
+        next.account = Some(mark);
     }
 
     /// Reads what the sync needs of the user's Apple Music besides the likes: the playlists,
@@ -1150,9 +1155,16 @@ impl SyncRun<'_> {
             merged.read_only_adds,
         );
 
-        // What Rune added is appended on Apple; a song Apple has no id for stays in Rune.
+        // What Rune added is appended on Apple; a song Apple has no id for stays in Rune. While the
+        // library's songs read empty, which their ids are told by, nothing is: the next sync
+        // appends it.
+        let held_back: HashSet<usize> = if self.songs_unread {
+            merged.push.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
         let mut pushing: Vec<(usize, TrackRef)> = Vec::new();
-        for at in &merged.push {
+        for at in merged.push.iter().filter(|at| !held_back.contains(at)) {
             match track_ref(keys, &playlist.entries[*at].track) {
                 Some(song) => pushing.push((*at, song)),
                 None => bump(&mut self.summary.unsynced_tracks, 1),
@@ -1162,7 +1174,11 @@ impl SyncRun<'_> {
         // Apple's once a read shows them. A song whose append did not happen is left out of
         // Rune's side, so the next sync counts it as added in Rune, and appends it.
         let based = |pushed: usize| {
-            let unpushed: HashSet<usize> = pushing[pushed..].iter().map(|(at, _)| *at).collect();
+            let unpushed: HashSet<usize> = pushing[pushed..]
+                .iter()
+                .map(|(at, _)| *at)
+                .chain(held_back.iter().copied())
+                .collect();
             let rune_after: Vec<String> = merged
                 .rune
                 .iter()
@@ -1290,6 +1306,11 @@ impl SyncRun<'_> {
         playlist: &StoredPlaylist,
         seen: &mut Seen,
     ) -> Result<(), Stop> {
+        // While the library's songs read empty, which their ids are told by, it is made next
+        // time.
+        if self.songs_unread {
+            return Ok(());
+        }
         let binding = self.binding;
         let parent = if folder_path(&playlist.group).is_empty() {
             None
@@ -1636,8 +1657,11 @@ impl SyncRun<'_> {
             next.likes = Some(liked);
         }
         // Every like was read and noted under the account signed in now; one that failed to go
-        // to Apple is not noted as liked on both sides, and goes again the next sync.
-        next.account_reset = false;
+        // to Apple is not noted as liked on both sides, and goes again the next sync. Without
+        // likes noted, the next sync joins the sides again, unliking nothing on Apple still.
+        if next.likes.is_some() {
+            next.account_reset = false;
+        }
         next.kept_likes = kept;
         Ok(())
     }
@@ -1705,8 +1729,23 @@ impl SyncRun<'_> {
             })
             .filter_map(|key| keys.catalog_id(&key).map(TrackRef::catalog))
             .collect();
+        if let Some(holding) = holding
+            && !held.is_empty()
+        {
+            self.next().pending_empty.remove(&holding.id);
+        }
         if wanted.is_empty() {
             return Ok(());
+        }
+        // The playlist read empty is believed once the next sync reads it empty again, as one
+        // that holds songs: what it holds is never appended twice.
+        if let Some(holding) = holding {
+            let next = self.next();
+            if held.is_empty() && !next.pending_empty.contains(&holding.id) {
+                next.pending_empty.insert(holding.id.clone());
+                return Ok(());
+            }
+            next.pending_empty.remove(&holding.id);
         }
         self.check()?;
         let held: fn(&mut AppleMusicSyncSummary) -> &mut u32 =
@@ -1821,8 +1860,12 @@ pub(crate) async fn note_import(
             return;
         }
     };
-    let Ok(rune) = binding.rune_playlists.list().await else {
-        return;
+    let rune = match binding.rune_playlists.list().await {
+        Ok(rune) => rune,
+        Err(error) => {
+            log::warn!("Could not note what the Apple Music import brought in: {error:#}");
+            return;
+        }
     };
     let songs = binding.known_songs();
     let mut keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
@@ -1879,10 +1922,31 @@ pub(crate) async fn note_import(
     }
 }
 
-/// What a binding holds of its syncs: the one under way, and the lock a sync and an import
-/// take, so neither runs beside the other.
+/// What a binding holds of its syncs: the one under way, the lock a sync and an import take, so
+/// neither runs beside the other, and how many songs the library's own list gave at the last
+/// read of the song list.
 #[derive(Default)]
 pub(crate) struct SyncSlot {
     pub(crate) lock: tokio::sync::Mutex<()>,
     pub(crate) running: Mutex<Option<Running>>,
+    library_songs_read: Mutex<Option<usize>>,
+}
+
+impl SyncSlot {
+    /// Notes that a read of the song list found `count` songs in the library's own list, apart
+    /// from the songs of the playlists, which a sync tells an empty answer of the library by.
+    pub(crate) fn note_library_songs_read(&self, count: usize) {
+        *self
+            .library_songs_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(count);
+    }
+
+    /// How many songs the library's own list gave at the last read; None before one.
+    fn library_songs_read(&self) -> Option<usize> {
+        *self
+            .library_songs_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }

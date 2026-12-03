@@ -37,8 +37,9 @@ fn playlist_import_failure_warning(
 /// removed library of the same account left are taken over, with the notes that they were
 /// imported (see `apple_music_account::attach`); then the library's playlists, unless they were
 /// imported before (see `import_playlists`); then its likes, unless they were imported before
-/// (see `import_likes`); then, when no sync was made yet, what came in this time is kept as the
-/// base of the first sync (see `apple_music_sync::note_import`); last, the ids of the account are
+/// (see `import_likes`). When no sync was made yet, what came in is kept as the base of the first
+/// sync, the playlists once they are in and the likes once they are (see
+/// `apple_music_sync::note_import`); last, the ids of the account are
 /// kept beside the records (see `apple_music_account::note`). Each step that fails is logged and
 /// left for the next sign-in.
 pub(crate) async fn import(binding: &AppleMusicBinding) {
@@ -72,6 +73,11 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
             Err(error) => log::warn!(
                 "Could not import the Apple Music playlists, trying again at the next sign-in: {error:#}"
             ),
+        }
+        // Noted at once, so an import stopped while the likes come in leaves the base of the
+        // playlists it brought in.
+        if binding.token_changes() == changes {
+            apple_music_sync::note_import(binding, &imported, None, read.as_deref()).await;
         }
     }
     if !binding.rune_likes.imported().await {

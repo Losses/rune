@@ -2235,9 +2235,12 @@ impl AppleMusicBinding {
         // Library songs whose catalog id only their `catalog` relationship names.
         let mut unresolved = Vec::new();
         let mut catalog_named = Vec::new();
+        // How many songs the library's own list gave, before those of the playlists.
+        let mut own = 0_usize;
         let library = async {
             let mut pages = self.client.library_song_pages(SONG_INCLUDE, PARALLEL_READS);
             while let Some(page) = pages.try_next().await? {
+                own += page.len();
                 for entry in page {
                     match (is_library_song(&entry), entry.store_id()) {
                         (true, Some(catalog_id)) => list.add_twin(catalog_id, &entry.id),
@@ -2344,6 +2347,7 @@ impl AppleMusicBinding {
         for song in catalog_named.into_iter().chain(extra) {
             list.push(song);
         }
+        self.sync.note_library_songs_read(own);
         Ok(list)
     }
 
