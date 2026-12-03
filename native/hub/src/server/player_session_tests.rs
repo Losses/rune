@@ -18221,7 +18221,7 @@ async fn rr_reconnect_leaving_stops_attempts() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_capability_snapshot_marks_every_request_available() -> Result<()> {
+async fn local_capability_snapshot_hides_hub_m3u8_export() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let signals = Arc::new(RecordedSignals::default());
     let fixture = fixture_with_broadcaster(
@@ -18234,7 +18234,10 @@ async fn local_capability_snapshot_marks_every_request_available() -> Result<()>
 
     assert_eq!(
         capability_snapshot(&fixture.global_params.node)?,
-        RequestCapabilities::all_available()
+        RequestCapabilities {
+            build_collection_m3u8_request: RequestCapability::Hidden,
+            ..RequestCapabilities::all_available()
+        }
     );
     assert_eq!(
         signals
