@@ -1,13 +1,19 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:rinf/rinf.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/l10n/app_localizations.dart';
+import 'package:rune/providers/library_open_state.dart';
 import 'package:rune/providers/library_registry.dart';
 import 'package:rune/utils/api/request_failure.dart';
+import 'package:rune/utils/storage_key_manager.dart';
 
 LibraryRecordSummary _record() => const LibraryRecordSummary(
   shareSync: false,
@@ -31,6 +37,75 @@ OpenLibraryResponse _opened(String recordId, int callId) => OpenLibraryResponse(
 );
 
 void main() {
+  test('startup restores the last library from pre-registry history', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final profile = await Directory.systemTemp.createTemp('rune-legacy');
+    addTearDown(() => profile.delete(recursive: true));
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => profile.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final older = p.join(profile.path, 'Older Library');
+    final empty = p.join(profile.path, 'Uninitialized Folder');
+    final latest = p.join(profile.path, 'Latest Library');
+    StorageKeyManager.initialize(null);
+    await File(p.join(profile.path, 'rune.gs')).writeAsString(
+      jsonEncode({
+        'ci.not.rune#default:library_path': [older, empty, latest],
+      }),
+    );
+
+    const emptyRegistry = ListLibraryRecordsResponse(
+      records: [],
+      invalidRecords: [],
+      lastOpenRecord: null,
+    );
+    final registry = LibraryRegistryProvider(
+      loadRecords: () async => emptyRegistry,
+      registerLocal: (path, alias, mode) async {
+        if (path == empty && mode == null) {
+          return const RegisterLibraryResponse(
+            outcome: RegisterLibraryOutcomeNeedsInitializeMode(),
+          );
+        }
+        return RegisterLibraryResponse(
+          outcome: const RegisterLibraryOutcomeRegistered(),
+          record: LibraryRecordSummary(
+            shareSync: false,
+            recordId: path,
+            alias: alias,
+            kind: LibraryRecordKindSummaryLocal(libraryId: path, path: path),
+          ),
+        );
+      },
+      openRecord: (recordId, callId) async => _opened(recordId, callId),
+    );
+    addTearDown(registry.dispose);
+    await registry.ready;
+    await registry.migrateLegacyLocalHistory();
+    expect(shouldOpenLibraryAtStartup(null, registry), isTrue);
+    expect(registry.records.map((record) => record.alias), [
+      'Older Library',
+      'Latest Library',
+    ]);
+    final state = LibraryOpenStateProvider(null, registry);
+    addTearDown(state.dispose);
+    expect(await state.initialOpen, isTrue);
+    expect(state.openLocalFolderPath, latest);
+
+    final afterRemoval = LibraryRegistryProvider(
+      loadRecords: () async => emptyRegistry,
+      registerLocal: (_, _, _) async => fail('Removed library was reimported'),
+    );
+    addTearDown(afterRemoval.dispose);
+    await afterRemoval.ready;
+    await afterRemoval.migrateLegacyLocalHistory();
+    expect(afterRemoval.records, isEmpty);
+    expect(shouldOpenLibraryAtStartup(null, afterRemoval), isFalse);
+  });
+
   test(
     'loads record/open identity and opens the requested record id',
     () async {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:path/path.dart' as p;
 import 'package:rinf/rinf.dart';
 
 import '../bindings/bindings.dart';
@@ -10,6 +11,7 @@ import '../utils/api/request_failure.dart';
 import '../utils/api/call_id.dart';
 import '../utils/api/library_registry.dart' as library_api;
 import '../utils/rune_log.dart';
+import '../utils/settings_manager.dart';
 import '../utils/dialogs/select_library_mode/show_select_library_mode_dialog.dart';
 import '../utils/file_storage/mac_secure_manager.dart';
 
@@ -191,6 +193,44 @@ class LibraryRegistryProvider extends ChangeNotifier {
     _setRecords(response.records, response.invalidRecords, response.open);
     _lastOpenRecordId = response.lastOpenRecord;
     if (!_disposed) notifyListeners();
+  }
+
+  /// Imports pre-registry local library history before the app chooses its
+  /// startup route. Opening the selected record persists it in the registry.
+  Future<void> migrateLegacyLocalHistory() async {
+    const migratedKey = 'legacy_library_history_migrated';
+    final settings = SettingsManager();
+    if (await settings.getValue<bool>(migratedKey) == true) return;
+    final history = await settings.getValue<List<Object?>>('library_path');
+    final paths = history?.whereType<String>().where(p.isAbsolute).toList();
+    if (paths == null || paths.isEmpty) return;
+
+    if (_records.isEmpty &&
+        _invalidRecords.isEmpty &&
+        _lastOpenRecordId == null) {
+      for (final path in paths.toSet()) {
+        try {
+          // A null mode registers an existing library without initializing an
+          // empty folder. The old history stored the most recent path last.
+          final response = await registerLocalFolder(
+            path,
+            p.basename(path),
+            null,
+          );
+          if (path == paths.last) _lastOpenRecordId = response.record?.recordId;
+        } on RequestFailure catch (error) {
+          warn$('Could not migrate legacy library $path: $error');
+        }
+      }
+    }
+
+    // Keep the old settings for downgrades, but don't re-add a library removed
+    // from the registry by the user. If nothing was reachable, retry next launch.
+    if (_records.isNotEmpty ||
+        _invalidRecords.isNotEmpty ||
+        _lastOpenRecordId != null) {
+      await settings.setValue(migratedKey, true);
+    }
   }
 
   Future<void> _reloadRecordList() async {
