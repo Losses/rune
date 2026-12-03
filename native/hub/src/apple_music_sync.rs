@@ -824,9 +824,7 @@ impl SyncRun<'_> {
             return Ok(());
         }
         // Those whose Rune playlist is gone, or was bound since, are forgotten, as are those
-        // asked of another account, which this one holds no answer to: told as the account of
-        // the state is (see `check_account`).
-        let known: Vec<String> = self.next().known_playlists().map(str::to_owned).collect();
+        // asked of another account, which this one holds no answer to.
         let library: HashSet<&str> = seen.keys.library_songs().collect();
         let listed: HashSet<&str> = seen
             .playlists
@@ -838,11 +836,10 @@ impl SyncRun<'_> {
             next.pending_creates.retain(|create| {
                 rune.iter().any(|playlist| {
                     playlist.id == create.rune_id && playlist.imported_from.is_none()
-                }) && !create.account.as_ref().is_some_and(|account| {
-                    let mut account = account.clone();
-                    account.playlists.extend(known.iter().cloned());
-                    account.tells_another(&library, &listed)
-                })
+                }) && !create
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| account.tells_another(&library, &listed))
             });
             next.pending_creates.clone()
         };
@@ -1369,10 +1366,18 @@ impl SyncRun<'_> {
                 .filter(|apple| playlist_name(apple) == playlist.name)
                 .map(|apple| apple.id.clone())
                 .collect(),
-            account: Some(state::AccountMark::of(
-                keys.library_songs(),
-                seen.playlists.iter().map(|apple| apple.id.as_str()),
-            )),
+            // With every playlist the state knows to be of the account asked, as the account of
+            // the state is told (see `check_account`).
+            account: Some({
+                let mut account = state::AccountMark::of(
+                    keys.library_songs(),
+                    seen.playlists.iter().map(|apple| apple.id.as_str()),
+                );
+                account
+                    .playlists
+                    .extend(self.next().known_playlists().map(str::to_owned));
+                account
+            }),
             waited: false,
         };
         self.note_pending_create(&playlist.id, Some(create)).await?;

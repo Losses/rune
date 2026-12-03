@@ -86,8 +86,9 @@ pub(crate) struct PendingCreate {
     /// answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) before: Vec<String>,
-    /// The mark of the library it was asked of, whose account alone may hold the answer; None
-    /// when not known.
+    /// The mark of the library it was asked of, with the playlists the state then knew to be of
+    /// its account (see `SyncState::known_playlists`), whose account alone may hold the answer;
+    /// None when not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) account: Option<AccountMark>,
     /// Whether a sync found no answer to it once already: Apple may list a playlist it made
@@ -124,13 +125,13 @@ impl SyncState {
     }
 
     /// The playlists the state knows to be of its account besides those of its mark: those
-    /// bound, the one that holds the songs of mixes and those deleted in Rune.
+    /// bound, and the one that holds the songs of mixes, which a reset clears alike. Not those
+    /// deleted in Rune, which may be of the account before.
     pub(crate) fn known_playlists(&self) -> impl Iterator<Item = &str> {
         self.playlists
             .iter()
             .map(|base| base.apple_id.as_str())
             .chain(self.holding_playlist_id.as_deref())
-            .chain(self.deleted_apple_playlists.iter().map(String::as_str))
     }
 
     /// The mark of the account the state is of, with every playlist it knows to be of it (see

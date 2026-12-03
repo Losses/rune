@@ -3622,3 +3622,118 @@ async fn the_first_sync_after_an_import_waits_while_the_songs_read_empty() {
     assert_eq!(summary.failed_items, 1, "{summary:?}");
     assert!(liked(&binding, &["i.1", "catalog:101"]).await);
 }
+
+#[tokio::test]
+async fn signing_in_again_to_the_account_before_is_told_as_another() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    // B, which keeps A's imported playlists as deleted in Rune.
+    another_account(&apple);
+    apple.ratings(&[("i.other", 1)], &[("104", 1)]);
+    let summary = synced(&binding).await;
+    assert!(summary.account_changed);
+    synced(&binding).await;
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert!(state.deleted_apple_playlists.contains("p.road"));
+    assert!(liked(&binding, &["i.other", "catalog:999"]).await);
+    // Back to A, which lists no playlist of B's.
+    apple.songs(vec![
+        song("i.1", Some("101")),
+        song("i.2", Some("102")),
+        song("i.3", None),
+        song("i.5", Some("105")),
+    ]);
+    apple.playlists(vec![
+        playlist("p.road", "Road", true),
+        playlist("p.focus", "Focus", true),
+        json!({"id": "p.fav", "type": "library-playlists",
+            "attributes": {"name": "Favorite Songs", "canEdit": false, "hasCatalog": false}}),
+    ]);
+    apple.children(
+        "p.root",
+        vec![
+            folder("f.work", "Work"),
+            playlist("p.road", "Road", true),
+            playlist("p.fav", "Favorite Songs", false),
+        ],
+    );
+    apple.ratings(&[("i.1", 1), ("i.2", -1), ("i.5", 1)], &[("104", 1)]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.theirs",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    let mut since = apple.server.seen().len();
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    let _ = sync(&binding).await;
+    let writes = apple.writes(&mut since);
+    assert!(
+        !writes.iter().any(|(at, _)| at.starts_with("DELETE")),
+        "{writes:?}"
+    );
+    // B's playlist and like stay in Rune.
+    rune_playlist(&binding, "Theirs").await;
+    assert!(liked(&binding, &["i.other", "catalog:999"]).await);
+}
+
+#[tokio::test]
+async fn a_lost_create_of_another_account_is_not_bound_by_the_holding_playlist_of_this_one() {
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    let mine = binding
+        .rune_playlists
+        .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&mine.id, "catalog:700", about(None), None)
+        .await
+        .unwrap();
+    // Asked of A, which held i.a1 and p.a1, without an answer, before any base was noted.
+    let state = SyncState {
+        pending_creates: vec![PendingCreate {
+            rune_id: mine.id.clone(),
+            name: "Mine".into(),
+            group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
+            tracks: vec!["catalog:700".into()],
+            before: Vec::new(),
+            account: Some(state::AccountMark::of(["i.a1"], ["p.a1"])),
+            waited: false,
+        }],
+        ..SyncState::default()
+    };
+    state::write(&binding, &state).await.unwrap();
+    // B holds no library song, its own "Mine" of the same song, and a playlist of mixes.
+    let holding = json!({"id": "p.holdb", "type": "library-playlists", "attributes": {
+        "name": HOLDING_PLAYLIST_NAME, "canEdit": true, "hasCatalog": false,
+        "description": {"standard": HOLDING_PLAYLIST_DESCRIPTION}}});
+    apple.playlists(vec![playlist("p.b1", "Mine", true), holding]);
+    apple.tracks("p.b1", vec![song("a.700", Some("700"))]);
+    apple.children("p.root", vec![playlist("p.b1", "Mine", true)]);
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists",
+        Reply::json_status(
+            201,
+            json!({"data": [{"id": "p.mine2", "type": "library-playlists",
+                "attributes": {"canEdit": true}}]}),
+        ),
+    );
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(
+        binding
+            .rune_playlists
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .find(|playlist| playlist.id == mine.id)
+            .unwrap()
+            .imported_from
+            .as_deref(),
+        Some("p.mine2")
+    );
+}
