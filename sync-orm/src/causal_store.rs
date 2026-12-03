@@ -914,7 +914,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     key.id.as_bytes().to_vec().into(),
                     revision.actor.as_bytes().to_vec().into(),
                     i64::try_from(revision.counter)?.into(),
-                    bytes.into(),
+                    crate::body_codec::encode(&bytes).into(),
                     candidate_digest.to_vec().into(),
                     state.into(),
                     state.into(),
@@ -1376,7 +1376,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     row.candidate.key.id.as_bytes().to_vec().into(),
                     row.candidate.revision.actor.as_bytes().to_vec().into(),
                     i64::try_from(row.candidate.revision.counter)?.into(),
-                    row.body.clone().into(),
+                    crate::body_codec::encode(&row.body).into(),
                     row.digest.clone().into(),
                     row.state.into(),
                     row.state.into(),
@@ -1901,15 +1901,16 @@ impl<M: SyncModel> CausalReplica<M> {
         let mut candidates = Vec::with_capacity(rows.len());
         let mut bytes = 0_usize;
         for row in rows {
+            let body = crate::body_codec::decode(&row.body)?;
             bytes = bytes
-                .checked_add(row.body.len())
+                .checked_add(body.len())
                 .ok_or_else(|| anyhow::anyhow!("candidate size overflow"))?;
             ensure!(
-                row.body.len() <= protocol::MAX_CANDIDATE_BYTES as usize
+                body.len() <= protocol::MAX_CANDIDATE_BYTES as usize
                     && bytes <= protocol::MAX_PROJECTION_BYTES as usize,
                 protocol::SyncError::WorkLimit
             );
-            let candidate = protocol::decode_candidate::<M>(&row.body)?;
+            let candidate = protocol::decode_candidate::<M>(&body)?;
             ensure!(
                 candidate.namespace == self.namespace
                     && candidate.key == *key
@@ -2487,10 +2488,10 @@ impl<M: SyncModel> CausalReplica<M> {
                 .and_where(Expr::col(Alias::new("counter")).eq(i64::try_from(dot.counter)?))
                 .to_owned();
             if let Some(row) = tx.query_one(&q).await? {
+                let stored = crate::body_codec::decode(&row.try_get_by_index::<Vec<u8>>(1)?)?;
                 ensure!(
                     row.try_get_by_index::<Vec<u8>>(0)? == candidate.key.id.as_bytes()
-                        && row.try_get_by_index::<Vec<u8>>(1)?
-                            == protocol::canonical_candidate(candidate)?,
+                        && stored == protocol::canonical_candidate(candidate)?,
                     protocol::SyncError::ConflictingDot
                 );
             } else if !crate::causal_observed::contains_on(tx, self.namespace, tag, dot).await? {
@@ -2562,7 +2563,7 @@ impl<M: SyncModel> CausalReplica<M> {
                         c.key.id.as_bytes().to_vec().into(),
                         c.revision.actor.as_bytes().to_vec().into(),
                         i64::try_from(c.revision.counter)?.into(),
-                        protocol::canonical_candidate(c)?.into(),
+                        crate::body_codec::encode(&protocol::canonical_candidate(c)?).into(),
                         protocol::candidate_digest(c)?.to_vec().into(),
                         state.into(),
                         state.into(),
@@ -3158,5 +3159,328 @@ mod tests {
         items.push((key(0, Uuid::new_v4()), None));
         assert!(items.len() >= 32);
         assert_batch_matches_sequential(items).await
+    }
+
+    /// Legacy raw bodies, freshly compressed bodies, and a mixture of both
+    /// must yield identical digests, Merkle roots, byte counts, and transferred
+    /// candidates, and the maintenance compression pass must converge.
+    #[tokio::test]
+    async fn compressed_and_legacy_bodies_share_protocol_identities() -> Result<()> {
+        type RootFingerprint = (protocol::KeyRange<Model>, u64, u64, protocol::Digest);
+
+        async fn stored_bodies(
+            db: &DatabaseConnection,
+            namespace: Uuid,
+        ) -> Result<Vec<(Vec<u8>, i64, Vec<u8>, Vec<u8>)>> {
+            let rows = db
+                .query_all(
+                    &Query::select()
+                        .columns(["writer", "counter", "body", "digest"].map(Alias::new))
+                        .from(Alias::new("sync_candidates"))
+                        .and_where(
+                            Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()),
+                        )
+                        .order_by(Alias::new("writer"), Order::Asc)
+                        .order_by(Alias::new("counter"), Order::Asc)
+                        .to_owned(),
+                )
+                .await?;
+            rows.into_iter()
+                .map(|row| {
+                    Ok((
+                        row.try_get_by_index(0)?,
+                        row.try_get_by_index(1)?,
+                        row.try_get_by_index(2)?,
+                        row.try_get_by_index(3)?,
+                    ))
+                })
+                .collect()
+        }
+
+        async fn set_body(
+            db: &DatabaseConnection,
+            namespace: Uuid,
+            writer: &[u8],
+            counter: i64,
+            body: Vec<u8>,
+        ) -> Result<()> {
+            db.execute(
+                &Query::update()
+                    .table(Alias::new("sync_candidates"))
+                    .value(Alias::new("body"), body)
+                    .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+                    .and_where(Expr::col(Alias::new("writer")).eq(writer.to_vec()))
+                    .and_where(Expr::col(Alias::new("counter")).eq(counter))
+                    .to_owned(),
+            )
+            .await?;
+            Ok(())
+        }
+
+        async fn roots(
+            db: &DatabaseConnection,
+            store: &CausalReplica<Model>,
+        ) -> Result<Vec<RootFingerprint>> {
+            let tx = db.begin().await?;
+            store.lock(&tx).await?;
+            let scope = protocol::Scope {
+                collections: [Collection::Notes].into_iter().collect(),
+            };
+            let limits = protocol::WorkLimits {
+                max_requests: 128,
+                max_bytes: 1024 * 1024,
+                max_depth: 32,
+                max_rows_scanned: 128,
+                max_mutations: 1024,
+            };
+            let descriptor = crate::causal_snapshot::open_bounded_on::<Model>(
+                &tx,
+                store.identity_on(&tx).await?,
+                scope,
+                1,
+                10_000,
+                limits,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(descriptor
+                .roots
+                .into_iter()
+                .map(|r| (r.range, r.candidate_count, r.candidate_bytes, r.aggregate))
+                .collect())
+        }
+
+        async fn leaf(
+            db: &DatabaseConnection,
+            store: &CausalReplica<Model>,
+            namespace: Uuid,
+        ) -> Result<Vec<protocol::Candidate<Model>>> {
+            let tx = db.begin().await?;
+            store.lock(&tx).await?;
+            let scope = protocol::Scope {
+                collections: [Collection::Notes].into_iter().collect(),
+            };
+            let limits = protocol::WorkLimits {
+                max_requests: 128,
+                max_bytes: 1024 * 1024,
+                max_depth: 32,
+                max_rows_scanned: 128,
+                max_mutations: 1024,
+            };
+            let descriptor = crate::causal_snapshot::open_bounded_on::<Model>(
+                &tx,
+                store.identity_on(&tx).await?,
+                scope,
+                1,
+                10_000,
+                limits,
+            )
+            .await?;
+            let page = crate::causal_snapshot::leaf_on::<Model>(
+                &tx,
+                namespace,
+                descriptor.snapshot_id,
+                2,
+                protocol::KeyRange {
+                    collection: Collection::Notes,
+                    lower: None,
+                    upper: None,
+                },
+                None,
+                protocol::PageLimits {
+                    max_scanned: 128,
+                    max_bytes: 1024 * 1024,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            ensure!(page.done, "leaf did not drain");
+            Ok(page.candidates)
+        }
+
+        let namespace = Uuid::new_v4();
+        let db = Database::connect("sqlite::memory:").await?;
+        causal_schema::install_fresh(&db).await?;
+        let store = store_with_identity(
+            db.clone(),
+            namespace,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .await?;
+
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(48);
+        let keys: Vec<ObjectKey<Model>> = (0..8)
+            .map(|_| ObjectKey {
+                collection: Collection::Notes,
+                id: Uuid::new_v4(),
+            })
+            .collect();
+        for key in &keys {
+            let tx = begin_write(&db).await?;
+            store
+                .write_local_projected_on(&tx, key.clone(), Some(Note { text: text.clone() }))
+                .await?;
+            tx.commit().await?;
+        }
+
+        // Fresh writes store the compressed framing for compressible bodies.
+        let initial = stored_bodies(&db, namespace).await?;
+        assert_eq!(initial.len(), 8);
+        assert!(
+            initial
+                .iter()
+                .all(|(_, _, body, _)| crate::body_codec::is_compressed(body))
+        );
+        let raw_total: u64 = initial
+            .iter()
+            .map(|(_, _, body, _)| crate::body_codec::decode(body).unwrap().len() as u64)
+            .sum();
+        let digests: Vec<Vec<u8>> = initial.iter().map(|(_, _, _, d)| d.clone()).collect();
+
+        let compressed_roots = roots(&db, &store).await?;
+        let compressed_leaf = leaf(&db, &store, namespace).await?;
+        let mut compressed_gets = Vec::new();
+        for key in &keys {
+            compressed_gets.push(store.get_on(&db, key).await?);
+        }
+        assert_eq!(compressed_roots.len(), 1);
+        assert_eq!(compressed_roots[0].1, 8);
+        // Count/Hash accounting must see uncompressed canonical lengths.
+        assert_eq!(compressed_roots[0].2, raw_total);
+        assert_eq!(compressed_leaf.len(), 8);
+
+        // Simulate a database written by an older uncompressed version.
+        for (writer, counter, body, _) in &initial {
+            set_body(
+                &db,
+                namespace,
+                writer,
+                *counter,
+                crate::body_codec::decode(body)?,
+            )
+            .await?;
+        }
+        let legacy = stored_bodies(&db, namespace).await?;
+        assert!(
+            legacy
+                .iter()
+                .all(|(_, _, body, _)| !crate::body_codec::is_compressed(body))
+        );
+        assert_eq!(roots(&db, &store).await?, compressed_roots);
+        assert_eq!(leaf(&db, &store, namespace).await?, compressed_leaf);
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(store.get_on(&db, key).await?, compressed_gets[index]);
+        }
+
+        // Mix the two framings row by row.
+        for (index, (writer, counter, body, _)) in legacy.iter().enumerate() {
+            if index % 2 == 0 {
+                set_body(
+                    &db,
+                    namespace,
+                    writer,
+                    *counter,
+                    crate::body_codec::encode(body),
+                )
+                .await?;
+            }
+        }
+        let mixed = stored_bodies(&db, namespace).await?;
+        assert!(
+            mixed
+                .iter()
+                .any(|(_, _, body, _)| crate::body_codec::is_compressed(body))
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|(_, _, body, _)| !crate::body_codec::is_compressed(body))
+        );
+        assert_eq!(roots(&db, &store).await?, compressed_roots);
+        assert_eq!(leaf(&db, &store, namespace).await?, compressed_leaf);
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(store.get_on(&db, key).await?, compressed_gets[index]);
+        }
+        // Local writes still read and validate the mixed-framing history.
+        let tx = begin_write(&db).await?;
+        store
+            .write_local_projected_on(&tx, keys[0].clone(), Some(Note { text: text.clone() }))
+            .await?;
+        tx.commit().await?;
+
+        // The maintenance pass compresses the remaining legacy rows in place.
+        let mut after = None;
+        let mut compressed = 0u64;
+        let mut steps = 0;
+        loop {
+            let tx = db.begin().await?;
+            let step =
+                crate::causal_candidates::compress_legacy_step_on(&tx, namespace, after, 3).await?;
+            tx.commit().await?;
+            compressed += step.compressed;
+            after = step.next;
+            steps += 1;
+            assert!(steps < 16, "compression scan did not converge");
+            if step.done {
+                break;
+            }
+        }
+        // The four odd-index rows were still legacy; the re-authored candidate
+        // was written through the compressing write path already.
+        assert_eq!(compressed, 4);
+        let final_bodies = stored_bodies(&db, namespace).await?;
+        assert_eq!(final_bodies.len(), 9);
+        assert!(
+            final_bodies
+                .iter()
+                .all(|(_, _, body, _)| crate::body_codec::is_compressed(body))
+        );
+        // Every original digest survives untouched, including the retired row.
+        assert!(
+            digests
+                .iter()
+                .all(|d| final_bodies.iter().any(|(_, _, _, stored)| stored == d))
+        );
+        // The live set keeps its shape: the re-authored candidate replaces its
+        // retired predecessor with identical payload bytes, so count and byte
+        // accounting match the compressed baseline (the aggregate legitimately
+        // changes because the replacement carries a new dot and revision).
+        let final_roots = roots(&db, &store).await?;
+        assert_eq!(final_roots[0].0, compressed_roots[0].0);
+        assert_eq!(final_roots[0].1, compressed_roots[0].1);
+        assert_eq!(final_roots[0].2, compressed_roots[0].2);
+        let candidates = leaf(&db, &store, namespace).await?;
+        assert_eq!(candidates.len(), 8);
+        let wire_bytes: u64 = candidates
+            .iter()
+            .map(|c| protocol::canonical_candidate(c).unwrap().len() as u64)
+            .sum();
+        assert_eq!(final_roots[0].2, wire_bytes);
+        let scope = protocol::Scope {
+            collections: [Collection::Notes].into_iter().collect(),
+        };
+        let mut hasher = protocol::RangeHasher::<Model>::new(
+            &scope,
+            final_roots[0].0.clone(),
+            final_roots[0].1,
+            wire_bytes,
+        )?;
+        for candidate in &candidates {
+            hasher.push_candidate(candidate)?;
+        }
+        assert_eq!(final_roots[0].3, hasher.finish()?);
+
+        // A second pass is a no-op.
+        let tx = db.begin().await?;
+        let again =
+            crate::causal_candidates::compress_legacy_step_on(&tx, namespace, None, 3).await?;
+        tx.commit().await?;
+        assert_eq!(again.compressed, 0);
+        assert!(again.done);
+        assert!(again.next.is_none());
+        Ok(())
     }
 }

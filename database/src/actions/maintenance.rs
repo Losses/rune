@@ -18,7 +18,7 @@ use sea_orm::{
     QuerySelect, TransactionTrait,
     sea_query::{Condition, Expr},
 };
-use sync_orm::{causal_compaction, causal_gc, causal_leases};
+use sync_orm::{causal_candidates, causal_compaction, causal_gc, causal_leases};
 use uuid::Uuid;
 
 use crate::actions::cover_art::attach_body;
@@ -32,6 +32,7 @@ use crate::sync::model::{Collection, ObjectKey, PendingAuthor, RuneModel, author
 pub struct DatabaseMaintenanceReport {
     pub covers_normalized: u64,
     pub provenance_slimmed: u64,
+    pub candidates_compressed: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub vacuumed: bool,
@@ -48,6 +49,8 @@ const PROVENANCE_BATCH_SIZE: u64 = 256;
 const COMPACTION_STEPS_PER_TX: usize = 32;
 /// Manifest GC steps committed together; each step reclaims at most one manifest.
 const GC_STEPS_PER_TX: usize = 128;
+/// Legacy candidate bodies compressed per locked transaction.
+const CANDIDATE_COMPRESS_BATCH: u64 = 256;
 
 /// Run every maintenance pass in order and report what each one changed.
 pub async fn run_database_maintenance(
@@ -62,6 +65,9 @@ pub async fn run_database_maintenance(
     // Re-keying covers retires their old sync candidates and journal events;
     // those rows must be deleted before VACUUM or their pages stay allocated.
     compact_sync_history(main_db, store).await?;
+    // Shrink the surviving legacy candidate bodies before VACUUM so the
+    // reclaimed pages are actually released to the filesystem.
+    let candidates_compressed = compress_legacy_candidates(main_db, store).await?;
     let vacuumed = reclaim_space(main_db).await?;
 
     checkpoint_wal(main_db).await;
@@ -69,6 +75,7 @@ pub async fn run_database_maintenance(
     Ok(DatabaseMaintenanceReport {
         covers_normalized,
         provenance_slimmed,
+        candidates_compressed,
         bytes_before,
         bytes_after,
         vacuumed,
@@ -464,6 +471,35 @@ async fn compact_sync_history(db: &DatabaseConnection, store: &SeaOrmSyncStore) 
         log::info!("Maintenance reclaimed {reclaimed} retired sync rows before VACUUM");
     }
     Ok(())
+}
+
+/// Rewrite legacy uncompressed sync candidate bodies to the transparent
+/// storage compression framing, one bounded batch per transaction. Digests,
+/// liveness, and journal history are untouched, so protocol hashes and byte
+/// counts stay bit-identical; a second run finds nothing left to compress.
+async fn compress_legacy_candidates(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+) -> Result<u64> {
+    let ns = store.namespace();
+    let mut total = 0u64;
+    let mut after = None;
+    loop {
+        let tx = db.begin().await?;
+        let step =
+            causal_candidates::compress_legacy_step_on(&tx, ns, after, CANDIDATE_COMPRESS_BATCH)
+                .await?;
+        tx.commit().await?;
+        total += step.compressed;
+        after = step.next;
+        if step.done {
+            break;
+        }
+    }
+    if total > 0 {
+        log::info!("Maintenance compressed {total} legacy sync candidate bodies before VACUUM");
+    }
+    Ok(total)
 }
 
 /// Run `PRAGMA optimize` and, when the catalog is file-backed and the disk
@@ -1036,6 +1072,163 @@ mod tests {
         assert_eq!(report.bytes_before, 0);
         assert_eq!(report.bytes_after, 0);
         assert_eq!(cover_rows(&db).await.len(), 1);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_candidate_bodies_are_compressed_before_vacuum() {
+        use sea_orm::ExprTrait;
+        use sea_orm::sea_query::{Alias, Query};
+        use sync::protocol::{Scope, WorkLimits};
+        use sync_orm::{body_codec, causal_snapshot};
+
+        async fn roots(
+            db: &DatabaseConnection,
+            store: &SeaOrmSyncStore,
+        ) -> Vec<(u64, u64, sync::Digest)> {
+            let tx = db.begin().await.unwrap();
+            store.lock(&tx).await.unwrap();
+            let scope = Scope {
+                collections: [Collection::Tracks].into_iter().collect(),
+            };
+            let limits = WorkLimits {
+                max_requests: 128,
+                max_bytes: 4 * 1024 * 1024,
+                max_depth: 32,
+                max_rows_scanned: 512,
+                max_mutations: 1024,
+            };
+            let descriptor = causal_snapshot::open_bounded_on::<RuneModel>(
+                &tx,
+                store.identity_on(&tx).await.unwrap(),
+                scope,
+                1,
+                10_000,
+                limits,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            descriptor
+                .roots
+                .into_iter()
+                .map(|r| (r.candidate_count, r.candidate_bytes, r.aggregate))
+                .collect()
+        }
+
+        async fn candidate_digests(db: &DatabaseConnection) -> Vec<Vec<u8>> {
+            db.query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "SELECT digest FROM sync_candidates \
+                 ORDER BY collection, writer, counter"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get_by_index(0).unwrap())
+            .collect()
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("library.db");
+        let actor = actor();
+        let db = disk_database(&path, actor).await.unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        let mut keys = Vec::new();
+        for _ in 0..4 {
+            let mut pending = Vec::new();
+            for _ in 0..32 {
+                let track = insert_track(&db, None).await;
+                let key = ObjectKey {
+                    collection: Collection::Tracks,
+                    id: track.source_uuid.parse().unwrap(),
+                };
+                keys.push(key.clone());
+                pending.push(PendingAuthor::Source(key));
+            }
+            let tx = db.begin().await.unwrap();
+            store.lock(&tx).await.unwrap();
+            author_sources_on(&tx, &store, &pending).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let roots_before = roots(&db, &store).await;
+        assert_eq!(roots_before.len(), 1);
+        assert_eq!(roots_before[0].0, 128);
+        let digests_before = candidate_digests(&db).await;
+
+        // Rewrite every stored body to its raw canonical bytes, simulating a
+        // catalog written by a version without storage compression.
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "SELECT collection, writer, counter, body FROM sync_candidates".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let mut legacy = 0u64;
+        for row in rows {
+            let collection: Vec<u8> = row.try_get_by_index(0).unwrap();
+            let writer: Vec<u8> = row.try_get_by_index(1).unwrap();
+            let counter: i64 = row.try_get_by_index(2).unwrap();
+            let body: Vec<u8> = row.try_get_by_index(3).unwrap();
+            if body_codec::is_compressed(&body) {
+                legacy += 1;
+            }
+            let raw = body_codec::decode(&body).unwrap();
+            db.execute(
+                &Query::update()
+                    .table(Alias::new("sync_candidates"))
+                    .value(Alias::new("body"), raw)
+                    .and_where(Expr::col(Alias::new("collection")).eq(collection))
+                    .and_where(Expr::col(Alias::new("writer")).eq(writer))
+                    .and_where(Expr::col(Alias::new("counter")).eq(counter))
+                    .to_owned(),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(legacy > 0, "track candidates must be compressible");
+        checkpoint_wal(&db).await;
+        let size_legacy = tokio::fs::metadata(&path).await.unwrap().len();
+
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(report.candidates_compressed, legacy);
+        assert!(report.vacuumed);
+        assert!(
+            report.bytes_after < report.bytes_before,
+            "{} -> {}",
+            report.bytes_before,
+            report.bytes_after
+        );
+        assert!(tokio::fs::metadata(&path).await.unwrap().len() < size_legacy);
+
+        // No compressible legacy row survives, and nothing logical changed.
+        let remaining: i64 = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "SELECT COUNT(*) FROM sync_candidates \
+                 WHERE substr(body, 1, 4) != X'52534301' AND length(body) > 128"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(candidate_digests(&db).await, digests_before);
+        assert_eq!(roots(&db, &store).await, roots_before);
+        let record = store.get_on(&db, &keys[0]).await.unwrap();
+        assert!(record.is_some_and(|record| record.value.is_some()));
+
+        // A second run finds nothing left to compress.
+        let second = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(second.candidates_compressed, 0);
+        assert_eq!(candidate_digests(&db).await, digests_before);
         db.close().await.unwrap();
     }
 }
