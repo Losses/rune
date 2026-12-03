@@ -244,9 +244,51 @@ pub fn read_android_document(uri: &str) -> Result<String, FileIoError> {
     Ok(content)
 }
 
+/// Resolve the native path of a granted read-write document for SQLite, which
+/// opens its own descriptors and creates a rollback journal beside the file.
+/// Handing SQLite `/proc/self/fd/N` instead makes it resolve the procfs magic
+/// link itself; when that fails it tries to create the database in procfs and
+/// reports `unable to open database file`.
+fn native_sqlite_path(
+    root_uri: &str,
+    document: &fs::File,
+    path: &Path,
+) -> Result<PathBuf, FileIoError> {
+    // ExternalStorageProvider exposes local files. Other providers may
+    // hand out a temporary copy and publish it only when the handle closes.
+    if !root_uri.starts_with("content://com.android.externalstorage.documents/") {
+        return Err(FileIoError::NotSupported(
+            "this document provider does not support a portable SQLite index; store the index in the configuration directory".into()
+        ));
+    }
+    let native_path = fs::read_link(format!("/proc/self/fd/{}", document.as_raw_fd()))?;
+    let granted = document.metadata()?;
+    let native = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&native_path)
+        .and_then(|file| file.metadata())
+        .map_err(|error| {
+            FileIoError::Saf(format!(
+                "cannot open {} as a writable SQLite file: {error}",
+                path.display()
+            ))
+        })?;
+    if !native.is_file() || (native.dev(), native.ino()) != (granted.dev(), granted.ino()) {
+        return Err(FileIoError::Saf(format!(
+            "the provider did not expose {} as the same local file for SQLite",
+            path.display()
+        )));
+    }
+    Ok(native_path)
+}
+
 pub(crate) struct AndroidFsIo {
     db: Arc<Mutex<Connection>>,
     root_uri: String,
+    // Keep the granting SAF handle open for the connection's lifetime so the
+    // provider cannot reclaim the cache file while SQLite uses its native path.
+    _db_file: fs::File,
 }
 
 impl AndroidFsIo {
@@ -258,10 +300,10 @@ impl AndroidFsIo {
         let std_file = with_saf(Operation::Item("open cache database"), |_| {
             db_file.open("rw")
         })?;
-        let fd = std_file.as_raw_fd();
-        let path = PathBuf::from(format!("/proc/self/fd/{}", fd));
+        let native_path = native_sqlite_path(root_uri, &std_file, db_path)?;
 
-        let db = Connection::open(path).map_err(|e| FileIoError::Database(e.to_string()))?;
+        let db =
+            Connection::open(&native_path).map_err(|e| FileIoError::Database(e.to_string()))?;
 
         // Schema v2 caches entry metadata (filename/is_dir/size) so listings
         // don't need a provider IPC per entry. Old caches lack these columns;
@@ -295,6 +337,7 @@ impl AndroidFsIo {
         let instance = Self {
             db: Arc::new(Mutex::new(db)),
             root_uri: root_uri.to_string(),
+            _db_file: std_file,
         };
 
         let cache_empty = {
@@ -887,39 +930,10 @@ impl FileIo for AndroidFsIo {
     }
 
     async fn ensure_sqlite_path(&self, path: &Path) -> Result<PathBuf, FileIoError> {
-        // ExternalStorageProvider exposes local files. Other providers may
-        // hand out a temporary copy and publish it only when the handle closes.
-        if !self
-            .root_uri
-            .starts_with("content://com.android.externalstorage.documents/")
-        {
-            return Err(FileIoError::NotSupported(
-                "this document provider does not support a portable SQLite index; store the index in the configuration directory".into()
-            ));
-        }
         // Android can serve a read-only descriptor from a mount hidden from
         // the app. Request the provider's writable view without truncating it.
         let document = self.open_sync(path, OpenMode::ReadWrite)?;
-        let native_path = fs::read_link(format!("/proc/self/fd/{}", document.as_raw_fd()))?;
-        let granted = document.metadata()?;
-        let native = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&native_path)
-            .and_then(|file| file.metadata())
-            .map_err(|error| {
-                FileIoError::Saf(format!(
-                    "cannot open {} as a writable SQLite file: {error}",
-                    path.display()
-                ))
-            })?;
-        if !native.is_file() || (native.dev(), native.ino()) != (granted.dev(), granted.ino()) {
-            return Err(FileIoError::Saf(format!(
-                "the provider did not expose {} as the same local file for SQLite",
-                path.display()
-            )));
-        }
-        Ok(native_path)
+        native_sqlite_path(&self.root_uri, &document, path)
     }
 
     async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
