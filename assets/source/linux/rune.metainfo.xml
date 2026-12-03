@@ -57,6 +57,37 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.19" date="2026-12-03">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add Database Maintenance in Laboratory settings to shrink oversized cover art, slim legacy metadata provenance, compact retired sync history, compress sync candidate payloads, and reclaim space with VACUUM.</li>
+          <li>Support Rune Device 3.3 remote streaming service libraries over interconnect by @XMLHexagram in https://github.com/Losses/rune/pull/1028.</li>
+          <li>Export Apple Music collections as extended M3U8 playlists by @FFDVDGD in https://github.com/Losses/rune/pull/1038.</li>
+          <li>Warm up visualizer shaders during library scans and peer sync initialization, persisting per-shader progress and prioritizing fast scenes.</li>
+          <li>Add silent --warmup-shaders mode on Windows for EXE installers and MSIX builds.</li>
+          <li>Optimize CRT Wall and Paperclip visualizer shaders and improve visualizer frame pacing.</li>
+          <li>Accelerate library sync reconciliation with tuple keyset cursors, digest-only tree hashing, larger Merkle tree leaves, and compressed sync candidate payloads.</li>
+          <li>Accelerate artist, album, and browse queries with new database indexes, a multi-threaded hub runtime, cached library records, and WAL checkpoints on shutdown.</li>
+          <li>Normalize oversized cover art, bound cover decode sizes, offload cover baking during scans, and limit Cover Wall concurrency.</li>
+          <li>Reduce release binary size with thin LTO and stripped symbols.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Queue albums in the same track order as the album page by @FFDVDGD in https://github.com/Losses/rune/pull/1036.</li>
+          <li>Reject superseded renderer attachments and resume the source when cast rollback fails by @FFDVDGD (#1037), @Losses (#1040).</li>
+          <li>Fix Japanese translations by @NovaDNG in https://github.com/Losses/rune/pull/1042.</li>
+          <li>Replace GetStorage with crash-safe atomic JSON storage for application settings.</li>
+          <li>Replace the peer sync retry modal with an inline progress button and scanning screen.</li>
+          <li>Renew snapshot leases during long sync builds, coalesce completed ledger ranges, and yield passes on deadline.</li>
+          <li>Migrate Linux ARM64 and Android CI builds from CircleCI to GitHub Actions and unify the Flutter version via .flutter-version.</li>
+        </ul>
+        <p>Security</p>
+        <ul>
+          <li>Bump cross-spawn from 7.0.6 to 7.1.2 in the web panel by @dependabot[bot] in https://github.com/Losses/rune/pull/1035.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.18" date="2026-12-02">
       <description>
         <p>Features</p>
