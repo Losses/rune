@@ -2725,15 +2725,16 @@ mod tests {
             Some(&covers),
             false,
         );
-        let cache = binding
-            .summaries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        assert!(matches!(
-            cache.get("svc:collision").map(|meta| &meta.cover_id),
-            Some(CoverIdState::Unknown)
-        ));
-        drop(cache);
+        {
+            let cache = binding
+                .summaries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(matches!(
+                cache.get("svc:collision").map(|meta| &meta.cover_id),
+                Some(CoverIdState::Unknown)
+            ));
+        }
 
         let ServiceTarget::Stream(no_content) = binding.playback_source("svc:no-content").await?
         else {
