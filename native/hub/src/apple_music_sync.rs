@@ -472,20 +472,29 @@ impl SyncRun<'_> {
         }
         let mark = state::AccountMark::of(library.iter().copied(), listed.iter().copied());
         let next = self.next();
+        // Told with every playlist the state knows to be of its account, as the playlists a sync
+        // made on Apple are not in the mark it took before.
         let other = next.has_base()
             && next
-                .account
-                .as_ref()
+                .known_account()
                 .is_some_and(|account| account.tells_another(&library, &listed));
         if other {
             log::info!(
                 "The Apple Music library is signed in to another account than at the last sync; \
                  this sync joins both sides as a first one does"
             );
-            // A Rune playlist asked of Apple and not heard back about may be of this account.
+            // A Rune playlist asked of Apple and not heard back about may be of this account,
+            // when the library it was asked of shares ids with this one.
+            let mut pending_creates = mem::take(&mut next.pending_creates);
+            pending_creates.retain(|create| {
+                create
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| account.shares_any(&library, &listed))
+            });
             *next = SyncState {
                 account_reset: true,
-                pending_creates: mem::take(&mut next.pending_creates),
+                pending_creates,
                 ..SyncState::default()
             };
             self.summary.account_changed = true;
@@ -810,8 +819,14 @@ impl SyncRun<'_> {
         bound_apple: &mut HashSet<String>,
         bound_rune: &mut HashSet<String>,
     ) -> Result<(), Stop> {
+        // A library read empty answers none, and tells nothing of the account.
+        if self.unsure {
+            return Ok(());
+        }
         // Those whose Rune playlist is gone, or was bound since, are forgotten, as are those
-        // asked of another account, which this one holds no answer to.
+        // asked of another account, which this one holds no answer to: told as the account of
+        // the state is (see `check_account`).
+        let known: Vec<String> = self.next().known_playlists().map(str::to_owned).collect();
         let library: HashSet<&str> = seen.keys.library_songs().collect();
         let listed: HashSet<&str> = seen
             .playlists
@@ -823,10 +838,11 @@ impl SyncRun<'_> {
             next.pending_creates.retain(|create| {
                 rune.iter().any(|playlist| {
                     playlist.id == create.rune_id && playlist.imported_from.is_none()
-                }) && !create
-                    .account
-                    .as_ref()
-                    .is_some_and(|account| account.tells_another(&library, &listed))
+                }) && !create.account.as_ref().is_some_and(|account| {
+                    let mut account = account.clone();
+                    account.playlists.extend(known.iter().cloned());
+                    account.tells_another(&library, &listed)
+                })
             });
             next.pending_creates.clone()
         };
@@ -1306,9 +1322,9 @@ impl SyncRun<'_> {
         playlist: &StoredPlaylist,
         seen: &mut Seen,
     ) -> Result<(), Stop> {
-        // While the library's songs read empty, which their ids are told by, it is made next
-        // time.
-        if self.songs_unread {
+        // While the library, or its songs, read empty, which the ids of the songs are told by, it
+        // is made next time.
+        if self.unsure || self.songs_unread {
             return Ok(());
         }
         let binding = self.binding;
@@ -1908,6 +1924,9 @@ pub(crate) async fn note_import(
         && let Some(liked) = liked
     {
         state.likes = Some(liked.iter().map(|track| keys.key(track)).collect());
+    }
+    if let Some(own) = binding.sync.library_songs_read() {
+        state.library_songs = own > 0;
     }
     if state.account.is_none()
         && let Some(playlists) = playlists
