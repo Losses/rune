@@ -130,5 +130,10 @@ begin
 end;
 
 [Run]
+; Pre-compile the visualizer shaders into the GPU's disk cache. nowait lets
+; the installer finish at once (interactive and silent alike) while the
+; hidden warmup runs on in the background and exits on its own; a slow GPU
+; compiler can never make the install look hung or fail it.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--warmup-shaders"; Flags: runhidden nowait skipifdoesntexist
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 

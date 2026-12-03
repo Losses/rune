@@ -124,21 +124,33 @@ void dancerHit(vec3 roWorld, vec3 rd, int g, vec3 at, inout Hit hit, bool detail
   if (sphereHit(ro, rd, bound.xyz, bound.w) < 0.0 && length(ro - bound.xyz) > bound.w) {
     return;
   }
+  // Carry only the closest distance and its segment index through the wire
+  // loop, then rebuild the hit once. Updating the whole hit struct inside the
+  // loop made FXC unroll a six-field conditional update at every segment of
+  // every DDA cell (a 28x25 select-tree chain); the argmin scalars keep the
+  // unrolled body lean and hold no struct state live across segments.
+  float bestT = hit.t;
+  int bestI = -1;
   vec3 prev = pointAt(g, 0);
   for (int i = 0; i < 25; i++) {
     vec3 nextPt = pointAt(g, i + 1);
     float t = capsuleHit(ro, rd, prev, nextPt, WIRE_R);
-    if (t > 0.0 && t < hit.t) {
-      vec3 p = ro + rd * t;
-      vec3 ba = nextPt - prev;
-      float h = clamp(dot(p - prev, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
-      hit.t = t;
-      hit.n = normalize(p - prev - ba * h);
-      hit.kind = 1;
-      hit.group = g;
-      hit.at = at;
+    if (t > 0.0 && t < bestT) {
+      bestT = t;
+      bestI = i;
     }
     prev = nextPt;
+  }
+  if (bestI >= 0) {
+    vec3 a = pointAt(g, bestI);
+    vec3 ba = pointAt(g, bestI + 1) - a;
+    vec3 p = ro + rd * bestT;
+    float h = clamp(dot(p - a, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+    hit.t = bestT;
+    hit.n = normalize(p - a - ba * h);
+    hit.kind = 1;
+    hit.group = g;
+    hit.at = at;
   }
   for (int e = 0; e < 2; e++) {
     vec3 c = pointAt(g, 26 + e);

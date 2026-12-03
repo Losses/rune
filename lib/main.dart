@@ -39,6 +39,10 @@ import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
 import 'utils/rune_log.dart';
 import 'utils/platform.dart';
+import 'utils/gpu_info.dart';
+import 'utils/msix_package.dart';
+import 'utils/warmup_shaders_mode.dart';
+import 'utils/warmup_shaders_option.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
 import 'utils/close_manager.dart';
@@ -63,6 +67,7 @@ import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
+import 'widgets/visualizer/engine/shader_warmup.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
@@ -121,6 +126,10 @@ late bool cafeMode;
 
 void main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (warmupShadersAtLaunch(arguments)) {
+    await _warmupShadersAndExit(arguments);
+    return;
+  }
   PlatformDispatcher.instance.onError = (error, stack) {
     if (error is! RequestFailure) return false;
     if (error.needsServiceSignIn) return true;
@@ -393,6 +402,22 @@ void main(List<String> arguments) async {
       }
     });
   }
+}
+
+/// The silent `--warmup-shaders` launch: no Rust hub, no tray, no library,
+/// no window show (the Windows runner keeps its window hidden in this mode).
+/// One frame still renders, because the engine's GPU context must exist for
+/// the 1x1 warmup draws to reach ANGLE's shader compiler and disk cache.
+Future<void> _warmupShadersAndExit(List<String> arguments) async {
+  StorageKeyManager.initialize(profileAtLaunch(arguments));
+  runApp(const SizedBox.shrink());
+  await WidgetsBinding.instance.endOfFrame;
+  await runShaderWarmupMode(
+    start: VisualizerShaderWarmup.instance.start,
+    resolveTier: () => resolveWarmupTier(SettingsManager()),
+    buildSignature: executableBuildSignature(),
+    exitProcess: exit,
+  );
 }
 
 void mainLoop(
@@ -700,6 +725,8 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   late final RemoteLibraryReconnectNotice _remoteReconnect;
   late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
+  LibraryManagerProvider? _libraryManager;
+  bool _warmupActive = false;
   String? _noticeOpenRecordId;
   StreamSubscription<RustSignalPack<RequestFailedResponse>>?
   _requestFailureSubscription;
@@ -878,6 +905,41 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         ),
       );
     }
+
+    if (Platform.isWindows && isMsixPackage()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_warmupMsixShaders());
+      });
+    }
+  }
+
+  /// MSIX/Store builds cannot run a post-install warmup executable, so the
+  /// first launch of each build warms the shaders at idle instead. The run
+  /// yields between shaders and is a no-op once the build's signature is
+  /// stored; a library scan starting or ending takes the run over or cancels
+  /// it, and the next launch tries again.
+  Future<void> _warmupMsixShaders() async {
+    try {
+      // Let the GPU tier resolve before choosing which shaders to compile.
+      await GpuInfo.getPerformance().timeout(const Duration(seconds: 30));
+    } on Object catch (error) {
+      warn$('Could not resolve the GPU tier for shader warmup: $error');
+    }
+    if (!mounted || _warmupActive) return;
+    final tierProvider = Provider.of<VisualizerTierProvider?>(
+      context,
+      listen: false,
+    );
+    if (tierProvider == null) return;
+    final scenesProvider = Provider.of<VisualizerScenesProvider?>(
+      context,
+      listen: false,
+    );
+    await VisualizerShaderWarmup.instance.start(
+      tier: tierProvider.effectiveTier,
+      disabledScenePaths: scenesProvider?.disabledScenePaths ?? const <String>{},
+      buildSignature: executableBuildSignature(),
+    );
   }
 
   Future<void> _recoverFailedStartupOpen(LibraryOpenStateProvider libraryPath) {
@@ -950,6 +1012,17 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       libraryPath.addListener(_libraryChanged);
     }
 
+    final libraryManager = Provider.of<LibraryManagerProvider?>(
+      context,
+      listen: false,
+    );
+    if (_libraryManager != libraryManager) {
+      _libraryManager?.removeListener(_updateShaderWarmup);
+      _libraryManager = libraryManager;
+      libraryManager?.addListener(_updateShaderWarmup);
+      _updateShaderWarmup();
+    }
+
     status = Provider.of<PlaybackStatusProvider>(context, listen: false);
     license = Provider.of<LicenseProvider>(context, listen: false);
 
@@ -976,6 +1049,11 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       subscription.cancel();
     }
     _libraryState?.removeListener(_libraryChanged);
+    _libraryManager?.removeListener(_updateShaderWarmup);
+    if (_warmupActive) {
+      VisualizerShaderWarmup.instance.cancel();
+      _warmupActive = false;
+    }
     _remoteReconnect.dispose();
     license.removeListener(_updateLicense);
     status.removeListener(_throttleUpdateTray);
@@ -989,6 +1067,34 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     if (recordId != _noticeOpenRecordId) {
       _noticeOpenRecordId = recordId;
       _remoteReconnect.clear();
+    }
+  }
+
+  void _updateShaderWarmup() {
+    if (!mounted) return;
+    final active = _libraryManager?.hasActiveInitializationWork ?? false;
+    if (active == _warmupActive) return;
+    _warmupActive = active;
+    if (active) {
+      final tierProvider = Provider.of<VisualizerTierProvider?>(
+        context,
+        listen: false,
+      );
+      final scenesProvider = Provider.of<VisualizerScenesProvider?>(
+        context,
+        listen: false,
+      );
+      if (tierProvider == null) return;
+      unawaited(
+        VisualizerShaderWarmup.instance.start(
+          tier: tierProvider.effectiveTier,
+          disabledScenePaths:
+              scenesProvider?.disabledScenePaths ?? const <String>{},
+          buildSignature: executableBuildSignature(),
+        ),
+      );
+    } else {
+      VisualizerShaderWarmup.instance.cancel();
     }
   }
 

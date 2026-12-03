@@ -10,7 +10,7 @@ use sea_orm::sea_query::Order;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, ExprTrait,
     FromQueryResult, Statement, TransactionTrait,
-    sea_query::{Alias, Condition, Expr, Query},
+    sea_query::{Alias, Expr, Query},
 };
 use std::cmp;
 use std::collections;
@@ -1391,24 +1391,30 @@ impl<M: SyncModel> CausalReplica<M> {
             groups.entry(state).or_default().push((tag, dot));
         }
         for (state, dots) in &groups {
-            let mut matches = Condition::any();
+            let mut keys = Vec::with_capacity(dots.len());
             for (tag, dot) in dots {
-                matches = matches.add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("namespace")).eq(ns.clone()))
-                        .add(Expr::col(Alias::new("collection")).eq(tag.clone()))
-                        .add(
-                            Expr::col(Alias::new("writer"))
-                                .eq(dot.writer_incarnation.as_bytes().to_vec()),
-                        )
-                        .add(Expr::col(Alias::new("counter")).eq(i64::try_from(dot.counter)?))
-                        .add(Expr::col(Alias::new("live_until")).is_null()),
-                );
+                keys.push((
+                    ns.clone(),
+                    tag.clone(),
+                    dot.writer_incarnation.as_bytes().to_vec(),
+                    i64::try_from(dot.counter)?,
+                ));
             }
+            // Row-value IN keeps the expression tree shallow when a merge
+            // retires up to max_projection_items dots at one state.
             let q = Query::update()
                 .table(Alias::new("sync_candidates"))
                 .value(Alias::new("live_until"), *state)
-                .cond_where(matches)
+                .and_where(
+                    Expr::tuple([
+                        Expr::col(Alias::new("namespace")),
+                        Expr::col(Alias::new("collection")),
+                        Expr::col(Alias::new("writer")),
+                        Expr::col(Alias::new("counter")),
+                    ])
+                    .in_tuples(keys),
+                )
+                .and_where(Expr::col(Alias::new("live_until")).is_null())
                 .to_owned();
             ensure!(
                 tx.execute(&q).await?.rows_affected() == dots.len() as u64,

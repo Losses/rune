@@ -778,6 +778,19 @@ class LibraryManagerProvider with ChangeNotifier {
     return initial != null && initial.recordId == recordId ? initial : null;
   }
 
+  /// Whether a local library scan or peer metadata sync is currently running,
+  /// providing a long-running wait window for background shader warmup.
+  bool get hasActiveInitializationWork {
+    if (_scanTasks.values.any((task) => task.status == TaskStatus.working)) {
+      return true;
+    }
+    final initial = _initialPeerSync;
+    if (initial != null && initial.status == TaskStatus.working) {
+      return true;
+    }
+    return _peerSyncStatuses.values.any((status) => status.retrying);
+  }
+
   /// Tracks the initial metadata sync of the freshly added replica opened as
   /// [recordId]: the '/scanning' page is shown until the peer's first pass
   /// has landed, and '/library' is shown then. The returned future completes

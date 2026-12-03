@@ -802,19 +802,37 @@ impl<M: SyncModel> RangeHasher<M> {
         })
     }
     pub fn push_candidate(&mut self, candidate: &Candidate<M>) -> Result<()> {
+        let encoded = canonical_candidate(candidate)?;
+        let digest = tagged("sync.candidate", &encoded)?;
+        self.push_candidate_digest(
+            CandidateCursor {
+                key: candidate.key.clone(),
+                dot: candidate.dot,
+            },
+            &digest,
+            encoded.len() as u64,
+        )
+    }
+    /// Push the stored content digest of a candidate without decoding its body.
+    /// The digest column commits to exactly the tagged canonical bytes that
+    /// `push_candidate` hashes; receivers re-derive the aggregate from the
+    /// transferred bodies before admitting a range.
+    pub fn push_candidate_digest(
+        &mut self,
+        cursor: CandidateCursor<M>,
+        digest: &[u8],
+        body_len: u64,
+    ) -> Result<()> {
         if self.candidates_seen >= self.candidates_expected
-            || candidate.key.collection != self.parent.collection
-            || self.parent.lower.is_some_and(|x| candidate.key.id < x)
-            || self.parent.upper.is_some_and(|x| candidate.key.id >= x)
+            || cursor.key.collection != self.parent.collection
+            || self.parent.lower.is_some_and(|x| cursor.key.id < x)
+            || self.parent.upper.is_some_and(|x| cursor.key.id >= x)
+            || digest.len() != 32
         {
             return Err(SyncError::Invalid(
                 "candidate outside range or sequence".into(),
             ));
         }
-        let cursor = CandidateCursor {
-            key: candidate.key.clone(),
-            dot: candidate.dot,
-        };
         if self
             .last_candidate
             .as_ref()
@@ -822,16 +840,15 @@ impl<M: SyncModel> RangeHasher<M> {
         {
             return Err(SyncError::Invalid("candidate order".into()));
         }
-        let encoded = canonical_candidate(candidate)?;
         let candidate_bytes_seen = self
             .candidate_bytes_seen
-            .checked_add(encoded.len() as u64)
+            .checked_add(body_len)
             .ok_or(SyncError::LogicalLimit)?;
         if candidate_bytes_seen > self.candidate_bytes_expected {
             return Err(SyncError::Invalid("candidate byte count".into()));
         }
         let mut hash = self.hash.clone();
-        hash.update(&tagged("sync.candidate", &encoded)?)?;
+        hash.update(digest)?;
         self.hash = hash;
         self.candidate_bytes_seen = candidate_bytes_seen;
         self.candidates_seen += 1;

@@ -429,29 +429,14 @@ struct Hit {
   vec4 slot;
 };
 
-struct Walk {
-  vec2 corner;
-  vec2 bayKey;
-  Bay bay;
-  int row;
-  float pileKey;
-  Pile pile;
-};
-
-Walk newWalk(vec2 corner) {
-  Walk w;
-  w.corner = corner;
-  w.bayKey = vec2(1e9);
-  w.bay.xA = vec4(0.0);
-  w.bay.xB = vec2(0.0);
-  w.bay.w = 0.0;
-  w.row = -1;
-  w.pileKey = 1e9;
-  w.pile.yA = vec4(0.0); w.pile.yB = vec4(0.0); w.pile.m = 0.0; w.pile.plinth = 0.0;
-  return w;
-}
-
-Hit traceWith(inout Walk w, vec3 o, vec3 d0, int steps, float start) {
+// The bay and pile readers are pure functions of the step's cell, so each step
+// reads them fresh. Caching them across steps in a carried struct made FXC build
+// a select tree over every plan fetch at every unrolled step (the key guard
+// chooses between the new fetches and the carried ones), which blew up the
+// Windows compile; reading them unconditionally keeps each step's fetches
+// dependent only on that step's ray position and holds no plan state live
+// across iterations.
+Hit traceWith(vec3 o, vec3 d0, int steps, float start, vec2 corner) {
   Hit hit;
   hit.t = 1e9;
   hit.n = vec3(0.0, 0.0, -1.0);
@@ -477,18 +462,11 @@ Hit traceWith(inout Walk w, vec3 o, vec3 d0, int steps, float start) {
     float b = floor(p.x / BAY);
     float lift = bayLift(b);
     float kb = floor((p.y - lift) / BLOCK);
-    if (b != w.bayKey.x || kb != w.bayKey.y) {
-      w.bayKey = vec2(b, kb);
-      int row = w.row;
-      w.bay = plannedBay(b, kb, lift, w.corner, row);
-      w.row = row;
-    }
-    Column col = columnIn(w.bay, b, kb, p.x);
-    if (col.id != w.pileKey) {
-      w.pileKey = col.id;
-      w.pile = plannedPile(w.row, col);
-    }
-    Set s = setAt(col, w.pile, p.y);
+    int row;
+    Bay bay = plannedBay(b, kb, lift, corner, row);
+    Column col = columnIn(bay, b, kb, p.x);
+    Pile pile = plannedPile(row, col);
+    Set s = setAt(col, pile, p.y);
     if (s.on) {
       vec4 h = boxHit(o, d, s.centre, s.halfSz);
       if (h.x < 1e8) {
@@ -1078,7 +1056,7 @@ Skin getSkin(vec3 p, vec3 n0, vec3 ax0, vec3 ax1, Set s, Finish fin, float foot,
   return k;
 }
 
-float keylit(inout Walk w, vec3 p, Hit at, float quality) {
+float keylit(vec3 p, Hit at, float quality, vec2 corner) {
   vec3 n = at.n;
   float shadowsP = rvReadParam(22.0);
   if (dot(n, KEY_DIR) <= 0.0) return 0.0;
@@ -1094,7 +1072,7 @@ float keylit(inout Walk w, vec3 p, Hit at, float quality) {
     start = max(min(tx, ty), 1e-4);
     left = steps - 1;
   }
-  Hit h = traceWith(w, o, KEY_DIR, left, start);
+  Hit h = traceWith(o, KEY_DIR, left, start, corner);
   return 1.0 - shadowsP * (h.kind == 1 ? 1.0 : 0.0);
 }
 
@@ -1472,8 +1450,7 @@ void main() {
   vec3 rd = normalize(f + (right * pxP.x + up * pxP.y) * 2.0 * lens);
 
   int viewSteps = int(floor(mix(12.0, 24.0, quality) + 0.5));
-  Walk w = newWalk(corner);
-  Hit h = traceWith(w, ro, rd, viewSteps, 0.0);
+  Hit h = traceWith(ro, rd, viewSteps, 0.0, corner);
   vec3 coverLight = vec3(0.0);
   vec3 c = vec3(0.0);
   float intoDark = 1.0;
@@ -1481,7 +1458,7 @@ void main() {
     vec3 p = ro + rd * h.t;
     float pixel = 2.0 * lens * invSize.y;
     float foot = h.t * pixel / max(abs(dot(h.n, rd)), 0.2);
-    float key = keylit(w, p, h, quality) * samplePool(p, firstPool);
+    float key = keylit(p, h, quality, corner) * samplePool(p, firstPool);
     if (h.kind == 2) {
       c = lit(vec3(0.025), h.n, rd, key, 0.5, 0.1, 8.0, vec3(0.0), stKey) * 0.5;
     } else {

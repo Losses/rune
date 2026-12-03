@@ -224,7 +224,7 @@ pub async fn page_on(
     }
 }
 
-pub(crate) const MAX_HEADER_BATCH: usize = 200;
+pub(crate) const MAX_HEADER_BATCH: usize = 1024;
 
 /// Header returned without loading the retained body; callers validate fields.
 #[derive(FromQueryResult)]
@@ -309,22 +309,19 @@ pub(crate) async fn header_batch_on(
         query.and_where(Expr::col(Alias::new("object")).lt(upper.as_bytes().to_vec()));
     }
     if let Some(c) = after {
-        let object = c.object.as_bytes().to_vec();
-        let writer = c.writer.as_bytes().to_vec();
-        query.cond_where(
-            Condition::any()
-                .add(Expr::col(Alias::new("object")).gt(object.clone()))
-                .add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("object")).eq(object.clone()))
-                        .add(Expr::col(Alias::new("writer")).gt(writer.clone())),
-                )
-                .add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("object")).eq(object))
-                        .add(Expr::col(Alias::new("writer")).eq(writer))
-                        .add(Expr::col(Alias::new("counter")).gt(c.counter)),
-                ),
+        // Row-value comparison lets SQLite seek the history index directly;
+        // an equivalent OR chain forces a scan from the range start per batch.
+        query.and_where(
+            Expr::tuple([
+                Expr::col(Alias::new("object")),
+                Expr::col(Alias::new("writer")),
+                Expr::col(Alias::new("counter")),
+            ])
+            .gt(Expr::tuple([
+                Expr::val(c.object.as_bytes().to_vec()),
+                Expr::val(c.writer.as_bytes().to_vec()),
+                Expr::val(c.counter),
+            ])),
         );
     }
     query
@@ -361,24 +358,26 @@ pub(crate) async fn body_batch_on(
     {
         return Err(invalid("invalid candidate body batch"));
     }
-    let mut alternatives = Condition::any();
-    for header in headers {
-        alternatives = alternatives.add(
-            Condition::all()
-                .add(Expr::col(Alias::new("writer")).eq(header.writer.clone()))
-                .add(Expr::col(Alias::new("counter")).eq(header.counter))
-                .add(
-                    Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))))
-                        .eq(header.body_len),
-                ),
-        );
-    }
+    // Row-value IN keeps the expression tree shallow; an OR chain with one
+    // term per header overflows SQLite's recursive expression walker at this
+    // batch size. The length term still checks each body before allocation.
     let query = Query::select()
         .columns(["writer", "counter", "body"].map(Alias::new))
         .from(Alias::new("sync_candidates"))
         .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
         .and_where(Expr::col(Alias::new("collection")).eq(collection.to_vec()))
-        .cond_where(alternatives)
+        .and_where(
+            Expr::tuple([
+                Expr::col(Alias::new("writer")),
+                Expr::col(Alias::new("counter")),
+                Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body")))),
+            ])
+            .in_tuples(
+                headers
+                    .iter()
+                    .map(|h| (h.writer.clone(), h.counter, h.body_len)),
+            ),
+        )
         .to_owned();
     BatchBody::find_by_statement(tx.get_database_backend().build(&query))
         .all(tx)
