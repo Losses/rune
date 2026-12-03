@@ -1292,6 +1292,18 @@
   "@removeTrustSubtitle": {
     "description": "說明刪除行為會移除所有歷史狀態，並需要重新註冊。如更自然可使用“清除記錄”等表達，但應與“移除權限”保持一致。"
   },
+  "storagePermissionTitle": "需要權限",
+  "@storagePermissionTitle": {
+    "description": "Android 不會彈出授權視窗、需要使用者到應用程式設定中授權時，所顯示對話框的標題。"
+  },
+  "storagePermissionMedia": "Rune 需要讀取本機音訊檔案的權限，才能建立與播放本機媒體庫。請到設定中允許後再試一次。",
+  "@storagePermissionMedia": {
+    "description": "說明為何需要音訊媒體讀取權限，以及該權限必須在應用程式設定中授予。"
+  },
+  "storagePermissionAllFiles": "Rune 需要「所有檔案存取」權限，才能讀取本機上的媒體庫資料夾。請到設定中允許後再試一次。",
+  "@storagePermissionAllFiles": {
+    "description": "說明為何需要所有檔案存取權限，以及該權限必須在應用程式設定中授予。"
+  },
   "pairingTitle": "設備配對",
   "@pairingTitle": {
     "description": "用於安全配對對話框的標題。應突出雙向認證過程。"
