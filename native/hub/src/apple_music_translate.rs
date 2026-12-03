@@ -1207,6 +1207,17 @@ async fn rune_songs(
     entries: &[StoredEntry],
     strict: bool,
 ) -> Result<Vec<Option<Listed>>> {
+    let mut held = HashMap::new();
+    for entry in entries {
+        if let Some(song) = binding.known_song(&entry.track) {
+            held.insert(entry.track.clone(), song);
+        }
+        if let Some(copy) = catalog_copy(entry)
+            && let Some(song) = binding.known_song(&copy)
+        {
+            held.insert(copy, song);
+        }
+    }
     let read_tracks = async |tracks: Vec<String>| {
         if strict {
             binding
@@ -1229,9 +1240,12 @@ async fn rune_songs(
     if !copies.is_empty() {
         read.extend(read_tracks(copies).await?);
     }
+    // A lookup can evict a known song from the cache. Keep this call's snapshot until every
+    // entry is assembled; newly read songs take precedence over the snapshot.
+    held.extend(read);
     Ok(entries
         .iter()
-        .map(|entry| rune_song(binding, &read, entry))
+        .map(|entry| rune_song(binding, &held, entry))
         .collect())
 }
 

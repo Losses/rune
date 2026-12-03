@@ -7878,6 +7878,80 @@ async fn apple_music_playlist_export_reports_a_failed_song_lookup() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playlist_export_keeps_known_songs_when_a_lookup_evicts_the_cache() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple(dir.path()).await?;
+    let night = make_rune_playlist(&apple, "Night Drive", "Mood").await?;
+    apple
+        .binding
+        .try_read_unknown_tracks(["i.s1".to_owned()])
+        .await?;
+
+    // One known entry plus these reads fills the fetch cache. The next lookup evicts it.
+    let filler: Vec<String> = (0..1999).map(|index| format!("i.f{index}")).collect();
+    let data: Vec<_> = filler
+        .iter()
+        .map(|id| {
+            apple.fake.song(
+                id,
+                "Cached",
+                ("l.alb1", "Night Album"),
+                ("l.art1", "Artist One"),
+                1,
+            )
+        })
+        .collect();
+    *apple.fake.respond_path.lock().unwrap() = Some((
+        "/v1/me/library/songs".into(),
+        200,
+        json!({ "data": data }).to_string(),
+    ));
+    let read = apple.binding.try_read_unknown_tracks(filler).await?;
+    assert_eq!(read.len(), 1999);
+
+    apple
+        .binding
+        .rune_playlists
+        .add(&night.id, "i.s1", Default::default(), None)
+        .await?;
+    apple
+        .binding
+        .rune_playlists
+        .add(&night.id, "i.new", Default::default(), None)
+        .await?;
+    let new = apple.fake.song(
+        "i.new",
+        "New Song",
+        ("l.alb1", "Night Album"),
+        ("l.art1", "Artist One"),
+        2,
+    );
+    *apple.fake.respond_path.lock().unwrap() = Some((
+        "/v1/me/library/songs".into(),
+        200,
+        json!({ "data": [new] }).to_string(),
+    ));
+    let exported = apple
+        .run(&BuildCollectionM3u8Request {
+            collection_type: CollectionType::Playlist,
+            collection_id: night.id,
+            call_id: None,
+        })
+        .await?
+        .contents;
+    assert_eq!(
+        exported,
+        concat!(
+            "#EXTM3U\n#EXTINF:200,Artist One - First Light\n",
+            "https://music.apple.com/it/song/ci.s1\n",
+            "#EXTINF:200,Artist One - New Song\n",
+            "https://music.apple.com/it/song/ci.new\n",
+        )
+    );
+    apple.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_entry_whose_song_is_gone_plays_its_catalog_copy_or_keeps_its_name() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let apple = open_apple(dir.path()).await?;
