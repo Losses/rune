@@ -74,6 +74,21 @@ impl SqlLibrary {
         Self::from_database(root, namespace, actor, db).await
     }
 
+    /// Reopens the persistent database after its previous connection pool was closed.
+    pub async fn reopen(&mut self, namespace: Uuid, actor: Uuid) -> Result<()> {
+        let db = Database::connect(format!(
+            "sqlite://{}",
+            self.root.path().join("library.sqlite").display()
+        ))
+        .await?;
+        let sync_store = fixtures::open_library(db.clone(), actor, Some(namespace)).await?;
+        let peer = Arc::new(sync_store.endpoint());
+        self.db = db;
+        self.sync_store = sync_store;
+        self.peer = peer;
+        Ok(())
+    }
+
     async fn from_database(
         root: tempfile::TempDir,
         namespace: Uuid,

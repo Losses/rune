@@ -398,7 +398,7 @@ async fn run_feed_session(
             _ = cancellation.cancelled() => {
                 let frame = encode_message("UnsubscribeVisualizerFeedRequest", &[], None);
                 let _ = socket.send(Message::Binary(frame.into())).await;
-                let _ = socket.close(None).await;
+                let _ = socket.send(Message::Close(None)).await;
                 return FeedSessionEnd::Cancelled;
             }
             message = socket.next() => match message {

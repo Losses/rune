@@ -408,9 +408,13 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
         .map(|track| Ok((fs::metadata(track)?.modified()?, fs::read(track)?)))
         .collect::<Result<Vec<_>>>()?;
     let cover = root.join("cover.png");
-    let initial = include_bytes!("../../assets/available_app_store.png").as_slice();
-    let replacement = include_bytes!("../../assets/available_ms_store.png").as_slice();
-    fs::write(&cover, initial)?;
+    let initial = metadata::cover_art::normalize_cover_art_bytes(
+        include_bytes!("../../assets/available_app_store.png").to_vec(),
+    )?;
+    let replacement = metadata::cover_art::normalize_cover_art_bytes(
+        include_bytes!("../../assets/available_ms_store.png").to_vec(),
+    )?;
+    fs::write(&cover, &initial)?;
 
     let fs = Arc::new(FsIo::new());
     let node = Uuid::new_v4();
@@ -446,7 +450,7 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
             Ok::<_, anyhow::Error>(scanned)
         }
     };
-    let inspect = |stage, expected: Option<&'static [u8]>| {
+    let inspect = |stage, expected: Option<Vec<u8>>| {
         let fs = &fs;
         let db = &db;
         async move {
@@ -467,24 +471,23 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
                     "{stage}: {} {:?} {digest:?}",
                     file.file_name, file.cover_art_uuid
                 );
-                matches &= file.cover_art_uuid.is_some() == expected.is_some()
-                    && bytes.as_deref() == expected;
+                matches &= file.cover_art_uuid.is_some() == expected.is_some() && bytes == expected;
             }
             Ok::<_, anyhow::Error>(matches)
         }
     };
 
     assert_eq!(scan(false).await?, 2);
-    assert!(inspect("initial", Some(initial)).await?);
+    assert!(inspect("initial", Some(initial.clone())).await?);
     let mut stale = Vec::new();
 
-    fs::write(&cover, replacement)?;
+    fs::write(&cover, &replacement)?;
     assert_eq!(scan(false).await?, 0);
-    if !inspect("normal replacement", Some(replacement)).await? {
+    if !inspect("normal replacement", Some(replacement.clone())).await? {
         stale.push("replacement");
     }
     assert_eq!(scan(true).await?, 2);
-    assert!(inspect("forced replacement", Some(replacement)).await?);
+    assert!(inspect("forced replacement", Some(replacement.clone())).await?);
 
     fs::remove_file(&cover)?;
     assert_eq!(scan(false).await?, 0);
@@ -494,13 +497,24 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
     assert_eq!(scan(true).await?, 2);
     assert!(inspect("forced removal", None).await?);
 
-    fs::write(&cover, initial)?;
+    fs::write(&cover, &initial)?;
     assert_eq!(scan(false).await?, 0);
-    if !inspect("normal addition after checked absence", Some(initial)).await? {
+    if !inspect(
+        "normal addition after checked absence",
+        Some(initial.clone()),
+    )
+    .await?
+    {
         stale.push("addition after checked absence");
     }
     assert_eq!(scan(true).await?, 2);
-    assert!(inspect("forced addition after checked absence", Some(initial)).await?);
+    assert!(
+        inspect(
+            "forced addition after checked absence",
+            Some(initial.clone())
+        )
+        .await?
+    );
 
     for (track, (modified, bytes)) in tracks.iter().zip(original_audio) {
         assert_eq!(fs::metadata(track)?.modified()?, modified);
@@ -613,9 +627,11 @@ async fn rejected_artwork_assignment_does_not_stop_other_files_and_retries() -> 
         )?;
         write_tagged_wav(&root.join(directory).join("track.wav"), directory)?;
     }
-    let rejected_hash = blake3::hash(&fs::read(root.join("rejected/cover.png"))?)
-        .to_hex()
-        .to_string();
+    let rejected_hash = blake3::hash(&metadata::cover_art::normalize_cover_art_bytes(fs::read(
+        root.join("rejected/cover.png"),
+    )?)?)
+    .to_hex()
+    .to_string();
     let fs = Arc::new(FsIo::new());
     let node = Uuid::new_v4();
     let db = connect_main_db(&fs, root.to_str().unwrap(), None, &node.to_string()).await?;

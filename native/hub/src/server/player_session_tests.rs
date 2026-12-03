@@ -5930,6 +5930,11 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
         Ok(())
     })
     .await?;
+    a.global_params
+        .node
+        .library_pool
+        .release_background(removed_id)
+        .await;
     a.global_params.player.lock().await.clear_playlist();
     a.global_params
         .player
@@ -5943,7 +5948,14 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
                 .collect(),
             AddMode::AppendToEnd,
         );
-    wait_player(&a, |status| status.playlist == queue).await?;
+    let status = a
+        .global_params
+        .player
+        .lock()
+        .await
+        .status_after_pending()
+        .await;
+    assert_eq!(status.playlist, queue);
 
     let unavailable =
         playlist_update_with_titles(&signals, &["Unknown Title", "B1", "Unknown Title"]).await?;
