@@ -1695,6 +1695,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
+            request: "SetAppleMusicSyncMixesRequest".to_string(),
+            response: Some("SetAppleMusicSyncMixesResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
             request: "SyncAppleMusicLibraryRequest".to_string(),
             response: Some("SyncAppleMusicLibraryResponse".to_string()),
             scope: RequestScope::Node,

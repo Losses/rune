@@ -53,6 +53,39 @@ const _authorization = HostAuthorization(
 
 const _refused = HostAuthorizationFailed(HostAuthorizationFailure.refused);
 
+/// A failure that may pass by itself, as without a network.
+const _noToken = HostAuthorizationFailed(HostAuthorizationFailure.noToken);
+
+const _mixesSynced = LibraryRecordSummary(
+  recordId: _recordId,
+  alias: 'Apple Music',
+  shareSync: false,
+  kind: LibraryRecordKindSummaryAppleMusic(),
+  signedIn: true,
+  syncMixes: true,
+);
+
+/// A host whose answer waits for the test.
+class _PendingHost implements AuthorizingHost {
+  final answer = Completer<HostAuthorizationResult>();
+  final calls = <bool>[];
+
+  @override
+  Future<HostAuthorizationResult> authorize({bool interactive = false}) {
+    calls.add(interactive);
+    return answer.future;
+  }
+
+  @override
+  Stream<void> get accessLost => const Stream.empty();
+
+  @override
+  void handle(
+    Map<String, dynamic> command,
+    void Function(Map<String, dynamic>) emit,
+  ) {}
+}
+
 AppleMusicSyncSummary _summary({
   int failedItems = 0,
   int localOnlyRemovals = 0,
@@ -79,6 +112,8 @@ AppleMusicSyncSummary _summary({
   localOnlyDeletedPlaylists: 0,
   localOnlyKeptPlaylists: 0,
   readOnlyPlaylistEdits: 0,
+  localOnlyLikes: 0,
+  accountChanged: false,
 );
 
 SyncAppleMusicLibraryResponse _ended({
@@ -129,6 +164,7 @@ class _Host implements AuthorizingHost {
 class _Hub {
   final events = <String>[];
   final _pending = <Completer<SyncAppleMusicLibraryResponse>>[];
+  final _saving = <Completer<void>>[];
 
   late final manager = LibraryManagerProvider(
     sendScanRequest: (_) {},
@@ -140,7 +176,19 @@ class _Hub {
       _pending.add(pending);
       return pending.future;
     },
+    setAppleMusicSyncMixes: (libraryId, enabled) {
+      events.add('sync mixes $libraryId $enabled');
+      final saving = Completer<void>();
+      _saving.add(saving);
+      return saving.future;
+    },
   );
+
+  /// Ends the save of whether mixes sync that was asked for first.
+  void saved([Object? error]) {
+    final saving = _saving.removeAt(0);
+    error == null ? saving.complete() : saving.completeError(error);
+  }
 
   /// Ends the sync that was asked for first and has not ended yet.
   void end(SyncAppleMusicLibraryResponse response) =>
@@ -334,9 +382,13 @@ void main() {
       await _pumpPage(tester, hub, records: const [_notSignedIn], host: host);
 
       await _syncNow(tester, _notSignedIn);
-      await tester.pumpAndSettle();
+      // The sync runs while the sign-in tells why it did not work, so its
+      // progress ring never settles.
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
 
-      // The sign-in tells why it did not work.
+      expect(_inRow(_notSignedIn, find.byType(ProgressButton)), findsOneWidget);
       expect(host.calls, [false, true]);
       expect(_inDialog(find.text(_strings.loginFailed)), findsOneWidget);
       expect(
@@ -515,5 +567,118 @@ void main() {
     await tester.tap(find.widgetWithText(Button, _strings.close));
     await tester.pumpAndSettle();
     expect(find.byType(ContentDialog), findsNothing);
+  });
+
+  testWidgets('the button shows Syncing while the library signs in, and the '
+      'hub is asked once the sign-in ends', (tester) async {
+    final hub = _Hub();
+    final host = _PendingHost();
+    await _pumpPage(tester, hub, records: const [_notSignedIn], host: host);
+
+    await _syncNow(tester, _notSignedIn);
+    await _pumpWhileSyncing(tester);
+
+    expect(host.calls, [false]);
+    expect(hub.events, isEmpty);
+    final progress = _inRow(_notSignedIn, find.byType(ProgressButton));
+    expect(progress, findsOneWidget);
+    final running = find.descendant(
+      of: progress,
+      matching: find.byType(Button),
+    );
+    expect(tester.widget<Button>(running).onPressed, isNull);
+
+    host.answer.complete(_authorization);
+    await _pumpWhileSyncing(tester);
+    expect(hub.events, ['sign in $_recordId', 'sync $_recordId']);
+    expect(_inRow(_notSignedIn, find.byType(ProgressButton)), findsOneWidget);
+
+    hub.end(_ended());
+    await tester.pumpAndSettle();
+    _expectIdle(_notSignedIn);
+  });
+
+  testWidgets('a sign-in that fails for a reason that may pass is told, and '
+      'the hub is not asked to sync', (tester) async {
+    final hub = _Hub();
+    await _pumpPage(
+      tester,
+      hub,
+      records: const [_notSignedIn],
+      host: _Host([_noToken]),
+    );
+
+    await _syncNow(tester, _notSignedIn);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ContentDialog), findsOneWidget);
+    expect(_inDialog(find.text(_strings.syncNow)), findsOneWidget);
+    expect(hub.events.where((event) => event.startsWith('sync ')), isEmpty);
+    // The sync ended with the sign-in: only what it tells is left.
+    _expectIdle(_notSignedIn);
+  });
+
+  testWidgets('the Apple Music row shows whether mixes sync, and saves a '
+      'change', (tester) async {
+    final hub = _Hub();
+    await _pumpPage(tester, hub, records: const [_local, _signedIn]);
+
+    await _select(tester, _local);
+    expect(find.text(_strings.appleMusicSyncMixes), findsNothing);
+
+    await _select(tester, _signedIn);
+    final toggle = _inRow(_signedIn, find.byType(ToggleSwitch));
+    expect(toggle, findsOneWidget);
+    expect(
+      _inRow(_signedIn, find.text(_strings.appleMusicSyncMixes)),
+      findsOneWidget,
+    );
+    // Off until the user turns it on.
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isFalse);
+
+    await _tap(tester, toggle);
+    expect(hub.events, ['sync mixes $_recordId true']);
+    // Shown as asked, and not to be changed again, while it is saved.
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isTrue);
+    expect(tester.widget<ToggleSwitch>(toggle).onChanged, isNull);
+
+    hub.saved();
+    await tester.pumpAndSettle();
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isTrue);
+    expect(tester.widget<ToggleSwitch>(toggle).onChanged, isNotNull);
+  });
+
+  testWidgets('a library whose record says mixes sync shows it, and a save '
+      'that fails is told and goes back', (tester) async {
+    final hub = _Hub();
+    await _pumpPage(tester, hub, records: const [_mixesSynced]);
+
+    await _select(tester, _mixesSynced);
+    final toggle = _inRow(_mixesSynced, find.byType(ToggleSwitch));
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isTrue);
+
+    await _tap(tester, toggle);
+    expect(hub.events, ['sync mixes $_recordId false']);
+    hub.saved(TimeoutException('the hub did not answer'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ContentDialog), findsOneWidget);
+    expect(_inDialog(find.text(_strings.appleMusicSyncMixes)), findsOneWidget);
+    expect(tester.widget<ToggleSwitch>(toggle).checked, isTrue);
+  });
+
+  testWidgets('whether mixes sync cannot be changed while the library syncs', (
+    tester,
+  ) async {
+    final hub = _Hub();
+    await _pumpPage(tester, hub, records: const [_signedIn]);
+
+    await _syncNow(tester, _signedIn);
+    final toggle = _inRow(_signedIn, find.byType(ToggleSwitch));
+    expect(tester.widget<ToggleSwitch>(toggle).onChanged, isNull);
+
+    hub.end(_ended());
+    await tester.pumpAndSettle();
+    expect(tester.widget<ToggleSwitch>(toggle).onChanged, isNotNull);
   });
 }

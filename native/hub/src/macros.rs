@@ -123,6 +123,11 @@ mod node_request_loop_tests {
             SyncAppleMusicLibraryResponse
         );
         error_handler!(
+            handle_set_apple_music_sync_mixes_request,
+            SetAppleMusicSyncMixesRequest,
+            SetAppleMusicSyncMixesResponse
+        );
+        error_handler!(
             handle_list_peer_libraries_request,
             ListPeerLibrariesRequest,
             ListPeerLibrariesResponse
@@ -496,6 +501,7 @@ mod node_request_loop_tests {
         let (_sign_in_service_tx, sign_in_service_rx) = signal_channel();
         let (_sign_out_service_tx, sign_out_service_rx) = signal_channel();
         let (_sync_apple_music_tx, sync_apple_music_rx) = signal_channel();
+        let (_sync_mixes_tx, sync_mixes_rx) = signal_channel();
         let (_get_online_lyrics_tx, get_online_lyrics_rx) = signal_channel();
         let (_online_lyrics_tx, online_lyrics_rx) = signal_channel();
         let (output_tx, mut output_rx) = mpsc::unbounded_channel();
@@ -565,6 +571,7 @@ mod node_request_loop_tests {
                 sign_in_service_library_request_receiver: sign_in_service_rx,
                 sign_out_service_library_request_receiver: sign_out_service_rx,
                 sync_apple_music_library_request_receiver: sync_apple_music_rx,
+                set_apple_music_sync_mixes_request_receiver: sync_mixes_rx,
                 get_online_lyrics_request_receiver: get_online_lyrics_rx,
                 set_online_lyrics_request_receiver: online_lyrics_rx,
             },

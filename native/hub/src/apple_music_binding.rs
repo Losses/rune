@@ -44,7 +44,7 @@ use crate::{
     apple_music_classes::ClassStore,
     apple_music_held::{self, HeldStore, catalog_album_of},
     apple_music_import,
-    apple_music_sync::SyncSlot,
+    apple_music_sync::{self, SyncSlot},
     apple_music_translate::artist_page::{ArtistReads, classify_in_background},
     apple_music_translate::search::{CatalogFound, KeptSearches, LibraryFound},
     macros::RequestSlots,
@@ -2257,10 +2257,16 @@ impl AppleMusicBinding {
             }
         };
 
+        // The playlist a sync makes to hold the catalog songs of Rune's mixes is Rune's, and its
+        // songs are not the user's.
+        let holding = apple_music_sync::holding_playlist_id(self).await;
         // Owned ids: closures taking borrowed items here fail the compiler's Send check.
         let joining: Vec<String> = playlists
             .into_iter()
-            .filter(joins_song_list)
+            .filter(|playlist| {
+                joins_song_list(playlist)
+                    && !apple_music_sync::is_holding_playlist(playlist, holding.as_deref())
+            })
             .map(|playlist| playlist.id)
             .collect();
         let read: Vec<_> = stream::iter(joining)
@@ -2982,6 +2988,15 @@ impl AppleMusicBinding {
     pub(crate) async fn read_library_playlists(&self) -> Result<Vec<LibraryPlaylist>, AppleError> {
         self.call(self.client.library_playlists().try_collect())
             .await
+    }
+
+    /// The library playlist `id`, without its songs, read from Apple as it is now. Apple answers
+    /// one it does not have as not found.
+    pub(crate) async fn read_library_playlist(
+        &self,
+        id: &str,
+    ) -> Result<LibraryPlaylist, AppleError> {
+        self.call(self.client.library_playlist(id)).await
     }
 
     /// The songs of the library playlist `id`, read from Apple as they are now.

@@ -276,6 +276,30 @@ pub struct AppleMusicSyncSummary {
     /// Songs added in Rune to playlists Apple Music does not let the user change, as the
     /// Favorite Songs or a playlist subscribed to, kept in Rune only.
     pub read_only_playlist_edits: u32,
+    /// Songs liked in Rune that the user dislikes on Apple Music, which no sync writes over:
+    /// they stay liked in Rune only.
+    pub local_only_likes: u32,
+    /// Whether the library is signed in to another Apple Music account than at the last sync:
+    /// what that sync saw was set aside, and both sides were joined as at a first sync, without
+    /// removing anything from Rune.
+    pub account_changed: bool,
+}
+
+/// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of
+/// Rune's mixes to the user's Apple Music, or stops it. The choice is kept on this device, with
+/// the library's records; it is off until the user turns it on.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetAppleMusicSyncMixesRequest {
+    pub record_id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+/// Sent once the choice is kept. A failure is a typed request failure.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct SetAppleMusicSyncMixesResponse {
+    #[serde(default)]
+    pub call_id: Option<u64>,
 }
 
 /// Syncs the Apple Music library of the record `library_id` with the user's Apple Music account

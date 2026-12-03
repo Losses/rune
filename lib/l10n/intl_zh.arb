@@ -2035,6 +2035,17 @@
   "@syncInterruptedTimeout": {
     "description": "Android 依資料同步時間上限結束同步服務時顯示的說明。"
   },
+  "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
+  "appleMusicSyncMixesDescription": "同步時，將 Rune Mix 播放的曲庫歌曲加入 Apple Music 中名為 Rune Mixes 的播放列表。",
+  "appleMusicSyncLocalOnlyLikes": "{count, plural, other{有 {count} 首歌曲您在 Rune 中喜歡，但在 Apple Music 中標記為不喜歡，因此喜歡只保留在 Rune 中。}}",
+  "@appleMusicSyncLocalOnlyLikes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncAccountChanged": "此媒體庫登入的 Apple Music 帳號與上次同步時不同，因此已按首次同步合併雙方，未從 Rune 移除任何內容。",
   "assistantNothingPlaying": "現在沒有播放任何曲目。",
   "assistantOptionsPrompt": "你想讓我做什麼？",
   "assistantOptionDance": "隨著音樂跳舞",

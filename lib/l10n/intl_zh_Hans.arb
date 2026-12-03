@@ -1998,5 +1998,16 @@
   "databaseMaintenanceVacuumSkipped": "已跳过 VACUUM，部分未使用空间可能仍保留。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "未运行 VACUUM 时附加到维护结果的文本。"
-  }
+  },
+  "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
+  "appleMusicSyncMixesDescription": "同步时，将 Rune Mix 播放的曲库歌曲加入 Apple Music 中名为 Rune Mixes 的播放列表。",
+  "appleMusicSyncLocalOnlyLikes": "{count, plural, other{有 {count} 首歌曲您在 Rune 中喜欢，但在 Apple Music 中标记为不喜欢，因此喜欢只保留在 Rune 中。}}",
+  "@appleMusicSyncLocalOnlyLikes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncAccountChanged": "此媒体库登录的 Apple Music 账号与上次同步时不同，因此已按首次同步合并双方，未从 Rune 移除任何内容。"
 }

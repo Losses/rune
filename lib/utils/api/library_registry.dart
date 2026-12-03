@@ -186,6 +186,22 @@ Future<ShareSyncFailure?> syncShareLibrary(String libraryId) async {
   return response.message.shareFailure;
 }
 
+/// Lets a sync of the Apple Music library of the record [recordId] append the
+/// catalog songs of Rune's mixes to the user's Apple Music, or stops it.
+Future<void> setAppleMusicSyncMixes(String recordId, bool enabled) async {
+  await awaitResponse(
+    'SetAppleMusicSyncMixesRequest',
+    SetAppleMusicSyncMixesResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => SetAppleMusicSyncMixesRequest(
+      recordId: recordId,
+      enabled: enabled,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+}
+
 /// Syncs the Apple Music library of the record [recordId] with the user's
 /// Apple Music account now. The response says why the sync failed, if it did,
 /// and what it changed, also when it failed partway.
