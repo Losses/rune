@@ -255,10 +255,10 @@ async fn probe_wal(connection: &mut sqlx::SqliteConnection) -> Result<()> {
 
 async fn configure_journal_mode(
     path: &Path,
-    redirected: bool,
+    wal_preferred: bool,
     fail_wal_probe: bool,
 ) -> Result<bool> {
-    if !redirected {
+    if !wal_preferred {
         set_delete_mode(path, false).await?;
         return Ok(false);
     }
@@ -302,7 +302,7 @@ async fn configure_journal_mode(
                 | WalFallbackReason::ProbeFailed(detail) => detail,
             };
             warn!(
-                "SQLite WAL unavailable for redirected library; falling back to DELETE ({reason:?}): {detail}"
+                "SQLite WAL unavailable for this catalog; falling back to DELETE ({reason:?}): {detail}"
             );
             set_delete_mode(path, true).await?;
             Ok(false)
@@ -391,7 +391,19 @@ pub async fn connect_main_db(
     db_path: Option<&str>,
     node_id: &str,
 ) -> Result<MainDbConnection> {
-    connect_main_db_with_probe(fsio, lib_path, db_path, node_id, false).await
+    connect_main_db_with_probe(fsio, lib_path, db_path, node_id, false, false).await
+}
+
+/// Open a catalog kept in the app's own storage, such as a replica's. Its files are
+/// on a local disk rather than in a media folder that may be a network share or a
+/// removable drive, so WAL is safe to ask for and the probe still guards it.
+pub async fn connect_main_db_local_catalog(
+    fsio: &FsIo,
+    lib_path: &str,
+    db_path: Option<&str>,
+    node_id: &str,
+) -> Result<MainDbConnection> {
+    connect_main_db_with_probe(fsio, lib_path, db_path, node_id, false, true).await
 }
 
 async fn connect_main_db_with_probe(
@@ -400,10 +412,18 @@ async fn connect_main_db_with_probe(
     db_path: Option<&str>,
     node_id: &str,
     fail_wal_probe: bool,
+    local_catalog: bool,
 ) -> Result<MainDbConnection> {
     let storage_info = get_storage_info(fsio, lib_path, db_path)?;
     let catalog_fs = (!db_uses_local_fs(&storage_info.db_dir)).then_some(fsio);
-    connect_main_db_from_storage_info(catalog_fs, storage_info, node_id, fail_wal_probe).await
+    connect_main_db_from_storage_info(
+        catalog_fs,
+        storage_info,
+        node_id,
+        fail_wal_probe,
+        local_catalog,
+    )
+    .await
 }
 
 /// Open a redirected catalog whose media root is remote and has no Rune marker.
@@ -418,7 +438,7 @@ pub async fn connect_main_db_redirected(
         rune_dir: PathBuf::new(),
         db_dir: db_dir.to_path_buf(),
     };
-    connect_main_db_from_storage_info(None, storage_info, node_id, false).await
+    connect_main_db_from_storage_info(None, storage_info, node_id, false, false).await
 }
 
 async fn connect_main_db_from_storage_info(
@@ -426,6 +446,7 @@ async fn connect_main_db_from_storage_info(
     storage_info: StorageInfo,
     node_id: &str,
     fail_wal_probe: bool,
+    local_catalog: bool,
 ) -> Result<MainDbConnection> {
     let db_file = storage_info.get_main_db_path();
 
@@ -444,10 +465,11 @@ async fn connect_main_db_from_storage_info(
     // would otherwise be cut at its `?`.
     let wal_enabled = configure_journal_mode(
         &db_path,
-        matches!(
-            storage_info.state.storage_mode(),
-            Some(StorageMode::Redirected(_))
-        ),
+        local_catalog
+            || matches!(
+                storage_info.state.storage_mode(),
+                Some(StorageMode::Redirected(_))
+            ),
         fail_wal_probe,
     )
     .await?;
@@ -720,6 +742,22 @@ mod journal_mode_tests {
     }
 
     #[tokio::test]
+    async fn local_catalog_reopens_a_portable_database_in_wal() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().to_str().context("library path")?;
+        let fsio = FsIo::new();
+        let portable = connect_main_db(&fsio, root, None, "node").await?;
+        assert_eq!(mode(&portable).await?.to_ascii_lowercase(), "delete");
+        portable.close().await?;
+
+        let local = connect_main_db_local_catalog(&fsio, root, None, "node").await?;
+        assert_eq!(mode(&local).await?.to_ascii_lowercase(), "wal");
+        assert_eq!(pragma_i64(&local, "synchronous").await?, 1);
+        local.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sqlite_connections_do_not_recreate_a_removed_catalog() -> Result<()> {
         let dir = TempDir::new()?;
         let root = dir.path().to_str().context("library path")?;
@@ -747,6 +785,7 @@ mod journal_mode_tests {
             Some(dir.path().to_str().context("temp path")?),
             "node",
             true,
+            false,
         )
         .await?;
         assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
@@ -800,6 +839,7 @@ mod journal_mode_tests {
             Some(dir.path().to_str().context("temp path")?),
             "node",
             true,
+            false,
         )
         .await?;
         assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");

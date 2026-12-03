@@ -53,7 +53,8 @@ use ::database::{
     },
     connection::{
         LibraryState, MainDbConnection, RecommendationDbConnection, check_library_state,
-        check_storage_mode, connect_main_db, connect_main_db_redirected, connect_recommendation_db,
+        check_storage_mode, connect_main_db, connect_main_db_local_catalog,
+        connect_main_db_redirected, connect_recommendation_db,
         connect_recommendation_db_redirected, create_redirect,
     },
     credentials::{Credential, CredentialRef, CredentialStore, Secret},
@@ -110,12 +111,16 @@ pub async fn initialize_databases(
     path: &str,
     db_path: Option<&str>,
     node_id: &str,
+    local_catalog: bool,
 ) -> Result<DatabaseConnections> {
     info!("Initializing databases");
 
-    let main_db = connect_main_db(fsio, path, db_path, node_id)
-        .await
-        .with_context(|| "Failed to connect to main DB")?;
+    let main_db = if local_catalog {
+        connect_main_db_local_catalog(fsio, path, db_path, node_id).await
+    } else {
+        connect_main_db(fsio, path, db_path, node_id).await
+    }
+    .with_context(|| "Failed to connect to main DB")?;
 
     let recommend_db = connect_recommendation_db(fsio, path, db_path, &main_db)
         .await

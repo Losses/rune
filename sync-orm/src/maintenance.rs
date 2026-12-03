@@ -2,7 +2,7 @@
 use anyhow::Result;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, ExprTrait, TransactionTrait,
-    sea_query::{Alias, Expr, Query},
+    sea_query::{Alias, Condition, Expr, Query, SelectStatement, SimpleExpr},
 };
 use sync::protocol::{self as p, SyncModel};
 use uuid::Uuid;
@@ -89,4 +89,131 @@ impl Maintenance {
         *self = next;
         Ok(())
     }
+
+    /// Whether any phase can still change rows, read without the namespace lock.
+    /// False lets a caller skip [Self::advance] and the write transaction it opens.
+    pub async fn pending_work(
+        &self,
+        db: &DatabaseConnection,
+        ns: Uuid,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if self.namespace != Some(ns) || self.objects.is_some() {
+            return Ok(true);
+        }
+        let namespace = ns.as_bytes().to_vec();
+        let Some(meta) = db
+            .query_one(
+                &Query::select()
+                    .columns(["head", "history_floor", "state_seq"].map(Alias::new))
+                    .from(Alias::new("sync_meta"))
+                    .and_where(Expr::col(Alias::new("namespace")).eq(namespace.clone()))
+                    .to_owned(),
+            )
+            .await?
+        else {
+            return Ok(true);
+        };
+        let head: i64 = meta.try_get_by_index(0)?;
+        let floor: i64 = meta.try_get_by_index(1)?;
+        if floor != head {
+            return Ok(true);
+        }
+        // Both reclaim phases pin at or below state_seq, so testing state_seq alone
+        // never hides a row they would remove.
+        let state: i64 = meta.try_get_by_index(2)?;
+        let pending = Condition::any()
+            .add(probe(
+                "sync_leases",
+                &namespace,
+                Condition::all()
+                    .add(Expr::col(Alias::new("status")).ne(2))
+                    .add(Expr::col(Alias::new("expires_at_ms")).lte(now_ms)),
+            ))
+            .add(probe(
+                "sync_leases",
+                &namespace,
+                Condition::all().add(Expr::col(Alias::new("status")).eq(2)),
+            ))
+            .add(probe(
+                "sync_journal",
+                &namespace,
+                Condition::all().add(Expr::col(Alias::new("sequence")).lte(floor)),
+            ))
+            .add(probe(
+                "sync_observed",
+                &namespace,
+                Condition::all().add(Expr::col(Alias::new("removed_seq")).lte(state)),
+            ))
+            .add(probe(
+                "sync_candidates",
+                &namespace,
+                Condition::any()
+                    .add(Expr::col(Alias::new("live_until")).lte(state))
+                    .add(
+                        Condition::all()
+                            .add(Expr::col(Alias::new("live_from")).is_null())
+                            .add(Expr::col(Alias::new("retention_seq")).lte(state)),
+                    ),
+            ))
+            .add(Expr::exists(unrooted_manifests(&namespace)));
+        Ok(db
+            .query_one(
+                &Query::select()
+                    .expr(Expr::val(1))
+                    .from(Alias::new("sync_meta"))
+                    .and_where(Expr::col(Alias::new("namespace")).eq(namespace))
+                    .cond_where(pending)
+                    .limit(1)
+                    .to_owned(),
+            )
+            .await?
+            .is_some())
+    }
+}
+
+fn probe(table: &str, namespace: &[u8], condition: Condition) -> SimpleExpr {
+    Expr::exists(
+        Query::select()
+            .expr(Expr::val(1))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("namespace")).eq(namespace.to_vec()))
+            .cond_where(condition)
+            .limit(1)
+            .to_owned(),
+    )
+}
+
+/// The manifests the object phase can still claim: a reclaiming marker left by a
+/// crash, or one no journal event, unrevoked lease, or parent edge holds.
+fn unrooted_manifests(namespace: &[u8]) -> SelectStatement {
+    let digest = Expr::col((Alias::new("m"), Alias::new("digest")));
+    let mut unrooted = Condition::all();
+    for (table, column) in [
+        ("sync_journal", "event_manifest"),
+        ("sync_leases", "retained_root"),
+        ("sync_manifest_edges", "child_manifest"),
+    ] {
+        let mut reference = Query::select();
+        reference
+            .expr(Expr::val(1))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("namespace")).eq(namespace.to_vec()))
+            .and_where(Expr::col(Alias::new(column)).eq(digest.clone()));
+        if table == "sync_leases" {
+            reference.and_where(Expr::col(Alias::new("status")).ne(2));
+        }
+        unrooted = unrooted.add(Expr::not_exists(reference.to_owned()));
+    }
+    Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new("sync_manifests"), Alias::new("m"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.to_vec()))
+        .cond_where(
+            Condition::any()
+                .add(Expr::col(Alias::new("kind")).eq(8))
+                .add(unrooted),
+        )
+        .limit(1)
+        .to_owned()
 }

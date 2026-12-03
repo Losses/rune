@@ -562,7 +562,14 @@ impl LibraryPool {
                 .db_path
                 .to_str()
                 .context("Database path is not UTF-8")?;
-            initialize_databases(&fsio, path, Some(db_path), &self.node_id).await?
+            initialize_databases(
+                &fsio,
+                path,
+                Some(db_path),
+                &self.node_id,
+                descriptor.catalog == CatalogPlacement::ConfigReplica,
+            )
+            .await?
         };
         let library_sync = initialize_library_replica(
             &databases.main_db,
@@ -831,6 +838,7 @@ mod tests {
                 &self.root,
                 self.dir.path().to_str(),
                 &self.node_id,
+                self.descriptor.catalog == CatalogPlacement::ConfigReplica,
             )
             .await?;
             let library_sync = initialize_library_replica(
