@@ -200,6 +200,7 @@ RequestCapabilities snapshot({
     compactLibraryDatabaseRequest: capability,
     characterCommandRequest: capability,
     characterStatusRequest: capability,
+    syncAppleMusicLibraryRequest: capability,
   ).copyWith(
     playRequest: play,
     pauseRequest: pause,

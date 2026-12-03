@@ -967,7 +967,8 @@ fn wire_position(index: usize) -> Result<i32> {
 }
 
 /// The playlists a song can be added to, which is what the UI lists them for: Rune's own, by
-/// group, as a local library lists them. Apple's own are not listed, and never written to.
+/// group, as a local library lists them. Apple's own are not listed; they are written to only
+/// by a sync the user asks for (see `apple_music_sync`).
 pub(crate) async fn fetch_all_playlists_request(
     binding: &AppleMusicBinding,
     _: &FetchAllPlaylistsRequest,

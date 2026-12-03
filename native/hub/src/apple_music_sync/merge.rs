@@ -1,0 +1,660 @@
+//! The three-way merges a sync makes, of likes, of a playlist's songs and of its name and group,
+//! without Apple or the disk. Each compares what each side holds now with what both held at the
+//! last sync, the base: a side that changed since wins over one that did not, and where both
+//! changed, Rune does, as far as Apple's API lets a change of Rune be written. A song is named by
+//! its song key (see `SongKeys`), so a library copy and its catalog song are one song.
+
+use std::collections::HashMap;
+
+/// How a song stands on Apple Music.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppleRating {
+    Liked,
+    /// The user dislikes it, which no sync ever removes.
+    Disliked,
+    Unrated,
+}
+
+/// How a song stands in Rune's likes: the decision made last under any of its keys, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuneLike {
+    Liked,
+    /// Unliked in Rune, which Rune notes as a decision of the user's.
+    Unliked,
+    /// Rune never heard of the song.
+    Unknown,
+}
+
+/// What a sync does about the like of one song.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LikeAction {
+    Nothing,
+    LikeInRune,
+    UnlikeInRune,
+    /// `PUT` a rating of `1` on Apple.
+    LikeOnApple,
+    /// `DELETE` the like on Apple, which is only ever asked for a song Apple has liked.
+    UnlikeOnApple,
+}
+
+/// What to do about the like of a song, liked at the last sync as `base` says, or None when no
+/// sync of the likes was made yet, which joins both sides: Apple's likes come into Rune, Rune's
+/// go to Apple, and a song liked on Apple that Rune unliked is unliked on Apple, as Rune wins.
+/// Since the last sync, a side that changed is followed by the other; when both did they agree,
+/// as a like is either on or off. A dislike on Apple counts as not liked, and is never removed:
+/// only a song Apple has liked is unliked there.
+pub(crate) fn like_action(base: Option<bool>, rune: RuneLike, apple: AppleRating) -> LikeAction {
+    let liked_in_rune = rune == RuneLike::Liked;
+    let liked_on_apple = apple == AppleRating::Liked;
+    let Some(base) = base else {
+        return match (rune, apple) {
+            (RuneLike::Unliked, AppleRating::Liked) => LikeAction::UnlikeOnApple,
+            (RuneLike::Unknown, AppleRating::Liked) => LikeAction::LikeInRune,
+            (RuneLike::Liked, AppleRating::Disliked | AppleRating::Unrated) => {
+                LikeAction::LikeOnApple
+            }
+            _ => LikeAction::Nothing,
+        };
+    };
+    match (liked_in_rune == base, liked_on_apple == base) {
+        // Apple alone changed.
+        (true, false) if liked_on_apple => LikeAction::LikeInRune,
+        (true, false) => LikeAction::UnlikeInRune,
+        // Rune alone changed.
+        (false, true) if liked_in_rune => LikeAction::LikeOnApple,
+        (false, true) if liked_on_apple => LikeAction::UnlikeOnApple,
+        _ => LikeAction::Nothing,
+    }
+}
+
+/// Whether the song is liked by both sides once `action` was done, which is the base of the next
+/// sync; when doing it failed, the side it was to change still holds what it held, and the base
+/// is that, so the next sync does it again.
+pub(crate) fn liked_after(
+    action: LikeAction,
+    done: bool,
+    rune: RuneLike,
+    apple: AppleRating,
+) -> bool {
+    let liked_in_rune = rune == RuneLike::Liked;
+    let liked_on_apple = apple == AppleRating::Liked;
+    match (action, done) {
+        (LikeAction::Nothing, _) => liked_in_rune,
+        (LikeAction::LikeInRune | LikeAction::LikeOnApple, true) => true,
+        (LikeAction::UnlikeInRune | LikeAction::UnlikeOnApple, true) => false,
+        (LikeAction::LikeInRune | LikeAction::UnlikeInRune, false) => liked_in_rune,
+        (LikeAction::LikeOnApple | LikeAction::UnlikeOnApple, false) => liked_on_apple,
+    }
+}
+
+/// An entry of a playlist's songs once merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Merged {
+    /// The Rune entry at this index of the entries merged, kept as it is.
+    Kept(usize),
+    /// A song that came from Apple, at this index of Apple's songs.
+    Pulled(usize),
+}
+
+/// What merging a playlist's songs comes to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrackMerge {
+    /// The Rune playlist's entries from now on, in order.
+    pub(crate) rune: Vec<Merged>,
+    /// The Rune entries to append to the Apple playlist, by their index, in order.
+    pub(crate) push: Vec<usize>,
+    /// Songs that came from Apple.
+    pub(crate) pulled: usize,
+    /// Rune entries removed, or moved, as Apple removed or moved them.
+    pub(crate) removed: usize,
+    /// Songs Rune removed since the last sync that Apple keeps.
+    pub(crate) local_removals: usize,
+    /// Whether Rune moved songs since the last sync, which Apple keeps where they were.
+    pub(crate) local_reorder: bool,
+    /// Songs Rune added since the last sync to a playlist Apple does not let the user change.
+    pub(crate) read_only_adds: usize,
+}
+
+#[cfg(test)]
+impl TrackMerge {
+    /// Whether the Rune playlist's entries change.
+    pub(crate) fn changes_rune(&self) -> bool {
+        self.rune
+            .iter()
+            .enumerate()
+            .any(|(at, merged)| *merged != Merged::Kept(at))
+    }
+}
+
+/// Counts of each key.
+fn counts<'a>(keys: impl IntoIterator<Item = &'a String>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for key in keys {
+        *counts.entry(key.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+/// The positions of `keys` past the first `before[key]` occurrences of each key: the occurrences
+/// `keys` has more of than `before`, which count as added. The later occurrences of a key count
+/// as the added ones.
+fn added_positions(keys: &[String], before: &HashMap<&str, usize>) -> Vec<usize> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    keys.iter()
+        .enumerate()
+        .filter(|(_, key)| {
+            let seen = seen.entry(key.as_str()).or_default();
+            *seen += 1;
+            *seen > before.get(key.as_str()).copied().unwrap_or_default()
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// How many occurrences `before` has of each key that `after` lacks.
+fn removed_counts<'a>(
+    before: &HashMap<&'a str, usize>,
+    after: &HashMap<&str, usize>,
+) -> HashMap<&'a str, usize> {
+    before
+        .iter()
+        .filter_map(|(key, count)| {
+            let gone = count.saturating_sub(after.get(key).copied().unwrap_or_default());
+            (gone > 0).then_some((*key, gone))
+        })
+        .collect()
+}
+
+/// The keys of `keys` that `other` holds too, as many of each as both hold, in order: the songs
+/// two lists share, whose order tells whether they were moved.
+fn shared_order<'a>(keys: &'a [String], other: &HashMap<&str, usize>) -> Vec<&'a str> {
+    let mut left = other.clone();
+    keys.iter()
+        .filter_map(|key| {
+            let count = left.get_mut(key.as_str())?;
+            (*count > 0).then(|| {
+                *count -= 1;
+                key.as_str()
+            })
+        })
+        .collect()
+}
+
+/// Merges the songs of a playlist bound on both sides, given by song key: `apple` as Apple has
+/// them, `rune` as the Rune playlist has them, and, unless they are bound for the first time,
+/// `base`, what each side held at the last sync, Apple's then Rune's. Apple's API can only append
+/// songs to a playlist the user can change (`can_edit`), so a song Rune removed or moved stays
+/// where it is on Apple and in Rune's merged songs, which is drift the summary counts.
+///
+/// Bound for the first time, the sides are joined: what Apple holds that Rune lacks is appended
+/// in Rune, and what Rune holds that Apple lacks is appended on Apple. Otherwise, while Rune has
+/// held what Apple holds since the last sync, Rune takes Apple's songs as they are, in Apple's
+/// order. Else Rune keeps its songs in its order, and takes what Apple removed and added since the
+/// last sync, but not a song Rune removed itself; what Rune added since that Apple lacks is
+/// appended on Apple.
+pub(crate) fn merge_tracks(
+    base: Option<(&[String], &[String])>,
+    apple: &[String],
+    rune: &[String],
+    can_edit: bool,
+) -> TrackMerge {
+    let apple_counts = counts(apple);
+    let rune_counts = counts(rune);
+    let kept = |rune: &[String]| (0..rune.len()).map(Merged::Kept).collect::<Vec<_>>();
+    let Some((base_apple, base_rune)) = base else {
+        // Joined: each side gets what it lacks.
+        let mut merged = kept(rune);
+        let pulled = added_positions(apple, &rune_counts);
+        merged.extend(pulled.iter().map(|at| Merged::Pulled(*at)));
+        let missing = added_positions(rune, &apple_counts);
+        let (push, read_only_adds) = if can_edit {
+            (missing, 0)
+        } else {
+            (Vec::new(), missing.len())
+        };
+        return TrackMerge {
+            rune: merged,
+            push,
+            pulled: pulled.len(),
+            read_only_adds,
+            ..TrackMerge::default()
+        };
+    };
+    if apple == base_apple && rune == base_rune {
+        return TrackMerge {
+            rune: kept(rune),
+            ..TrackMerge::default()
+        };
+    }
+    if rune == base_rune && rune == base_apple {
+        // Rune held just what Apple held, so it takes Apple's songs in Apple's order, keeping
+        // the entries of the songs it has.
+        let mut unused: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, key) in rune.iter().enumerate().rev() {
+            unused.entry(key.as_str()).or_default().push(at);
+        }
+        let mut pulled = 0;
+        let merged: Vec<Merged> = apple
+            .iter()
+            .enumerate()
+            .map(
+                |(at, key)| match unused.get_mut(key.as_str()).and_then(Vec::pop) {
+                    Some(entry) => Merged::Kept(entry),
+                    None => {
+                        pulled += 1;
+                        Merged::Pulled(at)
+                    }
+                },
+            )
+            .collect();
+        let removed = unused.values().map(Vec::len).sum();
+        return TrackMerge {
+            rune: merged,
+            pulled,
+            removed,
+            ..TrackMerge::default()
+        };
+    }
+
+    let base_apple_counts = counts(base_apple);
+    let base_rune_counts = counts(base_rune);
+    // What Apple removed since the last sync, which Rune removes too, its first entries of the
+    // song first.
+    let mut apple_removed = removed_counts(&base_apple_counts, &apple_counts);
+    let mut removed = 0;
+    let mut merged: Vec<Merged> = Vec::with_capacity(rune.len());
+    for (at, key) in rune.iter().enumerate() {
+        match apple_removed.get_mut(key.as_str()) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                removed += 1;
+            }
+            _ => merged.push(Merged::Kept(at)),
+        }
+    }
+    // What Apple added since the last sync, unless Rune holds as many of the song as Apple does
+    // already, or removed it since the last sync.
+    let rune_removed = removed_counts(&base_rune_counts, &rune_counts);
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for merged in &merged {
+        if let Merged::Kept(at) = merged {
+            *held.entry(rune[*at].as_str()).or_default() += 1;
+        }
+    }
+    let mut pulled = 0;
+    for at in added_positions(apple, &base_apple_counts) {
+        let key = apple[at].as_str();
+        let holds = held.entry(key).or_default();
+        if rune_removed.contains_key(key) || *holds >= apple_counts[key] {
+            continue;
+        }
+        *holds += 1;
+        merged.push(Merged::Pulled(at));
+        pulled += 1;
+    }
+    // What Rune added since the last sync, unless Apple holds as many of the song already.
+    let added = added_positions(rune, &base_rune_counts);
+    let mut on_apple = apple_counts.clone();
+    let mut missing = Vec::new();
+    let mut in_rune: HashMap<&str, usize> = HashMap::new();
+    for (at, key) in rune.iter().enumerate() {
+        *in_rune.entry(key.as_str()).or_default() += 1;
+        if !added.contains(&at) {
+            continue;
+        }
+        let apple_has = on_apple.entry(key.as_str()).or_default();
+        if *apple_has >= in_rune[key.as_str()] {
+            continue;
+        }
+        *apple_has += 1;
+        missing.push(at);
+    }
+    let (push, read_only_adds) = if can_edit {
+        (missing, 0)
+    } else {
+        (Vec::new(), missing.len())
+    };
+    // Songs Rune removed since the last sync that Apple still holds.
+    let local_removals = rune_removed
+        .iter()
+        .map(|(key, gone)| (*gone).min(apple_counts.get(key).copied().unwrap_or_default()))
+        .sum();
+    // The songs Rune and its base share, in Rune's order and in the base's.
+    let local_reorder =
+        shared_order(rune, &base_rune_counts) != shared_order(base_rune, &rune_counts);
+    TrackMerge {
+        rune: merged,
+        push,
+        pulled,
+        removed,
+        local_removals,
+        local_reorder,
+        read_only_adds,
+    }
+}
+
+/// What a sync does about a playlist's name, or its group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldMerge {
+    /// Both sides keep what they hold.
+    Keep,
+    /// Rune takes Apple's.
+    TakeApple,
+    /// Rune changed it, and Apple's API cannot write that: Rune keeps its own, and the sides
+    /// differ from now on.
+    Drift,
+}
+
+/// What to do about a field of a bound playlist that Apple's API cannot change, such as its name:
+/// `apple` and `rune` now, and `base`, what each side held at the last sync, Apple's then Rune's,
+/// unless the playlist is bound for the first time. Rune takes Apple's change when Rune made none
+/// since; a change of Rune's stays in Rune. Bound for the first time, a field that differs is
+/// Rune's own, unless `rune` is `adopt`, what Rune gave it without knowing Apple's, which takes
+/// Apple's.
+pub(crate) fn merge_field(
+    base: Option<(&str, &str)>,
+    apple: &str,
+    rune: &str,
+    adopt: Option<&str>,
+) -> FieldMerge {
+    match base {
+        _ if apple == rune => FieldMerge::Keep,
+        None if adopt == Some(rune) => FieldMerge::TakeApple,
+        None => FieldMerge::Drift,
+        Some((base_apple, base_rune)) => match (apple != base_apple, rune != base_rune) {
+            (true, false) => FieldMerge::TakeApple,
+            (_, true) => FieldMerge::Drift,
+            (false, false) => FieldMerge::Keep,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(list: &str) -> Vec<String> {
+        list.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The keys of the merged songs, `+key` for one pulled from Apple.
+    fn merged(merge: &TrackMerge, apple: &[String], rune: &[String]) -> String {
+        merge
+            .rune
+            .iter()
+            .map(|merged| match merged {
+                Merged::Kept(at) => rune[*at].clone(),
+                Merged::Pulled(at) => format!("+{}", apple[*at]),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn pushed(merge: &TrackMerge, rune: &[String]) -> String {
+        merge
+            .push
+            .iter()
+            .map(|at| rune[*at].as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    struct Case {
+        merge: TrackMerge,
+        merged: String,
+        pushed: String,
+    }
+
+    fn merge(base: Option<(&str, &str)>, apple: &str, rune: &str, can_edit: bool) -> Case {
+        let (apple, rune) = (keys(apple), keys(rune));
+        let base = base.map(|(apple, rune)| (keys(apple), keys(rune)));
+        let merge = merge_tracks(
+            base.as_ref()
+                .map(|(apple, rune)| (apple.as_slice(), rune.as_slice())),
+            &apple,
+            &rune,
+            can_edit,
+        );
+        Case {
+            merged: merged(&merge, &apple, &rune),
+            pushed: pushed(&merge, &rune),
+            merge,
+        }
+    }
+
+    use AppleRating as A;
+    use LikeAction as L;
+    use RuneLike as R;
+
+    #[test]
+    fn with_a_base_a_side_that_changed_is_followed() {
+        // Apple alone changed.
+        assert_eq!(
+            like_action(Some(false), R::Unknown, A::Liked),
+            L::LikeInRune
+        );
+        assert_eq!(
+            like_action(Some(false), R::Unliked, A::Liked),
+            L::LikeInRune
+        );
+        assert_eq!(
+            like_action(Some(true), R::Liked, A::Unrated),
+            L::UnlikeInRune
+        );
+        assert_eq!(
+            like_action(Some(true), R::Liked, A::Disliked),
+            L::UnlikeInRune
+        );
+        // Rune alone changed.
+        assert_eq!(
+            like_action(Some(false), R::Liked, A::Unrated),
+            L::LikeOnApple
+        );
+        assert_eq!(
+            like_action(Some(false), R::Liked, A::Disliked),
+            L::LikeOnApple
+        );
+        assert_eq!(
+            like_action(Some(true), R::Unliked, A::Liked),
+            L::UnlikeOnApple
+        );
+        assert_eq!(
+            like_action(Some(true), R::Unknown, A::Liked),
+            L::UnlikeOnApple
+        );
+        // Both changed alike, or neither did.
+        assert_eq!(like_action(Some(true), R::Unliked, A::Unrated), L::Nothing);
+        assert_eq!(like_action(Some(false), R::Liked, A::Liked), L::Nothing);
+        assert_eq!(like_action(Some(true), R::Liked, A::Liked), L::Nothing);
+        assert_eq!(like_action(Some(false), R::Unliked, A::Unrated), L::Nothing);
+    }
+
+    #[test]
+    fn a_dislike_on_apple_is_never_removed() {
+        for base in [None, Some(true), Some(false)] {
+            for rune in [R::Liked, R::Unliked, R::Unknown] {
+                for apple in [A::Disliked, A::Unrated] {
+                    assert_ne!(
+                        like_action(base, rune, apple),
+                        L::UnlikeOnApple,
+                        "{base:?} {rune:?} {apple:?}"
+                    );
+                }
+            }
+        }
+        // Rune that never liked the song leaves a dislike alone.
+        assert_eq!(like_action(None, R::Unliked, A::Disliked), L::Nothing);
+        assert_eq!(like_action(None, R::Unknown, A::Disliked), L::Nothing);
+    }
+
+    #[test]
+    fn without_a_base_the_likes_are_joined_and_rune_wins_a_conflict() {
+        assert_eq!(like_action(None, R::Unknown, A::Liked), L::LikeInRune);
+        assert_eq!(like_action(None, R::Liked, A::Unrated), L::LikeOnApple);
+        assert_eq!(like_action(None, R::Unliked, A::Liked), L::UnlikeOnApple);
+        assert_eq!(like_action(None, R::Liked, A::Liked), L::Nothing);
+        assert_eq!(like_action(None, R::Unliked, A::Unrated), L::Nothing);
+        assert_eq!(like_action(None, R::Unknown, A::Unrated), L::Nothing);
+    }
+
+    #[test]
+    fn a_failed_like_is_based_so_the_next_sync_does_it_again() {
+        for (base, rune, apple) in [
+            (None, R::Unknown, A::Liked),
+            (None, R::Liked, A::Unrated),
+            (None, R::Unliked, A::Liked),
+            (Some(false), R::Liked, A::Unrated),
+            (Some(true), R::Unliked, A::Liked),
+            (Some(false), R::Unknown, A::Liked),
+            (Some(true), R::Liked, A::Unrated),
+        ] {
+            let action = like_action(base, rune, apple);
+            assert_ne!(action, L::Nothing);
+            let next = Some(liked_after(action, false, rune, apple));
+            assert_eq!(
+                like_action(next, rune, apple),
+                action,
+                "{base:?} {rune:?} {apple:?}"
+            );
+            // Done, the sides agree and the next sync does nothing.
+            let done = liked_after(action, true, rune, apple);
+            let (rune, apple) = if done {
+                (R::Liked, A::Liked)
+            } else {
+                (R::Unliked, A::Unrated)
+            };
+            assert_eq!(like_action(Some(done), rune, apple), L::Nothing);
+        }
+    }
+
+    #[test]
+    fn bound_for_the_first_time_the_songs_are_joined() {
+        let case = merge(None, "a b c", "b d", true);
+        assert_eq!(case.merged, "b d +a +c");
+        assert_eq!(case.pushed, "d");
+        assert_eq!(case.merge.pulled, 2);
+        assert_eq!(case.merge.local_removals, 0);
+        // A song twice on one side and once on the other counts once more.
+        let case = merge(None, "a a", "a b b", true);
+        assert_eq!(case.merged, "a b b +a");
+        assert_eq!(case.pushed, "b b");
+        // Apple does not let the user change it: Rune's songs stay in Rune.
+        let case = merge(None, "a", "a x", false);
+        assert_eq!(case.merged, "a x");
+        assert_eq!(case.pushed, "");
+        assert_eq!(case.merge.read_only_adds, 1);
+    }
+
+    #[test]
+    fn nothing_changed_since_the_base_changes_nothing() {
+        let case = merge(Some(("a b", "a b")), "a b", "a b", true);
+        assert!(!case.merge.changes_rune());
+        assert_eq!(case.pushed, "");
+        // Drift kept from before is no change either.
+        let case = merge(Some(("a b c", "c a")), "a b c", "c a", true);
+        assert!(!case.merge.changes_rune());
+        assert_eq!(case.merge.local_removals, 0);
+        assert!(!case.merge.local_reorder);
+    }
+
+    #[test]
+    fn rune_without_drift_takes_apple_as_it_is() {
+        let case = merge(Some(("a b c", "a b c")), "c a d", "a b c", true);
+        assert_eq!(case.merged, "c a +d");
+        assert_eq!((case.merge.pulled, case.merge.removed), (1, 1));
+        assert!(case.merge.changes_rune());
+        assert_eq!(case.pushed, "");
+        // Kept entries are those Rune had, the first of a song first.
+        let rune = keys("a b a");
+        let merge = merge_tracks(Some((&rune, &rune)), &keys("a a b"), &rune, true);
+        assert_eq!(
+            merge.rune,
+            [Merged::Kept(0), Merged::Kept(2), Merged::Kept(1)]
+        );
+    }
+
+    #[test]
+    fn rune_with_drift_takes_only_what_apple_changed() {
+        // Rune removed b and moved c before: Apple adds d and removes a.
+        let case = merge(Some(("a b c", "c a")), "b c d", "c a", true);
+        assert_eq!(case.merged, "c +d");
+        assert_eq!((case.merge.pulled, case.merge.removed), (1, 1));
+        // The drift from before is not counted again.
+        assert_eq!(case.merge.local_removals, 0);
+        assert!(!case.merge.local_reorder);
+        assert_eq!(case.pushed, "");
+    }
+
+    #[test]
+    fn what_rune_added_is_appended_on_apple_and_what_it_removed_stays_there() {
+        let case = merge(Some(("a b c", "a b c")), "a b c", "c a x b2", true);
+        assert_eq!(case.merged, "c a x b2");
+        assert_eq!(case.pushed, "x b2");
+        assert_eq!(case.merge.local_removals, 1);
+        assert!(case.merge.local_reorder);
+        assert!(!case.merge.changes_rune());
+        // A song Apple holds already is not appended again.
+        let case = merge(Some(("a", "a")), "a x", "a x", true);
+        assert_eq!(case.pushed, "");
+        assert_eq!(case.merged, "a x");
+        // Without the right to change the playlist, it stays in Rune.
+        let case = merge(Some(("a", "a")), "a", "a x", false);
+        assert_eq!(case.pushed, "");
+        assert_eq!(case.merge.read_only_adds, 1);
+    }
+
+    #[test]
+    fn when_both_changed_rune_keeps_its_order_and_takes_apples_changes() {
+        // Apple added d and removed b; Rune removed c, added x and moved a last.
+        let case = merge(Some(("a b c", "a b c")), "a c d", "b x a", true);
+        assert_eq!(case.merged, "x a +d");
+        assert_eq!(case.pushed, "x");
+        assert_eq!((case.merge.pulled, case.merge.removed), (1, 1));
+        assert_eq!(case.merge.local_removals, 1);
+        assert!(case.merge.local_reorder);
+        // A song Apple added that Rune removed meanwhile stays removed.
+        let case = merge(Some(("a b", "a b")), "a b b", "a", true);
+        assert_eq!(case.merged, "a");
+        assert_eq!(case.merge.local_removals, 1);
+        // Both added the same song: once on each side.
+        let case = merge(Some(("a", "a")), "a n", "a n", true);
+        assert!(!case.merge.changes_rune());
+        assert_eq!(case.pushed, "");
+    }
+
+    #[test]
+    fn a_field_follows_the_side_that_changed_and_keeps_runes_change() {
+        assert_eq!(
+            merge_field(Some(("A", "A")), "B", "A", None),
+            FieldMerge::TakeApple
+        );
+        assert_eq!(
+            merge_field(Some(("A", "A")), "A", "R", None),
+            FieldMerge::Drift
+        );
+        assert_eq!(
+            merge_field(Some(("A", "A")), "B", "R", None),
+            FieldMerge::Drift
+        );
+        assert_eq!(
+            merge_field(Some(("A", "A")), "B", "B", None),
+            FieldMerge::Keep
+        );
+        // Drift from before is kept, and not counted again, until Apple changes it once more.
+        assert_eq!(
+            merge_field(Some(("A", "R")), "A", "R", None),
+            FieldMerge::Keep
+        );
+        assert_eq!(
+            merge_field(Some(("A", "R")), "B", "R", None),
+            FieldMerge::TakeApple
+        );
+        // Bound for the first time.
+        assert_eq!(merge_field(None, "A", "A", None), FieldMerge::Keep);
+        assert_eq!(merge_field(None, "A", "R", None), FieldMerge::Drift);
+        assert_eq!(
+            merge_field(None, "Work", "Apple Music", Some("Apple Music")),
+            FieldMerge::TakeApple
+        );
+    }
+}

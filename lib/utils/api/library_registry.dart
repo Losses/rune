@@ -185,3 +185,26 @@ Future<ShareSyncFailure?> syncShareLibrary(String libraryId) async {
   );
   return response.message.shareFailure;
 }
+
+/// Syncs the Apple Music library of the record [recordId] with the user's
+/// Apple Music account now. The response says why the sync failed, if it did,
+/// and what it changed, also when it failed partway.
+Future<SyncAppleMusicLibraryResponse> syncAppleMusicLibrary(
+  String recordId,
+) async {
+  final response = await awaitResponse(
+    'SyncAppleMusicLibraryRequest',
+    SyncAppleMusicLibraryResponse.rustSignalStream,
+    // The reply only comes when the sync has ended, and the first sync of a
+    // large library writes every like and playlist one request at a time, so
+    // it takes many minutes. A shorter wait would report a sync that is still
+    // running as failed. A sync the hub refuses answers at once.
+    timeout: const Duration(minutes: 30),
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => SyncAppleMusicLibraryRequest(
+      libraryId: recordId,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message;
+}

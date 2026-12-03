@@ -934,6 +934,22 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_sync_apple_music_library_request(
+        &self,
+        node: &NodeSlot,
+        request: &SyncAppleMusicLibraryRequest,
+    ) -> impl Future<Output = Result<Option<SyncAppleMusicLibraryResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            let (failure, summary) = sync_apple_music_library_on_node(request, &node).await;
+            Ok(Some(SyncAppleMusicLibraryResponse {
+                failure,
+                summary,
+                call_id: request.call_id,
+            }))
+        }
+    }
+
     fn handle_register_open_dal_library_request(
         &self,
         node: &NodeSlot,
@@ -2074,6 +2090,40 @@ pub(crate) async fn sign_out_service_library_on_node(
     node.item_capabilities_changed();
     publish_records_changed(node).await;
     Ok(())
+}
+
+/// Syncs the Apple Music library of the request's record with the user's Apple Music account
+/// (see `apple_music_sync`), answering why it failed, if it did, and what it changed. A record
+/// that is not a registered library fails as `NotFound`, and one of another kind as
+/// `NotAppleMusic`. A library this device holds no binding for has not been signed in since the
+/// app started, so it needs a sign-in first.
+pub(crate) async fn sync_apple_music_library_on_node(
+    request: &SyncAppleMusicLibraryRequest,
+    node: &Arc<NodeContext>,
+) -> (Option<AppleMusicSyncFailure>, AppleMusicSyncSummary) {
+    let failed = |failure| (Some(failure), AppleMusicSyncSummary::default());
+    let Ok(record_id) = Uuid::parse_str(&request.library_id).map(LibraryRecordId) else {
+        return failed(AppleMusicSyncFailure::NotFound);
+    };
+    let registry = match LibraryRegistry::load(Path::new(&*node.config_path)) {
+        Ok(registry) => registry,
+        Err(error) => {
+            log::warn!(
+                "Could not read the library registry to sync an Apple Music library: {error:#}"
+            );
+            return failed(AppleMusicSyncFailure::LocalRecordsUnavailable);
+        }
+    };
+    let Ok(record) = registry.record(record_id) else {
+        return failed(AppleMusicSyncFailure::NotFound);
+    };
+    if record.protocol.service() != Some(ServiceKind::AppleMusic) {
+        return failed(AppleMusicSyncFailure::NotAppleMusic);
+    }
+    let Some(binding) = node.services.apple_music_binding(record_id) else {
+        return failed(AppleMusicSyncFailure::SignInRequired);
+    };
+    crate::apple_music_sync::sync(&binding).await
 }
 
 /// Tells the UI the list of records changed. The change itself is done, so a failure only

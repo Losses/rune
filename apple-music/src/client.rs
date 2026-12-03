@@ -684,4 +684,45 @@ mod tests {
             "/v1/catalog/us/playlists/{id}/sub/{id}"
         );
     }
+
+    #[test]
+    fn sanitize_path_redacts_the_ids_of_the_write_and_folder_endpoints() {
+        for (target, logged) in [
+            (
+                "/v1/me/ratings/songs/1440818839",
+                "/v1/me/ratings/songs/{id}",
+            ),
+            (
+                "/v1/me/ratings/songs/secretCatalogId",
+                "/v1/me/ratings/songs/{id}",
+            ),
+            (
+                "/v1/me/ratings/library-songs/i.secretSong",
+                "/v1/me/ratings/library-songs/{id}",
+            ),
+            (
+                "/v1/me/library/playlist-folders?filter[identity]=playlistsroot",
+                "/v1/me/library/playlist-folders",
+            ),
+            (
+                "/v1/me/library/playlist-folders/p.secretFolder/children?offset=100",
+                "/v1/me/library/playlist-folders/{id}/children",
+            ),
+            (
+                "/v1/me/library/playlist-folders/secretFolder/children",
+                "/v1/me/library/playlist-folders/{id}/children",
+            ),
+            (
+                "/v1/me/library/playlist-folders",
+                "/v1/me/library/playlist-folders",
+            ),
+            ("/v1/me/library/playlists", "/v1/me/library/playlists"),
+            (
+                "/v1/me/library/playlists/p.secretList/tracks",
+                "/v1/me/library/playlists/{id}/tracks",
+            ),
+        ] {
+            assert_eq!(sanitize_path(target), logged, "{target}");
+        }
+    }
 }

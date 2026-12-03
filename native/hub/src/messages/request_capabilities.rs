@@ -200,6 +200,7 @@ pub struct RequestCapabilities {
     pub compact_library_database_request: RequestCapability,
     pub character_command_request: RequestCapability,
     pub character_status_request: RequestCapability,
+    pub sync_apple_music_library_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -208,9 +209,9 @@ impl RequestCapabilities {
     /// that pauses and reports what it stopped, the three service library requests and the one
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
     /// request, the two relayed control requests, the request that reads the online lyrics
-    /// setting, the collection export request, the local database maintenance request, and the two
-    /// desktop assistant requests.
-    const APPENDED_SINCE_2_0: usize = 17;
+    /// setting, the collection export request, the local database maintenance request, the two
+    /// desktop assistant requests, and the request that syncs an Apple Music library.
+    const APPENDED_SINCE_2_0: usize = 18;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -326,6 +327,7 @@ mod tests {
             current.compact_library_database_request,
             current.character_command_request,
             current.character_status_request,
+            current.sync_apple_music_library_request,
         ])?;
         let old = &full[..full.len() - appended.len()];
 
@@ -349,6 +351,7 @@ mod tests {
                 compact_library_database_request: TOO_OLD,
                 character_command_request: TOO_OLD,
                 character_status_request: TOO_OLD,
+                sync_apple_music_library_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -381,6 +384,7 @@ mod tests {
             current.compact_library_database_request,
             current.character_command_request,
             current.character_status_request,
+            current.sync_apple_music_library_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -401,6 +405,7 @@ mod tests {
                 compact_library_database_request: TOO_OLD,
                 character_command_request: TOO_OLD,
                 character_status_request: TOO_OLD,
+                sync_apple_music_library_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -482,6 +487,10 @@ mod tests {
             },
             RequestCapabilities {
                 character_status_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                sync_apple_music_library_request: refused,
                 ..current.clone()
             },
         ];
