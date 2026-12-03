@@ -16,6 +16,7 @@ use tokio::task::yield_now;
 use tokio::time::{error::Elapsed, timeout};
 use tokio_util::sync::CancellationToken;
 
+use super::handle::SourceHandle;
 use super::{Source, SourceStream};
 use crate::storage::StorageProvider;
 use crate::storage::bounded::BoundedStorageProvider;
@@ -517,7 +518,10 @@ async fn cancellation_finishes_a_writer_waiting_for_space() {
     let (stream, tx, _seeks) = controlled_stream(Some(32));
     let mut download = StreamDownload::from_stream(
         stream,
-        BoundedStorageProvider::new(MemoryStorageProvider, NonZeroUsize::new(8).expect("nonzero")),
+        BoundedStorageProvider::new(
+            MemoryStorageProvider,
+            NonZeroUsize::new(8).expect("nonzero"),
+        ),
         Settings::default().prefetch_bytes(0),
     )
     .await
@@ -618,7 +622,10 @@ async fn a_read_resumes_a_writer_waiting_for_space() {
     let (stream, tx, _seeks) = controlled_stream(Some(40));
     let mut download = StreamDownload::from_stream(
         stream,
-        BoundedStorageProvider::new(MemoryStorageProvider, NonZeroUsize::new(8).expect("nonzero")),
+        BoundedStorageProvider::new(
+            MemoryStorageProvider,
+            NonZeroUsize::new(8).expect("nonzero"),
+        ),
         Settings::default().prefetch_bytes(0),
     )
     .await
@@ -675,4 +682,154 @@ async fn a_read_resumes_a_writer_waiting_for_space() {
         .await
         .expect("peer step timed out: download completion");
     drop(download);
+}
+
+/// Bytes 1..=len, so that a read of a hole's zeros never matches them.
+fn numbered(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 255 + 1) as u8).collect()
+}
+
+/// Waits until the downloader holds `0..end` in one run.
+async fn wait_for_prefix(handle: &SourceHandle, end: u64) {
+    timeout(Duration::from_secs(1), async {
+        while handle
+            .get_downloaded_at_position(0)
+            .is_none_or(|range| range.end < end)
+        {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("peer step timed out: prefix download");
+}
+
+/// A seek leaves a hole in a stream of known length; at the stream's end the downloader goes
+/// back for it, and only once it is filled is the download complete.
+#[tokio::test]
+async fn completion_waits_for_the_hole_a_seek_left() {
+    let content = numbered(200);
+    let (stream, tx, seeks) = controlled_stream(Some(200));
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+
+    tx.send(Some(Bytes::copy_from_slice(&content[0..50])))
+        .expect("send prefix chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    download.handle.seek_tx.try_send(150).expect("queue jump");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(Some(Bytes::copy_from_slice(&content[150..200])))
+        .expect("send tail chunk");
+    tx.send(None).expect("end the tail");
+    timeout(Duration::from_secs(1), async {
+        while !seeks
+            .lock()
+            .expect("test operation")
+            .contains(&(50, Some(150)))
+        {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("the downloader must go back for the hole");
+    assert!(
+        !completion.is_complete() && !completion.is_finished(),
+        "the download is not complete while the hole is missing"
+    );
+
+    tx.send(Some(Bytes::copy_from_slice(&content[50..150])))
+        .expect("send hole bytes");
+    tx.send(None).expect("end the hole's range");
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(complete, "every byte was downloaded");
+    drop(download);
+    assert!(
+        completion.is_complete(),
+        "the completion outlives the stream it tells of"
+    );
+}
+
+/// A stream of unknown length that ends with a hole a seek left is not complete: nothing
+/// downloads the hole again.
+#[tokio::test]
+async fn completion_of_unknown_length_with_a_hole_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _seeks) = controlled_stream(None);
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+
+    tx.send(Some(Bytes::copy_from_slice(&content[0..50])))
+        .expect("send prefix chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    download.handle.seek_tx.try_send(150).expect("queue jump");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(Some(Bytes::copy_from_slice(&content[150..200])))
+        .expect("send tail chunk");
+    tx.send(None).expect("end the stream");
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(!complete, "the hole at 50..150 was never downloaded");
+}
+
+/// A stream of unknown length downloaded from its start to its end is complete.
+#[tokio::test]
+async fn completion_of_unknown_length_in_one_run_is_complete() {
+    let content = numbered(120);
+    let (stream, tx, _seeks) = controlled_stream(None);
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+    tx.send(Some(Bytes::copy_from_slice(&content[0..60])))
+        .expect("send first chunk");
+    tx.send(Some(Bytes::copy_from_slice(&content[60..120])))
+        .expect("send second chunk");
+    tx.send(None).expect("end the stream");
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(complete, "the stream ended after all of its bytes");
+}
+
+/// A download cancelled half way, as when the player moves on to another track, is not
+/// complete, and a stream dropped before its end cancels it the same way.
+#[tokio::test]
+async fn completion_of_a_cancelled_download_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _seeks) = controlled_stream(Some(200));
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+    tx.send(Some(Bytes::copy_from_slice(&content[0..50])))
+        .expect("send prefix chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    drop(download);
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(!complete, "a dropped stream stops downloading");
+    assert!(completion.is_finished(), "the download ended");
 }

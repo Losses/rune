@@ -32,6 +32,14 @@ impl SourceHandle {
         self.downloaded.contiguous_end(position)
     }
 
+    /// Whether the downloaded bytes are one run from the start to the end of the content: its
+    /// known length, else the end of the last byte downloaded. A stream of unknown length can end
+    /// with a hole a seek left, which nothing downloads again.
+    pub(crate) fn has_all_content(&self) -> bool {
+        let end = self.content_length.unwrap_or_else(|| self.downloaded.end());
+        self.downloaded.next_gap(0..end).is_none()
+    }
+
     pub(crate) fn is_stream_complete(&self) -> bool {
         self.download_status.is_failed() || self.position_reached.is_stream_done()
     }
@@ -223,6 +231,16 @@ impl Downloaded {
         self.0.read().get(&position).cloned()
     }
 
+    /// One past the last downloaded byte, or 0 when nothing is downloaded.
+    pub(super) fn end(&self) -> u64 {
+        self.0
+            .read()
+            .iter()
+            .map(|range| range.end)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(super) fn next_gap(&self, range: Range<u64>) -> Option<Range<u64>> {
         self.0.read().gaps(&range).next()
     }
@@ -350,7 +368,9 @@ mod tests {
         let failure = io::Error::new(io::ErrorKind::UnexpectedEof, TypedCause);
         status.set_failed_with(failure);
 
-        let reported = status.failure_error().expect("the failure is kept for reads");
+        let reported = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_eq!(reported.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(reported.to_string(), "the typed cause");
         // The original error survives inside the shared handle: an io error does not report a
@@ -363,12 +383,16 @@ mod tests {
 
         // The first failure is what happened; a later teardown error must not overwrite it.
         status.set_failed_with(io::Error::new(io::ErrorKind::BrokenPipe, "teardown noise"));
-        let reported = status.failure_error().expect("the failure is kept for reads");
+        let reported = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_eq!(reported.to_string(), "the typed cause");
 
         // Every read position gets its own handle over the shared failure, and the original
         // error itself is still inside it for whoever inspects deeper.
-        let second = status.failure_error().expect("the failure is kept for reads");
+        let second = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_eq!(second.kind(), io::ErrorKind::UnexpectedEof);
         assert!(
             second
@@ -384,7 +408,9 @@ mod tests {
     fn an_interrupted_failure_does_not_report_as_interrupted() {
         let status = DownloadStatus::default();
         status.set_failed_with(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        let reported = status.failure_error().expect("the failure is kept for reads");
+        let reported = status
+            .failure_error()
+            .expect("the failure is kept for reads");
         assert_ne!(reported.kind(), io::ErrorKind::Interrupted);
     }
 

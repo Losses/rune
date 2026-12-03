@@ -19,6 +19,7 @@ pub mod pcm_tap;
 pub mod player;
 pub mod sfx_player;
 pub mod strategies;
+pub mod stream_audio;
 pub mod stream_utils;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]

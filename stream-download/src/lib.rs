@@ -43,6 +43,39 @@ impl StreamHandle {
     }
 }
 
+/// Whether a stream's download ended with every byte of the content, for a reader other than
+/// the stream's own that wants the whole content once it is there (see
+/// [`StreamDownload::completion`]). It does not keep the download going.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    handle: SourceHandle,
+    finished: CancellationToken,
+}
+
+impl Completion {
+    /// Whether the download ended and has every byte: it did not fail and was not cancelled,
+    /// and, when the content length is known, no range of it is missing. A stream of unknown
+    /// length is whole when it ended without an error.
+    pub fn is_complete(&self) -> bool {
+        self.handle.is_stream_complete()
+            && !self.handle.is_failed()
+            && self.handle.has_all_content()
+    }
+
+    /// Whether the download task ended or was told to stop, however it ends: once it is, what
+    /// [`Self::is_complete`] says no longer changes.
+    pub fn is_finished(&self) -> bool {
+        self.finished.is_cancelled()
+    }
+
+    /// Wait until the download task ends, however it ends, and tell whether it left the whole
+    /// content (see [`Self::is_complete`]).
+    pub async fn wait(&self) -> bool {
+        self.finished.cancelled().await;
+        self.is_complete()
+    }
+}
+
 /// Represents content streamed from a remote source.
 /// This struct implements [read](https://doc.rust-lang.org/stable/std/io/trait.Read.html)
 /// and [seek](https://doc.rust-lang.org/stable/std/io/trait.Seek.html)
@@ -373,6 +406,15 @@ impl<P: StorageProvider> StreamDownload<P> {
     /// the stream remotely.
     pub fn handle(&self) -> StreamHandle {
         StreamHandle {
+            finished: self.download_task_cancellation_token.clone(),
+        }
+    }
+
+    /// Returns a [`Completion`] that tells, also after this stream is dropped, whether the
+    /// download ended with the whole content in the storage.
+    pub fn completion(&self) -> Completion {
+        Completion {
+            handle: self.handle.clone(),
             finished: self.download_task_cancellation_token.clone(),
         }
     }

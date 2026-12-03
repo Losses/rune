@@ -15,6 +15,7 @@ use ::database::{
 };
 use ::fsio::FsIo;
 use ::playback::player::PlayingItem;
+use ::playback::stream_audio::{self, StreamAudio};
 pub use ::visualizer::ChartItem;
 use anyhow::Result;
 use log::warn;
@@ -262,4 +263,68 @@ async fn read_cover_bytes(path: Option<&std_path::Path>) -> Result<Option<Vec<u8
         return Ok(None);
     }
     Ok(Some(fs::read(path).await?))
+}
+
+/// A streamed track's audio as this device's player keeps it, which the visualizer analyses once
+/// all of it is there.
+#[derive(Debug)]
+pub(crate) struct PlayerStreamAudio(pub(crate) StreamAudio);
+
+impl visualizer::WholeAudio for PlayerStreamAudio {
+    fn whole(&self) -> visualizer::Whole {
+        whole(self.0.whole())
+    }
+
+    fn extension(&self) -> Option<String> {
+        self.0.extension().map(str::to_owned)
+    }
+}
+
+/// The player's word for how far a stream's audio is, in the visualizer's.
+pub(crate) fn whole(whole: stream_audio::Whole) -> visualizer::Whole {
+    match whole {
+        stream_audio::Whole::Pending => visualizer::Whole::Pending,
+        stream_audio::Whole::Ready(reader) => visualizer::Whole::Ready(reader),
+        stream_audio::Whole::Lost => visualizer::Whole::Lost,
+    }
+}
+
+/// The id the visualizer knows a streamed track by, the same for every download of it and every
+/// run, which the song's seed is made from: the library and the track, or for an online file a
+/// hash of its address (which can carry a token, and goes to the log).
+pub(crate) fn stream_id(item: &PlayingItem) -> Option<String> {
+    match item {
+        PlayingItem::LibraryTrack { library_id, track } => Some(format!("{library_id}/{track}")),
+        PlayingItem::Online(url, _) => {
+            let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            Some(format!("online/{hash:016x}"))
+        }
+        PlayingItem::IndependentFile(_) | PlayingItem::Unknown => None,
+    }
+}
+
+/// Analyse the whole audio of a streamed track once and encode the chart for a renderer feed.
+pub(crate) async fn analyze_stream_chart(audio: StreamAudio, id: String) -> Option<Vec<u8>> {
+    let stream_audio::Whole::Ready(reader) = audio.wait().await else {
+        return None;
+    };
+    let extension = audio.extension().map(str::to_owned);
+    drop(audio);
+    let analysed = tokio::task::spawn_blocking(move || {
+        visualizer::analyze_chart_source(reader, extension.as_deref(), &id)
+    })
+    .await;
+    match analysed {
+        Ok(Ok(chart)) => Some(chart),
+        Ok(Err(error)) => {
+            warn!("Could not analyse the streamed track for the controllers: {error:#}");
+            None
+        }
+        Err(error) => {
+            warn!("The analysis of the streamed track for the controllers failed: {error}");
+            None
+        }
+    }
 }
