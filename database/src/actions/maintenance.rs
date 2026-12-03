@@ -4,24 +4,28 @@
 //! append future legacy-data cleanup passes to [`run_database_maintenance`]
 //! and extend [`DatabaseMaintenanceReport`] with their results.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use metadata::cover_art::{COVER_ART_REENCODE_BYTES, get_primary_color, normalize_cover_art_bytes};
 use metadata::model::MetadataProvenance;
 use migration::catalog_identity;
+use rayon::prelude::*;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, TransactionTrait,
     sea_query::{Condition, Expr},
 };
+use sync_orm::{causal_compaction, causal_gc, causal_leases};
 use uuid::Uuid;
 
 use crate::actions::cover_art::attach_body;
 use crate::actions::resolved_metadata::encode_provenance;
 use crate::entities::{media_cover_art, media_files};
 use crate::sync::SeaOrmSyncStore;
-use crate::sync::model::{Collection, ObjectKey, PendingAuthor, author_sources_on};
+use crate::sync::model::{Collection, ObjectKey, PendingAuthor, RuneModel, author_sources_on};
 
 /// Outcome of one maintenance run over the open library's catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,10 +37,17 @@ pub struct DatabaseMaintenanceReport {
     pub vacuumed: bool,
 }
 
-/// Cover rows re-encoded per locked transaction.
-const COVER_BATCH_SIZE: u64 = 32;
+/// Cover rows re-encoded per locked transaction. Kept small so the decoded
+/// images of one batch never all sit in memory at once.
+const COVER_BATCH_SIZE: u64 = 16;
+/// Concurrent image decode/encode workers; bounds peak decoded-image memory.
+const COVER_DECODE_WORKERS: usize = 4;
 /// Detail rows slimmed per transaction.
 const PROVENANCE_BATCH_SIZE: u64 = 256;
+/// Bounded compaction steps committed together while draining sync history.
+const COMPACTION_STEPS_PER_TX: usize = 32;
+/// Manifest GC steps committed together; each step reclaims at most one manifest.
+const GC_STEPS_PER_TX: usize = 128;
 
 /// Run every maintenance pass in order and report what each one changed.
 pub async fn run_database_maintenance(
@@ -48,6 +59,9 @@ pub async fn run_database_maintenance(
 
     let covers_normalized = normalize_oversized_covers(main_db, store).await?;
     let provenance_slimmed = slim_legacy_provenance(main_db).await?;
+    // Re-keying covers retires their old sync candidates and journal events;
+    // those rows must be deleted before VACUUM or their pages stay allocated.
+    compact_sync_history(main_db, store).await?;
     let vacuumed = reclaim_space(main_db).await?;
 
     checkpoint_wal(main_db).await;
@@ -67,11 +81,32 @@ async fn normalize_oversized_covers(
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
 ) -> Result<u64> {
+    // Rows attached by this run (fresh identities for the re-encoded bytes)
+    // must not re-enter the scan: a body that shrinks but stays above the
+    // threshold would otherwise be re-keyed again and again, re-authoring
+    // every referencing track on each pass.
+    let max_id = media_cover_art::Entity::find()
+        .select_only()
+        .column_as(media_cover_art::Column::Id.max(), "max_id")
+        .into_tuple::<Option<i32>>()
+        .one(db)
+        .await?
+        .flatten();
+    let Some(max_id) = max_id else {
+        return Ok(0);
+    };
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(COVER_DECODE_WORKERS)
+            .build()
+            .context("cover art decode pool failed to start")?,
+    );
     let mut normalized = 0u64;
     let mut last_id = i32::MIN;
     loop {
         let rows = media_cover_art::Entity::find()
             .filter(media_cover_art::Column::Id.gt(last_id))
+            .filter(media_cover_art::Column::Id.lte(max_id))
             .filter(Expr::cust_with_values(
                 "LENGTH(binary) > ?",
                 [COVER_ART_REENCODE_BYTES as i64],
@@ -83,25 +118,34 @@ async fn normalize_oversized_covers(
         let Some(last) = rows.last() else { break };
         last_id = last.id;
 
-        // Image decoding and re-encoding stay off the async workers. A row
-        // whose bytes do not decode is skipped, not fatal to the whole run.
+        // Image decoding and re-encoding stay off the async workers, spread
+        // over a few pool threads so at most COVER_DECODE_WORKERS decoded
+        // images are alive at once. A row whose bytes do not decode is
+        // skipped, not fatal to the whole run.
+        let pool = Arc::clone(&pool);
         let prepared = tokio::task::spawn_blocking(move || {
-            let mut prepared = Vec::new();
-            for mut row in rows {
-                let original_len = row.binary.len();
-                let binary = std::mem::take(&mut row.binary);
-                match normalize_cover_art_bytes(binary) {
-                    Ok(bytes) if bytes.len() < original_len => {
-                        let primary_color = get_primary_color(&bytes);
-                        prepared.push((row, bytes, primary_color));
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        log::warn!("Skipping cover art row {}: {error:#}", row.id);
-                    }
-                }
-            }
-            prepared
+            pool.install(|| {
+                rows.into_par_iter()
+                    .filter_map(|mut row| {
+                        let original_len = row.binary.len();
+                        let binary = std::mem::take(&mut row.binary);
+                        match normalize_cover_art_bytes(binary) {
+                            Ok(bytes) if bytes.len() < original_len => {
+                                // Resizing to 1024px does not meaningfully move
+                                // the dominant color; keep the stored one.
+                                let primary_color =
+                                    row.primary_color.or_else(|| get_primary_color(&bytes));
+                                Some((row, bytes, primary_color))
+                            }
+                            Ok(_) => None,
+                            Err(error) => {
+                                log::warn!("Skipping cover art row {}: {error:#}", row.id);
+                                None
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
         })
         .await
         .context("cover art normalization task failed")?;
@@ -127,6 +171,39 @@ async fn apply_normalized_covers(
 ) -> Result<u64> {
     let tx = db.begin().await?;
     store.lock(&tx).await?;
+    // media_files has no index on cover_art_uuid: resolve every referencing
+    // track of the batch with one scan, then repoint by primary key.
+    let rekeyed: Vec<String> = prepared
+        .iter()
+        .filter(|(row, _, _)| {
+            row.content_hash.is_some()
+                && row.source_uuid.parse::<Uuid>().is_ok_and(|id| !id.is_nil())
+        })
+        .map(|(row, _, _)| row.source_uuid.clone())
+        .collect();
+    let mut referencing: HashMap<String, Vec<(i32, Uuid)>> = HashMap::new();
+    if !rekeyed.is_empty() {
+        let files = media_files::Entity::find()
+            .select_only()
+            .columns([
+                media_files::Column::Id,
+                media_files::Column::SourceUuid,
+                media_files::Column::CoverArtUuid,
+            ])
+            .filter(media_files::Column::CoverArtUuid.is_in(rekeyed))
+            .into_tuple::<(i32, String, Option<String>)>()
+            .all(&tx)
+            .await?;
+        for (id, source_uuid, cover_uuid) in files {
+            let Some(cover_uuid) = cover_uuid else {
+                continue;
+            };
+            referencing
+                .entry(cover_uuid)
+                .or_default()
+                .push((id, source_uuid.parse()?));
+        }
+    }
     let mut pending: Vec<PendingAuthor> = Vec::new();
     let mut count = 0u64;
     for (row, bytes, primary_color) in prepared {
@@ -139,23 +216,19 @@ async fn apply_normalized_covers(
             (true, Some(old_id)) => {
                 let new_id = catalog_identity::artwork(&digest);
                 attach_body(&tx, new_id, &digest, size, bytes, primary_color).await?;
-                let referencing = media_files::Entity::find()
-                    .filter(media_files::Column::CoverArtUuid.eq(&row.source_uuid))
-                    .all(&tx)
-                    .await?;
-                if !referencing.is_empty() {
+                if let Some(files) = referencing.remove(&row.source_uuid) {
                     media_files::Entity::update_many()
                         .col_expr(
                             media_files::Column::CoverArtUuid,
                             Expr::value(new_id.to_string()),
                         )
-                        .filter(media_files::Column::CoverArtUuid.eq(&row.source_uuid))
+                        .filter(media_files::Column::Id.is_in(files.iter().map(|(id, _)| *id)))
                         .exec(&tx)
                         .await?;
-                    for file in referencing {
+                    for (_, track_id) in files {
                         pending.push(PendingAuthor::Source(ObjectKey {
                             collection: Collection::Tracks,
-                            id: file.source_uuid.parse()?,
+                            id: track_id,
                         }));
                     }
                 }
@@ -223,35 +296,57 @@ async fn slim_legacy_provenance(db: &DatabaseConnection) -> Result<u64> {
                     ),
             );
         }
-        let rows = query.all(db).await?;
-        let Some(last_row) = rows.last() else { break };
-        last = Some((last_row.file_id, last_row.scope));
+        // Only the key and the provenance text are needed; the artwork/links
+        // emptiness check happens in SQL on the delete path.
+        let rows = query
+            .select_only()
+            .columns([
+                details::Column::FileId,
+                details::Column::Scope,
+                details::Column::Provenance,
+            ])
+            .into_tuple::<(i32, i32, Option<String>)>()
+            .all(db)
+            .await?;
+        let Some((last_file, last_scope, _)) = rows.last() else {
+            break;
+        };
+        last = Some((*last_file, *last_scope));
 
         let tx = db.begin().await?;
-        for row in rows {
-            let Some(stored) = row.provenance.as_deref() else {
+        for (file_id, scope, provenance) in rows {
+            let Some(stored) = provenance.as_deref() else {
                 continue;
             };
             let parsed = match serde_json::from_str::<MetadataProvenance>(stored) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    log::warn!(
-                        "Skipping provenance of file {} scope {}: {error:#}",
-                        row.file_id,
-                        row.scope
-                    );
+                    log::warn!("Skipping provenance of file {file_id} scope {scope}: {error:#}");
                     continue;
                 }
             };
-            let rewritten = encode_provenance(row.scope, &Some(parsed))?;
+            let rewritten = encode_provenance(scope, &Some(parsed))?;
             if rewritten.as_deref() == Some(stored) {
                 continue;
             }
             let key = Condition::all()
-                .add(details::Column::FileId.eq(row.file_id))
-                .add(details::Column::Scope.eq(row.scope));
-            if rewritten.is_none() && row.artwork.is_none() && row.links.is_none() {
-                details::Entity::delete_many().filter(key).exec(&tx).await?;
+                .add(details::Column::FileId.eq(file_id))
+                .add(details::Column::Scope.eq(scope));
+            if rewritten.is_none() {
+                let deleted = details::Entity::delete_many()
+                    .filter(key.clone())
+                    .filter(details::Column::Artwork.is_null())
+                    .filter(details::Column::Links.is_null())
+                    .exec(&tx)
+                    .await?
+                    .rows_affected;
+                if deleted == 0 {
+                    details::Entity::update_many()
+                        .col_expr(details::Column::Provenance, Expr::value(None::<String>))
+                        .filter(key)
+                        .exec(&tx)
+                        .await?;
+                }
             } else {
                 details::Entity::update_many()
                     .col_expr(details::Column::Provenance, Expr::value(rewritten))
@@ -264,6 +359,111 @@ async fn slim_legacy_provenance(db: &DatabaseConnection) -> Result<u64> {
         tx.commit().await?;
     }
     Ok(slimmed)
+}
+
+/// Drain retired sync history so VACUUM can actually reclaim its pages.
+///
+/// Re-keying artwork retires the old candidates and leaves their journal
+/// events behind; nothing else deletes them during a maintenance run. Each
+/// step is a bounded sync-orm primitive committed in its own transaction,
+/// repeated until quiescent. Active lease and export-cursor pins are
+/// respected: pinned history is left for a later run.
+async fn compact_sync_history(db: &DatabaseConnection, store: &SeaOrmSyncStore) -> Result<()> {
+    let ns = store.namespace();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Expired leases keep pinning history until their revocation is durable.
+    loop {
+        let tx = db.begin().await?;
+        let revoked = causal_leases::revoke_expired_on(&tx, ns, now_ms, 1024).await?;
+        tx.commit().await?;
+        if revoked < 1024 {
+            break;
+        }
+    }
+    loop {
+        let tx = db.begin().await?;
+        let mut stop = false;
+        for _ in 0..COMPACTION_STEPS_PER_TX {
+            let step = causal_compaction::maintenance_step_on::<RuneModel>(
+                &tx,
+                ns,
+                128,
+                1024,
+                1024 * 1024,
+            )
+            .await?;
+            if !matches!(step, causal_compaction::FloorStep::Advanced { .. }) {
+                stop = true;
+                break;
+            }
+        }
+        tx.commit().await?;
+        if stop {
+            break;
+        }
+    }
+    loop {
+        let tx = db.begin().await?;
+        let mut more = false;
+        for _ in 0..COMPACTION_STEPS_PER_TX {
+            more = causal_compaction::prune_history_step_on(&tx, ns, 1024)
+                .await?
+                .more;
+            if !more {
+                break;
+            }
+        }
+        tx.commit().await?;
+        if !more {
+            break;
+        }
+    }
+    let mut reclaimed = 0u64;
+    loop {
+        let tx = db.begin().await?;
+        let mut removed = 0u64;
+        for _ in 0..COMPACTION_STEPS_PER_TX {
+            removed = causal_compaction::reclaim_rows_step_on(&tx, ns, 1024).await?;
+            reclaimed += removed;
+            if removed < 1024 {
+                break;
+            }
+        }
+        tx.commit().await?;
+        if removed < 1024 {
+            break;
+        }
+    }
+    // Manifests (and their chunk bodies) go last: pruning the journal above
+    // is what drops their final references. A pass that reclaimed anything
+    // restarts from the beginning because children may sort before parents.
+    let mut cursor: Option<[u8; 32]> = None;
+    let mut pass_reclaimed = false;
+    loop {
+        let tx = db.begin().await?;
+        let mut done = false;
+        for _ in 0..GC_STEPS_PER_TX {
+            let step = causal_gc::step_on(&tx, ns, cursor, 64, 1024, 1024 * 1024).await?;
+            pass_reclaimed |= step.reclaimed;
+            cursor = step.next;
+            if step.done {
+                done = true;
+                break;
+            }
+        }
+        tx.commit().await?;
+        if done {
+            if !pass_reclaimed {
+                break;
+            }
+            cursor = None;
+            pass_reclaimed = false;
+        }
+    }
+    if reclaimed > 0 {
+        log::info!("Maintenance reclaimed {reclaimed} retired sync rows before VACUUM");
+    }
+    Ok(())
 }
 
 /// Run `PRAGMA optimize` and, when the catalog is file-backed and the disk
@@ -692,6 +892,102 @@ mod tests {
             report.bytes_after
         );
         assert!(tokio::fs::metadata(&path).await.unwrap().len() < size_with_hole);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_sync_history_is_compacted_before_vacuum() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("library.db");
+        let actor = actor();
+        let db = disk_database(&path, actor).await.unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        let original = opaque_png(2048, 1536);
+        assert!(original.len() > COVER_ART_REENCODE_BYTES);
+        let cover = insert_cover(&db, original.clone(), true).await;
+        let track = insert_track(&db, Some(cover.source_uuid.clone())).await;
+
+        // Publish the original identities first so re-keying during the run
+        // retires real candidates backed by real journal history.
+        let tx = db.begin().await.unwrap();
+        store.lock(&tx).await.unwrap();
+        author_sources_on(
+            &tx,
+            &store,
+            &[
+                PendingAuthor::Source(ObjectKey {
+                    collection: Collection::Artworks,
+                    id: cover.source_uuid.parse().unwrap(),
+                }),
+                PendingAuthor::Source(ObjectKey {
+                    collection: Collection::Tracks,
+                    id: track.source_uuid.parse().unwrap(),
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        checkpoint_wal(&db).await;
+        let size_before = tokio::fs::metadata(&path).await.unwrap().len();
+
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(report.covers_normalized, 1);
+        assert!(report.vacuumed);
+
+        async fn count(db: &DatabaseConnection, sql: &str) -> i64 {
+            db.query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index::<i64>(0)
+            .unwrap()
+        }
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM sync_candidates WHERE live_until IS NOT NULL"
+            )
+            .await,
+            0,
+            "retired candidates must be deleted before VACUUM"
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM sync_candidates").await,
+            2,
+            "the re-keyed artwork and repointed track stay live"
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM sync_journal").await,
+            0,
+            "unpinned journal history must be pruned before VACUUM"
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM sync_manifests").await,
+            0,
+            "unreferenced event manifests must be collected before VACUUM"
+        );
+        let rows = cover_rows(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].primary_color,
+            Some(0xFF102030u32 as i32),
+            "a stored primary color survives normalization"
+        );
+        assert!(report.bytes_before >= size_before);
+        assert!(
+            report.bytes_after < report.bytes_before,
+            "{} -> {}",
+            report.bytes_before,
+            report.bytes_after
+        );
+        assert!(tokio::fs::metadata(&path).await.unwrap().len() < size_before);
         db.close().await.unwrap();
     }
 
