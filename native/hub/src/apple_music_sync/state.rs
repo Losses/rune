@@ -57,6 +57,11 @@ pub(crate) struct SyncState {
     /// on Apple all the same: the next sync binds such a one to it rather than make it twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_creates: Vec<PendingCreate>,
+    /// Whether the library was signed in to another account than the one this state was of,
+    /// since which no sync noted the likes whole: until one does, nothing is unliked on Apple,
+    /// as Rune's unlikes were made under the account before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) account_reset: bool,
 }
 
 /// A Rune playlist a sync asked Apple to make, as it was asked.
@@ -84,6 +89,7 @@ impl Default for SyncState {
             pending_deletes: BTreeSet::new(),
             pending_empty: BTreeSet::new(),
             pending_creates: Vec::new(),
+            account_reset: false,
         }
     }
 }
@@ -129,18 +135,21 @@ impl AccountMark {
         }
     }
 
-    /// Whether a library that holds `songs` and `playlists` is of the account this marks. A mark
-    /// without ids cannot tell, and counts as the same account; a library without any of its
-    /// ids, an empty one too, is another account's.
-    pub(crate) fn matches(
+    /// Whether a library that holds `songs` and `playlists` is of another account than this
+    /// marks: it holds ids, and none of them is one of the mark's. A mark without ids cannot
+    /// tell, nor an empty library, as Apple answers for a while for one it is still making
+    /// consistent: both count as the same account.
+    pub(crate) fn tells_another(
         &self,
         songs: &std::collections::HashSet<&str>,
         playlists: &std::collections::HashSet<&str>,
     ) -> bool {
         let known = !self.songs.is_empty() || !self.playlists.is_empty();
-        !known
-            || self.songs.iter().any(|id| songs.contains(id.as_str()))
-            || self
+        let holds_any = !songs.is_empty() || !playlists.is_empty();
+        known
+            && holds_any
+            && !self.songs.iter().any(|id| songs.contains(id.as_str()))
+            && !self
                 .playlists
                 .iter()
                 .any(|id| playlists.contains(id.as_str()))
@@ -173,11 +182,17 @@ pub(crate) struct PlaylistBase {
 }
 
 impl PlaylistBase {
+    /// Whether the last sync left Apple holding songs of the playlist, those it appended
+    /// included.
+    pub(crate) fn expects_songs(&self) -> bool {
+        !self.apple_tracks.is_empty() || !self.appended.is_empty()
+    }
+
     /// The songs of the Apple playlist as the last sync left it, with those it appended that
-    /// `apple`, the songs Apple has now, shows, in order; and how many appended songs it does
-    /// not show, which Apple did not take: they stay in Rune, as songs the next sync does not
+    /// `apple`, the songs Apple has now, shows, in order; and the appended songs it does not
+    /// show, which Apple did not take: they stay in Rune, as songs the next sync does not
     /// append again, and are not taken for songs Apple removed.
-    pub(crate) fn confirm_appended(&self, apple: &[String]) -> (Vec<String>, usize) {
+    pub(crate) fn confirm_appended(&self, apple: &[String]) -> (Vec<String>, Vec<String>) {
         let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for key in apple {
             *left.entry(key.as_str()).or_default() += 1;
@@ -188,14 +203,14 @@ impl PlaylistBase {
             }
         }
         let mut confirmed = self.apple_tracks.clone();
-        let mut missing = 0;
+        let mut missing = Vec::new();
         for key in &self.appended {
             match left.get_mut(key.as_str()) {
                 Some(count) if *count > 0 => {
                     *count -= 1;
                     confirmed.push(key.clone());
                 }
-                _ => missing += 1,
+                _ => missing.push(key.clone()),
             }
         }
         (confirmed, missing)
@@ -417,14 +432,16 @@ mod tests {
         assert_eq!(mark.songs, ["i.1", "i.2"]);
         assert_eq!(mark.playlists, ["p.a"]);
         let set = |ids: &[&'static str]| ids.iter().copied().collect::<HashSet<&str>>();
-        assert!(mark.matches(&set(&["i.2", "i.9"]), &set(&[])));
-        assert!(mark.matches(&set(&[]), &set(&["p.a"])));
-        assert!(!mark.matches(&set(&["i.9"]), &set(&["p.z"])));
-        // An empty library holds none of its ids.
-        assert!(!mark.matches(&set(&[]), &set(&[])));
-        // A mark of an empty library cannot tell.
+        assert!(!mark.tells_another(&set(&["i.2", "i.9"]), &set(&[])));
+        assert!(!mark.tells_another(&set(&[]), &set(&["p.a"])));
+        assert!(mark.tells_another(&set(&["i.9"]), &set(&["p.z"])));
+        assert!(mark.tells_another(&set(&["i.9"]), &set(&[])));
+        assert!(mark.tells_another(&set(&[]), &set(&["p.z"])));
+        // An empty library cannot tell.
+        assert!(!mark.tells_another(&set(&[]), &set(&[])));
+        // Nor a mark of an empty library.
         let blank = AccountMark::of([], []);
-        assert!(blank.matches(&set(&["i.9"]), &set(&[])));
+        assert!(!blank.tells_another(&set(&["i.9"]), &set(&[])));
     }
 
     #[test]
@@ -448,11 +465,25 @@ mod tests {
         };
         assert_eq!(
             base.confirm_appended(&keys("a b c a d")),
-            (keys("a b c a d"), 0)
+            (keys("a b c a d"), Vec::new())
         );
         // A second "a" Apple does not show, nor "d".
-        assert_eq!(base.confirm_appended(&keys("a b c")), (keys("a b c"), 2));
-        assert_eq!(base.confirm_appended(&[]), (keys("a b"), 3));
+        assert_eq!(
+            base.confirm_appended(&keys("a b c")),
+            (keys("a b c"), keys("a d"))
+        );
+        assert_eq!(base.confirm_appended(&[]), (keys("a b"), keys("c a d")));
+        assert!(base.expects_songs());
+        let appended_only = PlaylistBase {
+            apple_tracks: Vec::new(),
+            ..base.clone()
+        };
+        assert!(appended_only.expects_songs());
+        let none = PlaylistBase {
+            appended: Vec::new(),
+            ..appended_only
+        };
+        assert!(!none.expects_songs());
     }
 
     #[test]

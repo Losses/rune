@@ -21,6 +21,7 @@ AppleMusicSyncSummary _summary({
   int readOnlyPlaylistEdits = 0,
   int localOnlyLikes = 0,
   bool accountChanged = false,
+  int unconfirmedTracks = 0,
 }) => AppleMusicSyncSummary(
   likesPushed: changed,
   unlikesPushed: changed,
@@ -45,6 +46,7 @@ AppleMusicSyncSummary _summary({
   readOnlyPlaylistEdits: readOnlyPlaylistEdits,
   localOnlyLikes: localOnlyLikes,
   accountChanged: accountChanged,
+  unconfirmedTracks: unconfirmedTracks,
 );
 
 void main() {
@@ -128,6 +130,14 @@ void main() {
       expect(
         appleMusicSyncReport(_en, _summary(changed: 1, accountChanged: true)),
         _en.appleMusicSyncAccountChanged,
+      );
+    });
+
+    test('tells of songs Apple did not show once sent', () {
+      expect(
+        appleMusicSyncReport(_en, _summary(unconfirmedTracks: 2)),
+        '2 songs were sent to Apple Music, but Apple Music does not show '
+        'them, so they stay in Rune only.',
       );
     });
 

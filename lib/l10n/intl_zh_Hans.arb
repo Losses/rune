@@ -2009,5 +2009,13 @@
       }
     }
   },
-  "appleMusicSyncAccountChanged": "此媒体库登录的 Apple Music 账号与上次同步时不同，因此已按首次同步合并双方，未从 Rune 移除任何内容。"
+  "appleMusicSyncAccountChanged": "此媒体库登录的 Apple Music 账号与上次同步时不同，因此已按首次同步合并双方，未从 Rune 移除任何内容。",
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, other{有 {count} 首歌曲已发送到 Apple Music，但 Apple Music 未显示，因此只保留在 Rune 中。}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  }
 }

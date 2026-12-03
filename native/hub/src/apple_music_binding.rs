@@ -3104,19 +3104,36 @@ impl AppleMusicBinding {
     }
 
     /// Makes a library playlist with the first batch of `tracks` (see
-    /// `AppleMusicClient::create_library_playlist`).
+    /// `AppleMusicClient::create_library_playlist`). A failure says too whether Apple may have
+    /// made it all the same: after a server error, a lost answer or one that could not be read,
+    /// it may; after a refusal or a rate limit, which Apple answers before it does anything, it
+    /// did not.
     pub(crate) async fn create_library_playlist(
         &self,
         name: &str,
         description: Option<&str>,
         parent: Option<&str>,
         tracks: &[TrackRef],
-    ) -> Result<LibraryPlaylist, AppleError> {
-        self.call(
-            self.client
-                .create_library_playlist(name, description, parent, tracks),
-        )
-        .await
+    ) -> Result<LibraryPlaylist, (AppleError, bool)> {
+        if !self.is_signed_in() {
+            return Err((AppleError::SignedOut, false));
+        }
+        match self
+            .client
+            .create_library_playlist(name, description, parent, tracks)
+            .await
+        {
+            Ok(made) => Ok(made),
+            Err(error) => {
+                let may_be_made = matches!(
+                    error,
+                    AppleApiError::Server { .. }
+                        | AppleApiError::Http(_)
+                        | AppleApiError::Decode(_)
+                );
+                Err((self.judged(error).await, may_be_made))
+            }
+        }
     }
 
     /// Appends `tracks` to the end of the library playlist `id`.

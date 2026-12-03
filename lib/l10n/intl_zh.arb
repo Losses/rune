@@ -2045,5 +2045,13 @@
       }
     }
   },
-  "appleMusicSyncAccountChanged": "此媒體庫登入的 Apple Music 帳號與上次同步時不同，因此已按首次同步合併雙方，未從 Rune 移除任何內容。"
+  "appleMusicSyncAccountChanged": "此媒體庫登入的 Apple Music 帳號與上次同步時不同，因此已按首次同步合併雙方，未從 Rune 移除任何內容。",
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, other{有 {count} 首歌曲已發送到 Apple Music，但 Apple Music 未顯示，因此只保留在 Rune 中。}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  }
 }

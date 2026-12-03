@@ -2420,5 +2420,13 @@
   "appleMusicSyncAccountChanged": "This library is signed in to another Apple Music account than at the last sync, so both were joined as at a first sync and nothing was removed from Rune.",
   "@appleMusicSyncAccountChanged": {
     "description": "First paragraph of the dialog after an Apple Music sync that found another Apple Music account signed in than at the last sync."
+  },
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, one{{count} song was sent to Apple Music, but Apple Music does not show it, so it stays in Rune only.} other{{count} songs were sent to Apple Music, but Apple Music does not show them, so they stay in Rune only.}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   }
 }
