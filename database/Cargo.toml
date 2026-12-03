@@ -61,11 +61,20 @@ discovery = { version = "0.1.0", path = "../discovery" }
 tempfile = "3.20.0"
 reqwest = { version = "0.12.18", features = ["json", "rustls-tls"], optional = true }
 
+# sysinfo does not build for iOS with the current libc
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+sysinfo = { version = "0.31.4", default-features = false, features = [
+    "disk",
+    "windows",
+    "apple-app-store",
+] }
+
 [dev-dependencies]
 hyper = "1.6.0"
 portpicker = "0.1.1"
 env_logger = "0.11.8"
 rand = "0.10.3"
+image = "0.25.2"
 database = { path = ".", features = ["test-fixtures"] }
 fsio = { path = "../fsio", features = ["test-fixtures"] }
 migration = { path = "../migration", features = ["test-fixtures"] }

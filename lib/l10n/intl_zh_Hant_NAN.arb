@@ -1827,5 +1827,47 @@
   "mediaServerPortInUse": "連接埠 {port} 已經予其他應用程式抑是 Rune 視窗占去矣。關掉彼个程式了後，閣重新拍開媒體伺服器。",
   "mediaServerStartFailed": "媒體伺服器無法度啟動。請檢查網路設定，了後閣試一擺。",
   "broadcastPortInUse": "連接埠 {port} 已經予其他應用程式占去矣，無法度佇區域網路廣播這台設備。其他設備猶是會當用位址連線。關掉彼个應用程式了後，閣重新拍開廣播。",
-  "broadcastStartFailed": "無法度佇區域網路廣播這台設備。請檢查網路連線，了後閣試一擺。"
+  "broadcastStartFailed": "無法度佇區域網路廣播這台設備。請檢查網路連線，了後閣試一擺。",
+  "databaseMaintenance": "資料庫維護",
+  "@databaseMaintenance": {
+    "description": "壓縮佮清理音樂庫資料庫的實驗室設定卡片標題。"
+  },
+  "databaseMaintenanceDescription": "共傷大的封面縮細，共舊式的元資料來源記錄簡化，閣回收資料庫無咧用的空間。隨時會使閣再行，未來的清理嘛會佇遮行。",
+  "@databaseMaintenanceDescription": {
+    "description": "實驗室設定內底資料庫維護卡片的說明。"
+  },
+  "databaseMaintenanceRun": "行維護",
+  "@databaseMaintenanceRun": {
+    "description": "開始資料庫維護的按鈕。"
+  },
+  "databaseMaintenanceRunning": "當咧行維護",
+  "@databaseMaintenanceRunning": {
+    "description": "資料庫維護當咧行的時陣顯示的進度文字。"
+  },
+  "databaseMaintenanceResult": "已優化封面：{covers}\n已簡化元資料列：{provenance}\n資料庫大細：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "維護完了後顯示的摘要：封面數、簡化的元資料列數、前後資料庫大細。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "已用 VACUUM 回收無咧用的空間。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "有行 VACUUM 的時陣附加到維護結果的文字。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM 無行，部份無咧用的空間可能猶佇咧。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "無行 VACUUM 的時陣附加到維護結果的文字。"
+  }
 }

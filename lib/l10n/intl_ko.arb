@@ -1827,5 +1827,47 @@
   "mediaServerPortInUse": "포트 {port}은(는) 다른 앱이나 Rune 창에서 이미 사용 중입니다. 해당 앱을 닫은 다음 미디어 서버를 다시 켜세요.",
   "mediaServerStartFailed": "미디어 서버를 시작할 수 없습니다. 네트워크 설정을 확인한 다음 다시 시도하세요.",
   "broadcastPortInUse": "포트 {port}은(는) 다른 앱에서 이미 사용 중이므로 이 기기를 로컬 네트워크에 브로드캐스트할 수 없습니다. 다른 기기는 주소로 계속 연결할 수 있습니다. 해당 앱을 닫은 다음 브로드캐스트를 다시 켜세요.",
-  "broadcastStartFailed": "이 기기를 로컬 네트워크에 브로드캐스트할 수 없습니다. 네트워크 연결을 확인한 다음 다시 시도하세요."
+  "broadcastStartFailed": "이 기기를 로컬 네트워크에 브로드캐스트할 수 없습니다. 네트워크 연결을 확인한 다음 다시 시도하세요.",
+  "databaseMaintenance": "데이터베이스 유지 관리",
+  "@databaseMaintenance": {
+    "description": "라이브러리 데이터베이스를 압축하고 정리하는 실험실 설정 카드의 제목."
+  },
+  "databaseMaintenanceDescription": "너무 큰 커버 아트를 줄이고, 오래된 메타데이터 출처 정보를 간소화하며, 데이터베이스의 미사용 공간을 회수합니다. 언제든지 다시 실행할 수 있으며, 향후 정리 작업도 여기에서 실행됩니다.",
+  "@databaseMaintenanceDescription": {
+    "description": "실험실 설정의 데이터베이스 유지 관리 카드 설명."
+  },
+  "databaseMaintenanceRun": "유지 관리 실행",
+  "@databaseMaintenanceRun": {
+    "description": "데이터베이스 유지 관리 작업을 시작하는 버튼."
+  },
+  "databaseMaintenanceRunning": "유지 관리 실행 중...",
+  "@databaseMaintenanceRunning": {
+    "description": "데이터베이스 유지 관리 실행 중 표시되는 진행 텍스트."
+  },
+  "databaseMaintenanceResult": "최적화된 커버: {covers}\n간소화된 메타데이터 행: {provenance}\n데이터베이스 크기: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "유지 관리 완료 후 표시되는 요약: 커버 수, 간소화된 메타데이터 행 수, 전후 데이터베이스 크기.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "VACUUM으로 미사용 공간을 회수했습니다.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "VACUUM이 실행되었을 때 유지 관리 결과에 추가되는 줄."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM을 건너뛰었으므로 미사용 공간이 남아 있을 수 있습니다.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "VACUUM이 실행되지 않았을 때 유지 관리 결과에 추가되는 줄."
+  }
 }

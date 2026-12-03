@@ -1827,5 +1827,47 @@
   "mediaServerPortInUse": "ポート {port} は アナザーアプリ や ルーンウィンドウ で ユーズされています。クローズして メディアサーバー を リオンしてください。",
   "mediaServerStartFailed": "メディアサーバー を スタートできませんでした。ネットワークセッティング を チェックして リトライしてください。",
   "broadcastPortInUse": "ポート {port} は アナザーアプリ で ユーズされているため、ローカルネットワーク に ブロードキャストできません。アナザーデバイス は アドレス で コネクトできます。そのアプリ を クローズして ブロードキャスト を リオンしてください。",
-  "broadcastStartFailed": "ローカルネットワーク に ブロードキャストできませんでした。ネットワークコネクション を チェックして リトライしてください。"
+  "broadcastStartFailed": "ローカルネットワーク に ブロードキャストできませんでした。ネットワークコネクション を チェックして リトライしてください。",
+  "databaseMaintenance": "データベースメンテナンス",
+  "@databaseMaintenance": {
+    "description": "ライブラリデータベースヲアッシュク・セイソウスルラボセッテイカードノタイトル。"
+  },
+  "databaseMaintenanceDescription": "オオキスギルカバーアートヲシュクショウシ、フルイメタデータライレキジョウホウヲカンリャクカシテ、データベースノミシヨウリョウイキヲカイシュウシマス。イツデモサイジッコウデキ、コンゴノクリーンアップショリモココデジッコウサレマス。",
+  "@databaseMaintenanceDescription": {
+    "description": "ラボセッテイノデータベースメンテナンスカードノセツメイ。"
+  },
+  "databaseMaintenanceRun": "メンテナンスヲジッコウ",
+  "@databaseMaintenanceRun": {
+    "description": "データベースメンテナンスショリヲカイシスルボタン。"
+  },
+  "databaseMaintenanceRunning": "メンテナンスヲジッコウチュウ...",
+  "@databaseMaintenanceRunning": {
+    "description": "データベースメンテナンスジッコウチュウニヒョウジサレルシンコウテキスト。"
+  },
+  "databaseMaintenanceResult": "サイテキカシタカバー: {covers}\nカンリャクカシタメタデータギョウ: {provenance}\nデータベースサイズ: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "メンテナンスカンリョウゴニヒョウジサレルガイヨウ: カバースウ、カンリャクカシタメタデータギョウスウ、ゼンゴノデータベースサイズ。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "VACUUM デミシヨウリョウイキヲカイシュウシマシタ。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "VACUUM ガジッコウサレタバアイニメンテナンスケッカヘツイカサレルギョウ。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM ワスキップサレタタメ、ミシヨウリョウイキガノコッテイルカノウセイガアリマス。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "VACUUM ガジッコウサレナカッタバアイニメンテナンスケッカヘツイカサレルギョウ。"
+  }
 }

@@ -1825,5 +1825,47 @@
   "mediaServerPortInUse": "ポート {port} は別のアプリまたは Rune ウィンドウで使用されています。閉じてからメディアサーバーを再度オンにしてください。",
   "mediaServerStartFailed": "メディアサーバーを開始できませんでした。ネットワーク設定を確認して、もう一度お試しください。",
   "broadcastPortInUse": "ポート {port} は別のアプリで使用されているため、このデバイスをローカルネットワークにブロードキャストできません。他のデバイスはアドレスで接続できます。そのアプリを閉じてから、ブロードキャストを再度オンにしてください。",
-  "broadcastStartFailed": "このデバイスをローカルネットワークにブロードキャストできませんでした。ネットワーク接続を確認して、もう一度お試しください。"
+  "broadcastStartFailed": "このデバイスをローカルネットワークにブロードキャストできませんでした。ネットワーク接続を確認して、もう一度お試しください。",
+  "databaseMaintenance": "データベースメンテナンス",
+  "@databaseMaintenance": {
+    "description": "ライブラリデータベースを圧縮・清掃するラボ設定カードのタイトル。"
+  },
+  "databaseMaintenanceDescription": "大きすぎるカバーアートを縮小し、古いメタデータ来歴情報を簡略化して、データベースの未使用領域を回収します。いつでも再実行でき、今後のクリーンアップ処理もここで実行されます。",
+  "@databaseMaintenanceDescription": {
+    "description": "ラボ設定のデータベースメンテナンスカードの説明。"
+  },
+  "databaseMaintenanceRun": "メンテナンスを実行",
+  "@databaseMaintenanceRun": {
+    "description": "データベースメンテナンス処理を開始するボタン。"
+  },
+  "databaseMaintenanceRunning": "メンテナンスを実行中...",
+  "@databaseMaintenanceRunning": {
+    "description": "データベースメンテナンス実行中に表示される進行テキスト。"
+  },
+  "databaseMaintenanceResult": "最適化したカバー: {covers}\n簡略化したメタデータ行: {provenance}\nデータベースサイズ: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "メンテナンス完了後に表示される概要: カバー数、簡略化したメタデータ行数、前後のデータベースサイズ。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "VACUUM で未使用領域を回収しました。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "VACUUM が実行された場合にメンテナンス結果へ追加される行。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM はスキップされたため、未使用領域が残っている可能性があります。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "VACUUM が実行されなかった場合にメンテナンス結果へ追加される行。"
+  }
 }

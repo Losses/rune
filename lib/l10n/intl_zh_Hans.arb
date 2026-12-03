@@ -1854,5 +1854,47 @@
   "mediaServerPortInUse": "端口 {port} 已被其他应用或 Rune 窗口占用。关闭该程序后，再重新开启媒体服务器。",
   "mediaServerStartFailed": "媒体服务器无法启动。请检查网络设置，然后重试。",
   "broadcastPortInUse": "端口 {port} 已被其他应用占用，无法在局域网广播此设备。其他设备仍可通过地址连接。关闭该应用后，再重新开启广播。",
-  "broadcastStartFailed": "无法在局域网广播此设备。请检查网络连接，然后重试。"
+  "broadcastStartFailed": "无法在局域网广播此设备。请检查网络连接，然后重试。",
+  "databaseMaintenance": "数据库维护",
+  "@databaseMaintenance": {
+    "description": "压缩并清理音乐库数据库的实验室设置卡片标题。"
+  },
+  "databaseMaintenanceDescription": "缩小过大的封面图片、精简旧式元数据来源记录，并回收数据库未使用的空间。可随时重复运行；未来的清理流程也会在此运行。",
+  "@databaseMaintenanceDescription": {
+    "description": "实验室设置中数据库维护卡片的说明。"
+  },
+  "databaseMaintenanceRun": "运行维护",
+  "@databaseMaintenanceRun": {
+    "description": "启动数据库维护流程的按钮。"
+  },
+  "databaseMaintenanceRunning": "正在运行维护...",
+  "@databaseMaintenanceRunning": {
+    "description": "数据库维护运行期间显示的进度文本。"
+  },
+  "databaseMaintenanceResult": "已优化封面：{covers}\n已精简元数据行：{provenance}\n数据库大小：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "维护完成后显示的摘要：封面数、精简的元数据行数，以及前后的数据库大小。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "已使用 VACUUM 回收未使用空间。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "运行 VACUUM 时附加到维护结果的文本。"
+  },
+  "databaseMaintenanceVacuumSkipped": "已跳过 VACUUM，部分未使用空间可能仍保留。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "未运行 VACUUM 时附加到维护结果的文本。"
+  }
 }

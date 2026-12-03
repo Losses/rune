@@ -846,6 +846,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::Library,
             routing: RequestRouting::OpenLibrary,
         },
+        // Database maintenance
+        RequestResponse {
+            request: "CompactLibraryDatabaseRequest".to_string(),
+            response: Some("CompactLibraryDatabaseResponse".to_string()),
+            scope: RequestScope::Library,
+            access: RequestAccess::ConnectionEdit,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
         // Media File
         RequestResponse {
             request: "FetchMediaFilesRequest".to_string(),

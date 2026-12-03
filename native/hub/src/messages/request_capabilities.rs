@@ -197,6 +197,7 @@ pub struct RequestCapabilities {
     pub relayed_playlist_revision_request: RequestCapability,
     pub get_online_lyrics_request: RequestCapability,
     pub build_collection_m3u8_request: RequestCapability,
+    pub compact_library_database_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -205,8 +206,8 @@ impl RequestCapabilities {
     /// that pauses and reports what it stopped, the three service library requests and the one
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
     /// request, the two relayed control requests, the request that reads the online lyrics
-    /// setting and the collection export request.
-    const APPENDED_SINCE_2_0: usize = 14;
+    /// setting, the collection export request, and the local database maintenance request.
+    const APPENDED_SINCE_2_0: usize = 15;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -319,6 +320,7 @@ mod tests {
             current.relayed_playlist_revision_request,
             current.get_online_lyrics_request,
             current.build_collection_m3u8_request,
+            current.compact_library_database_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -339,6 +341,7 @@ mod tests {
                 relayed_playlist_revision_request: TOO_OLD,
                 get_online_lyrics_request: TOO_OLD,
                 build_collection_m3u8_request: TOO_OLD,
+                compact_library_database_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -368,6 +371,7 @@ mod tests {
             current.relayed_playlist_revision_request,
             current.get_online_lyrics_request,
             current.build_collection_m3u8_request,
+            current.compact_library_database_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -385,6 +389,7 @@ mod tests {
                 relayed_playlist_revision_request: TOO_OLD,
                 get_online_lyrics_request: TOO_OLD,
                 build_collection_m3u8_request: TOO_OLD,
+                compact_library_database_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -454,6 +459,10 @@ mod tests {
             },
             RequestCapabilities {
                 build_collection_m3u8_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                compact_library_database_request: refused,
                 ..current.clone()
             },
         ];

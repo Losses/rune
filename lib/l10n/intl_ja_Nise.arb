@@ -1827,5 +1827,47 @@
   "mediaServerPortInUse": "港 {port} 他 App 或 Rune 窓既使用中。閉之、後再有効化媒体通信管理機。",
   "mediaServerStartFailed": "媒体通信管理機起動不能。網設定確認後、再試行。",
   "broadcastPortInUse": "港 {port} 他 App 既使用中、局所網広播不能。他装置依然住所接続可能。其 App 閉後、再有効化広播。",
-  "broadcastStartFailed": "局所網広播不能。網接続確認後、再試行。"
+  "broadcastStartFailed": "局所網広播不能。網接続確認後、再試行。",
+  "databaseMaintenance": "資料庫整備",
+  "@databaseMaintenance": {
+    "description": "音楽庫資料庫ヲ圧縮清掃スル実験室設定カードノ題名。"
+  },
+  "databaseMaintenanceDescription": "過大ノ表紙画像縮小、旧式メタデータ来歴簡略化、資料庫未使用領域回収。再実行何時デモ可、今後ノ清掃モ此処デ実行。",
+  "@databaseMaintenanceDescription": {
+    "description": "実験室設定ノ資料庫整備カードノ説明。"
+  },
+  "databaseMaintenanceRun": "整備実行",
+  "@databaseMaintenanceRun": {
+    "description": "資料庫整備処理ヲ開始スルボタン。"
+  },
+  "databaseMaintenanceRunning": "整備中",
+  "@databaseMaintenanceRunning": {
+    "description": "資料庫整備実行中ノ表示文。"
+  },
+  "databaseMaintenanceResult": "表紙最適化: {covers}\nメタデータ行簡略化: {provenance}\n資料庫容量: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "整備完了後ノ概要: 表紙数、簡略化メタデータ行数、前後ノ資料庫容量。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "VACUUMニテ未使用領域回収済。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "VACUUM実行時ニ整備結果ヘ追加スル行。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM省略、未使用領域残存ノ可能性。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "VACUUM未実行時ニ整備結果ヘ追加スル行。"
+  }
 }

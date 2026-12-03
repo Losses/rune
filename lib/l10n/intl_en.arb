@@ -2197,5 +2197,47 @@
   "broadcastStartFailed": "This device could not broadcast on the local network. Check your network connection, then try again.",
   "@broadcastStartFailed": {
     "description": "Shown in an error dialog when LAN broadcast fails to start for a reason other than a port conflict."
+  },
+  "databaseMaintenance": "Database Maintenance",
+  "@databaseMaintenance": {
+    "description": "Title of the Laboratory settings card that compacts and cleans the library database."
+  },
+  "databaseMaintenanceDescription": "Shrink oversized cover art, slim legacy metadata provenance, and reclaim unused database space. Safe to run again at any time; future cleanup passes will run here too.",
+  "@databaseMaintenanceDescription": {
+    "description": "Description of the Database Maintenance card in the Laboratory settings."
+  },
+  "databaseMaintenanceRun": "Run maintenance",
+  "@databaseMaintenanceRun": {
+    "description": "Button that starts the database maintenance pass."
+  },
+  "databaseMaintenanceRunning": "Running maintenance...",
+  "@databaseMaintenanceRunning": {
+    "description": "Progress text shown while database maintenance is running."
+  },
+  "databaseMaintenanceResult": "Covers optimized: {covers}\nMetadata rows slimmed: {provenance}\nDatabase size: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Summary shown after database maintenance finishes: cover count, slimmed metadata row count, and database size before and after.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Unused space was reclaimed with VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Line appended to the maintenance result when VACUUM ran."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM was skipped, so some unused space may remain.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Line appended to the maintenance result when VACUUM did not run."
   }
 }

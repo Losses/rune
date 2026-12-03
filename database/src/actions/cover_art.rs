@@ -819,7 +819,7 @@ mod tests {
 }
 
 /// Store a verified body in the primary artwork table within the caller transaction.
-async fn attach_body(
+pub(crate) async fn attach_body(
     tx: &sea_orm::DatabaseTransaction,
     id: Uuid,
     digest: &str,

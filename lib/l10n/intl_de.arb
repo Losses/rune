@@ -1825,5 +1825,47 @@
   "mediaServerPortInUse": "Port {port} wird bereits von einer anderen App oder einem anderen Rune-Fenster verwendet. Schließen Sie diese und aktivieren Sie den Medienserver erneut.",
   "mediaServerStartFailed": "Der Medienserver konnte nicht gestartet werden. Überprüfen Sie Ihre Netzwerkeinstellungen und versuchen Sie es erneut.",
   "broadcastPortInUse": "Port {port} wird bereits von einer anderen App verwendet, sodass dieses Gerät nicht im lokalen Netzwerk übertragen werden kann. Andere Geräte können weiterhin über die Adresse eine Verbindung herstellen. Schließen Sie die App und aktivieren Sie „Übertragung aktivieren“ erneut.",
-  "broadcastStartFailed": "Dieses Gerät konnte nicht im lokalen Netzwerk übertragen werden. Überprüfen Sie Ihre Netzwerkverbindung und versuchen Sie es erneut."
+  "broadcastStartFailed": "Dieses Gerät konnte nicht im lokalen Netzwerk übertragen werden. Überprüfen Sie Ihre Netzwerkverbindung und versuchen Sie es erneut.",
+  "databaseMaintenance": "Datenbankwartung",
+  "@databaseMaintenance": {
+    "description": "Titel der Laborkarten-Einstellung, die die Bibliotheksdatenbank kompaktiert und bereinigt."
+  },
+  "databaseMaintenanceDescription": "Verkleinert übergroße Coverbilder, schlankt alte Metadaten-Herkunftseinträge und gibt ungenutzten Datenbankplatz frei. Jederzeit erneut ausführbar; künftige Bereinigungsschritte laufen ebenfalls hier.",
+  "@databaseMaintenanceDescription": {
+    "description": "Beschreibung der Datenbankwartungskarte in den Laboreinstellungen."
+  },
+  "databaseMaintenanceRun": "Wartung ausführen",
+  "@databaseMaintenanceRun": {
+    "description": "Schaltfläche, die den Datenbankwartungslauf startet."
+  },
+  "databaseMaintenanceRunning": "Wartung läuft...",
+  "@databaseMaintenanceRunning": {
+    "description": "Fortschrittstext, während die Datenbankwartung läuft."
+  },
+  "databaseMaintenanceResult": "Optimierte Cover: {covers}\nVerschlankte Metadatenzeilen: {provenance}\nDatenbankgröße: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Zusammenfassung nach der Datenbankwartung: Cover-Anzahl, verschlankte Metadatenzeilen und Datenbankgröße vorher und nachher.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Ungenutzter Speicherplatz wurde mit VACUUM freigegeben.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Zeile, die an das Wartungsergebnis angehängt wird, wenn VACUUM ausgeführt wurde."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM wurde übersprungen, daher kann ungenutzter Speicherplatz verbleiben.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Zeile, die an das Wartungsergebnis angehängt wird, wenn VACUUM nicht ausgeführt wurde."
+  }
 }

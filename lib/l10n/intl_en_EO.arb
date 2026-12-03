@@ -1827,5 +1827,47 @@
   "mediaServerPortInUse": "Pordo {port} jam estas uzata de alia aplikaĵo aŭ fenestro de Rune. Fermu ĝin, poste reŝaltu Plurmedian Servilon.",
   "mediaServerStartFailed": "Ne eblis lanĉi Plurmedian Servilon. Kontrolu viajn retajn agordojn, poste reprovu.",
   "broadcastPortInUse": "Pordo {port} jam estas uzata de alia aplikaĵo, do ĉi tiu aparato ne povas dissendi en la loka reto. Aliaj aparatoj ankoraŭ povas konekti per adreso. Fermu tiun aplikaĵon, poste reŝaltu dissendadon.",
-  "broadcastStartFailed": "Ne eblis dissendi ĉi tiun aparaton en la loka reto. Kontrolu vian retkonekton, poste reprovu."
+  "broadcastStartFailed": "Ne eblis dissendi ĉi tiun aparaton en la loka reto. Kontrolu vian retkonekton, poste reprovu.",
+  "databaseMaintenance": "Datumbaza Prizorgado",
+  "@databaseMaintenance": {
+    "description": "Titolo de la laboratori-agorda karto, kiu kompaktigas kaj purigas la bibliotekan datumbazon."
+  },
+  "databaseMaintenanceDescription": "Malgrandigas tro grandajn kovrilbildojn, maldensigas malnovajn metadatenajn devenregistrojn kaj reakiras neuzatan datumbazan spacon. Sekure relanĉebla iam ajn; estontaj purigadoj ankaŭ okazos ĉi tie.",
+  "@databaseMaintenanceDescription": {
+    "description": "Priskribo de la datumbaza prizorgada karto en la laboratoriaj agordoj."
+  },
+  "databaseMaintenanceRun": "Lanĉi prizorgadon",
+  "@databaseMaintenanceRun": {
+    "description": "Butono, kiu startigas la datumbazan prizorgadon."
+  },
+  "databaseMaintenanceRunning": "Prizorgado daŭras...",
+  "@databaseMaintenanceRunning": {
+    "description": "Progresoteksto montrata dum la datumbaza prizorgado daŭras."
+  },
+  "databaseMaintenanceResult": "Optimigitaj kovriloj: {covers}\nMaldensigitaj metadatenaj vicoj: {provenance}\nDatumbaza grando: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Resumo montrata post la datumbaza prizorgado: nombro de kovriloj, maldensigitaj metadatenaj vicoj kaj datumbaza grando antaŭ kaj post.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Neuzata spaco estis reakirita per VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Linio aldonata al la prizorgada rezulto kiam VACUUM okazis."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM estis preterlasita, do iom da neuzata spaco povas resti.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Linio aldonata al la prizorgada rezulto kiam VACUUM ne okazis."
+  }
 }

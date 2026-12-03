@@ -1825,5 +1825,47 @@
   "mediaServerPortInUse": "埠 {port} 為他器或他 Rune 視窗所占。閉之，復啟媒伺。",
   "mediaServerStartFailed": "媒伺不能啟。請察網路之設，而後復試。",
   "broadcastPortInUse": "埠 {port} 為他器所占，故不得廣播於區網。他器仍可憑址而連。閉彼器，復啟廣播。",
-  "broadcastStartFailed": "不得廣播於區網。請察網路之連，而後復試。"
+  "broadcastStartFailed": "不得廣播於區網。請察網路之連，而後復試。",
+  "databaseMaintenance": "庫籍繕治",
+  "@databaseMaintenance": {
+    "description": "壓縮清治庫籍之實驗室設定卡題。"
+  },
+  "databaseMaintenanceDescription": "斂過巨之封面，簡舊式元數據之源流，復庫籍閒置之隙。可屢行無患，後之滌盪亦行於此。",
+  "@databaseMaintenanceDescription": {
+    "description": "實驗室設定中庫籍繕治卡之說。"
+  },
+  "databaseMaintenanceRun": "行繕治",
+  "@databaseMaintenanceRun": {
+    "description": "啟庫籍繕治之鈕。"
+  },
+  "databaseMaintenanceRunning": "方繕治",
+  "@databaseMaintenanceRunning": {
+    "description": "繕治方行時所示之文。"
+  },
+  "databaseMaintenanceResult": "既善封面：{covers}\n既簡元數據之列：{provenance}\n庫籍之量：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "繕治既畢所陳之略：封面之數、既簡元數據之列、前後庫籍之量。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "既以 VACUUM 復閒置之隙。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "行 VACUUM 時附於繕治之果之文。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM 罷未行，閒置之隙或猶存。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "未行 VACUUM 時附於繕治之果之文。"
+  }
 }

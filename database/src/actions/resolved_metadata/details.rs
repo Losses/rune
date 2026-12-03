@@ -678,7 +678,7 @@ fn append_unique<T: PartialEq>(values: &mut Vec<T>, incoming: Vec<T>) -> bool {
 /// Stripping redundant file paths and skipping raw per-field provenance for
 /// `ALBUM` and `AUDIO` avoids bloating `music_metadata_details` by hundreds of
 /// megabytes on large libraries.
-fn encode_provenance(
+pub(crate) fn encode_provenance(
     scope: i32,
     provenance: &Option<MetadataProvenance>,
 ) -> Result<Option<String>> {

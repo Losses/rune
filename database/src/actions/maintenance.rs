@@ -1,0 +1,745 @@
+//! Library catalog maintenance: a pipeline of discrete cleanup passes.
+//!
+//! Each pass is a self-contained function returning its own count or outcome;
+//! append future legacy-data cleanup passes to [`run_database_maintenance`]
+//! and extend [`DatabaseMaintenanceReport`] with their results.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use metadata::cover_art::{COVER_ART_REENCODE_BYTES, get_primary_color, normalize_cover_art_bytes};
+use metadata::model::MetadataProvenance;
+use migration::catalog_identity;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
+    sea_query::{Condition, Expr},
+};
+use uuid::Uuid;
+
+use crate::actions::cover_art::attach_body;
+use crate::actions::resolved_metadata::encode_provenance;
+use crate::entities::{media_cover_art, media_files};
+use crate::sync::SeaOrmSyncStore;
+use crate::sync::model::{Collection, ObjectKey, PendingAuthor, author_sources_on};
+
+/// Outcome of one maintenance run over the open library's catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseMaintenanceReport {
+    pub covers_normalized: u64,
+    pub provenance_slimmed: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub vacuumed: bool,
+}
+
+/// Cover rows re-encoded per locked transaction.
+const COVER_BATCH_SIZE: u64 = 32;
+/// Detail rows slimmed per transaction.
+const PROVENANCE_BATCH_SIZE: u64 = 256;
+
+/// Run every maintenance pass in order and report what each one changed.
+pub async fn run_database_maintenance(
+    main_db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+) -> Result<DatabaseMaintenanceReport> {
+    checkpoint_wal(main_db).await;
+    let bytes_before = catalog_file_size(main_db).await;
+
+    let covers_normalized = normalize_oversized_covers(main_db, store).await?;
+    let provenance_slimmed = slim_legacy_provenance(main_db).await?;
+    let vacuumed = reclaim_space(main_db).await?;
+
+    checkpoint_wal(main_db).await;
+    let bytes_after = catalog_file_size(main_db).await;
+    Ok(DatabaseMaintenanceReport {
+        covers_normalized,
+        provenance_slimmed,
+        bytes_before,
+        bytes_after,
+        vacuumed,
+    })
+}
+
+/// Re-encode cover art bodies above the storage threshold, keeping the
+/// artwork sync identities coherent with the new bytes.
+async fn normalize_oversized_covers(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+) -> Result<u64> {
+    let mut normalized = 0u64;
+    let mut last_id = i32::MIN;
+    loop {
+        let rows = media_cover_art::Entity::find()
+            .filter(media_cover_art::Column::Id.gt(last_id))
+            .filter(Expr::cust_with_values(
+                "LENGTH(binary) > ?",
+                [COVER_ART_REENCODE_BYTES as i64],
+            ))
+            .order_by_asc(media_cover_art::Column::Id)
+            .limit(COVER_BATCH_SIZE)
+            .all(db)
+            .await?;
+        let Some(last) = rows.last() else { break };
+        last_id = last.id;
+
+        // Image decoding and re-encoding stay off the async workers. A row
+        // whose bytes do not decode is skipped, not fatal to the whole run.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let mut prepared = Vec::new();
+            for mut row in rows {
+                let original_len = row.binary.len();
+                let binary = std::mem::take(&mut row.binary);
+                match normalize_cover_art_bytes(binary) {
+                    Ok(bytes) if bytes.len() < original_len => {
+                        let primary_color = get_primary_color(&bytes);
+                        prepared.push((row, bytes, primary_color));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::warn!("Skipping cover art row {}: {error:#}", row.id);
+                    }
+                }
+            }
+            prepared
+        })
+        .await
+        .context("cover art normalization task failed")?;
+        if prepared.is_empty() {
+            continue;
+        }
+        normalized += apply_normalized_covers(db, store, prepared).await?;
+    }
+    Ok(normalized)
+}
+
+/// Commit one batch of re-encoded covers.
+///
+/// A published artwork's identity is the UUIDv5 of its BLAKE3 digest, so new
+/// bytes mean a new identity: attach the new artwork, repoint every track
+/// referencing the old one, retire the old row, and author all three changes
+/// in one locked transaction. Rows the sync source filter already excludes
+/// (no digest or no identity) only shrink their local body.
+async fn apply_normalized_covers(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+    prepared: Vec<(media_cover_art::Model, Vec<u8>, Option<i32>)>,
+) -> Result<u64> {
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let mut pending: Vec<PendingAuthor> = Vec::new();
+    let mut count = 0u64;
+    for (row, bytes, primary_color) in prepared {
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let size = bytes.len() as u64;
+        let identity = Uuid::parse_str(&row.source_uuid)
+            .ok()
+            .filter(|id| !id.is_nil());
+        match (row.content_hash.is_some(), identity) {
+            (true, Some(old_id)) => {
+                let new_id = catalog_identity::artwork(&digest);
+                attach_body(&tx, new_id, &digest, size, bytes, primary_color).await?;
+                let referencing = media_files::Entity::find()
+                    .filter(media_files::Column::CoverArtUuid.eq(&row.source_uuid))
+                    .all(&tx)
+                    .await?;
+                if !referencing.is_empty() {
+                    media_files::Entity::update_many()
+                        .col_expr(
+                            media_files::Column::CoverArtUuid,
+                            Expr::value(new_id.to_string()),
+                        )
+                        .filter(media_files::Column::CoverArtUuid.eq(&row.source_uuid))
+                        .exec(&tx)
+                        .await?;
+                    for file in referencing {
+                        pending.push(PendingAuthor::Source(ObjectKey {
+                            collection: Collection::Tracks,
+                            id: file.source_uuid.parse()?,
+                        }));
+                    }
+                }
+                media_cover_art::Entity::delete_by_id(row.id)
+                    .exec(&tx)
+                    .await?;
+                pending.push(PendingAuthor::Source(ObjectKey {
+                    collection: Collection::Artworks,
+                    id: new_id,
+                }));
+                pending.push(PendingAuthor::Remove(ObjectKey {
+                    collection: Collection::Artworks,
+                    id: old_id,
+                }));
+            }
+            _ => {
+                let mut update = media_cover_art::Entity::update_many()
+                    .col_expr(media_cover_art::Column::Binary, Expr::value(bytes))
+                    .filter(media_cover_art::Column::Id.eq(row.id));
+                if row.content_hash.is_some() {
+                    // Keep the digest describing the body even while the row
+                    // stays excluded from sync by its missing identity.
+                    update = update
+                        .col_expr(
+                            media_cover_art::Column::ContentHash,
+                            Expr::value(Some(digest)),
+                        )
+                        .col_expr(
+                            media_cover_art::Column::ContentSize,
+                            Expr::value(Some(size as i64)),
+                        );
+                }
+                update.exec(&tx).await?;
+            }
+        }
+        count += 1;
+    }
+    author_sources_on(&tx, store, &pending).await?;
+    tx.commit().await?;
+    Ok(count)
+}
+
+/// Rewrite legacy verbose provenance in `music_metadata_details` to the slim
+/// form the current writer stores: only the DISC `title` evidence, without
+/// file paths. Rows left with no detail at all are removed, matching the
+/// writer's invariant that a detail row carries at least one field.
+async fn slim_legacy_provenance(db: &DatabaseConnection) -> Result<u64> {
+    use crate::entities::music_metadata::details;
+    let mut slimmed = 0u64;
+    let mut last: Option<(i32, i32)> = None;
+    loop {
+        let mut query = details::Entity::find()
+            .filter(details::Column::Provenance.is_not_null())
+            .order_by_asc(details::Column::FileId)
+            .order_by_asc(details::Column::Scope)
+            .limit(PROVENANCE_BATCH_SIZE);
+        if let Some((file_id, scope)) = last {
+            query = query.filter(
+                Condition::any()
+                    .add(details::Column::FileId.gt(file_id))
+                    .add(
+                        Condition::all()
+                            .add(details::Column::FileId.eq(file_id))
+                            .add(details::Column::Scope.gt(scope)),
+                    ),
+            );
+        }
+        let rows = query.all(db).await?;
+        let Some(last_row) = rows.last() else { break };
+        last = Some((last_row.file_id, last_row.scope));
+
+        let tx = db.begin().await?;
+        for row in rows {
+            let Some(stored) = row.provenance.as_deref() else {
+                continue;
+            };
+            let parsed = match serde_json::from_str::<MetadataProvenance>(stored) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping provenance of file {} scope {}: {error:#}",
+                        row.file_id,
+                        row.scope
+                    );
+                    continue;
+                }
+            };
+            let rewritten = encode_provenance(row.scope, &Some(parsed))?;
+            if rewritten.as_deref() == Some(stored) {
+                continue;
+            }
+            let key = Condition::all()
+                .add(details::Column::FileId.eq(row.file_id))
+                .add(details::Column::Scope.eq(row.scope));
+            if rewritten.is_none() && row.artwork.is_none() && row.links.is_none() {
+                details::Entity::delete_many().filter(key).exec(&tx).await?;
+            } else {
+                details::Entity::update_many()
+                    .col_expr(details::Column::Provenance, Expr::value(rewritten))
+                    .filter(key)
+                    .exec(&tx)
+                    .await?;
+            }
+            slimmed += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok(slimmed)
+}
+
+/// Run `PRAGMA optimize` and, when the catalog is file-backed and the disk
+/// has room for a second copy, `VACUUM`. A failed or skipped VACUUM is
+/// reported, never fatal to the maintenance run.
+async fn reclaim_space(db: &DatabaseConnection) -> Result<bool> {
+    db.execute_unprepared("PRAGMA optimize")
+        .await
+        .context("PRAGMA optimize failed")?;
+    let Some(path) = catalog_path(db) else {
+        return Ok(false);
+    };
+    let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        return Ok(false);
+    };
+    if !has_room_to_vacuum(&path, metadata.len()) {
+        log::info!(
+            "Skipping VACUUM: not enough free disk space beside {}",
+            path.display()
+        );
+        return Ok(false);
+    }
+    match db.execute_unprepared("VACUUM").await {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            log::warn!("VACUUM did not complete: {error:#}");
+            Ok(false)
+        }
+    }
+}
+
+/// The catalog's SQLite file, or `None` for an in-memory database.
+fn catalog_path(db: &DatabaseConnection) -> Option<PathBuf> {
+    let path = db
+        .get_sqlite_connection_pool()
+        .connect_options()
+        .get_filename()
+        .to_path_buf();
+    (path != Path::new(":memory:") && !path.as_os_str().is_empty()).then_some(path)
+}
+
+async fn catalog_file_size(db: &DatabaseConnection) -> u64 {
+    let Some(path) = catalog_path(db) else {
+        return 0;
+    };
+    tokio::fs::metadata(&path)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+/// Fold the WAL back into the main file so size measurements cover it.
+/// Best effort: a busy checkpoint must not fail the maintenance run.
+async fn checkpoint_wal(db: &DatabaseConnection) {
+    if let Err(error) = db
+        .execute_unprepared("PRAGMA wal_checkpoint(TRUNCATE)")
+        .await
+    {
+        log::warn!("WAL checkpoint during maintenance failed: {error:#}");
+    }
+}
+
+/// VACUUM writes a full second copy of the database before replacing the
+/// original, so require at least the current size in free space.
+#[cfg(not(target_os = "ios"))]
+fn has_room_to_vacuum(path: &Path, size: u64) -> bool {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disk = disks
+        .iter()
+        .filter(|disk| canonical.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len());
+    match disk {
+        Some(disk) => disk.available_space() >= size,
+        // An unrecognizable mount is left to VACUUM's own error handling.
+        None => true,
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn has_room_to_vacuum(_path: &Path, _size: u64) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::cover_art::verify_body;
+    use crate::entities::music_metadata::details;
+    use crate::test_fixtures::fixtures::{disk_database, memory_database, open_library};
+    use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+    use rand::{Rng, SeedableRng};
+    use rust_decimal_macros::dec;
+    use sea_orm::{ActiveModelTrait, Set};
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    fn actor() -> Uuid {
+        Uuid::new_v4()
+    }
+
+    /// A smooth gradient with per-pixel jitter: too entropic for PNG to
+    /// compress below the storage threshold, yet small as JPEG once bounded
+    /// to 1024px, so a normalized cover never re-enters the scan.
+    fn opaque_png(width: u32, height: u32) -> Vec<u8> {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let img = RgbImage::from_fn(width, height, |x, y| {
+            let noise = rng.next_u32();
+            Rgb([
+                ((x / 8).min(255) as u8).wrapping_add((noise & 7) as u8),
+                ((y / 6).min(255) as u8).wrapping_add(((noise >> 3) & 7) as u8),
+                (((x + y) / 12).min(255) as u8).wrapping_add(((noise >> 6) & 7) as u8),
+            ])
+        });
+        let mut bytes = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn transparent_png(width: u32, height: u32) -> Vec<u8> {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(43);
+        let img = RgbaImage::from_fn(width, height, |x, y| {
+            let noise = rng.next_u32();
+            Rgba([
+                ((x / 8).min(255) as u8).wrapping_add((noise & 7) as u8),
+                ((y / 6).min(255) as u8).wrapping_add(((noise >> 3) & 7) as u8),
+                200,
+                if x < width / 2 { 128 } else { 255 },
+            ])
+        });
+        let mut bytes = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    /// Insert a cover row whose identity columns match its bytes, as the
+    /// scanner and migrations leave them.
+    async fn insert_cover(
+        db: &DatabaseConnection,
+        bytes: Vec<u8>,
+        published: bool,
+    ) -> media_cover_art::Model {
+        let size = bytes.len() as i64;
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let id = catalog_identity::artwork(&digest);
+        media_cover_art::ActiveModel {
+            file_hash: Set(format!("blake3:{digest}")),
+            binary: Set(bytes),
+            content_hash: Set(published.then_some(digest)),
+            content_size: Set(published.then_some(size)),
+            local_available: Set(published),
+            primary_color: Set(Some(0xFF102030u32 as i32)),
+            source_uuid: Set(if published {
+                id.to_string()
+            } else {
+                Uuid::nil().to_string()
+            }),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    async fn insert_track(
+        db: &DatabaseConnection,
+        cover_uuid: Option<String>,
+    ) -> media_files::Model {
+        media_files::ActiveModel {
+            file_name: Set("track.flac".to_owned()),
+            directory: Set("/music".to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set("hash".to_owned()),
+            last_modified: Set("2026-01-01T00:00:00Z".to_owned()),
+            sample_rate: Set(44_100),
+            duration: Set(dec!(180)),
+            local_available: Set(true),
+            content_hash: Set(Some("c".repeat(64))),
+            content_size: Set(Some(1024)),
+            source_uuid: Set(Uuid::new_v4().to_string()),
+            cover_art_uuid: Set(cover_uuid),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    /// The parent chain a `music_metadata_details` row needs under foreign keys.
+    async fn seed_track_for_details(db: &DatabaseConnection) -> i32 {
+        let file = insert_track(db, None).await;
+        let file_id = file.id;
+        db.execute_unprepared(&format!(
+            "INSERT INTO music_metadata_editions (id, directory_path, needs_review) \
+             VALUES ('edition-{file_id}', '/music', 0);
+             INSERT INTO music_metadata_discs (id, album_id, disc_number) \
+             VALUES ('disc-{file_id}', 'edition-{file_id}', 1);
+             INSERT INTO music_metadata_recordings (id) VALUES ('recording-{file_id}');
+             INSERT INTO music_metadata_audio \
+             (file_id, id, disc_id, recording_id, title, track_title_key, import_date) \
+             VALUES ({file_id}, 'audio-{file_id}', 'disc-{file_id}', 'recording-{file_id}', \
+             'Track', 'track', '2026-01-01T00:00:00Z');"
+        ))
+        .await
+        .unwrap();
+        file_id
+    }
+
+    async fn insert_details(
+        db: &DatabaseConnection,
+        file_id: i32,
+        scope: i32,
+        provenance: Option<String>,
+    ) {
+        details::ActiveModel {
+            file_id: Set(file_id),
+            scope: Set(scope),
+            artwork: Set(None),
+            links: Set(None),
+            provenance: Set(provenance),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    fn verbose_provenance() -> String {
+        serde_json::json!({
+            "title": [{
+                "kind": "audio_tag",
+                "key": "DISCSUBTITLE",
+                "path": "/music/track.flac",
+            }],
+            "artist": [{
+                "kind": "audio_tag",
+                "key": "ARTIST",
+                "path": "/music/track.flac",
+            }],
+        })
+        .to_string()
+    }
+
+    async fn cover_rows(db: &DatabaseConnection) -> Vec<media_cover_art::Model> {
+        media_cover_art::Entity::find().all(db).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_cover_shrinks_and_keeps_sync_consistent() {
+        let dir = TempDir::new().unwrap();
+        let actor = actor();
+        let db = disk_database(&dir.path().join("library.db"), actor)
+            .await
+            .unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        let original = opaque_png(2048, 1536);
+        assert!(original.len() > COVER_ART_REENCODE_BYTES);
+        let cover = insert_cover(&db, original.clone(), true).await;
+        let track = insert_track(&db, Some(cover.source_uuid.clone())).await;
+
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(report.covers_normalized, 1);
+
+        let rows = cover_rows(&db).await;
+        assert_eq!(rows.len(), 1, "the retired identity is gone");
+        let row = &rows[0];
+        assert!(row.binary.len() < original.len());
+        assert!(
+            row.binary.starts_with(&[0xFF, 0xD8]),
+            "opaque art becomes JPEG"
+        );
+        let decoded = image::load_from_memory(&row.binary).unwrap();
+        assert!(decoded.width() <= 1024 && decoded.height() <= 1024);
+
+        // The identity follows the new bytes, and every invariant the sync
+        // serving path checks holds.
+        let digest = blake3::hash(&row.binary).to_hex().to_string();
+        let new_id = catalog_identity::artwork(&digest);
+        assert_eq!(row.source_uuid, new_id.to_string());
+        assert_eq!(row.content_hash.as_deref(), Some(digest.as_str()));
+        assert_eq!(row.content_size, Some(row.binary.len() as i64));
+        assert!(row.local_available);
+        verify_body(new_id, &digest, row.binary.len() as u64, &row.binary).unwrap();
+
+        let track_after = media_files::Entity::find_by_id(track.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            track_after.cover_art_uuid.as_deref(),
+            Some(new_id.to_string().as_str())
+        );
+
+        // The store accepted the new artwork and the repointed track, and
+        // retired the old artwork.
+        let accepted = store
+            .get_on(
+                &db,
+                &ObjectKey {
+                    collection: Collection::Artworks,
+                    id: new_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(accepted.is_some_and(|record| record.value.is_some()));
+        let old_id: Uuid = cover.source_uuid.parse().unwrap();
+        let retired = store
+            .get_on(
+                &db,
+                &ObjectKey {
+                    collection: Collection::Artworks,
+                    id: old_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(retired.is_none_or(|record| record.value.is_none()));
+        let track_key = ObjectKey {
+            collection: Collection::Tracks,
+            id: track.source_uuid.parse().unwrap(),
+        };
+        let accepted_track = store.get_on(&db, &track_key).await.unwrap();
+        assert!(accepted_track.is_some_and(|record| record.value.is_some()));
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transparent_png_stays_png_with_alpha() {
+        let actor = actor();
+        let db = memory_database(actor).await.unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        let original = transparent_png(1600, 1600);
+        assert!(original.len() > COVER_ART_REENCODE_BYTES);
+        insert_cover(&db, original.clone(), true).await;
+
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(report.covers_normalized, 1);
+
+        let rows = cover_rows(&db).await;
+        let row = &rows[0];
+        assert!(row.binary.len() < original.len());
+        assert!(row.binary.starts_with(&[0x89, b'P', b'N', b'G']));
+        let decoded = image::load_from_memory(&row.binary).unwrap();
+        assert_eq!(decoded.dimensions(), (1024, 1024));
+        assert!(decoded.color().has_alpha());
+        assert!(decoded.to_rgba8().pixels().any(|p| p[3] < 255));
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_provenance_is_slimmed_to_disc_title() {
+        let actor = actor();
+        let db = memory_database(actor).await.unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        let file_id = seed_track_for_details(&db).await;
+        // AUDIO scope keeps no provenance at all any more.
+        insert_details(&db, file_id, 2, Some(verbose_provenance())).await;
+        // DISC scope keeps only the title evidence, without paths.
+        insert_details(&db, file_id, 1, Some(verbose_provenance())).await;
+
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(report.provenance_slimmed, 2);
+
+        let audio = details::Entity::find()
+            .filter(details::Column::FileId.eq(file_id))
+            .filter(details::Column::Scope.eq(2))
+            .one(&db)
+            .await
+            .unwrap();
+        assert!(audio.is_none(), "an empty detail row is removed");
+
+        let disc = details::Entity::find()
+            .filter(details::Column::FileId.eq(file_id))
+            .filter(details::Column::Scope.eq(1))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let provenance: MetadataProvenance =
+            serde_json::from_str(disc.provenance.as_deref().unwrap()).unwrap();
+        assert_eq!(provenance.keys().collect::<Vec<_>>(), ["title"]);
+        assert!(
+            provenance["title"]
+                .iter()
+                .all(|source| source.path.is_none())
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vacuum_reclaims_on_disk_space() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("library.db");
+        let actor = actor();
+        let db = disk_database(&path, actor).await.unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        // Bulk that is deleted before the run leaves free pages behind.
+        let bulk = insert_cover(&db, vec![0xAB; 4 * 1024 * 1024], false).await;
+        media_cover_art::Entity::delete_by_id(bulk.id)
+            .exec(&db)
+            .await
+            .unwrap();
+        checkpoint_wal(&db).await;
+        let size_with_hole = tokio::fs::metadata(&path).await.unwrap().len();
+
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert!(report.vacuumed);
+        assert!(report.bytes_before >= size_with_hole);
+        assert!(
+            report.bytes_after < report.bytes_before,
+            "{} -> {}",
+            report.bytes_before,
+            report.bytes_after
+        );
+        assert!(tokio::fs::metadata(&path).await.unwrap().len() < size_with_hole);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rerunning_is_a_no_op() {
+        let dir = TempDir::new().unwrap();
+        let actor = actor();
+        let db = disk_database(&dir.path().join("library.db"), actor)
+            .await
+            .unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        insert_cover(&db, opaque_png(2048, 1536), true).await;
+        let file_id = seed_track_for_details(&db).await;
+        insert_details(&db, file_id, 1, Some(verbose_provenance())).await;
+
+        let first = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(first.covers_normalized, 1);
+        assert_eq!(first.provenance_slimmed, 1);
+
+        let covers_before = cover_rows(&db).await;
+        let details_before = details::Entity::find().all(&db).await.unwrap();
+        let second = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(second.covers_normalized, 0);
+        assert_eq!(second.provenance_slimmed, 0);
+        assert_eq!(cover_rows(&db).await, covers_before);
+        assert_eq!(
+            details::Entity::find().all(&db).await.unwrap(),
+            details_before
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_database_reports_no_vacuum_and_undecodable_art_is_skipped() {
+        let actor = actor();
+        let db = memory_database(actor).await.unwrap();
+        let library = open_library(db.clone(), actor, None).await.unwrap();
+        let store = library.record_store();
+
+        insert_cover(&db, b"not an image at all".to_vec(), false).await;
+        let report = run_database_maintenance(&db, &store).await.unwrap();
+        assert_eq!(report.covers_normalized, 0);
+        assert!(!report.vacuumed);
+        assert_eq!(report.bytes_before, 0);
+        assert_eq!(report.bytes_after, 0);
+        assert_eq!(cover_rows(&db).await.len(), 1);
+        db.close().await.unwrap();
+    }
+}

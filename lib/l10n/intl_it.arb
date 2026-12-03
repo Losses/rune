@@ -1827,5 +1827,47 @@
   "mediaServerPortInUse": "La porta {port} è già in uso da un'altra app o finestra di Rune. Chiudila, quindi riattiva Server Multimediale.",
   "mediaServerStartFailed": "Impossibile avviare Server Multimediale. Controlla le impostazioni di rete, quindi riprova.",
   "broadcastPortInUse": "La porta {port} è già in uso da un'altra app, quindi questo dispositivo non può trasmettere sulla rete locale. Gli altri dispositivi possono comunque connettersi tramite indirizzo. Chiudi l'app, quindi riattiva la trasmissione.",
-  "broadcastStartFailed": "Impossibile trasmettere questo dispositivo sulla rete locale. Controlla la connessione di rete, quindi riprova."
+  "broadcastStartFailed": "Impossibile trasmettere questo dispositivo sulla rete locale. Controlla la connessione di rete, quindi riprova.",
+  "databaseMaintenance": "Manutenzione del database",
+  "@databaseMaintenance": {
+    "description": "Titolo della scheda delle impostazioni del laboratorio che compatta e pulisce il database della libreria."
+  },
+  "databaseMaintenanceDescription": "Riduce le copertine troppo grandi, alleggerisce le provenienze legacy dei metadati e recupera lo spazio inutilizzato del database. Si può eseguire di nuovo in qualsiasi momento; anche le future pulizie verranno eseguite qui.",
+  "@databaseMaintenanceDescription": {
+    "description": "Descrizione della scheda di manutenzione del database nelle impostazioni del laboratorio."
+  },
+  "databaseMaintenanceRun": "Esegui manutenzione",
+  "@databaseMaintenanceRun": {
+    "description": "Pulsante che avvia il passaggio di manutenzione del database."
+  },
+  "databaseMaintenanceRunning": "Manutenzione in corso...",
+  "@databaseMaintenanceRunning": {
+    "description": "Testo di avanzamento mostrato durante l'esecuzione della manutenzione."
+  },
+  "databaseMaintenanceResult": "Copertine ottimizzate: {covers}\nRighe di metadati alleggerite: {provenance}\nDimensione del database: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Riepilogo mostrato al termine della manutenzione: numero di copertine, righe di metadati alleggerite e dimensione del database prima e dopo.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Lo spazio inutilizzato è stato recuperato con VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Riga aggiunta al risultato della manutenzione quando VACUUM è stato eseguito."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM è stato saltato, quindi potrebbe rimanere spazio inutilizzato.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Riga aggiunta al risultato della manutenzione quando VACUUM non è stato eseguito."
+  }
 }
