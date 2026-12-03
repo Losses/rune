@@ -262,6 +262,9 @@ pub struct NodeContext {
     pub gui_broadcaster: Arc<dyn Broadcaster>,
     handoff_playback_events: broadcast::Sender<HandoffPlaybackEvent>,
     pub renderer_link: Arc<StdMutex<Option<Arc<RendererLink>>>>,
+    /// A duplicate attach waits for the transition already running. Detach stays outside this
+    /// lock so it can still supersede that transition.
+    renderer_attachment: Mutex<()>,
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
     #[cfg(target_os = "linux")]
@@ -650,6 +653,7 @@ impl NodeContext {
             handoff_playback_events,
             websocket_service,
             renderer_link,
+            renderer_attachment: Mutex::new(()),
             ui_library,
             current_player,
             #[cfg(target_os = "linux")]
@@ -1029,7 +1033,20 @@ impl NodeContext {
         self.session()?.queue_for_library(library_id).await
     }
 
+    async fn require_attached_renderer(self: &Arc<Self>, id: Uuid) -> Result<Arc<RendererLink>> {
+        match self.renderer_link()? {
+            Some(link) if link.id() == id && !link.is_closed() => Ok(link),
+            Some(link) if link.id() == id => {
+                // Its loss may have run before installation. Do not leave a closed link selected.
+                self.renderer_link_lost(id).await;
+                Err(ExpectedRequestError::PlayerChanged.into())
+            }
+            _ => Err(ExpectedRequestError::PlayerChanged.into()),
+        }
+    }
+
     pub async fn attach_renderer(self: &Arc<Self>, fingerprint: &str) -> Result<()> {
+        let _attachment = self.renderer_attachment.lock().await;
         if let Some(link) = self.renderer_link()?
             && link.fingerprint() == fingerprint
             && !link.is_closed()
@@ -1041,6 +1058,7 @@ impl NodeContext {
                 }),
             });
             self.publish_capabilities()?;
+            self.require_attached_renderer(link.id()).await?;
             return Ok(());
         }
         let (link, alias) = self
@@ -1053,14 +1071,18 @@ impl NodeContext {
             link.close();
             return Err(error).context("Pause previously attached renderer");
         }
+        let id = link.id();
+        // Detach can take this link while the local player is pausing or while the
+        // renderer refreshes. Only acknowledge the attachment this request installed.
         let previous_player = self.current_player_snapshot()?;
         self.install_renderer_link(link, alias)?;
         self.transition_current_player(previous_player, self.current_player()?)
             .await?;
+        let link = self.require_attached_renderer(id).await?;
         self.publish_capabilities()?;
-        if let Some(link) = self.renderer_link()?
-            && let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await
-        {
+        let refreshed = link.call(&RefreshSessionRequest { call_id: None }).await;
+        self.require_attached_renderer(id).await?;
+        if let Err(error) = refreshed {
             log::warn!("Renderer attached, but its state refresh failed: {error:#}");
         }
         Ok(())
