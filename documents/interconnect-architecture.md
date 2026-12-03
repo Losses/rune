@@ -104,6 +104,7 @@ Casting makes another device's player the current player. The library stays on t
 - A cast sends items, never a query. Casting a mix resolves the mix query on this device and sends the result, because the query depends on this device's catalog. Large results are sent in batches.
 - Playback depends on the source staying reachable. If the device that holds the library leaves the network, the target can continue only with items it has buffered or kept as offline copies.
 - Before sending, this device runs a preflight check so the user sees whether the cast can work (chapter 5).
+- When a cast switches the current player, it waits for the target attachment to succeed before sending the load. If the target is detached, replaced or disconnected before the attachment is confirmed, the request fails with a typed conflict and the cast does not send the load.
 - If the target may read a library but its copy does not hold some of the cast tracks yet, it loads the tracks it holds and starts playing; the user is told how many tracks were left out because the target does not have them yet.
 
 While another device is the player, its status and queue replace this device's in the UI, and this device's own session is paused. If the connection drops, the UI shows this device's own session again and says that the connection was lost.
