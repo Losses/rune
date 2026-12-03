@@ -33,23 +33,15 @@ class ProgressButton extends StatelessWidget {
             ),
           ),
         ),
-        const SizedBox(
-          width: 8,
-        ),
-        Text(title)
+        const SizedBox(width: 8),
+        Text(title),
       ],
     );
 
     if (filled == true) {
-      FilledButton(
-        onPressed: onPressed,
-        child: child,
-      );
+      FilledButton(onPressed: onPressed, child: child);
     }
 
-    return Button(
-      onPressed: onPressed,
-      child: child,
-    );
+    return Button(onPressed: onPressed, child: child);
   }
 }

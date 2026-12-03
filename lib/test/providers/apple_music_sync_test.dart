@@ -26,6 +26,8 @@ const _summary = AppleMusicSyncSummary(
   localOnlyDeletedPlaylists: 0,
   localOnlyKeptPlaylists: 0,
   readOnlyPlaylistEdits: 0,
+  localOnlyLikes: 0,
+  accountChanged: false,
 );
 
 SyncAppleMusicLibraryResponse _response([AppleMusicSyncFailure? failure]) =>
@@ -38,11 +40,15 @@ void main() {
   late Map<String, Completer<SyncAppleMusicLibraryResponse>> pending;
   late LibraryManagerProvider manager;
   late int notifications;
+  late List<(String, bool)> saved;
+  late List<Completer<void>> saving;
 
   setUp(() {
     requested = [];
     pending = {};
     notifications = 0;
+    saved = [];
+    saving = [];
     manager = LibraryManagerProvider(
       sendScanRequest: (_) {},
       libraryTaskStates: const Stream.empty(),
@@ -51,6 +57,12 @@ void main() {
         requested.add(libraryId);
         return (pending[libraryId] = Completer<SyncAppleMusicLibraryResponse>())
             .future;
+      },
+      setAppleMusicSyncMixes: (libraryId, enabled) {
+        saved.add((libraryId, enabled));
+        final done = Completer<void>();
+        saving.add(done);
+        return done.future;
       },
     )..addListener(() => notifications++);
   });
@@ -124,5 +136,57 @@ void main() {
     pending['a']!.complete(_response());
 
     expect((await sync).failure, isNull);
+  });
+
+  test('a sync flow counts as syncing from its start to its end', () async {
+    final step = Completer<void>();
+    var runs = 0;
+    Future<void> flow() async {
+      runs++;
+      await step.future;
+    }
+
+    final first = manager.runAppleMusicSync('a', flow);
+    expect(manager.isAppleMusicSyncing('a'), isTrue);
+    expect(manager.isAppleMusicSyncing('b'), isFalse);
+    // A click while it runs joins it.
+    expect(manager.runAppleMusicSync('a', flow), same(first));
+    expect(runs, 1);
+
+    step.complete();
+    await first;
+    expect(manager.isAppleMusicSyncing('a'), isFalse);
+
+    // A flow that throws ends too.
+    final failing = manager.runAppleMusicSync('a', () async {
+      throw StateError('no');
+    });
+    await expectLater(failing, throwsStateError);
+    expect(manager.isAppleMusicSyncing('a'), isFalse);
+  });
+
+  test('whether mixes sync shows what is saved, and goes back when a save '
+      'fails', () async {
+    expect(manager.appleMusicSyncMixes('a', null), isFalse);
+    expect(manager.appleMusicSyncMixes('a', true), isTrue);
+
+    final save = manager.setAppleMusicSyncMixes('a', true);
+    expect(manager.isSavingAppleMusicSyncMixes('a'), isTrue);
+    expect(manager.appleMusicSyncMixes('a', false), isTrue);
+    // A second change while one is saved is not made.
+    await manager.setAppleMusicSyncMixes('a', false);
+    expect(saved, [('a', true)]);
+
+    saving.removeAt(0).complete();
+    await save;
+    expect(manager.isSavingAppleMusicSyncMixes('a'), isFalse);
+    // Saved here, it is shown before the record catches up.
+    expect(manager.appleMusicSyncMixes('a', false), isTrue);
+
+    final failed = manager.setAppleMusicSyncMixes('a', false);
+    saving.removeAt(0).completeError(TimeoutException('no answer'));
+    await expectLater(failed, throwsA(isA<TimeoutException>()));
+    expect(manager.isSavingAppleMusicSyncMixes('a'), isFalse);
+    expect(manager.appleMusicSyncMixes('a', false), isTrue);
   });
 }

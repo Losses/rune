@@ -19,6 +19,8 @@ AppleMusicSyncSummary _summary({
   int localOnlyDeletedPlaylists = 0,
   int localOnlyKeptPlaylists = 0,
   int readOnlyPlaylistEdits = 0,
+  int localOnlyLikes = 0,
+  bool accountChanged = false,
 }) => AppleMusicSyncSummary(
   likesPushed: changed,
   unlikesPushed: changed,
@@ -41,6 +43,8 @@ AppleMusicSyncSummary _summary({
   localOnlyDeletedPlaylists: localOnlyDeletedPlaylists,
   localOnlyKeptPlaylists: localOnlyKeptPlaylists,
   readOnlyPlaylistEdits: readOnlyPlaylistEdits,
+  localOnlyLikes: localOnlyLikes,
+  accountChanged: accountChanged,
 );
 
 void main() {
@@ -107,6 +111,23 @@ void main() {
         '2 songs are not in the Apple Music catalog, so they could not be '
         'added to Apple Music.\n'
         '1 item could not be synced and will be tried again at the next sync.',
+      );
+    });
+
+    test('tells of likes kept from a dislike and of another account', () {
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(localOnlyLikes: 2, accountChanged: true),
+        ),
+        '${_en.appleMusicSyncAccountChanged}\n'
+        '\n'
+        '2 songs you like in Rune are disliked on Apple Music, so their likes '
+        'stay in Rune only.',
+      );
+      expect(
+        appleMusicSyncReport(_en, _summary(changed: 1, accountChanged: true)),
+        _en.appleMusicSyncAccountChanged,
       );
     });
 

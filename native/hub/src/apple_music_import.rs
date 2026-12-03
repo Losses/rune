@@ -8,7 +8,7 @@ use apple_music::models::LibraryPlaylist;
 
 use crate::apple_music_account;
 use crate::apple_music_binding::{AppleMusicBinding, SongRef, is_library_song, listed_track};
-use crate::apple_music_sync;
+use crate::apple_music_sync::{self, state::SyncState};
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
 
 /// How many songs of the library have their ratings read in one step.
@@ -46,19 +46,19 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
     if !ready {
         return;
     }
-    // The playlist that holds the catalog songs of Rune's mixes and likes is Rune's, not one of
-    // the user's.
-    let holding = match apple_music_sync::state::read(binding).await {
-        Ok(state) => state.and_then(|state| state.holding_playlist_id),
+    // The playlist that holds the catalog songs of Rune's mixes is Rune's, not one of the
+    // user's, and a playlist a sync noted as deleted in Rune stays out.
+    let synced = match apple_music_sync::state::read(binding).await {
+        Ok(state) => state.unwrap_or_default(),
         Err(error) => {
             log::warn!("Could not read the Apple Music sync state for the import: {error:#}");
-            None
+            Default::default()
         }
     };
     let mut imported = Vec::new();
     let mut liked = None;
     if !binding.rune_playlists.imported().await {
-        match import_playlists(binding, changes, read.take(), holding.as_deref()).await {
+        match import_playlists(binding, changes, read.take(), &synced).await {
             Ok((complete, playlists, made)) => {
                 read = Some(playlists);
                 imported = made;
@@ -94,7 +94,7 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
     if binding.token_changes() != changes {
         read = None;
     } else {
-        apple_music_sync::note_import(binding, &imported, liked.as_deref()).await;
+        apple_music_sync::note_import(binding, &imported, liked.as_deref(), read.as_deref()).await;
     }
     apple_music_account::note(binding, read.as_deref()).await;
 }
@@ -102,8 +102,9 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
 /// Imports the playlists of the library into Rune's, with their names and their songs in order,
 /// in the group of Apple Music's playlists, from `read` or else as Apple has them now. Every
 /// playlist of the library comes in, those the user cannot change too, as the Favourite Songs or
-/// one subscribed to, but the one that holds the catalog songs of Rune's mixes and likes,
-/// `holding` or one named as it is (see `apple_music_sync::is_holding_playlist`). Each is
+/// one subscribed to, but the one that holds the catalog songs of Rune's mixes (see
+/// `apple_music_sync::is_holding_playlist`) and those a sync noted as deleted in Rune, both as
+/// `synced`, the sync state, says. Each is
 /// written whole as it is imported, so an import cut short imports what is still missing at the
 /// next sign-in and nothing twice, and the lists that show the playlists reload. The playlists
 /// are read one after another, so the import adds little to what Apple is asked at once. One
@@ -114,7 +115,7 @@ async fn import_playlists(
     binding: &AppleMusicBinding,
     changes: u64,
     read: Option<Vec<LibraryPlaylist>>,
-    holding: Option<&str>,
+    synced: &SyncState,
 ) -> Result<(bool, Vec<LibraryPlaylist>, Vec<LibraryPlaylist>)> {
     let playlists = match read {
         Some(playlists) => playlists,
@@ -134,7 +135,11 @@ async fn import_playlists(
     let mut made = Vec::new();
     for (idx, playlist) in playlists.iter().enumerate() {
         if imported.contains(&playlist.id)
-            || apple_music_sync::is_holding_playlist(playlist, holding)
+            || synced.deleted_apple_playlists.contains(&playlist.id)
+            || apple_music_sync::is_holding_playlist(
+                playlist,
+                synced.holding_playlist_id.as_deref(),
+            )
         {
             continue;
         }
@@ -341,9 +346,14 @@ mod tests {
             );
         let (_dir, binding) = signed_in_binding(&fixtures);
 
-        let err = import_playlists(&binding, binding.token_changes(), None, None)
-            .await
-            .unwrap_err();
+        let err = import_playlists(
+            &binding,
+            binding.token_changes(),
+            None,
+            &SyncState::default(),
+        )
+        .await
+        .unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("reading library playlist list"), "{text}");
         assert!(text.contains("Apple Music refused the request"), "{text}");

@@ -33,6 +33,16 @@ pub(crate) struct SyncState {
     /// nowhere else in the user's Apple Music, once one was made or found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) holding_playlist_id: Option<String>,
+    /// The songs Rune likes that Apple dislikes, which stay liked in Rune only, by song key, so
+    /// each is told of once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) kept_likes: BTreeSet<String>,
+    /// Some ids of the account the state is of (see `AccountMark`); None before it was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account: Option<AccountMark>,
+    /// Whether a sync was made, after which an import adds nothing to the state.
+    #[serde(default)]
+    pub(crate) synced: bool,
 }
 
 impl Default for SyncState {
@@ -43,7 +53,70 @@ impl Default for SyncState {
             playlists: Vec::new(),
             deleted_apple_playlists: BTreeSet::new(),
             holding_playlist_id: None,
+            kept_likes: BTreeSet::new(),
+            account: None,
+            synced: false,
         }
+    }
+}
+
+impl SyncState {
+    /// Whether it holds a base of anything, which a sync compares Apple and Rune with.
+    pub(crate) fn has_base(&self) -> bool {
+        self.likes.is_some() || !self.playlists.is_empty()
+    }
+}
+
+/// How many ids of each kind an `AccountMark` keeps.
+const MARK_IDS: usize = 16;
+
+/// Some ids of the songs and playlists of an Apple Music library, which are its account's alone:
+/// the smallest of those known, so mostly the same ones are kept as the library changes. The ids
+/// of another account's library share none of them, which tells a state of the account signed in
+/// before (see `apple_music_account`, which tells the account of left records the same way).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AccountMark {
+    #[serde(default)]
+    pub(crate) songs: Vec<String>,
+    #[serde(default)]
+    pub(crate) playlists: Vec<String>,
+}
+
+impl AccountMark {
+    /// The mark of a library that holds the library songs `songs` and the playlists `playlists`.
+    pub(crate) fn of<'a>(
+        songs: impl IntoIterator<Item = &'a str>,
+        playlists: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let smallest = |ids: &mut dyn Iterator<Item = &'a str>| {
+            let ids: BTreeSet<&str> = ids.collect();
+            ids.into_iter()
+                .take(MARK_IDS)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        Self {
+            songs: smallest(&mut songs.into_iter().filter(|id| is_library_song_id(id))),
+            playlists: smallest(&mut playlists.into_iter().filter(|id| id.starts_with("p."))),
+        }
+    }
+
+    /// Whether a library that holds `songs` and `playlists` is of the account this marks. A mark
+    /// without ids, or a library without any, cannot tell, and counts as the same account.
+    pub(crate) fn matches(
+        &self,
+        songs: &std::collections::HashSet<&str>,
+        playlists: &std::collections::HashSet<&str>,
+    ) -> bool {
+        let known = !self.songs.is_empty() || !self.playlists.is_empty();
+        let holds_any = !songs.is_empty() || !playlists.is_empty();
+        !known
+            || !holds_any
+            || self.songs.iter().any(|id| songs.contains(id.as_str()))
+            || self
+                .playlists
+                .iter()
+                .any(|id| playlists.contains(id.as_str()))
     }
 }
 
@@ -146,16 +219,25 @@ impl SongKeys {
                     .insert(track.to_owned(), catalog_id.to_owned());
             }
         }
+        // The copy the song list names of a catalog song first, then each library song in the
+        // order the list holds them: the copy chosen does not change from one read to the next.
         for (catalog_id, library_id) in songs.twins() {
             keys.catalog_of
                 .entry(library_id.to_owned())
                 .or_insert_with(|| catalog_id.to_owned());
-        }
-        for (library_id, catalog_id) in &keys.catalog_of {
             if keys.in_library.contains(library_id) {
                 keys.library_of
+                    .entry(catalog_id.to_owned())
+                    .or_insert_with(|| library_id.to_owned());
+            }
+        }
+        for (track, _) in songs.entries() {
+            if let Some(catalog_id) = keys.catalog_of.get(track)
+                && keys.in_library.contains(track)
+            {
+                keys.library_of
                     .entry(catalog_id.clone())
-                    .or_insert_with(|| library_id.clone());
+                    .or_insert_with(|| track.to_owned());
             }
         }
         keys
@@ -191,6 +273,11 @@ impl SongKeys {
     /// The keys of the songs of `entries`, in order.
     pub(crate) fn of_entries(&self, entries: &[StoredEntry]) -> Vec<String> {
         entries.iter().map(|entry| self.key(&entry.track)).collect()
+    }
+
+    /// The library songs the library holds now.
+    pub(crate) fn library_songs(&self) -> impl Iterator<Item = &str> {
+        self.in_library.iter().map(String::as_str)
     }
 
     /// Whether the library holds the library song `track` now.

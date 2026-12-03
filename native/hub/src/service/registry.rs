@@ -228,7 +228,9 @@ impl ServiceRegistry {
         }
     }
 
-    fn hold_apple_music(&self, record_id: LibraryRecordId) -> Arc<AppleMusicBinding> {
+    /// The Apple Music binding of the library of `record_id`, made if this device holds none yet,
+    /// as `hold` makes it.
+    pub(crate) fn hold_apple_music(&self, record_id: LibraryRecordId) -> Arc<AppleMusicBinding> {
         self.access_policy.keep_on_this_device(record_id.0);
         let mut made = false;
         let binding = Arc::clone(self.apple_music().entry(record_id).or_insert_with(|| {

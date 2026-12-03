@@ -41,45 +41,68 @@ pub(crate) enum LikeAction {
 /// sync of the likes was made yet, which joins both sides: Apple's likes come into Rune, Rune's
 /// go to Apple, and a song liked on Apple that Rune unliked is unliked on Apple, as Rune wins.
 /// Since the last sync, a side that changed is followed by the other; when both did they agree,
-/// as a like is either on or off. A dislike on Apple counts as not liked, and is never removed:
-/// only a song Apple has liked is unliked there.
+/// as a like is either on or off. Rune changed a song only when its likes hold a decision about
+/// it: a song Rune has no entry of, as one whose key changed, did not change.
+///
+/// A dislike on Apple is the user's own and is never written over: it counts as not liked, a
+/// song Apple dislikes is never liked there nor unliked, and a like Rune has of it stays in Rune
+/// only (see `kept_from_dislike`).
 pub(crate) fn like_action(base: Option<bool>, rune: RuneLike, apple: AppleRating) -> LikeAction {
-    let liked_in_rune = rune == RuneLike::Liked;
     let liked_on_apple = apple == AppleRating::Liked;
     let Some(base) = base else {
         return match (rune, apple) {
             (RuneLike::Unliked, AppleRating::Liked) => LikeAction::UnlikeOnApple,
             (RuneLike::Unknown, AppleRating::Liked) => LikeAction::LikeInRune,
-            (RuneLike::Liked, AppleRating::Disliked | AppleRating::Unrated) => {
-                LikeAction::LikeOnApple
-            }
+            (RuneLike::Liked, AppleRating::Unrated) => LikeAction::LikeOnApple,
             _ => LikeAction::Nothing,
         };
     };
+    let liked_in_rune = liked_in_rune(Some(base), rune);
     match (liked_in_rune == base, liked_on_apple == base) {
         // Apple alone changed.
         (true, false) if liked_on_apple => LikeAction::LikeInRune,
         (true, false) => LikeAction::UnlikeInRune,
         // Rune alone changed.
-        (false, true) if liked_in_rune => LikeAction::LikeOnApple,
+        (false, true) if liked_in_rune && apple == AppleRating::Unrated => LikeAction::LikeOnApple,
         (false, true) if liked_on_apple => LikeAction::UnlikeOnApple,
         _ => LikeAction::Nothing,
     }
 }
 
+/// Whether Rune likes the song: as its likes decided, or as the last sync left it when they
+/// hold no decision about it.
+fn liked_in_rune(base: Option<bool>, rune: RuneLike) -> bool {
+    match rune {
+        RuneLike::Liked => true,
+        RuneLike::Unliked => false,
+        RuneLike::Unknown => base.unwrap_or(false),
+    }
+}
+
+/// Whether Rune keeps a like of a song Apple dislikes in Rune only: nothing is written either
+/// way, and the summary tells the user.
+pub(crate) fn kept_from_dislike(base: Option<bool>, rune: RuneLike, apple: AppleRating) -> bool {
+    apple == AppleRating::Disliked
+        && liked_in_rune(base, rune)
+        && like_action(base, rune, apple) == LikeAction::Nothing
+}
+
 /// Whether the song is liked by both sides once `action` was done, which is the base of the next
 /// sync; when doing it failed, the side it was to change still holds what it held, and the base
-/// is that, so the next sync does it again.
+/// is that, so the next sync does it again. A song left alone is liked by both only when both
+/// like it: a like Rune keeps of a song Apple dislikes is not, so the next sync leaves it alone
+/// too.
 pub(crate) fn liked_after(
+    base: Option<bool>,
     action: LikeAction,
     done: bool,
     rune: RuneLike,
     apple: AppleRating,
 ) -> bool {
-    let liked_in_rune = rune == RuneLike::Liked;
+    let liked_in_rune = liked_in_rune(base, rune);
     let liked_on_apple = apple == AppleRating::Liked;
     match (action, done) {
-        (LikeAction::Nothing, _) => liked_in_rune,
+        (LikeAction::Nothing, _) => liked_in_rune && liked_on_apple,
         (LikeAction::LikeInRune | LikeAction::LikeOnApple, true) => true,
         (LikeAction::UnlikeInRune | LikeAction::UnlikeOnApple, true) => false,
         (LikeAction::LikeInRune | LikeAction::UnlikeInRune, false) => liked_in_rune,
@@ -426,6 +449,10 @@ mod tests {
     use LikeAction as L;
     use RuneLike as R;
 
+    const BASES: [Option<bool>; 3] = [None, Some(true), Some(false)];
+    const RUNE: [RuneLike; 3] = [R::Liked, R::Unliked, R::Unknown];
+    const APPLE: [AppleRating; 3] = [A::Liked, A::Disliked, A::Unrated];
+
     #[test]
     fn with_a_base_a_side_that_changed_is_followed() {
         // Apple alone changed.
@@ -445,21 +472,17 @@ mod tests {
             like_action(Some(true), R::Liked, A::Disliked),
             L::UnlikeInRune
         );
+        assert_eq!(
+            like_action(Some(true), R::Unknown, A::Unrated),
+            L::UnlikeInRune
+        );
         // Rune alone changed.
         assert_eq!(
             like_action(Some(false), R::Liked, A::Unrated),
             L::LikeOnApple
         );
         assert_eq!(
-            like_action(Some(false), R::Liked, A::Disliked),
-            L::LikeOnApple
-        );
-        assert_eq!(
             like_action(Some(true), R::Unliked, A::Liked),
-            L::UnlikeOnApple
-        );
-        assert_eq!(
-            like_action(Some(true), R::Unknown, A::Liked),
             L::UnlikeOnApple
         );
         // Both changed alike, or neither did.
@@ -470,21 +493,72 @@ mod tests {
     }
 
     #[test]
-    fn a_dislike_on_apple_is_never_removed() {
-        for base in [None, Some(true), Some(false)] {
-            for rune in [R::Liked, R::Unliked, R::Unknown] {
-                for apple in [A::Disliked, A::Unrated] {
-                    assert_ne!(
-                        like_action(base, rune, apple),
-                        L::UnlikeOnApple,
-                        "{base:?} {rune:?} {apple:?}"
+    fn a_song_rune_holds_no_decision_about_did_not_change_in_rune() {
+        // As when the key a like was kept under no longer names the song.
+        assert_eq!(like_action(Some(true), R::Unknown, A::Liked), L::Nothing);
+        assert!(liked_after(
+            Some(true),
+            L::Nothing,
+            true,
+            R::Unknown,
+            A::Liked
+        ));
+        assert_eq!(like_action(Some(false), R::Unknown, A::Unrated), L::Nothing);
+        assert_eq!(
+            like_action(Some(false), R::Unknown, A::Disliked),
+            L::Nothing
+        );
+        // Only a decision of Rune's unlikes on Apple.
+        for base in BASES {
+            for apple in APPLE {
+                assert_ne!(like_action(base, R::Unknown, apple), L::UnlikeOnApple);
+                assert_ne!(like_action(base, R::Unknown, apple), L::LikeOnApple);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dislike_on_apple_is_never_written_over() {
+        for base in BASES {
+            for rune in RUNE {
+                let action = like_action(base, rune, A::Disliked);
+                assert!(
+                    matches!(action, L::Nothing | L::UnlikeInRune),
+                    "{base:?} {rune:?}: {action:?}"
+                );
+                // Whatever it did, the next sync writes nothing to Apple either.
+                for done in [true, false] {
+                    let next = Some(liked_after(base, action, done, rune, A::Disliked));
+                    let rune = match (action, done) {
+                        (L::UnlikeInRune, true) => R::Unliked,
+                        _ => rune,
+                    };
+                    assert!(
+                        matches!(
+                            like_action(next, rune, A::Disliked),
+                            L::Nothing | L::UnlikeInRune
+                        ),
+                        "{base:?} {rune:?} {done}"
                     );
                 }
             }
         }
-        // Rune that never liked the song leaves a dislike alone.
-        assert_eq!(like_action(None, R::Unliked, A::Disliked), L::Nothing);
-        assert_eq!(like_action(None, R::Unknown, A::Disliked), L::Nothing);
+        // A like of Rune's stays in Rune, and is not taken back by the next sync.
+        for base in [None, Some(false)] {
+            assert!(kept_from_dislike(base, R::Liked, A::Disliked));
+            assert!(!liked_after(base, L::Nothing, true, R::Liked, A::Disliked));
+            assert_eq!(like_action(Some(false), R::Liked, A::Disliked), L::Nothing);
+        }
+        assert!(!kept_from_dislike(None, R::Unliked, A::Disliked));
+        assert!(!kept_from_dislike(Some(true), R::Liked, A::Disliked));
+        // Nor is anything but a like ever unliked on Apple.
+        for base in BASES {
+            for rune in RUNE {
+                for apple in [A::Disliked, A::Unrated] {
+                    assert_ne!(like_action(base, rune, apple), L::UnlikeOnApple);
+                }
+            }
+        }
     }
 
     #[test]
@@ -495,35 +569,36 @@ mod tests {
         assert_eq!(like_action(None, R::Liked, A::Liked), L::Nothing);
         assert_eq!(like_action(None, R::Unliked, A::Unrated), L::Nothing);
         assert_eq!(like_action(None, R::Unknown, A::Unrated), L::Nothing);
+        assert_eq!(like_action(None, R::Liked, A::Disliked), L::Nothing);
     }
 
     #[test]
-    fn a_failed_like_is_based_so_the_next_sync_does_it_again() {
-        for (base, rune, apple) in [
-            (None, R::Unknown, A::Liked),
-            (None, R::Liked, A::Unrated),
-            (None, R::Unliked, A::Liked),
-            (Some(false), R::Liked, A::Unrated),
-            (Some(true), R::Unliked, A::Liked),
-            (Some(false), R::Unknown, A::Liked),
-            (Some(true), R::Liked, A::Unrated),
-        ] {
-            let action = like_action(base, rune, apple);
-            assert_ne!(action, L::Nothing);
-            let next = Some(liked_after(action, false, rune, apple));
-            assert_eq!(
-                like_action(next, rune, apple),
-                action,
-                "{base:?} {rune:?} {apple:?}"
-            );
-            // Done, the sides agree and the next sync does nothing.
-            let done = liked_after(action, true, rune, apple);
-            let (rune, apple) = if done {
-                (R::Liked, A::Liked)
-            } else {
-                (R::Unliked, A::Unrated)
-            };
-            assert_eq!(like_action(Some(done), rune, apple), L::Nothing);
+    fn every_like_is_based_so_the_next_sync_redoes_only_what_failed() {
+        for base in BASES {
+            for rune in RUNE {
+                for apple in APPLE {
+                    let action = like_action(base, rune, apple);
+                    let case = format!("{base:?} {rune:?} {apple:?}: {action:?}");
+                    if action == L::Nothing {
+                        // Left alone, it is left alone again.
+                        let next = Some(liked_after(base, action, true, rune, apple));
+                        assert_eq!(like_action(next, rune, apple), L::Nothing, "{case}");
+                        continue;
+                    }
+                    let next = Some(liked_after(base, action, false, rune, apple));
+                    assert_eq!(like_action(next, rune, apple), action, "{case}");
+                    // Done, the sides agree and the next sync does nothing.
+                    let done = liked_after(base, action, true, rune, apple);
+                    let (rune, apple) = match action {
+                        L::LikeInRune => (R::Liked, apple),
+                        L::UnlikeInRune => (R::Unliked, apple),
+                        L::LikeOnApple => (rune, A::Liked),
+                        L::UnlikeOnApple => (rune, A::Unrated),
+                        L::Nothing => unreachable!(),
+                    };
+                    assert_eq!(like_action(Some(done), rune, apple), L::Nothing, "{case}");
+                }
+            }
         }
     }
 

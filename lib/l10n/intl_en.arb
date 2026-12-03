@@ -2400,5 +2400,25 @@
   "syncInterruptedTimeout": "Android ended background sync at its daily time limit for data sync. Bring Rune to the foreground and the limit resets.",
   "@syncInterruptedTimeout": {
     "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
+  },
+  "appleMusicSyncMixes": "Sync Mixes to Apple Music",
+  "@appleMusicSyncMixes": {
+    "description": "Switch beside Sync Now of an Apple Music library: whether a sync adds the catalog songs of Rune mixes to a Rune Mixes playlist on Apple Music."
+  },
+  "appleMusicSyncMixesDescription": "When you sync, the catalog songs your Rune mixes play are added to a playlist named Rune Mixes on Apple Music.",
+  "@appleMusicSyncMixesDescription": {
+    "description": "Tooltip of the Sync Mixes to Apple Music switch."
+  },
+  "appleMusicSyncLocalOnlyLikes": "{count, plural, one{{count} song you like in Rune is disliked on Apple Music, so its like stays in Rune only.} other{{count} songs you like in Rune are disliked on Apple Music, so their likes stay in Rune only.}}",
+  "@appleMusicSyncLocalOnlyLikes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncAccountChanged": "This library is signed in to another Apple Music account than at the last sync, so both were joined as at a first sync and nothing was removed from Rune.",
+  "@appleMusicSyncAccountChanged": {
+    "description": "First paragraph of the dialog after an Apple Music sync that found another Apple Music account signed in than at the last sync."
   }
 }

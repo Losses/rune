@@ -77,6 +77,7 @@ use ::sync::protocol::SyncModel;
 use ::sync::share::{ObjectStore, ObjectValue, StoreError, decode_library, library_key};
 
 use crate::Signal;
+use crate::apple_music_sync::settings::set_sync_mixes;
 use crate::backends::{
     local::local_player_loop,
     remote::{RemoteConnectError, open_remote_library_for_fingerprint},
@@ -911,6 +912,20 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
             })?;
             sign_out_service_library_on_node(request, &node).await?;
             Ok(Some(SignOutServiceLibraryResponse {
+                call_id: request.call_id,
+            }))
+        }
+    }
+
+    fn handle_set_apple_music_sync_mixes_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetAppleMusicSyncMixesRequest,
+    ) -> impl Future<Output = Result<Option<SetAppleMusicSyncMixesResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            set_apple_music_sync_mixes_on_node(request, &node).await?;
+            Ok(Some(SetAppleMusicSyncMixesResponse {
                 call_id: request.call_id,
             }))
         }
@@ -2070,6 +2085,26 @@ pub(crate) async fn sign_out_service_library_on_node(
     let (record_id, _) = service_signing_in_here(node, &request.record_id)?;
     node.services.sign_out(record_id);
     node.item_capabilities_changed();
+    publish_records_changed(node).await;
+    Ok(())
+}
+
+/// Keeps whether a sync of the Apple Music library of the request's record appends the catalog
+/// songs of Rune's mixes to Apple Music, and tells the UI, whose list of records says it. A record
+/// that is not an Apple Music library fails as a registration with an invalid record does.
+pub(crate) async fn set_apple_music_sync_mixes_on_node(
+    request: &SetAppleMusicSyncMixesRequest,
+    node: &Arc<NodeContext>,
+) -> Result<()> {
+    let (record_id, service) = service_signing_in_here(node, &request.record_id)?;
+    if service != ServiceKind::AppleMusic {
+        return Err(registration_failure(
+            RegisterLibraryFailureKind::InvalidRecord,
+            "The record is not an Apple Music library",
+        ));
+    }
+    let binding = node.services.hold_apple_music(record_id);
+    set_sync_mixes(&binding, request.enabled).await?;
     publish_records_changed(node).await;
     Ok(())
 }

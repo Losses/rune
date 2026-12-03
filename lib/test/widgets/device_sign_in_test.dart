@@ -1827,5 +1827,12 @@ class _LibraryManager extends ChangeNotifier implements LibraryManagerProvider {
   bool isAppleMusicSyncing(String libraryId) => false;
 
   @override
+  bool isSavingAppleMusicSyncMixes(String libraryId) => false;
+
+  @override
+  bool appleMusicSyncMixes(String libraryId, bool? recorded) =>
+      recorded ?? false;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }

@@ -45,14 +45,20 @@ String? appleMusicSyncReport(
       s.appleMusicSyncReadOnlyPlaylistEdits(summary.readOnlyPlaylistEdits),
   ];
   final notSynced = [
+    if (summary.localOnlyLikes > 0)
+      s.appleMusicSyncLocalOnlyLikes(summary.localOnlyLikes),
     if (summary.unsyncedTracks > 0)
       s.appleMusicSyncUnsyncedTracks(summary.unsyncedTracks),
     if (summary.failedItems > 0)
       s.appleMusicSyncFailedItems(summary.failedItems),
   ];
-  if (localOnly.isEmpty && notSynced.isEmpty) return null;
+  if (localOnly.isEmpty && notSynced.isEmpty && !summary.accountChanged) {
+    return null;
+  }
   return [
+    if (summary.accountChanged) s.appleMusicSyncAccountChanged,
     if (localOnly.isNotEmpty) s.appleMusicSyncLocalOnlyIntro,
-    [...localOnly, ...notSynced].join('\n'),
+    if (localOnly.isNotEmpty || notSynced.isNotEmpty)
+      [...localOnly, ...notSynced].join('\n'),
   ].join('\n\n');
 }

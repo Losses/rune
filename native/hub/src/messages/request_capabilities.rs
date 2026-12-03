@@ -199,6 +199,7 @@ pub struct RequestCapabilities {
     pub build_collection_m3u8_request: RequestCapability,
     pub compact_library_database_request: RequestCapability,
     pub sync_apple_music_library_request: RequestCapability,
+    pub set_apple_music_sync_mixes_request: RequestCapability,
 }
 
 impl RequestCapabilities {
@@ -208,8 +209,8 @@ impl RequestCapabilities {
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
     /// request, the two relayed control requests, the request that reads the online lyrics
     /// setting, the collection export request, the local database maintenance request, and the
-    /// request that syncs an Apple Music library.
-    const APPENDED_SINCE_2_0: usize = 16;
+    /// requests that sync an Apple Music library and choose whether its sync takes Rune's mixes.
+    const APPENDED_SINCE_2_0: usize = 17;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -323,7 +324,11 @@ mod tests {
             current.get_online_lyrics_request,
             current.build_collection_m3u8_request,
             current.compact_library_database_request,
-            current.sync_apple_music_library_request,
+            // Nested, as serde's tuples end at 16; bincode writes it all the same.
+            (
+                current.sync_apple_music_library_request,
+                current.set_apple_music_sync_mixes_request,
+            ),
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -346,6 +351,7 @@ mod tests {
                 build_collection_m3u8_request: TOO_OLD,
                 compact_library_database_request: TOO_OLD,
                 sync_apple_music_library_request: TOO_OLD,
+                set_apple_music_sync_mixes_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -376,7 +382,11 @@ mod tests {
             current.get_online_lyrics_request,
             current.build_collection_m3u8_request,
             current.compact_library_database_request,
-            current.sync_apple_music_library_request,
+            // Nested, as serde's tuples end at 16; bincode writes it all the same.
+            (
+                current.sync_apple_music_library_request,
+                current.set_apple_music_sync_mixes_request,
+            ),
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -396,6 +406,7 @@ mod tests {
                 build_collection_m3u8_request: TOO_OLD,
                 compact_library_database_request: TOO_OLD,
                 sync_apple_music_library_request: TOO_OLD,
+                set_apple_music_sync_mixes_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -473,6 +484,10 @@ mod tests {
             },
             RequestCapabilities {
                 sync_apple_music_library_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                set_apple_music_sync_mixes_request: refused,
                 ..current.clone()
             },
         ];
