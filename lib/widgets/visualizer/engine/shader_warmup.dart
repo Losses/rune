@@ -103,7 +103,11 @@ class VisualizerShaderWarmup {
     required String buildSignature,
   }) async {
     final signature = signatureFor(buildSignature, tier);
-    final assets = shaderAssetsForTier(tier, disabledScenePaths);
+    final assets = shaderAssetsForTier(
+      tier,
+      disabledScenePaths,
+      lastScenePath: await _settings.getValue<String>(kVisualizerLastSceneKey),
+    );
     final progress = _decodeProgress(
       await _settings.getValue<String>(kVisualizerShadersWarmedKey),
     );
@@ -144,19 +148,22 @@ class VisualizerShaderWarmup {
 
   /// Scenes whose FXC compilation dominates a cold warmup (minutes each on
   /// ANGLE/D3D11); they compile last so even a short run warms every fast
-  /// scene first.
+  /// scene first, unless one of them is the scene the user resumes.
   static const Set<String> _slowSceneIds = {'crt_wall', 'paperclip'};
 
   /// The shader assets [tier] may draw, deduplicated and in a stable order:
   /// the composite pass, the bloom passes when the tier's profile has them,
   /// then every pass of every built-in scene that is not disabled and whose
   /// [PassSpec.minTier] the tier reaches, each resolved to the asset the tier
-  /// actually uses ([PassSpec.shaderAssetForTier]). The slowest scenes
-  /// (CRT Wall, Paperclip) come last.
+  /// actually uses ([PassSpec.shaderAssetForTier]). The scene of
+  /// [lastScenePath] compiles first, so even a scan too short to reach the
+  /// tail warms the scene the user resumes; the other slow scenes come last
+  /// so a short run still warms every fast scene before them.
   static List<String> shaderAssetsForTier(
     VisualizerTier tier,
-    Set<String> disabledScenePaths,
-  ) {
+    Set<String> disabledScenePaths, {
+    String? lastScenePath,
+  }) {
     final assets = <String>[];
     final seen = <String>{};
     void add(String asset) {
@@ -171,9 +178,15 @@ class VisualizerShaderWarmup {
       add(kBloomShaderAsset);
       add(kBloomUpShaderAsset);
     }
+    final lastScene = _builtInSceneForPath(lastScenePath);
     final scenes = [
-      ...SceneRegistry.all.where((spec) => !_slowSceneIds.contains(spec.id)),
-      ...SceneRegistry.all.where((spec) => _slowSceneIds.contains(spec.id)),
+      if (lastScene != null) lastScene,
+      ...SceneRegistry.all.where(
+        (spec) => spec != lastScene && !_slowSceneIds.contains(spec.id),
+      ),
+      ...SceneRegistry.all.where(
+        (spec) => spec != lastScene && _slowSceneIds.contains(spec.id),
+      ),
     ];
     for (final spec in scenes) {
       // The scene list's paths are the Rust locations, `builtin:<name>` for a
@@ -188,6 +201,14 @@ class VisualizerShaderWarmup {
       }
     }
     return assets;
+  }
+
+  static SceneSpec? _builtInSceneForPath(String? path) {
+    if (path == null) return null;
+    for (final spec in SceneRegistry.all) {
+      if ('builtin:${spec.displayName}' == path) return spec;
+    }
+    return null;
   }
 
   /// How many `sampler2D` slots [asset] declares, from the [PassSpec.inputs]
