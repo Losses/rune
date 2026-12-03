@@ -847,9 +847,11 @@ impl SyncRun<'_> {
                 })
                 .collect();
             if !unread.is_empty() {
+                // Nor is any other of its name and folder brought in, as it may be the answer
+                // just as well.
                 bound_rune.insert(playlist.id.clone());
+                bound_apple.extend(candidates.iter().map(|candidate| candidate.id.clone()));
                 for candidate in unread {
-                    bound_apple.insert(candidate.id.clone());
                     if seen.tracks.contains_key(&candidate.id) {
                         self.next().pending_empty.insert(candidate.id.clone());
                     }
@@ -864,17 +866,19 @@ impl SyncRun<'_> {
                 .filter_map(|candidate| Some((candidate, held(candidate)?)))
                 .filter(|(_, held)| answers_create(held, &create.tracks))
                 .collect();
-            // Of several, the one holding just the songs asked is it.
-            let exact: Vec<&LibraryPlaylist> = answers
+            // Of several, the one holding just the songs asked is it; of several such, which
+            // no later sync can tell apart, the first by id, so that none waits for ever.
+            let exact = answers
                 .iter()
                 .filter(|(_, held)| *held == create.tracks)
-                .map(|(candidate, _)| *candidate)
-                .collect();
-            let answer = match (answers.as_slice(), exact.as_slice()) {
+                .map(|(candidate, _)| candidate)
+                .min_by(|one, other| one.id.cmp(&other.id));
+            let answer = match (answers.as_slice(), exact) {
                 ([], _) => continue,
-                ([(answer, _)], _) | (_, [answer]) => (*answer).clone(),
-                // Those that answer cannot be told apart: none is taken, nor brought in, nor
-                // another made, until the next sync tells.
+                ([(answer, _)], _) | (_, Some(answer)) => (*answer).clone(),
+                // Those that answer cannot be told apart yet, as Apple may still be adding the
+                // songs: none is taken, nor brought in, nor another made, until the next sync
+                // tells.
                 _ => {
                     bound_rune.insert(playlist.id.clone());
                     bound_apple.extend(answers.iter().map(|(candidate, _)| candidate.id.clone()));
@@ -1360,7 +1364,6 @@ impl SyncRun<'_> {
     /// unlikes are of the account before.
     async fn sync_likes(&mut self, seen: &Seen) -> Result<(), Stop> {
         let binding = self.binding;
-        let failed_before = self.summary.failed_items;
         let keys = &seen.keys;
         let likes = binding.rune_likes.list().await?;
         let rune: HashMap<String, RuneLike> = rune_likes(&likes, keys);
@@ -1554,15 +1557,13 @@ impl SyncRun<'_> {
                 self.note_like(&mut liked, key, like);
             }
         }
-        let whole = self.summary.failed_items == failed_before;
         let next = self.next();
         if next.likes.is_none() {
             next.likes = Some(liked);
         }
-        // Every like was synced under the account signed in now.
-        if whole {
-            next.account_reset = false;
-        }
+        // Every like was read and noted under the account signed in now; one that failed to go
+        // to Apple is not noted as liked on both sides, and goes again the next sync.
+        next.account_reset = false;
         next.kept_likes = kept;
         Ok(())
     }

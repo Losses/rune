@@ -2622,6 +2622,120 @@ async fn answers_to_a_lost_create_that_cannot_be_told_apart_wait() {
 }
 
 #[tokio::test]
+async fn while_a_lost_create_waits_no_playlist_of_its_name_is_brought_in() {
+    let (apple, _dir, binding) = lost_create().await;
+    // One cannot be read yet; the other holds just the songs asked.
+    apple.playlists(vec![
+        playlist("p.mine", "Mine", true),
+        playlist("p.other", "Mine", true),
+    ]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.mine/tracks",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple.tracks(
+        "p.other",
+        vec![song("i.1", Some("101")), song("i.6", Some("106"))],
+    );
+    apple.children(
+        "p.root",
+        vec![
+            playlist("p.mine", "Mine", true),
+            playlist("p.other", "Mine", true),
+        ],
+    );
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(summary.playlists_created, 0);
+    assert_eq!(summary.playlists_pulled, 0);
+    let playlists = binding.rune_playlists.list().await.unwrap();
+    assert_eq!(playlists.len(), 1);
+    assert_eq!(playlists[0].imported_from, None);
+}
+
+#[tokio::test]
+async fn of_answers_to_a_lost_create_holding_just_its_songs_the_first_by_id_is_taken() {
+    let (apple, _dir, binding) = lost_create().await;
+    apple.playlists(vec![
+        playlist("p.two", "Mine", true),
+        playlist("p.one", "Mine", true),
+    ]);
+    for id in ["p.one", "p.two"] {
+        apple.tracks(id, vec![song("i.1", Some("101")), song("i.6", Some("106"))]);
+    }
+    apple.children(
+        "p.root",
+        vec![
+            playlist("p.two", "Mine", true),
+            playlist("p.one", "Mine", true),
+        ],
+    );
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_created, 0);
+    assert_eq!(summary.playlists_pulled, 0);
+    let playlists = binding.rune_playlists.list().await.unwrap();
+    assert_eq!(playlists.len(), 1);
+    assert_eq!(playlists[0].imported_from.as_deref(), Some("p.one"));
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_creates
+            .is_empty()
+    );
+    // The next sync brings the other in as the user's own.
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_pulled, 1);
+    assert_eq!(binding.rune_playlists.list().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_reset_ends_once_a_sync_went_through_the_likes_though_a_like_failed_to_go() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    another_account(&apple);
+    // Apple refuses the like of 105 each time.
+    apple.server.set(
+        "PUT",
+        "/v1/me/ratings/songs/105",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let mut since = apple.server.seen().len();
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed);
+    assert!(summary.failed_items > 0);
+    let writes = apple.writes(&mut since);
+    assert!(
+        writes
+            .iter()
+            .any(|(at, _)| at == "PUT /v1/me/ratings/songs/105"),
+        "{writes:?}"
+    );
+    assert!(!state::read(&binding).await.unwrap().unwrap().account_reset);
+
+    // A like Rune removes under this account is removed on Apple; the unlike of 104 made
+    // under the account before is not.
+    apple.ratings(&[], &[("101", 1), ("104", 1)]);
+    apple.accept("DELETE", "/v1/me/ratings/songs/101");
+    binding
+        .rune_likes
+        .set_liked(&["i.1", "catalog:101"], false)
+        .await
+        .unwrap();
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    let writes = apple.writes(&mut since);
+    let deletes: Vec<&str> = writes
+        .iter()
+        .map(|(at, _)| at.as_str())
+        .filter(|at| at.starts_with("DELETE"))
+        .collect();
+    assert_eq!(deletes, ["DELETE /v1/me/ratings/songs/101"], "{writes:?}");
+}
+
+#[tokio::test]
 async fn a_library_that_reads_empty_deletes_nothing_however_often() {
     let (apple, _dir, binding) = after_two_syncs().await;
     let before = state::read(&binding).await.unwrap().unwrap();
