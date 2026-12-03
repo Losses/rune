@@ -10600,12 +10600,23 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
         .lock()
         .await
         .set_playback_mode(PlaybackMode::RepeatOne);
+    // A mode change on the target would mark the session dirty and mask a
+    // missing write of the rolled-back playlist.
+    target
+        .global_params
+        .player
+        .lock()
+        .await
+        .set_playback_mode(PlaybackMode::RepeatOne);
     source.global_params.player.lock().await.switch(0);
     let source_before = wait_player(&source, |status| {
         status.state == PlayerPlaybackState::Playing
     })
     .await?;
-    let target_before = wait_player(&target, |status| status.playlist.len() == 1).await?;
+    let target_before = wait_player(&target, |status| {
+        status.playlist.len() == 1 && status.playback_mode == PlaybackMode::RepeatOne
+    })
+    .await?;
     let (resolver, gate) = GatedResolver::new(&target.global_params.node);
     gate.send_replace(false);
     target
@@ -10637,6 +10648,8 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     )
     .await?;
     assert!(!target.global_params.player.lock().await.get_status().ready);
+    let store = target_dir.path().join("sessions/local.json");
+    wait_persisted_queue(&store, 2).await?;
 
     let mut close = start::<CloseLibraryRequest>(params);
     close.send(CloseLibraryRequest { call_id: Some(1) });
@@ -10644,12 +10657,24 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     close.stop().await;
     assert!(params.main_token.is_cancelled());
     handoff.join().await;
-    let (target_after, _) = target.global_params.node.session()?.playback_snapshot().await;
+    let (target_after, revision) = target.global_params.node.session()?.playback_snapshot().await;
     assert_eq!(
         target_after.playlist,
         target_before.playlist,
         "closing the source library must remove the unconfirmed handoff block",
     );
+    assert_eq!(
+        target_after.index, target_before.index,
+        "rolling back an unconfirmed handoff must not leave an idle target's cursor inside the removed block",
+    );
+    wait_until("the rolled-back target queue to persist", || async {
+        let stored = serde_json::from_slice::<SessionState>(&fs::read(&store)?)?;
+        Ok((stored.queue_entries() == target_before.playlist
+            && stored.index == target_before.index
+            && stored.queue_revision == revision)
+            .then_some(()))
+    })
+    .await?;
     assert!(params.node.renderer_link()?.is_none());
     let source_after = wait_player(&source, |status| {
         status.state == PlayerPlaybackState::Playing

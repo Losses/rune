@@ -1187,7 +1187,7 @@ impl PlayerSession {
                         dirty_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
                     }
                     Some(value) = persist_playlist_rx.recv() => {
-                        record_playlist_change(&state, value.items, &mut dirty_deadline).await;
+                        record_playlist_change(&state, value.items, &written, &mut dirty_deadline).await;
                     }
                     Some(value) = persist_status_rx.recv() => {
                         record_status_change(&state, &value, &mut dirty_deadline).await;
@@ -1321,12 +1321,14 @@ async fn update_persisted_cursor(state: &Mutex<SessionState>, status: &PlayerSta
 async fn record_playlist_change(
     state: &Mutex<SessionState>,
     items: Vec<QueueEntry>,
+    written: &SessionState,
     deadline: &mut Option<Instant>,
 ) {
     let mut state = state.lock().await;
-    let previous = state.clone();
     state.update_queue(&items);
-    if *state != previous {
+    // A queue command can have already updated the session before the player's
+    // playlist report arrives. Compare with disk, not the pre-report state.
+    if *state != *written {
         deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
     }
 }
