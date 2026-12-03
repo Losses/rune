@@ -122,6 +122,26 @@ impl SyncState {
     pub(crate) fn has_base(&self) -> bool {
         self.likes.is_some() || !self.playlists.is_empty()
     }
+
+    /// The playlists the state knows to be of its account besides those of its mark: those
+    /// bound, the one that holds the songs of mixes and those deleted in Rune.
+    pub(crate) fn known_playlists(&self) -> impl Iterator<Item = &str> {
+        self.playlists
+            .iter()
+            .map(|base| base.apple_id.as_str())
+            .chain(self.holding_playlist_id.as_deref())
+            .chain(self.deleted_apple_playlists.iter().map(String::as_str))
+    }
+
+    /// The mark of the account the state is of, with every playlist it knows to be of it (see
+    /// `known_playlists`), which a mark taken before a sync made them on Apple lacks; None
+    /// before the account was known.
+    pub(crate) fn known_account(&self) -> Option<AccountMark> {
+        let mut mark = self.account.clone()?;
+        mark.playlists
+            .extend(self.known_playlists().map(str::to_owned));
+        Some(mark)
+    }
 }
 
 /// How many ids of each kind an `AccountMark` keeps.
@@ -156,6 +176,19 @@ impl AccountMark {
             songs: smallest(&mut songs.into_iter().filter(|id| is_library_song_id(id))),
             playlists: smallest(&mut playlists.into_iter().filter(|id| id.starts_with("p."))),
         }
+    }
+
+    /// Whether a library that holds `songs` and `playlists` holds any id of this mark's.
+    pub(crate) fn shares_any(
+        &self,
+        songs: &std::collections::HashSet<&str>,
+        playlists: &std::collections::HashSet<&str>,
+    ) -> bool {
+        self.songs.iter().any(|id| songs.contains(id.as_str()))
+            || self
+                .playlists
+                .iter()
+                .any(|id| playlists.contains(id.as_str()))
     }
 
     /// Whether a library that holds `songs` and `playlists` is of another account than this
