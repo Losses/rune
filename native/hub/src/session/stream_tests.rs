@@ -271,6 +271,7 @@ fn report(
         state.re_show,
         &mut state.feed_chart_download,
         Some(download),
+        true,
     );
     ask_feed_chart(
         feed,
@@ -340,14 +341,130 @@ fn a_new_download_makes_the_state_ask_again() {
     analysis(report(&feed, &mut event_loop, 1, true, 1).unwrap());
     assert_eq!(event_loop.feed_chart_download, Some(1));
     // Another download plays: what the state asked for is forgotten, and it asks for this one.
-    follow_feed_download(&feed, false, &mut event_loop.feed_chart_download, Some(2));
+    follow_feed_download(
+        &feed,
+        false,
+        &mut event_loop.feed_chart_download,
+        Some(2),
+        true,
+    );
     assert_eq!(event_loop.feed_chart_download, None);
     analysis(report(&feed, &mut event_loop, 2, false, 1).unwrap());
     assert_eq!(event_loop.feed_chart_download, Some(2));
     // No download: nothing asked for, nothing in hand.
-    follow_feed_download(&feed, false, &mut event_loop.feed_chart_download, None);
+    follow_feed_download(
+        &feed,
+        false,
+        &mut event_loop.feed_chart_download,
+        None,
+        true,
+    );
     assert_eq!(event_loop.feed_chart_download, None);
     assert!(!feed.holds(2));
+}
+
+#[test]
+fn cancelling_the_analysis_keeps_what_is_known_of_the_download() {
+    let feed = StreamFeedChart::<u32>::default();
+    // Running: it stops, and the download is no longer in hand, so it can be analysed again.
+    let first = analysis(feed.step(1, None, 10, true));
+    feed.cancel_analysis();
+    assert!(first.is_cancelled());
+    assert!(!feed.holds(1));
+    assert!(feed.finish(1, &first, Some(b"late")).is_empty());
+    // Analysed: the chart stays.
+    let second = analysis(feed.step(1, None, 10, true));
+    assert_eq!(feed.finish(1, &second, Some(b"chart")), [10]);
+    feed.cancel_analysis();
+    assert!(feed.holds(1));
+    assert!(
+        matches!(feed.step(1, None, 20, true), FeedChartStep::Send(chart) if chart == b"chart")
+    );
+    // Known to have none: not tried again.
+    let other = analysis(feed.step(2, None, 10, true));
+    assert!(feed.finish(2, &other, None).is_empty());
+    feed.cancel_analysis();
+    assert!(feed.holds(2));
+    assert!(matches!(feed.step(2, None, 10, true), FeedChartStep::Wait));
+}
+
+/// What the event loop does about a download's chart with `controllers` or none, as
+/// `handle_status_event` does it: it asks only while there are any.
+fn event_loop_report(
+    feed: &StreamFeedChart<u32>,
+    state: &mut ItemEventState,
+    download: Option<u64>,
+    controllers: bool,
+    controller_set_changed: bool,
+) -> Option<FeedChartStep> {
+    follow_feed_download(
+        feed,
+        false,
+        &mut state.feed_chart_download,
+        download,
+        controllers,
+    );
+    if !controllers {
+        return None;
+    }
+    ask_feed_chart(
+        feed,
+        false,
+        &mut state.feed_chart_download,
+        download?,
+        controller_set_changed,
+        || None,
+        1,
+    )
+}
+
+#[test]
+fn controllers_coming_back_to_the_same_download_get_its_chart_without_a_new_analysis() {
+    let feed = StreamFeedChart::<u32>::default();
+    let mut event_loop = ItemEventState::default();
+    let running = analysis(event_loop_report(&feed, &mut event_loop, Some(1), true, true).unwrap());
+    assert_eq!(feed.finish(1, &running, Some(b"chart")), [1]);
+    // The last controller goes: the chart stays, and nothing is asked for.
+    assert!(event_loop_report(&feed, &mut event_loop, Some(1), false, true).is_none());
+    assert_eq!(event_loop.feed_chart_download, None);
+    assert!(feed.holds(1));
+    // One comes back while the same download plays: the chart goes out as it is.
+    assert!(matches!(
+        event_loop_report(&feed, &mut event_loop, Some(1), true, true),
+        Some(FeedChartStep::Send(chart)) if chart == b"chart"
+    ));
+}
+
+#[test]
+fn controllers_leaving_stop_the_analysis_and_coming_back_start_it_again() {
+    let feed = StreamFeedChart::<u32>::default();
+    let mut event_loop = ItemEventState::default();
+    let first = analysis(event_loop_report(&feed, &mut event_loop, Some(1), true, true).unwrap());
+    // The controllers go before the download is whole: the analysis stops.
+    assert!(event_loop_report(&feed, &mut event_loop, Some(1), false, true).is_none());
+    assert!(first.is_cancelled());
+    assert!(!feed.holds(1));
+    // They come back: a new analysis of the same download, which the cancelled one cannot end.
+    let second = analysis(event_loop_report(&feed, &mut event_loop, Some(1), true, true).unwrap());
+    assert!(!second.is_cancelled());
+    assert!(feed.finish(1, &first, None).is_empty());
+    assert_eq!(feed.finish(1, &second, Some(b"chart")), [1]);
+}
+
+#[test]
+fn a_kept_chart_is_forgotten_once_another_download_or_none_plays_without_controllers() {
+    for next in [Some(2), None] {
+        let feed = StreamFeedChart::<u32>::default();
+        let mut event_loop = ItemEventState::default();
+        let running =
+            analysis(event_loop_report(&feed, &mut event_loop, Some(1), true, true).unwrap());
+        assert_eq!(feed.finish(1, &running, Some(b"chart")), [1]);
+        assert!(event_loop_report(&feed, &mut event_loop, Some(1), false, true).is_none());
+        assert!(feed.holds(1));
+        // Another download, or none, plays while no controller is there.
+        assert!(event_loop_report(&feed, &mut event_loop, next, false, false).is_none());
+        assert!(!feed.holds(1), "{next:?}");
+    }
 }
 
 #[tokio::test]

@@ -382,7 +382,9 @@ impl FeedAnalysis {
 /// The chart of the streamed track a session plays, as it goes to the controllers: one analysis
 /// per download, however often the session reports the track or shows itself again, or
 /// controllers come and go. The session's event loop decides which download that is: another,
-/// or none, cancels the analysis of the one before.
+/// or none, cancels the analysis of the one before and forgets its chart. With no controllers
+/// left the analysis stops too, but a chart already analysed is kept for the controllers that
+/// come back while the same download plays.
 /// `W` is who waits for the chart: where it is to go once analysed.
 #[derive(Debug)]
 pub(crate) struct StreamFeedChart<W = Arc<dyn Broadcaster>>(Mutex<Option<(u64, FeedChart<W>)>>);
@@ -443,6 +445,17 @@ impl<W: FeedWaiter> StreamFeedChart<W> {
         }
         if let Some((_, FeedChart::Pending { analysis, .. })) = state.take() {
             analysis.cancel();
+        }
+    }
+
+    /// Cancels the analysis running, if any, as no controller waits for it any more; the
+    /// download may be taken in hand again later. A chart already analysed, or a download known
+    /// to have none, is kept. Only the session's event loop decides this.
+    pub(crate) fn cancel_analysis(&self) {
+        let mut state = self.lock();
+        if let Some((_, FeedChart::Pending { analysis, .. })) = state.as_ref() {
+            analysis.cancel();
+            *state = None;
         }
     }
 

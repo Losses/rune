@@ -1970,18 +1970,19 @@ async fn handle_status_event(
         item_state.feed_item = None;
     }
     // Only the chart of the download playing goes to controllers, and only while there are any:
-    // the analysis of another stops. The event loop alone decides that: a session shown again
-    // may show an older report.
-    let feed_download = stream
+    // the analysis of another stops, and so does its own when they go, though a chart analysed
+    // stays for them to come back. The event loop alone decides that: a session shown again may
+    // show an older report.
+    let playing_download = stream
         .as_ref()
         .and_then(|(_, audio)| audio.as_ref())
-        .map(WeakStreamAudio::id)
-        .filter(|_| attached_controllers > 0);
+        .map(WeakStreamAudio::id);
     follow_feed_download(
         &item_state.stream_feed_chart,
         item_state.re_show,
         &mut item_state.feed_chart_download,
-        feed_download,
+        playing_download,
+        attached_controllers > 0,
     );
     let feed_item = value.item.as_ref().and_then(playing_item_ref);
     let feed_item_changed = feed_item
@@ -2207,20 +2208,26 @@ fn playing_stream(
     stream
 }
 
-/// Follows the download whose chart goes to the controllers, `feed_download` (none: no download
-/// playing, or no controllers), for a status state that `re_show`s or not and has `asked` for the
-/// chart of a download. Only the event loop decides the download in hand: a session shown again
-/// may show an older report. What the state asked for is forgotten once another download plays.
+/// Follows the download playing, `playing` (none: no download playing), whose chart goes to the
+/// controllers while there are any (`controllers`), for a status state that `re_show`s or not and
+/// has `asked` for the chart of a download. Only the event loop decides the download in hand: a
+/// session shown again may show an older report. Without controllers its analysis stops, but a
+/// chart already analysed is kept for controllers that come back to the same download. What the
+/// state asked for is forgotten once another download plays or the controllers go.
 fn follow_feed_download<W: FeedWaiter>(
     feed_chart: &StreamFeedChart<W>,
     re_show: bool,
     asked: &mut Option<u64>,
-    feed_download: Option<u64>,
+    playing: Option<u64>,
+    controllers: bool,
 ) {
     if !re_show {
-        feed_chart.keep_only(feed_download);
+        feed_chart.keep_only(playing);
+        if !controllers {
+            feed_chart.cancel_analysis();
+        }
     }
-    if *asked != feed_download {
+    if !controllers || *asked != playing {
         *asked = None;
     }
 }
