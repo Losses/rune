@@ -1,6 +1,3 @@
-import 'dart:io';
-
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/utils/api/request_failure.dart';
@@ -147,19 +144,9 @@ const _audio = [
 ];
 
 void main() {
-  late Directory storage;
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
-    // GetStorage writes its file and a backup from unawaited futures, which can
-    // still be on their way when the tests end. Deleting the directory then
-    // fails as not empty, or fails the write. So the directory is left where
-    // it is, in the system's temporary directory; nothing here removes it.
-    storage = await Directory.systemTemp.createTemp('rune-file-dialog-test');
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-          const MethodChannel('plugins.flutter.io/path_provider'),
-          (_) async => storage.path,
-        );
+    SettingsManager.useInMemoryForTesting();
     StorageKeyManager.initialize(null);
     await SettingsManager().getValue<String>('file-dialog-test');
   });
