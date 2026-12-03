@@ -1759,7 +1759,7 @@ impl AppleMusicBinding {
                 .await
                 .map_err(|error| self.request_error(error, "Apple Music playlist")),
             CatalogCollection::Artist(_) => self
-                .read_catalog_artist_songs(catalog_id)
+                .read_catalog_artist_songs(catalog_id, false)
                 .await
                 .map_err(|error| self.request_error(error, "Apple Music artist")),
         };
@@ -1783,13 +1783,37 @@ impl AppleMusicBinding {
         self.catalog().used_collection_songs(collection)
     }
 
+    /// The songs of all releases Apple lists for this artist, without the browsing page cap.
+    pub(crate) async fn catalog_artist_songs_for_export(
+        &self,
+        catalog_id: &str,
+    ) -> Result<Vec<Song>> {
+        self.read_catalog_artist_songs(catalog_id, true)
+            .await
+            .map_err(|error| self.request_error(error, "Apple Music artist"))
+    }
+
     /// The songs of the albums of the catalog artist `catalog_id`, album after album in the order
     /// Apple lists its albums, each album's by disc and number and on that album, each song once.
     /// They are the songs a mix of the artist plays: those of its own albums, singles and EPs,
-    /// as many as Apple lists (see `apple_music::CATALOG_ARTIST_ALBUMS_MAX_PAGES`).
-    async fn read_catalog_artist_songs(&self, catalog_id: &str) -> Result<Vec<Song>, AppleError> {
+    /// limited for browsing, but complete for export.
+    async fn read_catalog_artist_songs(
+        &self,
+        catalog_id: &str,
+        complete: bool,
+    ) -> Result<Vec<Song>, AppleError> {
         let albums = self
-            .call(self.client.catalog_artist_albums(catalog_id))
+            .call(async {
+                if complete {
+                    self.client
+                        .catalog_artist_album_pages(catalog_id)
+                        .await?
+                        .try_concat()
+                        .await
+                } else {
+                    self.client.catalog_artist_albums(catalog_id).await
+                }
+            })
             .await?;
         let mut seen = HashSet::new();
         let ids: Vec<String> = albums
@@ -1797,7 +1821,16 @@ impl AppleMusicBinding {
             .map(|album| album.id)
             .filter(|id| seen.insert(id.clone()))
             .collect();
-        let read = self.read_catalog_albums_with_tracks(&ids).await?;
+        let mut read = self.read_catalog_albums_with_tracks(&ids).await?;
+        if complete {
+            // Apple can return the batched album lookups in a different order than the listing.
+            let positions: HashMap<_, _> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.as_str(), i))
+                .collect();
+            read.sort_by_key(|(id, _)| positions.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
         let mut seen = HashSet::new();
         Ok(read
             .into_iter()
@@ -2683,6 +2716,20 @@ impl AppleMusicBinding {
         &self,
         tracks: impl IntoIterator<Item = String>,
     ) -> HashMap<String, AppleSong> {
+        match self.try_read_unknown_tracks(tracks).await {
+            Ok(read) => read,
+            Err(error) => {
+                log::warn!("Could not read the Apple Music songs the binding lacks: {error}");
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Like `read_unknown_tracks`, but a failed lookup is not evidence that a song is absent.
+    pub(crate) async fn try_read_unknown_tracks(
+        &self,
+        tracks: impl IntoIterator<Item = String>,
+    ) -> Result<HashMap<String, AppleSong>, AppleError> {
         let mut seen = HashSet::new();
         let wanted: Vec<String> = tracks
             .into_iter()
@@ -2695,21 +2742,17 @@ impl AppleMusicBinding {
             .collect();
         let mut read = HashMap::new();
         if wanted.is_empty() {
-            return read;
+            return Ok(read);
         }
         let generation = self.generation();
         for chunk in wanted.chunks(READ_TRACKS_CHUNK) {
             let changes = self.token_changes();
-            let found = match self.read_songs(chunk).await {
-                Ok(found) => found,
-                Err(error) => {
-                    log::warn!("Could not read the Apple Music songs the binding lacks: {error}");
-                    return HashMap::new();
-                }
-            };
+            let found = self.read_songs(chunk).await?;
             let mut catalog = self.catalog();
             if catalog.generation != generation {
-                return HashMap::new();
+                return Err(AppleError::Unavailable(
+                    "The Apple Music sign-in changed during the song lookup".into(),
+                ));
             }
             // A song asked for that Apple did not answer with is one it does not have, which is
             // not asked for again under this sign-in. Under other tokens since, which may be
@@ -2734,7 +2777,7 @@ impl AppleMusicBinding {
                 read.insert(track, song);
             }
         }
-        read
+        Ok(read)
     }
 
     /// The songs of `tracks`, read from Apple, library songs and catalog songs each in batches

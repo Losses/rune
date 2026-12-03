@@ -1721,6 +1721,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::NodeLoop,
             routing: RequestRouting::OpenLibrary,
         },
+        RequestResponse {
+            request: "BuildCollectionM3u8Request".to_string(),
+            response: Some("BuildCollectionM3u8Response".to_string()),
+            scope: RequestScope::Library,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
     ];
 
     let (with_response, without_response): (Vec<_>, Vec<_>) =
@@ -2201,12 +2211,15 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             pub fn local() -> Self {
                 let mut slots = Self::unimplemented();
                 #(slots.#slot_fields = Slot::Native;)*
+                // File-backed collections are still exported by the client.
+                slots.build_collection_m3u8_request = Slot::Unsupported { reason: UnsupportedReason::NotImplemented };
                 slots
             }
 
             pub fn rune() -> Self {
                 let mut slots = Self::unimplemented();
                 #(slots.#slot_fields = Slot::Forward;)*
+                slots.build_collection_m3u8_request = Slot::Unsupported { reason: UnsupportedReason::OwnerOnly };
                 slots
             }
 
