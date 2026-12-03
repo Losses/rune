@@ -157,6 +157,10 @@ impl ProtocolAdapter {
         match self {
             Self::SubsonicTranslate { .. } => Some(ServiceKind::Subsonic),
             Self::AppleMusic => Some(ServiceKind::AppleMusic),
+            Self::RuneForward {
+                mode: RuneForwardMode::Service { .. },
+                ..
+            } => Some(ServiceKind::RunePeerService),
             Self::Native | Self::RuneForward { .. } => None,
         }
     }
@@ -167,11 +171,12 @@ impl ProtocolAdapter {
 pub enum ServiceKind {
     AppleMusic,
     Subsonic,
+    RunePeerService,
 }
 
 impl ServiceKind {
     /// Every service.
-    pub const ALL: [Self; 2] = [Self::AppleMusic, Self::Subsonic];
+    pub const ALL: [Self; 3] = [Self::AppleMusic, Self::Subsonic, Self::RunePeerService];
 
     /// Whether a library of the service signs in on this device with what the platform hands
     /// over, kept in memory, rather than with a credential its record keeps. Such a sign-in
@@ -180,7 +185,7 @@ impl ServiceKind {
     pub fn signs_in_on_this_device(self) -> bool {
         match self {
             Self::AppleMusic => true,
-            Self::Subsonic => false,
+            Self::Subsonic | Self::RunePeerService => false,
         }
     }
 
@@ -189,7 +194,7 @@ impl ServiceKind {
     pub fn counts_its_own_plays(self) -> bool {
         match self {
             Self::AppleMusic => true,
-            Self::Subsonic => false,
+            Self::Subsonic | Self::RunePeerService => false,
         }
     }
 }
@@ -202,6 +207,11 @@ pub enum RuneForwardMode {
         connection_access: Option<LibraryConnectionAccess>,
     },
     RemoteControl,
+    /// Remote streaming service library served by a paired Rune Device: catalogue requests
+    /// forward over `/ws`, while audio streams locally via `/libraries/{library_id}/stream`.
+    Service {
+        library_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -463,6 +473,17 @@ impl LibraryRecord {
                     || self.catalog != CatalogPlacement::None
                 {
                     return Err(InvalidRecord::RemoteControlInvalid);
+                }
+            }
+            ProtocolAdapter::RuneForward {
+                mode: RuneForwardMode::Service { .. },
+                ..
+            } => {
+                if self.library_id.is_some()
+                    || !self.fs.is_empty()
+                    || self.catalog != CatalogPlacement::None
+                {
+                    return Err(InvalidRecord::ServiceInvalid);
                 }
             }
             ProtocolAdapter::SubsonicTranslate { .. } => {
@@ -1282,6 +1303,48 @@ impl LibraryRegistry {
             registry.libraries.push(record.clone());
             Ok(record)
         }).await
+    }
+
+    /// Register a remote streaming service library advertised by a trusted Rune Device.
+    pub async fn register_peer_service(
+        config_dir: &Path,
+        fingerprint: &str,
+        remote_library_id: Uuid,
+        alias: &str,
+    ) -> Result<LibraryRecord> {
+        Self::update(config_dir, |registry| {
+            if let Some(existing) = registry.libraries.iter_mut().find(|record| {
+                matches!(
+                    &record.protocol,
+                    ProtocolAdapter::RuneForward {
+                        owner_fingerprint,
+                        mode: RuneForwardMode::Service { library_id },
+                    } if owner_fingerprint == fingerprint && *library_id == remote_library_id
+                )
+            }) {
+                if existing.alias.is_empty() && !alias.is_empty() {
+                    existing.alias = alias.to_owned();
+                }
+                return Ok(existing.clone());
+            }
+            let record = LibraryRecord {
+                record_id: LibraryRecordId(Uuid::new_v4()),
+                alias: alias.to_owned(),
+                library_id: None,
+                protocol: ProtocolAdapter::RuneForward {
+                    owner_fingerprint: fingerprint.to_owned(),
+                    mode: RuneForwardMode::Service {
+                        library_id: remote_library_id,
+                    },
+                },
+                fs: Vec::new(),
+                catalog: CatalogPlacement::None,
+            };
+            record.validate()?;
+            registry.libraries.push(record.clone());
+            Ok(record)
+        })
+        .await
     }
 
     /// Reload for a writer that already holds `REGISTRY_WRITE`; persists a v2 conversion.
@@ -3427,6 +3490,97 @@ mod tests {
         );
         let loaded = LibraryRegistry::load(dir.path()).unwrap();
         assert_eq!(loaded.last_open_record, Some(valid.record_id));
+    }
+
+    #[tokio::test]
+    async fn register_peer_service_is_idempotent_and_preserves_existing_alias() {
+        let dir = TempDir::new().unwrap();
+        let remote_id = Uuid::new_v4();
+        let first = LibraryRegistry::register_peer_service(
+            dir.path(),
+            "peer-fp",
+            remote_id,
+            "Streaming Service",
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.alias, "Streaming Service");
+        assert!(matches!(
+            first.protocol,
+            ProtocolAdapter::RuneForward {
+                ref owner_fingerprint,
+                mode: RuneForwardMode::Service { library_id },
+            } if owner_fingerprint == "peer-fp" && library_id == remote_id
+        ));
+
+        // Re-registering the same (fingerprint, remote_library_id) returns the same record
+        // without clobbering a user-customized alias.
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries[0].alias = "My Custom Name".to_owned();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let second = LibraryRegistry::register_peer_service(
+            dir.path(),
+            "peer-fp",
+            remote_id,
+            "Upstream Alias",
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.record_id, first.record_id);
+        assert_eq!(second.alias, "My Custom Name");
+
+        // Round-trip through the JSON on disk: `load` would be served from the cache.
+        let on_disk = registry_libraries(dir.path());
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(
+            serde_json::from_value::<LibraryRecord>(on_disk[0].clone()).unwrap(),
+            second
+        );
+    }
+
+    #[test]
+    fn peer_service_record_validation_rejects_fs_and_catalog() {
+        let remote_id = Uuid::new_v4();
+        let base = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "Remote Stream".into(),
+            library_id: None,
+            protocol: ProtocolAdapter::RuneForward {
+                owner_fingerprint: "peer-fp".into(),
+                mode: RuneForwardMode::Service {
+                    library_id: remote_id,
+                },
+            },
+            fs: Vec::new(),
+            catalog: CatalogPlacement::None,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut with_fs = base.clone();
+        with_fs.fs.push(FsAdapter::Local {
+            path: "/music".into(),
+        });
+        assert!(matches!(
+            with_fs.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        ));
+
+        let mut with_catalog = base.clone();
+        with_catalog.catalog = CatalogPlacement::ConfigReplica;
+        assert!(matches!(
+            with_catalog.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        ));
+
+        let mut with_library_id = base;
+        with_library_id.library_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            with_library_id.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        ));
     }
 
     fn cache_key_of(dir: &Path) -> PathBuf {

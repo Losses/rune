@@ -12,7 +12,7 @@
   "@copyright": {
     "description": "This is the title of an entry that appears in the settings interface under the copyright section."
   },
-  "copyrightAnnouncement": "著作權 © 2024 Rune 再生機開発者。",
+  "copyrightAnnouncement": "著作権 © 2024 Rune 再生機開発者。",
   "@copyrightAnnouncement": {
     "description": "The complete copyright statement."
   },
@@ -24,25 +24,37 @@
   "@factoryReset": {
     "description": "The title of the button in the settings page that triggers the 'Reset Library History' action."
   },
-  "factoryResetSubtitle": "音楽集からすべての項目を削除する。ストリーミング用の音楽集のために Rune がこの端末に保存している再生一覧表、調和構成、良も削除する。",
+  "factoryResetSubtitle": "資料集の一覧から全ての項目を削除する。配信型の資料集のために Rune がこの端末に保存している再生一覧表、調和構成、良も削除する。",
   "@factoryResetSubtitle": {
     "description": "The descriptive text for the 'Factory Reset' button in the settings interface."
+  },
+  "onMyIPhone": "このiPhone内",
+  "@onMyIPhone": {
+    "description": "The Files app location for folders on an iPhone, shown as the start of a library's location."
+  },
+  "onMyIPad": "このiPad内",
+  "@onMyIPad": {
+    "description": "The Files app location for folders on an iPad, shown as the start of a library's location."
+  },
+  "iCloudDrive": "iCloud Drive",
+  "@iCloudDrive": {
+    "description": "The Files app location for folders in iCloud Drive, shown as the start of a library's location."
   },
   "bsodBody": "本再生機に問題が発生したため、再起動が必要です。お客様の個人情報を尊重し、情報は一切収集いたしません。",
   "@bsodBody": {
     "description": "On the blue screen interface, this explains to the user that the software has encountered a fatal error. The second sentence humorously addresses the widespread privacy concerns in modern software engineering. Feel free to keep it playful."
   },
-  "artists": "芸人",
+  "artists": "音楽家",
   "@artists": {},
-  "albums": "歌集",
+  "albums": "音盤",
   "@albums": {},
   "playlists": "再生一覧表",
   "@playlists": {},
-  "unknownAlbum": "歌集不明",
+  "unknownAlbum": "音盤不明",
   "@unknownAlbum": {},
   "unknownTrack": "曲名不明",
   "@unknownTrack": {},
-  "unknownArtist": "芸人不明",
+  "unknownArtist": "音楽家不明",
   "@unknownArtist": {},
   "selectDirectory": "格納場所を選択",
   "@selectDirectory": {},
@@ -62,15 +74,15 @@
   "@operatingSystem": {
     "description": "One of the titles for software information entries on the about page."
   },
-  "systemVersion": "版本情報",
+  "systemVersion": "版情報",
   "@systemVersion": {
     "description": "One of the titles for software information entries on the about page."
   },
-  "kernelVersion": "核心情報",
+  "kernelVersion": "核心の版",
   "@kernelVersion": {
     "description": "An entry on the about page, usually indicating the version of the operating system kernel for diagnostic purposes."
   },
-  "hostName": "主機名",
+  "hostName": "計算機名",
   "@hostName": {
     "description": "An entry on the about page, usually indicating the computer's name."
   },
@@ -82,9 +94,9 @@
   "@buildHash": {},
   "buildDate": "構築日",
   "@buildDate": {},
-  "commitDate": "提交日",
+  "commitDate": "確定日",
   "@commitDate": {},
-  "rustcVersion": "Rustc 版本",
+  "rustcVersion": "Rustc 版",
   "@rustcVersion": {},
   "activation": "認証",
   "@activation": {},
@@ -92,7 +104,7 @@
   "@runeIsActivated": {
     "description": "Informs the user that the software is currently activated. In fact, the software is always activated under any circumstances."
   },
-  "productId": "製品身元確認",
+  "productId": "製品識別番号",
   "@productId": {},
   "youMayBeAVictimOfGenuineSoftware": "貴方は正銘被害者かもしれません。",
   "@youMayBeAVictimOfGenuineSoftware": {
@@ -104,6 +116,18 @@
   },
   "gpu": "画像処理装置",
   "@gpu": {},
+  "gpuScore": "画像処理装置の評点",
+  "@gpuScore": {},
+  "gpuTier": "画像処理装置の等級",
+  "@gpuTier": {},
+  "gpuTierValue": "等級 {tier}",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "performanceLevel": "性能水準",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "並行する作業数を選択してください。",
@@ -128,10 +152,10 @@
   "@removeLibrary": {
     "description": "Button prompt text for removing a media library. Pressing this button will delete the library entry from the history."
   },
-  "localFolder": "ローカルフォルダー",
-  "localFolderSubtitle": "このデバイス上のフォルダーを選択します。",
-  "runeDevice": "Rune デバイス",
-  "runeDeviceSubtitle": "別の Rune デバイスに接続します。",
+  "localFolder": "本機の格納場所",
+  "localFolderSubtitle": "本機上の格納場所を選択します。",
+  "runeDevice": "Rune 装置",
+  "runeDeviceSubtitle": "別の Rune 装置に接続します。",
   "addLibrary": "資料集を追加",
   "@addLibrary": {
     "description": "Button prompt text in the settings interface for creating a new media library. Pressing this button guides the user to select a directory and create a library."
@@ -160,7 +184,7 @@
   "@middleClickAction": {
     "description": "A title in the settings interface controlling the behavior when the user middle-clicks a track or album."
   },
-  "middleClickActionSubtitle": "曲や選集まりを中押した際の実行動作。",
+  "middleClickActionSubtitle": "曲や選集を中押しした際の実行動作。",
   "@middleClickActionSubtitle": {},
   "startPlaying": "再生開始",
   "@startPlaying": {
@@ -176,7 +200,7 @@
   },
   "playbackModeSubtitle": "音楽の再生方法について、希望する再生形式を選択してください",
   "@playbackModeSubtitle": {},
-  "colorMode": "配色模式",
+  "colorMode": "配色方式",
   "@colorMode": {
     "description": "A settings entry that helps users choose the interface color mode, including light and dark modes."
   },
@@ -186,13 +210,23 @@
   "@systemColorMode": {
     "description": "A color settings entry that, when enabled, aligns the software's light or dark mode with the system settings."
   },
-  "dark": "暗い",
+  "dark": "暗色",
   "@dark": {
     "description": "A color settings entry that enables dark mode when selected."
   },
-  "light": "明るい",
+  "light": "明色",
   "@light": {
     "description": "A color settings entry that enables light mode when selected."
+  },
+  "trayIconColorMode": "通知領域図像の配色",
+  "@trayIconColorMode": {
+    "description": "A settings entry that allows users to control the color of the system tray icon, choosing between automatic, light, and dark modes."
+  },
+  "trayIconColorModeSubtitle": "通知領域の図像を系統の主題にどう合わせるか選択します。",
+  "@trayIconColorModeSubtitle": {},
+  "automaticTrayIconMode": "自動",
+  "@automaticTrayIconMode": {
+    "description": "An option for tray icon color mode that automatically switches between light and dark based on the system theme."
   },
   "themeColor": "主題色",
   "@themeColor": {
@@ -224,7 +258,7 @@
   "@tracksFound": {
     "description": "Prompt text on the scanning wait screen, informing users how many tracks have been scanned."
   },
-  "albumCoversCollected": "歌集表紙画像が収集されました",
+  "albumCoversCollected": "音盤表紙画像が収集されました",
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
@@ -264,7 +298,7 @@
   "@selectAGroup": {
     "description": "Placeholder text in the input field located in the edit Mix or playlist modal, guiding users to select a content group."
   },
-  "likedOnly": "いいねのみ",
+  "likedOnly": "良のみ",
   "@likedOnly": {
     "description": "An entry in the Mix edit interface, a checkbox option to filter and keep only tracks that the user has 'liked.'"
   },
@@ -280,15 +314,15 @@
   "@sequential": {
     "description": "A way for tracks to be traversed in a playlist, playing in order from start to finish."
   },
-  "repeatAll": "全部繰り返し",
+  "repeatAll": "全曲反復",
   "@repeatAll": {
     "description": "A way for tracks to be traversed in a playlist, repeating from the beginning after finishing."
   },
-  "repeatOne": "一曲繰り返し",
+  "repeatOne": "一曲反復",
   "@repeatOne": {
     "description": "A way for tracks to be traversed in a playlist, continuously repeating one track."
   },
-  "shuffle": "曲を混ぜる",
+  "shuffle": "無作為再生",
   "@shuffle": {
     "description": "A way for tracks to be traversed in a playlist, playing in a random order."
   },
@@ -403,7 +437,7 @@
   "@mode": {
     "description": "The playback mode for tracks."
   },
-  "recommendation": "薦",
+  "recommendation": "推薦",
   "@recommendation": {
     "description": "A title for an entry in the modal settings options, informing users that the following options control the player's recommendation behavior."
   },
@@ -525,7 +559,7 @@
   "@hidden": {
     "description": "Button prompt text indicating a hidden button; this text is typically not used."
   },
-  "hiddenSubtitle": " 以下の内容は「その他」の一覧に非表示となります",
+  "hiddenSubtitle": "以下の内容は「その他」の一覧に隠されます",
   "@hiddenSubtitle": {},
   "coverWall": "表紙画像の壁",
   "@coverWall": {
@@ -561,7 +595,7 @@
   "@library": {
     "description": "Title of the media library settings interface."
   },
-  "artistQuery": "芸人の照会",
+  "artistQuery": "音楽家の照会",
   "@artistQuery": {},
   "playlistQuery": "再生一覧表の照会",
   "@playlistQuery": {},
@@ -605,17 +639,17 @@
   "@resetLibraryQuestion": {
     "description": "Modal title asking users if they want to reset the library."
   },
-  "resetLibrarySubtitle": "資料集を初期化すると、履歴が消去され、ストリーミング用の資料集のために Rune がこの端末に保存している再生一覧表、調和構成、良も完全に削除されます。既存の資料には影響はありません。実行しますか？",
+  "resetLibrarySubtitle": "資料集を初期化すると、履歴が消去され、配信型の資料集のために Rune がこの端末に保存している再生一覧表、調和構成、良も完全に削除されます。既存の資料には影響はありません。実行しますか？",
   "@resetLibrarySubtitle": {},
   "unavailable": "利用不可",
   "@unavailable": {
     "description": "Context menu element that is unavailable, appearing only when there is a bug."
   },
-  "goToArtist": "芸人に移動",
+  "goToArtist": "音楽家に移動",
   "@goToArtist": {
     "description": "Context menu item guiding users to the artist's page."
   },
-  "goToAlbum": "歌集に移動",
+  "goToAlbum": "音盤に移動",
   "@goToAlbum": {
     "description": "Context menu item guiding users to the album's page."
   },
@@ -645,7 +679,7 @@
   "@queue": {
     "description": "Title of the playlist modal."
   },
-  "createMix": "調和を構成",
+  "createMix": "調和構成を作成",
   "@createMix": {
     "description": "Context menu item guiding users to create a new Mix, a type of smart playlist. Do not confuse with 'remix'."
   },
@@ -669,7 +703,7 @@
   "@cancelTaskTitle": {
     "description": "Modal title informing users they are about to cancel a task."
   },
-  "cancelTaskSubtitle": "この作業を中止すると、現在の進行状態で停止します。本当に中止しますか",
+  "cancelTaskSubtitle": "この作業を中止すると、現在の進行状態で停止します。本当に中止しますか？",
   "@cancelTaskSubtitle": {},
   "cancelTask": "作業を中止",
   "@cancelTask": {
@@ -697,11 +731,11 @@
   },
   "followSystemLanguageSubtitle": "特別な設定なしで、系統言語設定に従います。",
   "@followSystemLanguageSubtitle": {},
-  "windowSize": "表示領域の寸法",
+  "windowSize": "窓の寸法",
   "@windowSize": {
     "description": "Prompt text for setting the window size in the theme page."
   },
-  "windowSizeSubtitle": "本再生機の表示領域の寸法を選択してください。",
+  "windowSizeSubtitle": "本再生機の窓の寸法を選択してください。",
   "@windowSizeSubtitle": {
     "description": "Subtitle explaining the window size options."
   },
@@ -709,11 +743,11 @@
   "@normalWindowSize": {
     "description": "Option for a standard window size."
   },
-  "slimWindowSize": "繊細",
+  "slimWindowSize": "細身",
   "@slimWindowSize": {
     "description": "Option for a narrower window size."
   },
-  "stockyWindowSize": "横太り",
+  "stockyWindowSize": "横長",
   "@stockyWindowSize": {
     "description": "Option for a wider window size."
   },
@@ -721,7 +755,7 @@
   "@log": {
     "description": "Title of a the logging page in the settings section, this page contains errors and warning happened while the program is running."
   },
-  "viewLogDetail": "詳細の記録",
+  "viewLogDetail": "記録の詳細",
   "@viewLogDetail": {
     "description": "An entry in the context menu. Pressing this entry will show the log detail modal."
   },
@@ -765,19 +799,19 @@
   "@mostPlayed": {
     "description": "Title of an library home group."
   },
-  "personalize": "個性化",
+  "personalize": "個人設定",
   "@personalize": {
     "description": "Entry in the context menu of the library home page."
   },
-  "artistsLibraryHomeSubtitle": "お気に入りの芸人の世界を発見し、探検しましょう。",
+  "artistsLibraryHomeSubtitle": "お気に入りの音楽家の世界を発見し、探検しましょう。",
   "@artistsLibraryHomeSubtitle": {
     "description": "Subtitle for the artists section in the library home."
   },
-  "albumsLibraryHomeSubtitle": "才能ある芸人たちが手がけた歌集の世界に浸りましょう。",
+  "albumsLibraryHomeSubtitle": "才能ある音楽家たちが手がけた音盤の世界に浸りましょう。",
   "@albumsLibraryHomeSubtitle": {
     "description": "Subtitle for the albums section in the library home."
   },
-  "playlistsLibraryHomeSubtitle": "貴方だけの個性化された音楽の旅を作り上げましょう",
+  "playlistsLibraryHomeSubtitle": "貴方だけの音楽の旅を作り上げましょう",
   "@playlistsLibraryHomeSubtitle": {
     "description": "Subtitle for the playlists section in the library home."
   },
@@ -793,7 +827,7 @@
   "@mostLibraryHomeSubtitle": {
     "description": "Subtitle for the most played section in the library home."
   },
-  "showRune": "Rune を顕明",
+  "showRune": "Rune を表示",
   "@showRune": {
     "description": "Entry in the tray menu."
   },
@@ -818,7 +852,7 @@
     "description": "An entry in the context menu that allows users to export a cover art wall"
   },
   "noCoverArtToExport": "書き出せる表紙画像がありません。",
-  "ratio": "比例",
+  "ratio": "比率",
   "@ratio": {
     "description": "Input field title of the cover art wall modal"
   },
@@ -846,7 +880,7 @@
   "@evaluationModeContent3": {
     "description": "Content of the evaluation mode modal"
   },
-  "remindMeLater": "後で思い出す",
+  "remindMeLater": "後で通知する",
   "@remindMeLater": {
     "description": "Action button of the evaluation mode modal"
   },
@@ -854,7 +888,7 @@
   "@mysteriousButton": {
     "description": "A context menu item"
   },
-  "mysteriousModalTitle": "きし",
+  "mysteriousModalTitle": "軋み",
   "@mysteriousModalTitle": {
     "description": "The title of a modal"
   },
@@ -870,7 +904,7 @@
   "@libraryMode": {
     "description": "The title of a modal, which guides user to select where to store the database"
   },
-  "libraryModeSubtitle": "資料集についてもう少し詳しく教えてください。あなたの資料保存先は雲上に保存されていますか？",
+  "libraryModeSubtitle": "資料集についてもう少し詳しく教えてください。あなたの資料はどこに保存されていますか？",
   "@libraryModeSubtitle": {
     "description": "The subtitle of a modal, which guides user to select where to store the database"
   },
@@ -898,7 +932,7 @@
   "@rememberWindowSizeSubtitle": {
     "description": "The subtitle of a setting option in the theme page"
   },
-  "closeNotification": "Rune はまだ運行中",
+  "closeNotification": "Rune はまだ動作中です",
   "@closeNotification": {
     "description": "The notification is popped up while user closed the window"
   },
@@ -910,7 +944,7 @@
   "@register": {
     "description": "Title of the register tile in the settings page"
   },
-  "evaluationModeContent4": "下記の商店から鍵音楽を購入することで、登録の証明として使用できます。「登録」を押れて、認証済み使用者であることを確認してください。",
+  "evaluationModeContent4": "下記の商店から鍵音楽を購入することで、登録の証明として使用できます。「登録」を押して、認証済み使用者であることを確認してください。",
   "@evaluationModeContent4": {
     "description": "Content of the evaluation mode modal"
   },
@@ -926,7 +960,7 @@
   "@registerFailedSubtitle": {
     "description": "The content of the register failed modal"
   },
-  "registerSuccess": "完成しました",
+  "registerSuccess": "完了しました",
   "@registerSuccess": {
     "description": "The title of the register success modal"
   },
@@ -942,11 +976,11 @@
   "@registerInvalidSubtitle": {
     "description": "The content of the invalid register key modal"
   },
-  "importM3u8AmbiguousSubtitle": "曲の取り込みが完了しましたが、複数のファイルに一致する項目がありました。各項目について一致した曲を1つ取り込みました。",
+  "importM3u8AmbiguousSubtitle": "曲の取り込みが完了しましたが、複数の資料に一致する項目がありました。各項目について一致した曲を1つ取り込みました。",
   "@importM3u8AmbiguousSubtitle": {
     "description": "The content of the partially import success modal when some entries matched multiple files."
   },
-  "importM3u8AmbiguousPaths": "複数のファイルに一致",
+  "importM3u8AmbiguousPaths": "複数の資料に一致",
   "@importM3u8AmbiguousPaths": {
     "description": "The heading of the ambiguous playlist entries in the partially import success modal."
   },
@@ -982,6 +1016,14 @@
   "@adaptiveSwitchingSubtitle": {
     "description": "Settings description of an entry in the playback settings page"
   },
+  "mixWithOthers": "他の音声と同時に再生",
+  "@mixWithOthers": {
+    "description": "Settings title of an entry in the playback settings page"
+  },
+  "mixWithOthersSubtitle": "Rune の再生中も他の音声は再生を続けます。",
+  "@mixWithOthersSubtitle": {
+    "description": "Settings description of an entry in the playback settings page"
+  },
   "considerPurchase": "ぜひ正銘の許可をお求めください。",
   "@considerPurchase": {
     "description": "Notice in the about page, guiding user to purchase a license"
@@ -990,17 +1032,17 @@
   "@lyrics": {
     "description": "Button prompt text for controlling playback, used to switch to the lyrics page."
   },
-  "lyricsSubtitle": "歌詞の全容を掲載する",
+  "lyricsSubtitle": "歌詞の全文を表示します",
   "@lyricsSubtitle": {},
-  "onlineServices": "通信回線を通じて業務",
+  "onlineServices": "通信回線を通じた業務",
   "@onlineServices": {
     "description": "A chapter title in the playback settings page."
   },
-  "login": "登録",
+  "login": "認証",
   "@login": {
     "description": "The action button of the login modal."
   },
-  "loginFailed": "登録失敗",
+  "loginFailed": "認証失敗",
   "@loginFailed": {
     "description": "The title of the login failed button of the login modal."
   },
@@ -1008,11 +1050,23 @@
   "@loginFailedSubtitle": {
     "description": "The subtitle of the login failed button of the login modal."
   },
-  "scrobbleCredentialsRejected": "サービスが認証情報を拒否しました。ユーザー名とパスワードまたはトークンを確認してください。",
+  "lastFmSubtitle": "この音楽追跡業務で、聴取に関する詳しい分析を得られます。",
+  "@lastFmSubtitle": {
+    "description": "The service description of the scrobble service."
+  },
+  "libreFmSubtitle": "あなたの音楽の趣味を共有するための、自由で開放的な場所。",
+  "@libreFmSubtitle": {
+    "description": "The service description of the scrobble service."
+  },
+  "listenBrainzSubtitle": "自分の習慣を追跡しながら、公開の資料庫に貢献する。",
+  "@listenBrainzSubtitle": {
+    "description": "The service description of the scrobble service."
+  },
+  "scrobbleCredentialsRejected": "業務側が認証情報を拒否しました。使用者名と暗証番号、または証票を確認してください。",
   "@scrobbleCredentialsRejected": {
     "description": "Shown when a scrobbling service rejects the account credentials."
   },
-  "scrobbleServiceUnreachable": "サービスに接続できませんでした。接続を確認して、もう一度お試しください。",
+  "scrobbleServiceUnreachable": "業務側に接続できませんでした。接続を確認して、再度お試しください。",
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
@@ -1026,21 +1080,9 @@
       }
     }
   },
-  "scrobbleLastFmApiCredentialsInvalid": "Last.fm が API キーまたはシークレットを拒否しました。API 認証情報を確認して、もう一度お試しください。",
+  "scrobbleLastFmApiCredentialsInvalid": "Last.fm が API 鍵または API 合言葉を拒否しました。API 認証情報を確認して、再度お試しください。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
-  },
-  "lastFmSubtitle": "この音楽追跡業務で、視聴に関する詳細な洞察を提供しましょう。",
-  "@lastFmSubtitle": {
-    "description": "The service description of the scrobble service."
-  },
-  "libreFmSubtitle": "あなたの音楽の趣味を共有するための、自由で開放な場所。",
-  "@libreFmSubtitle": {
-    "description": "The service description of the scrobble service."
-  },
-  "listenBrainzSubtitle": "自分の習慣を追跡しながら、開放の情報格納庫に貢献する。",
-  "@listenBrainzSubtitle": {
-    "description": "The service description of the scrobble service."
   },
   "fix": "修復",
   "@fix": {
@@ -1050,11 +1092,11 @@
   "@confirmLogoutTitle": {
     "description": "Title for the logout confirmation dialog."
   },
-  "confirmLogoutSubtitle": "本当に離脱しますか？本機に保存された登録認証情報は全て削除されます。",
+  "confirmLogoutSubtitle": "本当に離脱しますか？本機に保存された認証情報は全て削除されます。",
   "@confirmLogoutSubtitle": {
     "description": "Subtitle for the logout confirmation dialog."
   },
-  "retryLogin": "登録再試行",
+  "retryLogin": "認証再試行",
   "@retryLogin": {
     "description": "Option to retry login in the error options menu."
   },
@@ -1062,7 +1104,7 @@
   "@logout": {
     "description": "Option to log out in the error options menu."
   },
-  "copy": "模倣",
+  "copy": "複写",
   "@copy": {
     "description": "Item in the content context menu."
   },
@@ -1090,7 +1132,7 @@
   "@hostname": {
     "description": "The host name part of an URL."
   },
-  "port": "接続端子",
+  "port": "通信口",
   "@port": {
     "description": "The port part of an URL."
   },
@@ -1114,7 +1156,7 @@
   "@editDeviceInformation": {
     "description": "Appears in device settings. Refers to details shown to other users during scanning."
   },
-  "editDeviceInformationSubtitle": "検査中に他の装置に表示される詳細を調整できます。",
+  "editDeviceInformationSubtitle": "探索中に他の装置に表示される詳細を調整できます。",
   "@editDeviceInformationSubtitle": {
     "description": "Emphasize that changes affect visibility in others' scan lists. Avoid technical terms. Focus on 'scans' as interaction context."
   },
@@ -1156,7 +1198,7 @@
       }
     }
   },
-  "model": "端末",
+  "model": "機種",
   "@model": {
     "description": "Label for device model information"
   },
@@ -1168,7 +1210,7 @@
   "@fingerprint": {
     "description": "Label for device fingerprint information"
   },
-  "lastSeen": "最後に見た",
+  "lastSeen": "最終確認",
   "@lastSeen": {
     "description": "Label for when device was last detected"
   },
@@ -1194,11 +1236,11 @@
   "@server": {
     "description": "The settings page title for controlling media player sharing behaviors. Includes managing authorized users and broadcasting device presence."
   },
-  "mediaServer": "メディアサーバー",
+  "mediaServer": "媒体通信管理機",
   "@mediaServer": {
     "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "mediaServerSubtitle": "他のデバイスがこのデバイスに接続して、ライブラリの同期や再生の操作をできるようにします。オフにすると、すべての接続を拒否します。",
+  "mediaServerSubtitle": "他の装置が本機に接続して、資料集の同期や再生の操作をできるようにします。無効にすると、全ての接続を拒否します。",
   "@mediaServerSubtitle": {
     "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
@@ -1218,7 +1260,7 @@
   "@blockedStatus": {
     "description": "Shown as a user/client status badge. Indicates explicit denial of access. Use strong terms like 'Banned' or 'Denied' where appropriate, but avoid overly aggressive vocabulary."
   },
-  "unknownStatus": "未知",
+  "unknownStatus": "不明",
   "@unknownStatus": {
     "description": "Shown as a user/client status badge. Indicates the status is unrecognized or undefined. Suggest terms like 'Unrecognized' or 'Undefined' but maintain neutral tone without implying errors. Associated with neutral colors like grey in the UI."
   },
@@ -1304,11 +1346,11 @@
   "@removeFromPlaylist": {
     "description": "Action to remove a track from the current playlist. Appears as a menu option when right-clicking a song. Use verbs like 'Delete' or 'Remove' based on what's more natural in the target language."
   },
-  "waitForApprove": "通信管理機がこの要請を承認するのを待っている...",
+  "waitForApprove": "通信管理機がこの要請を承認するのを待っています…",
   "@waitForApprove": {
     "description": "Loading message displayed during server connection verification process."
   },
-  "clientBlockedTitle": "接続を遮断する",
+  "clientBlockedTitle": "接続が遮断されました",
   "@clientBlockedTitle": {
     "description": "Error title indicating the remote device has blocked this client's connection attempts."
   },
@@ -1316,17 +1358,17 @@
   "@clientBlockedMessage": {
     "description": "Explains that the user's connection attempt was rejected because their client has been blocked by the remote device. Suggests that user needs to contact the device owner for resolution."
   },
-  "genres": "分野",
+  "genres": "曲風",
   "@genres": {
     "description": "Header or section title for a list of music categories/styles. Could be used in music library organization, filter options, or music preference settings. Alternative phrasings could include 'Music Categories', 'Music Styles', or 'Music Types' depending on what's most natural in the target language."
   },
-  "genreQuery": "分野の照会",
+  "genreQuery": "曲風の照会",
   "@genreQuery": {},
   "deduplicate": "重複除外",
   "@deduplicate": {
     "description": "Button label for removing duplicate tracks from a music library or playlist. Refers to the function of identifying and removing duplicate songs. Alternative phrasings could include 'Remove Duplicates' or 'Clean Duplicates' depending on what's most natural in the target language."
   },
-  "deduplicateThresholdTitle": "重複除外の閾値 Threshold",
+  "deduplicateThresholdTitle": "重複除外の閾値",
   "@deduplicateThresholdTitle": {
     "description": "Title for the audio similarity threshold setting. Indicates where users can adjust how strictly audio tracks are compared for duplication detection."
   },
@@ -1354,55 +1396,83 @@
   "@deduplicating": {
     "description": "Label indicating that the deduplication process is currently active. Shown to users while duplicate tracks are being removed from their music library or playlist. Alternative phrasings could include 'Removing duplicates in progress' or 'Deduplication in progress' depending on what's most natural in the target language."
   },
-  "interfaceScale": "インターフェースの拡大率",
-  "interfaceScaleSubtitle": "Runeの文字やコンテンツのサイズを調整します。",
-  "interfaceScaleSaveError": "拡大率を保存できませんでした",
-  "linuxCustomWindowControls": "カスタムウィンドウコントロール",
+  "linuxCustomWindowControls": "窓体制御調整",
   "@linuxCustomWindowControls": {
     "description": "Title for the Linux custom window controls setting option."
   },
-  "linuxCustomWindowControlsSubtitle": "Windowsモードのような枠のないウィンドウでカスタムコントロールを使用します。",
+  "linuxCustomWindowControlsSubtitle": "Windows 方式のような枠無しの窓で、独自の窓制御を使用します。",
   "@linuxCustomWindowControlsSubtitle": {
     "description": "Subtitle explaining what the Linux custom window controls setting does."
   },
-  "offlineAvailability": "オフライン利用",
+  "visualizerScenes": "場面",
+  "@visualizerScenes": {
+    "description": "Title of the setting that lists the visualizer scenes to check, uncheck and reorder."
+  },
+  "visualizerScenesSubtitle": "表紙画像の壁の一覧に表示する場面を選びます。引きずって並べ替えます。",
+  "@visualizerScenesSubtitle": {
+    "description": "Subtitle of the visualizer scenes setting."
+  },
+  "visualizer": "視覚化",
+  "@visualizer": {
+    "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
+  },
+  "coverWallVisualizerSubtitle": "音楽に合わせた映像",
+  "@coverWallVisualizerSubtitle": {
+    "description": "Subtitle of the playback controller entry that opens the cover wall while it is set to show the visualizer."
+  },
+  "visualizerLab": "視覚化研究室",
+  "@visualizerLab": {
+    "description": "Name of the playback controller entry that turns the visualizer lab on the cover wall page on and off."
+  },
+  "visualizerLabSubtitle": "視覚化の上に研究室を表示します。",
+  "@visualizerLabSubtitle": {
+    "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
+  },
+  "interfaceScale": "画面の拡大率",
+  "interfaceScaleSubtitle": "Rune の文字や内容の大きさを調整します。",
+  "interfaceScaleSaveError": "拡大率を保存できませんでした",
+  "interfaceScaleFollowTextSize": "文字の大きさに合わせる",
+  "@interfaceScaleFollowTextSize": {
+    "description": "Option that sizes the interface to match the system text size."
+  },
+  "offlineAvailability": "離線利用",
   "@offlineAvailability": {
     "description": "Context menu for the audio retained on this device."
   },
-  "keepAvailableOffline": "オフラインで利用",
+  "keepAvailableOffline": "離線用に保持",
   "@keepAvailableOffline": {
     "description": "Save a mix-query selection for background audio downloads."
   },
-  "stopKeepingOffline": "オフラインでの保持を停止",
+  "stopKeepingOffline": "離線用の保持を停止",
   "@stopKeepingOffline": {
     "description": "Disable future downloads for this selection without deleting existing files."
   },
-  "offlineSelectionSaved": "オフラインの選択を保存しました",
+  "offlineSelectionSaved": "離線用の選択を保存しました",
   "@offlineSelectionSaved": {
     "description": "Acknowledges that a persistent download selection has been saved."
   },
-  "offlineSelectionRemoved": "自動ダウンロードを停止しました",
+  "offlineSelectionRemoved": "自動取得を停止しました",
   "@offlineSelectionRemoved": {
     "description": "Acknowledges disabling an offline selection."
   },
-  "offlineSelectionFailed": "オフラインの選択を保存できませんでした",
+  "offlineSelectionFailed": "離線用の選択を保存できませんでした",
   "@offlineSelectionFailed": {
     "description": "Error title when saving a download selection fails."
   },
-  "offlineSelectionQueued": "ペアリング済みデバイスが利用可能になると曲をダウンロードします。",
+  "offlineSelectionQueued": "連携済みの装置が利用可能になると、曲を取得します。",
   "@offlineSelectionQueued": {
     "description": "Explains the difference between a queued offline selection and online playback."
   },
-  "offlineSelectionRetained": "既存のローカルファイルは保持されます。",
+  "offlineSelectionRetained": "既存の資料は保持されます。",
   "@offlineSelectionRetained": {
     "description": "Explains that disabling downloads does not delete audio."
   },
   "audioUnavailable": "音声を利用できません",
-  "allowRemoteControl": "リモート操作を許可",
+  "allowRemoteControl": "遠隔操作を許可",
   "@allowRemoteControl": {
     "description": "Label for allowing paired devices to control playback on this device"
   },
-  "allowRemoteControlDescription": "ペアリング済みデバイスがこのデバイスの再生を操作できるようにします。",
+  "allowRemoteControlDescription": "連携済みの装置が本機の再生を操作できるようにします。",
   "@allowRemoteControlDescription": {
     "description": "Explanation of the incoming remote control setting"
   },
@@ -1410,55 +1480,55 @@
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
-  "allowPairedSyncDescription": "ペアリング済みデバイスがこのデバイスとライブラリを同期できるようにします。",
+  "allowPairedSyncDescription": "連携済みの装置が本機と資料集を同期できるようにします。",
   "@allowPairedSyncDescription": {
     "description": "Explanation of the incoming sync setting"
   },
-  "autoDeviceSync": "デバイスと自動的に同期",
+  "autoDeviceSync": "装置と自動的に同期",
   "@autoDeviceSync": {
     "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
   },
-  "autoDeviceSyncDescription": "開いていないライブラリを、ペアリング済みデバイスと同期した状態に保ちます。開いているライブラリは常に同期されます。",
+  "autoDeviceSyncDescription": "開いていない資料集を、連携済みの装置と同期した状態に保ちます。開いている資料集は常に同期されます。",
   "@autoDeviceSyncDescription": {
     "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
   },
-  "offlineCleanupDefault": "不要なダウンロードを削除",
+  "offlineCleanupDefault": "不要な取得資料を削除",
   "@offlineCleanupDefault": {
     "description": "Default option to clean up unneeded offline downloads."
   },
-  "offlineCleanupDefaultDescription": "オフラインで不要になったダウンロードを削除するか選択します。",
+  "offlineCleanupDefaultDescription": "離線用に保持しなくなった取得資料を削除するか選択します。",
   "@offlineCleanupDefaultDescription": {
     "description": "Explanation of the offline cleanup default."
   },
-  "offlineCleanupCheckbox": "不要になったダウンロードファイルも削除",
+  "offlineCleanupCheckbox": "不要になった取得資料も削除",
   "@offlineCleanupCheckbox": {
     "description": "Option to delete downloads no enabled offline rule needs."
   },
-  "offlineSelectionCleaned": "オフラインの選択を更新し、クリーンアップを試みました。",
+  "offlineSelectionCleaned": "離線用の選択を更新しました。",
   "@offlineSelectionCleaned": {
     "description": "Confirmation after attempting to clean up offline downloads."
   },
-  "remoteOpenUntrusted": "このデバイスはまだサーバーを信頼していません。先にペアリングしてください。",
-  "remoteOpenNotAuthorized": "相手のデバイスがこのデバイスを許可していないか、ブロックしています。",
-  "remoteOpenUnreachable": "デバイスに接続できません。電源が入り、同じネットワークにあるか確認してください。",
-  "remoteOpenProtocol": "デバイスと通信できません。両方で同じバージョンのRuneが必要です。",
-  "remoteLossRevoked": "このデバイスのアクセス権が削除されました。",
-  "remoteLossDetached": "レンダラーがこのコントローラーを切断しました。",
+  "remoteOpenUntrusted": "本機はまだ通信管理機を信頼していません。先に連携してください。",
+  "remoteOpenNotAuthorized": "相手の装置が本機の接続を許可していないか、遮断しています。",
+  "remoteOpenUnreachable": "装置に接続できません。電源が入り、同じ通信網にあるか確認してください。",
+  "remoteOpenProtocol": "装置と通信できません。両方で同じ版の Rune が必要です。",
+  "remoteLossRevoked": "本機の接続権限が削除されました。",
+  "remoteLossDetached": "再生側の装置がこの遠隔操作を切断しました。",
   "@remoteLossDetached": {
     "description": "Shown when the renderer owner detaches this controller."
   },
-  "remoteLossServerStopped": "相手のデバイスが共有を停止しました。",
+  "remoteLossServerStopped": "相手の装置が共有を停止しました。",
   "remoteLossNetworkLost": "接続が失われました。",
-  "syncToThisDevice": "このデバイスに同期",
+  "syncToThisDevice": "本機に同期",
   "libraryNotShared": "共有されていません",
   "controlPermissionRequired": "再生を操作できません",
-  "deviceLibraries": "ライブラリ",
+  "deviceLibraries": "資料集",
   "addSharedLibrary": "追加",
   "sharedLibraryAdded": "追加済み",
   "openSharedLibrary": "開く",
-  "noSharedLibraries": "このデバイスに共有できるライブラリはありません",
+  "noSharedLibraries": "この装置には共有されている資料集がありません",
   "libraryFromDevice": "{device} から",
-  "backgroundLibrarySync": "バックグラウンドで同期",
+  "backgroundLibrarySync": "裏で同期",
   "@libraryFromDevice": {
     "placeholders": {
       "device": {
@@ -1467,15 +1537,15 @@
     }
   },
   "requestItemMissing": "この項目はもう存在しません",
-  "requestInvalid": "リクエストが無効でした",
-  "requestCertificateMismatch": "このデバイスの証明書が一致しません",
+  "requestInvalid": "要求が無効でした",
+  "requestCertificateMismatch": "この装置の証明書が一致しません",
   "requestUnavailable": "現在利用できません",
-  "requestStorageBusy": "ストレージが使用中です。もう一度お試しください。",
-  "mixNoLongerExists": "このミックスはもう存在しません",
-  "devices": "デバイス",
+  "requestStorageBusy": "保存先が使用中です。再度お試しください。",
+  "mixNoLongerExists": "この調和構成はもう存在しません",
+  "devices": "装置",
   "playOn": "再生先",
   "playOnSubtitle": "音声を再生する場所を選択します。",
-  "playOnFixedToRemote": "このリモートデバイスに固定されています",
+  "playOnFixedToRemote": "この遠隔装置に固定されています",
   "playOnPlayingOn": "{alias} で再生中",
   "@playOnPlayingOn": {
     "placeholders": {
@@ -1484,9 +1554,9 @@
       }
     }
   },
-  "playOnOffline": "オフライン",
-  "playOnNotApproved": "このデバイスはまだあなたを承認していません",
-  "playOnNoControl": "このデバイスを操作できません",
+  "playOnOffline": "離線",
+  "playOnNotApproved": "この装置はまだあなたを承認していません",
+  "playOnNoControl": "この装置を操作できません",
   "playOnCantPlay": "{library} を再生できません",
   "@playOnCantPlay": {
     "placeholders": {
@@ -1496,14 +1566,14 @@
     }
   },
   "playOnRetry": "再試行",
-  "castTrackMode": "トラックをキャストするとき",
-  "castTrackReplace": "キューを置き換える",
+  "castTrackMode": "曲を転送するとき",
+  "castTrackReplace": "再生予定列を置換",
   "castTrackPlayNext": "次に再生",
-  "castControlRenderer": "キャスト後",
-  "castKeepControlling": "このデバイスの操作を続ける",
-  "castControlCastDevice": "キャスト先のデバイスを操作",
-  "castTrackModeSubtitle": "再生先のキューの変更方法を選択します。",
-  "castControlRendererSubtitle": "操作を続けるデバイスを選択します。",
+  "castControlRenderer": "転送後",
+  "castKeepControlling": "本機の操作を続ける",
+  "castControlCastDevice": "転送先の装置を操作",
+  "castTrackModeSubtitle": "転送時の再生予定列の変更方法を選択します。",
+  "castControlRendererSubtitle": "転送後に操作する装置を選択します。",
   "castNotPossible": "{alias} では {library} を再生できません",
   "@castNotPossible": {
     "placeholders": {
@@ -1526,29 +1596,29 @@
       }
     }
   },
-  "thisDevice": "このデバイス",
-  "devicesThatCanConnect": "接続できるデバイス",
-  "otherDevices": "その他のデバイス",
-  "myDevice": "自分のデバイス",
-  "controllingNow": "現在このデバイスを操作中",
+  "thisDevice": "本機",
+  "devicesThatCanConnect": "接続できる装置",
+  "otherDevices": "その他の装置",
+  "myDevice": "自分の装置",
+  "controllingNow": "現在操作中",
   "waitingForApproval": "承認待ち",
-  "guest": "ゲスト",
-  "myDeviceAccessDescription": "ライブラリの再生、閲覧、同期ができます",
+  "guest": "来客",
+  "myDeviceAccessDescription": "資料集の再生、閲覧、同期ができます",
   "guestAccessDescription": "再生を操作しながら閲覧できます",
-  "customDeviceAccess": "カスタム",
-  "customizeDevice": "カスタマイズ",
+  "customDeviceAccess": "個別設定",
+  "customizeDevice": "個別に設定",
   "disconnect": "切断",
   "controlPlayback": "再生を操作",
-  "controlPlaybackDescription": "このデバイスで再生、一時停止、キュー追加、キャストができます",
-  "deviceAccessLibraries": "ライブラリ",
+  "controlPlaybackDescription": "この装置で再生、一時停止、再生予定列への追加、転送ができます",
+  "deviceAccessLibraries": "資料集",
   "deviceAccessNotShared": "共有されていません",
   "deviceAccessReadWrite": "読み取りと書き込み",
-  "requestConflict": "再生キューが変更されました。もう一度お試しください",
-  "requestPermissionDenied": "このデバイスはその操作を許可されていません",
+  "requestConflict": "再生予定列が変更されました。再度お試しください",
+  "requestPermissionDenied": "この装置にはその操作が許可されていません",
   "readOnly": "読み取り専用",
-  "queueUnavailableAccessRevoked": "アクセスが取り消されました",
-  "queueUnavailableLibraryUnavailable": "ライブラリを利用できません",
-  "queueUnavailableSourceUnreachable": "ソースに接続できません",
+  "queueUnavailableAccessRevoked": "接続権限が取り消されました",
+  "queueUnavailableLibraryUnavailable": "資料集を利用できません",
+  "queueUnavailableSourceUnreachable": "音源に接続できません",
   "queueUnavailableUnreadable": "音声を読み取れません",
   "rendererLinkLost": "{alias} との接続が失われました",
   "@rendererLinkLost": {
@@ -1558,8 +1628,9 @@
       }
     }
   },
-  "requestPublicKeyMismatch": "デバイスの鍵がフィンガープリントと一致しません",
-  "requestRegistrationConflict": "このフィンガープリントのデバイスはすでに登録されています",
+  "requestPublicKeyMismatch": "装置の鍵が識別情報と一致しません",
+  "requestRegistrationConflict": "この識別情報の装置は既に登録されています",
+  "peerMetadataSyncRetrying": "資料集の同期が中断されました。再試行中…",
   "remoteLibraryReconnecting": "{alias} に再接続しています…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1568,14 +1639,14 @@
       }
     }
   },
-  "capabilityNotImplemented": "このデバイスはこの操作に対応していません",
-  "capabilityOwnerOnly": "この操作は所有者のデバイスでのみ行えます",
-  "requestOtherDeviceName": "もう一方のデバイス",
-  "requestPeerNeedsUpdatePeer": "接続するには、{alias}でRuneを更新してください。",
-  "requestPeerNeedsUpdateThisDevice": "{alias}に接続するには、このデバイスでRuneを更新してください。",
-  "remoteLossProtocolIncompatible": "Rune のバージョンが一致しなくなりました。再接続するには両方のデバイスで Rune を更新してください。",
-  "capabilityPeerTooOld": "これを使うには、もう一方のデバイスで Rune を更新してください。",
-  "requestPeerNeedsUpdateFallback": "接続するには両方のデバイスで Rune を更新してください。",
+  "capabilityNotImplemented": "この装置はこの操作に対応していません",
+  "capabilityOwnerOnly": "この操作は所有者の装置でのみ行えます",
+  "requestOtherDeviceName": "もう一方の装置",
+  "requestPeerNeedsUpdatePeer": "接続するには、{alias} で Rune を更新してください。",
+  "requestPeerNeedsUpdateThisDevice": "{alias} に接続するには、本機で Rune を更新してください。",
+  "remoteLossProtocolIncompatible": "Rune の版が一致しなくなりました。再接続するには両方の装置で Rune を更新してください。",
+  "capabilityPeerTooOld": "これを使うには、もう一方の装置で Rune を更新してください。",
+  "requestPeerNeedsUpdateFallback": "接続するには両方の装置で Rune を更新してください。",
   "@requestPeerNeedsUpdatePeer": {
     "placeholders": {
       "alias": {
@@ -1590,91 +1661,36 @@
       }
     }
   },
-  "capabilityAccountRoleMissing": "このサーバーのアカウントでは、この操作を行う権限がありません。",
+  "capabilityAccountRoleMissing": "この通信管理機の使用者資格では、この操作を行う権限がありません。",
   "@capabilityAccountRoleMissing": {
     "description": "Shown when a Subsonic account lacks permission to use a control."
   },
-  "invalidLibrarySettingsSubtitle": "このライブラリーの設定を読み取れません。",
+  "invalidLibrarySettingsSubtitle": "この資料集の設定を読み取れません。",
   "@invalidLibrarySettingsSubtitle": {
     "description": "Shown below a library record whose settings cannot be read."
   },
-  "libraryRecordNotFound": "このライブラリーは存在しません。",
-  "libraryRecordIsOpen": "削除する前にライブラリーを閉じてください。",
-  "libraryMediaFolderMissing": "ライブラリーフォルダーが見つかりません。",
-  "libraryUntrusted": "このデバイスは信頼されていません。",
-  "libraryInvalidSource": "このフォルダーはライブラリーとして使用できません。",
-  "libraryStorageFailure": "ライブラリーを保存できませんでした。",
-  "libraryNewerVersion": "このライブラリーは新しいバージョンのRuneで作成されました。開くには、このデバイスでRuneを更新してください。",
-  "libraryShareStoreUnavailable": "共有ストレージに接続できません。同期は自動的に再試行されます。",
-  "libraryShareStoreUnavailableOnRequest": "共有ストレージに接続できません。",
-  "libraryRemoteNotAuthorized": "デバイスが接続を許可しませんでした。",
-  "libraryRemoteUnreachable": "デバイスに接続できません。",
-  "libraryRemoteProtocolFailure": "デバイスから互換性のない応答がありました。",
-  "libraryProtocolIncompatible": "このデバイスのプロトコルバージョンには互換性がありません。",
-  "libraryNotSupportedYet": "このライブラリー形式はまだサポートされていません。",
-  "onMyIPhone": "このiPhone内",
-  "@onMyIPhone": {
-    "description": "The Files app location for folders on an iPhone, shown as the start of a library's location."
-  },
-  "onMyIPad": "このiPad内",
-  "@onMyIPad": {
-    "description": "The Files app location for folders on an iPad, shown as the start of a library's location."
-  },
-  "iCloudDrive": "iCloud Drive",
-  "@iCloudDrive": {
-    "description": "The Files app location for folders in iCloud Drive, shown as the start of a library's location."
-  },
-  "trayIconColorMode": "トレイアイコンの色",
-  "@trayIconColorMode": {
-    "description": "A settings entry that allows users to control the color of the system tray icon, choosing between automatic, light, and dark modes."
-  },
-  "trayIconColorModeSubtitle": "アイコンの色を選択します。",
-  "@trayIconColorModeSubtitle": {},
-  "automaticTrayIconMode": "自動",
-  "@automaticTrayIconMode": {
-    "description": "An option for tray icon color mode that automatically switches between light and dark based on the system theme."
-  },
-  "mixWithOthers": "他の音声と同時に再生",
-  "@mixWithOthers": {
-    "description": "Settings title of an entry in the playback settings page"
-  },
-  "mixWithOthersSubtitle": "Runeの再生中も他の音声は再生を続けます。",
-  "@mixWithOthersSubtitle": {
-    "description": "Settings description of an entry in the playback settings page"
-  },
-  "visualizerScenes": "シーン",
-  "@visualizerScenes": {
-    "description": "Title of the setting that lists the visualizer scenes to check, uncheck and reorder."
-  },
-  "visualizerScenesSubtitle": "カバーウォールのメニューに表示するシーンを選びます。ドラッグして並べ替えます。",
-  "@visualizerScenesSubtitle": {
-    "description": "Subtitle of the visualizer scenes setting."
-  },
-  "visualizer": "ビジュアライザー",
-  "@visualizer": {
-    "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
-  },
-  "coverWallVisualizerSubtitle": "音楽に合わせたビジュアル",
-  "@coverWallVisualizerSubtitle": {
-    "description": "Subtitle of the playback controller entry that opens the cover wall while it is set to show the visualizer."
-  },
-  "visualizerLab": "ビジュアライザーラボ",
-  "@visualizerLab": {
-    "description": "Name of the playback controller entry that turns the visualizer lab on the cover wall page on and off."
-  },
-  "visualizerLabSubtitle": "ビジュアライザー上にラボを表示します。",
-  "@visualizerLabSubtitle": {
-    "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
-  },
-  "interfaceScaleFollowTextSize": "文字サイズに合わせる",
-  "@interfaceScaleFollowTextSize": {
-    "description": "Option that sizes the interface to match the system text size."
-  },
-  "autoShareSync": "共有ライブラリを自動的に同期",
+  "libraryRecordNotFound": "この資料集は存在しません。",
+  "libraryRecordIsOpen": "削除する前に資料集を閉じてください。",
+  "libraryMediaFolderMissing": "資料集の格納場所が見つかりません。",
+  "libraryUntrusted": "この装置は信頼されていません。",
+  "libraryInvalidSource": "この格納場所は資料集として使用できません。",
+  "libraryStorageFailure": "資料集を保存できませんでした。",
+  "documentFolderUnavailable": "Rune は資料集の格納場所を開けませんでした。格納場所が利用可能であることを確認してから、「資料集を追加」→「本機の格納場所」で再度選択して、利用権限を回復してください。",
+  "selectOriginalLibraryFolder": "別の格納場所が選択されました。曲の利用権限を回復するには、元の資料集の格納場所を選択してください。",
+  "restoreDocumentFolderAccess": "Rune は資料集の格納場所を開けませんでした。格納場所が利用可能であることを確認してから、同じ格納場所を選択して利用権限を回復し、再度検査してください。",
+  "libraryNewerVersion": "この資料集は新しい版の Rune で作成されました。開くには、本機で Rune を更新してください。",
+  "libraryShareStoreUnavailable": "共有保存先に接続できません。同期は自動的に再試行されます。",
+  "libraryShareStoreUnavailableOnRequest": "共有保存先に接続できません。",
+  "libraryRemoteNotAuthorized": "装置が接続を許可しませんでした。",
+  "libraryRemoteUnreachable": "装置に接続できません。",
+  "libraryRemoteProtocolFailure": "装置から互換性のない応答がありました。",
+  "libraryProtocolIncompatible": "この装置の通信規約の版には互換性がありません。",
+  "libraryNotSupportedYet": "この資料集の形式にはまだ対応していません。",
+  "autoShareSync": "共有資料集を自動的に同期",
   "@autoShareSync": {
     "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
   },
-  "autoShareSyncDescription": "共有フォルダーに保存されたライブラリを、開いていない間も同期した状態に保ちます。開いているライブラリは常に同期されます。",
+  "autoShareSyncDescription": "共有格納場所に保存された資料集を、開いていない間も同期した状態に保ちます。開いている資料集は常に同期されます。",
   "@autoShareSyncDescription": {
     "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
   },
@@ -1690,106 +1706,106 @@
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
   },
-  "keepIndexInShare": "共有フォルダー",
+  "keepIndexInShare": "共有格納場所",
   "@keepIndexInShare": {
     "description": "Add-library guide text"
   },
-  "keepIndexInShareSubtitle": "他のデバイスと同期できるよう、あなたの資料索引を共有フォルダーに保存します。",
+  "keepIndexInShareSubtitle": "他の装置と同期できるよう、あなたの資料索引を共有格納場所に保存します。",
   "@keepIndexInShareSubtitle": {
     "description": "Add-library guide text"
   },
-  "keepIndexOnThisDevice": "このデバイス",
+  "keepIndexOnThisDevice": "本機",
   "@keepIndexOnThisDevice": {
     "description": "Add-library guide text"
   },
   "webDav": "WebDAV",
-  "webDavSubtitle": "WebDAVサーバー上のフォルダーに接続します。",
+  "webDavSubtitle": "WebDAV 通信管理機上の格納場所に接続します。",
   "s3": "S3",
-  "s3Subtitle": "S3バケット内のフォルダーに接続します。",
-  "folder": "フォルダー",
-  "bucket": "バケット",
+  "s3Subtitle": "S3 保存桶内の格納場所に接続します。",
+  "folder": "格納場所",
+  "bucket": "保存桶",
   "region": "地域",
-  "accessKeyId": "アクセスキーID",
-  "secretAccessKey": "シークレットアクセスキー",
-  "libraryOpenDalAuthenticationRejected": "ユーザー名と暗証番号を確認してください。",
-  "libraryOpenDalUnreachable": "サーバーの通信管理機とネットワーク接続を確認してください。",
-  "libraryOpenDalNotFolder": "選択したフォルダーが存在し、アクセスできることを確認してください。",
-  "libraryOpenDalReadOnly": "共有フォルダーに資料索引を保存するには、書き込み可能なフォルダーを選んでください。",
-  "libraryShareIdentityChanged": "この場所にある共有ライブラリが変更されました。同期は以前の ID で続行できません。",
+  "accessKeyId": "接続鍵識別子",
+  "secretAccessKey": "秘密接続鍵",
+  "libraryOpenDalAuthenticationRejected": "使用者名と暗証番号を確認してください。",
+  "libraryOpenDalUnreachable": "通信管理機の所在と通信網の接続を確認してください。",
+  "libraryOpenDalNotFolder": "選択した格納場所が存在し、利用可能であることを確認してください。",
+  "libraryOpenDalReadOnly": "共有格納場所に資料索引を保存するには、書き込み可能な格納場所を選んでください。",
+  "libraryShareIdentityChanged": "この場所にある共有資料集が変更されました。以前の身元のままでは同期を続行できません。",
   "subsonic": "Subsonic",
-  "subsonicSubtitle": "Subsonic 音楽サーバーに接続します。",
-  "playOnThisDevice": "このデバイスで再生",
-  "controlServerPlayer": "サーバーのプレーヤーを操作",
+  "subsonicSubtitle": "Subsonic 音楽通信管理機に接続します。",
+  "playOnThisDevice": "本機で再生",
+  "controlServerPlayer": "通信管理機の再生機を操作",
   "howDoYouWantToUseIt": "どのように使用しますか？",
   "fileDialogOpenTitle": "開く",
   "fileDialogSaveTitle": "名前を付けて保存",
-  "fileDialogFolderTitle": "フォルダーの選択",
+  "fileDialogFolderTitle": "格納場所の選択",
   "fileDialogOpen": "開く",
-  "fileDialogSelectFolder": "フォルダーの選択",
-  "fileDialogFileName": "ファイル名",
-  "fileDialogSaveAsType": "ファイルの種類",
-  "fileDialogFileTypes": "ファイルの種類",
-  "fileDialogAllFiles": "すべてのファイル",
+  "fileDialogSelectFolder": "格納場所の選択",
+  "fileDialogFileName": "資料名",
+  "fileDialogSaveAsType": "資料の種類",
+  "fileDialogFileTypes": "資料の種類",
+  "fileDialogAllFiles": "全ての資料",
   "fileDialogForward": "進む",
   "fileDialogRecentLocations": "最近表示した場所",
   "fileDialogUp": "上へ",
-  "fileDialogAddress": "アドレス",
+  "fileDialogAddress": "所在",
   "fileDialogSearchIn": "{folder}の検索",
-  "fileDialogNewFolder": "新しいフォルダー",
+  "fileDialogNewFolder": "新しい格納場所",
   "fileDialogView": "表示",
-  "fileDialogExtraLargeIcons": "特大アイコン",
-  "fileDialogLargeIcons": "大アイコン",
-  "fileDialogMediumIcons": "中アイコン",
-  "fileDialogSmallIcons": "小アイコン",
+  "fileDialogExtraLargeIcons": "特大図像",
+  "fileDialogLargeIcons": "大図像",
+  "fileDialogMediumIcons": "中図像",
+  "fileDialogSmallIcons": "小図像",
   "fileDialogList": "一覧",
   "fileDialogDetails": "詳細",
   "fileDialogTiles": "並べて表示",
-  "fileDialogContent": "コンテンツ",
-  "fileDialogHiddenItems": "隠しファイル",
+  "fileDialogContent": "内容",
+  "fileDialogHiddenItems": "隠し項目",
   "fileDialogName": "名前",
   "fileDialogDateModified": "更新日時",
-  "fileDialogSize": "サイズ",
+  "fileDialogSize": "容量",
   "fileDialogAscending": "昇順",
   "fileDialogDescending": "降順",
-  "fileDialogFileFolder": "ファイル フォルダー",
-  "fileDialogFileOfType": "{extension} ファイル",
-  "fileDialogFile": "ファイル",
-  "fileDialogQuickAccess": "クイック アクセス",
-  "fileDialogThisDevice": "このデバイス",
-  "fileDialogDesktop": "デスクトップ",
-  "fileDialogDocuments": "ドキュメント",
-  "fileDialogDownloads": "ダウンロード",
-  "fileDialogMusic": "ミュージック",
-  "fileDialogPictures": "ピクチャ",
-  "fileDialogVideos": "ビデオ",
-  "fileDialogLocalDisk": "ローカル ディスク",
-  "fileDialogRemovableDisk": "リムーバブル ディスク",
-  "fileDialogOpticalDrive": "光学ドライブ",
-  "fileDialogNetworkDrive": "ネットワーク ドライブ",
+  "fileDialogFileFolder": "格納場所",
+  "fileDialogFileOfType": "{extension} 資料",
+  "fileDialogFile": "資料",
+  "fileDialogQuickAccess": "常用場所",
+  "fileDialogThisDevice": "本機",
+  "fileDialogDesktop": "卓上",
+  "fileDialogDocuments": "文書",
+  "fileDialogDownloads": "取得資料",
+  "fileDialogMusic": "音楽",
+  "fileDialogPictures": "画像",
+  "fileDialogVideos": "動画",
+  "fileDialogLocalDisk": "本機記憶装置",
+  "fileDialogRemovableDisk": "着脱式記憶装置",
+  "fileDialogOpticalDrive": "光学式記憶装置",
+  "fileDialogNetworkDrive": "通信網記憶装置",
   "fileDialogDriveName": "{name} ({drive})",
   "fileDialogFreeSpace": "空き領域 {free}/{total}",
-  "fileDialogCopyAsPath": "パスのコピー",
+  "fileDialogCopyAsPath": "経路を複写",
   "fileDialogRename": "名前の変更",
-  "fileDialogEmptyFolder": "このフォルダーは空です。",
+  "fileDialogEmptyFolder": "この格納場所は空です。",
   "fileDialogNoMatches": "検索条件に一致する項目はありません。",
-  "fileDialogNotFound": "{location} が見つかりません。綴りを確認して、もう一度お試しください。",
-  "fileDialogFileNotFound": "ファイル {name} が見つかりません。ファイル名を確認して、もう一度お試しください。",
-  "fileDialogPathNotFound": "パス {name} は存在しません。パスを確認して、もう一度お試しください。",
-  "fileDialogFolderNotFound": "フォルダー {name} は存在しません。フォルダー名を確認して、もう一度お試しください。",
+  "fileDialogNotFound": "{location} が見つかりません。綴りを確認して、再度お試しください。",
+  "fileDialogFileNotFound": "資料 {name} が見つかりません。資料名を確認して、再度お試しください。",
+  "fileDialogPathNotFound": "経路 {name} は存在しません。経路を確認して、再度お試しください。",
+  "fileDialogFolderNotFound": "格納場所 {name} は存在しません。格納場所の名前を確認して、再度お試しください。",
   "fileDialogSizeColumnToFit": "列の幅の自動調整",
   "fileDialogSizeAllColumnsToFit": "すべての列の幅の自動調整",
   "fileDialogChangeView": "表示方法の変更",
-  "fileDialogMoreOptions": "その他のオプション",
-  "fileDialogPermissionDenied": "{location} にアクセスする権限がありません。",
-  "fileDialogUnavailable": "{location} は利用できません。ドライブが接続されているか確認して、もう一度お試しください。",
-  "fileDialogNotAFolder": "{location} はファイルのため、フォルダーとして開けません。",
+  "fileDialogMoreOptions": "その他の選択肢",
+  "fileDialogPermissionDenied": "{location} を開く権限がありません。",
+  "fileDialogUnavailable": "{location} は利用できません。記憶装置が接続されているか確認して、再度お試しください。",
+  "fileDialogNotAFolder": "{location} は資料のため、格納場所として開けません。",
   "fileDialogAlreadyExists": "この場所には {name} という名前の項目が既にあります。",
   "fileDialogInvalidName": "{name} はここでは名前に使用できません。",
   "fileDialogConfirmSaveAs": "名前を付けて保存の確認",
   "fileDialogReplacePrompt": "{name} は既に存在します。置き換えますか？",
   "fileDialogReplace": "置き換える",
   "fileDialogItemCount": "{count, plural, other{{count} 個の項目}}",
-  "fileDialogNavigationPane": "ナビゲーション ウィンドウ",
+  "fileDialogNavigationPane": "案内欄",
   "fileDialogItems": "項目",
   "addingToPlaylist": "再生一覧表に追加中",
   "addingToPlaylistPreparing": "準備中",
@@ -1800,32 +1816,54 @@
   "artistSectionAppearsOn": "参加作品",
   "artistSectionSinglesAndEps": "単曲と EP",
   "artistSectionLatestRelease": "最新作",
-  "artistSectionEssentialAlbums": "必聴歌集",
+  "artistSectionEssentialAlbums": "必聴音盤",
+  "capabilityDeviceOnly": "この資料集は本機内に留まるため、他の装置では再生できません。",
   "appleMusic": "Apple Music",
-  "appleMusicSubtitle": "この Mac で Apple Music のライブラリを再生します。",
-  "appleMusicSubtitleIOS": "この iPhone または iPad で Apple Music のライブラリを再生します。",
-  "appleMusicSubtitleAndroid": "このデバイスで Apple Music のライブラリを再生します。",
-  "appleMusicAccessDenied": "Apple Music へのアクセスが許可されませんでした。システム設定で Rune に許可してから、もう一度お試しください。",
-  "appleMusicAccessDeniedIOS": "Apple Music へのアクセスが許可されませんでした。「設定」>「プライバシーとセキュリティ」>「メディアと Apple Music」で Rune に許可してから、もう一度お試しください。",
-  "appleMusicAccessDeniedAndroid": "Apple Music へのアクセスが許可されませんでした。Apple Music App にサインインして Rune に許可してから、もう一度お試しください。",
-  "appleMusicNoToken": "Apple Music から必要なアクセスを得られませんでした。もう一度お試しください。",
-  "appleMusicSignInFailed": "Apple Music が登録を受け付けませんでした。もう一度お試しください。",
-  "appleMusicUnreachable": "Apple Music に接続できませんでした。ネットワーク接続を確認してから、もう一度お試しください。",
-  "appleMusicUnexpectedResponse": "Apple Music から予期しない応答が返されました。しばらくしてからもう一度お試しください。",
+  "appleMusicSubtitle": "この Mac で Apple Music の資料集を再生します。",
+  "appleMusicSubtitleIOS": "この iPhone または iPad で Apple Music の資料集を再生します。",
+  "appleMusicSubtitleAndroid": "本機で Apple Music の資料集を再生します。",
+  "appleMusicAccessDenied": "Apple Music の利用が許可されませんでした。系統設定で Rune に許可してから、再度お試しください。",
+  "appleMusicAccessDeniedIOS": "Apple Music の利用が許可されませんでした。「設定」>「プライバシーとセキュリティ」>「メディアと Apple Music」で Rune に許可してから、再度お試しください。",
+  "appleMusicAccessDeniedAndroid": "Apple Music の利用が許可されませんでした。Apple Music App で認証を済ませ、Rune に許可してから、再度お試しください。",
+  "appleMusicNoToken": "Apple Music から必要な利用権限を得られませんでした。再度お試しください。",
+  "appleMusicSignInFailed": "Apple Music が認証を受け付けませんでした。再度お試しください。",
+  "appleMusicUnreachable": "Apple Music に接続できませんでした。通信網の接続を確認してから、再度お試しください。",
+  "appleMusicUnexpectedResponse": "Apple Music から予期しない応答が返されました。しばらくしてから再度お試しください。",
   "appleMusicNeedsNewerMacOS": "Apple Music には macOS 14 以降が必要です。",
   "appleMusicNeedsNewerIOS": "Apple Music には iOS 16.1 以降が必要です。",
-  "appleMusicNeedsAppAndroid": "Apple Music には Apple Music App が必要です。Google Play からインストールしてサインインしてから、もう一度お試しください。",
-  "appleMusicAccountUnavailable": "この Mac の Apple Account では Apple Music を利用できません。ミュージック App でアカウントを確認してから、もう一度お試しください。",
-  "appleMusicAccountUnavailableIOS": "このデバイスの Apple Account では Apple Music を利用できません。ミュージック App でアカウントを確認してから、もう一度お試しください。",
-  "appleMusicAccountUnavailableAndroid": "Apple Music App の Apple Account では Apple Music を利用できません。Apple Music App でアカウントを確認してから、もう一度お試しください。",
-  "appleMusicPrivacyNotice": "ミュージック App を一度開いてプライバシーに関する通知に同意してから、もう一度お試しください。",
+  "appleMusicNeedsAppAndroid": "Apple Music には Apple Music App が必要です。Google Play から導入して認証を済ませてから、再度お試しください。",
+  "appleMusicAccountUnavailable": "この Mac の Apple Account では Apple Music を利用できません。「ミュージック」App で Apple Account を確認してから、再度お試しください。",
+  "appleMusicAccountUnavailableIOS": "本機の Apple Account では Apple Music を利用できません。「ミュージック」App で Apple Account を確認してから、再度お試しください。",
+  "appleMusicAccountUnavailableAndroid": "Apple Music App の Apple Account では Apple Music を利用できません。Apple Music App で Apple Account を確認してから、再度お試しください。",
+  "appleMusicPrivacyNotice": "「ミュージック」App を一度開いて個人情報に関する通知に同意してから、再度お試しください。",
   "recentlyPlayed": "最近再生した項目",
   "forYou": "あなたへ",
   "mixesLibraryHomeSubtitle": "あなたのために作られた調和構成と、保存した調和構成を見つけましょう",
-  "mediaServerPortInUse": "ポート {port} は別のアプリまたは Rune ウィンドウで使用されています。閉じてからメディアサーバーを再度オンにしてください。",
-  "mediaServerStartFailed": "メディアサーバーを開始できませんでした。ネットワーク設定を確認して、もう一度お試しください。",
-  "broadcastPortInUse": "ポート {port} は別のアプリで使用されているため、このデバイスをローカルネットワークにブロードキャストできません。他のデバイスはアドレスで接続できます。そのアプリを閉じてから、ブロードキャストを再度オンにしてください。",
-  "broadcastStartFailed": "このデバイスをローカルネットワークにブロードキャストできませんでした。ネットワーク接続を確認して、もう一度お試しください。",
+  "emptyLibraryCleanupTitle": "資料集の格納場所が空のようです",
+  "emptyLibraryCleanupExplanation": "格納場所が一時的に利用できないだけなら、曲を保持し、復旧後に再度検査してください。資料を意図的に削除した場合は、この資料集と同期された複製から{count, plural, other{欠落した {count} 曲}}を削除できます。",
+  "@emptyLibraryCleanupExplanation": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "emptyLibraryCleanupRemove": "欠落した曲を削除",
+  "emptyLibraryCleanupKeep": "曲を保持",
+  "emptyLibraryCleanupChanged": "資料集または欠落した曲が変更されました。整理を確定する前に再度検査してください。",
+  "emptyLibraryCleanupOutcomeUnknown": "Rune は整理の結果を時間内に受け取れませんでした。再度試す前に資料集を確認してください。",
+  "onlineLyrics": "通信回線経由の歌詞",
+  "@onlineLyrics": {
+    "description": "The title of the setting under Online Services that enables or disables online lyrics lookup."
+  },
+  "onlineLyricsSubtitle": "曲に歌詞がない場合、LRCLIB (lrclib.net) から歌詞を検索します。送信するのは各曲の曲名、音楽家、音盤、長さのみで、それ以外は何も送信しません。",
+  "@onlineLyricsSubtitle": {
+    "description": "The description of the Online Lyrics setting, explaining what metadata is sent to LRCLIB when a track has no lyrics of its own."
+  },
+  "mediaServerPortInUse": "通信口 {port} は別の応用程式または Rune の窓で使用されています。閉じてから媒体通信管理機を再度有効にしてください。",
+  "mediaServerStartFailed": "媒体通信管理機を開始できませんでした。通信網の設定を確認して、再度お試しください。",
+  "broadcastPortInUse": "通信口 {port} は別の応用程式で使用されているため、本機を局地通信網に広報できません。他の装置は接続識別番号で接続できます。その応用程式を閉じてから、広報を再度有効にしてください。",
+  "broadcastStartFailed": "本機を局地通信網に広報できませんでした。通信網の接続を確認して、再度お試しください。",
   "databaseMaintenance": "データベースメンテナンス",
   "@databaseMaintenance": {
     "description": "ライブラリデータベースを圧縮・清掃するラボ設定カードのタイトル。"

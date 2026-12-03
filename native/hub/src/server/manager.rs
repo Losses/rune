@@ -6326,6 +6326,7 @@ mod lifecycle_tests {
             alias: library.alias.clone(),
             connection: library.connection,
             sync: library.sync,
+            kind: library.kind,
         };
         let response = request
             .handle(
@@ -6866,6 +6867,7 @@ mod lifecycle_tests {
                     added: false,
                     connection: DeviceConnectionLevel::ViewEdit,
                     sync: DeviceSyncLevel::PullPush,
+                    kind: PeerLibraryKind::Native,
                 },
             ),
         )
@@ -7058,6 +7060,7 @@ mod lifecycle_tests {
                 added: false,
                 connection: DeviceConnectionLevel::ViewEdit,
                 sync: DeviceSyncLevel::PullPush,
+                kind: PeerLibraryKind::Native,
             },
         )
         .await?;
@@ -7147,6 +7150,7 @@ mod lifecycle_tests {
             added: false,
             connection: DeviceConnectionLevel::ViewEdit,
             sync: DeviceSyncLevel::PullPush,
+            kind: PeerLibraryKind::Native,
         };
         request_add_library(&b, &fingerprint, &peer_library).await?;
         let original = scan_held_track(&a, library_id, "first.ogg").await?;

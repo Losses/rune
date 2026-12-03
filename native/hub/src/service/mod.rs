@@ -36,16 +36,12 @@ use crate::rpc::{Slot, TargetRequest};
 
 pub(crate) type ServiceFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
-/// How a library of `service` answers the requests routed by item about its own items,
-/// whichever library is open, as its request table declares. When device-wide online lyrics are
-/// enabled (`online_lyrics_enabled`), a service without native lyrics support promotes
-/// `GetLyricByTrackIdRequest` to `Slot::Native` so the hub looks lyrics up online. The slots of
-/// other requests mean nothing here.
-pub(crate) fn item_slots(service: ServiceKind, online_lyrics_enabled: bool) -> RequestSlots {
-    let mut slots = match service {
-        ServiceKind::AppleMusic => RequestSlots::apple_music_items(),
-        ServiceKind::Subsonic => RequestSlots::subsonic_items(),
-    };
+/// When device-wide online lyrics are enabled (`online_lyrics_enabled`), promote an unsupported
+/// `GetLyricByTrackIdRequest` slot to `Slot::Native` so the hub looks lyrics up online.
+pub(crate) fn apply_online_lyrics_slot(
+    mut slots: RequestSlots,
+    online_lyrics_enabled: bool,
+) -> RequestSlots {
     if online_lyrics_enabled
         && matches!(
             GetLyricByTrackIdRequest::slot(&slots),
@@ -57,12 +53,26 @@ pub(crate) fn item_slots(service: ServiceKind, online_lyrics_enabled: bool) -> R
     slots
 }
 
+/// How a library of `service` answers the requests routed by item about its own items,
+/// whichever library is open, as its request table declares. When device-wide online lyrics are
+/// enabled (`online_lyrics_enabled`), a service without native lyrics support promotes
+/// `GetLyricByTrackIdRequest` to `Slot::Native` so the hub looks lyrics up online. The slots of
+/// other requests mean nothing here.
+pub(crate) fn item_slots(service: ServiceKind, online_lyrics_enabled: bool) -> RequestSlots {
+    let slots = match service {
+        ServiceKind::AppleMusic => RequestSlots::apple_music_items(),
+        ServiceKind::Subsonic => RequestSlots::subsonic_items(),
+        ServiceKind::RunePeerService => RequestSlots::rune_peer_service_items(),
+    };
+    apply_online_lyrics_slot(slots, online_lyrics_enabled)
+}
+
 /// The family of platform hosts that play the tracks of `service` on this device and report its
 /// network, as the host names itself. None for a service that plays through none.
 pub(crate) fn platform_host(service: ServiceKind) -> Option<&'static str> {
     match service {
         ServiceKind::AppleMusic => Some(APPLE_MUSIC_HOST),
-        ServiceKind::Subsonic => None,
+        ServiceKind::Subsonic | ServiceKind::RunePeerService => None,
     }
 }
 
@@ -75,7 +85,7 @@ pub(crate) fn playback_source_without_binding(
 ) -> Option<Result<ServiceTarget>> {
     match service {
         ServiceKind::AppleMusic => Some(hosted_target(track)),
-        ServiceKind::Subsonic => None,
+        ServiceKind::Subsonic | ServiceKind::RunePeerService => None,
     }
 }
 
@@ -183,6 +193,13 @@ pub(crate) trait ServiceBinding: RequestTranslator + Send + Sync {
     /// the node shuts down. Opening another library in its place just drops the binding, so a
     /// binding must also stop that work when it is dropped.
     fn close(&self) {}
+
+    /// How this binding answers requests routed by item about its own items, with the device-wide
+    /// online lyrics setting applied. By default this follows the service's static item table;
+    /// dynamic bindings such as remote streaming services override it to reflect peer capabilities.
+    fn item_slots(&self, online_lyrics_enabled: bool) -> RequestSlots {
+        item_slots(self.service(), online_lyrics_enabled)
+    }
 }
 
 /// The player of a service that plays its library's tracks itself, such as a Subsonic server's

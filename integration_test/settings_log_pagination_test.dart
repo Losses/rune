@@ -42,6 +42,7 @@ void main() {
             connection: DeviceConnectionLevel.view,
             sync: DeviceSyncLevel.pull,
             callId: callId,
+            kind: PeerLibraryKind.native,
           ).sendSignalToRust(),
         ),
         throwsA(

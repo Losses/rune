@@ -125,11 +125,26 @@ Handoff moves the queue to another player.
 - The device that gives up playback keeps its paused queue; a block taken back replaces it.
 - A Subsonic jukebox plays only its server's library, so nothing is handed off to it.
 
-### Three ways to use another Rune device
+### Using another Rune device
 
 - **Replica**: sync its library to this device, then browse and play here.
 - **Play on**: browse here, play there (cast and handoff).
 - **@RR exclusive mode**: this app becomes the other device's UI, for example for a headless device. Library and player calls go to that device; this device's settings and this-device calls stay here.
+- **Remote streaming service** (protocol 3.3+): browse and search an online/streaming library hosted by a paired Rune Device over `/ws`, and stream audio and covers directly to this device's local player without replicating a catalog DB.
+
+#### Remote streaming service contract (protocol 3.3)
+
+A paired Rune Device advertising protocol minor `>= 3` may include libraries with `kind: "remote_service"` in `GET /libraries` (with `connection: "None"` and `sync: "None"` so peers older than 3.3 treat them as not shared and fail closed; native Rune nodes only list `kind: "native"`, omitted on the wire; unknown `kind` values from newer peers are ignored).
+
+When a client adds and opens a `remote_service` library (`RuneForwardMode::Service { library_id }`), it authenticates with the existing server fingerprint pinning and Bearer sync-token middleware (no HTTP redirects followed) and talks to five library-scoped HTTP routes plus `/ws`:
+
+- `GET /libraries/{id}/service-info`: returns typed `RemoteServiceInfo` (`capabilities: Vec<RemoteServiceCapability>`, optional `serviceName`). Unknown capabilities deserialize as `Unknown`, avoiding name-based request matching.
+- `GET /libraries/{id}/stream/{track}`: serves audio bytes directly for local playback (`RemoteAudioSource`, proxied by the server without `3xx` redirects). Supports HTTP `Range` (`206 Partial Content`) or falls back to a single-request buffered `200 OK`; returns `404`/`410` for missing tracks (`TrackGone`), `401`/`403` for revoked access (`AccessRevoked`), and `416` for out-of-bounds ranges. Separate from `/files/*` because remote service track keys are opaque strings, not catalog file paths.
+- `GET /libraries/{id}/cover/{cover_id}`: serves cover image bytes for `ServiceCoverCache` (bounded by `MAX_COVER_BYTES`; `404` indicates no cover). Separate from `/media/cover/{id}` because remote service cover ids are opaque strings, not catalog integer ids. Note that as an explicit exception to the general URL rule above, `cover_art_map` values and `ArtistSection.covers` returned over `/ws` by a remote streaming service carry opaque `cover_id` tokens fetched through this route.
+- `GET /libraries/{id}/track-summary/{track}` and `POST /libraries/{id}/track-summaries`: return compact `RemoteServiceTrackSummary` records for queue and now-playing metadata when tracks are referenced outside an active list query. Batch responses may omit unknown tracks and return summaries in any order (keyed by `track`).
+- `/ws`: forwards library-addressed Rune requests enabled by `RemoteServiceInfo.capabilities` using existing binary frames addressed with the peer's remote library UUID. On outbound requests carrying queues or item lists (`MixQueryRequest`, `ComplexQueryRequest`, `FetchCollectionGroupsRequest`, `FetchCollectionByIdsRequest`, `ResolveMixQueryRequest`), the client retains only items belonging to that remote service library (dropping items from other libraries and local files) and rewrites their `library_id` to the remote UUID. On inbound responses, the client unconditionally binds returned `library_id` fields to its local record UUID.
+
+Native Rune nodes never list `remote_service` libraries and do not serve these five HTTP routes; they are intended for standalone Rune Device servers hosting online streaming catalogs.
 
 ## 2. Capabilities, addresses and the visualizer
 
@@ -316,9 +331,9 @@ A library is identified by a stable `library_id`, never by its path. The path is
 
 The registry holds one record per library, as independent fields:
 
-- `record_id`: the registry entry. `library_id`: the stable catalog identity and the library's sync namespace. A remote-control record has none.
+- `record_id`: the registry entry. `library_id`: the stable catalog identity and the library's sync namespace. Remote-control and remote streaming service records have none.
 - `alias`: the display name.
-- Protocol: `Native` (this device owns the library), `RuneForward` (another Rune device owns it, as a replica or in remote control), or `SubsonicTranslate`.
+- Protocol: `Native` (this device owns the library), `RuneForward` (another Rune device owns it, as a replica, in remote control, or as a remote streaming service), or `SubsonicTranslate`.
 - FS adapters: where audio bytes are read from: local folder, Android SAF, WebDAV, S3, or fetching from the owning Rune device.
 - Catalog placement: where the catalog DB lives.
 - A credential reference (never the secret).
@@ -333,7 +348,7 @@ The UI opens, registers and removes records by `record_id`. The last open record
 - `Redirected(key)`: the DB in the config directory, on this device only.
 - `InShare(key)`: the working copy in the config directory, and the library's data kept in a writable WebDAV or S3 share (chapter 3).
 - `ConfigReplica`: a replica of another Rune device's library in the config directory.
-- `None`: no local DB, for a Subsonic library or a remote-control record.
+- `None`: no local DB, for a Subsonic library, a remote-control record, or a remote streaming service record.
 
 An OpenDAL library never keeps its live DB in the bucket.
 
@@ -449,7 +464,7 @@ The library list marks replicas with the device they come from and "Read only". 
 
 Which library is browsed and where the sound comes out stay independent:
 
-- The library switcher shows one library at a time: a local library, a replica, a Subsonic library or an @RR entry.
+- The library switcher shows one library at a time: a local library, a replica, a Subsonic library, a remote streaming service library, or an @RR entry.
 - "Play on" sits among the playback controls. Its dialog lists this device and the online players, with unusable ones dimmed and the reason shown. Picking one hands playback off there; the player bar and queue then show and control that player while browsing continues. Picking this device brings playback back. While another device plays, the button is highlighted and its tooltip names the device.
 - Track and collection menus have "Play on" too. A cast track replaces the target's queue or plays next, and casting switches the player bar to that device or not, as two playback settings say.
 - The queue panel has a handoff button that opens the same dialog.

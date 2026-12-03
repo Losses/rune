@@ -68,11 +68,23 @@ impl Signal for GetLyricByTrackIdRequest {
         // whichever library is open: by that library's binding, online via LRCLIB, or as
         // unsupported.
         if let Some(slots) = item_service_slots(&node, library.as_ref(), item)? {
-            return match GetLyricByTrackIdRequest::slot(&slots) {
+            let mut slot = GetLyricByTrackIdRequest::slot(&slots);
+            let mut binding = None;
+            if matches!(slot, Slot::Translate | Slot::Native) {
+                let resolved = item_service_binding(&node, library.as_ref(), item)
+                    .await?
+                    .context("Streaming library is not available")?;
+                // Re-evaluate against the resolved binding's dynamic item slots so unopened
+                // capability-driven bindings (e.g. remote streaming services without native
+                // lyrics) honor online lyrics promotion consistently with item capabilities.
+                slot = GetLyricByTrackIdRequest::slot(
+                    &resolved.item_slots(node.online_lyrics.allowed()),
+                );
+                binding = Some(resolved);
+            }
+            return match slot {
                 Slot::Translate => {
-                    let binding = item_service_binding(&node, library.as_ref(), item)
-                        .await?
-                        .context("Streaming library is not available")?;
+                    let binding = binding.context("Streaming library is not available")?;
                     let response = binding
                         .translate_get_lyric_by_track_id_request(dart_signal)
                         .await?;
@@ -86,9 +98,7 @@ impl Signal for GetLyricByTrackIdRequest {
                     Ok(Some(response))
                 }
                 Slot::Native => {
-                    let binding = item_service_binding(&node, library.as_ref(), item)
-                        .await?
-                        .context("Streaming library is not available")?;
+                    let binding = binding.context("Streaming library is not available")?;
                     let lines = online_lyrics_for_service(&node, binding.as_ref(), item).await;
                     Ok(Some(GetLyricByTrackIdResponse {
                         call_id: None,

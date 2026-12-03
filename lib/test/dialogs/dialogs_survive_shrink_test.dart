@@ -307,6 +307,7 @@ void main() {
                 added: false,
                 connection: DeviceConnectionLevel.view,
                 sync: DeviceSyncLevel.pull,
+                kind: PeerLibraryKind.native,
               ),
             ],
             canControl: false,
