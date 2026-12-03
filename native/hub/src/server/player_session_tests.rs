@@ -14850,6 +14850,12 @@ async fn detach_during_attach_does_not_acknowledge_a_renderer_that_is_gone() -> 
     ));
     assert_eq!(player.get_status().state, PlayerPlaybackState::Playing);
 
+    let mut duplicate = std::pin::pin!(node.attach_renderer(&fingerprint));
+    assert!(
+        futures::poll!(&mut duplicate).is_pending(),
+        "duplicate attach succeeded before the first transition finished"
+    );
+
     let request = DetachRendererRequest { call_id: Some(2) };
     let mut detach = std::pin::pin!(dispatch_gui_request(&a.global_params, &request));
     assert!(futures::poll!(&mut detach).is_pending());
@@ -14860,6 +14866,8 @@ async fn detach_during_attach_does_not_acknowledge_a_renderer_that_is_gone() -> 
 
     timeout(TEST_DEADLINE, detach).await??;
     let reply = timeout(TEST_DEADLINE, attach).await??;
+    timeout(TEST_DEADLINE, &mut duplicate).await??;
+    node.detach_renderer().await?;
     wait_player(&a, |status| status.state == PlayerPlaybackState::Paused).await?;
     assert!(node.renderer_link()?.is_none());
     assert!(matches!(node.current_player()?, CurrentPlayer::Local));
@@ -14873,6 +14881,58 @@ async fn detach_during_attach_does_not_acknowledge_a_renderer_that_is_gone() -> 
 
     node.shutdown().await?;
     b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renderer_closed_during_attach_is_not_left_selected() -> Result<()> {
+    use crate::messages::{AttachRendererRequest, PlayRequest};
+
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let a = fixture(a_dir.path()).await?;
+    let b = fixture(b_dir.path()).await?;
+    let node = a.global_params.node.clone();
+    let fingerprint = pair_renderer(&a, &b).await?;
+    let track = session_audio(&a, "closed-during-attach.ogg").await?;
+    queue_session(&a, &[track]).await?;
+    dispatch_gui_request(&a.global_params, &PlayRequest { call_id: None }).await?;
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Playing).await?;
+
+    let player = a.global_params.player.lock().await;
+    let tenure = node.local_player_tenure()?;
+    let attach = tokio::spawn({
+        let params = a.global_params.clone();
+        async move {
+            dispatch_gui_request(
+                &params,
+                &AttachRendererRequest {
+                    fingerprint,
+                    call_id: Some(1),
+                },
+            )
+            .await
+        }
+    });
+    timeout(TEST_DEADLINE, tenure.ended()).await?;
+    let attached = node
+        .renderer_link()?
+        .context("the renderer was not installed")?;
+    attached.close();
+    drop(player);
+
+    let reply = timeout(TEST_DEADLINE, attach).await??;
+    let left = node.renderer_link()?;
+    let current = node.current_player_snapshot()?;
+    node.shutdown().await?;
+    b.global_params.node.shutdown().await?;
+
+    let error = reply
+        .err()
+        .context("attach acknowledged a closed renderer")?;
+    assert_eq!(classify(&error), RequestErrorKind::Conflict);
+    assert!(left.is_none(), "the failed attach left its closed link selected");
+    assert!(matches!(current, CurrentPlayer::Local));
     Ok(())
 }
 
