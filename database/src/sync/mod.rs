@@ -17,7 +17,7 @@ pub type SeaOrmSyncStore = OrmReplica<model::RuneModel>;
 pub fn session_limits() -> sync::SessionLimits {
     sync::SessionLimits {
         pages: sync::PageLimits {
-            max_scanned: 64,
+            max_scanned: sync::MAX_PAGE_ITEMS,
             max_bytes: sync::DEFAULT_PAGE_BYTES,
         },
         stages: sync::StageLimits {
@@ -28,7 +28,7 @@ pub fn session_limits() -> sync::SessionLimits {
             max_fragment_bytes: sync::DEFAULT_PAGE_BYTES,
         },
         apply: sync::ApplyLimits {
-            max_projection_items: 64,
+            max_projection_items: sync::MAX_PROJECTION_ITEMS,
             max_projection_bytes: sync::DEFAULT_PROJECTION_BYTES,
             max_mutations: 65536,
         },
@@ -36,7 +36,7 @@ pub fn session_limits() -> sync::SessionLimits {
             max_requests: 128,
             max_bytes: 16 * 1024 * 1024,
             max_depth: sync::MAX_DEPTH,
-            max_rows_scanned: 4096,
+            max_rows_scanned: sync::MAX_SOURCE_STEP_ROWS,
             max_mutations: 65536,
         },
     }

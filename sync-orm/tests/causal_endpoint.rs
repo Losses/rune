@@ -3236,3 +3236,219 @@ async fn exported_base_round_trips_through_share_peer() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn building_snapshot_open_renews_lease_on_progress_and_expires_when_idle() -> Result<()> {
+    use sync_orm::causal_source::{SnapshotTiming, open_on};
+
+    let namespace = Uuid::new_v4();
+    let (db, endpoint, _) = setup(namespace).await?;
+    for n in 1..=40u128 {
+        endpoint
+            .write_local(
+                p::ObjectKey {
+                    collection: 1,
+                    id: Uuid::from_u128(n),
+                },
+                Some(Note(format!("note {n}"))),
+            )
+            .await?;
+    }
+    let source = endpoint.identity().await?;
+    let scope = p::Scope::<Notes> {
+        collections: [1].into_iter().collect(),
+    };
+    let limits = p::WorkLimits {
+        max_requests: 1,
+        max_bytes: 65536,
+        max_depth: 1,
+        max_rows_scanned: 4,
+        max_mutations: 32,
+    };
+    let request = Uuid::new_v4();
+    let ttl_ms = 100;
+    let initial_expiry = 1_000 + ttl_ms;
+    let mut now_ms = 1_000;
+    let mut cursor = None;
+    let mut progressed_past_initial_ttl = false;
+    let mut descriptor = None;
+    for step in 0..1_000 {
+        let tx = db.begin().await?;
+        let outcome = open_on(
+            &tx,
+            source.clone(),
+            request,
+            scope.clone(),
+            SnapshotTiming { now_ms, ttl_ms },
+            limits,
+            cursor.clone(),
+        )
+        .await?;
+        match outcome {
+            p::WorkOutcome::Incomplete { cursor: next } => {
+                let lease = causal_leases::building_on(&tx, namespace, request, now_ms).await?;
+                assert!(
+                    lease.expires_at_ms > now_ms,
+                    "building lease expired mid-build"
+                );
+                if step == 1 {
+                    // More than half the TTL remains: progress must not rewrite expiry.
+                    assert_eq!(lease.expires_at_ms, initial_expiry);
+                }
+                progressed_past_initial_ttl |= now_ms >= initial_expiry;
+                cursor = Some(next);
+            }
+            p::WorkOutcome::Ready(ready) => {
+                progressed_past_initial_ttl |= now_ms >= initial_expiry;
+                descriptor = Some(ready);
+                tx.commit().await?;
+                break;
+            }
+        }
+        tx.commit().await?;
+        now_ms += if step == 0 { 10 } else { 60 };
+    }
+    let descriptor = descriptor.context("snapshot build did not finish")?;
+    assert!(
+        progressed_past_initial_ttl,
+        "build finished before its initial TTL elapsed"
+    );
+    assert_eq!(descriptor.roots[0].candidate_count, 40);
+    assert!(descriptor.expires_unix_ms > now_ms as u64);
+    let tx = db.begin().await?;
+    causal_leases::ready_on(&tx, namespace, request, now_ms).await?;
+    tx.commit().await?;
+
+    // An idle build keeps its admitted expiry and is rejected once it passes.
+    let idle_request = Uuid::new_v4();
+    let tx = db.begin().await?;
+    let idle_cursor = match open_on(
+        &tx,
+        source.clone(),
+        idle_request,
+        scope.clone(),
+        SnapshotTiming {
+            now_ms: 5_000,
+            ttl_ms,
+        },
+        limits,
+        None,
+    )
+    .await?
+    {
+        p::WorkOutcome::Incomplete { cursor } => cursor,
+        p::WorkOutcome::Ready(_) => panic!("unexpected ready admission"),
+    };
+    let lease = causal_leases::building_on(&tx, namespace, idle_request, 5_000).await?;
+    assert_eq!(lease.expires_at_ms, 5_000 + ttl_ms);
+    tx.commit().await?;
+    let tx = db.begin().await?;
+    let error = open_on(
+        &tx,
+        source,
+        idle_request,
+        scope,
+        SnapshotTiming {
+            now_ms: 5_000 + ttl_ms + 1,
+            ttl_ms,
+        },
+        limits,
+        Some(idle_cursor),
+    )
+    .await
+    .expect_err("idle build must expire");
+    assert!(matches!(
+        error.downcast_ref::<p::SyncError>(),
+        Some(p::SyncError::SnapshotExpired)
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_open_admits_large_continuation_row_budget() -> Result<()> {
+    use sync_orm::causal_source::{SnapshotTiming, open_on};
+
+    let namespace = Uuid::new_v4();
+    let (db, endpoint, _) = setup(namespace).await?;
+    const NOTES: u128 = 1_500;
+    for n in 1..=NOTES {
+        endpoint
+            .write_local(
+                p::ObjectKey {
+                    collection: 1,
+                    id: Uuid::from_u128(n),
+                },
+                Some(Note(format!("note {n}"))),
+            )
+            .await?;
+    }
+    let source = endpoint.identity().await?;
+    let scope = p::Scope::<Notes> {
+        collections: [1].into_iter().collect(),
+    };
+    let limits = p::WorkLimits {
+        max_requests: 16,
+        max_bytes: p::DEFAULT_LOGICAL_BYTES,
+        max_depth: 32,
+        max_rows_scanned: p::MAX_SOURCE_STEP_ROWS,
+        max_mutations: 65536,
+    };
+    let request = Uuid::new_v4();
+    let mut cursor = None;
+    let mut steps = 0;
+    let mut descriptor = None;
+    for step in 0..64i64 {
+        let tx = db.begin().await?;
+        let outcome = open_on(
+            &tx,
+            source.clone(),
+            request,
+            scope.clone(),
+            SnapshotTiming {
+                now_ms: 1_000 + step * 10,
+                ttl_ms: p::DEFAULT_SNAPSHOT_TTL_MS as i64,
+            },
+            limits,
+            cursor.clone(),
+        )
+        .await?;
+        tx.commit().await?;
+        steps += 1;
+        match outcome {
+            p::WorkOutcome::Incomplete { cursor: next } => cursor = Some(next),
+            p::WorkOutcome::Ready(ready) => {
+                descriptor = Some(ready);
+                break;
+            }
+        }
+    }
+    let descriptor = descriptor.context("large-budget snapshot did not finish")?;
+    assert_eq!(descriptor.roots[0].candidate_count, NOTES as u64);
+    // Admission rejects row budgets above MAX_SOURCE_STEP_ROWS, and with the
+    // former 1024-row cap the Count and Hash phases alone would need two full
+    // steps each for 1500 candidates. One full step per phase keeps the whole
+    // build near eight transactions.
+    assert!(steps <= 10, "snapshot took {steps} steps");
+
+    // The capability entry path clamps to the same step budget and must still
+    // drive the build to completion across continuation requests.
+    let mut resume = None;
+    let mut ready = None;
+    let endpoint_request = Uuid::new_v4();
+    for _ in 0..32 {
+        match endpoint
+            .open_snapshot(endpoint_request, scope.clone(), limits, resume.clone())
+            .await?
+        {
+            p::WorkOutcome::Ready(descriptor) => {
+                ready = Some(descriptor);
+                break;
+            }
+            p::WorkOutcome::Incomplete { cursor } => resume = Some(cursor),
+        }
+    }
+    let ready = ready.context("endpoint snapshot did not finish")?;
+    assert_eq!(ready.roots[0].candidate_count, NOTES as u64);
+    Ok(())
+}

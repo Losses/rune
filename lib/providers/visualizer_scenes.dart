@@ -85,6 +85,9 @@ class VisualizerScenesProvider extends ChangeNotifier {
   // place and their check until they are deleted.
   List<String> _order = const [];
   Set<String> _disabled = const {};
+
+  /// Paths of scenes the user has disabled (e.g. `builtin:CRT Wall`).
+  Set<String> get disabledScenePaths => Set.unmodifiable(_disabled);
   bool _log = false;
   String? _lastScene;
   String? _pendingScene;

@@ -605,8 +605,8 @@ pub(super) async fn list<T: FromQueryResult>(
         }
         CollectionQueryListMode::Random => vec![(Func::random().into(), Order::Asc)],
         CollectionQueryListMode::Name => vec![
-            (nocase(Expr::col(Alias::new("name"))).into(), Order::Asc),
-            (Expr::col(Alias::new("id")).into(), Order::Asc),
+            (nocase(Expr::col(Alias::new("name"))), Order::Asc),
+            (Expr::col(Alias::new("id")), Order::Asc),
         ],
     };
     // Sort and limit the lightweight candidate rows first; the correlated

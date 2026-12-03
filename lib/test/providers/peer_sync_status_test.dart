@@ -70,6 +70,7 @@ void main() {
       );
       expect(routes, ['/scanning']);
       expect(manager.isPeerSyncing('lib'), isTrue);
+      expect(manager.hasActiveInitializationWork, isTrue);
       expect(manager.getPeerInitialSync('record-1')?.status, TaskStatus.working);
       expect(manager.getPeerInitialSync('other-record'), isNull);
 
@@ -78,6 +79,7 @@ void main() {
       expect(routes, ['/scanning', '/library']);
       expect(manager.getPeerInitialSync('record-1'), isNull);
       expect(manager.isPeerSyncing('lib'), isFalse);
+      expect(manager.hasActiveInitializationWork, isFalse);
     },
   );
 

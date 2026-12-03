@@ -2,7 +2,9 @@
 //!
 //! Work is advanced under caller transactions; immutable candidate values remain
 //! in the primary retained candidate relation and are never copied into a source table.
-use crate::causal_leases::{create_build_locked_on, lock_on};
+use crate::causal_leases::{
+    DEFAULT_CHECKPOINT_BYTES, checkpoint_bounded_on, create_build_locked_on, lock_on,
+};
 use anyhow::{Result, ensure};
 use blake3::Hasher;
 use sea_orm::{
@@ -164,22 +166,19 @@ pub(crate) async fn count_candidate_step_on<M: SyncModel>(
         q.and_where(Expr::col(Alias::new("object")).lt(upper.as_bytes().to_vec()));
     }
     if let Some(cursor) = &state.after {
-        let object = cursor.object.as_bytes().to_vec();
-        let writer = cursor.writer.as_bytes().to_vec();
-        q.cond_where(
-            Condition::any()
-                .add(Expr::col(Alias::new("object")).gt(object.clone()))
-                .add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("object")).eq(object.clone()))
-                        .add(Expr::col(Alias::new("writer")).gt(writer.clone())),
-                )
-                .add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("object")).eq(object))
-                        .add(Expr::col(Alias::new("writer")).eq(writer))
-                        .add(Expr::col(Alias::new("counter")).gt(cursor.counter)),
-                ),
+        // Row-value comparison lets SQLite seek the history index directly;
+        // an equivalent OR chain forces a scan from the range start per step.
+        q.and_where(
+            Expr::tuple([
+                Expr::col(Alias::new("object")),
+                Expr::col(Alias::new("writer")),
+                Expr::col(Alias::new("counter")),
+            ])
+            .gt(Expr::tuple([
+                Expr::val(cursor.object.as_bytes().to_vec()),
+                Expr::val(cursor.writer.as_bytes().to_vec()),
+                Expr::val(cursor.counter),
+            ])),
         );
     }
     q.order_by(Alias::new("object"), Order::Asc)
@@ -532,8 +531,9 @@ pub async fn summary_ready_on<M: SyncModel>(
     Ok(cache.summary)
 }
 
-/// Count and choose boundaries from bounded headers. Hash and leaf passes
-/// validate immutable bodies before publishing or transferring their values.
+/// Count, choose boundaries, and hash from bounded headers. The stored digest
+/// commits to the canonical body bytes; receivers re-derive range aggregates
+/// from transferred bodies before admitting them.
 async fn scan_candidate_headers_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
@@ -541,7 +541,7 @@ async fn scan_candidate_headers_on<M: SyncModel>(
     state_seq: i64,
     state: &mut CandidateCount,
     limits: WorkLimits,
-    mut consume: impl FnMut(&CandidatePosition, u64) -> Result<bool>,
+    mut consume: impl FnMut(&CandidatePosition, u64, &[u8]) -> Result<bool>,
 ) -> Result<CandidateReadUsage> {
     use crate::causal_candidates::{CandidatePageRequest, Cursor, header_batch_on};
     const HEADER_BYTES: u64 = 128;
@@ -568,7 +568,7 @@ async fn scan_candidate_headers_on<M: SyncModel>(
         state.after = Some(header.position.clone());
         used.rows = 1;
         used.bytes = HEADER_BYTES;
-        if !consume(&header.position, header.body_len)? {
+        if !consume(&header.position, header.body_len, &header.digest)? {
             return Ok(used);
         }
     }
@@ -612,7 +612,7 @@ async fn scan_candidate_headers_on<M: SyncModel>(
                 .checked_add(header.body_len)
                 .ok_or(protocol::SyncError::LogicalLimit)?;
             state.after = Some(header.position.clone());
-            if !consume(&header.position, header.body_len)? {
+            if !consume(&header.position, header.body_len, &header.digest)? {
                 return Ok(used);
             }
         }
@@ -654,6 +654,8 @@ impl CandidateHash {
     }
 }
 
+/// Body-verified hash step for snapshot builds: a corrupt retained body must
+/// fail the build before any summary is published.
 pub(crate) async fn hash_candidate_step_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
@@ -677,6 +679,52 @@ pub(crate) async fn hash_candidate_step_on<M: SyncModel>(
         limits,
         |candidate, _| {
             hasher.push_candidate(candidate)?;
+            Ok(true)
+        },
+    )
+    .await?;
+    state.hasher_checkpoint = hasher.checkpoint()?;
+    Ok(true)
+}
+
+/// Digest-only hash step for range summaries over rows already body-verified
+/// by the snapshot build. Leaf transfers and receivers re-validate bodies.
+pub(crate) async fn hash_candidate_digest_step_on<M: SyncModel>(
+    tx: &DatabaseTransaction,
+    namespace: Uuid,
+    scope: &protocol::Scope<M>,
+    range: &KeyRange<M>,
+    state_seq: i64,
+    state: &mut CandidateHash,
+    limits: WorkLimits,
+) -> Result<bool> {
+    if state.scan.done {
+        return Ok(false);
+    }
+    let mut hasher =
+        protocol::RangeHasher::<M>::from_checkpoint(scope, range, &state.hasher_checkpoint)?;
+    scan_candidate_headers_on(
+        tx,
+        namespace,
+        range,
+        state_seq,
+        &mut state.scan,
+        limits,
+        |position, body_len, digest| {
+            hasher.push_candidate_digest(
+                protocol::CandidateCursor {
+                    key: protocol::ObjectKey {
+                        collection: range.collection.clone(),
+                        id: position.object,
+                    },
+                    dot: protocol::Dot {
+                        writer_incarnation: position.writer,
+                        counter: u64::try_from(position.counter)?,
+                    },
+                },
+                digest,
+                body_len,
+            )?;
             Ok(true)
         },
     )
@@ -2407,7 +2455,7 @@ async fn admit_snapshot_locked_on<M: SyncModel>(
             && ttl_ms > 0
             && ttl_ms <= protocol::MAX_SNAPSHOT_TTL_MS as i64
             && limits.max_rows_scanned > 0
-            && limits.max_rows_scanned <= 1024
+            && limits.max_rows_scanned <= protocol::MAX_SOURCE_STEP_ROWS
             && limits.max_mutations > 0
             && limits.max_mutations <= protocol::MAX_MUTATIONS
             && limits.max_bytes > 0
@@ -2550,7 +2598,17 @@ async fn admit_snapshot_locked_on<M: SyncModel>(
     if required > limits.max_bytes {
         return Err(SyncError::LimitTooSmall { required }.into());
     }
-    crate::causal_leases::checkpoint_on(tx, namespace, request_id, None, encoded, now_ms).await?;
+    checkpoint_bounded_on(
+        tx,
+        namespace,
+        request_id,
+        None,
+        encoded,
+        now_ms,
+        DEFAULT_CHECKPOINT_BYTES,
+        None,
+    )
+    .await?;
     Ok(SnapshotAdmission::Building(Box::new(state)))
 }
 
@@ -2976,7 +3034,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
                     parent.state_seq,
                     &mut work.candidates,
                     data_limits,
-                    |_, _| Ok(true),
+                    |_, _, _| Ok(true),
                 )
                 .await?;
                 if work.candidates.done {
@@ -2992,7 +3050,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             }
             RangeWorkPhase::HashCandidates => {
                 let hash = work.candidate_hash.as_mut().ok_or(SyncError::StaleWork)?;
-                hash_candidate_step_on(
+                hash_candidate_digest_step_on(
                     tx,
                     namespace,
                     &descriptor.scope,
@@ -3038,8 +3096,17 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             next.len(),
             checkpoint_bound
         );
-        crate::causal_leases::checkpoint_on(tx, namespace, id, Some(&expected), next, now_ms)
-            .await?;
+        checkpoint_bounded_on(
+            tx,
+            namespace,
+            id,
+            Some(&expected),
+            next,
+            now_ms,
+            DEFAULT_CHECKPOINT_BYTES,
+            None,
+        )
+        .await?;
         if ready.is_some() {
             crate::causal_leases::complete_child_on(tx, namespace, id).await?;
         }
@@ -3328,7 +3395,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
                     parent.state_seq,
                     &mut work.scan,
                     data_limits,
-                    |position, _| {
+                    |position, _, _| {
                         if work.last_key != Some(position.object) {
                             work.distinct = work
                                 .distinct
@@ -3362,7 +3429,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
                     parent.state_seq,
                     &mut work.scan,
                     data_limits,
-                    |position, bytes| {
+                    |position, bytes, _| {
                         if work.last_key != Some(position.object)
                             && range.lower.is_none_or(|lower| position.object > lower)
                             && work.selected_bytes >= work.total_bytes / 2
@@ -3411,8 +3478,17 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
             u64::try_from(next.len())? <= checkpoint_bound,
             "split checkpoint exceeded bound"
         );
-        crate::causal_leases::checkpoint_on(tx, namespace, id, Some(&expected), next, now_ms)
-            .await?;
+        checkpoint_bounded_on(
+            tx,
+            namespace,
+            id,
+            Some(&expected),
+            next,
+            now_ms,
+            DEFAULT_CHECKPOINT_BYTES,
+            None,
+        )
+        .await?;
         if result.is_some() {
             crate::causal_leases::complete_child_on(tx, namespace, id).await?;
         }
@@ -3515,6 +3591,8 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
     })
 }
 
+/// Advance one bounded build step. The caller must already hold the namespace
+/// lock (`lock_on`) in this transaction.
 async fn advance_snapshot_step_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     state: &mut SnapshotWork<M>,
@@ -3523,7 +3601,6 @@ async fn advance_snapshot_step_on<M: SyncModel>(
     use protocol::{ManifestKind, SyncError};
     let limits = state.work_limits();
     let ns = state.source.namespace;
-    crate::causal_leases::lock_on(tx, ns).await?;
     let lease =
         crate::causal_leases::building_on(tx, ns, state.cursor.operation_id, now_ms).await?;
     let expected = serde_json::to_vec(state)?;
@@ -3667,7 +3744,7 @@ async fn advance_snapshot_step_on<M: SyncModel>(
                 lease.state_seq,
                 &mut state.count,
                 data,
-                |_, _| Ok(true),
+                |_, _, _| Ok(true),
             )
             .await?;
             if state.count.done {
@@ -3722,6 +3799,7 @@ async fn advance_snapshot_step_on<M: SyncModel>(
         encoded,
         now_ms,
         limits.max_bytes,
+        Some(state.ttl_ms),
     )
     .await?;
     Ok(None)
