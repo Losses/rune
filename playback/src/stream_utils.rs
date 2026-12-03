@@ -1,6 +1,8 @@
 use crate::player::{RemoteAudioError, UnavailableReason};
+use crate::stream_audio::{self, StreamAudio};
 use anyhow::{Result, anyhow};
 use reqwest::header;
+use std::fs::File;
 use std::io::{self, Seek};
 use std::sync as std_sync;
 use std::sync::{Arc, Mutex};
@@ -84,16 +86,73 @@ pub async fn create_stream_with_authorizer(
     request: std_sync::Arc<dyn crate::player::AudioRequest>,
     url: &str,
 ) -> Result<StreamDownload<TempStorageProvider>> {
+    create_stream_with_authorizer_in(request, url, TempStorageProvider::new()).await
+}
+
+/// [`create_stream_with_authorizer`], downloading into `storage`.
+pub(crate) async fn create_stream_with_authorizer_in(
+    request: std_sync::Arc<dyn crate::player::AudioRequest>,
+    url: &str,
+    storage: TempStorageProvider,
+) -> Result<StreamDownload<TempStorageProvider>> {
     let stream = HttpStream::new(RenewableClient(Some(request)), url.parse()?)
         .await
         .map_err(|error| anyhow!(RemoteAudioError::unreachable(error)))?;
-    StreamDownload::from_stream(
-        stream,
-        TempStorageProvider::new(),
-        Settings::default().prefetch_bytes(0),
-    )
-    .await
-    .map_err(|error| anyhow!(RemoteAudioError::unreachable(error)))
+    StreamDownload::from_stream(stream, storage, Settings::default().prefetch_bytes(0))
+        .await
+        .map_err(|error| anyhow!(RemoteAudioError::unreachable(error)))
+}
+
+/// [`create_stream_from_url`], downloading into `storage`.
+pub(crate) async fn create_stream_from_url_in(
+    url: &str,
+    storage: TempStorageProvider,
+) -> Result<StreamDownload<TempStorageProvider>> {
+    StreamDownload::new_http(url.parse()?, storage, Settings::default())
+        .await
+        .map_err(|error| anyhow!(RemoteAudioError::unreachable(error)))
+}
+
+/// The temporary storage of a stream whose audio is also read whole once it is downloaded (see
+/// [`StreamAudio`]): the stream's file, with another handle of it kept for that.
+pub(crate) struct AudioStorage {
+    handle: Arc<Mutex<Option<File>>>,
+}
+
+impl AudioStorage {
+    /// The storage to give the stream, and what makes its [`StreamAudio`] once the stream is.
+    pub(crate) fn new() -> (Self, TempStorageProvider) {
+        let handle = Arc::new(Mutex::new(None));
+        let file_handle = Arc::clone(&handle);
+        let storage = TempStorageProvider::with_tempfile_builder(move || {
+            stream_audio::temp_file_with_handle(&file_handle)
+        });
+        (Self { handle }, storage)
+    }
+
+    /// The audio of `stream`, which was made with this storage. None, with a warning, when its
+    /// file has no other handle, which costs the reader the audio and playback nothing.
+    pub(crate) fn audio(
+        self,
+        stream: &StreamDownload<TempStorageProvider>,
+        failed: Arc<Mutex<Option<UnavailableReason>>>,
+        extension: Option<String>,
+    ) -> Option<StreamAudio> {
+        let file = self
+            .handle
+            .lock()
+            .unwrap_or_else(std_sync::PoisonError::into_inner)
+            .take();
+        if file.is_none() {
+            log::warn!("The stream's file has no handle to read it whole");
+        }
+        Some(StreamAudio::download(
+            file?,
+            stream.completion(),
+            failed,
+            extension,
+        ))
+    }
 }
 
 /// Keeps a stream's lifetime tied to playback and stops reads after revocation.

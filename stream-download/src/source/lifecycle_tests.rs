@@ -16,12 +16,13 @@ use tokio::task::yield_now;
 use tokio::time::{error::Elapsed, timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::{Source, SourceStream};
+use super::handle::SourceHandle;
+use super::{Source, SourceStream, StreamOutcome};
 use crate::storage::StorageProvider;
 use crate::storage::bounded::BoundedStorageProvider;
 use crate::storage::memory::{MemoryStorage, MemoryStorageProvider};
 use crate::storage::temp::TempStorageProvider;
-use crate::{Settings, StreamDownload};
+use crate::{Completion, Settings, StreamDownload};
 
 enum TestStream {
     Pending,
@@ -675,4 +676,449 @@ async fn a_read_resumes_a_writer_waiting_for_space() {
         .await
         .expect("peer step timed out: download completion");
     drop(download);
+}
+
+/// Bytes 1..=len, so that a read of a hole's zeros never matches them.
+fn numbered(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 255 + 1) as u8).collect()
+}
+
+/// Waits until the downloader holds `0..end` in one run.
+async fn wait_for_prefix(handle: &SourceHandle, end: u64) {
+    timeout(Duration::from_secs(1), async {
+        while handle
+            .get_downloaded_at_position(0)
+            .is_none_or(|range| range.end < end)
+        {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("peer step timed out: prefix download");
+}
+
+/// A seek leaves a hole in a stream of known length; at the stream's end the downloader goes
+/// back for it, and only once it is filled is the download complete.
+#[tokio::test]
+async fn completion_waits_for_the_hole_a_seek_left() {
+    let content = numbered(200);
+    let (stream, tx, seeks) = controlled_stream(Some(200));
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+
+    tx.send(Some(Bytes::copy_from_slice(&content[0..50])))
+        .expect("send prefix chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    download.handle.seek_tx.try_send(150).expect("queue jump");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(Some(Bytes::copy_from_slice(&content[150..200])))
+        .expect("send tail chunk");
+    tx.send(None).expect("end the tail");
+    timeout(Duration::from_secs(1), async {
+        while !seeks
+            .lock()
+            .expect("test operation")
+            .contains(&(50, Some(150)))
+        {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("the downloader must go back for the hole");
+    assert!(
+        !completion.is_complete() && !completion.is_finished(),
+        "the download is not complete while the hole is missing"
+    );
+
+    tx.send(Some(Bytes::copy_from_slice(&content[50..150])))
+        .expect("send hole bytes");
+    tx.send(None).expect("end the hole's range");
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(complete, "every byte was downloaded");
+    drop(download);
+    assert!(
+        completion.is_complete(),
+        "the completion outlives the stream it tells of"
+    );
+}
+
+/// A stream of unknown length that ends with a hole a seek left is not complete: nothing
+/// downloads the hole again.
+#[tokio::test]
+async fn completion_of_unknown_length_with_a_hole_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _seeks) = controlled_stream(None);
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+
+    tx.send(Some(Bytes::copy_from_slice(&content[0..50])))
+        .expect("send prefix chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    download.handle.seek_tx.try_send(150).expect("queue jump");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(Some(Bytes::copy_from_slice(&content[150..200])))
+        .expect("send tail chunk");
+    tx.send(None).expect("end the stream");
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(!complete, "the hole at 50..150 was never downloaded");
+}
+
+/// A stream of unknown length downloaded from its start to its end is complete.
+#[tokio::test]
+async fn completion_of_unknown_length_in_one_run_is_complete() {
+    let content = numbered(120);
+    let (stream, tx, _seeks) = controlled_stream(None);
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+    tx.send(Some(Bytes::copy_from_slice(&content[0..60])))
+        .expect("send first chunk");
+    tx.send(Some(Bytes::copy_from_slice(&content[60..120])))
+        .expect("send second chunk");
+    tx.send(None).expect("end the stream");
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(complete, "the stream ended after all of its bytes");
+}
+
+/// A download cancelled half way, as when the player moves on to another track, is not
+/// complete, and a stream dropped before its end cancels it the same way.
+#[tokio::test]
+async fn completion_of_a_cancelled_download_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _seeks) = controlled_stream(Some(200));
+    let download = StreamDownload::from_stream(
+        stream,
+        TempStorageProvider::new(),
+        Settings::default().prefetch_bytes(0),
+    )
+    .await
+    .expect("create test stream");
+    let completion = download.completion();
+    tx.send(Some(Bytes::copy_from_slice(&content[0..50])))
+        .expect("send prefix chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    drop(download);
+    let complete = timeout(Duration::from_secs(1), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(!complete, "a dropped stream stops downloading");
+    assert!(completion.is_finished(), "the download ended");
+}
+
+/// A stream whose script the test sends: chunks, chunk errors and its end, with whether it can
+/// seek, and every seek and reconnect it is asked for. With a gate, `on_finish` waits for a
+/// permit of it, so the download task cannot end before the test lets it.
+struct ScriptedStream {
+    items: tokio::sync::mpsc::UnboundedReceiver<Option<io::Result<Bytes>>>,
+    content_length: Option<u64>,
+    seekable: bool,
+    reconnects: Arc<std::sync::Mutex<Vec<u64>>>,
+    finish_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+type Script = tokio::sync::mpsc::UnboundedSender<Option<io::Result<Bytes>>>;
+
+fn scripted_stream(
+    content_length: Option<u64>,
+    seekable: bool,
+) -> (ScriptedStream, Script, Arc<std::sync::Mutex<Vec<u64>>>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stream = ScriptedStream {
+        items: rx,
+        content_length,
+        seekable,
+        reconnects: reconnects.clone(),
+        finish_gate: None,
+    };
+    (stream, tx, reconnects)
+}
+
+impl Stream for ScriptedStream {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().items.poll_recv(cx).map(Option::flatten)
+    }
+}
+
+impl SourceStream for ScriptedStream {
+    type Params = ();
+    type StreamCreationError = Infallible;
+
+    async fn create((): ()) -> Result<Self, Infallible> {
+        unreachable!("tests build the stream themselves")
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
+    async fn seek_range(&mut self, _: u64, _: Option<u64>) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn reconnect(&mut self, position: u64) -> io::Result<()> {
+        self.reconnects
+            .lock()
+            .expect("test operation")
+            .push(position);
+        Ok(())
+    }
+
+    fn supports_seek(&self) -> bool {
+        self.seekable
+    }
+
+    fn on_finish(
+        &mut self,
+        result: io::Result<()>,
+        _outcome: StreamOutcome,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        let gate = self.finish_gate.clone();
+        async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("the gate stays open").forget();
+            }
+            result
+        }
+    }
+}
+
+async fn scripted_download(
+    stream: ScriptedStream,
+    settings: Settings<ScriptedStream>,
+) -> StreamDownload<TempStorageProvider> {
+    StreamDownload::from_stream(stream, TempStorageProvider::new(), settings.prefetch_bytes(0))
+        .await
+        .expect("create test stream")
+}
+
+/// Waits for the end of the download and tells whether it left the whole content; once it is
+/// finished, the answer does not change.
+async fn complete_at_end(completion: &Completion) -> bool {
+    let complete = timeout(Duration::from_secs(2), completion.wait())
+        .await
+        .expect("peer step timed out: completion");
+    assert!(completion.is_finished());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(completion.is_complete(), complete, "settled once finished");
+    complete
+}
+
+/// A stream of unknown length whose body breaks off with an error and then ends looks like a
+/// normal end to the downloader of a seekable stream, which skips the chunk: the bytes before
+/// the error are all one run, yet the content is cut short.
+#[tokio::test]
+async fn completion_of_unknown_length_after_a_chunk_error_is_incomplete() {
+    let content = numbered(120);
+    let (stream, tx, _) = scripted_stream(None, true);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..60]))))
+        .expect("send a chunk");
+    tx.send(Some(Err(io::Error::other("connection reset"))))
+        .expect("send the error");
+    tx.send(None).expect("end the stream");
+    assert!(!complete_at_end(&completion).await);
+    assert!(!download.handle.is_failed(), "the player reads to the break as before");
+}
+
+/// The same with the error on the first chunk: nothing at all was downloaded.
+#[tokio::test]
+async fn completion_of_unknown_length_after_a_first_chunk_error_is_incomplete() {
+    let (stream, tx, _) = scripted_stream(None, true);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Err(io::Error::other("connection reset"))))
+        .expect("send the error");
+    tx.send(None).expect("end the stream");
+    assert!(!complete_at_end(&completion).await);
+}
+
+/// A stream of unknown length that ends after a seek, as one past its end that finds nothing
+/// there, may have left bytes before its end that nothing counts.
+#[tokio::test]
+async fn completion_of_unknown_length_after_a_seek_is_incomplete() {
+    let content = numbered(120);
+    let (stream, tx, _) = scripted_stream(None, true);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..60]))))
+        .expect("send a chunk");
+    wait_for_prefix(&download.handle, 60).await;
+    download.handle.seek_tx.try_send(500).expect("queue a seek");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(None).expect("nothing past the seek");
+    assert!(!complete_at_end(&completion).await);
+}
+
+/// A stream of unknown length that stalled and was reconnected may have started again from its
+/// start at the writer's position (a server without ranges).
+#[tokio::test]
+async fn completion_of_unknown_length_after_a_reconnect_is_incomplete() {
+    let content = numbered(120);
+    let (stream, tx, reconnects) = scripted_stream(None, true);
+    let download = scripted_download(
+        stream,
+        Settings::default().retry_timeout(Duration::from_millis(30)),
+    )
+    .await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..60]))))
+        .expect("send a chunk");
+    timeout(Duration::from_secs(1), async {
+        while reconnects.lock().expect("test operation").is_empty() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("the stalled stream must be reconnected");
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[60..120]))))
+        .expect("send the rest");
+    tx.send(None).expect("end the stream");
+    assert!(!complete_at_end(&completion).await);
+}
+
+/// A stream of known length that cannot seek and breaks off with an error fails: its missing
+/// bytes cannot be fetched again.
+#[tokio::test]
+async fn completion_of_a_failed_download_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _) = scripted_stream(Some(200), false);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
+        .expect("send a chunk");
+    tx.send(Some(Err(io::Error::other("connection reset"))))
+        .expect("send the error");
+    assert!(!complete_at_end(&completion).await);
+    assert!(download.handle.is_failed());
+}
+
+/// A stream of known length that cannot seek and ends early is missing its tail.
+#[tokio::test]
+async fn completion_of_a_known_length_cut_short_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _) = scripted_stream(Some(200), false);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..150]))))
+        .expect("send a chunk");
+    tx.send(None).expect("end the stream early");
+    assert!(!complete_at_end(&completion).await);
+}
+
+/// A download cancelled through its handle is not complete, and is finished only once the task
+/// is gone: a cancel that races the natural end cannot report a whole download as lost.
+#[tokio::test]
+async fn completion_of_an_explicit_cancel_is_incomplete() {
+    let content = numbered(200);
+    let (stream, tx, _) = scripted_stream(Some(200), true);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
+        .expect("send a chunk");
+    wait_for_prefix(&download.handle, 50).await;
+    download.cancel_download();
+    assert!(!complete_at_end(&completion).await);
+}
+
+/// A cancel, or the stream's drop, does not make the download finished while its task still
+/// runs: only the task's end does, after it recorded how it ended.
+#[tokio::test]
+async fn completion_is_finished_only_once_the_task_is_gone() {
+    for drop_stream in [false, true] {
+        let content = numbered(200);
+        let (mut stream, tx, _) = scripted_stream(Some(200), true);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        stream.finish_gate = Some(Arc::clone(&gate));
+        let download = scripted_download(stream, Settings::default()).await;
+        let completion = download.completion();
+        tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
+            .expect("send a chunk");
+        wait_for_prefix(&download.handle, 50).await;
+        // Kept to the end of the iteration when only cancelled, so its drop cancels nothing.
+        let _kept = if drop_stream {
+            drop(download);
+            None
+        } else {
+            download.cancel_download();
+            Some(download)
+        };
+        // The task is held in `on_finish`: cancelled, not yet gone.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!completion.is_finished(), "finished before the task ended");
+        gate.add_permits(2);
+        assert!(!complete_at_end(&completion).await);
+    }
+}
+
+/// A stream of known length that skipped a chunk error is whole once the gap it left is fetched
+/// again: the downloaded ranges tell, whatever interrupted it.
+#[tokio::test]
+async fn completion_of_known_length_after_a_chunk_error_refilled_is_complete() {
+    let content = numbered(200);
+    let (stream, tx, _) = scripted_stream(Some(200), true);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
+        .expect("send a chunk");
+    tx.send(Some(Err(io::Error::other("connection reset"))))
+        .expect("send the error");
+    // The body ends after its error; the downloader asks for the gap again.
+    tx.send(None).expect("end the body");
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[50..200]))))
+        .expect("send the gap");
+    tx.send(None).expect("end the gap");
+    assert!(complete_at_end(&completion).await);
+}
+
+/// A stream of known length that stalled and was reconnected is whole once its ranges cover it.
+#[tokio::test]
+async fn completion_of_known_length_after_a_reconnect_is_complete() {
+    let content = numbered(200);
+    let (stream, tx, reconnects) = scripted_stream(Some(200), true);
+    let download = scripted_download(
+        stream,
+        Settings::default().retry_timeout(Duration::from_millis(30)),
+    )
+    .await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..60]))))
+        .expect("send a chunk");
+    timeout(Duration::from_secs(1), async {
+        while reconnects.lock().expect("test operation").is_empty() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("the stalled stream must be reconnected");
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[60..200]))))
+        .expect("send the rest");
+    tx.send(None).expect("end the stream");
+    assert!(complete_at_end(&completion).await);
 }
