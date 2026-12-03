@@ -67,6 +67,9 @@ class PeerLibrariesDialog extends StatefulWidget {
   final PeerLibraryAdder addLibrary;
   final PeerInitialSyncTracker? trackPeerInitialSync;
 
+  /// Shows the library just opened; the library page by default.
+  final void Function() showLibrary;
+
   const PeerLibrariesDialog({
     super.key,
     required this.client,
@@ -74,7 +77,10 @@ class PeerLibrariesDialog extends StatefulWidget {
     this.loadLibraries = listPeerLibraries,
     this.addLibrary = addRemoteLibrary,
     this.trackPeerInitialSync,
+    this.showLibrary = _showLibraryPage,
   });
+
+  static void _showLibraryPage() => $push('/library');
 
   @override
   State<PeerLibrariesDialog> createState() => _PeerLibrariesDialogState();
@@ -85,7 +91,9 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
   RequestFailure? failure;
   bool failed = false;
   String? selectedLibraryId;
-  final paths = <String, String>{};
+  /// The local record of each added library, by its kind and id: a replica
+  /// and a streaming service record of one peer may share a library id.
+  final paths = <(PeerLibraryKind, String), String>{};
   final busy = <String>{};
 
   @override
@@ -112,7 +120,16 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                 :final ownerFingerprint,
               )) {
                 if (ownerFingerprint == widget.client.fingerprint) {
-                  paths[libraryId] = record.recordId;
+                  paths[(PeerLibraryKind.native, libraryId)] = record.recordId;
+                }
+              } else if (record.kind
+                  case LibraryRecordKindSummaryRunePeerService(
+                    :final libraryId,
+                    :final ownerFingerprint,
+                  )) {
+                if (ownerFingerprint == widget.client.fingerprint) {
+                  paths[(PeerLibraryKind.remoteService, libraryId)] =
+                      record.recordId;
                 }
               }
             }
@@ -138,7 +155,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
   Future<void> _add(PeerLibrary library) async {
     setState(() => busy.add(library.libraryId));
     try {
-      await widget.addLibrary(library, widget.client.fingerprint);
+      final added = await widget.addLibrary(library, widget.client.fingerprint);
       if (!mounted) return;
       final registry = Provider.of<LibraryRegistryProvider>(
         context,
@@ -147,9 +164,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       await registry.refresh();
       LibraryRecordSummary? record;
       for (final candidate in registry.records) {
-        if (candidate.kind case LibraryRecordKindSummaryReplica(
-          :final libraryId,
-        ) when libraryId == library.libraryId) {
+        if (candidate.recordId == added.recordId) {
           record = candidate;
           break;
         }
@@ -161,7 +176,11 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
           ? Provider.of<LibraryManagerProvider>(context, listen: false)
           : null;
       try {
-        await openLibraryWithSubsonicRelogin(context, registry, record.recordId);
+        await openLibraryWithSubsonicRelogin(
+          context,
+          registry,
+          record.recordId,
+        );
       } catch (error) {
         if (!mounted) return;
         await showFailedToInitializeLibrary(
@@ -173,6 +192,12 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       }
       if (!mounted) return;
       widget.close();
+      // Only a replica copies the library's metadata here: a peer's streaming
+      // service is browsed in place and has no initial sync to wait for.
+      if (record.kind is! LibraryRecordKindSummaryReplica) {
+        widget.showLibrary();
+        return;
+      }
       await (widget.trackPeerInitialSync ??
           (recordId, libraryId, ownerFingerprint) =>
               libraryManager!.trackPeerInitialSync(
@@ -206,7 +231,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       return;
     }
     widget.close();
-    $push('/library');
+    widget.showLibrary();
   }
 
   @override
@@ -232,10 +257,16 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                     itemBuilder: (context, index) {
                       final library = state.libraries[index];
                       final selected = selectedLibraryId == library.libraryId;
-                      final path = paths[library.libraryId];
-                      final canSync = library.sync != DeviceSyncLevel.none;
-                      final subtitle = !canSync
+                      final path = paths[(library.kind, library.libraryId)];
+                      final isRemoteService =
+                          library.kind == PeerLibraryKind.remoteService;
+                      final canAdd =
+                          isRemoteService ||
+                          library.sync != DeviceSyncLevel.none;
+                      final subtitle = !canAdd
                           ? s.libraryNotShared
+                          : isRemoteService
+                          ? (library.added ? s.sharedLibraryAdded : '')
                           : library.sync == DeviceSyncLevel.pull
                           ? s.readOnly
                           : library.added
@@ -258,7 +289,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
                             else
                               Button(
                                 onPressed:
-                                    busy.contains(library.libraryId) || !canSync
+                                    busy.contains(library.libraryId) || !canAdd
                                     ? null
                                     : () => _add(library),
                                 child: Text(s.addSharedLibrary),

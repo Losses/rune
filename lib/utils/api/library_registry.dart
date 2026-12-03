@@ -149,6 +149,7 @@ Future<AddRemoteLibraryResponse> addRemoteLibrary(
       alias: library.alias,
       connection: library.connection,
       sync: library.sync,
+      kind: library.kind,
       callId: callId,
     ).sendSignalToRust(),
   );

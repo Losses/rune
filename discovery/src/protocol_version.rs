@@ -27,9 +27,14 @@ pub const PROTOCOL_VERSION_HEADER: &str = "x-rune-protocol-version";
 /// Response header naming the answering device, for "needs update" messages.
 pub const DEVICE_ALIAS_HEADER: &str = "x-rune-device-alias";
 
+/// Minimum protocol minor version (within major 3) that supports remote streaming service
+/// libraries (`ListedLibraryKind::RemoteService` and `/libraries/{id}/service-info`, `/stream`,
+/// `/cover`, `/track-summary`).
+pub const REMOTE_SERVICE_MIN_MINOR: u32 = 3;
+
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 3,
-    minor: 2,
+    minor: 3,
     patch: 0,
     pre: None,
 };

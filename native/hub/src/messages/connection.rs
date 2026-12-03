@@ -273,6 +273,11 @@ pub enum LibraryRecordKindSummary {
         root: String,
     },
     AppleMusic,
+    RunePeerService {
+        library_id: String,
+        owner_fingerprint: String,
+        owner_alias: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +385,14 @@ impl From<&LibraryRecord> for LibraryRecordSummary {
                 fingerprint: fingerprint.clone(),
                 device_alias: None,
                 endpoint: None,
+            },
+            ProtocolAdapter::RuneForward {
+                owner_fingerprint,
+                mode: RuneForwardMode::Service { library_id },
+            } => LibraryRecordKindSummary::RunePeerService {
+                library_id: library_id.to_string(),
+                owner_fingerprint: owner_fingerprint.clone(),
+                owner_alias: None,
             },
             ProtocolAdapter::SubsonicTranslate { endpoint, .. } => {
                 LibraryRecordKindSummary::Subsonic {

@@ -95,6 +95,7 @@ impl Signal for AddRemoteLibraryRequest {
             &request.alias,
             request.connection.into(),
             request.sync,
+            request.kind,
         )
         .await?;
         Ok(Some(AddRemoteLibraryResponse {
@@ -139,6 +140,7 @@ mod tests {
             alias: "Shared".into(),
             connection: DeviceConnectionLevel::View,
             sync: DeviceSyncLevel::Pull,
+            kind: crate::messages::PeerLibraryKind::Native,
             call_id: None,
         };
         let config = Arc::new(dir.path().to_string_lossy().into_owned());

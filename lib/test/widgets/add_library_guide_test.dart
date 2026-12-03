@@ -617,6 +617,7 @@ void main() {
         added: false,
         connection: DeviceConnectionLevel.view,
         sync: DeviceSyncLevel.pull,
+        kind: PeerLibraryKind.native,
       ),
       PeerLibrary(
         libraryId: 'sync',
@@ -624,6 +625,7 @@ void main() {
         added: false,
         connection: DeviceConnectionLevel.viewEdit,
         sync: DeviceSyncLevel.pullPush,
+        kind: PeerLibraryKind.native,
       ),
       PeerLibrary(
         libraryId: 'hidden',
@@ -631,6 +633,7 @@ void main() {
         added: false,
         connection: DeviceConnectionLevel.none,
         sync: DeviceSyncLevel.none,
+        kind: PeerLibraryKind.native,
       ),
     ];
     await tester.pumpWidget(
@@ -735,6 +738,7 @@ void main() {
                       added: false,
                       connection: DeviceConnectionLevel.view,
                       sync: DeviceSyncLevel.pull,
+                      kind: PeerLibraryKind.native,
                     ),
                   ],
                   canControl: false,
@@ -817,6 +821,7 @@ void main() {
                       added: false,
                       connection: DeviceConnectionLevel.view,
                       sync: DeviceSyncLevel.pull,
+                      kind: PeerLibraryKind.native,
                     ),
                   ],
                   canControl: true,
@@ -861,6 +866,85 @@ void main() {
 
     expect(calls, ['register:peer:Bedroom', 'open:record-1']);
   });
+
+  testWidgets(
+    'one-way paired RemoteService server loads and opens when local grants are not found',
+    (tester) async {
+      final registry = LibraryRegistryProvider(
+        loadRecords: () async => ListLibraryRecordsResponse(
+          records: const [],
+          invalidRecords: const [],
+          lastOpenRecord: null,
+        ),
+      );
+      final manager = LibraryManagerProvider(sendScanRequest: (_) {});
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      const device = ClientSummary(
+        alias: 'Streaming Server',
+        fingerprint: 'one-way-peer',
+        deviceModel: 'ServiceServer',
+        status: ClientStatus.approved,
+      );
+      final calls = <String>[];
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () => showAddLibraryGuide(
+                context,
+                dependencies: AddLibraryGuideDependencies(
+                  pairedDevices: const [device],
+                  loadLibraries: (_) async => const ListPeerLibrariesResponse(
+                    libraries: [
+                      PeerLibrary(
+                        libraryId: 'svc-lib-1',
+                        alias: 'Streaming Library',
+                        added: false,
+                        connection: DeviceConnectionLevel.none,
+                        sync: DeviceSyncLevel.none,
+                        kind: PeerLibraryKind.remoteService,
+                      ),
+                    ],
+                    canControl: false,
+                  ),
+                  addLibrary: (library, fingerprint) async {
+                    calls.add('add:${library.libraryId}:$fingerprint');
+                    return const AddRemoteLibraryResponse(
+                      recordId: 'service-record',
+                    );
+                  },
+                  openRecord: (recordId) async => calls.add('open:$recordId'),
+                  // A streaming service has no initial sync to track.
+                  trackPeerInitialSync: (recordId, libraryId, owner) async =>
+                      calls.add('track:$recordId:$libraryId:$owner'),
+                ),
+              ),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open guide'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Rune Device'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Streaming Server'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Streaming Library'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.pumpAndSettle();
+
+      expect(calls, ['add:svc-lib-1:one-way-peer', 'open:service-record']);
+    },
+  );
 
   testWidgets('search pairing trusts and registers the device only', (
     tester,

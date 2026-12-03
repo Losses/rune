@@ -23,7 +23,7 @@ use crate::{
     node::NodeContext,
     request_error::ExpectedRequestError,
     rpc::{Slot, TargetRequest},
-    service::{ServiceBinding, ServicePlayer, item_slots},
+    service::{ServiceBinding, ServicePlayer},
     utils::{GlobalParams, ParamsExtractor},
     visualizer::RANDOM_COVERS,
 };
@@ -269,7 +269,7 @@ impl Implementation {
     /// service declares for them, with the device-wide online lyrics setting applied.
     pub(crate) fn item_slots(&self, online_lyrics_enabled: bool) -> RequestSlots {
         match self {
-            Self::Service(binding) => item_slots(binding.service(), online_lyrics_enabled),
+            Self::Service(binding) => binding.item_slots(online_lyrics_enabled),
             // A Rune library answers about its items as it answers as the open library: here,
             // or through the device that holds it. The session resolves each item it plays to
             // the library this device holds of it, so a peer's slots apply only to an item a
