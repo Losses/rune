@@ -53,6 +53,7 @@ type Seeks = Arc<StdMutex<Vec<(u64, Option<u64>)>>>;
 struct Fed {
     items: UnboundedReceiver<Option<io::Result<Bytes>>>,
     length: Option<u64>,
+    seekable: bool,
     seeks: Seeks,
 }
 
@@ -86,7 +87,7 @@ impl SourceStream for Fed {
     }
 
     fn supports_seek(&self) -> bool {
-        true
+        self.seekable
     }
 }
 
@@ -101,6 +102,10 @@ struct Download {
 
 impl Download {
     async fn new(length: Option<u64>) -> Self {
+        Self::with(length, true).await
+    }
+
+    async fn with(length: Option<u64>, seekable: bool) -> Self {
         let (feed, items) = unbounded_channel();
         let seeks = Seeks::default();
         let (storage, provider) = AudioStorage::new();
@@ -108,6 +113,7 @@ impl Download {
             Fed {
                 items,
                 length,
+                seekable,
                 seeks: Arc::clone(&seeks),
             },
             provider,
@@ -270,6 +276,9 @@ async fn a_hole_a_seek_left_is_read_once_filled_and_after_the_stream_goes() {
     // The player seeks ahead: the bytes at 150 come first, and the hole after the end.
     let mut stream = download.stream.take().unwrap();
     let seek = tokio::task::spawn_blocking(move || {
+        // Played up to 50 first, so the seek comes after those bytes are written.
+        let mut played = [0u8; 50];
+        stream.read_exact(&mut played).unwrap();
         stream.seek(SeekFrom::Start(150)).unwrap();
         stream
     });
@@ -311,8 +320,9 @@ async fn a_cancelled_download_is_lost() {
     assert!(is_lost(&whole));
 }
 
+/// A stream of unknown length whose body breaks off: what came is one run, yet not the whole.
 #[tokio::test]
-async fn a_failed_download_is_lost() {
+async fn a_download_of_unknown_length_broken_off_is_lost() {
     let content = numbered(200);
     let download = Download::new(None).await;
     download.send(&content[..50]);
@@ -320,6 +330,32 @@ async fn a_failed_download_is_lost() {
         .feed
         .send(Some(Err(io::Error::other("connection reset"))))
         .unwrap();
+    download.end();
+    assert!(is_lost(&download.settled().await));
+}
+
+/// A stream that cannot seek fails on a chunk error: nothing can fetch the rest again.
+#[tokio::test]
+async fn a_failed_download_is_lost() {
+    let content = numbered(200);
+    let download = Download::with(Some(200), false).await;
+    download.send(&content[..50]);
+    download
+        .feed
+        .send(Some(Err(io::Error::other("connection reset"))))
+        .unwrap();
+    assert!(is_lost(&download.settled().await));
+}
+
+/// Access taken away while the download runs: what it downloads is not to be read.
+#[tokio::test]
+async fn revoked_access_before_the_end_loses_the_download() {
+    let content = numbered(100);
+    let download = Download::new(Some(100)).await;
+    download.send(&content[..40]);
+    *download.failed.lock().unwrap() = Some(UnavailableReason::AccessRevoked);
+    assert!(is_lost(&download.audio.whole()));
+    download.send(&content[40..]);
     download.end();
     assert!(is_lost(&download.settled().await));
 }

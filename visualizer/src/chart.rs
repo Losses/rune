@@ -1608,6 +1608,36 @@ mod tests {
     }
 
     #[test]
+    fn a_new_download_during_the_analysis_of_the_first_is_not_analysed_again() {
+        let path = write_clicks("stream_reload", 20);
+        let first = TestAudio::new(TestWhole::Ready, &path);
+        let second = TestAudio::new(TestWhole::Ready, &path);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let mut follower = ChartFollower::new(KeptChart::default());
+        follower.tick(
+            &streaming("library/track", Some(Arc::clone(&first)), 1.0),
+            Instant::now(),
+        );
+        let running = follower
+            .cancel
+            .clone()
+            .expect("analysing the first download");
+        // The track loads again while the first download is analysed: the same song, so the
+        // analysis goes on, no second one starts, and its chart serves the new download.
+        let playback = streaming("library/track", Some(second), 1.0);
+        follower.tick(&playback, Instant::now());
+        let still = follower.cancel.clone().expect("still analysing");
+        assert!(Arc::ptr_eq(&running, &still), "a second analysis started");
+        assert!(
+            !running.load(Ordering::Relaxed),
+            "the first analysis stopped"
+        );
+        assert_eq!(follower.analysed_audio, Some(first.id));
+        assert!(wait_for_chart(&mut follower, &playback).is_some());
+        assert_eq!(follower.analysed_audio, Some(first.id));
+    }
+
+    #[test]
     fn the_follower_does_not_keep_a_streams_download() {
         let path = write_clicks("stream_unkept", 5);
         let audio = TestAudio::new(TestWhole::Pending, &path);

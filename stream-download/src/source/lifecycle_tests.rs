@@ -17,7 +17,7 @@ use tokio::time::{error::Elapsed, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::handle::SourceHandle;
-use super::{Source, SourceStream};
+use super::{Source, SourceStream, StreamOutcome};
 use crate::storage::StorageProvider;
 use crate::storage::bounded::BoundedStorageProvider;
 use crate::storage::memory::{MemoryStorage, MemoryStorageProvider};
@@ -829,12 +829,14 @@ async fn completion_of_a_cancelled_download_is_incomplete() {
 }
 
 /// A stream whose script the test sends: chunks, chunk errors and its end, with whether it can
-/// seek, and every seek and reconnect it is asked for.
+/// seek, and every seek and reconnect it is asked for. With a gate, `on_finish` waits for a
+/// permit of it, so the download task cannot end before the test lets it.
 struct ScriptedStream {
     items: tokio::sync::mpsc::UnboundedReceiver<Option<io::Result<Bytes>>>,
     content_length: Option<u64>,
     seekable: bool,
     reconnects: Arc<std::sync::Mutex<Vec<u64>>>,
+    finish_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 type Script = tokio::sync::mpsc::UnboundedSender<Option<io::Result<Bytes>>>;
@@ -850,6 +852,7 @@ fn scripted_stream(
         content_length,
         seekable,
         reconnects: reconnects.clone(),
+        finish_gate: None,
     };
     (stream, tx, reconnects)
 }
@@ -888,6 +891,20 @@ impl SourceStream for ScriptedStream {
 
     fn supports_seek(&self) -> bool {
         self.seekable
+    }
+
+    fn on_finish(
+        &mut self,
+        result: io::Result<()>,
+        _outcome: StreamOutcome,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        let gate = self.finish_gate.clone();
+        async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("the gate stays open").forget();
+            }
+            result
+        }
     }
 }
 
@@ -1028,4 +1045,78 @@ async fn completion_of_an_explicit_cancel_is_incomplete() {
     wait_for_prefix(&download.handle, 50).await;
     download.cancel_download();
     assert!(!complete_at_end(&completion).await);
+}
+
+/// A cancel, or the stream's drop, does not make the download finished while its task still
+/// runs: only the task's end does, after it recorded how it ended.
+#[tokio::test]
+async fn completion_is_finished_only_once_the_task_is_gone() {
+    for drop_stream in [false, true] {
+        let content = numbered(200);
+        let (mut stream, tx, _) = scripted_stream(Some(200), true);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        stream.finish_gate = Some(Arc::clone(&gate));
+        let download = scripted_download(stream, Settings::default()).await;
+        let completion = download.completion();
+        tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
+            .expect("send a chunk");
+        wait_for_prefix(&download.handle, 50).await;
+        if drop_stream {
+            drop(download);
+        } else {
+            download.cancel_download();
+            std::mem::forget(download);
+        }
+        // The task is held in `on_finish`: cancelled, not yet gone.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!completion.is_finished(), "finished before the task ended");
+        gate.add_permits(2);
+        assert!(!complete_at_end(&completion).await);
+    }
+}
+
+/// A stream of known length that skipped a chunk error is whole once the gap it left is fetched
+/// again: the downloaded ranges tell, whatever interrupted it.
+#[tokio::test]
+async fn completion_of_known_length_after_a_chunk_error_refilled_is_complete() {
+    let content = numbered(200);
+    let (stream, tx, _) = scripted_stream(Some(200), true);
+    let download = scripted_download(stream, Settings::default()).await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
+        .expect("send a chunk");
+    tx.send(Some(Err(io::Error::other("connection reset"))))
+        .expect("send the error");
+    // The body ends after its error; the downloader asks for the gap again.
+    tx.send(None).expect("end the body");
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[50..200]))))
+        .expect("send the gap");
+    tx.send(None).expect("end the gap");
+    assert!(complete_at_end(&completion).await);
+}
+
+/// A stream of known length that stalled and was reconnected is whole once its ranges cover it.
+#[tokio::test]
+async fn completion_of_known_length_after_a_reconnect_is_complete() {
+    let content = numbered(200);
+    let (stream, tx, reconnects) = scripted_stream(Some(200), true);
+    let download = scripted_download(
+        stream,
+        Settings::default().retry_timeout(Duration::from_millis(30)),
+    )
+    .await;
+    let completion = download.completion();
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..60]))))
+        .expect("send a chunk");
+    timeout(Duration::from_secs(1), async {
+        while reconnects.lock().expect("test operation").is_empty() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("the stalled stream must be reconnected");
+    tx.send(Some(Ok(Bytes::copy_from_slice(&content[60..200]))))
+        .expect("send the rest");
+    tx.send(None).expect("end the stream");
+    assert!(complete_at_end(&completion).await);
 }

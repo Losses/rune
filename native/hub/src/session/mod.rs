@@ -1437,6 +1437,9 @@ struct ItemEventState {
     stream_audio: Option<Arc<dyn visualizer::WholeAudio>>,
     /// The chart of the streamed track the session plays, as it goes to the controllers.
     stream_feed_chart: Arc<StreamFeedChart>,
+    /// The download whose chart this state asked to go to its broadcaster, for the controllers
+    /// it had then: the event loop and a session shown again each ask for their own.
+    feed_chart_download: Option<u64>,
 }
 
 /// What one status report is, for the system's Now Playing.
@@ -1965,13 +1968,19 @@ async fn handle_status_event(
         item_state.feed_item = None;
     }
     // Only the chart of the download playing goes to controllers, and only while there are any:
-    // the analysis of another stops.
+    // the analysis of another stops. The event loop alone decides that: a session shown again
+    // may show an older report.
     let feed_download = stream
         .as_ref()
         .and_then(|(_, audio)| audio.as_ref())
         .map(WeakStreamAudio::id)
         .filter(|_| attached_controllers > 0);
-    item_state.stream_feed_chart.keep_only(feed_download);
+    if !item_state.re_show {
+        item_state.stream_feed_chart.keep_only(feed_download);
+    }
+    if feed_download.is_none() {
+        item_state.feed_chart_download = None;
+    }
     let feed_item = value.item.as_ref().and_then(playing_item_ref);
     let feed_item_changed = feed_item
         .as_ref()
@@ -1981,8 +1990,9 @@ async fn handle_status_event(
     if attached_controllers > 0
         && let Some(item) = &feed_item
         && let Some((id, Some(audio))) = &stream
-        && (controller_set_changed || !item_state.stream_feed_chart.holds(audio.id()))
+        && asks_for_feed_chart(item_state, audio.id(), controller_set_changed)
     {
+        item_state.feed_chart_download = Some(audio.id());
         send_stream_feed_chart(
             node,
             broadcaster,
@@ -1990,6 +2000,7 @@ async fn handle_status_event(
             item.clone(),
             id.clone(),
             audio.clone(),
+            !item_state.re_show,
         );
     }
     if attached_controllers > 0
@@ -2187,6 +2198,17 @@ fn playing_stream(
     stream
 }
 
+/// Whether `item_state` is to ask for the chart of `download` for its own broadcaster: it has not
+/// asked for this download yet, or the controllers changed. Whether another state asked does
+/// not matter: the chart goes to every broadcaster that asks, once analysed.
+fn asks_for_feed_chart(
+    item_state: &ItemEventState,
+    download: u64,
+    controller_set_changed: bool,
+) -> bool {
+    controller_set_changed || item_state.feed_chart_download != Some(download)
+}
+
 /// The item of `value` if the player streams it: its path is empty.
 fn streamed_item<'a>(value: &'a PlayerStatus, file_path: Option<&Path>) -> Option<&'a PlayingItem> {
     let item = value.item.as_ref()?;
@@ -2198,7 +2220,8 @@ fn streamed_item<'a>(value: &'a PlayerStatus, file_path: Option<&Path>) -> Optio
 /// Sends the controllers the chart of the streamed track `item` (`id` to the visualizer): the
 /// chart `feed_chart` has of the player's download `audio`, else the one the visualizer kept of
 /// the track, else one analysed from the download once it is whole. A download whose analysis
-/// runs gets no other.
+/// runs gets no other, and its chart goes to `broadcaster` too once done. Only the event loop
+/// (`displace`) takes the chart from another download.
 fn send_stream_feed_chart(
     node: &Arc<NodeContext>,
     broadcaster: &Arc<dyn Broadcaster>,
@@ -2206,6 +2229,7 @@ fn send_stream_feed_chart(
     item: PlayingItemRef,
     id: String,
     audio: WeakStreamAudio,
+    displace: bool,
 ) {
     let download = audio.id();
     // The visualizer's chart of the track, which it kept when it stopped, saves an analysis.
@@ -2216,19 +2240,19 @@ fn send_stream_feed_chart(
     let cached = (!feed_chart.holds(download))
         .then(|| node.visualizer().cached_chart(&source).ok().flatten())
         .flatten();
-    let cancel = match feed_chart.step(download, cached, Arc::clone(broadcaster)) {
+    let analysis = match feed_chart.step(download, cached, Arc::clone(broadcaster), displace) {
         FeedChartStep::Wait => return,
         FeedChartStep::Send(chart) => {
             broadcaster.broadcast(&VisualizerFeedChart { item, chart });
             return;
         }
-        FeedChartStep::Analyse(cancel) => cancel,
+        FeedChartStep::Analyse(analysis) => analysis,
     };
     let feed_chart = Arc::clone(feed_chart);
     let weak_node = Arc::downgrade(node);
     tokio::spawn(async move {
-        let chart = crate::visualizer::analyze_stream_chart(audio, id, cancel).await;
-        let waiting = feed_chart.finish(download, chart.as_deref());
+        let chart = crate::visualizer::analyze_stream_chart(audio, id, analysis.clone()).await;
+        let waiting = feed_chart.finish(download, &analysis, chart.as_deref());
         let Some(chart) = chart else {
             return;
         };
