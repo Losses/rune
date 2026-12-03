@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../utils/storage_key_manager.dart';
@@ -28,7 +29,14 @@ T? castSetting<T>(String key, Object? value) {
 
 class SettingsManager {
   static final SettingsManager _instance = SettingsManager._internal();
+  static bool _useInMemoryForTesting = false;
   factory SettingsManager() => _instance;
+
+  /// Uses non-persistent settings; call before the first [SettingsManager] access.
+  @visibleForTesting
+  static void useInMemoryForTesting() {
+    _useInMemoryForTesting = true;
+  }
 
   late AtomicJsonStorage _storage;
   bool _initialized = false;
@@ -42,6 +50,13 @@ class SettingsManager {
 
   Future<void> _init() async {
     if (_initialized) return;
+
+    if (_useInMemoryForTesting) {
+      _storage = AtomicJsonStorage.inMemory(storageName);
+      await _storage.init();
+      _initialized = true;
+      return;
+    }
 
     final path = await getSettingsPath();
     info$("Initializing config file at: $path");
@@ -91,8 +106,8 @@ class SettingsManager {
       _controllers[storageKey] = StreamController<T?>.broadcast();
     }
 
-    return (_controllers[storageKey]! as StreamController<T?>)
-        .stream
-        .listen(callback);
+    return (_controllers[storageKey]! as StreamController<T?>).stream.listen(
+      callback,
+    );
   }
 }

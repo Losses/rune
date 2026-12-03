@@ -290,8 +290,8 @@ async fn local_write_before_first_head_publication_reaches_every_hub_on(
         .map_err(|error| anyhow::anyhow!("write library file: {error:?}"))?;
 
     let (existing_library, library) = tokio::join!(
-        support::SqlLibrary::new(namespace, Uuid::new_v4()),
-        support::SqlLibrary::new(namespace, Uuid::new_v4()),
+        support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()),
+        support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()),
     );
     let existing_library = existing_library?;
     let library = library?;
