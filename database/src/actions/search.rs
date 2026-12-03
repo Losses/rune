@@ -5,8 +5,8 @@ use deunicode::deunicode;
 use log::warn;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect,
     sea_query::{Alias, BinOper, Expr, ExprTrait, Order},
 };
 
@@ -100,6 +100,42 @@ where
     .exec_without_returning(main_db)
     .await?;
 
+    Ok(())
+}
+
+/// Replace the FTS5 documents of a catalog owner that no sync derived effect manages,
+/// such as an album browse handle. Each text is indexed raw and transliterated.
+pub async fn replace_catalog_terms<E: ConnectionTrait>(
+    db: &E,
+    entry_type: CollectionQueryType,
+    id: i32,
+    texts: &[String],
+) -> Result<()> {
+    let key = id.to_string();
+    let entry_type = entry_type.to_string();
+    let mut delete = search_index::Entity::delete_many()
+        .filter(search_index::Column::Key.eq(&key))
+        .filter(search_index::Column::EntryType.eq(&entry_type));
+    if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+        delete = delete.filter(fts_match);
+    }
+    delete.exec(db).await?;
+
+    let docs: Vec<String> = texts
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .flat_map(|text| [text.clone(), deunicode(text)])
+        .collect();
+    if !docs.is_empty() {
+        search_index::Entity::insert_many(docs.into_iter().map(|doc| search_index::ActiveModel {
+            id: Set(String::new()),
+            key: Set(Some(key.clone())),
+            entry_type: Set(Some(entry_type.clone())),
+            doc: Set(Some(doc)),
+        }))
+        .exec_without_returning(db)
+        .await?;
+    }
     Ok(())
 }
 
