@@ -284,15 +284,19 @@ pub(crate) fn merge_tracks(
     let base_apple_counts = counts(base_apple);
     let base_rune_counts = counts(base_rune);
     // What Apple removed since the last sync, which Rune removes too, its first entries of the
-    // song first, but for as many of the song as Rune removed itself: both removing one of two
-    // leaves one.
+    // song first, but for as many of the song as Rune removed itself, and never below what Apple
+    // holds of it: both removing one of two leaves one, whether at one sync or at two.
     let rune_removed = removed_counts(&base_rune_counts, &rune_counts);
     let apple_gone = removed_counts(&base_apple_counts, &apple_counts);
     let mut apple_removed = apple_gone.clone();
-    for (key, gone) in &rune_removed {
-        if let Some(left) = apple_removed.get_mut(key) {
-            *left = left.saturating_sub(*gone);
-        }
+    for (key, left) in &mut apple_removed {
+        let rune_gone = rune_removed.get(key).copied().unwrap_or_default();
+        let above_apple = rune_counts
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+            .saturating_sub(apple_counts.get(key).copied().unwrap_or_default());
+        *left = left.saturating_sub(rune_gone).min(above_apple);
     }
     let mut removed = 0;
     let mut merged: Vec<Merged> = Vec::with_capacity(rune.len());
@@ -729,6 +733,62 @@ mod tests {
         // Among other changes of the playlist too.
         let case = merge(Some(("a b a", "a b a")), "b a x", "a b", true);
         assert_eq!(case.merged, "a b +x");
+        // At two syncs: Rune removed one, then Apple did.
+        let case = merge(Some(("a a", "a")), "a", "a", true);
+        assert_eq!(case.merged, "a");
+        assert_eq!(case.merge.removed, 0);
+        // Apple removing the song altogether takes it from Rune too.
+        assert_eq!(merge(Some(("a a a", "a")), "", "a", true).merged, "");
+    }
+
+    /// Every list of up to three songs of `a` and `b`.
+    fn lists() -> Vec<Vec<String>> {
+        let mut lists = vec![Vec::new()];
+        for len in 1..=3 {
+            for bits in 0..(1 << len) {
+                lists.push(
+                    (0..len)
+                        .map(|at| if bits >> at & 1 == 1 { "b" } else { "a" }.to_owned())
+                        .collect(),
+                );
+            }
+        }
+        lists
+    }
+
+    #[test]
+    fn a_merge_holds_of_each_song_between_what_the_sides_hold() {
+        // However the sides and their bases stand, Rune is left with no fewer of a song than
+        // both sides hold, and no more than either does: no song is removed twice, nor added
+        // twice.
+        let lists = lists();
+        for base_apple in &lists {
+            for base_rune in &lists {
+                for apple in &lists {
+                    for rune in &lists {
+                        let merge = merge_tracks(Some((base_apple, base_rune)), apple, rune, true);
+                        let kept: Vec<&str> = merge
+                            .rune
+                            .iter()
+                            .map(|merged| match merged {
+                                Merged::Kept(at) => rune[*at].as_str(),
+                                Merged::Pulled(at) => apple[*at].as_str(),
+                            })
+                            .collect();
+                        for key in ["a", "b"] {
+                            let count =
+                                |list: &[String]| list.iter().filter(|kept| *kept == key).count();
+                            let held = kept.iter().filter(|kept| **kept == key).count();
+                            let (apple, rune) = (count(apple), count(rune));
+                            assert!(
+                                apple.min(rune) <= held && held <= apple.max(rune),
+                                "{base_apple:?} {base_rune:?} {apple} {rune}: {held} of {key}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
