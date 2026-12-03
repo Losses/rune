@@ -8,7 +8,9 @@ Future<bool?> showResetLibraryDialog(BuildContext context) {
     context,
     (context, $close) => ContentDialog(
       title: Text(S.of(context).resetLibraryQuestion),
-      content: Text(S.of(context).resetLibrarySubtitle),
+      content: Text(
+        S.of(context).resetLibrarySubtitle,
+      ),
       actions: [
         FilledButton(
           child: Text(S.of(context).resetLibrary),

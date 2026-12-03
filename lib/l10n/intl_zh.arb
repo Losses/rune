@@ -1944,7 +1944,7 @@
       }
     }
   },
-  "appleMusicSyncUnsyncedTracks": "{count, plural, other{有 {count} 首歌曲不在 Apple Music 曲庫中，無法添加到 Apple Music。}}",
+  "appleMusicSyncUnsyncedTracks": "{count, plural, other{有 {count} 首歌曲不在 Apple Music 目錄中，無法添加到 Apple Music。}}",
   "@appleMusicSyncUnsyncedTracks": {
     "placeholders": {
       "count": {
@@ -2036,7 +2036,7 @@
     "description": "Android 依資料同步時間上限結束同步服務時顯示的說明。"
   },
   "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
-  "appleMusicSyncMixesDescription": "同步時，將 Rune Mix 播放的曲庫歌曲加入 Apple Music 中名為 Rune Mixes 的播放列表。",
+  "appleMusicSyncMixesDescription": "同步時，將 Rune Mix 播放的目錄歌曲加入 Apple Music 中名為 Rune Mixes 的播放列表。",
   "appleMusicSyncLocalOnlyLikes": "{count, plural, other{有 {count} 首歌曲您在 Rune 中喜歡，但在 Apple Music 中標記為不喜歡，因此喜歡只保留在 Rune 中。}}",
   "@appleMusicSyncLocalOnlyLikes": {
     "placeholders": {
