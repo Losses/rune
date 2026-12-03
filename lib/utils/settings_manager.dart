@@ -1,10 +1,10 @@
 import 'dart:io';
 import 'dart:async';
 
-import 'package:get_storage/get_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../utils/storage_key_manager.dart';
+import 'atomic_json_storage.dart';
 import 'rune_log.dart';
 
 const storageName = 'rune';
@@ -17,11 +17,20 @@ Future<String> getSettingsPath() async {
   return (await getApplicationDocumentsDirectory()).path;
 }
 
+/// Returns [value] if it is a [T], or null as if the setting was never saved,
+/// so that one stored value of the wrong type cannot stop Rune from starting.
+T? castSetting<T>(String key, Object? value) {
+  if (value is T?) return value;
+
+  warn$("Ignoring setting $key: expected $T, found ${value.runtimeType}");
+  return null;
+}
+
 class SettingsManager {
   static final SettingsManager _instance = SettingsManager._internal();
   factory SettingsManager() => _instance;
 
-  late GetStorage _storage;
+  late AtomicJsonStorage _storage;
   bool _initialized = false;
   Future<void>? _initFuture;
 
@@ -37,9 +46,9 @@ class SettingsManager {
     final path = await getSettingsPath();
     info$("Initializing config file at: $path");
 
-    _storage = GetStorage(storageName, path);
+    _storage = AtomicJsonStorage(storageName, path);
 
-    await _storage.initStorage;
+    await _storage.init();
 
     _initialized = true;
   }
@@ -47,7 +56,7 @@ class SettingsManager {
   Future<T?> getValue<T>(String key) async {
     await _initFuture;
     String storageKey = StorageKeyManager.getStorageKey(key);
-    return _storage.read<T?>(storageKey);
+    return castSetting<T>(storageKey, _storage.read(storageKey));
   }
 
   Future<void> setValue<T>(String key, T value) async {

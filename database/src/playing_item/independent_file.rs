@@ -20,6 +20,7 @@ use ::playback::player::PlayingItem;
 use crate::actions::{cover_art::COVER_TEMP_DIR, metadata::extract_number};
 
 use super::{MediaFileHandle, PlayingFileMetadataProvider, PlayingItemMetadataSummary};
+use std::slice;
 
 pub fn extract_independent_file_paths(items: Vec<PlayingItem>) -> Vec<(PlayingItem, String)> {
     items
@@ -50,7 +51,7 @@ impl PlayingFileMetadataProvider for IndependentFileProcessor {
             .into_iter()
             .filter_map(|(_, x)| {
                 let fs_node = fsio.canonicalize_str(&x).ok()?;
-                let file_desc = describe_file(&fs_node, &None).ok()?;
+                let file_desc = describe_file(fsio, &fs_node, &None).ok()?;
                 Some(file_desc.into())
             })
             .collect();
@@ -93,7 +94,7 @@ impl PlayingFileMetadataProvider for IndependentFileProcessor {
                     Err(_) => return None,
                 };
 
-                let metadata: Result<Vec<(String, String)>> = get_metadata(&fs_node, None);
+                let metadata: Result<Vec<(String, String)>> = get_metadata(fsio, &fs_node, None);
                 let codec: Result<(u32, f64)> = get_codec_information_from_node(fsio, &fs_node);
 
                 match (metadata, codec) {
@@ -196,7 +197,7 @@ impl PlayingFileMetadataProvider for IndependentFileProcessor {
                 } else {
                     // Attempt to bake cover art
                     if (self
-                        .bake_cover_art(fsio, lib_path, _main_db, std::slice::from_ref(item))
+                        .bake_cover_art(fsio, lib_path, _main_db, slice::from_ref(item))
                         .await)
                         .is_ok()
                     {

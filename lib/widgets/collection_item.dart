@@ -15,6 +15,7 @@ import '../bindings/bindings.dart';
 import 'ax_pressure.dart';
 import 'context_menu_wrapper.dart';
 import 'tile/flip_tile.dart';
+import 'tile/utils/sorted_cover_paths.dart';
 import 'ax_reveal/ax_reveal.dart';
 import 'ax_reveal/utils/reveal_config.dart';
 import 'start_screen/utils/internal_collection.dart';
@@ -107,8 +108,9 @@ class _CollectionItemState extends State<CollectionItem> {
           },
           child: FlipTile(
             name: widget.collection.name,
-            paths:
-                filterDuplicates(widget.collection.coverArtMap.values.toList()),
+            paths: filterDuplicates(
+              sortedCoverArtPaths(widget.collection.coverArtMap),
+            ),
             emptyTileType: BoringAvatarType.bauhaus,
             onPressed: () {
               if (widget.collectionType != CollectionType.track) {
@@ -123,7 +125,7 @@ class _CollectionItemState extends State<CollectionItem> {
                 safeOperatePlaybackWithMixQuery(
                   context: context,
                   queries: widget.collection.queries,
-                  playbackMode: 99,
+                  playbackMode: null,
                   hintPosition: 0,
                   initialPlaybackId: widget.collection.id,
                   instantlyPlay: true,

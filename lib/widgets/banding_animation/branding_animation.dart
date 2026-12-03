@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/asset_helper.dart';
@@ -10,28 +11,39 @@ import '../../constants/configurations.dart';
 import 'branding_animation_implementation.dart';
 
 class BrandingAnimation extends StatefulWidget {
-  const BrandingAnimation({super.key});
+  const BrandingAnimation({super.key, this.onCompleted});
+
+  /// Called once the entrance animation has played to completion.
+  ///
+  /// The branding animation is a one-shot startup overlay; the host uses this
+  /// to remove it from the widget tree instead of keeping an invisible layer
+  /// that still schedules frames.
+  final VoidCallback? onCompleted;
 
   @override
   State<BrandingAnimation> createState() => _BrandingAnimationState();
 }
 
+/// The startup sound until one is chosen. iOS starts without one, since the
+/// sound would stop the audio of other apps every time Rune opens.
+String get defaultStartUpSfx =>
+    defaultTargetPlatform == TargetPlatform.iOS ? 'mute' : 'tech';
+
+/// The asset of the startup sound that [config] names, or null for none.
+String? startUpSfxAsset(String? config) {
+  switch (config ?? defaultStartUpSfx) {
+    case 'mute':
+      return null;
+    case 'fantasy':
+      return 'assets/startup_0.ogg';
+    default:
+      return 'assets/startup_1.ogg';
+  }
+}
+
 Future<String?> getStartUpSfxPath() async {
   final config = await SettingsManager().getValue<String?>(kBandingSfxKey);
-
-  if (config == null) {
-    return 'assets/startup_1.ogg';
-  }
-
-  if (config == 'mute') {
-    return null;
-  }
-
-  if (config == 'fantasy') {
-    return 'assets/startup_0.ogg';
-  }
-
-  return 'assets/startup_1.ogg';
+  return startUpSfxAsset(config);
 }
 
 class _BrandingAnimationState extends State<BrandingAnimation>
@@ -76,7 +88,13 @@ class _BrandingAnimationState extends State<BrandingAnimation>
           (await AssetHelper.instance.getAudioFileFromAssets(sfxPath)).path,
         );
       }
+      if (!mounted) {
+        return;
+      }
       await _controller.forward().orCancel;
+      if (mounted) {
+        widget.onCompleted?.call();
+      }
     } on TickerCanceled {
       // The animation got canceled, probably because we were disposed.
     }

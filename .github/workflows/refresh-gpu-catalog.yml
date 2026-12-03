@@ -1,0 +1,120 @@
+# Refreshes the shipped GPU benchmark catalog (`gpu-catalog/data/gpus.tsv`) every 7 days
+# from existing Wayback Machine snapshots of Geekbench 7 charts using the frozen MIDAS2 model.
+# Performs a fast curl+jq Wayback CDX check first so no Rust toolchain/build runs when no newer
+# capture exists since `gpu-benchmark/assets/wayback_state.json`.
+
+name: Refresh GPU Catalog
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force recomputation even if Wayback has no newer capture"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: refresh-gpu-catalog
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh GPU Catalog
+    if: github.repository == 'Losses/rune'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check Out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Wayback CDX for newer captures
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "needs_refresh=true" >> "$GITHUB_OUTPUT"
+            echo "Force refresh requested."
+            exit 0
+          fi
+
+          state_file="gpu-benchmark/assets/wayback_state.json"
+          ua="Mozilla/5.0 (compatible; RuneGpuBenchmarkResearch/0.1)"
+          needs_refresh="false"
+
+          for pair in \
+            "gb7_opencl:opencl-benchmarks" \
+            "gb7_vulkan:vulkan-benchmarks" \
+            "gb7_metal:metal-benchmarks"
+          do
+            col="${pair%%:*}"
+            slug="${pair##*:}"
+            url="https://web.archive.org/cdx/search/cdx?url=browser.geekbench.com/${slug}&output=json&filter=statuscode:2..&limit=-1&fl=timestamp,length"
+            latest=$(curl -fsSL -A "$ua" "$url" | jq -r '.[1][0] // empty')
+            if [ -z "$latest" ]; then
+              echo "::error::No Wayback capture returned for $slug"
+              exit 1
+            fi
+            if [ -f "$state_file" ]; then
+              prev=$(jq -r --arg col "$col" '.timestamps[$col] // empty' "$state_file")
+            else
+              prev=""
+            fi
+            echo "$col: latest=$latest prev=${prev:-none}"
+            if [ -z "$prev" ] || [[ "$latest" > "$prev" ]]; then
+              needs_refresh="true"
+            fi
+          done
+
+          echo "needs_refresh=$needs_refresh" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        if: steps.check.outputs.needs_refresh == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        if: steps.check.outputs.needs_refresh == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "gpu-benchmark"
+          cache-all-crates: true
+
+      - name: Refresh GPU catalog from Wayback archive
+        if: steps.check.outputs.needs_refresh == 'true'
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            cargo run --release -p gpu_benchmark -- refresh --force
+          else
+            cargo run --release -p gpu_benchmark -- refresh
+          fi
+
+      - name: Check for catalog changes
+        id: changes
+        if: steps.check.outputs.needs_refresh == 'true'
+        run: |
+          if git diff --quiet -- gpu-catalog/data/gpus.tsv gpu-benchmark/assets/wayback_state.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No catalog changes detected."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate updated catalog
+        if: steps.check.outputs.needs_refresh == 'true' && steps.changes.outputs.changed == 'true'
+        run: cargo test -p gpu_catalog
+
+      - name: Commit updated GPU catalog
+        if: steps.check.outputs.needs_refresh == 'true' && steps.changes.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add gpu-catalog/data/gpus.tsv gpu-benchmark/assets/wayback_state.json
+          git commit -m "chore(gpu-catalog): refresh GPU benchmarks from Wayback archive"
+          git push

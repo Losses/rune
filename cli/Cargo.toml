@@ -8,8 +8,9 @@ name = "rune"
 path = "src/lib.rs"
 
 [dependencies]
+anyhow = "1"
 futures = "0.3.30"
-rodio = { version = "0.20.1", features = ["symphonia-all"] }
+rodio = { version = "0.23.0", features = ["symphonia-all"] }
 tokio = { version = "1.44.2", features = ["rt-multi-thread", "macros"] }
 database = { path = "../database" }
 metadata = { path = "../metadata" }
@@ -28,3 +29,16 @@ rust_decimal = "1.36.0"
 fsio = { version = "0.1.0", path = "../fsio" }
 directories = "6.0.0"
 uuid = { version = "1.18.0", features = ["v4"] }
+
+reqwest = { version = "0.12.18", features = ["stream"] }
+
+http-request = { path = "../http-request" }
+sync = { path = "../sync" }
+sea-orm = "2.0.4"
+
+[dev-dependencies]
+playback = { path = "../playback", features = ["test-output"] }
+tempfile = "3.17.1"
+
+[lints]
+workspace = true

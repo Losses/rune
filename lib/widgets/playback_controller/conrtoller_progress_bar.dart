@@ -9,6 +9,10 @@ import '../../widgets/playback_controller/like_button.dart';
 
 import '../../providers/playback_controller.dart';
 import '../../providers/responsive_providers.dart';
+import '../../providers/request_capabilities.dart';
+import '../capability_gate.dart';
+
+import '../visualizer/lab/lab_progress_markers.dart';
 
 import 'cover_wall_button.dart';
 import 'track_title.dart';
@@ -18,12 +22,10 @@ class ControllerProgressBar extends StatelessWidget {
     super.key,
     required this.item,
     required this.status,
-    required this.notReady,
   });
 
   final PlayingItem? item;
   final PlaybackStatusState? status;
-  final bool notReady;
 
   @override
   Widget build(BuildContext context) {
@@ -31,7 +33,7 @@ class ControllerProgressBar extends StatelessWidget {
     final typography = theme.typography;
 
     final controllerProvider = Provider.of<PlaybackControllerProvider>(context);
-    final entries = controllerProvider.entries;
+    final entries = controllerProvider.availableEntries(context);
     final hiddenIndex = entries.indexWhere((entry) => entry.id == 'hidden');
     final reduceCount = (hiddenIndex - 6).clamp(0, 5);
 
@@ -40,7 +42,9 @@ class ControllerProgressBar extends StatelessWidget {
       builder: (context, isTable) {
         return Container(
           constraints: BoxConstraints(
-              minWidth: 200, maxWidth: isTable ? 320 : 360 - reduceCount * 40),
+            minWidth: 200,
+            maxWidth: isTable ? 320 : 360 - reduceCount * 40,
+          ),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -60,20 +64,28 @@ class ControllerProgressBar extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsetsDirectional.only(start: 16),
                       child: LikeButton(item: item),
-                    )
+                    ),
                   ],
                 ),
               ),
-              Slider(
-                value: status != null
-                    ? (status?.progressPercentage ?? 0) * 100
-                    : 0,
-                onChanged: (value) {
-                  if (status != null && !notReady) {
-                    seek(value, status);
-                  }
-                },
-                style: const SliderThemeData(useThumbBall: false),
+              CapabilityGate(
+                capability: capabilityForRequest(
+                  context,
+                  (capabilities) => capabilities.seekRequest,
+                ),
+                child: withLabMarkers(
+                  context,
+                  duration: status?.duration ?? 0,
+                  slider: Slider(
+                    value: status != null
+                        ? (status?.progressPercentage ?? 0) * 100
+                        : 0,
+                    onChanged: status?.canSeek == true
+                        ? (value) => seek(value, status)
+                        : null,
+                    style: const SliderThemeData(useThumbBall: false),
+                  ),
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 10),

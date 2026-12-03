@@ -1,16 +1,39 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
+import '../../l10n/app_localizations.dart';
 
-Future<bool> serverAvailabilityTest(String url) async {
-  final removeTrustRequest = ServerAvailabilityTestRequest(url: url);
-  removeTrustRequest.sendSignalToRust();
+String serverAvailabilityFailureMessage(
+  AppLocalizations s,
+  ServerAvailabilityTestFailure failure,
+) => switch (failure) {
+  ServerAvailabilityTestFailure.addressMalformed => s.requestInvalid,
+  ServerAvailabilityTestFailure.noHostReachable => s.requestUnavailable,
+  ServerAvailabilityTestFailure.tlsFingerprintMismatch =>
+    s.requestCertificateMismatch,
+  ServerAvailabilityTestFailure.timedOut => s.requestUnavailable,
+};
 
-  final rustSignal =
-      await ServerAvailabilityTestResponse.rustSignalStream.first;
+Future<bool> serverAvailabilityTest(
+  List<String> hosts,
+  AppLocalizations s,
+) async {
+  final removeTrustRequest = ServerAvailabilityTestRequest(hosts: hosts);
+
+  final rustSignal = await awaitResponse(
+    'ServerAvailabilityTestRequest',
+    ServerAvailabilityTestResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        removeTrustRequest.copyWith(callId: () => callId).sendSignalToRust(),
+  );
   final response = rustSignal.message;
 
-  if (!response.success) {
-    throw response.error;
+  switch (response.outcome) {
+    case ServerAvailabilityTestOutcomeSuccess():
+      return true;
+    case ServerAvailabilityTestOutcomeFailed(:final value):
+      throw serverAvailabilityFailureMessage(s, value);
+    default:
+      throw s.unknownError;
   }
-
-  return response.success;
 }

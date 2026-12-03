@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/l10n.dart';
@@ -8,25 +6,25 @@ import '../../../bindings/bindings.dart';
 
 import 'discovered_devices_list.dart';
 
-class SearchRemoteDeviceDialog extends StatefulWidget {
-  final void Function((DiscoveredDeviceMessage, bool?)?) $close;
-  final Completer<(DiscoveredDeviceMessage, bool?)?> completer;
+class SearchRemoteDeviceDialog extends StatelessWidget {
+  /// Closes the search with the chosen device, or null after cancellation.
+  final void Function(DiscoveredDeviceMessage?) $close;
+
+  /// Devices to show without searching, for a preview.
+  final List<DiscoveredDeviceMessage>? initialDevices;
 
   const SearchRemoteDeviceDialog({
     super.key,
     required this.$close,
-    required this.completer,
+    this.initialDevices,
   });
 
   @override
-  SearchRemoteDeviceDialogState createState() =>
-      SearchRemoteDeviceDialogState();
-}
-
-class SearchRemoteDeviceDialogState extends State<SearchRemoteDeviceDialog> {
-  @override
   Widget build(BuildContext context) {
     final s = S.of(context);
+    void close(DiscoveredDeviceMessage? device) {
+      if (ModalRoute.of(context)?.isCurrent == true) $close(device);
+    }
 
     return NoShortcuts(
       ContentDialog(
@@ -61,9 +59,8 @@ class SearchRemoteDeviceDialogState extends State<SearchRemoteDeviceDialog> {
               child: Padding(
                 padding: EdgeInsetsDirectional.symmetric(horizontal: 12),
                 child: DiscoveredDevicesList(
-                  onPaired: () => widget.$close(null),
-                  onAnswered: (device, correct) =>
-                      widget.completer.complete((device, correct)),
+                  onSelected: close,
+                  initialDevices: initialDevices,
                 ),
               ),
             )
@@ -71,7 +68,7 @@ class SearchRemoteDeviceDialogState extends State<SearchRemoteDeviceDialog> {
         ),
         actions: [
           Button(
-            onPressed: () => widget.$close(null),
+            onPressed: () => close(null),
             child: Text(s.cancel),
           ),
         ],

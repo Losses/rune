@@ -1,0 +1,405 @@
+import 'dart:async';
+
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:provider/provider.dart';
+
+import '../../bindings/bindings.dart';
+import '../../providers/visualizer_scenes.dart';
+import '../../providers/visualizer_tier.dart';
+import '../../utils/api/request_failure.dart';
+import '../../utils/color_brightness.dart';
+import '../../utils/rune_log.dart';
+import 'engine/scenes/scene_registry.dart';
+import 'engine/shader_graph_renderer.dart';
+import 'engine/tier_frame_pace.dart';
+import 'visualizer_controller.dart';
+
+const int _engineTickFps = 60;
+
+/// The visualizer surface, executing declarative GLSL scene graphs via
+/// Flutter's [FragmentProgram] pipeline inside the active [VisualizerTier].
+class VisualizerSurface extends StatefulWidget {
+  final VisualizerController controller;
+
+  const VisualizerSurface({super.key, required this.controller});
+
+  @override
+  State<VisualizerSurface> createState() => _VisualizerSurfaceState();
+}
+
+class _VisualizerSurfaceState extends State<VisualizerSurface>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  late final VisualizerScenesProvider _scenes;
+  late final VisualizerTierProvider _tierProvider;
+  late final ShaderGraphRenderer _renderer;
+  late final Ticker _ticker;
+  final _sleep = TierTickerSleep();
+
+  StreamSubscription<dynamic>? _frameSub;
+  StreamSubscription<dynamic>? _coversSub;
+  VisualizerFrameSignal? _latestFrame;
+
+  Size _viewportSize = Size.zero;
+  double _pixelRatio = 1.0;
+  bool _started = false;
+  bool _disposed = false;
+  int? _accent;
+  bool? _visible;
+  int _sentWidth = 0;
+  int _sentHeight = 0;
+  double _sentQuality = -1;
+  String? _preparedSceneId;
+  // Whether the prepared scene has drawn a frame this run. Reset on a scene
+  // switch; the startup hang guard clears its pending marker once this is set.
+  bool _sceneRendered = false;
+  Timer? _statusTimer;
+  final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
+
+  VisualizerController get _controller => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _scenes = context.read<VisualizerScenesProvider>();
+    _tierProvider = context.read<VisualizerTierProvider>();
+    _controller.attach(resumesScene: _scenes.resumesScene);
+
+    _renderer = ShaderGraphRenderer(
+      onFrameReady: (aspect) {
+        if (_disposed) return;
+        _controller.textureAspect.value = aspect;
+        _controller.frameTick.value = _controller.frameTick.value + 1;
+        _sceneRendered = true;
+        final renderedPath = _controller.scenePath.value;
+        if (renderedPath != null) _scenes.markSceneRendered(renderedPath);
+        if (!_hasFrame.value) {
+          _hasFrame.value = true;
+        }
+      },
+      onPerfStats: (stats) {
+        if (_disposed) return;
+        _tierProvider.updatePerfStats(stats);
+      },
+    );
+    _controller.livePainter = _renderer.paintComposite;
+
+    _ticker = createTicker(_onTick);
+    _frameSub = VisualizerFrameSignal.rustSignalStream.listen((signal) {
+      if (_disposed) return;
+      if (signal.message.isCoverWall) {
+        _clearToCoverWall();
+        return;
+      }
+      _latestFrame = signal.message;
+      final spec = SceneRegistry.byName(signal.message.sceneName);
+      if (_preparedSceneId != spec.id) {
+        _preparedSceneId = spec.id;
+        _sceneRendered = false;
+        _scenes.markScenePending(
+          _controller.scenePath.value ?? 'builtin:${spec.displayName}',
+        );
+        unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
+      }
+    });
+    _coversSub = VisualizerCoversSignal.rustSignalStream.listen((signal) {
+      if (_disposed) return;
+      _renderer.updateCovers(signal.message);
+    });
+
+    scheduleMicrotask(() {
+      if (!_disposed) _scenes.sceneShowing = _controller.waiting.value;
+    });
+
+    WidgetsBinding.instance.addObserver(this);
+    _syncVisible(WidgetsBinding.instance.lifecycleState);
+    _statusTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => _pollStatus(),
+    );
+  }
+
+  void _clearToCoverWall() {
+    _latestFrame = null;
+    _preparedSceneId = null;
+    _sceneRendered = false;
+    _renderer.clearVisualState();
+    final changed =
+        _hasFrame.value ||
+        _controller.previewImage.value != null ||
+        _controller.frameTick.value != 0;
+    _hasFrame.value = false;
+    _controller.previewImage.value = null;
+    _controller.frameTick.value = 0;
+    if (changed && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onTick(Duration elapsed) {
+    if (_disposed || !mounted) return;
+    if (_visible == false) return;
+    final frame = _latestFrame;
+    if (frame == null) return;
+
+    if (frame.isCoverWall) {
+      _clearToCoverWall();
+      return;
+    }
+
+    if (_viewportSize.width < 2 || _viewportSize.height < 2) return;
+    final spec = SceneRegistry.byName(frame.sceneName);
+    final profile = _tierProvider.profile;
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    _renderer.renderFrame(
+      spec: spec,
+      frame: frame,
+      size: _viewportSize,
+      devicePixelRatio: _pixelRatio,
+      profile: profile,
+      frameTime: frameTime,
+    );
+    // The renderer draws on TierFramePace.shared's frames; between them the
+    // ticker sleeps, on T0 and T1, which draw on fewer frames than refreshes.
+    if (profile.tier.number <= 1) {
+      _sleep.untilDue(
+        _ticker,
+        TierFramePace.shared,
+        profile.targetFps,
+        screenRefreshRate(context),
+      );
+    }
+  }
+
+  void _syncAccent(Color accent) {
+    final argb = accent.hexValue;
+    if (_accent == argb) return;
+    _accent = argb;
+    SetVisualizerAccentRequest(argb: argb).sendSignalToRust();
+  }
+
+  void _syncViewport(Size size, double pixelRatio, VisualizerTier tier) {
+    final (width, height) = TierProfile.forTier(
+      tier,
+    ).resolveRenderSize(size, pixelRatio);
+    final quality = tier.frameQuality;
+    if (_sentWidth == width &&
+        _sentHeight == height &&
+        _sentQuality == quality) {
+      return;
+    }
+    _sentWidth = width;
+    _sentHeight = height;
+    _sentQuality = quality;
+    SetVisualizerViewportRequest(
+      width: width,
+      height: height,
+      quality: quality,
+    ).sendSignalToRust();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _syncVisible(state);
+
+  void _syncVisible(AppLifecycleState? state) {
+    final visible = switch (state) {
+      AppLifecycleState.hidden ||
+      AppLifecycleState.paused ||
+      AppLifecycleState.detached =>
+        false,
+      _ => true,
+    };
+    if (_visible == visible) return;
+    _visible = visible;
+    SetVisualizerVisibleRequest(visible: visible).sendSignalToRust();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
+    _sleep.cancel();
+    _ticker.stop();
+    _ticker.dispose();
+    _statusTimer?.cancel();
+    _frameSub?.cancel();
+    _coversSub?.cancel();
+    _controller.detach();
+    _hasFrame.dispose();
+
+    final controller = _controller;
+    final renderer = _renderer;
+    final tierProvider = _tierProvider;
+    final scenes = _scenes;
+    scheduleMicrotask(() {
+      controller.previewImage.value = null;
+      scenes.sceneShowing = false;
+      tierProvider.updatePerfStats(null);
+      renderer.dispose();
+    });
+
+    if (_started) {
+      StopVisualizerRequest().sendSignalToRust();
+    }
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    if (_started || _disposed) return;
+    _started = true;
+
+    try {
+      await _scenes.refresh();
+      if (_disposed) return;
+      unawaited(
+        _renderer.prepareScene(
+          SceneRegistry.defaultScene,
+          tier: _tierProvider.effectiveTier,
+        ),
+      );
+      StartVisualizerRequest(fps: _engineTickFps).sendSignalToRust();
+      if (!_ticker.isActive && !_disposed) {
+        unawaited(_ticker.start());
+      }
+    } catch (e) {
+      error$('Failed to start the visualizer: $e');
+      _controller.problem.value = e.toString();
+      _controller.stopWaiting();
+    }
+  }
+
+  void _updateLabel(VisualizerStatusResponse status) {
+    final error = status.lastError;
+    _controller.problem.value = error;
+    if (error != null) _controller.stopWaiting();
+  }
+
+  Future<void> _pollStatus() async {
+    if (!_started || _disposed) return;
+
+    try {
+      final signal = await awaitResponse(
+        'VisualizerStatusRequest',
+        VisualizerStatusResponse.rustSignalStream,
+        timeout: const Duration(seconds: 1),
+        responseCallId: (response) => response.message.callId?.toInt(),
+        send: (callId) =>
+            VisualizerStatusRequest(callId: callId).sendSignalToRust(),
+      );
+      if (_disposed || !mounted) return;
+      final status = signal.message;
+
+      _scenes.setInputs(status.inputs);
+      _updateLabel(status);
+      final path = visualizerScenePath(status);
+      _controller.scenePath.value = path.isEmpty ? null : path;
+      _controller.sceneName.value = path.isEmpty ? null : status.presetName;
+      if (path.isNotEmpty) {
+        _scenes.setLastScene(path);
+        if (_sceneRendered) _scenes.markSceneRendered(path);
+        _controller.stopWaiting();
+      }
+      _scenes.sceneShowing = path.isEmpty
+          ? _controller.waiting.value
+          : path != kCoverWallScenePath;
+      if (path == kCoverWallScenePath) {
+        _clearToCoverWall();
+      }
+    } on TimeoutException {
+      // Next tick polls again.
+    } on RequestFailure catch (failure) {
+      error$('Could not read visualizer status: ${failure.detail}');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final tier = context.watch<VisualizerTierProvider>().effectiveTier;
+    _syncAccent(FluentTheme.of(context).accentColor);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = constraints.biggest;
+        if (size.width > 0 && size.height > 0 && size.isFinite) {
+          _viewportSize = size;
+          _pixelRatio = pixelRatio;
+          _syncViewport(size, pixelRatio, tier);
+          if (!_started) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _disposed) return;
+              _start();
+            });
+          }
+        }
+
+        return _buildOutput();
+      },
+    );
+  }
+
+  Widget _buildOutput() {
+    if (_latestFrame?.isCoverWall == true) {
+      return const SizedBox.expand();
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: _hasFrame,
+      builder: (context, ready, _) {
+        if (!ready) {
+          return const SizedBox.expand();
+        }
+        return ColoredBox(
+          color: Colors.black,
+          child: Center(
+            child: ValueListenableBuilder<double>(
+              valueListenable: _controller.textureAspect,
+              builder: (context, aspect, child) {
+                return AspectRatio(
+                  aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                  child: child,
+                );
+              },
+              child: CustomPaint(
+                painter: VisualizerCanvasPainter(controller: _controller),
+                size: Size.infinite,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Paints the active visualizer frame directly onto Flutter's [Canvas].
+class VisualizerCanvasPainter extends CustomPainter {
+  VisualizerCanvasPainter({
+    required this.controller,
+    this.preview = false,
+  }) : super(repaint: controller.frameTick);
+
+  final VisualizerController controller;
+  final bool preview;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    controller.livePainter?.call(canvas, size, preview: preview);
+  }
+
+  @override
+  bool shouldRepaint(covariant VisualizerCanvasPainter oldDelegate) =>
+      oldDelegate.controller != controller || oldDelegate.preview != preview;
+}
+
+@visibleForTesting
+String visualizerScenePath(VisualizerStatusResponse status) {
+  switch (status.runtime) {
+    case VisualizerRuntimeStatusRunning():
+      return status.presetPath;
+    case VisualizerRuntimeStatusStopped():
+    case VisualizerRuntimeStatusNotRunningYet():
+      return '';
+  }
+  throw StateError('Unknown visualizer runtime status');
+}

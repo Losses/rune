@@ -1,15 +1,3 @@
-/// This key is used to store and retrieve the paths of files that have been
-/// previously opened by the user. This allows the application to maintain a
-/// history of accessed files and provide quick access to recently used content
-/// across sessions.
-const kOpenedFilesKey = 'library_path';
-
-/// The purpose of this key is to track the version of the stored file path data
-/// structure. When the application's data model changes, this version number is
-/// incremented, enabling seamless migration of user data from older formats to
-/// newer ones without data loss.
-const kDataVersionKey = 'library_path_version';
-
 /// The key is used to check if there is a predefined layout mode that the user
 /// or application has set, which should take precedence over the dynamically
 /// calculated device type based on screen size and orientation.
@@ -19,12 +7,6 @@ const kForceLayoutModeKey = 'force_layout_mode';
 /// item in a playlist, ensuring that playback can resume from the correct
 /// position after Rune is restarted or a session is resumed.
 const kLastQueueIndexKey = 'last_queue_index';
-
-/// The primary purpose of this key is to serve as an identifier for storing
-/// and retrieving the user's choice of computing device (e.g., CPU or GPU) from
-/// persistent storage.
-/// The setting has been hidden due to significant stability issues.
-const kAnalysisComputingDeviceKey = 'analysis_mode';
 
 /// This key is used to adjust the workloadFactor based on the user's performance
 /// level preference, which is then used to determine the batch size for
@@ -47,6 +29,10 @@ const kMiddleClickActionKey = 'middle_click_action';
 /// a track if it was accidentally skipped or switching back to a previous track
 /// under specific conditions.
 const kAdaptiveSwitchingKey = 'adaptive_switching';
+
+/// iOS only. When on, other apps keep playing while Rune plays, and the lock
+/// screen, Control Center and headphone buttons no longer control Rune.
+const kMixWithOthersKey = 'mix_with_others';
 
 /// This key is used to store the user's preference for the color mode of the
 /// application. This can include options such as "system", "dark", or "light".
@@ -90,6 +76,12 @@ const kPlaybackModeKey = 'playback_mode';
 /// This key is integral to determining how new items are added to the playback
 /// queue without replacing the current playlist.
 const kNonReplaceOperateModeKey = 'playlist_operate_mode';
+
+/// Whether casting a track appends it as the next item instead of replacing the queue.
+const kCastTrackModeKey = 'cast_track_mode';
+
+/// Whether casting also attaches this device as a controller of the renderer.
+const kCastControlRendererKey = 'cast_control_renderer';
 
 /// The primary purpose of this key is to allow customization of the startup
 /// sound effect that plays when Rune launches.
@@ -155,3 +147,90 @@ const kLinuxCustomWindowControlsKey = 'linux_custom_window_controls';
 /// theme or use a fixed color mode. Options include "auto" (follows system theme),
 /// "light" (always use light icon), and "dark" (always use dark icon).
 const kTrayIconColorModeKey = 'tray_icon_color_mode';
+
+/// The paths of the visualizer scenes in the order the user arranged them,
+/// which "next" goes through, a list of strings. Scenes that are not in it
+/// yet are appended when they first show up.
+const kVisualizerScenesKey = 'visualizer_scenes';
+
+/// The paths of the visualizer scenes that are unchecked, a list of strings.
+/// The visualizer leaves them out when it picks a scene.
+const kVisualizerDisabledScenesKey = 'visualizer_disabled_scenes';
+
+/// Whether the visualizer's diagnostics (its GPU, how frames reach the screen)
+/// are written to the Log page, for debugging; its errors always are. This
+/// defaults to false.
+const kVisualizerLogKey = 'visualizer_log';
+
+/// Whether the visualizer lab is on: the cover wall page can open the lab as
+/// an overlay over the visualizer. This defaults to false.
+const kVisualizerLabKey = 'visualizer_lab';
+
+/// The rows the lab's timeline shows, as JSON: for each column, whether its
+/// plan and its actual strip are on. Without it the lab shows its default rows.
+const kVisualizerLabRowsKey = 'visualizer_lab_rows';
+
+/// The row views the user saved in the lab, as a JSON list of their names and
+/// rows. Without it the lab has only its built-in views.
+const kVisualizerLabViewsKey = 'visualizer_lab_views';
+
+/// The name of the row view the lab is on. This defaults to Overview.
+const kVisualizerLabViewKey = 'visualizer_lab_view';
+
+/// How the lab's timeline draws its rows, as JSON: which strips, which levels
+/// as lines, and whether rows with nothing in the song are left out. It stays
+/// when the view changes. Without it the lab draws both strips and every level
+/// as its color band, and leaves out the empty rows.
+const kVisualizerLabDisplayKey = 'visualizer_lab_display';
+
+/// The width of the label column of the lab's timeline, in logical pixels.
+/// Without it the timeline uses its default width.
+const kVisualizerLabLabelWidthKey = 'visualizer_lab_label_width';
+
+/// The height of the lab's card row, in logical pixels. Without it the row is
+/// as tall as its tallest card.
+const kVisualizerLabCardsHeightKey = 'visualizer_lab_cards_height';
+
+/// The width of the lab's scene picture, in logical pixels. Without it the
+/// picture is as wide as its shape makes it at the cards' height.
+const kVisualizerLabSceneWidthKey = 'visualizer_lab_scene_width';
+
+/// The corner the lab's floating scene picture rests in on a small window:
+/// top_left, top_right, bottom_left or bottom_right.
+const kVisualizerLabPipCornerKey = 'visualizer_lab_pip_corner';
+
+/// The width of the floating scene picture, in logical pixels. Without it the
+/// picture has its default width.
+const kVisualizerLabPipWidthKey = 'visualizer_lab_pip_width';
+
+/// The side the floating scene picture is tucked into: none, left or right.
+const kVisualizerLabPipStashKey = 'visualizer_lab_pip_stash';
+
+/// Where the tucked picture's tab sits on its side, from 0 (top) to 1 (bottom).
+const kVisualizerLabPipStashAtKey = 'visualizer_lab_pip_stash_at';
+
+/// The path of the visualizer scene on screen (in the form of the scene list's
+/// paths), which the visualizer resumes after a restart.
+const kVisualizerLastSceneKey = 'visualizer_last_scene';
+
+/// The path of a scene that was selected but had not drawn its first frame yet.
+/// It is set when a scene starts initializing and cleared once it renders. If it
+/// is still set on the next launch, that scene hung or crashed during its first
+/// compile, so the visualizer falls back to the cover wall instead of resuming
+/// it and hanging again.
+const kVisualizerScenePendingKey = 'visualizer_scene_pending';
+
+/// Manual visualizer performance tier override (`t0`, `t1`, `t2`, `t3`), or
+/// unset for automatic GPU-detected tiering.
+const kVisualizerTierOverrideKey = 'visualizer_tier_override';
+
+/// Which build and GPU tier the visualizer's shaders were already compiled
+/// for, as `'<build signature>:<tier>'` (see `VisualizerShaderWarmup`). While
+/// a library scan runs, the warmup compiles every shader the visualizer may
+/// draw so the first scene does not stutter; this records that it is done.
+const kVisualizerShadersWarmedKey = 'visualizer_shaders_warmed';
+
+/// Per-profile multiplier for the application's interface, as an integer percent.
+const kInterfaceScaleKey = 'interface_scale';
+
+const kOfflineCleanupDefaultKey = "offline_cleanup_default";

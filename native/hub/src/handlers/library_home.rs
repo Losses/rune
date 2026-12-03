@@ -1,10 +1,17 @@
-use std::{marker::PhantomData, str::FromStr, sync::Arc};
+use crate::utils::CollectionCoverOptions;
+use std::{marker::PhantomData, sync::Arc};
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
 use futures::future::try_join_all;
-use log::warn;
 
+use super::playback::queue_file_ids;
+use crate::{
+    Session, Signal,
+    library_pool::LibraryHandle,
+    messages::*,
+    utils::{GlobalParams, ParamsExtractor, require_library},
+};
 use ::database::{
     actions::{
         collection::{
@@ -15,14 +22,10 @@ use ::database::{
         mixes::query_mix_media_files,
     },
     connection::{MainDbConnection, RecommendationDbConnection},
-    entities::{albums, artists, genres, media_files, mixes, playlists},
-};
-use ::fsio::FsIo;
-
-use crate::{
-    Session, Signal,
-    messages::*,
-    utils::{GlobalParams, ParamsExtractor},
+    entities::{
+        genres, media_files, mixes, playlists, portable_albums as albums,
+        portable_artists as artists,
+    },
 };
 
 #[async_trait]
@@ -31,6 +34,7 @@ pub trait ComplexQuery: Send + Sync {
         &self,
         main_db: &MainDbConnection,
         recommend_db: &RecommendationDbConnection,
+        queue: &[i32],
     ) -> Result<Vec<UnifiedCollection>>;
 }
 
@@ -43,6 +47,7 @@ where
         &self,
         main_db: &MainDbConnection,
         _: &RecommendationDbConnection,
+        _: &[i32],
     ) -> Result<Vec<UnifiedCollection>> {
         self.query_model_collections(main_db).await
     }
@@ -85,7 +90,6 @@ struct NaiveTrackComplexQuery {
 
 struct MixTrackComplexQuery {
     query: Vec<(String, String)>,
-    enabled: bool,
 }
 
 async fn build_track_collections(
@@ -130,6 +134,7 @@ impl ComplexQuery for NaiveTrackComplexQuery {
         &self,
         main_db: &MainDbConnection,
         _: &RecommendationDbConnection,
+        _: &[i32],
     ) -> Result<Vec<UnifiedCollection>> {
         let tracks = match self.mode {
             // This is actually fake since we didn't find anywhere that use this case
@@ -151,127 +156,103 @@ impl ComplexQuery for MixTrackComplexQuery {
         &self,
         main_db: &MainDbConnection,
         recommend_db: &RecommendationDbConnection,
+        queue: &[i32],
     ) -> Result<Vec<UnifiedCollection>> {
-        if !self.enabled {
-            return Ok(vec![]);
-        }
-
         let tracks =
-            query_mix_media_files(main_db, recommend_db, self.query.clone(), 0, 25).await?;
+            query_mix_media_files(main_db, recommend_db, self.query.clone(), 0, 25, queue).await?;
 
         build_track_collections(main_db, tracks).await
     }
 }
 
-fn create_query(domain: &str, parameter: &str) -> Result<Box<dyn ComplexQuery>> {
-    match domain {
-        "artists" => Ok(Box::new(CollectionComplexQuery::<artists::Model>::new(
-            25,
-            CollectionQueryListMode::from_str(parameter)?,
-        ))),
-        "albums" => Ok(Box::new(CollectionComplexQuery::<albums::Model>::new(
-            25,
-            CollectionQueryListMode::from_str(parameter)?,
-        ))),
-        "genres" => Ok(Box::new(CollectionComplexQuery::<genres::Model>::new(
-            25,
-            CollectionQueryListMode::from_str(parameter)?,
-        ))),
-        "playlists" => Ok(Box::new(CollectionComplexQuery::<playlists::Model>::new(
-            25,
-            CollectionQueryListMode::from_str(parameter)?,
-        ))),
-        "mixes" => Ok(Box::new(CollectionComplexQuery::<mixes::Model>::new(
-            25,
-            CollectionQueryListMode::from_str(parameter)?,
-        ))),
-        "tracks" => Ok(Box::new(NaiveTrackComplexQuery {
-            mode: CollectionQueryListMode::from_str(parameter)?,
+fn create_query(query: LibraryHomeQuery) -> Result<Box<dyn ComplexQuery>> {
+    let mode = |mode| match mode {
+        LibraryHomeListMode::Name => CollectionQueryListMode::Name,
+        LibraryHomeListMode::Forward => CollectionQueryListMode::Forward,
+        LibraryHomeListMode::Reverse => CollectionQueryListMode::Reverse,
+        LibraryHomeListMode::Random => CollectionQueryListMode::Random,
+    };
+    match query {
+        LibraryHomeQuery::Artists(list_mode) => Ok(Box::new(CollectionComplexQuery::<
+            artists::Model,
+        >::new(25, mode(list_mode)))),
+        LibraryHomeQuery::Albums(list_mode) => Ok(Box::new(
+            CollectionComplexQuery::<albums::Model>::new(25, mode(list_mode)),
+        )),
+        LibraryHomeQuery::Genres(list_mode) => Ok(Box::new(
+            CollectionComplexQuery::<genres::Model>::new(25, mode(list_mode)),
+        )),
+        LibraryHomeQuery::Playlists(list_mode) => Ok(Box::new(CollectionComplexQuery::<
+            playlists::Model,
+        >::new(25, mode(list_mode)))),
+        LibraryHomeQuery::Mixes(list_mode) => Ok(Box::new(
+            CollectionComplexQuery::<mixes::Model>::new(25, mode(list_mode)),
+        )),
+        LibraryHomeQuery::Tracks(list_mode) => Ok(Box::new(NaiveTrackComplexQuery {
+            mode: mode(list_mode),
         })),
-        "liked" => Ok(Box::new(MixTrackComplexQuery {
+        LibraryHomeQuery::Liked => Ok(Box::new(MixTrackComplexQuery {
             query: vec![
                 ("lib::directory.deep".to_owned(), "/".to_owned()),
                 ("filter::liked".to_owned(), "true".to_owned()),
             ],
-            enabled: parameter == "enable",
         })),
-        "most" => Ok(Box::new(MixTrackComplexQuery {
+        LibraryHomeQuery::Most => Ok(Box::new(MixTrackComplexQuery {
             query: vec![
                 ("lib::directory.deep".to_owned(), "/".to_owned()),
                 ("sort::playedthrough".to_owned(), "false".to_owned()),
             ],
-            enabled: parameter == "enable",
         })),
-        unknown => {
-            warn!("Unknown complex query operator: {unknown}");
-
-            Ok(Box::new(MixTrackComplexQuery {
-                query: vec![],
-                enabled: false,
-            }))
-        }
     }
 }
 
 impl ParamsExtractor for ComplexQueryRequest {
-    type Params = (
-        Arc<FsIo>,
-        Arc<MainDbConnection>,
-        Arc<RecommendationDbConnection>,
-        crate::utils::RunningMode,
-    );
+    type Params = (Option<LibraryHandle>,);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (
-            Arc::clone(&all_params.fsio),
-            Arc::clone(&all_params.main_db),
-            Arc::clone(&all_params.recommend_db),
-            all_params.running_mode,
-        )
+        (all_params.library.clone(),)
     }
 }
 
 impl Signal for ComplexQueryRequest {
-    type Params = (
-        Arc<FsIo>,
-        Arc<MainDbConnection>,
-        Arc<RecommendationDbConnection>,
-        crate::utils::RunningMode,
-    );
+    type Params = (Option<LibraryHandle>,);
     type Response = ComplexQueryResponse;
 
     async fn handle(
         &self,
-        (fsio, main_db, recommend_db, running_mode): Self::Params,
+        (library,): Self::Params,
         session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
+        let library = require_library(library)?;
+        let fsio = Arc::clone(&library.fsio);
+        let main_db = Arc::clone(&library.main_db);
+        let recommend_db = Arc::clone(&library.recommend_db);
+        let library_id = library.library_id;
+        let queue = Arc::new(queue_file_ids(&dart_signal.queue.items, &library).await?);
         let queries = &dart_signal.queries;
-        let remote_host = match session {
-            Some(x) => Some(x.host.clone()),
-            None => None,
-        };
+        let session = session.as_ref();
 
         let futures = queries.iter().map(|query| {
             let main_db = main_db.clone();
             let recommend_db = recommend_db.clone();
             let fsio = Arc::clone(&fsio);
+            let queue = queue.clone();
 
             {
-                let value = remote_host.clone();
+                let request_session = session;
                 async move {
                     let fsio = Arc::clone(&fsio);
-                    let query_executor = create_query(&query.domain, &query.parameter)?;
-                    let unified_collections =
-                        query_executor.execute(&main_db, &recommend_db).await?;
-                    let remote_host = value.clone();
-
+                    let query_executor = create_query(query.query)?;
+                    let unified_collections = query_executor
+                        .execute(&main_db, &recommend_db, &queue)
+                        .await?;
                     let entries_futures =
                         unified_collections.into_iter().map(|unified_collection| {
                             let fsio = Arc::clone(&fsio);
                             let main_db = main_db.clone();
                             let recommend_db = recommend_db.clone();
-                            let remote_host = remote_host.clone();
+                            let queue = queue.clone();
                             async move {
                                 // Get the collection with processed cover art paths
                                 let mut collection =
@@ -283,8 +264,12 @@ impl Signal for ComplexQueryRequest {
                                         recommend_db,
                                         collection,
                                         None,
-                                        &running_mode,
-                                        &remote_host,
+                                        CollectionCoverOptions {
+                                            bake: true,
+                                            library_id,
+                                            session: request_session,
+                                            playback_queue: &queue,
+                                        },
                                     )
                                     .await?;
                                 }
@@ -303,7 +288,7 @@ impl Signal for ComplexQueryRequest {
                     let entries = try_join_all(entries_futures).await?;
 
                     Ok::<ComplexQueryGroup, Error>(ComplexQueryGroup {
-                        id: query.id.clone(),
+                        domain: query.query.domain(),
                         title: query.title.clone(),
                         entries,
                     })
@@ -313,6 +298,34 @@ impl Signal for ComplexQueryRequest {
 
         let result = try_join_all(futures).await?;
 
-        Ok(Some(ComplexQueryResponse { result }))
+        Ok(Some(ComplexQueryResponse {
+            call_id: None,
+            result,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_query;
+    use crate::messages::{LibraryHomeListMode as Mode, LibraryHomeQuery as Query};
+
+    #[test]
+    fn every_home_domain_builds_its_query() {
+        for mode in [Mode::Name, Mode::Forward, Mode::Reverse, Mode::Random] {
+            for query in [
+                Query::Artists(mode),
+                Query::Albums(mode),
+                Query::Genres(mode),
+                Query::Playlists(mode),
+                Query::Mixes(mode),
+                Query::Tracks(mode),
+            ] {
+                assert!(create_query(query).is_ok(), "{query:?}");
+            }
+        }
+        for query in [Query::Liked, Query::Most] {
+            assert!(create_query(query).is_ok(), "{query:?}");
+        }
     }
 }

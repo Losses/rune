@@ -3,7 +3,9 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../utils/fetch_flyout_items.dart';
+import '../../bindings/bindings.dart';
 import '../../utils/is_cover_art_wall_layout.dart';
+import '../../utils/kept_clear.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../utils/unavailable_menu_entry.dart';
 import '../../widgets/ax_reveal/ax_reveal.dart';
@@ -12,7 +14,11 @@ import '../../providers/status.dart';
 import '../../providers/router_path.dart';
 import '../../providers/playback_controller.dart';
 import '../../providers/responsive_providers.dart';
+import '../capability_gate.dart';
 import '../rune_clickable.dart';
+import 'next_button.dart';
+import 'play_pause_button.dart';
+import 'previous_button.dart';
 
 class ControllerButtons extends StatefulWidget {
   const ControllerButtons({super.key});
@@ -53,6 +59,37 @@ class _ControllerButtonsState extends State<ControllerButtons> {
 
   final _menuController = RouterAwareFlyoutController();
 
+  Widget _buildEntryButton(ControllerEntry entry) {
+    final capability = entry.capability(context, true);
+    if (capability case RequestCapabilityDisabled(:final reason)
+        when entry.id == 'previous' ||
+            entry.id == 'next' ||
+            entry.id == 'toggle') {
+      final status = context.read<PlaybackStatusProvider>();
+      final button = switch (entry.id) {
+        'previous' => PreviousButton(disabled: true, shadows: null),
+        'next' => NextButton(disabled: true, shadows: null),
+        _ => PlayPauseButton(
+          disabled: true,
+          state: status.playbackStatus.state,
+          shadows: null,
+        ),
+      };
+      return Tooltip(
+        message: capabilityReasonText(context, reason),
+        child: AxReveal0(child: button),
+      );
+    }
+
+    return Tooltip(
+      message: entry.tooltipBuilder(context),
+      child: CapabilityGate(
+        capability: capability,
+        child: AxReveal0(child: entry.controllerButtonBuilder(context, null)),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     super.dispose();
@@ -61,27 +98,43 @@ class _ControllerButtonsState extends State<ControllerButtons> {
 
   @override
   Widget build(BuildContext context) {
-    final miniLayout = Provider.of<ResponsiveProvider>(context)
-        .smallerOrEqualTo(DeviceType.mobile);
+    final keptClear = context.keptClear;
+    final miniLayout = Provider.of<ResponsiveProvider>(
+      context,
+    ).smallerOrEqualTo(DeviceType.mobile);
 
     final controllerProvider = Provider.of<PlaybackControllerProvider>(context);
 
     final path = Provider.of<RouterPathProvider>(context).path;
 
-    final coverArtWallLayout = Provider.of<ResponsiveProvider>(context)
-            .smallerOrEqualTo(DeviceType.phone) &&
+    final coverArtWallLayout =
+        Provider.of<ResponsiveProvider>(
+          context,
+        ).smallerOrEqualTo(DeviceType.phone) &&
         isCoverArtWallLayout(path);
-
-    final miniEntries = [controllerItems[1], controllerItems[2]];
 
     Provider.of<PlaybackStatusProvider>(context);
 
-    final entries = controllerProvider.entries;
+    final entries = controllerProvider
+        .availableEntries(context)
+        .where(
+          (entry) =>
+              entry.capability(context, true) is! RequestCapabilityHidden,
+        )
+        .toList();
+    final miniEntries = [controllerItems[1], controllerItems[2]]
+        .where(
+          (entry) =>
+              entry.capability(context, true) is! RequestCapabilityHidden,
+        )
+        .toList();
     final hiddenIndex = entries.indexWhere((entry) => entry.id == 'hidden');
-    final List<ControllerEntry> visibleEntries =
-        hiddenIndex != -1 ? entries.sublist(0, hiddenIndex) : entries;
-    final List<ControllerEntry> hiddenEntries =
-        hiddenIndex != -1 ? entries.sublist(hiddenIndex + 1) : [];
+    final List<ControllerEntry> visibleEntries = hiddenIndex != -1
+        ? entries.sublist(0, hiddenIndex)
+        : entries;
+    final List<ControllerEntry> hiddenEntries = hiddenIndex != -1
+        ? entries.sublist(hiddenIndex + 1)
+        : [];
 
     return Row(
       mainAxisAlignment: coverArtWallLayout
@@ -89,15 +142,11 @@ class _ControllerButtonsState extends State<ControllerButtons> {
           : MainAxisAlignment.end,
       children: [
         if (coverArtWallLayout) const SizedBox(width: 8),
-        for (final entry in (miniLayout && !coverArtWallLayout)
-            ? miniEntries
-            : visibleEntries)
-          Tooltip(
-            message: entry.tooltipBuilder(context),
-            child: AxReveal0(
-              child: entry.controllerButtonBuilder(context, null),
-            ),
-          ),
+        for (final entry
+            in (miniLayout && !coverArtWallLayout)
+                ? miniEntries
+                : visibleEntries)
+          _buildEntryButton(entry),
         if (hiddenEntries.isNotEmpty)
           FlyoutTarget(
             controller: _menuController.controller,
@@ -112,15 +161,16 @@ class _ControllerButtonsState extends State<ControllerButtons> {
                       return Container(
                         constraints: const BoxConstraints(maxWidth: 200),
                         child: MenuFlyout(
-                          items: ((miniLayout && !coverArtWallLayout)
-                                  ? entries
-                                  : hiddenEntries)
-                              .map(
-                                (x) =>
-                                    flyoutItems[x.id] ??
-                                    unavailableMenuEntry(context),
-                              )
-                              .toList(),
+                          items:
+                              ((miniLayout && !coverArtWallLayout)
+                                      ? entries
+                                      : hiddenEntries)
+                                  .map(
+                                    (x) =>
+                                        flyoutItems[x.id] ??
+                                        unavailableMenuEntry(context),
+                                  )
+                                  .toList(),
                         ),
                       );
                     },
@@ -129,7 +179,7 @@ class _ControllerButtonsState extends State<ControllerButtons> {
               ),
             ),
           ),
-        const SizedBox(width: 8),
+        SizedBox(width: 8 + keptClear.right),
       ],
     );
   }

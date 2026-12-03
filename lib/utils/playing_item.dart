@@ -1,36 +1,55 @@
 import '../bindings/bindings.dart';
+import 'api/fetch_media_file_by_ids.dart';
+import '../widgets/track_list/utils/internal_media_file.dart';
 
 class PlayingItem {
   final int? inLibrary;
+  final String? libraryId;
+  final String? fileUuid;
+  final String? subsonicLibraryId;
+  final String? subsonicTrackId;
   final String? independentFile;
   final bool isUnknown;
 
-  const PlayingItem._(
-      {this.inLibrary, this.independentFile, this.isUnknown = false});
+  const PlayingItem._({
+    this.inLibrary,
+    this.libraryId,
+    this.fileUuid,
+    this.subsonicLibraryId,
+    this.subsonicTrackId,
+    this.independentFile,
+    this.isUnknown = false,
+  });
 
   const PlayingItem.inLibrary(int id) : this._(inLibrary: id);
+  const PlayingItem.libraryItem({
+    required String libraryId,
+    required String fileUuid,
+  }) : this._(libraryId: libraryId, fileUuid: fileUuid);
+  const PlayingItem.subsonicTrack({
+    required String libraryId,
+    required String trackId,
+  }) : this._(subsonicLibraryId: libraryId, subsonicTrackId: trackId);
   const PlayingItem.independentFile(String path)
-      : this._(independentFile: path);
+    : this._(independentFile: path);
   const PlayingItem.unknown() : this._(isUnknown: true);
 
-  static PlayingItem fromRequest(PlayingItemRequest request) {
-    final inLibrary = request.inLibrary;
+  bool get hasLocalFileId => inLibrary != null;
 
-    if (inLibrary == null) {
-      return PlayingItem.unknown();
-    } else {
-      final fileId = inLibrary.fileId;
-      final independentFile = request.independentFile;
+  static PlayingItem fromRequest(PlayingItemRef request) => switch (request) {
+    PlayingItemRefLibraryTrack(:final libraryId, :final track)
+        when _isUuid(track) =>
+      PlayingItem.libraryItem(libraryId: libraryId, fileUuid: track),
+    PlayingItemRefLibraryTrack(:final libraryId, :final track) =>
+      PlayingItem.subsonicTrack(libraryId: libraryId, trackId: track),
+    PlayingItemRefIndependentFile(:final path) when path.isNotEmpty =>
+      PlayingItem.independentFile(path),
+    _ => const PlayingItem.unknown(),
+  };
 
-      if (fileId != 0) {
-        return PlayingItem.inLibrary(fileId);
-      } else if (independentFile != null) {
-        return PlayingItem.independentFile(independentFile.rawPath);
-      } else {
-        return PlayingItem.unknown();
-      }
-    }
-  }
+  static bool _isUuid(String value) => RegExp(
+    r'^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$',
+  ).hasMatch(value);
 
   @override
   bool operator ==(Object other) =>
@@ -38,59 +57,108 @@ class PlayingItem {
       other is PlayingItem &&
           runtimeType == other.runtimeType &&
           inLibrary == other.inLibrary &&
+          libraryId == other.libraryId &&
+          fileUuid == other.fileUuid &&
+          subsonicLibraryId == other.subsonicLibraryId &&
+          subsonicTrackId == other.subsonicTrackId &&
           independentFile == other.independentFile &&
           isUnknown == other.isUnknown;
 
   @override
-  int get hashCode => Object.hash(inLibrary, independentFile, isUnknown);
+  int get hashCode => Object.hash(
+    inLibrary,
+    libraryId,
+    fileUuid,
+    subsonicLibraryId,
+    subsonicTrackId,
+    independentFile,
+    isUnknown,
+  );
+
+  static const independentFilePrefix = 'PlayingItem::IndependentFile(';
 
   static PlayingItem fromString(String str) {
-    if (str.startsWith('PlayingItem::InLibrary(') && str.endsWith(')')) {
-      final idStr = str.substring(23, str.length - 1);
-      final id = int.tryParse(idStr);
-      if (id != null) {
-        return PlayingItem.inLibrary(id);
-      }
-    } else if (str.startsWith('PlayingItem::IndependentFile(') &&
-        str.endsWith(')')) {
-      final path = str.substring(28, str.length - 1);
-      return PlayingItem.independentFile(path);
-    } else if (str == 'PlayingItem::Unknown()') {
-      return PlayingItem.unknown();
+    if (str.startsWith(independentFilePrefix) && str.endsWith(')')) {
+      return PlayingItem.independentFile(
+        str.substring(independentFilePrefix.length, str.length - 1),
+      );
     }
-    throw ArgumentError('Invalid string format');
+    return const PlayingItem.unknown();
   }
 
   @override
   String toString() {
-    if (inLibrary != null) {
-      return 'PlayingItem::InLibrary($inLibrary)';
-    } else if (independentFile != null) {
+    if (inLibrary != null) return 'PlayingItem::InLibrary($inLibrary)';
+    if (independentFile != null) {
       return 'PlayingItem::IndependentFile($independentFile)';
-    } else if (isUnknown) {
-      return 'PlayingItem::Unknown()';
+    }
+    if (libraryId != null && fileUuid != null) {
+      return 'PlayingItem::LibraryTrack($libraryId, $fileUuid)';
+    }
+    if (subsonicLibraryId != null && subsonicTrackId != null) {
+      return 'PlayingItem::LibraryTrack($subsonicLibraryId, $subsonicTrackId)';
     }
     return 'PlayingItem::Unknown()';
   }
 }
 
+/// The single conversion point from a local catalog row to its stable wire identity.
+PlayingItemRef localTrackRef(int rowId, Iterable<InternalMediaFile> files) {
+  InternalMediaFile? file;
+  for (final candidate in files) {
+    if (candidate.id == rowId) {
+      file = candidate;
+      break;
+    }
+  }
+  if (file == null) {
+    throw StateError(
+      'Track row $rowId was not present in the resolved catalog items',
+    );
+  }
+  return PlayingItemRefLibraryTrack(
+    libraryId: file.libraryId,
+    track: file.track,
+  );
+}
+
+Future<List<PlayingItemRef>> playingItemRefs(List<PlayingItem> items) async {
+  final rowIds = items
+      .map((item) => item.inLibrary)
+      .whereType<int>()
+      .toSet()
+      .toList();
+  final files = rowIds.isEmpty
+      ? <InternalMediaFile>[]
+      : await fetchMediaFileByIds(rowIds, false);
+  return items.map((item) {
+    if (item.inLibrary != null) return localTrackRef(item.inLibrary!, files);
+    return item.toRequest();
+  }).toList();
+}
+
 extension PlayingItemExtension on PlayingItem {
-  PlayingItemRequest toRequest() {
-    if (inLibrary != null) {
-      return PlayingItemRequest(
-        inLibrary: InLibraryPlayingItem(fileId: inLibrary!),
-        independentFile: null,
-      );
-    } else if (independentFile != null) {
-      return PlayingItemRequest(
-        inLibrary: null,
-        independentFile: IndependentFilePlayingItem(rawPath: independentFile!),
-      );
-    } else {
-      return PlayingItemRequest(
-        inLibrary: null,
-        independentFile: null,
+  PlayingItemRef toRequest() {
+    if (libraryId != null && fileUuid != null) {
+      return PlayingItemRefLibraryTrack(
+        libraryId: libraryId!,
+        track: fileUuid!,
       );
     }
+    if (subsonicLibraryId != null && subsonicTrackId != null) {
+      return PlayingItemRefLibraryTrack(
+        libraryId: subsonicLibraryId!,
+        track: subsonicTrackId!,
+      );
+    }
+    if (independentFile != null) {
+      return PlayingItemRefIndependentFile(path: independentFile!);
+    }
+    if (inLibrary != null) {
+      throw StateError(
+        'Local row ids must be converted with localTrackRef before sending',
+      );
+    }
+    throw StateError('Unknown playing items cannot be sent');
   }
 }

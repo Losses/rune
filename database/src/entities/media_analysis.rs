@@ -2,12 +2,19 @@
 
 use sea_orm::entity::prelude::*;
 
+use super::media_files::{Column as MediaFilesColumn, Entity as MediaFilesEntity};
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "media_analysis")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub file_id: i32,
+    pub analysis_version: i32,
+    /// The content hash of the source file this analysis was computed from.
+    pub source_hash: Option<String>,
+    /// The size in bytes of the source file this analysis was computed from.
+    pub source_size: Option<i64>,
     pub rms: Option<Decimal>,
     pub zcr: Option<Decimal>,
     pub energy: Option<Decimal>,
@@ -69,27 +76,15 @@ pub struct Model {
     pub mfcc10: Option<Decimal>,
     pub mfcc11: Option<Decimal>,
     pub mfcc12: Option<Decimal>,
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::media_files::Entity",
+        belongs_to = "MediaFilesEntity",
         from = "Column::FileId",
-        to = "super::media_files::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        to = "MediaFilesColumn::Id"
     )]
     MediaFiles,
 }

@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "The title of the button in the settings page that triggers the 'Reset Library History' action."
   },
-  "factoryResetSubtitle": "共清單內底的項目攏總刣掉。",
+  "factoryResetSubtitle": "共清單內底的項目攏總刣掉，連 Rune 佇這台裝置為串流媒體庫保存的播放清單、Mix 清單佮有按讚的也共刣掉。",
   "@factoryResetSubtitle": {
     "description": "The descriptive text for the 'Factory Reset' button in the settings interface."
   },
@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "運算裝置",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "選擇 GPU 抑是 CPU 予運算較緊較有效率。",
-  "@computingDeviceSubtitle": {},
   "gpu": "顯示卡",
   "@gpu": {},
-  "cpu": "中央處理器",
-  "@cpu": {},
   "performanceLevel": "性能等級",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "選擇欲同時執行的工作數量。",
@@ -136,6 +128,10 @@
   "@removeLibrary": {
     "description": "Button prompt text for removing a media library. Pressing this button will delete the library entry from the history."
   },
+  "localFolder": "本地資料夾",
+  "localFolderSubtitle": "揀這台裝置內的資料夾。",
+  "runeDevice": "Rune 裝置",
+  "runeDeviceSubtitle": "連線到另一台 Rune 裝置。",
   "addLibrary": "新增媒體庫",
   "@addLibrary": {
     "description": "Button prompt text in the settings interface for creating a new media library. Pressing this button guides the user to select a directory and create a library."
@@ -178,7 +174,7 @@
   "@playbackMode": {
     "description": "A title in the settings interface that helps users select the desired playback mode, such as shuffle or sequential play."
   },
-  "playbackModeSubtitle": "選擇你欲按怎播放音樂的模式",
+  "playbackModeSubtitle": "選你欲按怎播放音樂的模式",
   "@playbackModeSubtitle": {},
   "colorMode": "色彩模式",
   "@colorMode": {
@@ -609,7 +605,7 @@
   "@resetLibraryQuestion": {
     "description": "Modal title asking users if they want to reset the library."
   },
-  "resetLibrarySubtitle": "重設媒體庫會清掉你開檔案的歷史紀錄，毋過你目前的媒體庫內容袂變動。敢欲繼續？",
+  "resetLibrarySubtitle": "重設媒體庫會清掉你開檔案的歷史紀錄，閣會永遠刣掉 Rune 佇這台裝置為串流媒體庫保存的播放清單、Mix 清單佮有按讚的，毋過你目前的媒體庫內容袂變動。敢欲繼續？",
   "@resetLibrarySubtitle": {},
   "unavailable": "無法使用",
   "@unavailable": {
@@ -783,7 +779,7 @@
   "@albumsLibraryHomeSubtitle": {
     "description": "媒體庫頭頁中專輯部分的描述。"
   },
-  "playlistsLibraryHomeSubtitle": "安排你專屬的个人聽音樂之旅",
+  "playlistsLibraryHomeSubtitle": "安排你專屬的個人聽音樂之旅",
   "@playlistsLibraryHomeSubtitle": {
     "description": "媒體庫頭頁中播放清單部分的描述。"
   },
@@ -795,7 +791,7 @@
   "@likedLibraryHomeSubtitle": {
     "description": "媒體庫頭頁中收藏部分的描述。"
   },
-  "mostLibraryHomeSubtitle": "閣再聽彼寡一直吸引你的曲調",
+  "mostLibraryHomeSubtitle": "閣再聽彼寡一直吸引恁的曲調",
   "@mostLibraryHomeSubtitle": {
     "description": "媒體庫頭頁中最多播放部分的描述。"
   },
@@ -823,6 +819,7 @@
   "@exportCoverWall": {
     "description": "選單內的一个項目，允許使用者匯出封面牆"
   },
+  "noCoverArtToExport": "無封面通匯出。",
   "ratio": "比例",
   "@ratio": {
     "description": "封面牆視窗的輸入欄位標題"
@@ -947,6 +944,18 @@
   "@registerInvalidSubtitle": {
     "description": "無效註冊金鑰視窗的內容。"
   },
+  "importM3u8AmbiguousSubtitle": "你的音軌已經匯入，毋過有的項目佮濟个檔案相仝。Rune 逐項攏匯入其中一个相仝的音軌。",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "佮濟个檔案相仝",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "揣無",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "匯入成功",
   "@importM3u8Success": {
     "description": "部分匯入成功視窗的標題。"
@@ -1000,6 +1009,28 @@
   "loginFailedSubtitle": "登入的時陣發生錯誤",
   "@loginFailedSubtitle": {
     "description": "The subtitle of the login failed button of the login modal."
+  },
+  "scrobbleCredentialsRejected": "這个服務拒絕遮的認證資料。請檢查你的使用者名稱佮密碼抑是權杖。",
+  "@scrobbleCredentialsRejected": {
+    "description": "Shown when a scrobbling service rejects the account credentials."
+  },
+  "scrobbleServiceUnreachable": "無法連接到這个服務。請檢查網路連線閣試一擺。",
+  "@scrobbleServiceUnreachable": {
+    "description": "Shown when a scrobbling service is unreachable or times out."
+  },
+  "scrobbleLastFmApiCredentialsMissing": "欠 Last.fm 的{field}。",
+  "@scrobbleLastFmApiCredentialsMissing": {
+    "description": "Shown when the Last.fm API key or secret is missing.",
+    "placeholders": {
+      "field": {
+        "type": "String",
+        "example": "API Key"
+      }
+    }
+  },
+  "scrobbleLastFmApiCredentialsInvalid": "Last.fm 拒絕 API 密鑰抑是密碼。請檢查 API 認證資料閣試一擺。",
+  "@scrobbleLastFmApiCredentialsInvalid": {
+    "description": "Shown when Last.fm reports invalid API credentials."
   },
   "lastFmSubtitle": "這个音樂追蹤服務會提供詳細的聽音樂資訊",
   "@lastFmSubtitle": {
@@ -1065,10 +1096,6 @@
   "@port": {
     "description": "URL 的埠號部分。"
   },
-  "secured": "已加密",
-  "@secured": {
-    "description": "敢是加密連線。"
-  },
   "addConnection": "增加連線",
   "@addConnection": {
     "description": "對話框內底的動作按鈕。"
@@ -1108,10 +1135,6 @@
   "addNeighborManuallySubtitle": "手動輸入設備的區域網路資訊來建立連線。",
   "@addNeighborManuallySubtitle": {
     "description": "明確「區域網路」無等於公共網際網路（譬如區域網路中的 IP/埠號）。「連線」意思是建立直接連結，毋是干焦顯示看會著。"
-  },
-  "stop": "停止",
-  "@stop": {
-    "description": "用來結束目前活動的動作按鈕。"
   },
   "deviceFingerprint": "設備指紋",
   "@deviceFingerprint": {
@@ -1173,13 +1196,13 @@
   "@server": {
     "description": "用來控制媒體播放器分享行為的設定頁面標題，包括管理授權使用者佮廣播設備狀態。"
   },
-  "serverControl": "伺服器控制",
-  "@serverControl": {
-    "description": "用來控制本地網路伺服器的部分標題。「伺服器」指的是用來發現設備的背景服務。"
+  "mediaServer": "媒體伺服器",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "啟動伺服器，予其他設備會當佇本地網路中發現這台設備。",
-  "@serverControlSubtitle": {
-    "description": "明確伺服器干焦佇本地網路中執行。強調啟動伺服器會予設備對別人可見。"
+  "mediaServerSubtitle": "予其他設備會當連線這台設備，來同步媒體庫佮控制播放。關掉了後會拒絕所有的連線。",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "網路介面",
   "@selectInterface": {
@@ -1213,10 +1236,6 @@
   "@blockDevice": {
     "description": "永久拒絕存取的動作。根據文化習慣嘛會當用「封禁」，毋過避免負面情緒傷重。"
   },
-  "allowAccess": "允許存取",
-  "@allowAccess": {
-    "description": "授權連線權限的動作。會當根據習慣使用「批准」或「授權」。"
-  },
   "connectionVerificationMessage": "若欲允許設備 {alias} ({model}) 連線，請分享下面的通訊金鑰指紋來驗證你的身份。",
   "@connectionVerificationMessage": {
     "description": "用來建立信任的操作說明文字。強調透過分享指紋來進行身份驗證。會當使用「驗證」或「認證」之類的術語。",
@@ -1230,10 +1249,6 @@
         "description": "廠商定義的設備型號標識"
       }
     }
-  },
-  "allowAccessSubtitle": "授權這台設備控制播放佮取得歌曲。",
-  "@allowAccessSubtitle": {
-    "description": "說明允許存取時會授予的權限。「取得」指的是取得媒體內容。"
   },
   "blockDeviceSubtitle": "封鎖未來的連線。你隨時會當取消對這台設備的封鎖。",
   "@blockDeviceSubtitle": {
@@ -1340,5 +1355,477 @@
   "deduplicating": "當咧去重疊",
   "@deduplicating": {
     "description": "表示目前當咧執行去重疊過程的標籤。向使用者展示系統當咧移除音樂庫或播放清單中的重覆歌曲。嘛會當用「當咧移除重覆的項目」或「去重疊進行中」等表達。"
-  }
+  },
+  "interfaceScale": "介面大小",
+  "interfaceScaleSubtitle": "調整 Rune 內底文字佮內容的大小。",
+  "interfaceScaleSaveError": "無通儲存介面縮放",
+  "remoteOpenUntrusted": "這个裝置猶未信任彼个伺服器，請先配對。",
+  "remoteOpenNotAuthorized": "彼个裝置猶未允准這个裝置連線。",
+  "remoteOpenUnreachable": "揣無彼个裝置。請檢查伊的網路連線。",
+  "remoteOpenProtocol": "連線毋著。請更新兩个裝置頂懸的 Rune。",
+  "remoteLossRevoked": "Chit ê siat-pī ê hóng-būn koân-hān í-keng hō͘ thô͘-khì.",
+  "remoteLossDetached": "Phòng-sàng ê siat-pī í-keng chhú-tēng chit-ê hong-kòng-khì.",
+  "@remoteLossDetached": {
+    "description": "Shown when the renderer owner detaches this controller."
+  },
+  "remoteLossServerStopped": "Lēng-gōa ê siat-pī í-keng thêng-chí hūn-hióng.",
+  "remoteLossNetworkLost": "Liân-soàⁿ í-keng tiong-toān.",
+  "syncToThisDevice": "同步到此裝置",
+  "libraryNotShared": "無分享",
+  "controlPermissionRequired": "袂當控制播放",
+  "deviceLibraries": "音樂庫",
+  "addSharedLibrary": "加入",
+  "sharedLibraryAdded": "已加入",
+  "openSharedLibrary": "開啟",
+  "noSharedLibraries": "這个裝置無共享的音樂庫。",
+  "libraryFromDevice": "來自 {device}",
+  "backgroundLibrarySync": "佇背景保持同步",
+  "@libraryFromDevice": {
+    "placeholders": {
+      "device": {
+        "type": "String"
+      }
+    }
+  },
+  "requestItemMissing": "這個項目已經無矣",
+  "requestInvalid": "要求無效",
+  "requestCertificateMismatch": "此設備個憑證無相合",
+  "requestUnavailable": "這馬無通用。",
+  "requestStorageBusy": "儲存空間咧忙，請閣試一擺。",
+  "mixNoLongerExists": "這個混音已經無矣",
+  "devices": "裝置",
+  "playOn": "播放佇",
+  "playOnSubtitle": "選音訊欲佇佗位播放。",
+  "playOnFixedToRemote": "固定佇此遠端裝置",
+  "playOnPlayingOn": "佇 {alias} 播放中",
+  "@playOnPlayingOn": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "playOnOffline": "離線",
+  "playOnNotApproved": "這个裝置猶未核准你",
+  "playOnNoControl": "無通控制這个裝置",
+  "playOnCantPlay": "無通播放 {library}",
+  "@playOnCantPlay": {
+    "placeholders": {
+      "library": {
+        "type": "String"
+      }
+    }
+  },
+  "playOnRetry": "重試",
+  "castTrackMode": "投放曲目時",
+  "castTrackReplace": "替換佇列並立即播放",
+  "castTrackPlayNext": "接落來播放",
+  "castControlRenderer": "投放後",
+  "castKeepControlling": "繼續控制這个裝置",
+  "castControlCastDevice": "控制投放到的裝置",
+  "castTrackModeSubtitle": "選投放曲目時如何變更佇列。",
+  "castControlRendererSubtitle": "選投放後要控制的裝置。",
+  "castNotPossible": "{alias} 無通播放 {library}",
+  "@castNotPossible": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      },
+      "library": {
+        "type": "String"
+      }
+    }
+  },
+  "castTracksLeftOut": "{count, plural, other{{alias}猶未有的{count}首曲目無加入。}}",
+  "@castTracksLeftOut": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "thisDevice": "這个裝置",
+  "devicesThatCanConnect": "會當連線這个裝置的裝置",
+  "otherDevices": "別个裝置",
+  "myDevice": "我的裝置",
+  "controllingNow": "tsit-tsāi khòng-tsè tse ê thí-kì",
+  "waitingForApproval": "咧等允准",
+  "guest": "客人",
+  "myDeviceAccessDescription": "會當播放、瀏覽和同步恁的音樂庫",
+  "guestAccessDescription": "會當控制播放並在控制時瀏覽",
+  "customDeviceAccess": "自訂",
+  "customizeDevice": "自訂",
+  "disconnect": "斷開連接",
+  "controlPlayback": "控制播放",
+  "controlPlaybackDescription": "會當佇這个裝置播放、暫停、加入佇列佮投放",
+  "deviceAccessLibraries": "音樂庫",
+  "deviceAccessNotShared": "無分享",
+  "deviceAccessReadWrite": "讀寫",
+  "requestConflict": "播放隊列變矣，請閣試一擺。",
+  "requestPermissionDenied": "這个裝置不允許執行此操作",
+  "readOnly": "唯讀",
+  "queueUnavailableAccessRevoked": "存取權已取消",
+  "queueUnavailableLibraryUnavailable": "資料庫袂使",
+  "queueUnavailableSourceUnreachable": "無通度連線來源",
+  "queueUnavailableUnreadable": "無通度讀取音訊",
+  "rendererLinkLost": "Kah {alias} ê liân-soàⁿ í-keng tiong-toān",
+  "@rendererLinkLost": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "requestPublicKeyMismatch": "設備金鑰佮指紋無相合",
+  "requestRegistrationConflict": "這個指紋個設備已經註冊矣",
+  "remoteLibraryReconnecting": "咧重新連線 {alias}…",
+  "@remoteLibraryReconnecting": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "capabilityNotImplemented": "這個設備無支援這個操作",
+  "capabilityOwnerOnly": "干焦擁有者設備會當做這",
+  "requestOtherDeviceName": "另外一台設備",
+  "requestPeerNeedsUpdatePeer": "{alias} 的 Rune 著更新了後才會使通連線。",
+  "requestPeerNeedsUpdateThisDevice": "{alias}咧用較新的 Rune 版本。請佇這台設備更新 Rune 來連線。",
+  "remoteLossProtocolIncompatible": "Rune 版本無相仝矣。請佇兩台設備更新 Rune 來重新連線。",
+  "capabilityPeerTooOld": "請佇另外一台設備更新 Rune 來使用這個功能。",
+  "requestPeerNeedsUpdateFallback": "請佇兩台設備更新 Rune 來連線。",
+  "@requestPeerNeedsUpdatePeer": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "@requestPeerNeedsUpdateThisDevice": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "capabilityAccountRoleMissing": "你佇此伺服器的帳戶無權限做這項代誌。",
+  "@capabilityAccountRoleMissing": {
+    "description": "Shown when a Subsonic account lacks permission to use a control."
+  },
+  "invalidLibrarySettingsSubtitle": "此媒體庫的設定讀袂出來。",
+  "@invalidLibrarySettingsSubtitle": {
+    "description": "Shown below a library record whose settings cannot be read."
+  },
+  "libraryRecordNotFound": "此媒體庫記錄已不存在。",
+  "libraryRecordIsOpen": "請先關閉媒體庫，再移除其記錄。",
+  "libraryMediaFolderMissing": "找不到媒體庫資料夾。",
+  "libraryUntrusted": "這个裝置未受信任。",
+  "libraryInvalidSource": "此資料夾無通用作媒體庫。",
+  "libraryStorageFailure": "無通儲存媒體庫。",
+  "libraryNewerVersion": "這个媒體庫是用較新的 Rune 版本做的。請佇這台設備更新 Rune 才通開。",
+  "libraryShareStoreUnavailable": "共享儲存無通使用。同步會自動重試。",
+  "libraryShareStoreUnavailableOnRequest": "共享儲存無通使用。",
+  "libraryRemoteNotAuthorized": "裝置未授權此連線。",
+  "libraryRemoteUnreachable": "無通連線到裝置。",
+  "libraryRemoteProtocolFailure": "裝置傳回不相容的回應。",
+  "libraryProtocolIncompatible": "這个裝置使用不相容的協定版本。",
+  "libraryNotSupportedYet": "這馬尚不支援此媒體庫類型。",
+  "onMyIPhone": "我的 iPhone",
+  "@onMyIPhone": {
+    "description": "The Files app location for folders on an iPhone, shown as the start of a library's location."
+  },
+  "onMyIPad": "我的 iPad",
+  "@onMyIPad": {
+    "description": "The Files app location for folders on an iPad, shown as the start of a library's location."
+  },
+  "iCloudDrive": "iCloud Drive",
+  "@iCloudDrive": {
+    "description": "The Files app location for folders in iCloud Drive, shown as the start of a library's location."
+  },
+  "trayIconColorMode": "工具列图标顏色",
+  "@trayIconColorMode": {
+    "description": "A settings entry that allows users to control the color of the system tray icon, choosing between automatic, light, and dark modes."
+  },
+  "trayIconColorModeSubtitle": "揀图标顏色。",
+  "@trayIconColorModeSubtitle": {},
+  "automaticTrayIconMode": "自动",
+  "@automaticTrayIconMode": {
+    "description": "An option for tray icon color mode that automatically switches between light and dark based on the system theme."
+  },
+  "mixWithOthers": "佮其他音訊鬥陣播放",
+  "@mixWithOthers": {
+    "description": "Settings title of an entry in the playback settings page"
+  },
+  "mixWithOthersSubtitle": "Rune 咧播放的時，其他音訊嘛會繼續播放。",
+  "@mixWithOthersSubtitle": {
+    "description": "Settings description of an entry in the playback settings page"
+  },
+  "visualizerScenes": "場景",
+  "@visualizerScenes": {
+    "description": "Title of the setting that lists the visualizer scenes to check, uncheck and reorder."
+  },
+  "visualizerScenesSubtitle": "看封面牆選單有啥物場景。拖曳來排順序。",
+  "@visualizerScenesSubtitle": {
+    "description": "Subtitle of the visualizer scenes setting."
+  },
+  "visualizer": "可视化效果",
+  "@visualizer": {
+    "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
+  },
+  "coverWallVisualizerSubtitle": "随音樂律動的视觉效果",
+  "@coverWallVisualizerSubtitle": {
+    "description": "Subtitle of the playback controller entry that opens the cover wall while it is set to show the visualizer."
+  },
+  "visualizerLab": "可视化實驗室",
+  "@visualizerLab": {
+    "description": "Name of the playback controller entry that turns the visualizer lab on the cover wall page on and off."
+  },
+  "visualizerLabSubtitle": "在可视化效果上顯示實驗室。",
+  "@visualizerLabSubtitle": {
+    "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
+  },
+  "interfaceScaleFollowTextSize": "跟隨文字大小",
+  "@interfaceScaleFollowTextSize": {
+    "description": "Option that sizes the interface to match the system text size."
+  },
+  "linuxCustomWindowControls": "自訂視窗控制項",
+  "@linuxCustomWindowControls": {
+    "description": "Title for the Linux custom window controls setting option."
+  },
+  "linuxCustomWindowControlsSubtitle": "啟用自訂視窗控制項，使用類似 Windows 模式的無邊框視窗。",
+  "@linuxCustomWindowControlsSubtitle": {
+    "description": "Subtitle explaining what the Linux custom window controls setting does."
+  },
+  "offlineAvailability": "離線可用性",
+  "@offlineAvailability": {
+    "description": "Context menu for the audio retained on this device."
+  },
+  "keepAvailableOffline": "保持離線可用",
+  "@keepAvailableOffline": {
+    "description": "Save a mix-query selection for background audio downloads."
+  },
+  "stopKeepingOffline": "停止保持離線可用",
+  "@stopKeepingOffline": {
+    "description": "Disable future downloads for this selection without deleting existing files."
+  },
+  "offlineSelectionSaved": "已儲存離線選",
+  "@offlineSelectionSaved": {
+    "description": "Acknowledges that a persistent download selection has been saved."
+  },
+  "offlineSelectionRemoved": "已停止自動下載",
+  "@offlineSelectionRemoved": {
+    "description": "Acknowledges disabling an offline selection."
+  },
+  "offlineSelectionFailed": "無通儲存離線選",
+  "@offlineSelectionFailed": {
+    "description": "Error title when saving a download selection fails."
+  },
+  "offlineSelectionQueued": "配對裝置可用時將下載曲目。",
+  "@offlineSelectionQueued": {
+    "description": "Explains the difference between a queued offline selection and online playback."
+  },
+  "offlineSelectionRetained": "現有本機檔案會保留。",
+  "@offlineSelectionRetained": {
+    "description": "Explains that disabling downloads does not delete audio."
+  },
+  "audioUnavailable": "音訊無通使用",
+  "allowRemoteControl": "允許遠端控制",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "予配對的裝置會當控制這个裝置的播放。",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
+  "allowPairedSync": "允許同步",
+  "@allowPairedSync": {
+    "description": "Label for allowing incoming paired device sync"
+  },
+  "allowPairedSyncDescription": "予配對的裝置會當佮這个裝置同步媒體庫。",
+  "@allowPairedSyncDescription": {
+    "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "自動佮裝置同步",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "予無開的媒體庫佮配對的裝置保持同步。開咧的媒體庫攏會同步。",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "offlineCleanupDefault": "刪除不需要的下載",
+  "@offlineCleanupDefault": {
+    "description": "Default option to clean up unneeded offline downloads."
+  },
+  "offlineCleanupDefaultDescription": "選是否刪除不再需要離線儲存的下載。",
+  "@offlineCleanupDefaultDescription": {
+    "description": "Explanation of the offline cleanup default."
+  },
+  "offlineCleanupCheckbox": "同時刪除不再需要的下載檔案",
+  "@offlineCleanupCheckbox": {
+    "description": "Option to delete downloads no enabled offline rule needs."
+  },
+  "offlineSelectionCleaned": "離線選更新矣，並已嘗試清理。",
+  "@offlineSelectionCleaned": {
+    "description": "Confirmation after attempting to clean up offline downloads."
+  },
+  "autoShareSync": "自動同步共享媒體庫",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "予囥佇共享資料夾的媒體庫，無開的時嘛保持同步。開咧的媒體庫攏會同步。",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "這馬同步",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "當咧同步",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
+  "shareLibraryModeSubtitle": "Rune 欲共你的媒體索引囥佇佗位？",
+  "@shareLibraryModeSubtitle": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexInShare": "共享資料夾",
+  "@keepIndexInShare": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexInShareSubtitle": "阮會共你的媒體索引囥佇共享資料夾內底，予其他裝置會當同步。",
+  "@keepIndexInShareSubtitle": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexOnThisDevice": "存佇此裝置",
+  "@keepIndexOnThisDevice": {
+    "description": "Add-library guide text"
+  },
+  "webDav": "WebDAV",
+  "webDavSubtitle": "連線到 WebDAV 伺服器裡的資料夾。",
+  "s3": "S3",
+  "s3Subtitle": "連線到 S3 儲存桶裡的資料夾。",
+  "folder": "資料夾",
+  "bucket": "儲存桶",
+  "region": "區域",
+  "accessKeyId": "存取金鑰 ID",
+  "secretAccessKey": "秘密存取金鑰",
+  "libraryOpenDalAuthenticationRejected": "請檢查用戶名稱和密碼。",
+  "libraryOpenDalUnreachable": "請檢查伺服器位址和網路連線。",
+  "libraryOpenDalNotFolder": "請確認所揀資料夾存在而且可以存取。",
+  "libraryOpenDalReadOnly": "請揀會當寫入的資料夾，才會當共媒體索引囥佇共享資料夾內底。",
+  "libraryShareIdentityChanged": "此所在的共享媒體庫已經變喇。同步無法度繼續沿用先前的身分。",
+  "subsonic": "Subsonic",
+  "subsonicSubtitle": "連線佮 Subsonic 音樂伺服器。",
+  "playOnThisDevice": "佇此裝置播放",
+  "controlServerPlayer": "控制伺服器播放器",
+  "howDoYouWantToUseIt": "你欲按怎使用？",
+  "fileDialogOpenTitle": "拍開",
+  "fileDialogSaveTitle": "另外存檔",
+  "fileDialogFolderTitle": "揀資料夾",
+  "fileDialogOpen": "拍開",
+  "fileDialogSelectFolder": "揀資料夾",
+  "fileDialogFileName": "檔案名",
+  "fileDialogSaveAsType": "存檔類型",
+  "fileDialogFileTypes": "檔案類型",
+  "fileDialogAllFiles": "所有檔案",
+  "fileDialogForward": "向前",
+  "fileDialogRecentLocations": "最近去過的所在",
+  "fileDialogUp": "頂一層",
+  "fileDialogAddress": "地址",
+  "fileDialogSearchIn": "佇 {folder} 揣",
+  "fileDialogNewFolder": "新增資料夾",
+  "fileDialogView": "看法",
+  "fileDialogExtraLargeIcons": "特大圖示",
+  "fileDialogLargeIcons": "大圖示",
+  "fileDialogMediumIcons": "中圖示",
+  "fileDialogSmallIcons": "細圖示",
+  "fileDialogList": "清單",
+  "fileDialogDetails": "詳細資料",
+  "fileDialogTiles": "並排",
+  "fileDialogContent": "內容",
+  "fileDialogHiddenItems": "囥起來的項目",
+  "fileDialogName": "名",
+  "fileDialogDateModified": "修改日期",
+  "fileDialogSize": "大細",
+  "fileDialogAscending": "對細排到大",
+  "fileDialogDescending": "對大排到細",
+  "fileDialogFileFolder": "檔案資料夾",
+  "fileDialogFileOfType": "{extension} 檔案",
+  "fileDialogFile": "檔案",
+  "fileDialogQuickAccess": "緊捷入去",
+  "fileDialogThisDevice": "這台裝置",
+  "fileDialogDesktop": "桌面",
+  "fileDialogDocuments": "文件",
+  "fileDialogDownloads": "下載",
+  "fileDialogMusic": "音樂",
+  "fileDialogPictures": "圖片",
+  "fileDialogVideos": "影片",
+  "fileDialogLocalDisk": "本機磁碟",
+  "fileDialogRemovableDisk": "會使拔起來的磁碟",
+  "fileDialogOpticalDrive": "光碟機",
+  "fileDialogNetworkDrive": "網路磁碟機",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{total} 內底賰 {free}",
+  "fileDialogCopyAsPath": "複製做路徑",
+  "fileDialogRename": "改名",
+  "fileDialogEmptyFolder": "這个資料夾是空的。",
+  "fileDialogNoMatches": "無合揣的項目。",
+  "fileDialogNotFound": "揣無 {location}。請檢查字有拍著無，才閣試一擺。",
+  "fileDialogFileNotFound": "揣無檔案 {name}。請檢查檔案名，才閣試一擺。",
+  "fileDialogPathNotFound": "路徑 {name} 無存在。請檢查路徑，才閣試一擺。",
+  "fileDialogFolderNotFound": "資料夾 {name} 無存在。請檢查資料夾名，才閣試一擺。",
+  "fileDialogSizeColumnToFit": "共這欄調做拄仔好",
+  "fileDialogSizeAllColumnsToFit": "共所有的欄調做拄仔好",
+  "fileDialogChangeView": "換看法",
+  "fileDialogMoreOptions": "閣較濟選項",
+  "fileDialogPermissionDenied": "你無權限入去 {location}。",
+  "fileDialogUnavailable": "{location} 這馬袂用得。請檢查磁碟機有接著無，才閣試一擺。",
+  "fileDialogNotAFolder": "{location} 是檔案，袂當做資料夾拍開。",
+  "fileDialogAlreadyExists": "這个所在已經有一个號做 {name} 的項目。",
+  "fileDialogInvalidName": "{name} 佇遮袂當做名。",
+  "fileDialogConfirmSaveAs": "確定另外存檔",
+  "fileDialogReplacePrompt": "{name} 已經有矣。欲共換掉無？",
+  "fileDialogReplace": "換掉",
+  "fileDialogItemCount": "{count, plural, other{{count} 个項目}}",
+  "fileDialogNavigationPane": "導覽窗格",
+  "fileDialogItems": "項目",
+  "addingToPlaylist": "加入播放清單中",
+  "addingToPlaylistPreparing": "準備中",
+  "addingToPlaylistProgress": "{added} / {total}",
+  "releases": "發行作品",
+  "artistSectionCompilations": "合輯",
+  "artistSectionLive": "現場",
+  "artistSectionAppearsOn": "參與作品",
+  "artistSectionSinglesAndEps": "單曲佮 EP",
+  "artistSectionLatestRelease": "最新發行",
+  "artistSectionEssentialAlbums": "必聽專輯",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "透過這台 Mac 播放你的 Apple Music 媒體庫。",
+  "appleMusicSubtitleIOS": "佇這台 iPhone 抑是 iPad 播放你的 Apple Music 媒體庫。",
+  "appleMusicSubtitleAndroid": "佇這台裝置播放你的 Apple Music 媒體庫。",
+  "appleMusicAccessDenied": "無得著 Apple Music 的存取權限。請佇系統設定內底允准 Rune，了後閣試一擺。",
+  "appleMusicAccessDeniedIOS": "無得著 Apple Music 的存取權限。請佇「設定」>「隱私權佮安全性」>「媒體佮 Apple Music」內底允准 Rune，了後閣試一擺。",
+  "appleMusicAccessDeniedAndroid": "無得著 Apple Music 的存取權限。請佇 Apple Music App 內底登入，並且允准 Rune，了後閣試一擺。",
+  "appleMusicNoToken": "Apple Music 無予 Rune 需要的存取權限，請閣試一擺。",
+  "appleMusicSignInFailed": "Apple Music 無接受登入，請閣試一擺。",
+  "appleMusicUnreachable": "Rune 無通連線到 Apple Music。請檢查網路連線，了後閣試一擺。",
+  "appleMusicUnexpectedResponse": "Apple Music 傳轉來想袂到的回應，請小等閣試一擺。",
+  "appleMusicNeedsNewerMacOS": "Apple Music 需要 macOS 14 抑是較新的版本。",
+  "appleMusicNeedsNewerIOS": "Apple Music 需要 iOS 16.1 抑是較新的版本。",
+  "appleMusicNeedsAppAndroid": "需要先安裝 Apple Music App。請對 Google Play 安裝並且登入，了後閣試一擺。",
+  "appleMusicAccountUnavailable": "這台 Mac 的 Apple 帳號無法度使用 Apple Music。請佇「音樂」App 檢查帳號，了後閣試一擺。",
+  "appleMusicAccountUnavailableIOS": "這台裝置的 Apple 帳號無法度使用 Apple Music。請佇「音樂」App 檢查帳號，了後閣試一擺。",
+  "appleMusicAccountUnavailableAndroid": "Apple Music App 內底的 Apple 帳號無法度使用 Apple Music。請佇 Apple Music App 檢查帳號，了後閣試一擺。",
+  "appleMusicPrivacyNotice": "請先拍開一擺「音樂」App 並同意伊的隱私權聲明，了後閣試一擺。",
+  "recentlyPlayed": "最近播放",
+  "forYou": "為您推薦",
+  "mixesLibraryHomeSubtitle": "揣為您準備的 Mix 清單佮您家己存的",
+  "mediaServerPortInUse": "連接埠 {port} 已經予其他應用程式抑是 Rune 視窗占去矣。關掉彼个程式了後，閣重新拍開媒體伺服器。",
+  "mediaServerStartFailed": "媒體伺服器無法度啟動。請檢查網路設定，了後閣試一擺。",
+  "broadcastPortInUse": "連接埠 {port} 已經予其他應用程式占去矣，無法度佇區域網路廣播這台設備。其他設備猶是會當用位址連線。關掉彼个應用程式了後，閣重新拍開廣播。",
+  "broadcastStartFailed": "無法度佇區域網路廣播這台設備。請檢查網路連線，了後閣試一擺。"
 }

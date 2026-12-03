@@ -24,7 +24,7 @@
   "@factoryReset": {
     "description": "The title of the button in the settings page that triggers the 'Reset Library History' action."
   },
-  "factoryResetSubtitle": "Forigi ĉiujn elementojn el la biblioteko.",
+  "factoryResetSubtitle": "Forigi ĉiujn elementojn el la biblioteko, kaj la ludlistojn, miksaĵojn kaj ŝatatojn, kiujn Rune konservas en ĉi tiu aparato por kontinufluaj bibliotekoj.",
   "@factoryResetSubtitle": {
     "description": "The descriptive text for the 'Factory Reset' button in the settings interface."
   },
@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "Komputila Aparato",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "Elektu GPU aŭ CPU por pli rapida aŭ pli efika prilaborado.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Rendimentonivelo",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Elektu kiom da taskoj kuri samtempe.",
@@ -136,6 +128,10 @@
   "@removeLibrary": {
     "description": "Button prompt text for removing a media library. Pressing this button will delete the library entry from the history."
   },
+  "localFolder": "Loka Dosierujo",
+  "localFolderSubtitle": "Elektu dosierujon en ĉi tiu aparato.",
+  "runeDevice": "Rune-Aparato",
+  "runeDeviceSubtitle": "Konektiĝu al alia Rune-aparato.",
   "addLibrary": "Aldoni Bibliotekon",
   "@addLibrary": {
     "description": "Button prompt text in the settings interface for creating a new media library. Pressing this button guides the user to select a directory and create a library."
@@ -609,7 +605,7 @@
   "@resetLibraryQuestion": {
     "description": "Modala titolo demandante uzantojn ĉu ili volas restarigi la bibliotekon."
   },
-  "resetLibrarySubtitle": "Restarigo de la biblioteko malplenigos vian dosier-historion. Via ekzistanta amaskomunikila biblioteko restos senŝanĝa. Ĉu vi volas daŭrigi?",
+  "resetLibrarySubtitle": "Restarigo de la biblioteko malplenigos vian dosier-historion kaj porĉiame forigos la ludlistojn, miksaĵojn kaj ŝatatojn, kiujn Rune konservas en ĉi tiu aparato por kontinufluaj bibliotekoj. Via ekzistanta amaskomunikila biblioteko restos senŝanĝa. Ĉu vi volas daŭrigi?",
   "@resetLibrarySubtitle": {},
   "unavailable": "Ne disponebla",
   "@unavailable": {
@@ -823,6 +819,7 @@
   "@exportCoverWall": {
     "description": "An entry in the context menu that allows users to export a cover art wall"
   },
+  "noCoverArtToExport": "Neniu kovrilbildo estas disponebla por eksporti.",
   "ratio": "Proporcio",
   "@ratio": {
     "description": "Input field title of the cover art wall modal"
@@ -947,6 +944,18 @@
   "@registerInvalidSubtitle": {
     "description": "The content of the invalid register key modal"
   },
+  "importM3u8AmbiguousSubtitle": "Viaj kantoj estas importitaj, sed kelkaj eroj kongruis kun pluraj dosieroj. Rune importis unu kongruon por ĉiu.",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "Pluraj dosieroj kongruis",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "Ne trovita",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "Parte Sukcesa",
   "@importM3u8Success": {
     "description": "The title of the partially import success modal"
@@ -1000,6 +1009,28 @@
   "loginFailedSubtitle": "Eraro okazis dum ensaluto",
   "@loginFailedSubtitle": {
     "description": "The subtitle of the login failed button of the login modal."
+  },
+  "scrobbleCredentialsRejected": "La servo rifuzis tiujn akreditaĵojn. Kontrolu vian uzantnomon kaj pasvorton aŭ ĵetonon.",
+  "@scrobbleCredentialsRejected": {
+    "description": "Shown when a scrobbling service rejects the account credentials."
+  },
+  "scrobbleServiceUnreachable": "La servo ne atingeblis. Kontrolu vian konekton kaj reprovu.",
+  "@scrobbleServiceUnreachable": {
+    "description": "Shown when a scrobbling service is unreachable or times out."
+  },
+  "scrobbleLastFmApiCredentialsMissing": "Via Last.fm {field} mankas.",
+  "@scrobbleLastFmApiCredentialsMissing": {
+    "description": "Shown when the Last.fm API key or secret is missing.",
+    "placeholders": {
+      "field": {
+        "type": "String",
+        "example": "API-Ŝlosilo"
+      }
+    }
+  },
+  "scrobbleLastFmApiCredentialsInvalid": "Last.fm rifuzis la API-ŝlosilon aŭ sekreton. Kontrolu viajn API-akreditaĵojn kaj reprovu.",
+  "@scrobbleLastFmApiCredentialsInvalid": {
+    "description": "Shown when Last.fm reports invalid API credentials."
   },
   "lastFmSubtitle": "Provizu detalajn aŭskultajn statistikojn per ĉi tiu muzikspura servo.",
   "@lastFmSubtitle": {
@@ -1065,10 +1096,6 @@
   "@port": {
     "description": "La porda parto de URL."
   },
-  "secured": "Sekurigita",
-  "@secured": {
-    "description": "Ĉu la konekto estas sekurigita."
-  },
   "addConnection": "Aldoni Konekton",
   "@addConnection": {
     "description": "La ago-butono de la dialogo."
@@ -1108,10 +1135,6 @@
   "addNeighborManuallySubtitle": "Enigi aparat-lokan ret-informon mane por konektiĝi.",
   "@addNeighborManuallySubtitle": {
     "description": "Klarigas 'loka reto' ≠ publika interreto (ekz. IP/pordo ene de LAN). 'konektiĝi' implicas establi rektan ligon, ne nur videblecon."
-  },
-  "stop": "Halti",
-  "@stop": {
-    "description": "Ago-butono por ĉesigi aktivan agon."
   },
   "deviceFingerprint": "Aparat-fingropremo",
   "@deviceFingerprint": {
@@ -1173,13 +1196,13 @@
   "@server": {
     "description": "La titolo de la agorda paĝo por regi amaskomunikilaj ludilo-kunhavigaj kondutoj. Inkluzivas administri rajtitajn uzantojn kaj dissendi aparatan ĉeeston."
   },
-  "serverControl": "Servilo-regado",
-  "@serverControl": {
-    "description": "Sekcia titolo por regi la lokan retan servilon. 'Servilo' ĉi tie rilatas al la fona servo kiu administras aparat-malkovron."
+  "mediaServer": "Plurmedia Servilo",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "Startigi la servilon por permesi aliajn aparatojn malkovri ĉi tiun aparaton en la loka reto.",
-  "@serverControlSubtitle": {
-    "description": "Klarigas ke la servilo nur funkcias en la loka reto. Emfazas ke startigo ebligas videblecon al aliaj."
+  "mediaServerSubtitle": "Permesi al aliaj aparatoj konektiĝi al ĉi tiu aparato por sinkronigi bibliotekojn kaj regi la ludadon. Malŝaltu por rifuzi ĉiun konekton.",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "Reta Interfaco",
   "@selectInterface": {
@@ -1213,10 +1236,6 @@
   "@blockDevice": {
     "description": "Ago por daŭre rifuzi aliron. Uzu fortajn verbojn kiel 'Malpermesi' se kulture pli taŭgaj, sed evitu negativajn konotaciojn."
   },
-  "allowAccess": "Permesi Aliron",
-  "@allowAccess": {
-    "description": "Ago por doni konektan permeson. Harmoniu kun terminoj kiel 'Aprobi' aŭ 'Rajtigi' se pli taŭgaj por cela lingvo."
-  },
   "connectionVerificationMessage": "Por permesi al la aparato {alias} ({model}) konektiĝi, kunhavigu la komunikadan ŝlosilo-fingropremon sube por helpi kontroli vian identecon.",
   "@connectionVerificationMessage": {
     "description": "Instrua teksto en modalo por establi fidon. Emfazas kunhavigi sekurecajn akreditaĵojn (fingropremon) por aŭtentigi konektojn. Uzu terminojn kiel 'validigi' aŭ 'aŭtentigi' se preferitaj en cela lingvo.",
@@ -1230,10 +1249,6 @@
         "description": "Fabrikant-aparata modelo-identigilo"
       }
     }
-  },
-  "allowAccessSubtitle": "Doni aliron por regi reproduktadon kaj elŝuti kantojn el ĉi tiu aparato.",
-  "@allowAccessSubtitle": {
-    "description": "Klarigas permesojn donitajn dum permesi aliron. Uzu 'Rajtigi' aŭ 'Doni permesojn' kiel alternativojn. Klarigu ke 'elŝuti' rilatas al amaskomuna enhavo-akiro."
   },
   "blockDeviceSubtitle": "Malhelpi estontan konekton. Vi povas malbloki ĉi tiun aparaton iam ajn.",
   "@blockDeviceSubtitle": {
@@ -1340,5 +1355,477 @@
   "deduplicating": "Maldubligante",
   "@deduplicating": {
     "description": "Etikedo indikanta ke la maldubliga proceso estas nuntempe aktiva. Montrita al uzantoj dum duobligitaj kantoj estas forigataj el ilia muzikbiblioteko aŭ ludlisto. Alternativaj frazigoj povus inkluzivi 'Forigi duoblaĵojn progresanta' aŭ 'Maldubligado progresanta' depende de tio kio estas plej natura en la cela lingvo."
-  }
+  },
+  "interfaceScale": "Interfaca skalo",
+  "interfaceScaleSubtitle": "Agordi la grandecon de teksto kaj enhavo en Rune.",
+  "interfaceScaleSaveError": "Ne eblis konservi la interfacan skalon.",
+  "remoteOpenUntrusted": "Ĉi tiu aparato ankoraŭ ne fidas tiun servilon. Unue parigu ilin.",
+  "remoteOpenNotAuthorized": "La alia aparato ne permesis ĉi tiun aparaton aŭ blokis ĝin.",
+  "remoteOpenUnreachable": "La aparato ne estas atingebla. Kontrolu, ke ĝi estas ŝaltita kaj en la sama reto.",
+  "remoteOpenProtocol": "Ne eblis komuniki kun la aparato. Ambaŭ aparatoj bezonas la saman version de Rune.",
+  "remoteLossRevoked": "La aliro de ĉi tiu aparato estis forigita.",
+  "remoteLossDetached": "La ludigilo malkonektis ĉi tiun regilon.",
+  "@remoteLossDetached": {
+    "description": "Shown when the renderer owner detaches this controller."
+  },
+  "remoteLossServerStopped": "La alia aparato ĉesis kundividi.",
+  "remoteLossNetworkLost": "La konekto perdiĝis.",
+  "syncToThisDevice": "Sinkronigi al Ĉi Tiu Aparato",
+  "libraryNotShared": "Ne kunhavigita",
+  "controlPermissionRequired": "Neniu ludregado",
+  "deviceLibraries": "Bibliotekoj",
+  "addSharedLibrary": "Aldoni",
+  "sharedLibraryAdded": "Aldonita",
+  "openSharedLibrary": "Malfermi",
+  "noSharedLibraries": "Ĉi tiu aparato ne havas bibliotekojn por dividi",
+  "libraryFromDevice": "De {device}",
+  "backgroundLibrarySync": "Sinkronigi en la fono",
+  "@libraryFromDevice": {
+    "placeholders": {
+      "device": {
+        "type": "String"
+      }
+    }
+  },
+  "requestItemMissing": "Ĉi tiu ero ne plu ekzistas",
+  "requestInvalid": "La peto ne estis valida",
+  "requestCertificateMismatch": "La atestilo de ĉi tiu aparato ne kongruas.",
+  "requestUnavailable": "Ĉi tio nun ne disponeblas",
+  "requestStorageBusy": "La memoro estas okupita. Bonvolu reprovi.",
+  "mixNoLongerExists": "Ĉi tiu miksaĵo ne plu ekzistas",
+  "devices": "Aparatoj",
+  "playOn": "Ludi per",
+  "playOnSubtitle": "Elektu kie aŭdio ludos.",
+  "playOnFixedToRemote": "Fiksita al ĉi tiu fora aparato",
+  "playOnPlayingOn": "Ludante ĉe {alias}",
+  "@playOnPlayingOn": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "playOnOffline": "Senrete",
+  "playOnNotApproved": "Ĉi tiu aparato ankoraŭ ne aprobis vin",
+  "playOnNoControl": "Ne eblas regi ĉi tiun aparaton",
+  "playOnCantPlay": "Ne eblas ludi {library}",
+  "@playOnCantPlay": {
+    "placeholders": {
+      "library": {
+        "type": "String"
+      }
+    }
+  },
+  "playOnRetry": "Reprovi",
+  "castTrackMode": "Kiam oni ĵetas trakon",
+  "castTrackReplace": "Anstataŭigi la atendovicon kaj ludi nun",
+  "castTrackPlayNext": "Ludi ĝin poste",
+  "castControlRenderer": "Post ĵetado",
+  "castKeepControlling": "Daŭre regi ĉi tiun aparaton",
+  "castControlCastDevice": "Regi la aparaton, al kiu ĝi estis ĵetita",
+  "castTrackModeSubtitle": "Elektu kiel ŝanĝiĝas la atendovico de la ludilo.",
+  "castControlRendererSubtitle": "Elektu kiun aparaton vi plu regas.",
+  "castNotPossible": "{alias} ne povas ludi {library}",
+  "@castNotPossible": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      },
+      "library": {
+        "type": "String"
+      }
+    }
+  },
+  "castTracksLeftOut": "{count, plural, one{{count} trako ankoraŭ ne estas ĉe {alias} kaj ne estis aldonita.} other{{count} trakoj ankoraŭ ne estas ĉe {alias} kaj ne estis aldonitaj.}}",
+  "@castTracksLeftOut": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "thisDevice": "Ĉi tiu aparato",
+  "devicesThatCanConnect": "Aparatoj kiuj povas konektiĝi al ĉi tiu",
+  "otherDevices": "Aliaj aparatoj",
+  "myDevice": "Mia aparato",
+  "controllingNow": "Regas ĉi tiun aparaton nun",
+  "waitingForApproval": "Atendante aprobon",
+  "guest": "Gasto",
+  "myDeviceAccessDescription": "Povas ludi, foliumi kaj sinkronigi viajn bibliotekojn",
+  "guestAccessDescription": "Povas regi la ludadon kaj foliumi dum tio",
+  "customDeviceAccess": "Propra",
+  "customizeDevice": "Agordi",
+  "disconnect": "Malkonekti",
+  "controlPlayback": "Regi la ludadon",
+  "controlPlaybackDescription": "Povas ludi, paŭzi, vicigi kaj ĵeti al ĉi tiu aparato.",
+  "deviceAccessLibraries": "Bibliotekoj",
+  "deviceAccessNotShared": "Ne kunhavigita",
+  "deviceAccessReadWrite": "Legebla kaj skribebla",
+  "requestConflict": "La vico ŝanĝiĝis; reprovu",
+  "requestPermissionDenied": "Ĉi tiu aparato ne rajtas fari tion",
+  "readOnly": "Nurlegebla",
+  "queueUnavailableAccessRevoked": "La atingo estis revokita",
+  "queueUnavailableLibraryUnavailable": "La biblioteko ne disponeblas",
+  "queueUnavailableSourceUnreachable": "La fonto ne atingeblas",
+  "queueUnavailableUnreadable": "La aŭdaĵo ne legeblas",
+  "rendererLinkLost": "Konekto al {alias} perdiĝis",
+  "@rendererLinkLost": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "requestPublicKeyMismatch": "La aparatŝlosilo ne kongruas kun la fingrospuro",
+  "requestRegistrationConflict": "Aparato kun ĉi tiu fingrospuro jam estas registrita",
+  "remoteLibraryReconnecting": "Rekonektante al {alias}…",
+  "@remoteLibraryReconnecting": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "capabilityNotImplemented": "Ĉi tiu aparato ne subtenas ĉi tiun regilon",
+  "capabilityOwnerOnly": "Nur la posedanta aparato povas fari tion",
+  "requestOtherDeviceName": "la alia aparato",
+  "requestPeerNeedsUpdatePeer": "{alias} bezonas ĝisdatigon de Rune por konektiĝi.",
+  "requestPeerNeedsUpdateThisDevice": "{alias} uzas pli novan version de Rune. Ĝisdatigu Rune ĉe ĉi tiu aparato por konektiĝi.",
+  "remoteLossProtocolIncompatible": "La versioj de Rune ne plu kongruas. Ĝisdatigu Rune ĉe ambaŭ aparatoj por rekonektiĝi.",
+  "capabilityPeerTooOld": "Ĝisdatigu Rune ĉe la alia aparato por uzi ĉi tion.",
+  "requestPeerNeedsUpdateFallback": "Ĝisdatigu Rune ĉe ambaŭ aparatoj por konektiĝi.",
+  "@requestPeerNeedsUpdatePeer": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "@requestPeerNeedsUpdateThisDevice": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "capabilityAccountRoleMissing": "Via konto en ĉi tiu servilo ne rajtas fari tion.",
+  "@capabilityAccountRoleMissing": {
+    "description": "Shown when a Subsonic account lacks permission to use a control."
+  },
+  "invalidLibrarySettingsSubtitle": "La agordoj de ĉi tiu biblioteko ne legeblas.",
+  "@invalidLibrarySettingsSubtitle": {
+    "description": "Shown below a library record whose settings cannot be read."
+  },
+  "libraryRecordNotFound": "Tiu biblioteka registro ne plu ekzistas.",
+  "libraryRecordIsOpen": "Fermu la bibliotekon antaŭ ol forigi ĝian registron.",
+  "libraryMediaFolderMissing": "La biblioteka dosierujo mankas.",
+  "libraryUntrusted": "Ĉi tiu aparato ne estas fidata.",
+  "libraryInvalidSource": "Ĉi tiu dosierujo ne povas esti biblioteko.",
+  "libraryStorageFailure": "La biblioteko ne povis esti konservita.",
+  "libraryNewerVersion": "Ĉi tiun bibliotekon kreis pli nova versio de Rune. Ĝisdatigu Rune ĉe ĉi tiu aparato por malfermi ĝin.",
+  "libraryShareStoreUnavailable": "La komuna konservejo ne atingeblas. La sinkronigo aŭtomate reprovos.",
+  "libraryShareStoreUnavailableOnRequest": "La komuna konservejo ne atingeblas.",
+  "libraryRemoteNotAuthorized": "La aparato ne rajtigis ĉi tiun konekton.",
+  "libraryRemoteUnreachable": "La aparato ne atingeblas.",
+  "libraryRemoteProtocolFailure": "La aparato sendis nekongruan respondon.",
+  "libraryProtocolIncompatible": "Ĉi tiu aparato uzas nekongruan protokolversion.",
+  "libraryNotSupportedYet": "Ĉi tiu biblioteka tipo ankoraŭ ne estas subtenata.",
+  "onMyIPhone": "Sur mia iPhone",
+  "@onMyIPhone": {
+    "description": "The Files app location for folders on an iPhone, shown as the start of a library's location."
+  },
+  "onMyIPad": "Sur mia iPad",
+  "@onMyIPad": {
+    "description": "The Files app location for folders on an iPad, shown as the start of a library's location."
+  },
+  "iCloudDrive": "iCloud Drive",
+  "@iCloudDrive": {
+    "description": "The Files app location for folders in iCloud Drive, shown as the start of a library's location."
+  },
+  "trayIconColorMode": "Koloro de pleta piktogramo",
+  "@trayIconColorMode": {
+    "description": "A settings entry that allows users to control the color of the system tray icon, choosing between automatic, light, and dark modes."
+  },
+  "trayIconColorModeSubtitle": "Elektu la piktograman koloron.",
+  "@trayIconColorModeSubtitle": {},
+  "automaticTrayIconMode": "Aŭtomata",
+  "@automaticTrayIconMode": {
+    "description": "An option for tray icon color mode that automatically switches between light and dark based on the system theme."
+  },
+  "mixWithOthers": "Ludi kune kun alia aŭdio",
+  "@mixWithOthers": {
+    "description": "Settings title of an entry in the playback settings page"
+  },
+  "mixWithOthersSubtitle": "Alia aŭdio plu ludas dum Rune ludas.",
+  "@mixWithOthersSubtitle": {
+    "description": "Settings description of an entry in the playback settings page"
+  },
+  "visualizerScenes": "Scenoj",
+  "@visualizerScenes": {
+    "description": "Title of the setting that lists the visualizer scenes to check, uncheck and reorder."
+  },
+  "visualizerScenesSubtitle": "Elektu scenojn por la kovromuro. Trenu por ordigi.",
+  "@visualizerScenesSubtitle": {
+    "description": "Subtitle of the visualizer scenes setting."
+  },
+  "visualizer": "Vidigilo",
+  "@visualizer": {
+    "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
+  },
+  "coverWallVisualizerSubtitle": "Vidaĵoj laŭ la muziko",
+  "@coverWallVisualizerSubtitle": {
+    "description": "Subtitle of the playback controller entry that opens the cover wall while it is set to show the visualizer."
+  },
+  "visualizerLab": "Vidigila laboratorio",
+  "@visualizerLab": {
+    "description": "Name of the playback controller entry that turns the visualizer lab on the cover wall page on and off."
+  },
+  "visualizerLabSubtitle": "Montri la laboratorion super la vidigilo.",
+  "@visualizerLabSubtitle": {
+    "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
+  },
+  "interfaceScaleFollowTextSize": "Sekvi tekstgrandecon",
+  "@interfaceScaleFollowTextSize": {
+    "description": "Option that sizes the interface to match the system text size."
+  },
+  "linuxCustomWindowControls": "Custom Window Controls",
+  "@linuxCustomWindowControls": {
+    "description": "Title for the Linux custom window controls setting option."
+  },
+  "linuxCustomWindowControlsSubtitle": "Ebligi proprajn fenestrajn regilojn por senkadra fenestro simila al la Vindoza reĝimo.",
+  "@linuxCustomWindowControlsSubtitle": {
+    "description": "Subtitle explaining what the Linux custom window controls setting does."
+  },
+  "offlineAvailability": "Senreta havebleco",
+  "@offlineAvailability": {
+    "description": "Context menu for the audio retained on this device."
+  },
+  "keepAvailableOffline": "Konservi senrete",
+  "@keepAvailableOffline": {
+    "description": "Save a mix-query selection for background audio downloads."
+  },
+  "stopKeepingOffline": "Ĉesi konservi senrete",
+  "@stopKeepingOffline": {
+    "description": "Disable future downloads for this selection without deleting existing files."
+  },
+  "offlineSelectionSaved": "Senreta elekto konservita",
+  "@offlineSelectionSaved": {
+    "description": "Acknowledges that a persistent download selection has been saved."
+  },
+  "offlineSelectionRemoved": "Aŭtomataj elŝutoj ĉesigitaj",
+  "@offlineSelectionRemoved": {
+    "description": "Acknowledges disabling an offline selection."
+  },
+  "offlineSelectionFailed": "Ne eblis konservi la senretan elekton.",
+  "@offlineSelectionFailed": {
+    "description": "Error title when saving a download selection fails."
+  },
+  "offlineSelectionQueued": "Trakoj elŝutiĝos kiam parigita aparato disponeblos.",
+  "@offlineSelectionQueued": {
+    "description": "Explains the difference between a queued offline selection and online playback."
+  },
+  "offlineSelectionRetained": "Ekzistantaj dosieroj estas konservataj.",
+  "@offlineSelectionRetained": {
+    "description": "Explains that disabling downloads does not delete audio."
+  },
+  "audioUnavailable": "Aŭdio ne disponeblas",
+  "allowRemoteControl": "Permesi foran regadon",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "Parigitaj aparatoj povas regi la ludadon en ĉi tiu aparato.",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
+  "allowPairedSync": "Permesi sinkronigon kun parigitaj aparatoj",
+  "@allowPairedSync": {
+    "description": "Label for allowing incoming paired device sync"
+  },
+  "allowPairedSyncDescription": "Parigitaj aparatoj povas sinkronigi bibliotekojn kun ĉi tiu aparato.",
+  "@allowPairedSyncDescription": {
+    "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "Aŭtomate sinkronigi kun aparatoj",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "Teni nemalfermitajn bibliotekojn sinkronigitaj kun parigitaj aparatoj. La malfermita biblioteko ĉiam sinkroniĝas.",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "offlineCleanupDefault": "Forigi nebezonatajn elŝutojn",
+  "@offlineCleanupDefault": {
+    "description": "Default option to clean up unneeded offline downloads."
+  },
+  "offlineCleanupDefaultDescription": "Elektu ĉu forigi elŝutojn kiam ili ne plu estas konservataj senrete.",
+  "@offlineCleanupDefaultDescription": {
+    "description": "Explanation of the offline cleanup default."
+  },
+  "offlineCleanupCheckbox": "Forigi nebezonatajn elŝutojn",
+  "@offlineCleanupCheckbox": {
+    "description": "Option to delete downloads no enabled offline rule needs."
+  },
+  "offlineSelectionCleaned": "Senreta elekto ĝisdatigita.",
+  "@offlineSelectionCleaned": {
+    "description": "Confirmation after attempting to clean up offline downloads."
+  },
+  "autoShareSync": "Aŭtomate sinkronigi komunajn bibliotekojn",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "Teni bibliotekojn konservatajn en komuna dosierujo sinkronigitaj dum ili ne estas malfermitaj. La malfermita biblioteko ĉiam sinkroniĝas.",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "Sinkronigi nun",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "Sinkronigado",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
+  "shareLibraryModeSubtitle": "Kie Rune konservu vian mediindekson?",
+  "@shareLibraryModeSubtitle": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexInShare": "En la komuna dosierujo",
+  "@keepIndexInShare": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexInShareSubtitle": "Ni konservos vian mediindekson en la komuna dosierujo, por ke viaj aliaj aparatoj povu sinkronigi ĝin.",
+  "@keepIndexInShareSubtitle": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexOnThisDevice": "En ĉi tiu aparato",
+  "@keepIndexOnThisDevice": {
+    "description": "Add-library guide text"
+  },
+  "webDav": "WebDAV",
+  "webDavSubtitle": "Konektu al dosierujo ĉe WebDAV-servilo.",
+  "s3": "S3",
+  "s3Subtitle": "Konektu al dosierujo en S3-bukedo.",
+  "folder": "Dosierujo",
+  "bucket": "Bukedo",
+  "region": "Regiono",
+  "accessKeyId": "Identigilo de alirŝlosilo",
+  "secretAccessKey": "Sekreta alirŝlosilo",
+  "libraryOpenDalAuthenticationRejected": "Kontrolu la uzantnomon kaj pasvorton.",
+  "libraryOpenDalUnreachable": "Kontrolu la servilan adreson kaj retkonekton.",
+  "libraryOpenDalNotFolder": "Kontrolu, ĉu la elektita dosierujo ekzistas kaj estas atingebla.",
+  "libraryOpenDalReadOnly": "Elektu skribeblan dosierujon por konservi la mediindekson en la komuna dosierujo.",
+  "libraryShareIdentityChanged": "Ĉi tiu komuna biblioteko ĉe ĉi tiu loko ŝanĝiĝis. Sinkronigo ne povas daŭri kun la antaŭa identeco.",
+  "subsonic": "Subsonic",
+  "subsonicSubtitle": "Konektu al Subsona muzikservilo.",
+  "playOnThisDevice": "Ludi en Ĉi tiu Aparato",
+  "controlServerPlayer": "Regi la Servilan Ludilon",
+  "howDoYouWantToUseIt": "Kiel vi volas uzi ĝin?",
+  "fileDialogOpenTitle": "Malfermi",
+  "fileDialogSaveTitle": "Konservi Kiel",
+  "fileDialogFolderTitle": "Elekti Dosierujon",
+  "fileDialogOpen": "Malfermi",
+  "fileDialogSelectFolder": "Elekti Dosierujon",
+  "fileDialogFileName": "Dosiernomo",
+  "fileDialogSaveAsType": "Konservi Kiel Tipo",
+  "fileDialogFileTypes": "Dosiertipoj",
+  "fileDialogAllFiles": "Ĉiuj Dosieroj",
+  "fileDialogForward": "Antaŭen",
+  "fileDialogRecentLocations": "Lastaj Lokoj",
+  "fileDialogUp": "Supren",
+  "fileDialogAddress": "Adreso",
+  "fileDialogSearchIn": "Serĉi en {folder}",
+  "fileDialogNewFolder": "Nova Dosierujo",
+  "fileDialogView": "Vido",
+  "fileDialogExtraLargeIcons": "Grandegaj Piktogramoj",
+  "fileDialogLargeIcons": "Grandaj Piktogramoj",
+  "fileDialogMediumIcons": "Mezaj Piktogramoj",
+  "fileDialogSmallIcons": "Malgrandaj Piktogramoj",
+  "fileDialogList": "Listo",
+  "fileDialogDetails": "Detaloj",
+  "fileDialogTiles": "Kaheloj",
+  "fileDialogContent": "Enhavo",
+  "fileDialogHiddenItems": "Kaŝitaj Eroj",
+  "fileDialogName": "Nomo",
+  "fileDialogDateModified": "Dato de Ŝanĝo",
+  "fileDialogSize": "Grando",
+  "fileDialogAscending": "Kreskanta",
+  "fileDialogDescending": "Malkreskanta",
+  "fileDialogFileFolder": "Dosierujo",
+  "fileDialogFileOfType": "Dosiero {extension}",
+  "fileDialogFile": "Dosiero",
+  "fileDialogQuickAccess": "Rapida Aliro",
+  "fileDialogThisDevice": "Ĉi Tiu Aparato",
+  "fileDialogDesktop": "Labortablo",
+  "fileDialogDocuments": "Dokumentoj",
+  "fileDialogDownloads": "Elŝutoj",
+  "fileDialogMusic": "Muziko",
+  "fileDialogPictures": "Bildoj",
+  "fileDialogVideos": "Filmoj",
+  "fileDialogLocalDisk": "Loka Disko",
+  "fileDialogRemovableDisk": "Demetebla Disko",
+  "fileDialogOpticalDrive": "Optika Legilo",
+  "fileDialogNetworkDrive": "Reta Disko",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{free} liberaj el {total}",
+  "fileDialogCopyAsPath": "Kopii kiel Vojon",
+  "fileDialogRename": "Alinomi",
+  "fileDialogEmptyFolder": "Ĉi tiu dosierujo estas malplena.",
+  "fileDialogNoMatches": "Neniu ero kongruas kun via serĉo.",
+  "fileDialogNotFound": "Ne eblas trovi {location}. Kontrolu la literumon kaj reprovu.",
+  "fileDialogFileNotFound": "Ne eblas trovi la dosieron {name}. Kontrolu la dosiernomon kaj reprovu.",
+  "fileDialogPathNotFound": "La vojo {name} ne ekzistas. Kontrolu la vojon kaj reprovu.",
+  "fileDialogFolderNotFound": "La dosierujo {name} ne ekzistas. Kontrolu la nomon de la dosierujo kaj reprovu.",
+  "fileDialogSizeColumnToFit": "Adapti Kolumnon al Enhavo",
+  "fileDialogSizeAllColumnsToFit": "Adapti Ĉiujn Kolumnojn al Enhavo",
+  "fileDialogChangeView": "Ŝanĝi la Vidon",
+  "fileDialogMoreOptions": "Pliaj Elektoj",
+  "fileDialogPermissionDenied": "Vi ne havas permeson aliri {location}.",
+  "fileDialogUnavailable": "{location} ne disponeblas. Kontrolu, ke la disko estas konektita, kaj reprovu.",
+  "fileDialogNotAFolder": "{location} estas dosiero kaj ne malfermeblas kiel dosierujo.",
+  "fileDialogAlreadyExists": "Ero nomata {name} jam ekzistas ĉi tie.",
+  "fileDialogInvalidName": "{name} ne povas esti uzata kiel nomo ĉi tie.",
+  "fileDialogConfirmSaveAs": "Konfirmi Konservon",
+  "fileDialogReplacePrompt": "{name} jam ekzistas. Ĉu anstataŭigi ĝin?",
+  "fileDialogReplace": "Anstataŭigi",
+  "fileDialogItemCount": "{count, plural, =1{1 ero} other{{count} eroj}}",
+  "fileDialogNavigationPane": "Naviga Panelo",
+  "fileDialogItems": "Eroj",
+  "addingToPlaylist": "Aldonado al Ludlisto",
+  "addingToPlaylistPreparing": "Preparado",
+  "addingToPlaylistProgress": "{added} el {total}",
+  "releases": "Eldonoj",
+  "artistSectionCompilations": "Kompilaĵoj",
+  "artistSectionLive": "Viva",
+  "artistSectionAppearsOn": "Aperas En",
+  "artistSectionSinglesAndEps": "Unuopaĵoj & EP-oj",
+  "artistSectionLatestRelease": "Plej Nova Eldono",
+  "artistSectionEssentialAlbums": "Esencaj Albumoj",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "Ludu vian bibliotekon de Apple Music per ĉi tiu Mac.",
+  "appleMusicSubtitleIOS": "Ludu vian bibliotekon de Apple Music per ĉi tiu iPhone aŭ iPad.",
+  "appleMusicSubtitleAndroid": "Ludu vian bibliotekon de Apple Music sur ĉi tiu aparato.",
+  "appleMusicAccessDenied": "La aliro al Apple Music ne estis permesita. Permesu ĝin por Rune en la Sistemaj Agordoj, poste reprovu.",
+  "appleMusicAccessDeniedIOS": "La aliro al Apple Music ne estis permesita. Permesu ĝin por Rune en Agordoj > Privateco kaj Sekureco > Aŭdvidaĵoj kaj Apple Music, poste reprovu.",
+  "appleMusicAccessDeniedAndroid": "La aliro al Apple Music ne estis permesita. Ensalutu en la aplikaĵo Apple Music kaj permesu al Rune, poste reprovu.",
+  "appleMusicNoToken": "Apple Music ne donis al Rune la bezonatan aliron. Reprovu.",
+  "appleMusicSignInFailed": "Apple Music ne akceptis la ensaluton. Reprovu.",
+  "appleMusicUnreachable": "Rune ne povis atingi Apple Music. Kontrolu la retkonekton, poste reprovu.",
+  "appleMusicUnexpectedResponse": "Apple Music sendis neatenditan respondon. Reprovu poste.",
+  "appleMusicNeedsNewerMacOS": "Apple Music bezonas macOS 14 aŭ pli novan.",
+  "appleMusicNeedsNewerIOS": "Apple Music bezonas iOS 16.1 aŭ pli novan.",
+  "appleMusicNeedsAppAndroid": "Apple Music bezonas la aplikaĵon Apple Music. Instalu ĝin el Google Play, ensalutu, poste reprovu.",
+  "appleMusicAccountUnavailable": "La Apple-konto de ĉi tiu Mac ne povas uzi Apple Music. Kontrolu la konton en la aplikaĵo Muziko, poste reprovu.",
+  "appleMusicAccountUnavailableIOS": "La Apple-konto de ĉi tiu aparato ne povas uzi Apple Music. Kontrolu la konton en la aplikaĵo Muziko, poste reprovu.",
+  "appleMusicAccountUnavailableAndroid": "La Apple-konto en la aplikaĵo Apple Music ne povas uzi Apple Music. Kontrolu la konton en la aplikaĵo Apple Music, poste reprovu.",
+  "appleMusicPrivacyNotice": "Malfermu la aplikaĵon Muziko unu fojon kaj akceptu ĝian privatecan avizon, poste reprovu.",
+  "recentlyPlayed": "Lastatempe ludita",
+  "forYou": "Por vi",
+  "mixesLibraryHomeSubtitle": "Trovu miksaĵojn faritajn por vi kaj tiujn, kiujn vi konservas",
+  "mediaServerPortInUse": "Pordo {port} jam estas uzata de alia aplikaĵo aŭ fenestro de Rune. Fermu ĝin, poste reŝaltu Plurmedian Servilon.",
+  "mediaServerStartFailed": "Ne eblis lanĉi Plurmedian Servilon. Kontrolu viajn retajn agordojn, poste reprovu.",
+  "broadcastPortInUse": "Pordo {port} jam estas uzata de alia aplikaĵo, do ĉi tiu aparato ne povas dissendi en la loka reto. Aliaj aparatoj ankoraŭ povas konekti per adreso. Fermu tiun aplikaĵon, poste reŝaltu dissendadon.",
+  "broadcastStartFailed": "Ne eblis dissendi ĉi tiun aparaton en la loka reto. Kontrolu vian retkonekton, poste reprovu."
 }

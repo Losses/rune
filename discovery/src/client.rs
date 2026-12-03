@@ -1,3 +1,5 @@
+use hyper::{Uri, body::Bytes, client::conn::http1, http::Error as HttpError};
+use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     io::Error as IoError,
@@ -6,9 +8,8 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use futures::{FutureExt, future::select_all};
+use futures::{StreamExt, stream::FuturesUnordered};
 use http_body_util::Empty;
-use hyper::{Uri, body::Bytes, http::Error as HttpError};
 use hyper_util::rt::TokioIo;
 use log::warn;
 use pem::Pem;
@@ -24,16 +25,21 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{
-    net::TcpStream,
-    sync::{broadcast, oneshot},
-};
+use tokio::{net::TcpStream, sync::broadcast, time::timeout};
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
 use x509_parser::parse_x509_certificate;
 
-use crate::persistent::{PersistenceError, PersistentDataManager};
-use crate::{ssl::calculate_base85_fingerprint, utils::server_name_to_string};
+use crate::{
+    endpoint::{DEFAULT_DEVICE_PORT, DeviceAddress},
+    persistent::{PersistenceError, PersistentDataManager},
+    ssl::calculate_base85_fingerprint,
+    utils::server_name_to_string,
+};
+use futures::future;
+use hyper::Request;
+use rustls::crypto;
+use std::time as std_time;
 
 /// Type alias for certificate information, represented as an optional tuple.
 ///
@@ -41,6 +47,41 @@ use crate::{ssl::calculate_base85_fingerprint, utils::server_name_to_string};
 /// the certificate in string format (PEM encoded) and its base85 fingerprint. It is used
 /// in contexts where certificate retrieval might fail or the certificate information is not yet available.
 type CertInfo = Option<(String, String)>;
+
+/// A host taken from a URI, without the brackets that quote IPv6 literals. Both URI
+/// hosts (`[::1]`) and plain device hosts (`::1`) are accepted, because trusted entries
+/// are compared through the same form.
+fn bare_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// The identity a host is trusted and matched by: the canonical form of an IP literal,
+/// the host name itself otherwise. Canonicalising IP literals here, the same way
+/// `DeviceAddress` does when it parses an address, keeps `::1`, `0:0:0:0:0:0:0:1` and
+/// `[::1]` one identity instead of three spellings.
+fn canonical_host(host: &str) -> String {
+    bare_host(host)
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| bare_host(host).to_owned())
+}
+
+/// Builds the TLS server name for a host. A bracketed IPv6 literal reaches here quoted
+/// (`[::1]`) because that is how URIs carry it, while rustls expects the bare literal
+/// and would treat the quoted form as a DNS name.
+fn server_name_for_host(host: &str) -> Result<ServerName<'static>, CertValidatorError> {
+    ServerName::try_from(bare_host(host).to_owned())
+        .map_err(|_| CertValidatorError::InvalidServerName)
+}
+
+/// A trusted entry may carry a port (`host:port`); TLS only sees the host name.
+fn trusted_host_matches(candidate: &str, host: &str) -> bool {
+    candidate
+        .parse::<DeviceAddress>()
+        .is_ok_and(|address| address.host() == canonical_host(host))
+}
 
 /// Defines errors that can occur during certificate validation and management.
 ///
@@ -148,11 +189,9 @@ impl CertValidator {
         let cached_entries = Arc::new(RwLock::new(initial_entries));
 
         // Set up background task to monitor storage updates and refresh cache
-        let storage_clone = storage.clone();
+        let mut subscriber = storage.subscribe();
         let cached_clone = cached_entries.clone();
         tokio::spawn(async move {
-            let mut subscriber = storage_clone.subscribe();
-
             while let Ok(data) = subscriber.recv().await {
                 if let Ok(mut cache) = cached_clone.write() {
                     *cache = data.entries.clone();
@@ -321,12 +360,17 @@ impl CertValidator {
     /// # Returns
     /// `Vec<String>` - A vector of certificate fingerprints that trust the given hostname.
     pub async fn find_fingerprints_by_host(&self, host: &str) -> Vec<String> {
+        let host = canonical_host(host);
         self.storage
             .read()
             .await // Acquire read lock on persistent storage
             .entries
             .iter() // Iterate over fingerprint-to-hosts entries
-            .filter(|(_, hosts)| hosts.contains(&host.to_string())) // Filter entries where host list contains the target host
+            .filter(|(_, hosts)| {
+                hosts
+                    .iter()
+                    .any(|candidate| trusted_host_matches(candidate, &host))
+            }) // Match a trusted host with or without its explicit port
             .map(|(fp, _)| fp.clone()) // Map filtered entries to fingerprints (keys)
             .collect() // Collect fingerprints to Vec<String>
     }
@@ -453,9 +497,14 @@ impl ServerCertVerifier for CertValidator {
             .cached_entries
             .read()
             .map_err(|_| RustlsError::General("Failed to acquire the lock".into()))?; // Read cached fingerprint entries
+        let server_host = canonical_host(&server_name_str);
         let is_trusted = entries
             .get(&fingerprint) // Get trusted hosts for the fingerprint from cache
-            .map(|hosts| hosts.contains(&server_name_str)) // Check if server name is in the trusted hosts list
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .any(|host| trusted_host_matches(host, &server_host))
+            }) // Check trusted hosts with or without explicit ports
             .unwrap_or(false); // Default to false if fingerprint not found
 
         if is_trusted {
@@ -546,7 +595,8 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
         .host()
         .ok_or(CertValidatorError::InvalidServerName)? // Extract host from Uri
         .to_string();
-    let port = uri.port_u16().unwrap_or(7863); // Extract port from Uri, default to 7863 if not specified
+    let address = DeviceAddress::new(host.clone(), uri.port_u16().unwrap_or(DEFAULT_DEVICE_PORT))
+        .map_err(|_| CertValidatorError::InvalidServerName)?;
 
     let cert_info = Arc::new(Mutex::new(None)); // Arc Mutex to share certificate info across threads
     let verifier = TempCertVerifier {
@@ -560,10 +610,9 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
 
     let connector = TlsConnector::from(Arc::new(config)); // Create TLS connector with custom config
 
-    let tcp_stream = tokio::net::TcpStream::connect((host.clone(), port)).await?; // Connect to server via TCP
+    let tcp_stream = TcpStream::connect((address.host(), address.port())).await?;
 
-    let server_name =
-        ServerName::try_from(host).map_err(|_| CertValidatorError::InvalidServerName)?; // Create ServerName from host
+    let server_name = server_name_for_host(&host)?; // Create ServerName from host
 
     let tls_stream = connector
         .connect(server_name, tcp_stream)
@@ -572,7 +621,7 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
 
     let io = TokioIo::new(tls_stream); // Convert TLS stream to TokioIo for Hyper
 
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+    let (mut sender, connection) = http1::handshake(io)
         .await
         .map_err(|e| CertValidatorError::TlsError(RustlsError::General(e.to_string())))?; // Perform HTTP/1 handshake
 
@@ -582,7 +631,7 @@ pub async fn fetch_server_certificate(url: &str) -> Result<ServerCert, CertValid
         }
     });
 
-    let request = hyper::Request::builder()
+    let request = Request::builder()
         .uri(uri) // Build GET request to the target URI
         .method("GET")
         .body(Empty::<Bytes>::new())?; // Empty body for GET request
@@ -646,6 +695,19 @@ struct TempCertVerifier {
     cert_info: Arc<Mutex<CertInfo>>,
 }
 
+fn verify_presented_key_signature(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    signature: &rustls::DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, RustlsError> {
+    crypto::verify_tls12_signature(
+        message,
+        cert,
+        signature,
+        &default_provider().signature_verification_algorithms,
+    )
+}
+
 impl ServerCertVerifier for TempCertVerifier {
     /// Intercepts and stores the server certificate, asserting verification success without actual validation.
     fn verify_server_cert(
@@ -666,7 +728,7 @@ impl ServerCertVerifier for TempCertVerifier {
             .map_err(|e| RustlsError::General(e.to_string()))?; // Calculate fingerprint
 
         *self.cert_info.lock().unwrap() = Some((cert, fingerprint)); // Store the certificate info in shared Mutex
-        Ok(ServerCertVerified::assertion()) // Assert verification success to continue handshake
+        Ok(ServerCertVerified::assertion())
     }
 
     /// Returns a list of supported signature schemes for this verifier.
@@ -685,24 +747,27 @@ impl ServerCertVerifier for TempCertVerifier {
         ]
     }
 
-    /// Asserts handshake signature validity for TLS 1.2 without actual verification.
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion()) // Assert signature validity without verification
+        verify_presented_key_signature(message, cert, signature)
     }
 
-    /// Asserts handshake signature validity for TLS 1.3 without actual verification.
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion()) // Assert signature validity without verification
+        crypto::verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &default_provider().signature_verification_algorithms,
+        )
     }
 }
 
@@ -762,14 +827,20 @@ pub async fn trust_server(
 pub async fn try_connect(host: &str, config: ClientConfig) -> Result<String> {
     let uri = host.parse::<Uri>()?; // Parse host string to Uri
     let host_str = uri.host().unwrap().to_string(); // Extract host string from Uri
-    let sni = ServerName::try_from(host_str.clone())?; // Create ServerName for SNI
+    let sni = server_name_for_host(&host_str)?; // Create ServerName for SNI
 
     let connector = TlsConnector::from(Arc::new(config)); // Create TLS connector from ClientConfig
-    let tcp = TcpStream::connect((host_str.as_str(), uri.port_u16().unwrap_or(7863))).await?; // Connect to host via TCP
+    let address = DeviceAddress::new(host_str, uri.port_u16().unwrap_or(DEFAULT_DEVICE_PORT))?;
+    let tcp = TcpStream::connect((address.host(), address.port())).await?;
     let _ = connector.connect(sni, tcp).await?; // Establish TLS connection
 
     Ok(host.to_string()) // Return host string on successful connection
 }
+
+/// How long one address may take to connect and finish its TLS handshake. Selection waits for
+/// every address until one connects, so an address that accepts but never answers would
+/// otherwise hold it up for good.
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Selects the best host from a list of candidates by connecting to all of them in parallel
 /// and returning the first one that successfully establishes a TLS connection and validates
@@ -793,66 +864,35 @@ pub async fn try_connect(host: &str, config: ClientConfig) -> Result<String> {
 /// - All connection attempts fail.
 /// - No hosts are provided in the input vector.
 pub async fn select_best_host(hosts: Vec<String>, config: Arc<ClientConfig>) -> Result<String> {
-    if hosts.is_empty() {
-        return Err(anyhow!("No hosts provided"));
-    }
-
-    // Create a channel for cancellation
-    let (tx, rx) = oneshot::channel();
-    let cancel_signal = rx.shared();
-
-    // Create a future for each host that can be cancelled
-    let mut connection_tasks = Vec::with_capacity(hosts.len());
-
-    for host in hosts {
-        let config_clone = config.clone();
-        let cancel_clone = cancel_signal.clone();
-
-        // Create a future that will try to connect to the host and can be cancelled
-        let task = async move {
-            let host_clone = host.clone();
-
-            // Create a cancellable connection future
-            let connection_future = async move {
-                match try_connect(&host_clone, (*config_clone).clone()).await {
-                    Ok(_) => Ok(host_clone),
-                    Err(e) => Err(anyhow!("Failed to connect to {}: {}", host_clone, e)),
-                }
-            };
-
-            // Race the connection future against the cancellation signal
-            match futures::future::select(connection_future.boxed(), cancel_clone).await {
-                futures::future::Either::Left((result, _)) => result,
-                futures::future::Either::Right((_, _)) => {
-                    // Connection was cancelled, return a dummy error
-                    Err(anyhow!("Connection to {} was cancelled", host))
-                }
+    let mut attempts = hosts
+        .into_iter()
+        .map(|host| {
+            let config = (*config).clone();
+            async move {
+                timeout(CONNECT_ATTEMPT_TIMEOUT, try_connect(&host, config))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow!("no answer within {CONNECT_ATTEMPT_TIMEOUT:?}"))
+                    })
+                    .map_err(|e| anyhow!("Failed to connect to {}: {}", host, e))
             }
-        };
+        })
+        .collect::<FuturesUnordered<_>>();
 
-        connection_tasks.push(task.boxed());
-    }
-
-    // Use select_all to race all connection futures
-    let (result, _, remaining_tasks) = select_all(connection_tasks).await;
-
-    // Cancel all remaining tasks
-    let _ = tx.send(());
-
-    // Drop remaining futures to free resources
-    drop(remaining_tasks);
-
-    // Return the result of the first completed future
-    match result {
-        Ok(host) => Ok(host),
-        Err(e) => {
-            // If all tasks failed, aggregate the errors
-            Err(anyhow!(
-                "All connection attempts failed. First error: {}",
-                e
-            ))
+    let mut first_error = None;
+    while let Some(attempt) = attempts.next().await {
+        match attempt {
+            // Returning drops the attempts still running, which cancels them.
+            Ok(host) => return Ok(host),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
     }
+    Err(match first_error {
+        Some(error) => anyhow!("All connection attempts failed. First error: {}", error),
+        None => anyhow!("No hosts provided"),
+    })
 }
 
 /// Utility function to test multiple hosts and measure their response times.
@@ -875,7 +915,7 @@ pub async fn select_best_host(hosts: Vec<String>, config: Arc<ClientConfig>) -> 
 pub async fn measure_host_response_times(
     hosts: Vec<String>,
     config: ClientConfig,
-) -> Result<Vec<(String, std::time::Duration)>> {
+) -> Result<Vec<(String, std_time::Duration)>> {
     if hosts.is_empty() {
         return Err(anyhow!("No hosts provided"));
     }
@@ -886,7 +926,7 @@ pub async fn measure_host_response_times(
     for host in hosts {
         let config_clone = config.clone();
         let task = async move {
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             let result = try_connect(&host, (*config_clone).clone()).await;
             let duration = start.elapsed();
 
@@ -896,10 +936,10 @@ pub async fn measure_host_response_times(
         tasks.push(task);
     }
 
-    let results = futures::future::join_all(tasks).await;
+    let results = future::join_all(tasks).await;
 
     // Filter successful connections and sort by response time
-    let mut response_times: Vec<(String, std::time::Duration)> = results
+    let mut response_times: Vec<(String, std_time::Duration)> = results
         .into_iter()
         .filter_map(|(host, result, duration)| {
             if result.is_ok() {
@@ -914,4 +954,367 @@ pub async fn measure_host_response_times(
     response_times.sort_by_key(|(_, duration)| *duration);
 
     Ok(response_times)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CertValidator, TempCertVerifier, fetch_server_certificate, select_best_host,
+        server_name_for_host, trusted_host_matches, try_connect,
+    };
+    use crate::ssl::generate_self_signed_cert;
+    use crate::utils::server_name_to_string;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::crypto::ring::default_provider;
+    use rustls::{
+        ClientConfig, ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
+    };
+    use std::{
+        net::Ipv6Addr,
+        sync::{Arc, Mutex},
+        time::{Duration, SystemTime},
+    };
+    use tokio::time as tokio_time;
+    use tokio::{net::TcpListener, task::JoinHandle};
+    use tokio_rustls::TlsAcceptor;
+
+    #[derive(Debug)]
+    struct TestCertificateResolver(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for TestCertificateResolver {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn trusted_entry_with_port_matches_its_host_only() {
+        assert!(trusted_host_matches("127.0.0.1", "127.0.0.1"));
+        assert!(trusted_host_matches("127.0.0.1:7863", "127.0.0.1"));
+        assert!(trusted_host_matches("[::1]:7863", "::1"));
+        assert!(trusted_host_matches("::1", "::1"));
+        assert!(trusted_host_matches(
+            "[2001:db8::]:7863",
+            "2001:db8:0:0:0:0:0:0"
+        ));
+        assert!(!trusted_host_matches("[2001:db8::1]:7863", "2001:db8::"));
+        assert!(!trusted_host_matches("127.0.0.1:7863", "127.0.0.2"));
+        assert!(!trusted_host_matches("127.0.0.10", "127.0.0.1"));
+    }
+
+    #[test]
+    fn uri_hosts_become_their_ip_server_name() {
+        for host in ["[::1]", "::1"] {
+            let name = server_name_for_host(host).unwrap();
+            assert!(
+                matches!(name, ServerName::IpAddress(_)),
+                "{host} must name an IP, not a DNS name"
+            );
+        }
+        let name = server_name_for_host("[2001:db8::ff00:42]").unwrap();
+        assert_eq!(server_name_to_string(&name).unwrap(), "2001:db8::ff00:42");
+        let name = server_name_for_host("device.local").unwrap();
+        assert!(matches!(name, ServerName::DnsName(_)));
+        let name = server_name_for_host("192.168.1.5").unwrap();
+        assert_eq!(server_name_to_string(&name).unwrap(), "192.168.1.5");
+    }
+
+    fn certified_key(certificate_pem: &str, private_key_pem: &str) -> CertifiedKey {
+        let certificate = pem::parse(certificate_pem).unwrap();
+        let private_key = pem::parse(private_key_pem).unwrap();
+        let key = default_provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                private_key.contents().to_vec(),
+            )))
+            .unwrap();
+        CertifiedKey::new(
+            vec![CertificateDer::from(certificate.contents().to_vec())],
+            key,
+        )
+    }
+
+    /// Serves one TLS handshake with `key` on a loopback port, and returns that port.
+    async fn serve_one_handshake(key: CertifiedKey) -> (u16, JoinHandle<()>) {
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(TestCertificateResolver(Arc::new(key))));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(stream).await;
+        });
+        (port, server)
+    }
+
+    /// A loopback TLS server that accepts `accepts` handshakes with `key`, bound on IPv4 or IPv6.
+    async fn serve_tls(key: CertifiedKey, bind: &str, accepts: usize) -> (u16, JoinHandle<()>) {
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(TestCertificateResolver(Arc::new(key))));
+        let listener = TcpListener::bind(bind).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            for _ in 0..accepts {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+        (port, server)
+    }
+
+    fn certificate_der(certificate_pem: &str) -> CertificateDer<'static> {
+        CertificateDer::from(pem::parse(certificate_pem).unwrap().contents().to_vec())
+    }
+
+    fn unix_now() -> UnixTime {
+        UnixTime::since_unix_epoch(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap(),
+        )
+    }
+
+    /// The pinned-host check a TLS handshake performs: the validator's in-memory trust is seeded
+    /// directly so the check does not depend on the asynchronous cache refresh.
+    async fn pinned_validator(
+        fingerprint: &str,
+        hosts: &[&str],
+    ) -> (Arc<CertValidator>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let validator = Arc::new(CertValidator::new(directory.path()).await.unwrap());
+        validator.cached_entries.write().unwrap().insert(
+            fingerprint.to_owned(),
+            hosts.iter().map(|host| host.to_string()).collect(),
+        );
+        (validator, directory)
+    }
+
+    fn pinned_certificate_is_accepted(
+        validator: &CertValidator,
+        certificate: &CertificateDer<'static>,
+        server_name: &ServerName<'static>,
+    ) -> bool {
+        validator
+            .verify_server_cert(certificate, &[], server_name, &[], unix_now())
+            .is_ok()
+    }
+
+    fn loopback_server_name() -> ServerName<'static> {
+        ServerName::from(std::net::IpAddr::from(Ipv6Addr::LOCALHOST))
+    }
+
+    #[tokio::test]
+    async fn pinned_certificate_matches_canonical_ipv6_hosts() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let der = certificate_der(&cert.certificate);
+        let (validator, _directory) =
+            pinned_validator(&cert.public_key_fingerprint, &["::1"]).await;
+
+        for literal in ["::1", "0:0:0:0:0:0:0:1"] {
+            let address: Ipv6Addr = literal.parse().unwrap();
+            let server_name = ServerName::from(std::net::IpAddr::from(address));
+            assert!(
+                pinned_certificate_is_accepted(&validator, &der, &server_name),
+                "certificate pinned for ::1 must verify against {literal}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_certificate_matches_trailing_and_interior_compressed_ipv6() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let der = certificate_der(&cert.certificate);
+
+        for (trusted, literal) in [
+            ("2001:db8::", "2001:db8:0:0:0:0:0:0"),
+            ("2001:db8::ff00:42", "2001:db8:0:0:0:0:ff00:42"),
+            ("::", "0:0:0:0:0:0:0:0"),
+        ] {
+            let (validator, _directory) =
+                pinned_validator(&cert.public_key_fingerprint, &[trusted]).await;
+            let address: Ipv6Addr = literal.parse().unwrap();
+            let server_name = ServerName::from(std::net::IpAddr::from(address));
+            assert!(
+                pinned_certificate_is_accepted(&validator, &der, &server_name),
+                "certificate pinned for {trusted} must verify against {literal}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_certificate_matching_keeps_ipv4_and_dns_controls() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let der = certificate_der(&cert.certificate);
+        let (validator, _directory) = pinned_validator(
+            &cert.public_key_fingerprint,
+            &["127.0.0.1:7863", "device.local"],
+        )
+        .await;
+
+        let ipv4 = ServerName::try_from("127.0.0.1").unwrap().to_owned();
+        assert!(pinned_certificate_is_accepted(&validator, &der, &ipv4));
+        let dns = ServerName::try_from("device.local").unwrap().to_owned();
+        assert!(pinned_certificate_is_accepted(&validator, &der, &dns));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_pinned_elsewhere_stays_rejected() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let other = generate_self_signed_cert("other", "rune", "CA", 1).unwrap();
+        let der = certificate_der(&cert.certificate);
+        let (validator, _directory) =
+            pinned_validator(&other.public_key_fingerprint, &["::1"]).await;
+
+        assert!(!pinned_certificate_is_accepted(
+            &validator,
+            &der,
+            &loopback_server_name()
+        ));
+
+        let (validator, _directory) =
+            pinned_validator(&cert.public_key_fingerprint, &["2001:db8::5"]).await;
+        assert!(!pinned_certificate_is_accepted(
+            &validator,
+            &der,
+            &loopback_server_name()
+        ));
+    }
+
+    /// One certificate fetch and two connections over IPv6 loopback, with the certificate
+    /// pinned for its canonical `::1` host.
+    #[tokio::test]
+    async fn ipv6_loopback_peer_is_reached_with_its_pinned_certificate() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let key = certified_key(&cert.certificate, &cert.private_key);
+        let (port, server) = serve_tls(key, "[::1]:0", 3).await;
+
+        let (validator, _directory) =
+            pinned_validator(&cert.public_key_fingerprint, &["[::1]:7863"]).await;
+        let config = validator.clone().into_client_config();
+
+        let url = format!("https://[::1]:{port}/ping");
+        let fetched = fetch_server_certificate(&url).await;
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(error) => panic!("certificate fetch over bracketed IPv6 must succeed: {error}"),
+        };
+        assert_eq!(fetched.fingerprint, cert.public_key_fingerprint);
+
+        for attempt in 0..2 {
+            let connected = try_connect(&url, config.clone()).await;
+            match connected {
+                Ok(_) => {}
+                Err(error) => {
+                    panic!("connection {attempt} to the pinned IPv6 peer must succeed: {error}")
+                }
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ipv6_peer_with_an_unpinned_certificate_stays_rejected() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let other = generate_self_signed_cert("other", "rune", "CA", 1).unwrap();
+        let key = certified_key(&cert.certificate, &cert.private_key);
+        let (port, server) = serve_tls(key, "[::1]:0", 1).await;
+
+        let (validator, _directory) =
+            pinned_validator(&other.public_key_fingerprint, &["::1"]).await;
+        let config = validator.clone().into_client_config();
+
+        let url = format!("https://[::1]:{port}/ping");
+        let connected = try_connect(&url, config).await;
+        assert!(
+            connected.is_err(),
+            "a certificate pinned to another key must not verify"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn certificate_fetch_rejects_a_server_that_does_not_hold_its_key() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let other_key = generate_self_signed_cert("other", "rune", "CA", 1).unwrap();
+        let (port, server) =
+            serve_one_handshake(certified_key(&cert.certificate, &other_key.private_key)).await;
+
+        let result = fetch_server_certificate(&format!("https://127.0.0.1:{port}/ping")).await;
+        assert!(result.is_err());
+        server.await.unwrap();
+    }
+
+    fn accept_any_certificate() -> Arc<ClientConfig> {
+        Arc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TempCertVerifier {
+                    cert_info: Arc::new(Mutex::new(None)),
+                }))
+                .with_no_client_auth(),
+        )
+    }
+
+    // A host whose address cannot be parsed fails before any connection is made, so it is
+    // always the first attempt to finish.
+    const FAILING_HOST: &str = "https://not a host/";
+
+    #[tokio::test]
+    async fn host_selection_passes_over_a_host_that_fails_first() {
+        let cert = generate_self_signed_cert("localhost", "rune", "CA", 1).unwrap();
+        let (port, server) =
+            serve_one_handshake(certified_key(&cert.certificate, &cert.private_key)).await;
+        let reachable = format!("https://127.0.0.1:{port}/");
+
+        let selected = select_best_host(
+            vec![FAILING_HOST.to_owned(), reachable.clone()],
+            accept_any_certificate(),
+        )
+        .await;
+
+        assert_eq!(selected.unwrap(), reachable);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_selection_gives_up_on_a_host_that_never_finishes_its_handshake() {
+        // Connections complete in the listen backlog, but nothing answers the TLS handshake.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = format!("https://127.0.0.1:{}/", silent.local_addr().unwrap().port());
+
+        let selected = tokio_time::timeout(
+            Duration::from_secs(60),
+            select_best_host(
+                vec![FAILING_HOST.to_owned(), stalled],
+                accept_any_certificate(),
+            ),
+        )
+        .await
+        .expect("host selection must finish although one host never answers");
+
+        assert!(selected.is_err());
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn host_selection_fails_once_every_host_has_failed() {
+        let selected =
+            select_best_host(vec![FAILING_HOST.to_owned()], accept_any_certificate()).await;
+        assert!(selected.is_err());
+        assert!(
+            select_best_host(Vec::new(), accept_any_certificate())
+                .await
+                .is_err()
+        );
+    }
 }

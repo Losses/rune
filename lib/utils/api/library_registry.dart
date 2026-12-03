@@ -1,0 +1,186 @@
+import 'request_failure.dart';
+import '../../bindings/bindings.dart';
+
+const _timeout = Duration(seconds: 30);
+
+Future<ReplaceSubsonicCredentialResponse> replaceSubsonicCredential(
+  String recordId,
+  String username,
+  String password,
+) async {
+  final response = await awaitResponse(
+    'ReplaceSubsonicCredentialRequest',
+    ReplaceSubsonicCredentialResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => ReplaceSubsonicCredentialRequest(
+      recordId: recordId,
+      username: username,
+      password: password,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message;
+}
+
+/// Registers the library of [service] with [signIn], or signs in again the one
+/// this device already has.
+Future<RegisterLibraryResponse> registerServiceLibrary(
+  StreamingService service,
+  String alias,
+  ServiceSignIn signIn,
+) async {
+  final response = await awaitResponse(
+    'RegisterServiceLibraryRequest',
+    RegisterLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => RegisterServiceLibraryRequest(
+      service: service,
+      alias: alias,
+      signIn: signIn,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message;
+}
+
+/// Signs the streaming service library of [recordId] in with [signIn].
+Future<void> signInServiceLibrary(String recordId, ServiceSignIn signIn) async {
+  await awaitResponse(
+    'SignInServiceLibraryRequest',
+    SignInServiceLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => SignInServiceLibraryRequest(
+      recordId: recordId,
+      signIn: signIn,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+}
+
+Future<ListPeerLibrariesResponse> listPeerLibraries(String fingerprint) async {
+  final response = awaitResponse(
+    'ListPeerLibrariesRequest',
+    ListPeerLibrariesResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => ListPeerLibrariesRequest(
+      fingerprint: fingerprint,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return (await response).message;
+}
+
+Future<RegisterLibraryResponse> registerOpenDalLibrary(
+  OpenDalLibraryService service,
+  String alias,
+  ShareDataChoice shareDataChoice,
+) async {
+  final response = awaitResponse(
+    'RegisterOpenDalLibraryRequest',
+    RegisterLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => RegisterOpenDalLibraryRequest(
+      service: service,
+      alias: alias,
+      shareDataChoice: shareDataChoice,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return (await response).message;
+}
+
+Future<DetectOpenDalShareDataResponse> detectOpenDalShareData(
+  OpenDalLibraryService service,
+) async {
+  final response = await awaitResponse(
+    'DetectOpenDalShareDataRequest',
+    DetectOpenDalShareDataResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => DetectOpenDalShareDataRequest(
+      service: service,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message;
+}
+
+Future<RegisterLibraryResponse> registerSubsonicLibrary(
+  String endpoint,
+  String username,
+  String password,
+  String alias,
+  SubsonicOpenModeMessage? mode,
+) async {
+  final response = awaitResponse(
+    'RegisterSubsonicLibraryRequest',
+    RegisterLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => RegisterSubsonicLibraryRequest(
+      endpoint: endpoint,
+      username: username,
+      password: password,
+      alias: alias,
+      mode: mode,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return (await response).message;
+}
+
+Future<AddRemoteLibraryResponse> addRemoteLibrary(
+  PeerLibrary library,
+  String fingerprint,
+) async {
+  final response = awaitResponse(
+    'AddRemoteLibraryRequest',
+    AddRemoteLibraryResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => AddRemoteLibraryRequest(
+      fingerprint: fingerprint,
+      libraryId: library.libraryId,
+      alias: library.alias,
+      connection: library.connection,
+      sync: library.sync,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return (await response).message;
+}
+
+Future<ListLocalLibrariesResponse> listLocalLibraries() async {
+  final response = awaitResponse(
+    'ListLocalLibrariesRequest',
+    ListLocalLibrariesResponse.rustSignalStream,
+    timeout: _timeout,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        ListLocalLibrariesRequest(callId: callId).sendSignalToRust(),
+  );
+  return (await response).message;
+}
+
+/// Syncs a library stored in a shared folder with that folder now, and
+/// returns why the pass failed, or null when it succeeded.
+Future<ShareSyncFailure?> syncShareLibrary(String libraryId) async {
+  final response = await awaitResponse(
+    'SyncShareLibraryRequest',
+    SyncShareLibraryResponse.rustSignalStream,
+    // The reply only comes when the pass has ended, and the first pull of a
+    // large library takes long.
+    timeout: const Duration(minutes: 30),
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => SyncShareLibraryRequest(
+      libraryId: libraryId,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message.shareFailure;
+}

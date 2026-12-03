@@ -42,9 +42,23 @@ final List<NavigationItem> navigationItems = [
             ],
             children: [
               NavigationItem(
+                // Above the pages of its sections the header names the artist,
+                // see headerParent.
                 (context) => S.of(context).artistQuery,
                 '/artists/detail',
                 hidden: true,
+                children: [
+                  NavigationItem(
+                    (context) => S.of(context).artistQuery,
+                    '/artists/section',
+                    hidden: true,
+                  ),
+                  NavigationItem(
+                    (context) => S.of(context).artistQuery,
+                    '/artists/albums',
+                    hidden: true,
+                  ),
+                ],
               ),
             ],
           ),
@@ -129,12 +143,15 @@ final List<NavigationItem> navigationItems = [
             '/settings/library',
           ),
           NavigationItem(
-            (context) => S.of(context).neighbors,
-            '/settings/neighbors',
-          ),
-          NavigationItem(
-            (context) => S.of(context).server,
-            '/settings/server',
+            (context) => S.of(context).devices,
+            '/settings/devices',
+            children: [
+              NavigationItem(
+                (context) => S.of(context).customizeDevice,
+                '/settings/device-access',
+                hidden: true,
+              ),
+            ],
           ),
           NavigationItem(
             (context) => S.of(context).playback,

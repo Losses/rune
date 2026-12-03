@@ -1,13 +1,21 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
-Future<void> addItemToPlaylist(int playlistId, int itemId,
-    [int? position]) async {
+Future<String> addItemToPlaylist(
+  int playlistId,
+  int itemId, [
+  int? position,
+]) async {
   final request = AddItemToPlaylistRequest(
     playlistId: playlistId,
     mediaFileId: itemId,
     position: position,
   );
-  request.sendSignalToRust(); // GENERATED
 
-  await AddItemToPlaylistResponse.rustSignalStream.first;
+  return (await awaitResponse(
+    'AddItemToPlaylistRequest',
+    AddItemToPlaylistResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => request.copyWith(callId: () => callId).sendSignalToRust(),
+  )).message.occurrenceId;
 }

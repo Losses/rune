@@ -1,16 +1,16 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
-Future<bool> removeTrustedClient(String fingerprint) async {
-  final removeTrustRequest =
-      RemoveTrustedClientRequest(fingerprint: fingerprint);
-  removeTrustRequest.sendSignalToRust();
+Future<void> removeTrustedClient(String fingerprint) async {
+  final removeTrustRequest = RemoveTrustedClientRequest(
+    fingerprint: fingerprint,
+  );
 
-  final rustSignal = await RemoveTrustedClientResponse.rustSignalStream.first;
-  final response = rustSignal.message;
-
-  if (!response.success) {
-    throw response.error;
-  }
-
-  return response.success;
+  await awaitResponse(
+    'RemoveTrustedClientRequest',
+    RemoveTrustedClientResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        removeTrustRequest.copyWith(callId: () => callId).sendSignalToRust(),
+  );
 }

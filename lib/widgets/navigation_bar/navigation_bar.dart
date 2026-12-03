@@ -4,13 +4,18 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../utils/kept_clear.dart';
 import '../../utils/router/navigation.dart';
+import '../../utils/router/history.dart';
+import '../../utils/router/route_entry.dart';
+import '../../utils/navigation/header_parent.dart';
 import '../../utils/navigation/navigation_item.dart';
 import '../../utils/navigation/utils/escape_from_search.dart';
 import '../../config/navigation_query.dart';
 import '../../widgets/smooth_horizontal_scroll.dart';
 import '../../widgets/navigation_bar/navigation_back_button.dart';
 import '../../providers/router_path.dart';
+import '../../utils/native_window_metrics.dart';
 import '../../providers/responsive_providers.dart';
 import '../../providers/linux_custom_window_controls.dart';
 
@@ -33,6 +38,12 @@ class NavigationBar extends StatefulWidget {
 }
 
 class NavigationBarState extends State<NavigationBar> {
+  // The parent the header showed in the last build, the page of history it
+  // named if it named one, and the page shown.
+  String? _shownParentPath;
+  RouteEntry? _shownOpener;
+  RouteEntry? _shownPage;
+
   @override
   void didUpdateWidget(covariant NavigationBar oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -48,16 +59,21 @@ class NavigationBarState extends State<NavigationBar> {
       final currentItem = navigationQuery.getItem(currentPath, false);
 
       if (previousItem != null && currentItem != null) {
-        if (navigationQuery.getParent(currentPath, false)?.path ==
-            previousPath) {
+        // A title that names a page of history names that page and no other
+        // with its path: an artist opened over an album titled with another
+        // artist is no return to that one, and closing it opens no album.
+        final opener = headerOpener(currentPath, $history, false);
+        if (headerParent(currentPath, $history, false)?.path == previousPath &&
+            (opener == null || identical(opener, _shownPage))) {
           // parent to child
           playFlipAnimation(
             context,
             'child:$previousPath',
             'title:$previousPath',
           );
-        } else if (navigationQuery.getParent(previousPath, false)?.path ==
-            currentPath) {
+        } else if (_shownParentPath == currentPath &&
+            (_shownOpener == null ||
+                identical($history.currentPage, _shownOpener))) {
           // child to parent
           playFlipAnimation(
             context,
@@ -73,6 +89,15 @@ class NavigationBarState extends State<NavigationBar> {
     final currentPath = $router.path;
     if (route.path == currentPath) return;
 
+    // A link the header made for the page shown, such as one to another
+    // section of an artist, opens as it says. A link to a page of the
+    // navigation replaces this page with it.
+    final onTap = route.onTap;
+    if (onTap != null && navigationQuery.getItem(route.path, false) == null) {
+      onTap(context);
+      return;
+    }
+
     $replace(route.path);
   }
 
@@ -84,11 +109,20 @@ class NavigationBarState extends State<NavigationBar> {
       return;
     }
 
-    setState(() {
-      if (item != null) {
-        $replace(item.path);
-      }
-    });
+    if (item == null) return;
+
+    // Up to the page this one was opened from is back to that page as it was
+    // left, scrolled where it was. Another parent opens afresh.
+    switch (headerTapAction(item.path, $router.path, $history)) {
+      case HeaderTapAction.none:
+        return;
+      case HeaderTapAction.pop:
+        $pop();
+      case HeaderTapAction.replace:
+        setState(() {
+          $replace(item.path);
+        });
+    }
   }
 
   playFlipAnimation(BuildContext context, String from, String to) async {
@@ -103,16 +137,17 @@ class NavigationBarState extends State<NavigationBar> {
       builder: (context, isZune) {
         final path = Provider.of<RouterPathProvider>(context).path;
 
-        final item = navigationQuery.getItem(path, isZune);
-        final parent = navigationQuery.getParent(path, isZune);
-        final slibings = navigationQuery
-            .getSiblings(path, isZune)
-            ?.where((x) => !x.hidden)
-            .toList();
+        final row = headerRow(path, $history, isZune);
+        final item = row.current;
+        final parent = headerParent(path, $history, isZune);
+        _shownParentPath = parent?.path;
+        _shownOpener = headerOpener(path, $history, isZune);
+        _shownPage = $history.currentPage;
+        final slibings = row.links?.where((x) => !x.hidden).toList();
 
         final titleFlipKey = 'title:${parent?.path}';
 
-        final viewPadding = MediaQuery.of(context).viewPadding;
+        final keptClear = context.keptClear;
 
         late Widget parentWidget = Align(
           alignment: AlignmentGeometry.topLeft,
@@ -120,7 +155,7 @@ class NavigationBarState extends State<NavigationBar> {
             deviceType: DeviceType.fish,
             builder: (context, isFish) {
               if (isFish) {
-                return NavigationBackParent(viewPadding: viewPadding);
+                return const NavigationBackParent();
               }
 
               return parent != null
@@ -177,7 +212,9 @@ class NavigationBarState extends State<NavigationBar> {
                         : 0;
 
                     return SlibingLink(
-                      key: ValueKey('${parent?.path}/${route.path}'),
+                      key: ValueKey(
+                        '${parent?.path}/${route.linkKey ?? route.path}',
+                      ),
                       route: route,
                       isSelected: route == item,
                       delay: delay,
@@ -195,12 +232,19 @@ class NavigationBarState extends State<NavigationBar> {
         return Stack(
           children: [
             if (isZune || !isSearch)
+              // The titles keep their place under the status bar, the links
+              // keep clear of the sides.
               Transform.translate(
-                offset: Offset(0 + viewPadding.left, -44 + viewPadding.top),
+                offset: Offset(0, -44 + keptClear.top),
                 child: Padding(
-                  padding: Platform.isMacOS
-                      ? const EdgeInsets.only(left: 24)
-                      : const EdgeInsets.only(),
+                  padding: EdgeInsets.only(
+                    left:
+                        keptClear.left +
+                        (Platform.isMacOS
+                            ? nativeWindowLogicalToLocal(context, 24)
+                            : 0),
+                    right: keptClear.right,
+                  ),
                   child: FocusTraversalGroup(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -210,11 +254,13 @@ class NavigationBarState extends State<NavigationBar> {
                   ),
                 ),
               ),
-            if (!isZune && !Platform.isWindows && !(Platform.isLinux &&
-                context.watch<LinuxCustomWindowControlsProvider>().enabled))
+            if (!isZune &&
+                !Platform.isWindows &&
+                !(Platform.isLinux &&
+                    context.watch<LinuxCustomWindowControlsProvider>().enabled))
               Positioned(
-                top: 16 + viewPadding.top,
-                right: 16 + viewPadding.right,
+                top: 16 + keptClear.top,
+                right: 16 + keptClear.right,
                 child: AxReveal0(
                   child: RuneClickable(
                     child: Icon(
@@ -239,14 +285,13 @@ class NavigationBarState extends State<NavigationBar> {
 }
 
 class NavigationBackParent extends StatelessWidget {
-  const NavigationBackParent({super.key, required this.viewPadding});
-
-  final EdgeInsets viewPadding;
+  const NavigationBackParent({super.key});
 
   @override
   Widget build(BuildContext context) {
+    // The bar around it is already below the status bar.
     return Padding(
-      padding: EdgeInsetsDirectional.only(top: 20 + viewPadding.top),
+      padding: const EdgeInsetsDirectional.only(top: 20),
       child: Align(
         alignment: Alignment.centerLeft,
         child: SizedBox(width: 60, height: 60, child: NavigationBackButton()),

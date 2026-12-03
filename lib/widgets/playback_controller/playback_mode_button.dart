@@ -5,8 +5,10 @@ import 'package:material_symbols_icons/symbols.dart';
 import '../../utils/l10n.dart';
 import '../../utils/api/play_mode.dart';
 import '../../utils/settings_manager.dart';
-import '../../widgets/playback_controller/utils/playback_mode.dart';
+import '../../bindings/bindings.dart';
 import '../../providers/status.dart';
+import '../../providers/request_capabilities.dart';
+import '../capability_gate.dart';
 
 import '../rune_clickable.dart';
 
@@ -36,19 +38,6 @@ String modeToLabel(BuildContext context, PlaybackMode mode) {
   }
 }
 
-int modeToInt(PlaybackMode mode) {
-  switch (mode) {
-    case PlaybackMode.sequential:
-      return 0;
-    case PlaybackMode.repeatAll:
-      return 1;
-    case PlaybackMode.repeatOne:
-      return 2;
-    case PlaybackMode.shuffle:
-      return 3;
-  }
-}
-
 PlaybackMode nextMode(PlaybackMode mode) {
   switch (mode) {
     case PlaybackMode.sequential:
@@ -64,10 +53,7 @@ PlaybackMode nextMode(PlaybackMode mode) {
 
 class PlaybackModeButton extends StatelessWidget {
   final List<Shadow>? shadows;
-  const PlaybackModeButton({
-    required this.shadows,
-    super.key,
-  });
+  const PlaybackModeButton({required this.shadows, super.key});
 
   Future<PlaybackMode> getNextEnabledMode(PlaybackMode currentMode) async {
     // Retrieve disabled modes
@@ -75,8 +61,8 @@ class PlaybackModeButton extends StatelessWidget {
         .getValue<List<dynamic>>('disabled_playback_modes');
     List<PlaybackMode> disabledModes = storedDisabledModes != null
         ? storedDisabledModes
-            .map((index) => PlaybackMode.values[index])
-            .toList()
+              .map((index) => PlaybackMode.values[index])
+              .toList()
         : [];
 
     // Check if all modes are disabled
@@ -98,18 +84,21 @@ class PlaybackModeButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return Consumer<PlaybackStatusProvider>(
       builder: (context, playbackStatusProvider, child) {
-        final PlaybackMode currentMode = PlaybackModeExtension.fromValue(
-          playbackStatusProvider.playbackStatus.playbackMode ?? 0,
-        );
+        final PlaybackMode currentMode =
+            playbackStatusProvider.playbackStatus.playbackMode ??
+            PlaybackMode.sequential;
 
-        return RuneClickable(
-          onPressed: () async {
-            final next = await getNextEnabledMode(currentMode);
-            playMode(next.toValue());
-          },
-          child: Icon(
-            modeToIcon(currentMode),
-            shadows: shadows,
+        return CapabilityGate(
+          capability: capabilityForRequest(
+            context,
+            (capabilities) => capabilities.setPlaybackModeRequest,
+          ),
+          child: RuneClickable(
+            onPressed: () async {
+              final next = await getNextEnabledMode(currentMode);
+              playMode(next);
+            },
+            child: Icon(modeToIcon(currentMode), shadows: shadows),
           ),
         );
       },

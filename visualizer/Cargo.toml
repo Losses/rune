@@ -1,0 +1,33 @@
+[package]
+name = "visualizer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "visualizer"
+path = "src/lib.rs"
+
+# Its tests check the arguments it refuses; `test = true` runs them with the crate's own.
+[[example]]
+name = "beat_track"
+test = true
+
+[dependencies]
+anyhow = "1.0.98"
+chart_analyzer = { path = "../chart-analyzer" }
+fsio = { path = "../fsio" }
+log = "0.4.22"
+rand = "0.10.3"
+realfft = "3.4.0"
+rtrb = "0.3.2"
+bincode = { version = "2.0.1", features = ["serde"] }
+serde = { version = "1.0.219", features = ["derive", "rc"] }
+toml = "0.8.20"
+
+[dev-dependencies]
+serde_json = "1.0.140"
+playback = { path = "../playback" }
+
+[lints]
+workspace = true

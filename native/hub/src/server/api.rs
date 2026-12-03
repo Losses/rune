@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -10,19 +10,135 @@ use ::http_request::{
 };
 
 use super::utils::device::SanitizedDeviceInfo;
+use crate::{
+    messages::{ClientStatus, TrustedServerCertificate},
+    request_error::ExpectedRequestError,
+};
+use ::discovery::server::PermissionManager;
+use ::discovery::{
+    client::{CertValidator, fetch_server_certificate},
+    endpoint::{DeviceAddress, DeviceScheme, device_url},
+    utils::DeviceType,
+};
+use tokio::time as tokio_time;
+
+/// Remove a paired device from both trust directions.
+pub async fn remove_trusted_device(
+    permission_manager: &PermissionManager,
+    validator: &CertValidator,
+    fingerprint: &str,
+) -> Result<()> {
+    if permission_manager
+        .list_users()
+        .await
+        .iter()
+        .any(|user| user.fingerprint == fingerprint)
+    {
+        permission_manager
+            .remove_user(fingerprint)
+            .await
+            .context("Remove trusted client")?;
+    }
+    validator
+        .remove_fingerprint(fingerprint)
+        .await
+        .context("Remove trusted server")?;
+    Ok(())
+}
+
+async fn verify_hosts_for_fingerprint(
+    hosts: &[String],
+    expected_fingerprint: &str,
+) -> Result<Vec<String>> {
+    let mut matched = false;
+    let mut canonical_hosts = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let address: DeviceAddress = host
+            .parse()
+            .map_err(|_| ExpectedRequestError::invalid_input("Device address is malformed"))?;
+        let url = address.url(DeviceScheme::Https, "/ping")?;
+        canonical_hosts.push(address.to_string());
+        let certificate = tokio_time::timeout(
+            Duration::from_secs(5),
+            fetch_server_certificate(url.as_str()),
+        )
+        .await;
+        match certificate {
+            Ok(Ok(certificate)) if certificate.fingerprint == expected_fingerprint => {
+                matched = true;
+            }
+            Ok(Ok(_)) => return Err(ExpectedRequestError::CertificateMismatch.into()),
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    if matched {
+        Ok(canonical_hosts)
+    } else {
+        Err(ExpectedRequestError::Unavailable {
+            what: "certificate host",
+        }
+        .into())
+    }
+}
+
+pub async fn add_trusted_server(
+    validator: &CertValidator,
+    certificate: Option<&TrustedServerCertificate>,
+) -> Result<()> {
+    let certificate = certificate.ok_or_else(|| {
+        ExpectedRequestError::invalid_input("A certificate is required to trust a server")
+    })?;
+    let hosts = verify_hosts_for_fingerprint(&certificate.hosts, &certificate.fingerprint).await?;
+    validator
+        .add_trusted_domains(&hosts, &certificate.fingerprint)
+        .await?;
+    Ok(())
+}
+
+pub async fn edit_trusted_hosts(
+    validator: &CertValidator,
+    fingerprint: &str,
+    hosts: Vec<String>,
+) -> Result<()> {
+    if !validator
+        .list_trusted_fingerprints()
+        .await
+        .iter()
+        .any(|trusted| trusted == fingerprint)
+    {
+        return Err(ExpectedRequestError::invalid_input(
+            "Cannot edit hosts for an untrusted fingerprint",
+        )
+        .into());
+    }
+    let hosts = verify_hosts_for_fingerprint(&hosts, fingerprint).await?;
+    validator
+        .replace_hosts_for_fingerprint(fingerprint, hosts)
+        .await?;
+    Ok(())
+}
 
 pub async fn fetch_device_info(
     host: &str,
     config: Arc<ClientConfig>,
 ) -> Result<SanitizedDeviceInfo> {
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(format!("{host}:7863"))
-        .path_and_query("/device-info")
-        .build()
+    let address: DeviceAddress = host
+        .parse()
+        .map_err(|_| ExpectedRequestError::invalid_input("Device address is malformed"))?;
+    fetch_device_info_at_port(address.host(), address.port(), config).await
+}
+
+pub async fn fetch_device_info_at_port(
+    host: &str,
+    port: u16,
+    config: Arc<ClientConfig>,
+) -> Result<SanitizedDeviceInfo> {
+    let uri: Uri = device_url(host, port, DeviceScheme::Https, "/device-info")?
+        .as_str()
+        .parse()
         .context("Invalid URL format")?;
 
-    let mut sender = create_https_client(host.to_owned(), 7863, config)
+    let mut sender = create_https_client(host.to_owned(), port, config)
         .await
         .context("Failed to create HTTPS client")?;
 
@@ -55,7 +171,12 @@ struct RegisterRequest {
     fingerprint: String,
     alias: String,
     device_model: String,
-    device_type: String,
+    device_type: DeviceType,
+}
+
+#[derive(Deserialize)]
+struct RegisterErrorResponse {
+    code: String,
 }
 
 pub async fn register_device(
@@ -65,16 +186,18 @@ pub async fn register_device(
     fingerprint: String,
     alias: String,
     device_model: String,
-    device_type: String,
+    device_type: DeviceType,
 ) -> Result<()> {
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(format!("{host}:7863"))
-        .path_and_query("/register")
-        .build()
+    let address: DeviceAddress = host
+        .parse()
+        .map_err(|_| ExpectedRequestError::invalid_input("Device address is malformed"))?;
+    let uri: Uri = address
+        .url(DeviceScheme::Https, "/register")?
+        .as_str()
+        .parse()
         .context("Invalid URL format")?;
 
-    let mut sender = create_https_client(host.to_owned(), 7863, config)
+    let mut sender = create_https_client(address.host().to_owned(), address.port(), config)
         .await
         .context("Failed to create HTTPS client")?;
 
@@ -104,6 +227,17 @@ pub async fn register_device(
     let error_body = response.into_body().collect().await?.to_bytes();
 
     if status != StatusCode::CREATED {
+        if let Ok(error) = serde_json::from_slice::<RegisterErrorResponse>(&error_body) {
+            match error.code.as_str() {
+                "public_key_mismatch" => {
+                    return Err(ExpectedRequestError::PublicKeyMismatch.into());
+                }
+                "fingerprint_conflict" => {
+                    return Err(ExpectedRequestError::RegistrationConflict.into());
+                }
+                _ => {}
+            }
+        }
         let error_message = String::from_utf8_lossy(&error_body);
         return Err(anyhow!(
             "Registration failed with status code {}: {}",
@@ -127,17 +261,19 @@ pub async fn check_fingerprint(
     config: Arc<ClientConfig>,
     fingerprint: &str,
 ) -> Result<CheckFingerprintResponse> {
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(format!("{host}:7863"))
-        .path_and_query(format!(
-            "/check-fingerprint?fingerprint={}",
-            encode(fingerprint)
-        ))
-        .build()
+    let address: DeviceAddress = host
+        .parse()
+        .map_err(|_| ExpectedRequestError::invalid_input("Device address is malformed"))?;
+    let uri: Uri = address
+        .url(
+            DeviceScheme::Https,
+            &format!("/check-fingerprint?fingerprint={}", encode(fingerprint)),
+        )?
+        .as_str()
+        .parse()
         .context("Invalid URL format")?;
 
-    let mut sender = create_https_client(host.to_owned(), 7863, config)
+    let mut sender = create_https_client(address.host().to_owned(), address.port(), config)
         .await
         .context("Failed to create HTTPS client")?;
 
@@ -172,4 +308,15 @@ pub async fn check_fingerprint(
         serde_json::from_slice(&body).context("Failed to parse fingerprint check response")?;
 
     Ok(response)
+}
+
+/// The approval a server reports for the checked device. A device the server does not know
+/// counts as pending, so it is never offered as approved.
+pub fn reported_status(response: &CheckFingerprintResponse) -> ClientStatus {
+    match response.status.as_str() {
+        "APPROVED" => ClientStatus::Approved,
+        "PENDING" => ClientStatus::Pending,
+        "BLOCKED" => ClientStatus::Blocked,
+        _ => ClientStatus::Pending,
+    }
 }

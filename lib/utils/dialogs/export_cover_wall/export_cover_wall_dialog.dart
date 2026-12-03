@@ -3,10 +3,10 @@ import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:fast_file_picker/fast_file_picker.dart';
 import 'package:file_selector/file_selector.dart' show XTypeGroup;
 
 import '../../../utils/l10n.dart';
+import '../../api/request_failure.dart';
 import '../../../utils/dialogs/unavailable_dialog_on_band.dart';
 import '../../../widgets/no_shortcuts.dart';
 import '../../../widgets/responsive_dialog_actions.dart';
@@ -21,6 +21,7 @@ import 'utils/render_cover_wall.dart';
 import 'constants/size_items.dart';
 import 'constants/frame_item.dart';
 import 'constants/background_item.dart';
+import '../file_dialog/pick_files.dart';
 
 class ExportCoverWallDialog extends StatefulWidget {
   final List<(String, String)> queries;
@@ -39,14 +40,17 @@ class ExportCoverWallDialog extends StatefulWidget {
 }
 
 class ExportCoverWallDialogState extends State<ExportCoverWallDialog> {
+  bool _exportPending = false;
   bool isLoading = false;
   double progress = 0;
+  String? failure;
 
   Playlist? playlist;
 
   final SelectInputController ratioController = SelectInputController('16 9');
-  final SelectInputController backgroundController =
-      SelectInputController('dark');
+  final SelectInputController backgroundController = SelectInputController(
+    'dark',
+  );
   final SelectInputController frameController = SelectInputController('enable');
 
   @override
@@ -70,6 +74,7 @@ class ExportCoverWallDialogState extends State<ExportCoverWallDialog> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (failure != null) Text(failure!),
               SelectButtonsSection(
                 controller: ratioController,
                 title: S.of(context).ratio,
@@ -122,50 +127,62 @@ class ExportCoverWallDialogState extends State<ExportCoverWallDialog> {
   }
 
   Future<void> onConfirmPressed() async {
-    final Directory appDocumentsDir = await getApplicationDocumentsDirectory();
+    if (_exportPending) return;
+    _exportPending = true;
+    final strings = S.of(context);
 
-    final String? path = await FastFilePicker.pickSaveFile(
-      suggestedName: '${widget.title}.png',
-      initialDirectory: appDocumentsDir.path,
-      acceptedTypeGroups: const [
-        XTypeGroup(
-          label: 'images',
-          extensions: <String>['png'],
-        )
-      ],
-    );
+    String? errorMessage;
+    try {
+      final documents = await getApplicationDocumentsDirectory();
+      if (!mounted) return;
+      final path = await pickSaveFile(
+        context,
+        suggestedName: '${widget.title}.png',
+        initialDirectory: documents.path,
+        acceptedTypeGroups: const [
+          XTypeGroup(label: 'images', extensions: <String>['png']),
+        ],
+      );
+      if (path == null || !mounted) return;
 
-    if (path == null) return;
+      setState(() {
+        isLoading = true;
+        failure = null;
+      });
+      final image = await renderCoverWall(
+        widget.queries,
+        parseSize(ratioController.selectedValue ?? '16 9'),
+        backgroundController.selectedValue == 'light'
+            ? Colors.white
+            : Colors.black,
+        frameController.selectedValue == 'enable',
+        backgroundController.selectedValue == 'light'
+            ? Colors.black
+            : Colors.white,
+        onProgress,
+      );
 
-    setState(() {
-      isLoading = true;
-    });
-
-    final image = await renderCoverWall(
-      widget.queries,
-      parseSize(ratioController.selectedValue ?? '16 9'),
-      backgroundController.selectedValue == 'light'
-          ? Colors.white
-          : Colors.black,
-      frameController.selectedValue == 'enable',
-      backgroundController.selectedValue == 'light'
-          ? Colors.black
-          : Colors.white,
-      onProgress,
-    );
-
-    final pngBytes = await image.toByteData(
-      format: ui.ImageByteFormat.png,
-    );
-
-    File(path).writeAsBytesSync(
-      pngBytes!.buffer.asInt8List(),
-    );
-
-    setState(() {
-      isLoading = false;
-    });
-
-    widget.$close(null);
+      if (image == null) {
+        errorMessage = strings.noCoverArtToExport;
+        return;
+      }
+      try {
+        final png = await image.toByteData(format: ui.ImageByteFormat.png);
+        await File(path).writeAsBytes(png!.buffer.asUint8List());
+      } finally {
+        image.dispose();
+      }
+      if (mounted) widget.$close(null);
+    } catch (error) {
+      errorMessage = requestErrorText(strings, error);
+    } finally {
+      _exportPending = false;
+      if (mounted) {
+        setState(() {
+          failure = errorMessage;
+          isLoading = false;
+        });
+      }
+    }
   }
 }

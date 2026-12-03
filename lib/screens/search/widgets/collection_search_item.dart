@@ -7,6 +7,7 @@ import '../../../utils/router/router_name.dart';
 import '../../../utils/router/query_tracks_parameter.dart';
 import '../../../utils/context_menu/collection_item_context_menu.dart';
 import '../../../widgets/tile/flip_cover_grid.dart';
+import '../../../widgets/tile/utils/sorted_cover_paths.dart';
 import '../../../widgets/start_screen/utils/internal_collection.dart';
 import '../../../screens/search/widgets/search_card.dart';
 import '../../../bindings/bindings.dart';
@@ -30,7 +31,7 @@ class CollectionSearchItem extends SearchCard {
 class CollectionSearchItemState extends SearchCardState<CollectionSearchItem> {
   @override
   void onPressed(BuildContext context) {
-    $replace(
+    $push(
       '/${collectionTypeToRouterName(widget.collectionType)}/detail',
       arguments: QueryTracksParameter(getItemId(), getItemTitle()),
     );
@@ -71,7 +72,7 @@ class CollectionSearchItemState extends SearchCardState<CollectionSearchItem> {
       height: size,
       child: FlipCoverGrid(
         id: getItemTitle(),
-        paths: widget.item.coverArtMap.values.toList(),
+        paths: sortedCoverArtPaths(widget.item.coverArtMap),
         emptyTileType: BoringAvatarType.bauhaus,
       ),
     );

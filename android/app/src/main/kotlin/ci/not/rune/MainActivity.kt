@@ -1,5 +1,10 @@
 package ci.not.rune
 
+import android.content.Context
+import android.content.Intent
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.GLES20
 import android.os.Bundle
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
@@ -8,6 +13,9 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity: FlutterActivity() {
     private var popChannel: MethodChannel? = null
+    private var gpuInfoChannel: MethodChannel? = null
+    private var systemVolume: SystemVolume? = null
+    private var documentTreeRecovery: DocumentTreeRecovery? = null
 
     companion object {
         init {
@@ -16,21 +24,103 @@ class MainActivity: FlutterActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        check(initializeContext(applicationContext)) { "Could not retain the Android application context" }
         super.onCreate(savedInstanceState)
-        initializeContext(this)
     }
 
-    override fun onDestroy() {
-        releaseContext()
-        super.onDestroy()
-    }
-
-    private external fun initializeContext(context: Any)
-    private external fun releaseContext()
+    private external fun initializeContext(context: Context): Boolean
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        documentTreeRecovery = DocumentTreeRecovery(this, flutterEngine.dartExecutor.binaryMessenger)
+        // Apple Music, in a build that includes it.
+        appleMusicPlugin()?.let { flutterEngine.plugins.add(it) }
         popChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/pop")
+
+        // The system volume, which Rune's volume control stands for while a platform host plays.
+        systemVolume = SystemVolume(applicationContext).also {
+            it.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
+
+        gpuInfoChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/gpu_info")
+        gpuInfoChannel?.setMethodCallHandler { call, result ->
+            if (call.method == "getRendererGpu") {
+                result.success(queryRendererGpu())
+            } else {
+                result.notImplemented()
+            }
+        }
+    }
+
+    private fun queryRendererGpu(): String? {
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (display == EGL14.EGL_NO_DISPLAY) return null
+
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return null
+
+        val previousContext = EGL14.eglGetCurrentContext()
+        val previousDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val previousRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+
+        val configAttribs = intArrayOf(
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
+            numConfigs[0] <= 0 || configs[0] == null
+        ) {
+            return null
+        }
+
+        val surfaceAttribs = intArrayOf(
+            EGL14.EGL_WIDTH, 1,
+            EGL14.EGL_HEIGHT, 1,
+            EGL14.EGL_NONE
+        )
+        val surface = EGL14.eglCreatePbufferSurface(display, configs[0], surfaceAttribs, 0)
+        if (surface == null || surface == EGL14.EGL_NO_SURFACE) return null
+
+        val contextAttribs = intArrayOf(
+            EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL14.EGL_NONE
+        )
+        val context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+            EGL14.eglDestroySurface(display, surface)
+            return null
+        }
+
+        var renderer: String? = null
+        try {
+            if (EGL14.eglMakeCurrent(display, surface, surface, context)) {
+                renderer = GLES20.glGetString(GLES20.GL_RENDERER)
+            }
+        } finally {
+            EGL14.eglMakeCurrent(display, previousDraw, previousRead, previousContext)
+            EGL14.eglDestroyContext(display, context)
+            EGL14.eglDestroySurface(display, surface)
+        }
+        return renderer
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        documentTreeRecovery?.detach()
+        documentTreeRecovery = null
+        systemVolume?.detach()
+        systemVolume = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == DocumentTreeRecovery.REQUEST_CODE) {
+            documentTreeRecovery?.onResult(resultCode, data)
+        } else {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     /**

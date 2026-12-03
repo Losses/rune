@@ -1,8 +1,10 @@
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:flutter/material.dart';
 
 import '../utils/query_list.dart';
 import '../utils/router/query_tracks_parameter.dart';
+import '../utils/router/artist_section_parameter.dart';
+import '../screens/artist/artist_detail.dart';
+import '../screens/artist/artist_section_albums_provider.dart';
 
 import '../routes/home.dart' as home;
 import '../routes/mixes.dart' as mixes;
@@ -17,6 +19,7 @@ import '../routes/query_tracks.dart' as query_tracks;
 import '../routes/library_home.dart' as library_home;
 
 import '../bindings/bindings.dart';
+import '../utils/router/router_transition_parameter.dart';
 
 final Map<String, WidgetBuilder> routes = {
   '/': (context) => const home.HomePage(),
@@ -32,12 +35,32 @@ final Map<String, WidgetBuilder> routes = {
       throw "Invalid router parameters";
     }
 
+    return artistDetailPage(context, arguments);
+  },
+  '/artists/section': (context) {
+    final arguments = getArtistSectionParameter();
+    if (arguments is! ArtistSectionParameter) {
+      throw "Invalid router parameters";
+    }
+
     return query_tracks.QueryTracksPage(
-      queries: QueryList(
-        [("lib::artist", arguments.id.toString())],
+      queries: arguments.queries,
+      title: null,
+      mode: null,
+    );
+  },
+  '/artists/albums': (context) {
+    final arguments = getArtistSectionParameter();
+    if (arguments is! ArtistSectionParameter) {
+      throw "Invalid router parameters";
+    }
+
+    return collections.CollectionPage(
+      collectionType: CollectionType.album,
+      createProvider: () => ArtistSectionAlbumsProvider(
+        queries: arguments.queries,
+        title: arguments.title,
       ),
-      title: arguments.title,
-      mode: 99,
     );
   },
   '/albums': (context) => const collections.CollectionPage(
@@ -58,7 +81,7 @@ final Map<String, WidgetBuilder> routes = {
         ],
       ),
       title: arguments.title,
-      mode: 99,
+      mode: null,
     );
   },
   '/genres': (context) => const collections.CollectionPage(
@@ -79,7 +102,7 @@ final Map<String, WidgetBuilder> routes = {
         ],
       ),
       title: arguments.title,
-      mode: 99,
+      mode: null,
     );
   },
   '/playlists': (context) => const collections.CollectionPage(
@@ -97,7 +120,7 @@ final Map<String, WidgetBuilder> routes = {
         [("lib::playlist", arguments.id.toString())],
       ),
       title: arguments.title,
-      mode: 99,
+      mode: null,
     );
   },
   '/mixes': (context) => const collections.CollectionPage(
@@ -118,8 +141,14 @@ final Map<String, WidgetBuilder> routes = {
   '/tracks': (context) => const tracks.TracksPage(),
   '/settings': (context) => const settings.SettingsHomePage(),
   '/settings/library': (context) => const settings.SettingsLibraryPage(),
-  '/settings/neighbors': (context) => const settings.SettingsNeighborsPage(),
-  '/settings/server': (context) => const settings.SettingsServerPage(),
+  '/settings/device-access': (context) {
+    final client = getRouterTransitionParameter()?.parameters;
+    if (client is! ClientSummary) throw 'Invalid router parameters';
+    return settings.SettingsDeviceAccessPage(client: client);
+  },
+  '/settings/devices': (context) => const settings.SettingsDevicesPage(),
+  '/settings/neighbors': (context) => const settings.SettingsDevicesPage(),
+  '/settings/server': (context) => const settings.SettingsDevicesPage(),
   '/settings/system': (context) => const settings.SettingsAnalysis(),
   '/settings/theme': (context) => const settings.SettingsTheme(),
   '/settings/language': (context) => const settings.SettingsLanguage(),

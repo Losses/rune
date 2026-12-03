@@ -82,6 +82,8 @@ However, for users with specific needs, you can choose to build your own binary 
 
 If you want to compile your own binary package. The [documentation](https://github.com/Losses/rune/blob/master/documents/compiling.md) and [CI scripts](https://github.com/Losses/rune/blob/master/.github/workflows/build.yml) serve as excellent references.
 
+The [application scaling documentation](documents/application-scaling.md) describes how to implement and test interface scaling.
+
 Additionally, when using these unofficial sources, **you still need to purchase a license to become a genuine user**.
 
 ## Release Policy
@@ -108,6 +110,7 @@ We extend our gratitude to the open-source project [Meyda](https://github.com/me
 
 ## License
 
-This project is licensed under the MPL License.
+- **Source Code**: Licensed under the [Mozilla Public License 2.0](LICENSE) (MPL-2.0).
+- **Assets & Media**: Licensed under the [Rune Asset License, Version 1.0](assets/LICENSE). See [assets/NOTICE](assets/NOTICE) for scope, third-party font licenses, and trademark carve-out notices.
 
 [^1]: All mentioned Microsoft products are trademarks of Microsoft. This project is not affiliated with Microsoft, and the founders of this project are not Microsoft employees.

@@ -6,8 +6,10 @@ import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../bindings/bindings.dart';
 import '../../utils/ax_shadow.dart';
 import '../../utils/format_time.dart';
+import '../../utils/kept_clear.dart';
 import '../../utils/api/play_next.dart';
 import '../../utils/api/play_previous.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
@@ -98,6 +100,27 @@ class CoverArtDiskState extends State<CoverArtDisk>
     return current + diff * t;
   }
 
+  // Below these the disk is where it goes: it stops moving until the music
+  // plays, a drag starts, or where it goes changes.
+  static const double _restAngle = 1e-3;
+  static const double _restOffset = 0.1;
+
+  double _angleDistance(double current, double target) {
+    double diff = (target - current) % (2 * pi);
+    if (diff > pi) diff -= 2 * pi;
+    return diff.abs();
+  }
+
+  bool _atRest(bool playing) {
+    return !playing &&
+        !_isDragging &&
+        _angleDistance(_currentRotation, _targetRotation) < _restAngle &&
+        (_finalOffsetX - (0 - _baseOffsetX + _targetDragOffsetX)).abs() <
+            _restOffset &&
+        (_finalOffsetY - (0 - _baseOffsetY + _targetDragOffsetY)).abs() <
+            _restOffset;
+  }
+
   void _onTick(Duration _) {
     final now = DateTime.now();
     if (_lastUpdateTime != null) {
@@ -105,14 +128,28 @@ class CoverArtDiskState extends State<CoverArtDisk>
         context,
         listen: false,
       ).playbackStatus;
+      final playing = status.state == PlaybackState.playing;
       final elapsed =
           now.difference(_lastUpdateTime!).inMicroseconds /
           Duration.microsecondsPerSecond;
 
-      if (status.state == 'Playing') {
+      if (playing) {
         // Update target angle
         _targetRotation += radiansPerSecond * elapsed;
         _targetRotation %= (2 * pi);
+      }
+
+      if (_atRest(playing)) {
+        // The ticker restarts from build, which every change that moves the
+        // disk goes through.
+        setState(() {
+          _currentRotation = _targetRotation;
+          _finalOffsetX = 0 - _baseOffsetX + _targetDragOffsetX;
+          _finalOffsetY = 0 - _baseOffsetY + _targetDragOffsetY;
+        });
+        _ticker.stop();
+        _lastUpdateTime = null;
+        return;
       }
 
       setState(() {
@@ -185,11 +222,33 @@ class CoverArtDiskState extends State<CoverArtDisk>
   double _targetDragOffsetY = 0.0;
 
   Offset? _startPosition;
+  Offset? _startLocalPosition;
   static const double _dragThreshold = 10.0;
   static const double dragLerpFactor = 0.15;
 
   double _finalOffsetX = 0.0;
   double _finalOffsetY = 0.0;
+  Size? _viewportSize;
+  double? _pixelRatio;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = MediaQuery.sizeOf(context);
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    if (_viewportSize != null &&
+        (size != _viewportSize || ratio != _pixelRatio)) {
+      _startPosition = null;
+      _startLocalPosition = null;
+      _isDragging = false;
+      _targetDragOffsetX = 0;
+      _targetDragOffsetY = 0;
+      _finalOffsetX = 0;
+      _finalOffsetY = 0;
+    }
+    _viewportSize = size;
+    _pixelRatio = ratio;
+  }
 
   _onPressed() {
     showCoverArtWall();
@@ -206,6 +265,8 @@ class CoverArtDiskState extends State<CoverArtDisk>
   void _handlePointerDown(PointerDownEvent event) {
     _pointerDownButton = event.buttons;
     _startPosition = event.position;
+    final box = (context.findRenderObject() as RenderBox).parent as RenderBox;
+    _startLocalPosition = box.globalToLocal(event.position);
     _targetDragOffsetX = 0;
     _targetDragOffsetY = 0;
     _isDragging = false;
@@ -222,6 +283,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
     }
 
     if (_isDragging) {
+      final box = (context.findRenderObject() as RenderBox).parent as RenderBox;
+      final localDelta =
+          _startLocalPosition! - box.globalToLocal(event.position);
       setState(() {
         final isCar = Provider.of<ResponsiveProvider>(
           context,
@@ -230,9 +294,9 @@ class CoverArtDiskState extends State<CoverArtDisk>
 
         if (isCar) {
           _targetDragOffsetX = 0;
-          _targetDragOffsetY = delta.dy;
+          _targetDragOffsetY = localDelta.dy;
         } else {
-          _targetDragOffsetX = delta.dx;
+          _targetDragOffsetX = localDelta.dx;
           _targetDragOffsetY = 0;
         }
       });
@@ -240,6 +304,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
   }
 
   void _handlePointerUp(PointerUpEvent event) {
+    if (_startPosition == null) return;
     if (_isDragging) {
       // Check if the switch is triggered
       final size = min(
@@ -276,6 +341,7 @@ class CoverArtDiskState extends State<CoverArtDisk>
       _showContextMenu(event);
     }
     _startPosition = null;
+    _startLocalPosition = null;
   }
 
   _showContextMenu(PointerUpEvent event) {
@@ -337,6 +403,10 @@ class CoverArtDiskState extends State<CoverArtDisk>
         ? screen.height / 2 + size * 1.2
         : (screen.height / 2) + screen.height / 6;
 
+    if (!_ticker.isTicking && !_atRest(status.state == PlaybackState.playing)) {
+      _ticker.start();
+    }
+
     const radius = 512;
 
     Color borderColor;
@@ -357,9 +427,13 @@ class CoverArtDiskState extends State<CoverArtDisk>
       borderColor = theme.resources.controlStrokeColorSecondary;
     }
 
+    final keptClear = context.keptClear;
     return Positioned(
-      right: _finalOffsetX,
-      bottom: _finalOffsetY,
+      // In the car layouts the disk peeks in from the right edge, clear of a
+      // notch there. Elsewhere it rises from the bottom edge, clear of
+      // Android's navigation bar there.
+      right: isCar ? _finalOffsetX + keptClear.right : _finalOffsetX,
+      bottom: isCar ? _finalOffsetY : _finalOffsetY + keptClear.bottom,
       child: Transform(
         transform: Matrix4.identity()
           ..scaleByDouble(0.9, 0.9, 0.9, 1.0)
@@ -369,6 +443,15 @@ class CoverArtDiskState extends State<CoverArtDisk>
           onPointerDown: _handlePointerDown,
           onPointerMove: _handlePointerMove,
           onPointerUp: _handlePointerUp,
+          onPointerCancel: (_) {
+            _startPosition = null;
+            _startLocalPosition = null;
+            setState(() {
+              _isDragging = false;
+              _targetDragOffsetX = 0;
+              _targetDragOffsetY = 0;
+            });
+          },
           child: FlyoutTarget(
             key: _contextAttachKey,
             controller: _contextController.controller,

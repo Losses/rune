@@ -1,8 +1,12 @@
 import Cocoa
-import FlutterMacOS
+@preconcurrency import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
+  nonisolated override init() {
+    super.init()
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return false
   }

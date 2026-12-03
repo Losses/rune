@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Arg, Command};
-use rand::Rng;
+use rand::RngExt;
 use scrobbling::{
     ScrobblingClient, ScrobblingTrack, last_fm::LastFmClient, libre_fm::LibreFmClient,
     listen_brainz::ListenBrainzClient,
@@ -56,49 +56,50 @@ async fn main() -> Result<()> {
     let action = matches.get_one::<String>("action").unwrap();
 
     let track = ScrobblingTrack {
+        library_id: None,
         artist: "Random Artist".to_string(),
         track: "Random Track".to_string(),
         album: Some("Random Album".to_string()),
         album_artist: Some("Random Album Artist".to_string()),
-        duration: Some(rand::thread_rng().gen_range(180..300)),
+        duration: Some(rand::rng().random_range(180..300) as f64),
         timestamp: None,
     };
 
-    let response = match service.as_str() {
+    match service.as_str() {
         "lastfm" => {
             let mut client = LastFmClient::new(api_key.to_string(), api_secret.to_string())?;
             client.authenticate(username, password).await?;
             if action == "nowplaying" {
-                client.update_now_playing(&track).await?
+                client.update_now_playing(&track).await?;
             } else {
-                client.scrobble(&track).await?
+                client.scrobble(&track).await?;
             }
         }
         "librefm" => {
             let mut client = LibreFmClient::new()?;
             client.authenticate(username, password).await?;
             if action == "nowplaying" {
-                client.update_now_playing(&track).await?
+                client.update_now_playing(&track).await?;
             } else {
-                client.scrobble(&track).await?
+                client.scrobble(&track).await?;
             }
         }
         "listenbrainz" => {
             let mut client = ListenBrainzClient::new()?;
             client.authenticate(username, password).await?;
             if action == "nowplaying" {
-                client.update_now_playing(&track).await?
+                client.update_now_playing(&track).await?;
             } else {
-                client.scrobble(&track).await?
+                client.scrobble(&track).await?;
             }
         }
         _ => {
             eprintln!("Unsupported service: {}", { service });
             return Ok(());
         }
-    };
+    }
 
-    println!("Response: {:?}", response.text().await?);
+    println!("Completed {action} request for {service}");
 
     Ok(())
 }

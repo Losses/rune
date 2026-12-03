@@ -1,41 +1,98 @@
+use crate::actions::{
+    file::{
+        MANAGED_AUDIO_DIRECTORY, get_file_ids_by_descriptions, is_managed_directory, remove_track,
+    },
+    logging::{LogLevel, insert_log},
+};
+use crate::connection::RUNE_INDEX_DIRECTORY;
+use crate::entities::music_metadata::{
+    audio as catalog_audio, credits as catalog_credits, values as catalog_values,
+};
+use crate::entities::{
+    media_analysis, media_files, portable_albums, portable_artists, source_tags,
+    sync_download_jobs, sync_download_jobs::Column,
+};
+use crate::error::ExpectedError;
+use sea_orm::sqlx::Error;
+use sea_orm::{ExprTrait, sea_query::Query};
+use std::collections::HashSet;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use sea_orm::{
-    ActiveValue, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
-    entity::prelude::*,
+    ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    TransactionTrait, entity::prelude::*,
 };
 use tokio_util::sync::CancellationToken;
 
-use ::fsio::{FsIo, FsNode};
+use ::fsio::{
+    FsIo, FsNode, StorageLocation, is_document_provider_error, is_document_scan_interrupted,
+};
 use ::metadata::{
     describe::{FileDescription, describe_file},
     reader::get_metadata,
+    resolve::read_local,
     scanner::AudioScanner,
 };
 
-use crate::actions::{
-    collection::CollectionQueryType,
-    cover_art::remove_cover_art_by_file_id,
-    file::get_file_ids_by_descriptions,
-    index::{index_media_files, perform_library_maintenance},
-    logging::{LogLevel, insert_log},
-    search::{add_term, remove_term},
-};
-use crate::entities::{
-    albums, artists, media_file_albums, media_file_artists, media_files, media_metadata,
-};
-
-use super::cover_art::get_magic_cover_art_id;
+use super::resolved_metadata;
 use super::utils::DatabaseExecutor;
+use blake3::Hasher;
+use futures::stream::{self, StreamExt};
+use metadata::resolve::LocalMetadata;
+use sea_orm::Condition;
+use sea_orm::DbErr;
+use sea_orm::RuntimeErr;
+use std::collections;
+use tokio::task;
+
+/// Number of file descriptions committed per write transaction during a scan.
+/// Exposed so regression tests can stage a full committed batch before a failure.
+pub const WRITE_BATCH_SIZE: usize = 256;
+
+/// Cumulative raw tag byte budget per write transaction, paired with
+/// `WRITE_BATCH_SIZE` so huge-tag libraries split early and keep peak RAM bounded
+/// while normal libraries still commit full `WRITE_BATCH_SIZE` batches.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+const WRITE_BATCH_MAX_TAG_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const WRITE_BATCH_MAX_TAG_BYTES: usize = 4 * 1024 * 1024;
+
+fn estimated_tag_bytes(metadata: &Option<(FileMetadata, LocalMetadata)>) -> usize {
+    metadata.as_ref().map_or(0, |(file_meta, _)| {
+        file_meta
+            .metadata
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum()
+    })
+}
+
+fn scan_worker_concurrency(fsio: &FsIo) -> usize {
+    if cfg!(target_os = "android") || fsio.storage() != StorageLocation::Local {
+        return 2;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+}
+
+fn scan_read_batch_size(fsio: &FsIo) -> usize {
+    // Remote backends (e.g. WebDAV/S3) stream full files over the network to hash
+    // and parse metadata. Use small batches so scan progress updates frequently
+    // instead of appearing stuck at 0 while waiting for 64 remote files.
+    if fsio.storage() != StorageLocation::Local {
+        return 4;
+    }
+    64
+}
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -43,8 +100,8 @@ pub struct FileMetadata {
     pub metadata: Vec<(String, String)>,
 }
 
-pub fn read_metadata(fs_node: &FsNode) -> Result<FileMetadata> {
-    match get_metadata(fs_node, None)
+pub fn read_metadata(fsio: &FsIo, fs_node: &FsNode) -> Result<FileMetadata> {
+    match get_metadata(fsio, fs_node, None)
         .with_context(|| format!("Unable to read metadata: {:#?}", fs_node.path))
     {
         Ok(metadata) => Ok(FileMetadata {
@@ -56,49 +113,62 @@ pub fn read_metadata(fs_node: &FsNode) -> Result<FileMetadata> {
 }
 
 /// Batch query to check which files have been modified since last database entry
-/// Returns a map of (directory, file_name) -> last_modified timestamp for files that exist in database
+/// Returns a map of (directory, file_name) -> change token for files that exist in database
 pub async fn get_existing_files_modified(
     main_db: &DatabaseConnection,
     file_keys: Vec<(String, String)>, // (directory, file_name)
-) -> Result<std::collections::HashMap<(String, String), String>> {
+) -> Result<collections::HashMap<(String, String), Option<String>>> {
     if file_keys.is_empty() {
-        return Ok(std::collections::HashMap::new());
+        return Ok(HashMap::new());
     }
 
     // Split into chunks to avoid SQL query size limits
     let chunk_size = 500;
-    let mut result = std::collections::HashMap::new();
+    let mut result = HashMap::new();
 
     for chunk in file_keys.chunks(chunk_size) {
-        let mut conditions = sea_orm::Condition::any();
+        let mut conditions = Condition::any();
 
         for (directory, file_name) in chunk {
             conditions = conditions.add(
-                sea_orm::Condition::all()
+                Condition::all()
                     .add(media_files::Column::Directory.eq(directory.clone()))
                     .add(media_files::Column::FileName.eq(file_name.clone())),
             );
         }
 
         let existing_files = media_files::Entity::find()
+            .filter(media_files::Column::LocalAvailable.eq(true))
+            .filter(media_files::Column::ContentHash.is_not_null())
+            .filter(media_files::Column::ContentSize.is_not_null())
+            .filter(Expr::exists(
+                Query::select()
+                    .column(catalog_audio::Column::FileId)
+                    .from(catalog_audio::Entity)
+                    .and_where(
+                        Expr::col(catalog_audio::Column::FileId.as_column_ref())
+                            .eq(Expr::col(media_files::Column::Id.as_column_ref())),
+                    )
+                    .to_owned(),
+            ))
             .filter(conditions)
             .all(main_db)
             .await
             .with_context(|| "Failed to query existing files")?;
 
         for file in existing_files {
-            result.insert((file.directory, file.file_name), file.last_modified);
+            result.insert((file.directory, file.file_name), file.change_token);
         }
     }
 
     Ok(result)
 }
 
-/// Filter out files that haven't been modified based on last_modified timestamps
+/// Filter out files whose change token has not changed.
 /// Returns (files_to_process, skipped_count)
 pub fn filter_modified_files(
     descriptions: Vec<Option<FileDescription>>,
-    existing_modified_map: &std::collections::HashMap<(String, String), String>,
+    existing_change_tokens: &collections::HashMap<(String, String), Option<String>>,
 ) -> (Vec<Option<FileDescription>>, usize) {
     let mut filtered = Vec::new();
     let mut skipped_count = 0;
@@ -108,9 +178,12 @@ pub fn filter_modified_files(
             Some(desc) => {
                 let key = (desc.directory.clone(), desc.file_name.clone());
 
-                if let Some(db_last_modified) = existing_modified_map.get(&key) {
+                if let Some(stored_change_token) = existing_change_tokens.get(&key) {
                     // File exists in database, check if it's been modified
-                    if db_last_modified == &desc.last_modified {
+                    if change_token_is_current(
+                        stored_change_token.as_deref(),
+                        desc.change_token.as_deref(),
+                    ) {
                         // File hasn't been modified, skip it
                         skipped_count += 1;
                         continue;
@@ -127,321 +200,907 @@ pub fn filter_modified_files(
     (filtered, skipped_count)
 }
 
+fn change_token_is_current(stored: Option<&str>, scanned: Option<&str>) -> bool {
+    stored
+        .zip(scanned)
+        .is_some_and(|(stored, scanned)| stored == scanned)
+}
+
+// SQLite constraint failures and explicit row validation reject one record. Connection,
+// query, and I/O failures are fatal even if they occur inside a savepoint.
+pub(crate) fn is_fatal_scan_error(error: &anyhow::Error) -> bool {
+    use std::ops::Deref;
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
+        .any(|db| match db {
+            DbErr::Custom(_) => false,
+            DbErr::Exec(RuntimeErr::SqlxError(error))
+            | DbErr::Query(RuntimeErr::SqlxError(error)) => match error.deref() {
+                Error::Database(error) => !error
+                    .code()
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| code & 0xff == 19),
+                _ => true,
+            },
+            _ => true,
+        })
+}
+
 pub async fn sync_file_descriptions(
     fsio: &FsIo,
     main_db: &DatabaseConnection,
     node_id: &str,
     descriptions: &mut [Option<FileDescription>],
     force: bool,
+    store: &crate::sync::SeaOrmSyncStore,
 ) -> Result<()> {
-    debug!("Starting to process multiple files");
-
-    // Start a transaction
-    let txn = main_db.begin().await?;
-    let mut search_term: Option<(i32, String)> = None;
-
-    let mut update_search_term = |file_id: i32, metadata: &FileMetadata| {
-        if let Some((_, value)) = metadata
-            .metadata
-            .iter()
-            .find(|(key, _)| key == "track_title")
-        {
-            search_term = Some((file_id, value.clone()));
-        } else if let Some(file_name) = metadata.path.file_name() {
-            search_term = Some((file_id, file_name.to_string_lossy().into_owned()))
-        }
+    let mut work = descriptions.to_vec();
+    let mut scan = ScanPass {
+        force,
+        ..Default::default()
     };
+    let outcome =
+        sync_file_descriptions_inner(fsio, main_db, node_id, &mut work, &mut scan, store).await?;
+    resolved_metadata::reconcile_releases(main_db, store, None).await?;
+    for (original, result) in descriptions.iter_mut().zip(work) {
+        if result.is_some() {
+            *original = result;
+        }
+    }
+    if outcome.failed > 0 {
+        anyhow::bail!("Failed to save metadata for {} files", outcome.failed);
+    }
+    Ok(())
+}
 
-    for description in descriptions.iter_mut() {
-        match description {
-            None => continue,
-            Some(description) => {
-                debug!("Processing file: {}", description.file_name.clone());
+#[derive(Default)]
+struct ScanOutcome {
+    saved: usize,
+    failed: usize,
+}
 
-                let existing_file = match media_files::Entity::find()
-                    .filter(media_files::Column::Directory.eq(description.directory.clone()))
-                    .filter(media_files::Column::FileName.eq(description.file_name.clone()))
-                    .one(&txn)
-                    .await
-                    .with_context(|| "Unable to query file")
+#[derive(Default)]
+struct ScanPass<'a> {
+    options: Option<&'a ScanOptions>,
+    force: bool,
+    incomplete_walk: bool,
+    unreadable: HashSet<PathBuf>,
+}
+
+impl ScanPass<'_> {
+    // A file that could not be read must not be removed or mistaken for a move.
+    fn note_read_failure(&mut self, path: &Path, error: &anyhow::Error) {
+        if is_document_provider_error(error) {
+            self.unreadable.insert(path.to_path_buf());
+        }
+    }
+
+    fn known_missing(&self, fsio: &FsIo, path: &Path) -> Result<bool> {
+        if self.incomplete_walk || self.unreadable.contains(path) {
+            return Ok(false);
+        }
+        known_missing(fsio, path)
+    }
+}
+
+async fn sync_file_descriptions_inner(
+    fsio: &FsIo,
+    main_db: &DatabaseConnection,
+    node_id: &str,
+    descriptions: &mut [Option<FileDescription>],
+    pass: &mut ScanPass<'_>,
+    store: &crate::sync::SeaOrmSyncStore,
+) -> Result<ScanOutcome> {
+    let force = pass.force;
+    let scan = pass.options;
+    let concurrency = scan_worker_concurrency(fsio);
+    // Read file contents before taking the write lock. Savepoints isolate bad files.
+    let mut outcome = ScanOutcome::default();
+    let mut rejected = HashSet::new();
+    use sea_orm::QuerySelect;
+    for batch in descriptions.chunks_mut(WRITE_BATCH_SIZE) {
+        let reserved_before: HashSet<(String, String)> = sync_download_jobs::Entity::find()
+            .select_only()
+            .column(Column::Directory)
+            .column(Column::FileName)
+            .into_tuple::<(String, String)>()
+            .all(main_db)
+            .await?
+            .into_iter()
+            .collect();
+        let batch_dirs: Vec<String> = batch
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|d| d.directory.clone()))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut existing_by_path: HashMap<(String, String), media_files::Model> =
+            if batch_dirs.is_empty() {
+                HashMap::new()
+            } else {
+                media_files::Entity::find()
+                    .filter(media_files::Column::Directory.is_in(batch_dirs.clone()))
+                    .all(main_db)
+                    .await?
+                    .into_iter()
+                    .map(|row| ((row.directory.clone(), row.file_name.clone()), row))
+                    .collect()
+            };
+        let mut to_prepare = Vec::new();
+        for (idx, slot) in batch.iter_mut().enumerate() {
+            let Some(description) = slot.as_mut() else {
+                continue;
+            };
+            // Managed copies are verified by file actions and attached after download.
+            // Unreferenced old versions must never become newly authored files.
+            if Path::new(&description.directory).starts_with(MANAGED_AUDIO_DIRECTORY) {
+                if let Err(error) =
+                    super::file::index_cached_download(main_db, store, fsio, description).await
                 {
-                    Ok(file) => file,
-                    Err(e) => {
-                        insert_log(
-                            &txn,
-                            LogLevel::Error,
-                            "actions::metadata::sync_file_descriptions".to_string(),
-                            format!("{e:#?}"),
-                        )
-                        .await?;
-                        continue;
+                    if is_document_scan_interrupted(&error) {
+                        return Err(error);
                     }
-                };
-
-                if let Some(existing_file) = existing_file {
-                    debug!(
-                        "File exists in the database: {}",
-                        description.file_name.clone()
+                    pass.note_read_failure(&description.raw_node.path, &error);
+                    warn!(
+                        "Cannot index cached download {}: {error:#}",
+                        description.file_name
                     );
+                }
+                rejected.insert((description.directory.clone(), description.file_name.clone()));
+                continue;
+            }
+            // The download queue reserves destinations until attachment completes.
+            if reserved_before
+                .contains(&(description.directory.clone(), description.file_name.clone()))
+            {
+                rejected.insert((description.directory.clone(), description.file_name.clone()));
+                continue;
+            }
+            let existing = existing_by_path
+                .remove(&(description.directory.clone(), description.file_name.clone()));
+            let resolved = match &existing {
+                Some(file) => resolved_metadata::contains(main_db, file.id).await?,
+                None => false,
+            };
+            if !force
+                && resolved
+                && existing.as_ref().is_some_and(|file| {
+                    file.local_available
+                        && file.content_hash.is_some()
+                        && file.content_size.is_some()
+                        && change_token_is_current(
+                            file.change_token.as_deref(),
+                            description.change_token.as_deref(),
+                        )
+                })
+            {
+                // Keep the accepted description so a single-file scan can revisit its CUE.
+                continue;
+            }
 
-                    // File exists in the database
-                    if existing_file.last_modified == description.last_modified && !force {
-                        // If the file's last modified date hasn't changed, skip it
-                        debug!(
-                            "File's last modified date hasn't changed ({}), skipping: {}",
-                            existing_file.last_modified,
-                            description.file_name.clone()
-                        );
-                        continue;
-                    } else {
-                        // If the file's last modified date has changed, check the hash
-                        debug!(
-                            "File's last modified date has changed ({} -> {}), checking hash: {}",
-                            existing_file.last_modified,
-                            description.last_modified,
-                            description.file_name.clone()
-                        );
+            to_prepare.push((idx, description.clone(), existing, resolved));
+        }
 
-                        let new_hash = match description.get_crc(fsio).with_context(|| {
-                            format!("Failed to get CRC: {}", description.file_name)
-                        }) {
-                            Ok(hash) => hash,
-                            Err(e) => {
-                                error!("{e:?}");
-                                insert_log(
-                                    &txn,
-                                    LogLevel::Error,
-                                    "actions::metadata::sync_file_descriptions".to_string(),
-                                    format!("{e:#?}"),
-                                )
-                                .await?;
-                                continue;
-                            }
-                        };
-
-                        if existing_file.file_hash == new_hash && !force {
-                            // If the hash is the same, update the last modified date
-                            debug!(
-                                "File hash is the same, updating last modified date: {}",
-                                description.file_name.clone()
-                            );
-
-                            if let Err(e) = update_last_modified(&txn, &existing_file, description)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to update last modified: {}",
-                                        description.file_name.clone(),
-                                    )
-                                })
-                            {
-                                error!("{e:?}");
-                                insert_log(
-                                    &txn,
-                                    LogLevel::Error,
-                                    "actions::metadata::sync_file_descriptions".to_string(),
-                                    format!("{e:#?}"),
-                                )
-                                .await?;
-                                continue;
-                            }
-
-                            if let Err(e) = unlink_cover_art(&txn, &existing_file)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to unlink cover art modified: {}",
-                                        description.file_name.clone(),
-                                    )
-                                })
-                            {
-                                error!("{e:?}");
-                                insert_log(
-                                    &txn,
-                                    LogLevel::Error,
-                                    "actions::metadata::sync_file_descriptions".to_string(),
-                                    format!("{e:#?}"),
-                                )
-                                .await?;
-                                continue;
-                            }
+        let prepared_items = stream::iter(to_prepare)
+            .map(|(idx, mut prepared, existing, resolved)| {
+                let fs = fsio.clone();
+                let fs_disc = fsio.clone();
+                let old_hash = existing.as_ref().and_then(|file| file.content_hash.clone());
+                async move {
+                    let result = task::spawn_blocking(move || -> Result<_> {
+                        let mut hasher = Hasher::new();
+                        let size = prepared.compute_crc_streaming(&fs, |chunk| {
+                            hasher.update(chunk);
+                        })?;
+                        let size =
+                            i64::try_from(size).context("File size exceeds supported range")?;
+                        let digest = hasher.finalize().to_hex().to_string();
+                        let metadata = if !force && resolved && old_hash.as_ref() == Some(&digest) {
+                            None
                         } else {
-                            if force {
-                                info!("Force scanning triggered: {}", existing_file.id);
-                            }
-
-                            // If the hash is different, update the metadata
-                            debug!(
-                                "File hash is different, updating metadata: {}",
-                                description.file_name.clone()
+                            let root = prepared
+                                .lib_path
+                                .as_deref()
+                                .unwrap_or_else(|| Path::new(""));
+                            let resolved = read_local(&fs, &prepared.raw_node, root)?;
+                            let metadata =
+                                metadata::reader::legacy_tags(&resolved.diagnostics.raw_tags, None);
+                            prepared.set_codec_information(
+                                resolved
+                                    .audio
+                                    .sample_rate
+                                    .context("Audio stream has no sample rate")?,
+                                resolved.audio.base.duration_ms.unwrap_or_default() as f64 / 1000.0,
                             );
-
-                            if let Err(e) = update_file_codec_information(
-                                fsio,
-                                &txn,
-                                &existing_file,
-                                description,
-                            )
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "Failed to update file codec information: {}",
-                                    description.file_name.clone(),
-                                )
-                            }) {
-                                error!("{e:?}");
-                                insert_log(
-                                    &txn,
-                                    LogLevel::Error,
-                                    "actions::metadata::sync_file_descriptions".to_string(),
-                                    format!("{e:#?}"),
-                                )
-                                .await?;
-                                continue;
+                            Some((
+                                FileMetadata {
+                                    path: prepared.raw_node.path.clone(),
+                                    metadata,
+                                },
+                                resolved,
+                            ))
+                        };
+                        Ok((prepared, metadata, digest, size))
+                    })
+                    .await
+                    .context("Metadata worker failed");
+                    let result = match result {
+                        Ok(Ok((prepared, mut metadata, digest, size))) => {
+                            if let Some((_, resolved)) = &mut metadata {
+                                resolved.discover_resources(&fs_disc).await;
                             }
+                            Ok(Ok((prepared, metadata, digest, size)))
+                        }
+                        other => other,
+                    };
+                    (idx, existing, result)
+                }
+            })
+            .buffered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
 
-                            let file_metadata =
-                                read_metadata(&description.raw_node).with_context(|| {
-                                    format!(
-                                        "Unable to parse file metadata: {:?}",
-                                        description.rel_path
-                                    )
-                                });
+        let mut unpacked = Vec::with_capacity(prepared_items.len());
+        let mut new_digests = HashSet::new();
+        for (idx, existing, joined) in prepared_items {
+            let description = batch[idx]
+                .as_mut()
+                .expect("prepared index points to Some description");
+            let prepared = joined?;
+            let (prepared, metadata, digest, size) = match prepared {
+                Ok(value) => value,
+                Err(e) if is_document_scan_interrupted(&e) => return Err(e),
+                Err(e) => {
+                    pass.note_read_failure(&description.raw_node.path, &e);
+                    error!("Failed to prepare {}: {e:#}", description.file_name);
+                    outcome.failed += 1;
+                    rejected.insert((description.directory.clone(), description.file_name.clone()));
+                    continue;
+                }
+            };
+            if existing.is_none() && prepared.lib_path.is_some() {
+                new_digests.insert(digest.clone());
+            }
+            unpacked.push((idx, existing, prepared, metadata, digest, size));
+        }
+        let mut moved_hashes: HashSet<String> = HashSet::new();
+        if !new_digests.is_empty() {
+            let digest_vec: Vec<String> = new_digests.into_iter().collect();
+            for chunk in digest_vec.chunks(64) {
+                let rows = media_files::Entity::find()
+                    .select_only()
+                    .column(media_files::Column::ContentHash)
+                    .filter(media_files::Column::ContentHash.is_in(chunk.iter().cloned()))
+                    .into_tuple::<Option<String>>()
+                    .all(main_db)
+                    .await?;
+                moved_hashes.extend(rows.into_iter().flatten());
+            }
+        }
 
-                            match file_metadata {
-                                Ok(x) => {
-                                    if let Err(e) = update_file_metadata(
-                                        fsio,
-                                        &txn,
-                                        node_id,
-                                        &existing_file,
-                                        description,
-                                        &x,
-                                    )
-                                    .await
-                                    .with_context(|| {
-                                        format!(
-                                            "Failed to update file metadata: {}",
-                                            description.file_name.clone(),
-                                        )
-                                    }) {
-                                        error!("{e:?}");
-                                        insert_log(
-                                            &txn,
-                                            LogLevel::Error,
-                                            "actions::metadata::sync_file_descriptions".to_string(),
-                                            format!("{e:#?}"),
-                                        )
-                                        .await?;
-                                        continue;
-                                    }
+        let mut ready_indices = Vec::new();
+        for (idx, mut existing, prepared, metadata, digest, size) in unpacked {
+            let description = batch[idx]
+                .as_mut()
+                .expect("prepared index points to Some description");
+            if existing.as_ref().is_some_and(|file| {
+                !file.local_available
+                    && file
+                        .content_hash
+                        .as_ref()
+                        .is_some_and(|expected| expected != &digest)
+            }) {
+                error!(
+                    "Local content does not match the catalog reference: {}",
+                    description.file_name
+                );
+                outcome.failed += 1;
+                rejected.insert((description.directory.clone(), description.file_name.clone()));
+                continue;
+            }
+            let mut moved_from = None;
+            let release_track = metadata.as_ref().and_then(|(_, resolved)| {
+                resolved_metadata::external_uuid(&resolved.audio.base, "musicbrainz:release-track")
+            });
+            if existing.is_none()
+                && (moved_hashes.contains(&digest) || release_track.is_some())
+                && let Some((moved, previous_album)) =
+                    find_moved_file(pass, fsio, main_db, &prepared, &digest, size, release_track)
+                        .await?
+            {
+                existing = Some(moved);
+                moved_from = previous_album;
+            }
+            *description = prepared;
 
-                                    update_search_term(existing_file.id, &x);
-                                }
-                                Err(e) => {
-                                    error!("{e:?}");
-                                    insert_log(
-                                        &txn,
-                                        LogLevel::Error,
-                                        "actions::metadata::sync_file_descriptions".to_string(),
-                                        format!("{e:#?}"),
-                                    )
-                                    .await?;
-                                }
-                            }
+            ready_indices.push((idx, existing, metadata, digest, size, moved_from));
+        }
+        if ready_indices.is_empty() {
+            continue;
+        }
+        // Split by raw tag byte budget so huge-tag tracks cannot spike peak RAM.
+        let mut sub_batches: Vec<Vec<_>> = Vec::new();
+        let mut current_sub = Vec::new();
+        let mut current_bytes = 0usize;
+        for item in ready_indices {
+            let item_bytes = estimated_tag_bytes(&item.2);
+            if !current_sub.is_empty() && current_bytes + item_bytes > WRITE_BATCH_MAX_TAG_BYTES {
+                sub_batches.push(current_sub);
+                current_sub = Vec::new();
+                current_bytes = 0;
+            }
+            current_bytes += item_bytes;
+            current_sub.push(item);
+        }
+        if !current_sub.is_empty() {
+            sub_batches.push(current_sub);
+        }
+        for ready_indices in sub_batches {
+            let batch_txn = main_db.begin().await?;
+            store.lock(&batch_txn).await?;
+            let reserved_in_txn: HashSet<(String, String)> = sync_download_jobs::Entity::find()
+                .select_only()
+                .column(Column::Directory)
+                .column(Column::FileName)
+                .into_tuple::<(String, String)>()
+                .all(&batch_txn)
+                .await?
+                .into_iter()
+                .collect();
+            let mut current_by_path: HashMap<(String, String), media_files::Model> =
+                if batch_dirs.is_empty() {
+                    HashMap::new()
+                } else {
+                    media_files::Entity::find()
+                        .filter(media_files::Column::Directory.is_in(batch_dirs.clone()))
+                        .all(&batch_txn)
+                        .await?
+                        .into_iter()
+                        .map(|row| ((row.directory.clone(), row.file_name.clone()), row))
+                        .collect()
+                };
+            let mut authored_parents = collections::BTreeSet::new();
+            let mut parent_cache = resolved_metadata::portable::ParentCache::new();
+            let mut store_cache = resolved_metadata::StoreBatchCache::default();
+            let mut batch_authors = Vec::new();
+            let all_fresh_batch = scan.is_some()
+                && ready_indices.len() >= 2
+                && ready_indices
+                    .iter()
+                    .all(|(idx, existing, metadata, _, _, _)| {
+                        if existing.is_some() || metadata.is_none() {
+                            return false;
+                        }
+                        let description = batch[*idx]
+                            .as_ref()
+                            .expect("ready index points to Some description");
+                        let path_key =
+                            (description.directory.clone(), description.file_name.clone());
+                        !reserved_in_txn.contains(&path_key)
+                            && !current_by_path.contains_key(&path_key)
+                    });
+            let mut handled_by_fresh_batch = false;
+            if all_fresh_batch && let Some(options) = scan {
+                let fresh_sp = batch_txn.begin().await?;
+                let mut fresh_authored_parents = authored_parents.clone();
+                let mut fresh_parent_cache = parent_cache.clone();
+                let mut fresh_store_cache = store_cache.clone();
+                let mut fresh_authors = Vec::new();
+                let fresh_result: Result<usize> = async {
+                    let mut active_files = Vec::with_capacity(ready_indices.len());
+                    let mut pending_models = Vec::with_capacity(ready_indices.len());
+                    let mut source_uuids = Vec::with_capacity(ready_indices.len());
+                    for (idx, _, _, digest, size, _) in &ready_indices {
+                        let description = batch[*idx]
+                            .as_mut()
+                            .expect("ready index points to Some description");
+                        let (sample_rate, duration_in_seconds) =
+                            description.get_codec_information(fsio)?;
+                        description.get_crc(fsio).with_context(|| {
+                            format!("Failed to get CRC: {}", description.file_name)
+                        })?;
+                        let new_hash = description.get_crc(fsio)?.clone();
+                        let sample_rate: i32 = sample_rate.try_into()?;
+                        let duration = Decimal::from_f64(duration_in_seconds)
+                            .expect("Unable to convert track duration");
+                        let source_uuid = Uuid::new_v4().to_string();
+                        source_uuids.push(source_uuid.clone());
+                        active_files.push(media_files::ActiveModel {
+                            file_name: ActiveValue::Set(description.file_name.to_string()),
+                            directory: ActiveValue::Set(description.directory.clone()),
+                            extension: ActiveValue::Set(description.extension.clone()),
+                            file_hash: ActiveValue::Set(new_hash.clone()),
+                            sample_rate: ActiveValue::Set(sample_rate),
+                            duration: ActiveValue::Set(duration),
+                            last_modified: ActiveValue::Set(description.last_modified.clone()),
+                            change_token: ActiveValue::Set(description.change_token.clone()),
+                            source_uuid: ActiveValue::Set(source_uuid.clone()),
+                            local_available: ActiveValue::Set(true),
+                            content_hash: ActiveValue::Set(Some(digest.clone())),
+                            content_size: ActiveValue::Set(Some(*size)),
+                            ..Default::default()
+                        });
+                        pending_models.push(media_files::Model {
+                            id: 0,
+                            file_name: description.file_name.to_string(),
+                            directory: description.directory.clone(),
+                            extension: description.extension.clone(),
+                            file_hash: new_hash,
+                            last_modified: description.last_modified.clone(),
+                            change_token: description.change_token.clone(),
+                            cover_art_uuid: None,
+                            cover_art_checked_at: None,
+                            sample_rate,
+                            duration,
+                            source_uuid,
+                            local_available: true,
+                            content_hash: Some(digest.clone()),
+                            content_size: Some(*size),
+                        });
+                    }
+                    for chunk in active_files.chunks(64) {
+                        media_files::Entity::insert_many(chunk.iter().cloned())
+                            .exec_without_returning(&fresh_sp)
+                            .await?;
+                    }
+                    let mut id_by_uuid: HashMap<String, i32> =
+                        HashMap::with_capacity(source_uuids.len());
+                    for chunk in source_uuids.chunks(64) {
+                        let rows = media_files::Entity::find()
+                            .select_only()
+                            .columns([media_files::Column::Id, media_files::Column::SourceUuid])
+                            .filter(media_files::Column::SourceUuid.is_in(chunk.iter().cloned()))
+                            .into_tuple::<(i32, String)>()
+                            .all(&fresh_sp)
+                            .await?;
+                        for (id, uuid) in rows {
+                            id_by_uuid.insert(uuid, id);
                         }
                     }
-                } else {
-                    // If the file is new, insert a new recordF
-                    debug!(
-                        "File is new, inserting new record: {}",
-                        description.file_name.clone()
-                    );
-
-                    let file_metadata = read_metadata(&description.raw_node).with_context(|| {
-                        format!(
-                            "Unable to parse metadata: {}",
-                            description.rel_path.clone().display()
-                        )
-                    });
-
-                    match file_metadata {
-                        Ok(x) => {
-                            match insert_new_file(fsio, &txn, node_id, &x, description)
+                    let mut all_tag_models = Vec::new();
+                    for (model, (_, _, metadata, _, _, _)) in
+                        pending_models.iter_mut().zip(ready_indices.iter())
+                    {
+                        let file_id = *id_by_uuid
+                            .get(&model.source_uuid)
+                            .context("inserted batch file disappeared")?;
+                        model.id = file_id;
+                        let (file_meta, _) =
+                            metadata.as_ref().expect("fresh batch requires metadata");
+                        collect_fresh_tag_models(
+                            file_id,
+                            &file_meta.metadata,
+                            &mut all_tag_models,
+                        )?;
+                    }
+                    for chunk in all_tag_models.chunks(64) {
+                        source_tags::Entity::insert_many(chunk.iter().cloned())
+                            .exec_without_returning(&fresh_sp)
+                            .await?;
+                    }
+                    let fresh_pairs: Vec<(&media_files::Model, &LocalMetadata)> = pending_models
+                        .iter()
+                        .zip(ready_indices.iter())
+                        .map(|(model, (_, _, metadata, _, _, _))| {
+                            let (_, resolved) =
+                                metadata.as_ref().expect("fresh batch requires metadata");
+                            (model, resolved)
+                        })
+                        .collect();
+                    resolved_metadata::store_fresh_batch(
+                        &fresh_sp,
+                        &fresh_pairs,
+                        &mut fresh_store_cache,
+                    )
+                    .await?;
+                    resolved_metadata::portable::publish_fresh_batch(
+                        &fresh_sp,
+                        &fresh_pairs,
+                        options.cancel_token.as_ref(),
+                        &mut fresh_authored_parents,
+                        &mut fresh_parent_cache,
+                        &mut fresh_authors,
+                    )
+                    .await?;
+                    Ok(pending_models.len())
+                }
+                .await;
+                match fresh_result {
+                    Ok(saved) => {
+                        fresh_sp.commit().await?;
+                        authored_parents = fresh_authored_parents;
+                        parent_cache = fresh_parent_cache;
+                        store_cache = fresh_store_cache;
+                        batch_authors.extend(fresh_authors);
+                        outcome.saved += saved;
+                        handled_by_fresh_batch = true;
+                    }
+                    Err(e) => {
+                        fresh_sp.rollback().await.with_context(|| {
+                            format!("Failed to roll back fresh metadata batch after {e:#}")
+                        })?;
+                        if options
+                            .cancel_token
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            batch_txn
+                                .rollback()
                                 .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to insert new file: {}",
-                                        description.file_name.clone()
-                                    )
-                                }) {
-                                Ok(_) => {
-                                    if let Some(existing_file) = existing_file {
-                                        update_search_term(existing_file.id, &x);
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("{e:#?}");
-                                    insert_log(
-                                        &txn,
-                                        LogLevel::Error,
-                                        "actions::metadata::sync_file_descriptions".to_string(),
-                                        format!("{e:#?}"),
-                                    )
-                                    .await?;
-                                }
-                            }
+                                .context("Failed to roll back cancelled metadata batch")?;
+                            return Ok(outcome);
                         }
-                        Err(e) => {
-                            error!("{e:?}");
-                            insert_log(
+                        if is_fatal_scan_error(&e) || is_document_scan_interrupted(&e) {
+                            batch_txn.rollback().await.with_context(|| {
+                                format!("Failed to roll back metadata batch after {e:#}")
+                            })?;
+                            return Err(e);
+                        }
+                        // Fall back to per-file savepoints so one failing file does not
+                        // roll back its healthy neighbors in the same batch.
+                    }
+                }
+            }
+            if handled_by_fresh_batch {
+                // Release parsed LocalMetadata before sync authoring allocates its buffers.
+                drop(ready_indices);
+            } else {
+                for (idx, existing, metadata, digest, size, moved_from) in ready_indices {
+                    let description = batch[idx]
+                        .as_mut()
+                        .expect("ready index points to Some description");
+                    if reserved_in_txn
+                        .contains(&(description.directory.clone(), description.file_name.clone()))
+                    {
+                        rejected
+                            .insert((description.directory.clone(), description.file_name.clone()));
+                        continue;
+                    }
+                    let mut current = current_by_path
+                        .remove(&(description.directory.clone(), description.file_name.clone()));
+                    if current.is_none()
+                        && let Some(old) = &existing
+                        && (old.directory != description.directory
+                            || old.file_name != description.file_name)
+                    {
+                        // A detached remote row has no former location to check.
+                        let detached = !old.local_available
+                            && old.directory.is_empty()
+                            && old.file_name.is_empty();
+                        let still_absent = match description.lib_path.as_deref() {
+                            Some(root) => pass.known_missing(
+                                fsio,
+                                &root.join(&old.directory).join(&old.file_name),
+                            )?,
+                            None => false,
+                        };
+                        if detached || still_absent {
+                            current = media_files::Entity::find_by_id(old.id)
+                                .one(&batch_txn)
+                                .await?;
+                        }
+                    }
+                    if current != existing {
+                        error!(
+                            "File changed during metadata scan: {}",
+                            description.file_name
+                        );
+                        outcome.failed += 1;
+                        rejected
+                            .insert((description.directory.clone(), description.file_name.clone()));
+                        continue;
+                    }
+                    let txn = batch_txn.begin().await?;
+                    let is_new_file = existing.is_none();
+                    let mut newly_authored_parents = Vec::new();
+                    let mut new_parent_cache = Vec::new();
+                    let mut file_store_cache = store_cache.clone();
+                    let mut file_authors = Vec::new();
+                    let result: Result<()> = async {
+                        let content_changed = existing.as_ref().is_some_and(|file| {
+                            file.content_hash
+                                .as_deref()
+                                .is_some_and(|old_hash| old_hash != digest.as_str())
+                                || file.content_size.is_some_and(|old_size| old_size != size)
+                        });
+                        let file = match (&existing, &metadata) {
+                            (Some(file), Some((metadata, _))) => {
+                                update_file_codec_information(fsio, &txn, file, description)
+                                    .await?;
+                                update_file_metadata(
+                                    fsio,
+                                    &txn,
+                                    node_id,
+                                    file,
+                                    description,
+                                    metadata,
+                                )
+                                .await?;
+                                unlink_cover_art(&txn, file).await?;
+                                media_files::Entity::update_many()
+                                    .col_expr(
+                                        media_files::Column::LocalAvailable,
+                                        Expr::value(true),
+                                    )
+                                    .col_expr(
+                                        media_files::Column::ContentHash,
+                                        Expr::value(Some(digest)),
+                                    )
+                                    .col_expr(
+                                        media_files::Column::ContentSize,
+                                        Expr::value(Some(size)),
+                                    )
+                                    .filter(
+                                        media_files::Column::Directory.eq(&description.directory),
+                                    )
+                                    .filter(
+                                        media_files::Column::FileName.eq(&description.file_name),
+                                    )
+                                    .exec(&txn)
+                                    .await?;
+                                media_files::Entity::find()
+                                    .filter(
+                                        media_files::Column::Directory.eq(&description.directory),
+                                    )
+                                    .filter(
+                                        media_files::Column::FileName.eq(&description.file_name),
+                                    )
+                                    .one(&txn)
+                                    .await?
+                                    .context("scanned file disappeared")?
+                            }
+                            (Some(file), None) => {
+                                update_last_modified(&txn, file, description).await?;
+                                media_files::Entity::update_many()
+                                    .col_expr(
+                                        media_files::Column::LocalAvailable,
+                                        Expr::value(true),
+                                    )
+                                    .col_expr(
+                                        media_files::Column::ContentHash,
+                                        Expr::value(Some(digest)),
+                                    )
+                                    .col_expr(
+                                        media_files::Column::ContentSize,
+                                        Expr::value(Some(size)),
+                                    )
+                                    .filter(
+                                        media_files::Column::Directory.eq(&description.directory),
+                                    )
+                                    .filter(
+                                        media_files::Column::FileName.eq(&description.file_name),
+                                    )
+                                    .exec(&txn)
+                                    .await?;
+                                media_files::Entity::find()
+                                    .filter(
+                                        media_files::Column::Directory.eq(&description.directory),
+                                    )
+                                    .filter(
+                                        media_files::Column::FileName.eq(&description.file_name),
+                                    )
+                                    .one(&txn)
+                                    .await?
+                                    .context("scanned file disappeared")?
+                            }
+                            (None, Some((metadata, _))) => {
+                                insert_new_file(fsio, &txn, metadata, description, digest, size)
+                                    .await?
+                            }
+                            (None, None) => unreachable!("New files always have metadata"),
+                        };
+                        let id = file.id;
+                        // When scan options are present, publish_track authors the track row once
+                        // after indexing artists/albums/genres; skip the duplicate pre-authoring pass.
+                        if scan.is_none() {
+                            author_track_row(&txn, store, file.clone()).await?;
+                        }
+                        if let Some((_, resolved)) = &metadata {
+                            resolved_metadata::store_in_batch(
                                 &txn,
-                                LogLevel::Error,
-                                "actions::metadata::sync_file_descriptions".to_string(),
-                                format!("{e:#?}"),
+                                &file,
+                                resolved,
+                                moved_from.as_deref(),
+                                is_new_file,
+                                &mut file_store_cache,
                             )
                             .await?;
+                        }
+
+                        // Analysis describes the bytes it read, so a changed source
+                        // invalidates it before the next analysis run.
+                        if content_changed {
+                            media_analysis::Entity::delete_many()
+                                .filter(media_analysis::Column::FileId.eq(id))
+                                .exec(&txn)
+                                .await?;
+                        }
+
+                        if let Some(options) = scan {
+                            anyhow::ensure!(
+                                resolved_metadata::portable::publish_track_in_batch(
+                                    &txn,
+                                    id,
+                                    Some(&file),
+                                    is_new_file,
+                                    options.cancel_token.as_ref(),
+                                    metadata.as_ref().map(|(_, resolved)| resolved),
+                                    &authored_parents,
+                                    &mut newly_authored_parents,
+                                    &parent_cache,
+                                    &mut new_parent_cache,
+                                    &mut file_authors,
+                                )
+                                .await
+                                .context("Unable to index file")?,
+                                "Missing metadata summary for file {id}"
+                            );
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            txn.commit().await?;
+                            authored_parents.extend(newly_authored_parents);
+                            parent_cache.extend(new_parent_cache);
+                            store_cache = file_store_cache;
+                            batch_authors.extend(file_authors);
+                            outcome.saved += 1;
+                        }
+                        Err(e) => {
+                            txn.rollback().await.with_context(|| {
+                                format!("Failed to roll back {} after {e:#}", description.file_name)
+                            })?;
+                            if scan
+                                .and_then(|options| options.cancel_token.as_ref())
+                                .is_some_and(|token| token.is_cancelled())
+                            {
+                                batch_txn
+                                    .rollback()
+                                    .await
+                                    .context("Failed to roll back cancelled metadata batch")?;
+                                return Ok(outcome);
+                            }
+                            error!("Failed to save {}: {e:#}", description.file_name);
+                            if is_fatal_scan_error(&e) || is_document_scan_interrupted(&e) {
+                                batch_txn.rollback().await.with_context(|| {
+                                    format!("Failed to roll back metadata batch after {e:#}")
+                                })?;
+                                return Err(e);
+                            }
+                            pass.note_read_failure(&description.raw_node.path, &e);
+                            outcome.failed += 1;
+                            rejected.insert((
+                                description.directory.clone(),
+                                description.file_name.clone(),
+                            ));
                         }
                     }
                 }
             }
+            use crate::sync::model::author_sources_on;
+            author_sources_on(&batch_txn, store, &batch_authors).await?;
+            resolved_metadata::reconcile_recordings(&batch_txn).await?;
+            batch_txn
+                .commit()
+                .await
+                .context("Failed to commit metadata batch")?;
+        }
+    }
+    for description in descriptions.iter_mut() {
+        if description
+            .as_ref()
+            .is_some_and(|d| rejected.contains(&(d.directory.clone(), d.file_name.clone())))
+        {
+            *description = None;
+        }
+    }
+    Ok(outcome)
+}
+
+async fn find_moved_file(
+    pass: &ScanPass<'_>,
+    fsio: &FsIo,
+    db: &DatabaseConnection,
+    description: &FileDescription,
+    digest: &str,
+    size: i64,
+    release_track: Option<Uuid>,
+) -> Result<Option<(media_files::Model, Option<String>)>> {
+    use sea_orm::QuerySelect;
+
+    let Some(root) = description.lib_path.as_deref() else {
+        return Ok(None);
+    };
+    let mut candidates = media_files::Entity::find()
+        .filter(media_files::Column::ContentHash.eq(digest))
+        .filter(media_files::Column::ContentSize.eq(size))
+        .filter(
+            Condition::any()
+                .add(media_files::Column::LocalAvailable.eq(true))
+                .add(
+                    Condition::all()
+                        .add(media_files::Column::Directory.eq(""))
+                        .add(media_files::Column::FileName.eq("")),
+                ),
+        )
+        .limit(2)
+        .all(db)
+        .await?;
+
+    // An exact edition-track identifier can follow the file through a tag rewrite.
+    if candidates.is_empty()
+        && let Some(id) = release_track
+    {
+        let tagged_files = Query::select()
+            .column(catalog_audio::Column::FileId)
+            .from(catalog_audio::Entity)
+            .and_where(catalog_audio::Column::ReleaseTrackMbid.eq(id.to_string()))
+            .to_owned();
+        candidates = media_files::Entity::find()
+            .filter(Expr::col(media_files::Column::Id.as_column_ref()).in_subquery(tagged_files))
+            .filter(media_files::Column::LocalAvailable.eq(true))
+            .limit(2)
+            .all(db)
+            .await?;
+    }
+    let [old] = candidates.as_slice() else {
+        return Ok(None);
+    };
+
+    // A unique exact match can attach a local copy to a synced track with no assigned path.
+    if !old.local_available && old.directory.is_empty() && old.file_name.is_empty() {
+        return Ok(Some((old.clone(), None)));
+    }
+    // A live original makes the new file a copy. Check the old location outside the transaction.
+    if is_managed_directory(&old.directory) || Path::new(&old.directory).is_absolute() {
+        return Ok(None);
+    }
+    let old_path = root.join(&old.directory).join(&old.file_name);
+    if pass.incomplete_walk || pass.unreadable.contains(&old_path) {
+        return Ok(None);
+    }
+    let album_dir = resolved_metadata::track_album_directory(db, old.id)
+        .await?
+        .filter(|path| Path::new(path).starts_with(root));
+    let fsio = fsio.clone();
+    let (absent, absent_album) = task::spawn_blocking(move || {
+        let absent = known_missing(&fsio, &old_path)?;
+        let absent_album = match album_dir {
+            Some(path) if absent && known_missing(&fsio, Path::new(&path))? => Some(path),
+            _ => None,
         };
-    }
+        Ok::<_, anyhow::Error>((absent, absent_album))
+    })
+    .await??;
+    Ok(absent.then(|| (old.clone(), absent_album)))
+}
 
-    // Commit the transaction
-    if let Err(e) = txn
-        .commit()
-        .await
-        .with_context(|| "Failed to commit transaction")
-    {
-        error!("{e:?}");
-        insert_log(
-            main_db,
-            LogLevel::Error,
-            "actions::metadata::sync_file_descriptions".to_string(),
-            format!("{e:?}"),
-        )
-        .await?;
-    }
+pub async fn author_track_row(
+    txn: &sea_orm::DatabaseTransaction,
+    store: &crate::sync::SeaOrmSyncStore,
+    file: media_files::Model,
+) -> Result<()> {
+    use crate::sync::model::{Collection, ObjectKey, author_source_on};
+    author_source_on(
+        txn,
+        store,
+        ObjectKey {
+            collection: Collection::Tracks,
+            id: file.source_uuid.parse()?,
+        },
+    )
+    .await
+}
 
-    if let Some((id, name)) = search_term
-        && let Err(e) = add_term(main_db, CollectionQueryType::Track, id, &name)
-            .await
-            .with_context(|| "Failed to add term")
-    {
-        error!("{e:?}");
-        insert_log(
-            main_db,
-            LogLevel::Error,
-            "actions::metadata::sync_file_descriptions".to_string(),
-            format!("{e:?}"),
-        )
-        .await?;
-    }
-
-    debug!("Finished syncing file data");
-
-    Ok(())
+pub async fn author_indexed_track_row(
+    txn: &sea_orm::DatabaseTransaction,
+    store: &crate::sync::SeaOrmSyncStore,
+    file: media_files::Model,
+) -> Result<()> {
+    author_track_row(txn, store, file).await
 }
 
 pub async fn process_files(
@@ -449,173 +1108,23 @@ pub async fn process_files(
     main_db: &DatabaseConnection,
     node_id: &str,
     descriptions: &mut [Option<FileDescription>],
+    store: &crate::sync::SeaOrmSyncStore,
 ) -> Result<()> {
-    debug!("Starting to process multiple files");
-
-    // Start a transaction
-    let txn = main_db.begin().await?;
-
-    for description in descriptions.iter_mut() {
-        match description {
-            None => continue,
-            Some(description) => {
-                debug!("Processing file: {}", description.file_name.clone());
-
-                // Check if the file already exists in the database
-                let existing_file = media_files::Entity::find()
-                    .filter(media_files::Column::Directory.eq(description.directory.clone()))
-                    .filter(media_files::Column::FileName.eq(description.file_name.clone()))
-                    .one(&txn)
-                    .await?;
-
-                if let Some(existing_file) = existing_file {
-                    debug!(
-                        "File exists in the database: {}",
-                        description.file_name.clone()
-                    );
-
-                    // File exists in the database
-                    if existing_file.last_modified == description.last_modified {
-                        // If the file's last modified date hasn't changed, skip it
-                        debug!(
-                            "File's last modified date hasn't changed, skipping: {}",
-                            description.file_name.clone()
-                        );
-                        continue;
-                    } else {
-                        // If the file's last modified date has changed, check the hash
-                        debug!(
-                            "File's last modified date has changed, checking hash: {}",
-                            description.file_name.clone()
-                        );
-                        let new_hash = description.get_crc(fsio)?;
-                        if existing_file.file_hash == new_hash {
-                            // If the hash is the same, update the last modified date
-                            debug!(
-                                "File hash is the same, updating last modified date: {}",
-                                description.file_name.clone()
-                            );
-                            update_last_modified(&txn, &existing_file, description)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to update last modified: {}",
-                                        description.file_name.clone(),
-                                    )
-                                })?;
-                            unlink_cover_art(&txn, &existing_file)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to unlink cover art modified: {}",
-                                        description.file_name.clone(),
-                                    )
-                                })?;
-                        } else {
-                            // If the hash is different, update the metadata
-                            debug!(
-                                "File hash is different, updating metadata: {}",
-                                description.file_name.clone()
-                            );
-
-                            update_file_codec_information(fsio, &txn, &existing_file, description)
-                                .await?;
-
-                            remove_cover_art_by_file_id(&txn, existing_file.id).await?;
-
-                            let file_metadata =
-                                read_metadata(&description.raw_node).with_context(|| {
-                                    format!(
-                                        "Unable to parse file metadata: {:?}",
-                                        description.rel_path
-                                    )
-                                });
-
-                            match file_metadata {
-                                Ok(x) => {
-                                    update_file_metadata(
-                                        fsio,
-                                        &txn,
-                                        node_id,
-                                        &existing_file,
-                                        description,
-                                        &x,
-                                    )
-                                    .await?;
-                                }
-                                Err(e) => {
-                                    error!("{:?}", description.rel_path);
-                                    insert_log(
-                                        &txn,
-                                        LogLevel::Error,
-                                        "actions::metadata::sync_file_descriptions".to_string(),
-                                        format!("{e:#?}"),
-                                    )
-                                    .await?;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // If the file is new, insert a new record
-                    debug!(
-                        "File is new, inserting new record: {}",
-                        description.file_name.clone()
-                    );
-
-                    let file_metadata = read_metadata(&description.raw_node).with_context(|| {
-                        format!("Unable to parse file metadata: {:?}", description.rel_path)
-                    });
-
-                    match file_metadata {
-                        Ok(x) => {
-                            match insert_new_file(fsio, &txn, node_id, &x, description)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to insert new file, metadata: {}",
-                                        description.file_name.clone(),
-                                    )
-                                }) {
-                                Ok(_) => {}
-                                Err(e) => error!("{e:?}"),
-                            };
-                        }
-                        Err(e) => {
-                            error!("{e:?}");
-                            insert_log(
-                                &txn,
-                                LogLevel::Error,
-                                "actions::metadata::sync_file_descriptions".to_string(),
-                                format!("{e:#?}"),
-                            )
-                            .await?;
-                        }
-                    }
-                }
-            }
-        };
-    }
-
-    // Commit the transaction
-    txn.commit().await?;
-
-    info!("Finished processing multiple files");
-
-    Ok(())
+    sync_file_descriptions(fsio, main_db, node_id, descriptions, false, store).await
 }
 
-pub async fn unlink_cover_art<E>(db: &E, existing_file: &media_files::Model) -> Result<()>
+async fn unlink_cover_art<E>(db: &E, existing_file: &media_files::Model) -> Result<()>
 where
     E: DatabaseExecutor + sea_orm::ConnectionTrait,
 {
     let mut active_model: media_files::ActiveModel = existing_file.clone().into();
-    active_model.cover_art_id = ActiveValue::Set(None);
+    active_model.cover_art_uuid = ActiveValue::Set(None);
+    active_model.cover_art_checked_at = ActiveValue::Set(None);
     active_model.update(db).await?;
     Ok(())
 }
 
-pub async fn update_last_modified<E>(
+async fn update_last_modified<E>(
     db: &E,
     existing_file: &media_files::Model,
     description: &FileDescription,
@@ -625,25 +1134,29 @@ where
 {
     let mut active_model: media_files::ActiveModel = existing_file.clone().into();
     active_model.last_modified = ActiveValue::Set(description.last_modified.clone());
+    active_model.change_token = ActiveValue::Set(description.change_token.clone());
+    active_model.local_available = ActiveValue::Set(true);
     active_model.update(db).await?;
     Ok(())
 }
 
-pub async fn update_file_metadata<E>(
+async fn update_file_metadata(
     fsio: &FsIo,
-    db: &E,
-    node_id: &str,
+    db: &sea_orm::DatabaseTransaction,
+    _node_id: &str,
     existing_file: &media_files::Model,
     description: &mut FileDescription,
     metadata: &FileMetadata,
-) -> Result<()>
-where
-    E: DatabaseExecutor + sea_orm::ConnectionTrait,
-{
+) -> Result<()> {
     let mut active_model: media_files::ActiveModel = existing_file.clone().into();
+    active_model.directory = ActiveValue::Set(description.directory.clone());
+    active_model.file_name = ActiveValue::Set(description.file_name.clone());
+    active_model.extension = ActiveValue::Set(description.extension.clone());
 
     // Update last modified and file hash
     active_model.last_modified = ActiveValue::Set(description.last_modified.clone());
+    active_model.change_token = ActiveValue::Set(description.change_token.clone());
+    active_model.local_available = ActiveValue::Set(true);
 
     match description
         .get_crc(fsio)
@@ -679,71 +1192,11 @@ where
         return Err(e);
     }
 
-    // Delete existing metadata
-    if let Err(e) = media_metadata::Entity::delete_many()
-        .filter(media_metadata::Column::FileId.eq(existing_file.id))
-        .exec(db)
-        .await
-        .with_context(|| "Failed to delete existing metadata")
-    {
-        error!("{e:#?}");
-        insert_log(
-            db,
-            LogLevel::Error,
-            "actions::metadata::update_file_metadata".to_string(),
-            format!("Failed to delete existing metadata: {e:?}"),
-        )
-        .await?;
-        return Err(e);
-    }
-
-    // Insert new metadata
-    let new_metadata: Vec<media_metadata::ActiveModel> = metadata
-        .metadata
-        .clone()
-        .into_iter()
-        .map(|(key, value)| media_metadata::ActiveModel {
-            file_id: ActiveValue::Set(existing_file.id),
-            meta_key: ActiveValue::Set(key.clone()),
-            meta_value: ActiveValue::Set(value),
-            hlc_uuid: ActiveValue::Set(
-                Uuid::new_v5(
-                    &Uuid::NAMESPACE_OID,
-                    format!("RUNE_METADATA::{}::{}", existing_file.file_hash, key).as_bytes(),
-                )
-                .to_string(),
-            ),
-            created_at_hlc_ts: ActiveValue::Set(Utc::now().to_rfc3339()),
-            updated_at_hlc_ts: ActiveValue::Set(Utc::now().to_rfc3339()),
-            created_at_hlc_ver: ActiveValue::Set(0),
-            updated_at_hlc_ver: ActiveValue::Set(0),
-            created_at_hlc_nid: ActiveValue::Set(node_id.to_owned()),
-            updated_at_hlc_nid: ActiveValue::Set(node_id.to_owned()),
-            ..Default::default()
-        })
-        .collect();
-
-    if !new_metadata.is_empty()
-        && let Err(e) = media_metadata::Entity::insert_many(new_metadata.clone())
-            .exec(db)
-            .await
-            .with_context(|| "Failed to insert new metadata while executing updating")
-    {
-        error!("{e:?}");
-        insert_log(
-            db,
-            LogLevel::Error,
-            "actions::metadata::update_file_metadata".to_string(),
-            format!("{e:#?}"),
-        )
-        .await?;
-        return Err(e);
-    }
-
+    replace_metadata_on(db, existing_file.id, &metadata.metadata).await?;
     Ok(())
 }
 
-pub async fn update_file_codec_information<E>(
+async fn update_file_codec_information<E>(
     fsio: &FsIo,
     db: &E,
     existing_file: &media_files::Model,
@@ -813,16 +1266,14 @@ where
     Ok(())
 }
 
-pub async fn insert_new_file<E>(
+async fn insert_new_file(
     fsio: &FsIo,
-    main_db: &E,
-    node_id: &str,
+    main_db: &sea_orm::DatabaseTransaction,
     metadata: &FileMetadata,
     description: &mut FileDescription,
-) -> Result<()>
-where
-    E: DatabaseExecutor + sea_orm::ConnectionTrait,
-{
+    digest: String,
+    size: i64,
+) -> Result<media_files::Model> {
     let (sample_rate, duration_in_seconds) = description.get_codec_information(fsio)?;
 
     description
@@ -834,148 +1285,638 @@ where
         bail!("");
     };
 
+    let sample_rate: i32 = sample_rate.try_into()?;
+    let duration =
+        Decimal::from_f64(duration_in_seconds).expect("Unable to convert track duration");
+    let source_uuid = Uuid::new_v4().to_string();
     let new_file = media_files::ActiveModel {
         file_name: ActiveValue::Set(description.file_name.to_string()),
         directory: ActiveValue::Set(description.directory.clone()),
         extension: ActiveValue::Set(description.extension.clone()),
         file_hash: ActiveValue::Set(new_hash.clone()),
-        sample_rate: ActiveValue::Set(sample_rate.try_into()?),
-        duration: ActiveValue::Set(
-            Decimal::from_f64(duration_in_seconds).expect("Unable to convert track duration"),
-        ),
+        sample_rate: ActiveValue::Set(sample_rate),
+        duration: ActiveValue::Set(duration),
         last_modified: ActiveValue::Set(description.last_modified.clone()),
-        hlc_uuid: ActiveValue::Set(
-            Uuid::new_v5(&Uuid::NAMESPACE_OID, new_hash.as_bytes()).to_string(),
-        ),
-        created_at_hlc_ts: ActiveValue::Set(Utc::now().to_rfc3339()),
-        updated_at_hlc_ts: ActiveValue::Set(Utc::now().to_rfc3339()),
-        created_at_hlc_ver: ActiveValue::Set(0),
-        updated_at_hlc_ver: ActiveValue::Set(0),
-        created_at_hlc_nid: ActiveValue::Set(node_id.to_owned()),
-        updated_at_hlc_nid: ActiveValue::Set(node_id.to_owned()),
+        change_token: ActiveValue::Set(description.change_token.clone()),
+        source_uuid: ActiveValue::Set(source_uuid.clone()),
+        local_available: ActiveValue::Set(true),
+        content_hash: ActiveValue::Set(Some(digest.clone())),
+        content_size: ActiveValue::Set(Some(size)),
         ..Default::default()
     };
     let inserted_file = media_files::Entity::insert(new_file).exec(main_db).await?;
 
-    if let Some((_, value)) = metadata
-        .metadata
-        .iter()
-        .find(|(key, _)| key == "track_title")
-    {
-        add_term(
-            main_db,
-            CollectionQueryType::Track,
-            inserted_file.last_insert_id,
-            value,
-        )
-        .await?;
-    } else if let Some(file_name) = metadata.path.file_name() {
-        add_term(
-            main_db,
-            CollectionQueryType::Track,
-            inserted_file.last_insert_id,
-            &file_name.to_string_lossy(),
-        )
-        .await?;
-    }
-
     let file_id = inserted_file.last_insert_id;
 
-    // Insert metadata
-    let new_metadata: Vec<media_metadata::ActiveModel> = metadata
-        .metadata
-        .clone()
-        .into_iter()
-        .map(|(key, value)| media_metadata::ActiveModel {
-            file_id: ActiveValue::Set(file_id),
-            meta_key: ActiveValue::Set(key),
-            meta_value: ActiveValue::Set(value),
-            ..Default::default()
-        })
+    // Insert metadata directly for a brand-new row (no previous tags to read or diff).
+    insert_fresh_metadata_on(main_db, file_id, &metadata.metadata).await?;
+
+    Ok(media_files::Model {
+        id: file_id,
+        file_name: description.file_name.to_string(),
+        directory: description.directory.clone(),
+        extension: description.extension.clone(),
+        file_hash: new_hash,
+        last_modified: description.last_modified.clone(),
+        change_token: description.change_token.clone(),
+        cover_art_uuid: None,
+        cover_art_checked_at: None,
+        sample_rate,
+        duration,
+        source_uuid,
+        local_available: true,
+        content_hash: Some(digest),
+        content_size: Some(size),
+    })
+}
+
+fn collect_fresh_tag_models(
+    file_id: i32,
+    tags: &[(String, String)],
+    out: &mut Vec<source_tags::ActiveModel>,
+) -> Result<()> {
+    let mut compatible: Vec<_> = tags
+        .iter()
+        .filter(|(key, value)| key.len() <= 256 && value.len() <= 16384)
         .collect();
-
-    if !new_metadata.is_empty() {
-        media_metadata::Entity::insert_many(new_metadata)
-            .exec(main_db)
-            .await
-            .with_context(|| format!("Failed to insert new metadata: {}", description.file_name))?;
+    if compatible.len() > 128 {
+        compatible.sort_by_key(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "track_title"
+                    | "album"
+                    | "artist"
+                    | "album_artist"
+                    | "genre"
+                    | "track_number"
+                    | "disc_number"
+            )
+        });
+        compatible.truncate(128);
     }
-
+    for (position, (key, value)) in compatible.into_iter().enumerate() {
+        out.push(source_tags::ActiveModel {
+            id: ActiveValue::NotSet,
+            file_id: ActiveValue::Set(file_id),
+            position: ActiveValue::Set(i32::try_from(position)?),
+            meta_key: ActiveValue::Set(key.clone()),
+            meta_value: ActiveValue::Set(value.clone()),
+            source_uuid: ActiveValue::Set(Uuid::new_v4().to_string()),
+        });
+    }
     Ok(())
 }
 
-async fn clean_up_database(main_db: &DatabaseConnection, root_path: &Path) -> Result<()> {
-    let db_files = media_files::Entity::find().all(main_db).await?;
+async fn insert_fresh_metadata_on(
+    tx: &sea_orm::DatabaseTransaction,
+    file_id: i32,
+    tags: &[(String, String)],
+) -> Result<()> {
+    let mut models = Vec::new();
+    collect_fresh_tag_models(file_id, tags, &mut models)?;
+    for chunk in models.chunks(64) {
+        source_tags::Entity::insert_many(chunk.iter().cloned())
+            .exec_without_returning(tx)
+            .await?;
+    }
+    Ok(())
+}
 
-    for db_file in db_files {
-        let full_path = root_path
-            .join(PathBuf::from(&db_file.directory))
-            .join(PathBuf::from(&db_file.file_name));
-        if !full_path.exists() {
-            info!("Cleaning {}", full_path.to_str().unwrap_or_default());
-            // Delete the file record
-            media_files::Entity::delete_by_id(db_file.id)
-                .exec(main_db)
-                .await?;
+async fn replace_metadata_on(
+    tx: &sea_orm::DatabaseTransaction,
+    file_id: i32,
+    tags: &[(String, String)],
+) -> Result<()> {
+    use crate::sync::model::{MetadataMap, MetadataTag};
+    use sync_orm::owned_list::{ListBudget, OwnedListPolicy};
+    type Tags = OwnedListPolicy<source_tags::Entity, MetadataMap>;
+    let owner = [file_id.into()];
+    let previous = Tags::read_on(tx, &owner, Tags::read_ceiling()).await?;
+    let mut used = HashSet::new();
+    let mut compatible: Vec<_> = tags
+        .iter()
+        .filter(|(key, value)| key.len() <= 256 && value.len() <= 16384)
+        .collect();
+    if compatible.len() > 128 {
+        // The rich catalog keeps additional fields beyond the sync list budget.
+        compatible.sort_by_key(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "track_title"
+                    | "album"
+                    | "artist"
+                    | "album_artist"
+                    | "genre"
+                    | "track_number"
+                    | "disc_number"
+            )
+        });
+        compatible.truncate(128);
+    }
+    let incoming = compatible
+        .into_iter()
+        .enumerate()
+        .map(|(position, (key, value))| {
+            let retained = previous
+                .iter()
+                .find(|tag| !used.contains(&tag.id) && tag.key == *key && tag.value == *value)
+                .or_else(|| {
+                    previous
+                        .iter()
+                        .find(|tag| !used.contains(&tag.id) && tag.key == *key)
+                });
+            let id = retained.map_or_else(Uuid::new_v4, |tag| tag.id);
+            used.insert(id);
+            Ok(MetadataTag {
+                id,
+                position: i32::try_from(position)?,
+                key: key.clone(),
+                value: value.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Tags::prepare_on(
+        tx,
+        &owner,
+        &incoming,
+        ListBudget {
+            max_reads: 129,
+            max_mutations: 384,
+        },
+    )
+    .await?
+    .apply_on(tx)
+    .await?;
+    Ok(())
+}
 
-            remove_term(main_db, CollectionQueryType::Track, db_file.id).await?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum MissingHostFilePolicy {
+    #[default]
+    RemoveEverywhere,
+    KeepAsRemote,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The library folder appears empty. Missing tracks were kept. Reconnect the folder and scan again."
+)]
+pub struct EmptyLibraryCleanupDeferred;
+
+pub struct EmptyLibraryCleanupPreview {
+    pub count: usize,
+    pub fingerprint: String,
+}
+
+fn root_has_only_index_entries(entries: &[FsNode]) -> bool {
+    entries
+        .iter()
+        .all(|entry| entry.is_dir && entry.filename == RUNE_INDEX_DIRECTORY)
+}
+
+async fn empty_local_root(fsio: &FsIo, root_path: &Path) -> bool {
+    fsio.storage() == StorageLocation::Local
+        && fsio
+            .read_dir(root_path)
+            .await
+            .is_ok_and(|entries| root_has_only_index_entries(&entries))
+}
+
+async fn empty_library_cleanup_candidates(
+    fsio: &FsIo,
+    db: &impl ConnectionTrait,
+    root_path: &Path,
+) -> Result<Option<Vec<media_files::Model>>> {
+    if !empty_local_root(fsio, root_path).await {
+        return Ok(None);
+    }
+    let mut tracks = media_files::Entity::find()
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .all(db)
+        .await?;
+    tracks.retain(|track| !is_managed_directory(&track.directory));
+    tracks.sort_unstable_by_key(|track| track.id);
+    let fsio = fsio.clone();
+    let root_path = root_path.to_path_buf();
+    task::spawn_blocking(move || {
+        let missing = tracks.iter().all(|track| {
+            matches!(
+                fsio.exists(&root_path.join(&track.directory).join(&track.file_name)),
+                Ok(false)
+            )
+        });
+        Ok((missing && !tracks.is_empty()).then_some(tracks))
+    })
+    .await?
+}
+
+fn empty_library_cleanup_fingerprint(tracks: &[media_files::Model]) -> String {
+    let mut hasher = Hasher::new();
+    for track in tracks {
+        hasher.update(&track.id.to_le_bytes());
+        for value in [&track.source_uuid, &track.directory, &track.file_name] {
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
         }
     }
+    hasher.finalize().to_hex().to_string()
+}
 
+pub async fn preview_empty_library_cleanup(
+    fsio: &FsIo,
+    db: &DatabaseConnection,
+    root_path: &Path,
+) -> Result<Option<EmptyLibraryCleanupPreview>> {
+    Ok(empty_library_cleanup_candidates(fsio, db, root_path)
+        .await?
+        .map(|tracks| EmptyLibraryCleanupPreview {
+            count: tracks.len(),
+            fingerprint: empty_library_cleanup_fingerprint(&tracks),
+        }))
+}
+
+pub async fn confirm_empty_library_cleanup(
+    fsio: &FsIo,
+    db: &DatabaseConnection,
+    root_path: &Path,
+    store: &crate::sync::SeaOrmSyncStore,
+    fingerprint: &str,
+    still_current: impl Fn() -> bool,
+    begin_commit: impl FnOnce() -> bool,
+) -> Result<bool> {
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let Some(tracks) = empty_library_cleanup_candidates(fsio, &tx, root_path).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    if empty_library_cleanup_fingerprint(&tracks) != fingerprint || !still_current() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    for track in tracks {
+        remove_track(&tx, store, track.id).await?;
+    }
+    if !empty_local_root(fsio, root_path).await || !still_current() || !begin_commit() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+// Move detection and cleanup require positive evidence of absence. A failed
+// query for one item cannot establish its absence. A failed listing or a lost
+// root makes even the remaining queries unreliable.
+fn known_missing(fsio: &FsIo, path: &Path) -> Result<bool> {
+    match fsio.exists(path) {
+        Ok(exists) => Ok(!exists),
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            if is_document_scan_interrupted(&error) {
+                return Err(error);
+            }
+            Ok(false)
+        }
+    }
+}
+
+async fn clean_up_database(
+    fsio: &FsIo,
+    main_db: &DatabaseConnection,
+    root_path: &Path,
+    policy: MissingHostFilePolicy,
+    store: &crate::sync::SeaOrmSyncStore,
+    cancel_token: Option<&CancellationToken>,
+    unreadable: HashSet<PathBuf>,
+) -> Result<()> {
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .all(main_db)
+        .await?;
+    let host_total = files
+        .iter()
+        .filter(|file| !is_managed_directory(&file.directory))
+        .count();
+    let fsio_for_missing = fsio.clone();
+    let root_for_missing = root_path.to_path_buf();
+    let cancel_missing = cancel_token.cloned();
+    let missing = task::spawn_blocking(move || {
+        let mut missing = Vec::new();
+        for file in files {
+            if cancel_missing
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                break;
+            }
+            let path = root_for_missing.join(&file.directory).join(&file.file_name);
+            if !unreadable.contains(&path) && known_missing(&fsio_for_missing, &path)? {
+                missing.push(file);
+            }
+        }
+        Ok::<_, anyhow::Error>(missing)
+    })
+    .await??;
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(());
+    }
+    let host_missing = missing
+        .iter()
+        .filter(|file| !is_managed_directory(&file.directory))
+        .count();
+    let mass_missing = host_missing > 5 && host_missing * 2 > host_total;
+    if mass_missing {
+        log::warn!("Skipping missing host file removals because the library looks unmounted");
+    }
+    let root_listing = fsio.read_dir(root_path).await;
+    let root_listable = root_listing.is_ok();
+    let empty_root = root_listing.is_ok_and(|entries| root_has_only_index_entries(&entries));
+    let defer_host_cleanup = empty_root
+        && fsio.storage() == StorageLocation::Local
+        && host_missing > 0
+        && policy == MissingHostFilePolicy::RemoveEverywhere;
+    for file in missing {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        let managed = is_managed_directory(&file.directory);
+        if defer_host_cleanup && !managed {
+            continue;
+        }
+        let result: Result<()> = async {
+            if !managed
+                && policy == MissingHostFilePolicy::RemoveEverywhere
+                && root_listable
+                && !mass_missing
+            {
+                let tx = main_db.begin().await?;
+                let removal: Result<bool> = async {
+                    store.lock(&tx).await?;
+                    let current = media_files::Entity::find_by_id(file.id).one(&tx).await?;
+                    let unchanged = current.as_ref().is_some_and(|row| {
+                        row.local_available
+                            && row.directory == file.directory
+                            && row.file_name == file.file_name
+                    });
+                    if !unchanged || cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                        return Ok(false);
+                    }
+                    remove_track(&tx, store, file.id).await?;
+
+                    // A file can return while cleanup waits for the database. Confirm
+                    // absence before committing. Cancellation stops the next removal.
+                    let fsio = fsio.clone();
+                    let path = root_path.join(&file.directory).join(&file.file_name);
+                    task::spawn_blocking(move || matches!(fsio.exists(&path), Ok(false)))
+                        .await
+                        .context("Unable to recheck missing file")
+                }
+                .await;
+                match removal {
+                    Ok(true) => tx.commit().await?,
+                    Ok(false) => tx.rollback().await?,
+                    Err(error) => {
+                        if let Err(rollback_error) = tx.rollback().await {
+                            return Err(error.context(format!(
+                                "Failed to roll back cleanup of missing file {}: {rollback_error:#}",
+                                file.id
+                            )));
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                media_files::Entity::update_many()
+                    .col_expr(media_files::Column::LocalAvailable, Expr::value(false))
+                    .filter(media_files::Column::Id.eq(file.id))
+                    .filter(media_files::Column::Directory.eq(file.directory))
+                    .filter(media_files::Column::FileName.eq(file.file_name))
+                    .filter(media_files::Column::LocalAvailable.eq(true))
+                    .exec(main_db)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            let detail = format!("Failed to clean up missing file {}: {error:#}", file.id);
+            error!("{detail}");
+            if let Err(log_error) = insert_log(
+                main_db,
+                LogLevel::Warning,
+                "actions::metadata::clean_up_database".to_string(),
+                detail,
+            )
+            .await
+            {
+                error!(
+                    "Failed to log cleanup failure for missing file {}: {log_error:#}",
+                    file.id
+                );
+            }
+        }
+    }
+    if defer_host_cleanup && !cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EmptyLibraryCleanupDeferred.into());
+    }
     Ok(())
 }
 
 pub fn empty_progress_callback(_processed: usize) {}
 
-#[allow(clippy::too_many_arguments)]
+/// Index one verified audio file without walking unrelated library directories.
+pub async fn scan_audio_file(
+    fsio: &FsIo,
+    main_db: &DatabaseConnection,
+    node_id: &str,
+    lib_path: &Path,
+    path: &Path,
+    store: &crate::sync::SeaOrmSyncStore,
+) -> Result<i32> {
+    let fsio_for_describe = fsio.clone();
+    let path_for_describe = path.to_path_buf();
+    let root_for_describe = lib_path.to_path_buf();
+    let description = task::spawn_blocking(move || {
+        let node = fsio_for_describe.canonicalize(&path_for_describe)?;
+        // A local file may have been reached through another spelling of the
+        // root (for example an 8.3 path). Keep already-matching backend paths.
+        let root_for_describe = if node.path.starts_with(&root_for_describe) {
+            root_for_describe
+        } else {
+            fsio_for_describe.canonicalize_path(&root_for_describe)?
+        };
+        let description = describe_file(&fsio_for_describe, &node, &Some(root_for_describe))?;
+        Ok::<_, anyhow::Error>(description)
+    })
+    .await??;
+    let mut descriptions = vec![Some(description)];
+    // Single-file scans publish the same catalog records inside the scan transaction.
+    let options = ScanOptions {
+        cleanup: false,
+        force: false,
+        missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+        cancel_token: None,
+    };
+    sync_file_descriptions_inner(
+        fsio,
+        main_db,
+        node_id,
+        &mut descriptions,
+        &mut ScanPass {
+            options: Some(&options),
+            ..Default::default()
+        },
+        store,
+    )
+    .await?;
+    let ids = get_file_ids_by_descriptions(main_db, &descriptions).await?;
+    let id = *ids.first().context("Audio file was not indexed")?;
+    if let Some(description) = descriptions.first().and_then(Option::as_ref) {
+        let root = description.lib_path.as_deref().unwrap_or(lib_path);
+        let directory = &description.directory;
+        let layouts = async {
+            let paths = fsio
+                .read_dir(&root.join(directory))
+                .await?
+                .into_iter()
+                .filter(::metadata::scanner::is_cue_file)
+                .map(|node| node.path)
+                .collect();
+            resolved_metadata::cue::reconcile_directory(fsio, main_db, store, directory, paths)
+                .await
+        };
+        if let Err(error) = layouts.await {
+            warn!("Cannot index CUE layouts in {directory:?}: {error:#}");
+        }
+    }
+    resolved_metadata::reconcile_releases(main_db, store, None).await?;
+    Ok(id)
+}
+
+pub struct ScanOptions {
+    pub cleanup: bool,
+    pub force: bool,
+    pub missing_host_file: MissingHostFilePolicy,
+    pub cancel_token: Option<CancellationToken>,
+}
+
 pub async fn scan_audio_library<F>(
     fsio: &FsIo,
     main_db: &DatabaseConnection,
     node_id: &str,
     lib_path: &Path,
-    cleanup: bool,
-    force: bool,
+    options: ScanOptions,
     progress_callback: F,
-    cancel_token: Option<CancellationToken>,
+    store: &crate::sync::SeaOrmSyncStore,
 ) -> Result<usize>
 where
     F: Fn(usize) + Send + Sync,
 {
-    let root_path_str = lib_path.to_str().expect("Invalid UTF-8 sequence in path");
-    let mut scanner = AudioScanner::new(fsio, &root_path_str)?;
+    let ScanOptions {
+        cleanup,
+        force,
+        missing_host_file: policy,
+        ref cancel_token,
+    } = options;
+    let fsio_for_scan = fsio.clone();
+    let root_for_scan = lib_path.to_path_buf();
+    // A failed walk reports none of the paths it skipped, so cleanup waits for a
+    // later scan, as it does when the walk skips paths.
+    let mut scanner =
+        task::spawn_blocking(move || AudioScanner::new(&fsio_for_scan, &root_for_scan)).await??;
+
+    for path in scanner.skipped() {
+        let detail = format!("Skipped {path:?}: its path is not valid Unicode");
+        warn!("{detail}");
+        if let Err(error) = insert_log(
+            main_db,
+            LogLevel::Warning,
+            "actions::metadata::scan_audio_library".to_string(),
+            detail,
+        )
+        .await
+        {
+            error!("Failed to log a skipped path: {error:#}");
+        }
+    }
+    // Cleanup cannot tell a track under a skipped path from a deleted one, so it
+    // waits for a walk that skips nothing and leaves the rows as they are until
+    // then. Marking them unavailable instead would hide them from later
+    // cleanups, which only check available tracks.
+    let walk_complete = scanner.skipped().is_empty();
+    let mut pass = ScanPass {
+        options: Some(&options),
+        force,
+        incomplete_walk: !walk_complete,
+        ..Default::default()
+    };
+    if cleanup && !walk_complete {
+        warn!("Leaving cleanup for a scan that can read every path");
+    }
 
     info!("Starting audio library scan with last-modified pre-filtering");
 
     let mut processed_files = 0;
     let mut total_files_scanned = 0;
     let mut skipped_files = 0;
+    let mut scanned_directories = HashSet::new();
 
-    // Read audio files in larger batches for better performance
-    const BATCH_SIZE: usize = 48;
+    // Read audio files in bounded batches: 64 locally for throughput, 4 on remote
+    // storage so progress updates promptly over slow links like WebDAV.
+    let batch_size = scan_read_batch_size(fsio);
+    let concurrency = scan_worker_concurrency(fsio);
 
     while !scanner.has_ended() {
         // Check if the cancellation token has been triggered
-        if let Some(ref token) = cancel_token
+        if let Some(token) = cancel_token
             && token.is_cancelled()
         {
             info!("Scan cancelled.");
             return Ok(processed_files);
         }
 
-        debug!("Reading metadata for the next {} files", BATCH_SIZE);
-        let files = scanner.read_files(BATCH_SIZE);
+        debug!("Reading metadata for the next {} files", batch_size);
+        let files = scanner.read_files(batch_size);
         total_files_scanned += files.len();
 
         if files.is_empty() {
             continue;
         }
 
-        let mut descriptions: Vec<Option<FileDescription>> = files
-            .clone()
-            .into_iter()
-            .map(|file| describe_file(&file, &Some(lib_path.to_path_buf())))
-            .map(|result| result.ok())
-            .collect();
+        let described = stream::iter(files)
+            .map(|file| {
+                let fsio_for_describe = fsio.clone();
+                let root_for_describe = lib_path.to_path_buf();
+                let path_for_error = file.path.clone();
+                async move {
+                    let result = task::spawn_blocking(move || {
+                        describe_file(&fsio_for_describe, &file, &Some(root_for_describe))
+                    })
+                    .await;
+                    (path_for_error, result)
+                }
+            })
+            .buffered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut descriptions: Vec<Option<FileDescription>> = Vec::with_capacity(described.len());
+        for (node_path, joined) in described {
+            let description = joined?;
+            match description {
+                Ok(value) => {
+                    scanned_directories.insert(value.directory.clone());
+                    descriptions.push(Some(value));
+                }
+                Err(error) if is_document_scan_interrupted(&error) => return Err(error),
+                Err(error) => {
+                    pass.note_read_failure(&node_path, &error);
+                    error!("Failed to describe audio file: {error:#}");
+                    descriptions.push(None);
+                }
+            }
+        }
 
         // Pre-filtering: Skip files that haven't been modified
         if !force {
@@ -988,12 +1929,12 @@ where
                 })
                 .collect();
 
-            // Batch query existing files' last_modified timestamps
+            // Batch query the stored change tokens of existing files
             match get_existing_files_modified(main_db, file_keys).await {
-                Ok(existing_modified_map) => {
+                Ok(existing_change_tokens) => {
                     // Filter out unchanged files
                     let (filtered_descriptions, skipped_count) =
-                        filter_modified_files(descriptions, &existing_modified_map);
+                        filter_modified_files(descriptions, &existing_change_tokens);
 
                     skipped_files += skipped_count;
                     descriptions = filtered_descriptions;
@@ -1016,33 +1957,29 @@ where
             continue;
         }
 
-        match sync_file_descriptions(fsio, main_db, node_id, &mut descriptions, force)
-            .await
-            .with_context(|| "Unable to describe files")
+        let outcome = sync_file_descriptions_inner(
+            fsio,
+            main_db,
+            node_id,
+            &mut descriptions,
+            &mut pass,
+            store,
+        )
+        .await
+        .context("Unable to describe files")?;
+        if outcome.failed > 0 {
+            info!("Failed to scan {} files in this batch", outcome.failed);
+        }
+        debug!("Finished one batch with {} saved files", outcome.saved);
+
+        if cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
         {
-            Ok(_) => {
-                debug!(
-                    "Finished one batch with {} files to process",
-                    descriptions.iter().filter(|d| d.is_some()).count()
-                );
-            }
-            Err(e) => {
-                error!("{e:#?}");
-            }
-        };
-
-        let file_ids = get_file_ids_by_descriptions(main_db, &descriptions).await?;
-
-        match index_media_files(main_db, node_id, file_ids, cancel_token.as_ref())
-            .await
-            .with_context(|| "Unable to index files")
-        {
-            Ok(_) => {}
-            Err(e) => error!("{e:#?}"),
-        };
-
+            return Ok(processed_files);
+        }
         // Update the number of processed files
-        processed_files += descriptions.iter().filter(|d| d.is_some()).count();
+        processed_files += outcome.saved;
 
         // Call the progress callback with total files scanned
         progress_callback(total_files_scanned);
@@ -1052,22 +1989,62 @@ where
         info!("Pre-filtering skipped {} unchanged files", skipped_files);
     }
 
-    if cleanup {
+    if cleanup
+        && walk_complete
+        && !cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    {
         info!("Starting cleanup process.");
-        match clean_up_database(main_db, lib_path)
-            .await
-            .with_context(|| "Unable to cleanup database")
+        match clean_up_database(
+            fsio,
+            main_db,
+            lib_path,
+            policy,
+            store,
+            cancel_token.as_ref(),
+            pass.unreadable,
+        )
+        .await
+        .with_context(|| "Unable to cleanup database")
         {
             Ok(_) => info!("Cleanup completed successfully."),
+            Err(e) if e.is::<EmptyLibraryCleanupDeferred>() || is_document_scan_interrupted(&e) => {
+                return Err(e);
+            }
             Err(e) => error!("{e:#?}"),
         }
-        // Perform library maintenance after indexing is completed.
-        match perform_library_maintenance(main_db, cancel_token.as_ref()).await {
-            Ok(_) => info!("Library maintainence successfully."),
-            Err(e) => error!("{e:#?}"),
-        };
     }
 
+    // Revisit sidecars even if only the CUE changed and every audio file was unchanged.
+    if walk_complete {
+        resolved_metadata::cue::reconcile_scan(
+            fsio,
+            main_db,
+            store,
+            lib_path,
+            &scanned_directories,
+            scanner.take_cue_files(),
+            cancel_token.as_ref(),
+        )
+        .await?;
+    }
+    // Local sidecars can change while audio remains unchanged. Remote normal scans
+    // keep the audio-based skip; a Force Scan refreshes their covers on demand.
+    if walk_complete && !force && fsio.storage() == StorageLocation::Local {
+        super::cover_art::refresh_checked_external_artwork(
+            fsio,
+            main_db,
+            store,
+            lib_path,
+            scanned_directories,
+            scanner.take_external_cover_directories(),
+            cancel_token.as_ref(),
+        )
+        .await?;
+    }
+    // Reconcile even when a previous scan was interrupted after committing its files.
+    resolved_metadata::reconcile_releases(main_db, store, cancel_token.as_ref()).await?;
     info!("Audio library scan completed.");
 
     Ok(processed_files)
@@ -1088,89 +2065,123 @@ pub struct MetadataSummary {
     pub album: String,
     pub genre: String,
     pub title: String,
-    pub track_number: i32,
+    pub track_number: Option<i32>,
     pub duration: f64,
     pub cover_art_id: Option<i32>,
     pub file_hash: String,
+    pub file_uuid: String,
 }
 
-pub async fn get_metadata_summary_by_files(
-    db: &DatabaseConnection,
+pub async fn get_metadata_summary_by_files<C: sea_orm::ConnectionTrait>(
+    db: &C,
     files: Vec<media_files::Model>,
 ) -> Result<Vec<MetadataSummary>> {
     // Extract file IDs from the provided file entries
     let file_ids: Vec<i32> = files.iter().map(|file| file.id).collect();
-    let magic_cover_art_id = get_magic_cover_art_id(db).await;
+    use crate::entities::media_cover_art;
+    use sea_orm::{QueryOrder, QuerySelect};
+    let artwork_uuids: Vec<_> = files
+        .iter()
+        .filter_map(|file| file.cover_art_uuid.clone())
+        .collect();
+    let artwork_ids: HashMap<String, i32> = media_cover_art::Entity::find()
+        .select_only()
+        .columns([
+            media_cover_art::Column::SourceUuid,
+            media_cover_art::Column::Id,
+        ])
+        .filter(media_cover_art::Column::SourceUuid.is_in(artwork_uuids))
+        .into_tuple::<(String, i32)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
 
-    // Fetch all metadata entries for the given file IDs
-    let metadata_entries: Vec<media_metadata::Model> = media_metadata::Entity::find()
-        .filter(media_metadata::Column::FileId.is_in(file_ids.clone()).and(
-            media_metadata::Column::MetaKey.is_in([
-                "artist",
-                "album",
-                "genre",
-                "track_title",
-                "disc_number",
-                "track_number",
-            ]),
-        ))
+    // Join summaries by the catalog file identity instead of reading the source-tag projection.
+    use catalog_audio::Column as Audio;
+    let order: HashMap<i32, (Option<i32>, Option<i32>)> = catalog_audio::Entity::find()
+        .select_only()
+        .columns([Audio::FileId, Audio::DiscNumber, Audio::TrackNumber])
+        .filter(Audio::FileId.is_in(file_ids.iter().copied()))
+        .into_tuple::<(i32, Option<i32>, Option<i32>)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|(file, disc, track)| (file, (disc, track)))
+        .collect();
+    let titles = resolved_metadata::summary::track_titles(db, &file_ids).await?;
+
+    // Display the original primary credit spellings and the resolved list of genres.
+    use catalog_credits::Column as Credit;
+    let artist_rows = catalog_credits::Entity::find()
+        .select_only()
+        .columns([Credit::FileId, Credit::CreditedAs])
+        .filter(Credit::FileId.is_in(file_ids.iter().copied()))
+        .filter(Credit::Scope.eq(resolved_metadata::CreditScope::Audio as i32))
+        .filter(Credit::Role.eq("Primary Artist"))
+        .order_by_asc(Credit::Position)
+        .into_tuple::<(i32, String)>()
         .all(db)
         .await?;
+    let artist_names = names_by_file(artist_rows);
 
-    // Create a map for metadata entries
-    let mut metadata_map: HashMap<i32, HashMap<String, String>> = HashMap::new();
-    for entry in metadata_entries {
-        metadata_map
-            .entry(entry.file_id)
-            .or_default()
-            .insert(entry.meta_key, entry.meta_value);
-    }
+    use catalog_values::Column as Value;
+    let genre_rows = catalog_values::Entity::find()
+        .select_only()
+        .columns([Value::FileId, Value::Value])
+        .filter(Value::FileId.is_in(file_ids.iter().copied()))
+        .filter(Value::Scope.eq(resolved_metadata::CreditScope::Audio as i32))
+        .filter(Value::Field.eq("genres"))
+        .order_by_asc(Value::Position)
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    let genres = names_by_file(genre_rows);
 
-    // Prepare the final result
-    let mut results: Vec<MetadataSummary> = Vec::new();
+    // Keep file paths, identity and download state on their owning file rows.
+    let mut results = Vec::with_capacity(files.len());
     for file in files {
         let file_id = file.id;
-        let _metadata: HashMap<String, String> = HashMap::new();
-        let metadata = metadata_map.get(&file_id).unwrap_or(&_metadata);
-        let duration = file.duration;
+        let (title, album) = titles
+            .get(&file_id)
+            .map(|(title, album)| (Some(title), album.as_ref()))
+            .unwrap_or_default();
+        let (disc, track) = order.get(&file_id).copied().unwrap_or_default();
+        let track_number =
+            track.and_then(|track| disc.unwrap_or(0).checked_mul(1000)?.checked_add(track));
 
-        let cover_art_id = file.cover_art_id;
-
-        let parsed_disk_number = metadata
-            .get("disc_number")
-            .and_then(|s| extract_number(s))
-            .unwrap_or(0);
-
-        let parsed_track_number = metadata
-            .get("track_number")
-            .and_then(|s| extract_number(s))
-            .unwrap_or(0);
-
-        let track_number = parsed_disk_number * 1000 + parsed_track_number;
+        let cover_art_id = file
+            .cover_art_uuid
+            .as_ref()
+            .and_then(|id| artwork_ids.get(id))
+            .copied();
 
         let summary = MetadataSummary {
             id: file_id,
             directory: file.directory.clone(),
             file_name: file.file_name.clone(),
-            artist: metadata.get("artist").cloned().unwrap_or_default(),
-            album: metadata.get("album").cloned().unwrap_or_default(),
-            genre: metadata
-                .get("genre")
-                .cloned()
+            artist: artist_names
+                .get(&file_id)
+                .map_or_else(String::new, |names| names.join(", ")),
+            album: album.cloned().unwrap_or_default(),
+            genre: genres
+                .get(&file_id)
+                .map(Vec::as_slice)
                 .unwrap_or_default()
+                .join("\\\\")
                 .to_uppercase(),
-            title: metadata
-                .get("track_title")
+            title: title
+                .filter(|title| !title.is_empty())
                 .cloned()
-                .unwrap_or(file.file_name.clone()),
+                .unwrap_or_else(|| file.file_name.clone()),
             track_number,
-            duration: duration.to_f64().expect("Unable to convert track duration"),
-            cover_art_id: if cover_art_id == magic_cover_art_id {
-                None
-            } else {
-                cover_art_id
-            },
+            duration: file
+                .duration
+                .to_f64()
+                .expect("Unable to convert track duration"),
+            cover_art_id,
             file_hash: file.file_hash.clone(),
+            file_uuid: file.source_uuid.clone(),
         };
 
         results.push(summary);
@@ -1179,8 +2190,19 @@ pub async fn get_metadata_summary_by_files(
     Ok(results)
 }
 
-pub async fn get_metadata_summary_by_file_ids(
-    db: &DatabaseConnection,
+fn names_by_file(rows: Vec<(i32, String)>) -> HashMap<i32, Vec<String>> {
+    let mut names = HashMap::<_, Vec<_>>::new();
+    for (file, name) in rows {
+        let names_for_file = names.entry(file).or_default();
+        if !names_for_file.contains(&name) {
+            names_for_file.push(name);
+        }
+    }
+    names
+}
+
+pub async fn get_metadata_summary_by_file_ids<C: sea_orm::ConnectionTrait>(
+    db: &C,
     file_ids: Vec<i32>,
 ) -> Result<Vec<MetadataSummary>> {
     // Fetch all file entries for the given file IDs
@@ -1201,8 +2223,8 @@ pub async fn get_metadata_summary_by_file_ids(
     get_metadata_summary_by_files(db, file_entries).await
 }
 
-pub async fn get_metadata_summary_by_file_id(
-    db: &DatabaseConnection,
+pub async fn get_metadata_summary_by_file_id<C: sea_orm::ConnectionTrait>(
+    db: &C,
     file_id: i32,
 ) -> anyhow::Result<MetadataSummary> {
     let results = get_metadata_summary_by_file_ids(db, vec![file_id])
@@ -1212,39 +2234,49 @@ pub async fn get_metadata_summary_by_file_id(
     results
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow::anyhow!("Metadata summary not found for file ID: {}", file_id))
+        .ok_or(ExpectedError::NotFound {
+            what: "metadata summary",
+        })
+        .with_context(|| format!("Metadata summary not found for file ID: {file_id}"))
 }
 
 pub async fn get_parsed_file_by_id(
     db: &DatabaseConnection,
     file_id: i32,
-) -> Result<(MetadataSummary, Vec<artists::Model>, Option<albums::Model>)> {
+) -> Result<(
+    MetadataSummary,
+    Vec<portable_artists::Model>,
+    Option<portable_albums::Model>,
+)> {
     let file = get_metadata_summary_by_file_id(db, file_id).await?;
 
-    let artist_ids = media_file_artists::Entity::find()
-        .filter(media_file_artists::Column::MediaFileId.eq(file_id))
+    // Credits preserve tag spellings while artist navigation follows confirmed identities.
+    use crate::entities::audio_artists as links;
+    let targets = Query::select()
+        .column(links::Column::ArtistUuid)
+        .from(links::Entity)
+        .and_where(links::Column::TrackUuid.eq(&file.file_uuid))
+        .to_owned();
+    let artists = portable_artists::Entity::find()
+        .filter(
+            Expr::col(portable_artists::Column::SourceUuid.as_column_ref()).in_subquery(targets),
+        )
         .all(db)
         .await?;
 
-    let artists = artists::Entity::find()
-        .filter(artists::Column::Id.is_in(artist_ids.into_iter().map(|x| x.artist_id)))
-        .all(db)
-        .await?;
-
-    let album_id = media_file_albums::Entity::find()
-        .filter(media_file_albums::Column::MediaFileId.eq(file_id))
-        .one(db)
-        .await?;
-
-    let album = match album_id {
-        Some(album_id) => {
-            albums::Entity::find()
-                .filter(albums::Column::Id.eq(album_id.album_id))
-                .one(db)
-                .await?
-        }
-        _none => None,
-    };
-
+    let album = super::browse::album_for_file(db, &file.file_uuid).await?;
     Ok((file, artists, album))
+}
+
+#[cfg(test)]
+mod change_token_tests {
+    use super::change_token_is_current;
+
+    #[test]
+    fn missing_change_tokens_never_mark_a_file_unchanged() {
+        assert!(!change_token_is_current(None, None));
+        assert!(!change_token_is_current(Some("etag"), None));
+        assert!(!change_token_is_current(None, Some("etag")));
+        assert!(change_token_is_current(Some("etag"), Some("etag")));
+    }
 }

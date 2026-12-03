@@ -23,6 +23,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::time::MissedTickBehavior;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -39,6 +40,10 @@ use crate::{
     persistent::PersistentDataManager,
     utils::{DeviceInfo, DeviceType},
 };
+use std::future;
+use tokio::task;
+use tokio::time as tokio_time;
+use tokio::time::Instant;
 
 /// Represents a discovered device on the network.
 ///
@@ -59,6 +64,9 @@ pub struct DiscoveredDevice {
     pub last_seen: DateTime<Utc>,
     /// List of IP addresses from which the device's announcements have been observed.
     pub ips: Vec<IpAddr>,
+    /// Advertised application port, absent in older saved observations.
+    #[serde(default)]
+    pub api_port: Option<u16>,
 }
 
 /// Multicast group address for device discovery.
@@ -66,7 +74,7 @@ pub struct DiscoveredDevice {
 /// Devices send announcements to this IPv4 multicast group address.
 const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 /// Port number used for multicast communication in device discovery.
-const MULTICAST_PORT: u16 = 57863;
+pub const MULTICAST_PORT: u16 = 57863;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeviceList {
@@ -78,8 +86,10 @@ pub struct DeviceList {
 /// The `DiscoveryService` is responsible for initializing multicast sockets, sending device announcements,
 /// listening for announcements from other devices, and maintaining a registry of discovered devices.
 pub struct DiscoveryService {
-    /// Lazily initialized multicast sockets, wrapped in a Mutex for thread-safe access and to handle retry status.
-    sockets_init: Mutex<Option<Result<Vec<Arc<UdpSocket>>>>>,
+    /// Lazily initialized multicast sockets, wrapped in a Mutex for thread-safe access.
+    /// Only a successful initialization is cached; a failure is returned to the caller so a
+    /// later attempt can try the available interfaces again.
+    sockets_init: Mutex<Option<Vec<Arc<UdpSocket>>>>,
     /// Optional persistence layer for storing and retrieving discovered device information.
     store: Option<Arc<PersistentDataManager<DeviceList>>>,
     /// List of active listener tasks, managed to allow for graceful shutdown.
@@ -89,10 +99,40 @@ pub struct DiscoveryService {
     /// A map storing detailed information about all discovered devices, indexed by fingerprint.
     device_states: Arc<DashMap<String, DiscoveredDevice>>,
 
-    /// Cancellation token for managing the lifecycle of announcement tasks.
-    announcements_cancel_token: Mutex<Option<CancellationToken>>,
+    announcements: Mutex<Option<AnnouncementTask>>,
     /// Cancellation token for controlling the lifecycle of device listening tasks.
     listening_cancel_token: Mutex<Option<CancellationToken>>,
+}
+
+struct AnnouncementTask {
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+    deadline: Option<tokio_time::Instant>,
+    announcement: Arc<tokio::sync::RwLock<serde_json::Value>>,
+}
+
+impl AnnouncementTask {
+    fn is_active(&self) -> bool {
+        !self.handle.is_finished()
+            && self
+                .deadline
+                .is_none_or(|deadline| deadline > Instant::now())
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        if let Err(error) = self.handle.await {
+            error!("Announcement task failed: {error}");
+        }
+    }
+}
+
+/// An announcement operation is already active.
+#[derive(Debug, thiserror::Error)]
+#[error("Announcements already running")]
+pub struct AnnouncementsAlreadyRunning {
+    /// Whether the existing task has no expiration deadline.
+    pub indefinite: bool,
 }
 
 /// Configuration for defining the retry behavior of network operations.
@@ -129,6 +169,19 @@ fn get_multicast_interfaces() -> Vec<Interface> {
         .collect()
 }
 
+/// The announcement a device multicasts to describe itself to its neighbours.
+pub fn announcement_message(device_info: &DeviceInfo) -> serde_json::Value {
+    json!({
+        "alias": device_info.alias,
+        "version": device_info.version,
+        "deviceModel": device_info.device_model,
+        "deviceType": device_info.device_type,
+        "fingerprint": device_info.fingerprint,
+        "api_port": device_info.api_port,
+        "announce": true
+    })
+}
+
 impl DiscoveryService {
     /// Creates a new `DiscoveryService` instance, with persistence enabled.
     ///
@@ -152,7 +205,7 @@ impl DiscoveryService {
             retry_policy: RetryPolicy::default(),
             device_states: Arc::new(DashMap::new()),
 
-            announcements_cancel_token: Mutex::new(None),
+            announcements: Mutex::new(None),
             listening_cancel_token: Mutex::new(None),
         };
 
@@ -179,7 +232,7 @@ impl DiscoveryService {
             retry_policy: RetryPolicy::default(),
             device_states: Arc::new(DashMap::new()),
 
-            announcements_cancel_token: Mutex::new(None),
+            announcements: Mutex::new(None),
             listening_cancel_token: Mutex::new(None),
         };
         info!("Discovery service initialized without store");
@@ -220,8 +273,9 @@ impl DiscoveryService {
     /// Retrieves multicast sockets, initializing them if necessary with retry logic.
     ///
     /// This method ensures that multicast sockets are initialized and available for communication. It uses a retry mechanism
-    /// defined by the service's `retry_policy` to handle potential socket initialization failures. The sockets are initialized
-    /// only once and then reused for subsequent calls, unless initialization fails persistently.
+    /// defined by the service's `retry_policy` to handle potential socket initialization failures. A successful initialization
+    /// is reused for subsequent calls. A failed initialization is not cached, so a later call tries the available interfaces
+    /// again instead of returning the previous error.
     ///
     /// # Returns
     /// `Result<Arc<Vec<Arc<UdpSocket>>>>` - A `Result` containing a vector of `Arc<UdpSocket>` representing the initialized multicast sockets,
@@ -229,11 +283,8 @@ impl DiscoveryService {
     async fn get_sockets_with_retry(&self) -> Result<Arc<Vec<Arc<UdpSocket>>>> {
         let mut lock = self.sockets_init.lock().await;
 
-        if let Some(result) = &*lock {
-            return result
-                .as_ref()
-                .map(|sockets| Arc::new(sockets.clone()))
-                .map_err(|e| anyhow!(e.to_string()));
+        if let Some(sockets) = &*lock {
+            return Ok(Arc::new(sockets.clone()));
         }
 
         let mut retries = self.retry_policy.max_retries;
@@ -245,22 +296,21 @@ impl DiscoveryService {
             match Self::try_init_sockets().await {
                 Ok(sockets) => {
                     let sockets = Arc::new(sockets);
-                    *lock = Some(Ok(sockets.to_vec()));
+                    *lock = Some(sockets.to_vec());
                     return Ok(sockets);
                 }
                 Err(e) => {
                     last_error = Some(e);
                     retries -= 1;
-                    tokio::time::sleep(backoff).await;
-                    backoff *= 2;
+                    if retries > 0 {
+                        tokio_time::sleep(backoff).await;
+                        backoff *= 2;
+                    }
                 }
             }
         }
 
-        let error = last_error.unwrap_or_else(|| anyhow!("Socket initialization failed"));
-        *lock = Some(Err(anyhow!("{}", error)));
-
-        Err(error)
+        Err(last_error.unwrap_or_else(|| anyhow!("Socket initialization failed")))
     }
 
     /// Attempts to initialize multicast sockets on all suitable network interfaces.
@@ -273,6 +323,7 @@ impl DiscoveryService {
     ///                                or an error if no valid multicast interfaces are found or socket initialization fails.
     async fn try_init_sockets() -> Result<Vec<Arc<UdpSocket>>> {
         let mut sockets = Vec::new();
+        let mut last_error = None;
 
         // Create socket for each multicast-capable interface
         for iface in get_multicast_interfaces() {
@@ -280,7 +331,7 @@ impl DiscoveryService {
                 let interface_ip = ipv4_net.addr();
 
                 // Use blocking task for socket configuration as socket2 is blocking
-                let socket = tokio::task::spawn_blocking(move || {
+                let socket_result = task::spawn_blocking(move || {
                     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
                     socket.set_nonblocking(true)?;
 
@@ -301,7 +352,19 @@ impl DiscoveryService {
 
                     Ok::<_, anyhow::Error>(socket)
                 })
-                .await??; // Handle both task join errors and socket errors
+                .await?;
+
+                let socket = match socket_result {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        debug!(
+                            "Skipping multicast interface {} ({interface_ip}): {error}",
+                            iface.name
+                        );
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
 
                 // Convert the standard socket to a Tokio UdpSocket for async operations
                 let std_socket = socket.into();
@@ -313,7 +376,9 @@ impl DiscoveryService {
         }
 
         if sockets.is_empty() {
-            return Err(anyhow!("No valid multicast interfaces found"));
+            return Err(
+                last_error.unwrap_or_else(|| anyhow!("No valid multicast interfaces found"))
+            );
         }
 
         Ok(sockets)
@@ -365,93 +430,80 @@ impl DiscoveryService {
         interval: Duration,
         duration_limit: Option<Duration>,
     ) -> Result<()> {
-        {
-            let announcements_cancel_token_guard = self.announcements_cancel_token.lock().await;
-            if announcements_cancel_token_guard.is_some() {
-                error!("Announcements already running");
-                return Err(anyhow::anyhow!("Announcements already running"));
+        let mut announcements = self.announcements.lock().await;
+        if let Some(task) = announcements.as_ref().filter(|task| task.is_active()) {
+            return Err(AnnouncementsAlreadyRunning {
+                indefinite: task.deadline.is_none(),
             }
+            .into());
         }
+        if let Some(task) = announcements.take() {
+            task.stop().await;
+        }
+
+        let sockets = self.get_sockets_with_retry().await?;
+        let deadline = duration_limit.map(|limit| Instant::now() + limit);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
 
         info!("Starting device announcements");
         info!("The device fingerprint is: {}", device_info.fingerprint);
-        let cancel_token = CancellationToken::new();
-        let cancel_token_clone = cancel_token.clone();
 
-        {
-            let mut announcements_cancel_token_guard = self.announcements_cancel_token.lock().await;
-            *announcements_cancel_token_guard = Some(cancel_token);
-        }
+        let announcement = Arc::new(tokio::sync::RwLock::new(announcement_message(&device_info)));
+        let task_announcement = Arc::clone(&announcement);
 
-        // Get sockets before spawning the task to ensure sockets are available
-        let sockets = self.get_sockets_with_retry().await?;
-
-        // Clone necessary data for the announcement task
-        let sockets = Arc::new(sockets);
-        let device_info = Arc::new(device_info);
-
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            let send_announcement_message = || async {
-                let announcement = json!({
-                    "alias": device_info.alias,
-                    "version": device_info.version,
-                    "deviceModel": device_info.device_model,
-                    "deviceType": device_info.device_type,
-                    "fingerprint": device_info.fingerprint,
-                    "api_port": device_info.api_port,
-                    "protocol": device_info.protocol,
-                    "announce": true
-                });
-                if let Err(e) = Self::send_announcement(&sockets, &announcement).await {
-                    error!("Announcement failed: {e}");
+        let handle = tokio::spawn(async move {
+            let expire = async {
+                match deadline {
+                    Some(deadline) => tokio_time::sleep_until(deadline).await,
+                    None => future::pending().await,
                 }
             };
-
-            if let Some(limit) = duration_limit {
-                let sleep = tokio::time::sleep(limit);
-                tokio::pin!(sleep);
-
+            let announce = async {
+                let mut interval = tokio_time::interval(interval);
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
-                    tokio::select! {
-                        _ = interval.tick() => send_announcement_message().await,
-                        _ = cancel_token_clone.cancelled() => break,
-                        _ = &mut sleep => {
-                            info!("Announcement duration limit reached");
-                            break;
-                        }
+                    interval.tick().await;
+                    let payload = task_announcement.read().await.clone();
+                    if let Err(error) = Self::send_announcement(&sockets, &payload).await {
+                        error!("Announcement failed: {error}");
                     }
                 }
-            } else {
-                loop {
-                    tokio::select! {
-                        _ = interval.tick() => send_announcement_message().await,
-                        _ = cancel_token_clone.cancelled() => break,
-                    }
-                }
+            };
+            tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => {}
+                _ = expire => info!("Announcement duration limit reached"),
+                _ = announce => {}
             }
+        });
+        *announcements = Some(AnnouncementTask {
+            cancel,
+            handle,
+            deadline,
+            announcement,
         });
 
         Ok(())
     }
 
+    /// Updates the payload sent by an active announcement task.
+    ///
+    /// Does nothing if announcements are not currently running.
+    pub async fn update_announcement_device_info(&self, device_info: &DeviceInfo) {
+        let announcements = self.announcements.lock().await;
+        if let Some(task) = announcements.as_ref().filter(|task| task.is_active()) {
+            *task.announcement.write().await = announcement_message(device_info);
+        }
+    }
+
     /// Stops the device announcement service.
     ///
-    /// This method cancels the ongoing device announcement task, causing it to stop broadcasting device information.
-    /// It does not immediately terminate any announcements currently in progress but signals the task to stop after the current iteration.
-    ///
-    /// # Note
-    /// This method only stops device announcements. To stop listening for announcements from other devices, use [`stop_listening`].
+    /// Cancels the task and waits for it to finish before allowing another start.
     pub async fn stop_announcements(&self) {
-        let mut announcements_cancel_token_guard = self.announcements_cancel_token.lock().await;
-        if let Some(token) = &*announcements_cancel_token_guard {
-            info!("Stop announcementing this device");
-            token.cancel();
-            *announcements_cancel_token_guard = None;
-        } else {
-            info!("Announcements not running");
+        let mut announcements = self.announcements.lock().await;
+        if let Some(task) = announcements.take() {
+            task.stop().await;
         }
     }
 
@@ -588,6 +640,11 @@ impl DiscoveryService {
             device_type: serde_json::from_value(announcement["deviceType"].clone())?, // Deserialize device type
             ips: vec![addr.ip()],  // Record sender IP address
             last_seen: Utc::now(), // Update last seen timestamp to now
+            api_port: announcement
+                .get("api_port")
+                .and_then(|value| value.as_u64())
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0),
         };
 
         // Update device state or insert new device if not already known
@@ -596,6 +653,9 @@ impl DiscoveryService {
                 existing.ips.push(addr.ip()); // Add new IP if not already listed
             }
             existing.last_seen = Utc::now(); // Update last seen timestamp
+            if device.api_port.is_some() {
+                existing.api_port = device.api_port;
+            }
         } else {
             devices.insert(fingerprint, device); // Insert new device into device states
         }
@@ -615,6 +675,24 @@ impl DiscoveryService {
         }
 
         Ok(())
+    }
+
+    /// Process a received discovery announcement from a caller-owned listener.
+    /// The announcement is advisory; callers must authenticate the peer separately.
+    pub async fn observe_announcement(
+        &self,
+        data: &[u8],
+        source: SocketAddr,
+        self_fingerprint: Option<String>,
+    ) -> Result<()> {
+        Self::handle_datagram(
+            &self_fingerprint,
+            data,
+            source,
+            &self.store,
+            &self.device_states,
+        )
+        .await
     }
 
     /// Stops the device listening service.
@@ -703,12 +781,7 @@ impl DiscoveryService {
     /// # Returns
     /// `bool` - Returns `true` if the service is operational (sockets initialized successfully), `false` otherwise.
     pub async fn is_operational(&self) -> bool {
-        self.sockets_init
-            .lock()
-            .await
-            .as_ref()
-            .map(|r| r.is_ok())
-            .unwrap_or(false)
+        self.sockets_init.lock().await.is_some()
     }
 
     /// Retrieves the current status of the discovery service, indicating if it's announcing.
@@ -719,7 +792,11 @@ impl DiscoveryService {
     /// # Returns
     /// `bool` - A boolean flags indicating the announcement status.
     pub async fn is_announcing(&self) -> bool {
-        self.announcements_cancel_token.lock().await.is_some()
+        self.announcements
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(AnnouncementTask::is_active)
     }
 
     /// Retrieves the current status of the discovery service, indicating if it's listening.
@@ -731,5 +808,180 @@ impl DiscoveryService {
     /// `bool` - A boolean flags indicating the listening status.
     pub async fn is_listening(&self) -> bool {
         self.listening_cancel_token.lock().await.is_some()
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn old_saved_device_without_port_still_loads() {
+        let json = r#"{"alias":"old","device_model":"x","device_type":"desktop","fingerprint":"fp","last_seen":0,"ips":["127.0.0.1"]}"#;
+        let device: DiscoveredDevice = serde_json::from_str(json).unwrap();
+        assert_eq!(device.api_port, None);
+    }
+
+    #[tokio::test]
+    async fn announcements_record_and_refresh_advertised_port() {
+        let devices = Arc::new(DashMap::new());
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        for port in [4567, 7654] {
+            let data = serde_json::json!({"fingerprint":"fp","alias":"peer","deviceModel":"x","deviceType":"desktop","api_port":port});
+            DiscoveryService::handle_datagram(
+                &None,
+                &serde_json::to_vec(&data).unwrap(),
+                addr,
+                &None,
+                &devices,
+            )
+            .await
+            .unwrap();
+            assert_eq!(devices.get("fp").unwrap().api_port, Some(port));
+        }
+    }
+
+    /// Holds the multicast port so the first socket initialization fails, releases it, and
+    /// starts again on the same service. The second attempt must succeed, proving the first
+    /// bind error was not cached.
+    ///
+    /// The test needs an up, multicast, IPv4 interface and a free multicast port. On a host
+    /// without either it reports why it is not applicable instead of asserting on an outcome
+    /// that cannot distinguish a retry from a cached error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_socket_initialization_is_retried_on_the_next_start() {
+        if !get_multicast_interfaces()
+            .iter()
+            .any(|interface| !interface.ipv4.is_empty())
+        {
+            eprintln!(
+                "skipping failed_socket_initialization_is_retried_on_the_next_start: \
+                 no up, multicast, IPv4 interface on this host, so a successful retry cannot be proven"
+            );
+            return;
+        }
+
+        // A socket without SO_REUSEPORT keeps the discovery sockets from binding the port.
+        // If another process already owns it, the test cannot create the bind failure itself.
+        let port_holder = match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, MULTICAST_PORT)) {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                eprintln!(
+                    "skipping failed_socket_initialization_is_retried_on_the_next_start: \
+                     multicast port {MULTICAST_PORT} is already in use; stop the other Rune instance and rerun"
+                );
+                return;
+            }
+            Err(error) => panic!("failed to bind the multicast port for the test: {error}"),
+        };
+
+        let device_info = DeviceInfo {
+            alias: "retry-test".to_owned(),
+            version: "0.0.0".to_owned(),
+            device_model: None,
+            device_type: None,
+            fingerprint: "retry-test".to_owned(),
+            api_port: 0,
+            protocol_version: None,
+            capabilities: None,
+        };
+        let service = DiscoveryService::without_store().with_retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::from_millis(1),
+        });
+
+        let first = service
+            .start_announcements(device_info.clone(), Duration::from_secs(3), None)
+            .await
+            .expect_err("socket initialization should fail while the multicast port is taken");
+        assert!(
+            first.to_string().contains("Address already in use"),
+            "the first start should fail on the occupied port: {first:#}"
+        );
+        assert!(!service.is_announcing().await);
+        assert!(!service.is_operational().await);
+        service.stop_announcements().await;
+
+        drop(port_holder);
+
+        service
+            .start_announcements(device_info.clone(), Duration::from_secs(3), None)
+            .await
+            .expect("the next start should retry socket initialization and succeed");
+        assert!(service.is_announcing().await);
+        assert!(service.is_operational().await);
+
+        let already_running = service
+            .start_announcements(device_info.clone(), Duration::from_secs(3), None)
+            .await
+            .expect_err("a second start must not replace the running announcements");
+        assert!(
+            already_running
+                .downcast_ref::<AnnouncementsAlreadyRunning>()
+                .is_some_and(|error| error.indefinite)
+        );
+
+        service.stop_announcements().await;
+        service
+            .start_announcements(device_info.clone(), Duration::from_secs(3), None)
+            .await
+            .expect("announcements should start again after stopping");
+        service.stop_announcements().await;
+
+        let (left, right) = tokio::join!(
+            service.start_announcements(device_info.clone(), Duration::from_secs(3), None),
+            service.start_announcements(device_info, Duration::from_secs(3), None),
+        );
+        assert!(
+            left.is_ok() ^ right.is_ok(),
+            "exactly one of two concurrent starts should run announcements"
+        );
+        service.stop_announcements().await;
+    }
+
+    #[tokio::test]
+    async fn update_announcement_device_info_refreshes_live_payload() {
+        if !get_multicast_interfaces()
+            .iter()
+            .any(|interface| !interface.ipv4.is_empty())
+        {
+            eprintln!(
+                "skipping update_announcement_device_info_refreshes_live_payload: \
+                 no up, multicast, IPv4 interface on this host"
+            );
+            return;
+        }
+        let service = DiscoveryService::without_store();
+        let mut device_info = DeviceInfo {
+            alias: "Original Name".to_owned(),
+            version: "1".to_owned(),
+            device_model: Some("test-model".to_owned()),
+            device_type: Some(DeviceType::Desktop),
+            fingerprint: "update-alias-fp".to_owned(),
+            api_port: 0,
+            protocol_version: None,
+            capabilities: None,
+        };
+
+        // Updating before announcements start is a safe no-op.
+        service.update_announcement_device_info(&device_info).await;
+
+        service
+            .start_announcements(device_info.clone(), Duration::from_secs(3), None)
+            .await
+            .expect("announcements should start");
+
+        device_info.alias = "Renamed Device".to_owned();
+        service.update_announcement_device_info(&device_info).await;
+
+        {
+            let guard = service.announcements.lock().await;
+            let task = guard.as_ref().expect("announcement task should be active");
+            let payload = task.announcement.read().await;
+            assert_eq!(payload["alias"], "Renamed Device");
+        }
+
+        service.stop_announcements().await;
     }
 }

@@ -4,49 +4,46 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../utils/settings_manager.dart';
+import '../utils/rune_log.dart';
+import '../utils/api/device_alias.dart';
 import '../utils/api/get_ssl_certificate_fingerprint.dart';
+import '../utils/api/request_failure.dart';
 import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 
 final SettingsManager _settingsManager = SettingsManager();
 
 class BroadcastProvider extends ChangeNotifier {
-  static const int _defaultDuration = 300;
-
-  Timer? _countdownTimer;
-  int _remainingSeconds = 0;
-  bool _isBroadcasting = false;
-  String? _errorMessage;
+  StreamSubscription? _clientsChangedSubscription;
   String? _deviceAlias;
   String? _fingerprint;
 
-  bool _isServerRunning = false;
-  String? _serverError;
-  String? _interface;
-  late Completer<void> _initializationCompleter;
+  late final Future<void> _deviceAliasReady = _initializeDeviceAlias();
 
   List<ClientSummary> _users = [];
   List<ClientSummary> get users => _users;
 
-  int get remainingSeconds => _remainingSeconds;
-  bool get isBroadcasting => _isBroadcasting;
-  String? get errorMessage => _errorMessage;
+  List<ClientSummary> _pairedServers = const [];
+  int _pairedServersGeneration = 0;
+  bool _isLoadingPairedServers = false;
+
+  /// The devices this device trusts as servers, with the status each reports
+  /// for this device.
+  List<ClientSummary> get pairedServers => _pairedServers;
+  bool get isLoadingPairedServers => _isLoadingPairedServers;
+
   String? get deviceAlias => _deviceAlias;
   String? get fingerprint => _fingerprint;
-  bool get isServerRunning => _isServerRunning;
-  String? get serverError => _serverError;
-  String? get interface => _interface;
 
   BroadcastProvider() {
-    _initializationCompleter = Completer<void>();
-    _initializeDevice().then((_) {
-      _initializationCompleter.complete();
-      _setupServerResponseListeners();
-    });
+    _clientsChangedSubscription = TrustedClientsChanged.rustSignalStream.listen(
+      (_) => fetchUsers(),
+    );
+    unawaited(_initializeDevice());
   }
 
   Future<void> _initializeDevice() async {
-    await _initializeDeviceAlias(); // Ensure device alias is initialized first
+    await _deviceAliasReady;
     await _initializeFingerprint(); // Then initialize fingerprint (depends on device alias)
   }
 
@@ -63,130 +60,95 @@ class BroadcastProvider extends ChangeNotifier {
   }
 
   Future<void> _initializeDeviceAlias() async {
-    _deviceAlias = await _settingsManager.getValue<String>(kDeviceAliasKey);
-    if (_deviceAlias == null) {
-      _deviceAlias = _generateRandomAlias();
-      await _settingsManager.setValue(kDeviceAliasKey, _deviceAlias);
+    try {
+      final hubAlias = (await getDeviceAlias()).trim();
+      if (hubAlias.isNotEmpty) {
+        _deviceAlias = hubAlias;
+        await _settingsManager.setValue(kDeviceAliasKey, hubAlias);
+        notifyListeners();
+        return;
+      }
+    } catch (error) {
+      warn$('Could not load device name from hub: $error');
     }
-  }
 
-  void _setupServerResponseListeners() {
-    StartServerResponse.rustSignalStream.listen((signal) {
-      final response = signal.message;
-      _isServerRunning = response.success;
-      _serverError = response.success ? null : response.error;
-      if (!response.success) {
-        stopBroadcast();
+    try {
+      _deviceAlias = await _settingsManager.getValue<String>(kDeviceAliasKey);
+      if (_deviceAlias == null) {
+        _deviceAlias = _generateRandomAlias();
+        await _settingsManager.setValue(kDeviceAliasKey, _deviceAlias);
       }
-      notifyListeners();
-    });
-
-    StopServerResponse.rustSignalStream.listen((signal) {
-      final response = signal.message;
-      if (response.success) {
-        _isServerRunning = false;
-        _serverError = null;
-        stopBroadcast();
-      } else {
-        _serverError = response.error;
-      }
-      notifyListeners();
-    });
-
-    ListClientsResponse.rustSignalStream.listen((signal) {
-      final response = signal.message;
-      if (response.success) {
-        _users = response.users;
-        notifyListeners();
-      } else {
-        _serverError = response.error;
-        notifyListeners();
-      }
-    });
+    } on Exception catch (error) {
+      _deviceAlias ??= _generateRandomAlias();
+      warn$('Could not initialize the stored device name: $error');
+    }
+    notifyListeners();
   }
 
   Future<void> updateDeviceAlias(String newAlias) async {
-    await _settingsManager.setValue(kDeviceAliasKey, newAlias);
-    _deviceAlias = newAlias;
+    final trimmed = newAlias.trim();
+    if (trimmed.isEmpty) return;
+
+    await _deviceAliasReady;
+    final updated = await setDeviceAlias(trimmed);
+    await _settingsManager.setValue(kDeviceAliasKey, updated);
+    _deviceAlias = updated;
     notifyListeners();
   }
 
-  Future<void> startBroadcast([int? customDuration]) async {
-    if (_isBroadcasting) return;
-    if (!_isServerRunning) {
-      _errorMessage = 'Server must be running to broadcast';
-      notifyListeners();
-      return;
-    }
-
-    final duration = customDuration ?? _defaultDuration;
-    _isBroadcasting = true;
-    _errorMessage = null;
-    _remainingSeconds = duration;
-
-    notifyListeners();
-
-    StartBroadcastRequest(
-      durationSeconds: duration,
-      alias: _deviceAlias ?? "",
-    ).sendSignalToRust();
-
-    _startCountdownTimer(duration);
-  }
-
-  Future<void> stopBroadcast() async {
-    if (!_isBroadcasting) return;
-
-    StopBroadcastRequest().sendSignalToRust();
-    _countdownTimer?.cancel();
-    _isBroadcasting = false;
-    notifyListeners();
-  }
-
-  void _startCountdownTimer(int totalSeconds) {
-    var startTime = DateTime.now().millisecondsSinceEpoch;
-
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      final elapsed =
-          (DateTime.now().millisecondsSinceEpoch - startTime) ~/ 1000;
-      _remainingSeconds = totalSeconds - elapsed;
-
-      if (_remainingSeconds <= 0) {
-        timer.cancel();
-        _isBroadcasting = false;
-        _remainingSeconds = _defaultDuration;
-      }
-
-      notifyListeners();
-    });
-  }
-
-  Future<void> startServer(String interface) async {
-    if (_isServerRunning) return;
-    await _initializationCompleter.future;
-
-    _interface = interface;
-    _serverError = null;
-    notifyListeners();
-
-    StartServerRequest(
-      interface: interface,
-      alias: _deviceAlias!,
-    ).sendSignalToRust();
-  }
-
-  void stopServer() {
-    if (!_isServerRunning) return;
-    StopServerRequest().sendSignalToRust();
-  }
-
+  /// Reload the trusted devices. A failure is left to the global handler.
   void fetchUsers() {
-    ListClientsRequest().sendSignalToRust();
+    unawaited(_fetchUsers());
+  }
+
+  Future<void> _fetchUsers() async {
+    final response = await awaitResponse(
+      'ListClientsRequest',
+      ListClientsResponse.rustSignalStream,
+      responseCallId: (response) => response.message.callId?.toInt(),
+      send: (callId) => ListClientsRequest(callId: callId).sendSignalToRust(),
+    );
+    _users = response.message.users;
+    notifyListeners();
+  }
+
+  /// Reload the paired servers. A failure keeps the previous list.
+  void fetchPairedServers() {
+    unawaited(_fetchPairedServers());
+  }
+
+  Future<void> _fetchPairedServers() async {
+    // The hub probes each server over the network, so an older, slower reply
+    // must not replace a newer one.
+    final generation = ++_pairedServersGeneration;
+    _isLoadingPairedServers = true;
+    notifyListeners();
+    try {
+      final response = await awaitResponse(
+        'ListPairedServersRequest',
+        ListPairedServersResponse.rustSignalStream,
+        responseCallId: (response) => response.message.callId?.toInt(),
+        send: (callId) =>
+            ListPairedServersRequest(callId: callId).sendSignalToRust(),
+      );
+      if (generation == _pairedServersGeneration) {
+        _pairedServers = response.message.servers;
+      }
+    } catch (error) {
+      warn$('Could not list the paired servers: $error');
+    } finally {
+      if (generation == _pairedServersGeneration) {
+        _isLoadingPairedServers = false;
+        notifyListeners();
+      }
+    }
   }
 
   @override
   void dispose() {
-    _countdownTimer?.cancel();
+    _clientsChangedSubscription?.cancel();
+    // A fetch still in flight must not notify a disposed provider.
+    _pairedServersGeneration++;
     super.dispose();
   }
 }

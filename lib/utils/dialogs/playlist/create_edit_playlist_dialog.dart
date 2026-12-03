@@ -1,5 +1,8 @@
+import '../../api/request_failure.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:provider/provider.dart';
 
+import '../../../providers/library_registry.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/api/update_playlist.dart';
 import '../../../utils/api/create_playlist.dart';
@@ -14,7 +17,6 @@ import '../../api/create_m3u8_playlist.dart';
 import '../../api/fetch_collection_group_summary_title.dart';
 
 import '../clean_group_titles.dart';
-import 'show_import_m3u8_failed_dialog.dart';
 import 'show_import_m3u8_success_dialog.dart';
 
 class CreateEditPlaylistDialog extends StatefulWidget {
@@ -40,9 +42,12 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
   final titleController = TextEditingController();
   final groupController = TextEditingController();
   bool isLoading = false;
+  RequestFailure? failure;
   List<String> groupList = ['Favorite'];
 
   Playlist? playlist;
+  String? _playlistRecordId;
+  bool _needsPlaylistRead = true;
 
   @override
   void initState() {
@@ -56,8 +61,16 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
 
     fetchGroupList();
     if (widget.playlistId != null) {
-      loadPlaylist(widget.playlistId!);
+      _playlistRecordId = context
+          .read<LibraryRegistryProvider?>()
+          ?.openRecordId;
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _loadPlaylistIfReady();
   }
 
   @override
@@ -68,29 +81,81 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
   }
 
   Future<void> fetchGroupList() async {
-    final groups =
-        await fetchCollectionGroupSummaryTitle(CollectionType.playlist);
-
-    if (!mounted) return;
-
-    setState(() {
-      groupList = cleanGroupTitles(['Favorite', ...groups]);
-    });
+    try {
+      final groups = await fetchCollectionGroupSummaryTitle(
+        CollectionType.playlist,
+      );
+      if (!mounted) return;
+      setState(() {
+        groupList = cleanGroupTitles(['Favorite', ...groups]);
+      });
+    } on RequestFailure catch (error) {
+      if (mounted) setState(() => failure ??= error);
+    }
   }
 
-  Future<void> loadPlaylist(int playlistId) async {
-    playlist = await getPlaylistById(playlistId);
-
-    if (!mounted) return;
-    if (playlist != null) {
-      titleController.text = playlist!.name;
-      groupController.text = playlist!.group;
+  void _loadPlaylistIfReady() {
+    final id = widget.playlistId;
+    if (!_needsPlaylistRead || id == null) return;
+    final registry = context.read<LibraryRegistryProvider?>();
+    if (registry?.isOpening == true ||
+        registry?.openRecordId != _playlistRecordId) {
+      return;
     }
-    setState(() {});
+    _needsPlaylistRead = false;
+    _loadPlaylist(id, registry);
+  }
+
+  Future<void> _loadPlaylist(
+    int playlistId,
+    LibraryRegistryProvider? registry,
+  ) async {
+    final generation = registry?.openGeneration;
+    setState(() => isLoading = true);
+    Playlist? result;
+    RequestFailure? readFailure;
+    try {
+      result = await getPlaylistById(playlistId);
+    } on RequestFailure catch (error) {
+      readFailure = error;
+    }
+    if (!mounted) return;
+    if (registry?.isOpening == true ||
+        registry?.openRecordId != _playlistRecordId ||
+        registry?.openGeneration != generation) {
+      setState(() {
+        isLoading = false;
+        _needsPlaylistRead = true;
+      });
+      _loadPlaylistIfReady();
+      return;
+    }
+    setState(() {
+      isLoading = false;
+      if (readFailure != null) {
+        failure = readFailure;
+      } else if (result != null) {
+        playlist = result;
+        if (titleController.text == (widget.defaultTitle ?? '')) {
+          titleController.text = result.name;
+        }
+        if (groupController.text.isEmpty) groupController.text = result.group;
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    final registry = widget.playlistId == null
+        ? null
+        : context.watch<LibraryRegistryProvider?>();
+    // Playlist IDs are local to the library that served the read.
+    bool canSave() =>
+        !isLoading &&
+        (widget.playlistId == null ||
+            (playlist != null &&
+                registry?.isOpening != true &&
+                registry?.openRecordId == _playlistRecordId));
     return UnavailableDialogOnBand(
       $close: widget.$close,
       child: NoShortcuts(
@@ -108,6 +173,12 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (failure?.request == 'CreateM3u8PlaylistRequest')
+                Text(S.of(context).importM3u8Failed),
+              if (failure != null)
+                Text(requestFailureMessage(S.of(context), failure!))
+              else if (!isLoading && !canSave())
+                Text(S.of(context).requestUnavailable),
               const SizedBox(height: 16),
               InfoLabel(
                 label: S.of(context).title,
@@ -122,10 +193,7 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
                 child: AutoSuggestBox<String>(
                   controller: groupController,
                   items: groupList.map<AutoSuggestBoxItem<String>>((e) {
-                    return AutoSuggestBoxItem<String>(
-                      value: e,
-                      label: e,
-                    );
+                    return AutoSuggestBoxItem<String>(value: e, label: e);
                   }).toList(),
                   placeholder: S.of(context).selectAGroup,
                 ),
@@ -136,66 +204,53 @@ class CreateEditPlaylistDialogState extends State<CreateEditPlaylistDialog> {
           actions: [
             ResponsiveDialogActions(
               FilledButton(
-                onPressed: isLoading
+                onPressed: !canSave()
                     ? null
                     : () async {
+                        if (!canSave()) return;
                         setState(() {
                           isLoading = true;
                         });
 
-                        Playlist? response;
-
-                        if (widget.m3u8Path != null) {
-                          final response = await createM3u8Playlist(
-                            titleController.text,
-                            groupController.text,
-                            widget.m3u8Path!,
-                          );
-
-                          if (!context.mounted) return;
-
-                          widget.$close(response.playlist);
-                          if (response.success) {
-                            CollectionCache()
-                                .clearType(CollectionType.playlist);
-
-                            if (response.notFoundPaths.isNotEmpty) {
-                              showCreateImportM3u8SuccessDialog(
-                                context,
-                                response.notFoundPaths,
-                              );
-                            }
+                        try {
+                          Playlist? response;
+                          if (widget.m3u8Path != null) {
+                            final result = await createM3u8Playlist(
+                              titleController.text,
+                              groupController.text,
+                              widget.m3u8Path!,
+                            );
+                            if (!context.mounted) return;
+                            widget.$close(result.playlist);
+                            CollectionCache().clearType(
+                              CollectionType.playlist,
+                            );
+                            showM3u8ImportResultDialog(context, result);
+                            return;
+                          } else if (widget.playlistId != null) {
+                            response = await updatePlaylist(
+                              widget.playlistId!,
+                              titleController.text,
+                              groupController.text,
+                            );
                           } else {
-                            if (response.notFoundPaths.isNotEmpty) {
-                              showCreateImportM3u8FailedDialog(
-                                context,
-                                response.error,
-                              );
-                            }
+                            response = await createPlaylist(
+                              titleController.text,
+                              groupController.text,
+                            );
                           }
-
-                          return;
-                        } else if (widget.playlistId != null) {
-                          response = await updatePlaylist(
-                            widget.playlistId!,
-                            titleController.text,
-                            groupController.text,
-                          );
-                        } else {
-                          response = await createPlaylist(
-                            titleController.text,
-                            groupController.text,
-                          );
+                          CollectionCache().clearType(CollectionType.playlist);
+                          if (!mounted) return;
+                          setState(() => isLoading = false);
+                          widget.$close(response);
+                        } on RequestFailure catch (error) {
+                          if (mounted) {
+                            setState(() {
+                              failure = error;
+                              isLoading = false;
+                            });
+                          }
                         }
-
-                        CollectionCache().clearType(CollectionType.playlist);
-
-                        setState(() {
-                          isLoading = false;
-                        });
-
-                        if (!context.mounted) return;
-                        widget.$close(response);
                       },
                 child: Text(
                   widget.playlistId != null

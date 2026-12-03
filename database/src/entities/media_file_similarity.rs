@@ -3,44 +3,39 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::media_files::{Column as MediaFilesColumn, Entity as MediaFilesEntity};
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "media_file_similarity")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
-    pub file_id1: i32,
-    pub file_id2: i32,
+    pub first_track_uuid: String,
+    pub second_track_uuid: String,
     #[sea_orm(column_type = "Float")]
     pub similarity: f32,
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub first_source_hash: Option<String>,
+    pub first_source_size: Option<i64>,
+    pub second_source_hash: Option<String>,
+    pub second_source_size: Option<i64>,
+    pub algorithm: Option<String>,
+    pub configuration: Option<String>,
+    pub format_version: Option<i32>,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::media_files::Entity",
-        from = "Column::FileId2",
-        to = "super::media_files::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "MediaFilesEntity",
+        from = "Column::SecondTrackUuid",
+        to = "MediaFilesColumn::SourceUuid"
     )]
     MediaFiles2,
     #[sea_orm(
-        belongs_to = "super::media_files::Entity",
-        from = "Column::FileId1",
-        to = "super::media_files::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "MediaFilesEntity",
+        from = "Column::FirstTrackUuid",
+        to = "MediaFilesColumn::SourceUuid"
     )]
     MediaFiles1,
 }

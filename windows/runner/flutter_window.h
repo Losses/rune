@@ -2,9 +2,14 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <windows.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -12,7 +17,10 @@
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
-  explicit FlutterWindow(const flutter::DartProject& project);
+  // When |show_on_first_frame| is false the window is never shown, for the
+  // silent shader warmup that only needs the engine's GPU context.
+  explicit FlutterWindow(const flutter::DartProject& project,
+                         bool show_on_first_frame = true);
   virtual ~FlutterWindow();
 
  protected:
@@ -26,8 +34,15 @@ class FlutterWindow : public Win32Window {
   // The project to run.
   flutter::DartProject project_;
 
+  // Whether the first rendered frame shows the window.
+  bool show_on_first_frame_;
+
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Reports the GPU used to render Rune.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      gpu_info_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

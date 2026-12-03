@@ -24,9 +24,21 @@
   "@factoryReset": {
     "description": "设置页面中触发“重置媒体库历史记录”操作的按钮的标题。"
   },
-  "factoryResetSubtitle": "从媒体库列表中删除所有项目。",
+  "factoryResetSubtitle": "从媒体库列表中删除所有项目，以及 Rune 在这台设备上为流媒体媒体库保存的播放列表、Mix 和收藏。",
   "@factoryResetSubtitle": {
     "description": "设置界面中“恢复出厂设置”按钮的说明文字。"
+  },
+  "onMyIPhone": "我的 iPhone",
+  "@onMyIPhone": {
+    "description": "iPhone 上“文件”App 中的位置，显示在媒体库位置的开头。"
+  },
+  "onMyIPad": "我的 iPad",
+  "@onMyIPad": {
+    "description": "iPad 上“文件”App 中的位置，显示在媒体库位置的开头。"
+  },
+  "iCloudDrive": "iCloud 云盘",
+  "@iCloudDrive": {
+    "description": "iCloud 云盘在“文件”App 中的位置，显示在媒体库位置的开头。"
   },
   "bsodBody": "您的播放器遇到问题，需要重新启动。我们尊重您的隐私，不会收集任何数据。",
   "@bsodBody": {
@@ -102,16 +114,20 @@
   "@axiomDesign": {
     "description": "支持本项目的设计研究机构。您应保留原名，不作翻译。"
   },
-  "computingDevice": "计算设备",
-  "@computingDevice": {
-    "description": "一个设置条目标题，允许用户选择负责执行音频分析任务的硬件设备。"
-  },
-  "computingDeviceSubtitle": "选择 GPU 或 CPU 以获得更快或更高效的处理。",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
+  "gpuScore": "GPU 性能分数",
+  "@gpuScore": {},
+  "gpuTier": "GPU 性能档位",
+  "@gpuTier": {},
+  "gpuTierValue": "第 {tier} 档",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "performanceLevel": "性能水平",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "选择要同时运行的任务量。",
@@ -136,6 +152,10 @@
   "@removeLibrary": {
     "description": "移除媒体库的按钮提示文字。按下此按钮将从历史记录中删除媒体库条目。"
   },
+  "localFolder": "本地文件夹",
+  "localFolderSubtitle": "选择此设备上的文件夹。",
+  "runeDevice": "Rune 设备",
+  "runeDeviceSubtitle": "连接到另一台 Rune 设备。",
   "addLibrary": "添加媒体库",
   "@addLibrary": {
     "description": "设置界面中创建新媒体库的按钮提示文字。按下此按钮将引导用户选择一个目录并创建媒体库。"
@@ -619,7 +639,7 @@
   "@resetLibraryQuestion": {
     "description": "询问用户是否要重置媒体库的模态框标题。"
   },
-  "resetLibrarySubtitle": "重置媒体库将清除您的文件开启记录。不会改动您现有的媒体库。您想要继续吗？",
+  "resetLibrarySubtitle": "重置媒体库将清除您的文件开启记录，并永久删除 Rune 在这台设备上为流媒体媒体库保存的播放列表、Mix 和收藏。不会改动您现有的媒体库。您想要继续吗？",
   "@resetLibrarySubtitle": {},
   "unavailable": "不可用",
   "@unavailable": {
@@ -831,6 +851,7 @@
   "@exportCoverWall": {
     "description": "上下文菜单中的一个条目，允许用户导出封面墙"
   },
+  "noCoverArtToExport": "没有可导出的封面。",
   "ratio": "比例",
   "@ratio": {
     "description": "封面墙模态的输入字段标题"
@@ -955,6 +976,18 @@
   "@registerInvalidSubtitle": {
     "description": "无效注册密钥模态的内容。"
   },
+  "importM3u8AmbiguousSubtitle": "您的曲目已导入，但有些条目匹配到多个文件。Rune 已为每个条目导入一个匹配的曲目。",
+  "@importM3u8AmbiguousSubtitle": {
+    "description": "The content of the partially import success modal when some entries matched multiple files."
+  },
+  "importM3u8AmbiguousPaths": "匹配多个文件",
+  "@importM3u8AmbiguousPaths": {
+    "description": "The heading of the ambiguous playlist entries in the partially import success modal."
+  },
+  "importM3u8NotFoundPaths": "未找到",
+  "@importM3u8NotFoundPaths": {
+    "description": "The heading of the unmatched playlist entries in the partially import success modal."
+  },
   "importM3u8Success": "导入成功",
   "@importM3u8Success": {
     "description": "部分导入成功模态的标题。"
@@ -983,6 +1016,14 @@
   "@adaptiveSwitchingSubtitle": {
     "description": "播放设置页面中条目的设置描述"
   },
+  "mixWithOthers": "同时播放其他音频",
+  "@mixWithOthers": {
+    "description": "播放设置页面中条目的设置标题"
+  },
+  "mixWithOthersSubtitle": "Rune 播放时，其他音频仍会继续播放。",
+  "@mixWithOthersSubtitle": {
+    "description": "播放设置页面中条目的设置描述"
+  },
   "considerPurchase": "请考虑购买正版许可证。",
   "@considerPurchase": {
     "description": "关于页面中的通知，引导用户购买许可证"
@@ -1008,6 +1049,28 @@
   "loginFailedSubtitle": "尝试登录时出错",
   "@loginFailedSubtitle": {
     "description": "登录模态框中登录失败按钮的副标题。"
+  },
+  "scrobbleCredentialsRejected": "此服务拒绝了这些凭据。请检查用户名和密码或令牌。",
+  "@scrobbleCredentialsRejected": {
+    "description": "Shown when a scrobbling service rejects the account credentials."
+  },
+  "scrobbleServiceUnreachable": "无法连接到此服务。请检查网络连接后重试。",
+  "@scrobbleServiceUnreachable": {
+    "description": "Shown when a scrobbling service is unreachable or times out."
+  },
+  "scrobbleLastFmApiCredentialsMissing": "缺少 Last.fm 的{field}。",
+  "@scrobbleLastFmApiCredentialsMissing": {
+    "description": "Shown when the Last.fm API key or secret is missing.",
+    "placeholders": {
+      "field": {
+        "type": "String",
+        "example": "API Key"
+      }
+    }
+  },
+  "scrobbleLastFmApiCredentialsInvalid": "Last.fm 拒绝了 API 密钥或密码。请检查 API 凭据后重试。",
+  "@scrobbleLastFmApiCredentialsInvalid": {
+    "description": "Shown when Last.fm reports invalid API credentials."
   },
   "lastFmSubtitle": "使用此音乐跟踪服务提供详细的收听见解。",
   "@lastFmSubtitle": {
@@ -1073,10 +1136,6 @@
   "@port": {
     "description": "URL 的端口部分。"
   },
-  "secured": "已加密",
-  "@secured": {
-    "description": "是否为加密连接。"
-  },
   "addConnection": "添加连接",
   "@addConnection": {
     "description": "对话框中的操作按钮。"
@@ -1116,10 +1175,6 @@
   "addNeighborManuallySubtitle": "手动输入设备的局域网信息以建立连接。",
   "@addNeighborManuallySubtitle": {
     "description": "明确“局域网”不等于公共互联网（例如局域网中的 IP/端口）。“连接”意味着建立直接链接，而非仅仅显示可见。"
-  },
-  "stop": "停止",
-  "@stop": {
-    "description": "用于终止当前活动的操作按钮。"
   },
   "deviceFingerprint": "设备指纹",
   "@deviceFingerprint": {
@@ -1181,13 +1236,13 @@
   "@server": {
     "description": "用于控制媒体播放器共享行为的设置页面标题，包括管理授权用户和广播设备状态。"
   },
-  "serverControl": "服务器控制",
-  "@serverControl": {
-    "description": "用于控制本地网络服务器的部分标题。“服务器”指的是用于设备发现的后台服务。"
+  "mediaServer": "媒体服务器",
+  "@mediaServer": {
+    "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "serverControlSubtitle": "启动服务器以便其他设备在本地网络中发现此设备。",
-  "@serverControlSubtitle": {
-    "description": "明确服务器仅在本地网络中运行。强调启动服务器会使设备对他人可见。"
+  "mediaServerSubtitle": "允许其他设备连接此设备以同步媒体库并控制播放。关闭后将拒绝所有连接。",
+  "@mediaServerSubtitle": {
+    "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
   "selectInterface": "网络界面",
   "@selectInterface": {
@@ -1221,10 +1276,6 @@
   "@blockDevice": {
     "description": "永久拒绝访问的操作。根据文化习惯也可用“封禁”，但避免负面情绪过重。"
   },
-  "allowAccess": "允许访问",
-  "@allowAccess": {
-    "description": "授权连接权限的操作。可根据习惯使用“批准”或“授权”。"
-  },
   "connectionVerificationMessage": "若要允许设备 {alias}（{model}）连接，请分享以下通信密钥指纹以验证您的身份。",
   "@connectionVerificationMessage": {
     "description": "用于建立信任的操作说明文本。强调通过分享指纹来进行身份验证。可使用“验证”或“认证”类术语。",
@@ -1238,10 +1289,6 @@
         "description": "厂商定义的设备型号标识"
       }
     }
-  },
-  "allowAccessSubtitle": "授权此设备控制播放并获取曲目。",
-  "@allowAccessSubtitle": {
-    "description": "说明允许访问时会授予的权限。“获取”指的是获取媒体内容。"
   },
   "blockDeviceSubtitle": "阻止未来的连接。您可随时取消对该设备的阻止。",
   "@blockDeviceSubtitle": {
@@ -1348,5 +1395,464 @@
   "deduplicating": "正在去重",
   "@deduplicating": {
     "description": "表示当前正在执行去重过程的标签。向用户展示系统正在移除音乐库或播放列表中的重复曲目。也可使用“正在移除重复项”或“去重进行中”等表达。"
-  }
+  },
+  "visualizerScenes": "场景",
+  "@visualizerScenes": {
+    "description": "列出可视化场景、可勾选并排序的设置项标题。"
+  },
+  "visualizerScenesSubtitle": "勾选封面墙右键菜单里可选的场景，拖动可排序。",
+  "@visualizerScenesSubtitle": {
+    "description": "可视化场景设置项的副标题。"
+  },
+  "visualizer": "可视化",
+  "@visualizer": {
+    "description": "可视化设置页与打开它的导航项的标题，也是可视化可用时封面墙按钮的名称。"
+  },
+  "coverWallVisualizerSubtitle": "随音乐变化的画面",
+  "@coverWallVisualizerSubtitle": {
+    "description": "封面墙设为显示可视化时，播放控制栏中打开封面墙的项目的副标题。"
+  },
+  "interfaceScale": "界面缩放",
+  "interfaceScaleSubtitle": "调整 Rune 中文字和内容的大小。",
+  "interfaceScaleSaveError": "无法保存界面缩放",
+  "interfaceScaleFollowTextSize": "跟随文字大小",
+  "linuxCustomWindowControls": "自定义窗口控件",
+  "@linuxCustomWindowControls": {
+    "description": "Title for the Linux custom window controls setting option."
+  },
+  "linuxCustomWindowControlsSubtitle": "启用自定义窗口控件，使用类似 Windows 模式的无边框窗口。",
+  "@linuxCustomWindowControlsSubtitle": {
+    "description": "Subtitle explaining what the Linux custom window controls setting does."
+  },
+  "offlineAvailability": "离线可用性",
+  "@offlineAvailability": {
+    "description": "Context menu for the audio retained on this device."
+  },
+  "keepAvailableOffline": "保持离线可用",
+  "@keepAvailableOffline": {
+    "description": "Save a mix-query selection for background audio downloads."
+  },
+  "stopKeepingOffline": "停止保持离线可用",
+  "@stopKeepingOffline": {
+    "description": "Disable future downloads for this selection without deleting existing files."
+  },
+  "offlineSelectionSaved": "已保存离线选择",
+  "@offlineSelectionSaved": {
+    "description": "Acknowledges that a persistent download selection has been saved."
+  },
+  "offlineSelectionRemoved": "已停止自动下载",
+  "@offlineSelectionRemoved": {
+    "description": "Acknowledges disabling an offline selection."
+  },
+  "offlineSelectionFailed": "无法保存离线选择",
+  "@offlineSelectionFailed": {
+    "description": "Error title when saving a download selection fails."
+  },
+  "offlineSelectionQueued": "配对设备可用时将下载曲目。",
+  "@offlineSelectionQueued": {
+    "description": "Explains the difference between a queued offline selection and online playback."
+  },
+  "offlineSelectionRetained": "现有本地文件将予以保留。",
+  "@offlineSelectionRetained": {
+    "description": "Explains that disabling downloads does not delete audio."
+  },
+  "audioUnavailable": "音频不可用",
+  "allowRemoteControl": "允许远程控制",
+  "@allowRemoteControl": {
+    "description": "Label for allowing paired devices to control playback on this device"
+  },
+  "allowRemoteControlDescription": "允许配对设备控制此设备的播放。",
+  "@allowRemoteControlDescription": {
+    "description": "Explanation of the incoming remote control setting"
+  },
+  "allowPairedSync": "允许配对设备从此设备同步",
+  "@allowPairedSync": {
+    "description": "Label for allowing incoming paired device sync"
+  },
+  "allowPairedSyncDescription": "允许配对设备与此设备同步媒体库。",
+  "@allowPairedSyncDescription": {
+    "description": "Explanation of the incoming sync setting"
+  },
+  "autoDeviceSync": "自动与设备同步",
+  "@autoDeviceSync": {
+    "description": "Label of the switch that lets this device sync libraries that are not open with paired devices on its own"
+  },
+  "autoDeviceSyncDescription": "让未打开的媒体库与配对设备保持同步。已打开的媒体库始终会同步。",
+  "@autoDeviceSyncDescription": {
+    "description": "Explanation of the automatic device sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "offlineCleanupDefault": "不再保持离线可用时删除下载的文件",
+  "@offlineCleanupDefault": {
+    "description": "Default option to clean up unneeded offline downloads."
+  },
+  "offlineCleanupDefaultDescription": "选择是否删除不再需要离线保存的下载。",
+  "@offlineCleanupDefaultDescription": {
+    "description": "Explanation of the offline cleanup default."
+  },
+  "offlineCleanupCheckbox": "同时删除不再需要的下载文件",
+  "@offlineCleanupCheckbox": {
+    "description": "Option to delete downloads no enabled offline rule needs."
+  },
+  "offlineSelectionCleaned": "离线选择已更新，并已尝试清理。",
+  "@offlineSelectionCleaned": {
+    "description": "Confirmation after attempting to clean up offline downloads."
+  },
+  "remoteOpenUntrusted": "此设备尚未信任该服务器，请先配对。",
+  "remoteOpenNotAuthorized": "另一台设备尚未允许此设备，或已将其阻止。",
+  "remoteOpenUnreachable": "无法连接设备，请检查设备是否已开启并连接到同一网络。",
+  "remoteOpenProtocol": "无法与设备通信，两台设备需要相同版本的 Rune。",
+  "remoteLossRevoked": "此设备的访问权限已被移除。",
+  "remoteLossDetached": "播放设备已断开此设备的遥控连接。",
+  "@remoteLossDetached": {
+    "description": "Shown when the renderer owner detaches this controller."
+  },
+  "remoteLossServerStopped": "另一台设备已停止共享。",
+  "remoteLossNetworkLost": "连接已断开。",
+  "syncToThisDevice": "同步到此设备",
+  "libraryNotShared": "未共享",
+  "controlPermissionRequired": "无法控制播放",
+  "deviceLibraries": "音乐库",
+  "addSharedLibrary": "添加",
+  "sharedLibraryAdded": "已添加",
+  "openSharedLibrary": "打开",
+  "noSharedLibraries": "这台设备没有可共享的音乐库",
+  "libraryFromDevice": "来自 {device}",
+  "backgroundLibrarySync": "在后台保持同步",
+  "@libraryFromDevice": {
+    "placeholders": {
+      "device": {
+        "type": "String"
+      }
+    }
+  },
+  "requestItemMissing": "此项目已不存在",
+  "requestInvalid": "请求无效",
+  "requestCertificateMismatch": "此设备的证书不匹配",
+  "requestUnavailable": "目前无法使用",
+  "requestStorageBusy": "存储空间正忙，请重试。",
+  "mixNoLongerExists": "此混音已不存在",
+  "devices": "设备",
+  "playOn": "播放设备",
+  "playOnSubtitle": "选择音频播放的位置。",
+  "playOnFixedToRemote": "固定到此远程设备",
+  "playOnPlayingOn": "正在 {alias} 上播放",
+  "@playOnPlayingOn": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "playOnOffline": "离线",
+  "playOnNotApproved": "此设备尚未批准你",
+  "playOnNoControl": "无法控制此设备",
+  "playOnCantPlay": "无法播放 {library}",
+  "@playOnCantPlay": {
+    "placeholders": {
+      "library": {
+        "type": "String"
+      }
+    }
+  },
+  "playOnRetry": "重试",
+  "castTrackMode": "投放曲目时",
+  "castTrackReplace": "替换队列并立即播放",
+  "castTrackPlayNext": "接下来播放",
+  "castControlRenderer": "投放后",
+  "castKeepControlling": "继续控制此设备",
+  "castControlCastDevice": "控制投放到的设备",
+  "castTrackModeSubtitle": "选择如何更改播放设备的队列。",
+  "castControlRendererSubtitle": "选择继续控制的设备。",
+  "castNotPossible": "{alias} 无法播放 {library}",
+  "@castNotPossible": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      },
+      "library": {
+        "type": "String"
+      }
+    }
+  },
+  "castTracksLeftOut": "{count, plural, other{{alias}尚未保存的{count}首曲目未加入。}}",
+  "@castTracksLeftOut": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "thisDevice": "此设备",
+  "devicesThatCanConnect": "可以连接到此设备的设备",
+  "otherDevices": "其他设备",
+  "myDevice": "我的设备",
+  "controllingNow": "正在控制此设备",
+  "waitingForApproval": "等待批准",
+  "guest": "访客",
+  "myDeviceAccessDescription": "可以播放、浏览和同步你的音乐库",
+  "guestAccessDescription": "可以控制播放并在控制时浏览",
+  "customDeviceAccess": "自定义",
+  "customizeDevice": "自定义",
+  "disconnect": "断开连接",
+  "controlPlayback": "控制播放",
+  "controlPlaybackDescription": "可以在此设备上播放、暂停、加入队列并投放",
+  "deviceAccessLibraries": "音乐库",
+  "deviceAccessNotShared": "未共享",
+  "deviceAccessReadWrite": "读写",
+  "requestConflict": "播放队列已变化，请重试",
+  "requestPermissionDenied": "此设备不允许执行此操作",
+  "readOnly": "只读",
+  "queueUnavailableAccessRevoked": "访问权限已撤销",
+  "queueUnavailableLibraryUnavailable": "媒体库不可用",
+  "queueUnavailableSourceUnreachable": "无法连接到来源",
+  "queueUnavailableUnreadable": "无法读取音频",
+  "rendererLinkLost": "与 {alias} 的连接已断开",
+  "@rendererLinkLost": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "requestPublicKeyMismatch": "设备密钥与指纹不匹配",
+  "requestRegistrationConflict": "此指纹对应的设备已注册",
+  "peerMetadataSyncRetrying": "资料库同步中断，正在重试…",
+  "remoteLibraryReconnecting": "正在重新连接到 {alias}…",
+  "@remoteLibraryReconnecting": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "capabilityNotImplemented": "此设备不支持该操作",
+  "capabilityOwnerOnly": "只有拥有者设备才能执行此操作",
+  "requestOtherDeviceName": "另一台设备",
+  "requestPeerNeedsUpdatePeer": "{alias}需要更新 Rune 才能连接。",
+  "requestPeerNeedsUpdateThisDevice": "更新此设备上的 Rune 以连接到{alias}。",
+  "remoteLossProtocolIncompatible": "Rune 版本不再匹配。请在两台设备上更新 Rune 以重新连接。",
+  "capabilityPeerTooOld": "请在另一台设备上更新 Rune 以使用此功能。",
+  "requestPeerNeedsUpdateFallback": "请在两台设备上更新 Rune 以连接。",
+  "@requestPeerNeedsUpdatePeer": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "@requestPeerNeedsUpdateThisDevice": {
+    "placeholders": {
+      "alias": {
+        "type": "String"
+      }
+    }
+  },
+  "capabilityAccountRoleMissing": "您在此服务器上的账户无权执行此操作。",
+  "@capabilityAccountRoleMissing": {
+    "description": "Shown when a Subsonic account lacks permission to use a control."
+  },
+  "invalidLibrarySettingsSubtitle": "无法读取此媒体库的设置。",
+  "@invalidLibrarySettingsSubtitle": {
+    "description": "Shown below a library record whose settings cannot be read."
+  },
+  "libraryRecordNotFound": "此媒体库已不存在。",
+  "libraryRecordIsOpen": "请先关闭媒体库，再将其移除。",
+  "libraryMediaFolderMissing": "找不到媒体库文件夹。",
+  "libraryUntrusted": "此设备不受信任。",
+  "libraryInvalidSource": "此文件夹无法用作媒体库。",
+  "libraryStorageFailure": "无法保存媒体库。",
+  "documentFolderUnavailable": "Rune 无法访问媒体库文件夹。请确认文件夹可用，然后在「添加媒体库 → 本地文件夹」中重新选择原文件夹以恢复访问权限。",
+  "selectOriginalLibraryFolder": "你选择了另一个文件夹。请选择原媒体库文件夹以恢复对曲目的访问。",
+  "restoreDocumentFolderAccess": "Rune 无法访问媒体库文件夹。请确认文件夹可用，然后重新选择原文件夹以恢复访问权限并再次扫描。",
+  "libraryNewerVersion": "此媒体库由较新版本的 Rune 创建。请更新此设备上的 Rune 以打开。",
+  "libraryShareStoreUnavailable": "共享存储不可用。同步将自动重试。",
+  "libraryShareStoreUnavailableOnRequest": "共享存储不可用。",
+  "libraryRemoteNotAuthorized": "设备未授权此连接。",
+  "libraryRemoteUnreachable": "无法连接到设备。",
+  "libraryRemoteProtocolFailure": "设备返回了不兼容的响应。",
+  "libraryProtocolIncompatible": "此设备使用不兼容的协议版本。",
+  "libraryNotSupportedYet": "目前尚不支持此媒体库类型。",
+  "visualizerLab": "可视化实验室",
+  "@visualizerLab": {
+    "description": "Name of the playback controller entry that turns the visualizer lab on the cover wall page on and off."
+  },
+  "visualizerLabSubtitle": "在可视化效果上显示实验室。",
+  "@visualizerLabSubtitle": {
+    "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
+  },
+  "@interfaceScaleFollowTextSize": {
+    "description": "Option that sizes the interface to match the system text size."
+  },
+  "autoShareSync": "自动同步共享媒体库",
+  "@autoShareSync": {
+    "description": "Label of the switch that lets this device sync libraries stored in a shared folder (WebDAV or S3) with that folder on its own"
+  },
+  "autoShareSyncDescription": "让存储在共享文件夹中的媒体库在未打开时保持同步。已打开的媒体库始终会同步。",
+  "@autoShareSyncDescription": {
+    "description": "Explanation of the automatic shared-folder sync switch. The library open in the app syncs whatever the switch says."
+  },
+  "syncNow": "立即同步",
+  "@syncNow": {
+    "description": "Button that syncs one library with its shared folder immediately"
+  },
+  "syncing": "正在同步",
+  "@syncing": {
+    "description": "Label of the Sync Now button while the sync is running"
+  },
+  "shareLibraryModeSubtitle": "Rune 会将您的媒体索引存储在哪里？",
+  "@shareLibraryModeSubtitle": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexInShare": "共享文件夹",
+  "@keepIndexInShare": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexInShareSubtitle": "我们会将您的媒体索引存储在共享文件夹中，以便其他设备同步。",
+  "@keepIndexInShareSubtitle": {
+    "description": "Add-library guide text"
+  },
+  "keepIndexOnThisDevice": "存放在此设备",
+  "@keepIndexOnThisDevice": {
+    "description": "Add-library guide text"
+  },
+  "webDav": "WebDAV",
+  "webDavSubtitle": "连接到 WebDAV 服务器上的文件夹。",
+  "s3": "S3",
+  "s3Subtitle": "连接到 S3 存储桶中的文件夹。",
+  "folder": "文件夹",
+  "bucket": "存储桶",
+  "region": "区域",
+  "accessKeyId": "访问密钥 ID",
+  "secretAccessKey": "秘密访问密钥",
+  "libraryOpenDalAuthenticationRejected": "请检查用户名和密码。",
+  "libraryOpenDalUnreachable": "请检查服务器地址和网络连接。",
+  "libraryOpenDalNotFolder": "请确认所选文件夹存在且可以访问。",
+  "libraryOpenDalReadOnly": "请选择可写入的文件夹，才能将媒体索引存储在共享文件夹中。",
+  "libraryShareIdentityChanged": "此位置的共享媒体库已更改。同步将无法继续使用旧身份。",
+  "subsonic": "Subsonic",
+  "subsonicSubtitle": "连接到 Subsonic 音乐服务器。",
+  "playOnThisDevice": "在此设备播放",
+  "controlServerPlayer": "控制服务器播放器",
+  "howDoYouWantToUseIt": "您想如何使用？",
+  "fileDialogOpenTitle": "打开",
+  "fileDialogSaveTitle": "另存为",
+  "fileDialogFolderTitle": "选择文件夹",
+  "fileDialogOpen": "打开",
+  "fileDialogSelectFolder": "选择文件夹",
+  "fileDialogFileName": "文件名",
+  "fileDialogSaveAsType": "保存类型",
+  "fileDialogFileTypes": "文件类型",
+  "fileDialogAllFiles": "所有文件",
+  "fileDialogForward": "前进",
+  "fileDialogRecentLocations": "最近的位置",
+  "fileDialogUp": "向上",
+  "fileDialogAddress": "地址",
+  "fileDialogSearchIn": "搜索 {folder}",
+  "fileDialogNewFolder": "新建文件夹",
+  "fileDialogView": "查看",
+  "fileDialogExtraLargeIcons": "超大图标",
+  "fileDialogLargeIcons": "大图标",
+  "fileDialogMediumIcons": "中等图标",
+  "fileDialogSmallIcons": "小图标",
+  "fileDialogList": "列表",
+  "fileDialogDetails": "详细信息",
+  "fileDialogTiles": "平铺",
+  "fileDialogContent": "内容",
+  "fileDialogHiddenItems": "隐藏的项目",
+  "fileDialogName": "名称",
+  "fileDialogDateModified": "修改日期",
+  "fileDialogSize": "大小",
+  "fileDialogAscending": "递增",
+  "fileDialogDescending": "递减",
+  "fileDialogFileFolder": "文件夹",
+  "fileDialogFileOfType": "{extension} 文件",
+  "fileDialogFile": "文件",
+  "fileDialogQuickAccess": "快速访问",
+  "fileDialogThisDevice": "此设备",
+  "fileDialogDesktop": "桌面",
+  "fileDialogDocuments": "文档",
+  "fileDialogDownloads": "下载",
+  "fileDialogMusic": "音乐",
+  "fileDialogPictures": "图片",
+  "fileDialogVideos": "视频",
+  "fileDialogLocalDisk": "本地磁盘",
+  "fileDialogRemovableDisk": "可移动磁盘",
+  "fileDialogOpticalDrive": "光驱",
+  "fileDialogNetworkDrive": "网络驱动器",
+  "fileDialogDriveName": "{name} ({drive})",
+  "fileDialogFreeSpace": "{total} 中的 {free} 可用",
+  "fileDialogCopyAsPath": "复制为路径",
+  "fileDialogRename": "重命名",
+  "fileDialogEmptyFolder": "此文件夹为空。",
+  "fileDialogNoMatches": "没有与搜索条件匹配的项目。",
+  "fileDialogNotFound": "找不到 {location}。请检查拼写并重试。",
+  "fileDialogFileNotFound": "找不到文件 {name}。请检查文件名并重试。",
+  "fileDialogPathNotFound": "路径 {name} 不存在。请检查路径并重试。",
+  "fileDialogFolderNotFound": "文件夹 {name} 不存在。请检查文件夹名称并重试。",
+  "fileDialogSizeColumnToFit": "将此列调整为合适的大小",
+  "fileDialogSizeAllColumnsToFit": "将所有列调整为合适的大小",
+  "fileDialogChangeView": "更改视图",
+  "fileDialogMoreOptions": "更多选项",
+  "fileDialogPermissionDenied": "你没有访问 {location} 的权限。",
+  "fileDialogUnavailable": "{location} 不可用。请检查驱动器是否已连接并重试。",
+  "fileDialogNotAFolder": "{location} 是文件，无法作为文件夹打开。",
+  "fileDialogAlreadyExists": "此位置已有名为 {name} 的项目。",
+  "fileDialogInvalidName": "{name} 不能在这里用作名称。",
+  "fileDialogConfirmSaveAs": "确认另存为",
+  "fileDialogReplacePrompt": "{name} 已存在。要替换它吗？",
+  "fileDialogReplace": "替换",
+  "fileDialogItemCount": "{count, plural, other{{count} 个项目}}",
+  "fileDialogNavigationPane": "导航窗格",
+  "fileDialogItems": "项目",
+  "addingToPlaylist": "正在添加到播放列表",
+  "addingToPlaylistPreparing": "正在准备",
+  "addingToPlaylistProgress": "{added} / {total}",
+  "@addingToPlaylistProgress": {
+    "placeholders": {
+      "added": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "releases": "发行作品",
+  "artistSectionCompilations": "合辑",
+  "artistSectionLive": "现场",
+  "artistSectionAppearsOn": "参与作品",
+  "artistSectionSinglesAndEps": "单曲与 EP",
+  "artistSectionLatestRelease": "最新发行",
+  "artistSectionEssentialAlbums": "必听专辑",
+  "capabilityDeviceOnly": "此媒体库仅保留在此设备上，其他设备无法播放。",
+  "appleMusic": "Apple Music",
+  "appleMusicSubtitle": "通过这台 Mac 播放您的 Apple Music 媒体库。",
+  "appleMusicSubtitleIOS": "在这台 iPhone 或 iPad 上播放您的 Apple Music 媒体库。",
+  "appleMusicSubtitleAndroid": "在这台设备上播放您的 Apple Music 媒体库。",
+  "appleMusicAccessDenied": "未获得 Apple Music 访问权限。请在系统设置中允许 Rune 访问，然后重试。",
+  "appleMusicAccessDeniedIOS": "未获得 Apple Music 访问权限。请在“设置”>“隐私与安全性”>“媒体与 Apple Music”中允许 Rune 访问，然后重试。",
+  "appleMusicAccessDeniedAndroid": "未获得 Apple Music 访问权限。请在 Apple Music App 中登录并允许 Rune 访问，然后重试。",
+  "appleMusicNoToken": "Apple Music 没有向 Rune 提供所需的访问权限，请重试。",
+  "appleMusicSignInFailed": "Apple Music 未接受登录，请重试。",
+  "appleMusicUnreachable": "Rune 无法连接到 Apple Music。请检查网络连接，然后重试。",
+  "appleMusicUnexpectedResponse": "Apple Music 返回了意外的响应，请稍后重试。",
+  "appleMusicNeedsNewerMacOS": "Apple Music 需要 macOS 14 或更高版本。",
+  "appleMusicNeedsNewerIOS": "Apple Music 需要 iOS 16.1 或更高版本。",
+  "appleMusicNeedsAppAndroid": "需要先安装 Apple Music App。请从 Google Play 安装并登录，然后重试。",
+  "appleMusicAccountUnavailable": "这台 Mac 上的 Apple 账户无法使用 Apple Music。请在“音乐”App 中检查账户，然后重试。",
+  "appleMusicAccountUnavailableIOS": "这台设备上的 Apple 账户无法使用 Apple Music。请在“音乐”App 中检查账户，然后重试。",
+  "appleMusicAccountUnavailableAndroid": "Apple Music App 中的 Apple 账户无法使用 Apple Music。请在 Apple Music App 中检查账户，然后重试。",
+  "appleMusicPrivacyNotice": "请先打开一次“音乐”App 并同意其隐私声明，然后重试。",
+  "recentlyPlayed": "最近播放",
+  "forYou": "为您推荐",
+  "mixesLibraryHomeSubtitle": "发现为您推荐的 Mix 和您保存的 Mix",
+  "onlineLyrics": "在线歌词",
+  "onlineLyricsSubtitle": "曲目本身没有歌词时从 LRCLIB（lrclib.net）查找歌词。会发送每首曲目的标题、艺术家、专辑和时长，不会发送其他信息。",
+  "mediaServerPortInUse": "端口 {port} 已被其他应用或 Rune 窗口占用。关闭该程序后，再重新开启媒体服务器。",
+  "mediaServerStartFailed": "媒体服务器无法启动。请检查网络设置，然后重试。",
+  "broadcastPortInUse": "端口 {port} 已被其他应用占用，无法在局域网广播此设备。其他设备仍可通过地址连接。关闭该应用后，再重新开启广播。",
+  "broadcastStartFailed": "无法在局域网广播此设备。请检查网络连接，然后重试。"
 }

@@ -1,11 +1,14 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
-Future<bool> removeMix(int mixId) async {
+Future<void> removeMix(int mixId) async {
   final updateRequest = RemoveMixRequest(mixId: mixId);
-  updateRequest.sendSignalToRust(); // GENERATED
 
-  final rustSignal = await RemoveMixResponse.rustSignalStream.first;
-  final response = rustSignal.message;
-
-  return response.success;
+  await awaitResponse(
+    'RemoveMixRequest',
+    RemoveMixResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        updateRequest.copyWith(callId: () => callId).sendSignalToRust(),
+  );
 }

@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/l10n.dart';
 import '../../../utils/api/update_client_status.dart';
+import '../../../utils/api/request_failure.dart';
 import '../../../utils/router/navigation.dart';
 import '../../../utils/dialogs/information/error.dart';
 import '../../../bindings/bindings.dart';
@@ -13,7 +14,7 @@ Future<void> showReviewConnectionDialog(
   ClientSummary clientSummary,
 ) async {
   final s = S.of(context);
-  final result = await $showModal<ClientStatus>(
+  final result = await $showModal<(ClientStatus, DevicePreset?)>(
     context,
     (context, $close) => ReviewConnectionDialog(
       $close: $close,
@@ -27,14 +28,15 @@ Future<void> showReviewConnectionDialog(
     try {
       await updateClientStatus(
         clientSummary.fingerprint,
-        result,
+        result.$1,
+        preset: result.$2,
       );
     } catch (e) {
       if (!context.mounted) return;
       showErrorDialog(
         context: context,
         title: s.unknownError,
-        errorMessage: e.toString(),
+        errorMessage: requestErrorText(S.of(context), e),
       );
     }
   }

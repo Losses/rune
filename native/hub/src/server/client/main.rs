@@ -1,3 +1,5 @@
+use anyhow::Error;
+use rustyline::error::ReadlineError;
 pub mod api;
 pub mod cli;
 pub mod connection;
@@ -8,30 +10,51 @@ pub mod repl;
 pub mod utils;
 pub mod verify;
 
-use std::{process::exit, sync::Arc};
+use std::{path::Path, process::exit, sync::Arc};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use log::{error, info};
-use regex::Regex;
 use rustls::crypto::ring::default_provider;
 use tokio::{
     signal::ctrl_c,
     sync::{Mutex, RwLock},
 };
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
-use ::discovery::{client::CertValidator, config::get_config_dir, protocol::DiscoveryService};
+use ::discovery::{
+    client::CertValidator,
+    config::get_config_dir,
+    endpoint::{DEFAULT_DEVICE_PORT, DeviceAddress, DeviceScheme},
+    protocol::DiscoveryService,
+    server::PermissionManager,
+};
 
 use cli::{Cli, DiscoveryCmd, RemoteCmd, ReplCommand};
 use connection::WSConnection;
 use editor::{EditorConfig, create_editor};
 use fs::VirtualFS;
+use hub::backends::remote::connect_controller;
+use hub::messages::TrustedServerCertificate;
+use hub::server::api::{add_trusted_server, edit_trusted_hosts, remove_trusted_device};
 use utils::{
     AppState, get_fingerprint_by_index, print_certificate_table, print_device_details,
     print_device_table,
 };
 use verify::{inspect_host, print_device_information, register_current_device, verify_servers};
+
+async fn trust_discovered_server(
+    validator: &CertValidator,
+    fingerprint: String,
+    hosts: Vec<String>,
+) -> Result<()> {
+    add_trusted_server(
+        validator,
+        Some(&TrustedServerCertificate { fingerprint, hosts }),
+    )
+    .await
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -44,43 +67,44 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli {
-        Cli::Repl(args) => repl_mode(&args.service_url).await,
+        Cli::Repl(args) => {
+            let config_dir = get_config_dir()?;
+            repl_mode(&args.service_url, args.library_id, config_dir).await
+        }
         Cli::Discovery(cmd) => handle_discovery_command(cmd).await,
         Cli::Remote(cmd) => handle_remote_command(cmd).await,
     }
 }
 
-async fn repl_mode(service_url: &str) -> Result<()> {
-    let service_url = match validate_and_format_url(service_url) {
-        Ok(x) => x,
-        Err(e) => {
-            error!("{e}");
-            return Ok(());
-        }
-    };
+async fn repl_mode(service_url: &str, library_id: Uuid, config_dir: &Path) -> Result<()> {
+    let address: DeviceAddress = service_url.parse().map_err(Error::msg)?;
+    let service_url = address.url(DeviceScheme::Wss, "/ws")?;
 
     println!("Welcome to the Rune Speaker Command Line Interface");
     println!("Service URL: {service_url}");
     println!("\nType 'help' to see available commands");
 
     let config = EditorConfig::default();
-    let connection = match WSConnection::connect(service_url.clone()).await {
-        Ok(x) => x,
-        Err(e) => {
-            error!("{e}");
-            return Ok(());
-        }
-    };
+    let validator = CertValidator::new(config_dir).await?;
+    let stream = connect_controller(
+        address.host(),
+        address.port(),
+        config_dir
+            .to_str()
+            .context("Config directory is not valid UTF-8")?,
+        validator.clone(),
+    )
+    .await?;
+    let connection = WSConnection::connect(stream, library_id).await?;
     let connection = Arc::new(connection);
     let fs = Arc::new(RwLock::new(VirtualFS::new(connection)));
     let mut editor = create_editor(config, fs.clone())?;
 
-    let config_dir = get_config_dir()?;
     let state: Arc<AppState> = Arc::new(AppState {
         fs: fs.clone(),
-        validator: CertValidator::new(config_dir.join("certs")).await?,
+        validator,
         discovery: Arc::new(Mutex::new(None)),
-        config_dir: config_dir.clone(),
+        config_dir: config_dir.to_path_buf(),
     });
 
     loop {
@@ -115,8 +139,8 @@ async fn repl_mode(service_url: &str) -> Result<()> {
                 }
             }
             Err(err) => match err {
-                rustyline::error::ReadlineError::Interrupted => continue,
-                rustyline::error::ReadlineError::Eof => {
+                ReadlineError::Interrupted => continue,
+                ReadlineError::Eof => {
                     println!("Encountered Eof");
                     break;
                 }
@@ -190,18 +214,27 @@ async fn handle_discovery_command(cmd: DiscoveryCmd) -> Result<()> {
             let rt = DiscoveryService::with_store(config_dir.clone()).await?;
             let devices = rt.get_all_devices();
             let dev = devices.get(index - 1).context("Invalid index")?;
-            let hosts = domains
-                .map(|d| {
-                    d.split(',')
-                        .map(|s| s.trim().to_string())
-                        .collect::<Vec<String>>()
-                })
-                .unwrap_or_else(|| dev.ips.iter().map(|ip| ip.to_string()).collect());
+            let hosts = match domains {
+                Some(domains) => domains
+                    .split(',')
+                    .map(|host| host.trim().to_string())
+                    .collect(),
+                None => dev
+                    .ips
+                    .iter()
+                    .map(|ip| {
+                        DeviceAddress::new(
+                            ip.to_string(),
+                            dev.api_port.unwrap_or(DEFAULT_DEVICE_PORT),
+                        )
+                        .map(|address| address.to_string())
+                        .map_err(Error::from)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            };
 
             let validator = CertValidator::new(config_dir).await?;
-            validator
-                .add_trusted_domains(hosts.clone(), &dev.fingerprint)
-                .await?;
+            trust_discovered_server(&validator, dev.fingerprint.clone(), hosts.clone()).await?;
 
             info!(
                 "Trusted fingerprint: {}, with hosts: {}",
@@ -225,7 +258,8 @@ async fn handle_remote_command(cmd: RemoteCmd) -> Result<()> {
         }
         RemoteCmd::Untrust { index } => {
             if let Some(actual_fingerprint) = get_fingerprint_by_index(&validator, index)? {
-                validator.remove_fingerprint(&actual_fingerprint).await?;
+                let permissions = PermissionManager::new(config_dir.clone())?;
+                remove_trusted_device(&permissions, &validator, &actual_fingerprint).await?;
                 Ok(())
             } else {
                 error!("Invalid certificate index");
@@ -234,9 +268,7 @@ async fn handle_remote_command(cmd: RemoteCmd) -> Result<()> {
         }
         RemoteCmd::Edit { fingerprint, hosts } => {
             let new_hosts: Vec<_> = hosts.split(',').map(|s| s.trim().to_string()).collect();
-            validator
-                .replace_hosts_for_fingerprint(&fingerprint, new_hosts)
-                .await?;
+            edit_trusted_hosts(&validator, &fingerprint, new_hosts).await?;
             Ok(())
         }
         RemoteCmd::Verify { index } => {
@@ -288,29 +320,36 @@ fn setup_logging() -> Result<()> {
     Ok(())
 }
 
-fn validate_and_format_url(input: &str) -> Result<String> {
-    let re = Regex::new(r"^(?P<host>[^:]+)(:(?P<port>\d+))?$").unwrap();
+#[cfg(test)]
+mod tests {
+    use super::{repl_mode, trust_discovered_server};
+    use ::discovery::client::CertValidator;
+    use hub::backends::remote::RemoteConnectError;
+    use uuid::Uuid;
 
-    if let Some(caps) = re.captures(input) {
-        let host = caps.name("host").unwrap().as_str();
-        let port = caps.name("port").map_or("7863", |m| m.as_str());
-
-        if !is_valid_host(host) {
-            return Err(anyhow!(
-                "Invalid host: must be a valid domain or IP address"
-            ));
-        }
-
-        Ok(format!("ws://{host}:{port}/ws"))
-    } else {
-        Err(anyhow!("Invalid URL format"))
+    #[tokio::test]
+    async fn repl_reports_a_connection_failure_to_its_caller() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = repl_mode("127.0.0.1:1", Uuid::new_v4(), directory.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RemoteConnectError>(),
+            Some(RemoteConnectError::UntrustedEndpoint)
+        ));
     }
-}
 
-fn is_valid_host(host: &str) -> bool {
-    // Simple validation for domain or IP
-    let domain_re = Regex::new(r"^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$").unwrap();
-    let ip_re = Regex::new(r"^\d{1,3}(\.\d{1,3}){3}$").unwrap();
-
-    domain_re.is_match(host) || ip_re.is_match(host)
+    #[tokio::test]
+    async fn discovered_trust_does_not_store_an_unverified_fingerprint() {
+        let directory = tempfile::tempdir().unwrap();
+        let validator = CertValidator::new(directory.path()).await.unwrap();
+        let result = trust_discovered_server(
+            &validator,
+            "advertised-fingerprint".to_owned(),
+            vec!["127.0.0.1:1".to_owned()],
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(validator.list_trusted_fingerprints().await.is_empty());
+    }
 }

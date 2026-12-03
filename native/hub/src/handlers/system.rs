@@ -1,38 +1,95 @@
-use std::sync::Arc;
-
 use anyhow::Result;
+use discovery::access_policy::PeerIdentity;
+use std::sync::Arc;
+#[cfg(not(target_os = "ios"))]
 use sysinfo::System;
+#[cfg(not(target_os = "ios"))]
 use sysinfo::Users;
-
-use ::database::connection::MainDbConnection;
 
 use crate::{
     Session, Signal,
     messages::*,
+    node::NodeContext,
     utils::{GlobalParams, ParamsExtractor},
 };
 
-impl ParamsExtractor for SystemInfoRequest {
-    type Params = (Arc<MainDbConnection>,);
+impl ParamsExtractor for GetOpenLibraryRequest {
+    type Params = Arc<NodeContext>;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (Arc::clone(&all_params.main_db),)
+        all_params.node.clone()
     }
 }
 
+impl Signal for GetOpenLibraryRequest {
+    type Params = Arc<NodeContext>;
+    type Response = GetOpenLibraryResponse;
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let peer = session.map(|session| PeerIdentity {
+            fingerprint: session.fingerprint,
+            public_key: session.public_key,
+        });
+        Ok(Some(GetOpenLibraryResponse {
+            library_id: node
+                .current_ui()
+                .await
+                .ok()
+                .and_then(|params| params.library_id)
+                .filter(|library_id| {
+                    peer.as_ref()
+                        .is_none_or(|peer| node.access_policy.library_visible(peer, *library_id))
+                })
+                .map(|library_id| library_id.to_string()),
+            call_id: request.call_id,
+        }))
+    }
+}
+
+impl ParamsExtractor for SystemInfoRequest {
+    type Params = ();
+
+    fn extract_params(&self, _: &GlobalParams) -> Self::Params {}
+}
+
 impl Signal for SystemInfoRequest {
-    type Params = (Arc<MainDbConnection>,);
+    type Params = ();
     type Response = SystemInfoResponse;
 
     async fn handle(
         &self,
-        (_main_db,): Self::Params,
+        _: Self::Params,
         _session: Option<Session>,
         _: &Self,
     ) -> Result<Option<Self::Response>> {
-        let users = Users::new_with_refreshed_list();
+        // sysinfo does not build for iOS, so the system fields stay empty there
+        #[cfg(not(target_os = "ios"))]
+        let (system_name, system_kernel_version, system_os_version, system_host_name, users) = (
+            System::name().unwrap_or_default(),
+            System::kernel_version().unwrap_or_default(),
+            System::os_version().unwrap_or_default(),
+            System::host_name().unwrap_or_default(),
+            Users::new_with_refreshed_list()
+                .into_iter()
+                .map(|x| x.name().to_owned())
+                .collect(),
+        );
+        #[cfg(target_os = "ios")]
+        let (system_name, system_kernel_version, system_os_version, system_host_name, users) = (
+            "iOS".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        );
 
         Ok(Some(SystemInfoResponse {
+            call_id: None,
             build_date: option_env!("VERGEN_BUILD_DATE")
                 .unwrap_or_default()
                 .to_owned(),
@@ -43,11 +100,11 @@ impl Signal for SystemInfoRequest {
             build_rustc_semver: option_env!("VERGEN_RUSTC_SEMVER")
                 .unwrap_or_default()
                 .to_owned(),
-            system_name: System::name().unwrap_or_default(),
-            system_kernel_version: System::kernel_version().unwrap_or_default(),
-            system_os_version: System::os_version().unwrap_or_default(),
-            system_host_name: System::host_name().unwrap_or_default(),
-            users: users.into_iter().map(|x| x.name().to_owned()).collect(),
+            system_name,
+            system_kernel_version,
+            system_os_version,
+            system_host_name,
+            users,
         }))
     }
 }

@@ -5,7 +5,8 @@ use std::{
 
 use async_trait::async_trait;
 
-use crate::{FileIo, FileIoError, FileStream, FsNode};
+use crate::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
+use std::io;
 
 pub struct NoOpFsIo;
 
@@ -40,24 +41,30 @@ impl Default for NoOpStream {
 }
 
 impl Read for NoOpStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.cursor.read(buf)
     }
 }
 
 impl Write for NoOpStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.cursor.write(buf)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.cursor.flush()
     }
 }
 
 impl Seek for NoOpStream {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
         self.cursor.seek(pos)
+    }
+}
+
+impl FileStream for NoOpStream {
+    fn sync_all(&mut self) -> Result<(), FileIoError> {
+        Ok(())
     }
 }
 
@@ -67,14 +74,18 @@ impl FileIo for NoOpFsIo {
         "NoOp"
     }
 
-    fn open(&self, _path: &Path, _open_mode: &str) -> Result<Box<dyn FileStream>, FileIoError> {
+    fn storage(&self) -> StorageLocation {
+        StorageLocation::Local
+    }
+
+    fn open(&self, _path: &Path, _open_mode: OpenMode) -> Result<Box<dyn FileStream>, FileIoError> {
         Ok(Box::new(NoOpStream::new()))
     }
 
     async fn open_async(
         &self,
         _path: &Path,
-        _open_mode: &str,
+        _open_mode: OpenMode,
     ) -> Result<Box<dyn FileStream>, FileIoError> {
         Ok(Box::new(NoOpStream::new()))
     }
@@ -115,11 +126,15 @@ impl FileIo for NoOpFsIo {
         Ok(())
     }
 
-    fn walk_dir(&self, _path: &Path, _follow_links: bool) -> Result<Vec<FsNode>, FileIoError> {
-        Ok(Vec::new())
+    fn walk_dir(&self, _path: &Path, _follow_links: bool) -> Result<DirWalk, FileIoError> {
+        Ok(DirWalk::default())
     }
 
     fn exists(&self, _path: &Path) -> Result<bool, FileIoError> {
+        Ok(false)
+    }
+
+    fn entry_exists(&self, _path: &Path) -> Result<bool, FileIoError> {
         Ok(false)
     }
 
@@ -172,5 +187,9 @@ impl FileIo for NoOpFsIo {
 
     async fn ensure_directory(&self, path: &Path) -> Result<FsNode, FileIoError> {
         self.canonicalize(path)
+    }
+
+    fn modified_time(&self, _path: &Path) -> Result<u64, FileIoError> {
+        Ok(0)
     }
 }

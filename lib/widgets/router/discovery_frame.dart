@@ -1,4 +1,7 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:rinf/rinf.dart';
 
 import '../../screens/settings_server/utils/show_review_connection_dialog.dart';
 
@@ -8,9 +11,14 @@ class DiscoveryFrame extends StatefulWidget {
   const DiscoveryFrame(
     this.child, {
     super.key,
+    this.notifications,
+    this.onReview,
   });
 
   final Widget child;
+  final Stream<RustSignalPack<IncommingClientPermissionNotification>>?
+  notifications;
+  final void Function(BuildContext context, ClientSummary client)? onReview;
 
   @override
   DiscoveryFrameState createState() => DiscoveryFrameState();
@@ -19,18 +27,26 @@ class DiscoveryFrame extends StatefulWidget {
 final _lastHandledMap = <String, DateTime>{};
 
 class DiscoveryFrameState extends State<DiscoveryFrame> {
+  StreamSubscription<RustSignalPack<IncommingClientPermissionNotification>>?
+  _subscription;
+
   @override
   void initState() {
     super.initState();
 
-    IncommingClientPermissionNotification.rustSignalStream.listen((data) {
+    final stream =
+        widget.notifications ??
+        IncommingClientPermissionNotification.rustSignalStream;
+    _subscription = stream.listen((data) {
       if (!mounted) return;
+      if (ModalRoute.of(context)?.isCurrent != true) return;
 
       final client = data.message.user;
       final fingerprint = client.fingerprint;
+      final review = widget.onReview ?? showReviewConnectionDialog;
 
       if (fingerprint.isEmpty) {
-        showReviewConnectionDialog(context, client);
+        review(context, client);
         return;
       }
 
@@ -40,9 +56,15 @@ class DiscoveryFrameState extends State<DiscoveryFrame> {
       if (lastHandledTime == null ||
           now.difference(lastHandledTime).inSeconds >= 5) {
         _lastHandledMap[fingerprint] = now;
-        showReviewConnectionDialog(context, client);
+        review(context, client);
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _subscription?.cancel();
+    super.dispose();
   }
 
   @override

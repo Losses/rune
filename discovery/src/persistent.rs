@@ -1,13 +1,21 @@
 use std::fmt::Debug;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Serialize, de::DeserializeOwned};
+use std::fs;
+use std::thread;
 use thiserror::Error;
+use tokio::fs as tokio_fs;
 use tokio::sync::{RwLock, RwLockReadGuard, broadcast};
+use tokio::task;
+use toml::de;
+use toml::ser;
 
 /// Represents errors that can occur during persistent data management.
 ///
@@ -22,20 +30,17 @@ pub enum PersistenceError {
     /// It includes the underlying `std::io::Error` and a context string to provide more
     /// information about where the error occurred.
     #[error("File I/O error while {context}: {source}")]
-    Io {
-        source: std::io::Error,
-        context: String,
-    },
+    Io { source: io::Error, context: String },
     /// Represents errors during TOML serialization.
     ///
     /// This error variant occurs when converting data into a TOML format string fails.
     #[error("Serialization error")]
-    Serialization(#[from] toml::ser::Error),
+    Serialization(#[from] ser::Error),
     /// Represents errors during TOML deserialization.
     ///
     /// This error variant occurs when parsing a TOML format string back into data fails.
     #[error("Deserialization error")]
-    Deserialization(#[from] toml::de::Error),
+    Deserialization(#[from] de::Error),
     /// Represents errors from the filesystem watcher.
     ///
     /// This error variant is used when the filesystem watcher encounters an issue, such as
@@ -65,6 +70,39 @@ pub struct PersistentDataManager<T> {
     watcher: Arc<RwLock<RecommendedWatcher>>,
     /// Broadcast channel sender to notify subscribers of data changes.
     change_tx: broadcast::Sender<T>,
+    external_change_tx: broadcast::Sender<T>,
+}
+
+/// Takes the cross-process lock that serializes every read-modify-write of `path`.
+///
+/// Blocks the calling thread until the lock is free; async callers go through
+/// [`lock_persistent_file_async`].
+fn lock_persistent_file(path: &Path) -> Result<File, PersistenceError> {
+    let lock_path = path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| PersistenceError::Io {
+            source,
+            context: format!("opening lock file {}", lock_path.display()),
+        })?;
+    file.lock().map_err(|source| PersistenceError::Io {
+        source,
+        context: format!("locking persistent file {}", path.display()),
+    })?;
+    Ok(file)
+}
+
+async fn lock_persistent_file_async(path: &Path) -> Result<File, PersistenceError> {
+    let path = path.to_path_buf();
+    task::spawn_blocking(move || lock_persistent_file(&path))
+        .await
+        .map_err(|error| PersistenceError::Io {
+            source: io::Error::other(error),
+            context: "waiting for the persistent file lock".to_string(),
+        })?
 }
 
 impl<T> PersistentDataManager<T>
@@ -98,7 +136,7 @@ where
 
         // Ensure parent directory exists
         if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| PersistenceError::Io {
+            fs::create_dir_all(parent).map_err(|e| PersistenceError::Io {
                 source: e,
                 context: format!("creating parent directory {}", parent.display()),
             })?;
@@ -106,16 +144,15 @@ where
 
         // Initialize data from file or create new
         let initial_data = if file_path.exists() {
-            let content =
-                std::fs::read_to_string(&file_path).map_err(|e| PersistenceError::Io {
-                    source: e,
-                    context: format!("reading file {}", file_path.display()),
-                })?;
+            let content = fs::read_to_string(&file_path).map_err(|e| PersistenceError::Io {
+                source: e,
+                context: format!("reading file {}", file_path.display()),
+            })?;
             toml::from_str(&content)?
         } else {
             let default_data = T::default();
             let content = toml::to_string(&default_data)?;
-            std::fs::write(&file_path, &content).map_err(|e| PersistenceError::Io {
+            fs::write(&file_path, &content).map_err(|e| PersistenceError::Io {
                 source: e,
                 context: format!("writing to file {}", file_path.display()),
             })?;
@@ -138,12 +175,14 @@ where
 
         // Create broadcast channel for change notifications
         let (change_tx, _) = broadcast::channel::<T>(128);
+        let (external_change_tx, _) = broadcast::channel::<T>(128);
 
         let manager = Self {
             data: Arc::new(RwLock::new(initial_data)),
             file_path,
             watcher: Arc::new(RwLock::new(watcher)),
             change_tx,
+            external_change_tx,
         };
 
         // Start the file monitoring thread
@@ -165,22 +204,30 @@ where
         let data_clone = self.data.clone();
         let path_clone = self.file_path.clone();
         let tx_clone = self.change_tx.clone();
+        let external_tx_clone = self.external_change_tx.clone();
 
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             for event in rx {
                 match event {
                     Ok(event) if matches!(event.kind, EventKind::Modify(_)) => {
                         if event.paths.iter().any(|p| p == &path_clone) {
-                            std::thread::sleep(Duration::from_millis(100)); // Debounce to avoid reacting to partial saves
-                            match std::fs::read_to_string(&path_clone) {
+                            thread::sleep(Duration::from_millis(100)); // Debounce to avoid reacting to partial saves
+                            // Same order as `update`: data lock, then file lock. The
+                            // opposite order deadlocks against a concurrent update.
+                            let mut data = data_clone.blocking_write();
+                            let _lock = match lock_persistent_file(&path_clone) {
+                                Ok(lock) => lock,
+                                Err(e) => {
+                                    eprintln!("Error locking file during watch: {e}");
+                                    continue;
+                                }
+                            };
+                            match fs::read_to_string(&path_clone) {
                                 Ok(content) => {
                                     if let Ok(new_data) = toml::from_str::<T>(&content) {
-                                        let rt = tokio::runtime::Runtime::new().unwrap(); // Create a temporary runtime
-                                        rt.block_on(async {
-                                            let mut data = data_clone.write().await;
-                                            *data = new_data.clone(); // Update in-memory data
-                                            let _ = tx_clone.send(new_data); // Notify subscribers of change
-                                        });
+                                        *data = new_data.clone();
+                                        let _ = tx_clone.send(new_data.clone());
+                                        let _ = external_tx_clone.send(new_data);
                                     }
                                 }
                                 Err(e) => eprintln!(
@@ -225,6 +272,7 @@ where
     /// - Filesystem watcher unwatching or re-watching fails.
     pub async fn save(&self) -> Result<(), PersistenceError> {
         let data = self.data.read().await; // Acquire read lock to get current data
+        let _file_lock = lock_persistent_file_async(&self.file_path).await?;
         self.save_internal(&*data).await // Call internal save with dereferenced data
     }
 
@@ -253,22 +301,29 @@ where
             })?;
 
         // Write serialized content to file
-        std::fs::write(&self.file_path, &content).map_err(|e| PersistenceError::Io {
+        let written = fs::write(&self.file_path, &content).map_err(|e| PersistenceError::Io {
             source: e,
             context: format!("writing to file {}", self.file_path.display()),
-        })?;
+        });
 
-        // Resume watching after save is complete
-        self.watcher
+        // Resume watching even when the write failed, so a later save can pause it again.
+        let rewatched = self
+            .watcher
             .write()
             .await
             .watch(&self.file_path, RecursiveMode::NonRecursive)
             .map_err(|e| PersistenceError::Watcher {
                 source: e,
                 action: "rewatching file".to_string(),
-            })?;
+            });
 
-        Ok(())
+        match (written, rewatched) {
+            (Err(write_error), Err(watch_error)) => {
+                log::warn!("{watch_error}");
+                Err(write_error)
+            }
+            (written, rewatched) => written.and(rewatched),
+        }
     }
 
     /// Obtains a read lock on the managed data, allowing concurrent read access.
@@ -293,8 +348,9 @@ where
     ///
     /// This method takes a closure `updater` that operates on a clone of the current data. The closure
     /// should modify the data and return both the modified data and a result value. After the updater
-    /// function completes successfully, this method updates the managed data with the modified version
-    /// and saves it to the persistent file.
+    /// function completes successfully, this method saves the modified data to the persistent file and
+    /// only then replaces the managed data and notifies subscribers. If the save fails, the managed
+    /// data and subscribers are left untouched.
     ///
     /// # Arguments
     /// * `updater` - A closure that takes a clone of the current data, modifies it, and returns
@@ -315,13 +371,60 @@ where
         Fut: Future<Output = Result<(T, R), E>>,
         E: From<PersistenceError>,
     {
-        let mut data = self.data.write().await; // Acquire exclusive write lock
-        let current_data = (*data).clone(); // Clone current data for the updater function
-        let (new_data, result) = updater(current_data).await?; // Call the updater function
-        *data = new_data.clone(); // Update managed data with the new data
+        self.update_with_commit(updater, || Ok(())).await
+    }
+
+    /// Like [`update`](Self::update), but runs `commit` once the updated data is saved and before
+    /// it is published.
+    ///
+    /// `commit` runs while the data and file locks are still held, so it can apply side effects
+    /// that must only happen once the new data is durable. If `commit` fails, the previous data is
+    /// written back (best effort; a failed write-back is logged), the managed data and
+    /// subscribers are left untouched, and the commit error is returned.
+    ///
+    /// # Errors
+    /// Returns the updater's error, a `PersistenceError` from reading or saving the file, or the
+    /// error returned by `commit`.
+    pub async fn update_with_commit<F, Fut, R, E, C>(&self, updater: F, commit: C) -> Result<R, E>
+    where
+        F: FnOnce(T) -> Fut,
+        Fut: Future<Output = Result<(T, R), E>>,
+        C: FnOnce() -> Result<(), E>,
+        E: From<PersistenceError>,
+    {
+        // In-process writers queue on the data lock first, so only one task per
+        // manager ever waits on the file lock. Another process holding the file
+        // lock blocks a blocking-pool thread, never a runtime worker.
+        let mut data = self.data.write().await;
+        let _file_lock = lock_persistent_file_async(&self.file_path)
+            .await
+            .map_err(E::from)?;
+        // Another manager on the same file may have written since our last load.
+        let current_data = match tokio_fs::read_to_string(&self.file_path).await {
+            Ok(content) => toml::from_str(&content)
+                .map_err(|error| E::from(PersistenceError::Deserialization(error)))?,
+            Err(source) if source.kind() == ErrorKind::NotFound => (*data).clone(),
+            Err(source) => {
+                return Err(E::from(PersistenceError::Io {
+                    source,
+                    context: format!("reading file {} before update", self.file_path.display()),
+                }));
+            }
+        };
+        let (new_data, result) = updater(current_data.clone()).await?;
+        self.save_internal(&new_data).await.map_err(E::from)?;
+        if let Err(error) = commit() {
+            if let Err(restore_error) = self.save_internal(&current_data).await {
+                log::warn!(
+                    "Could not restore {} after a failed update: {restore_error}",
+                    self.file_path.display()
+                );
+            }
+            return Err(error);
+        }
+        *data = new_data.clone();
         let _ = self.change_tx.send(new_data);
-        self.save_internal(&*data).await.map_err(E::from)?; // Save the updated data to file
-        Ok(result) // Return the result from the updater function
+        Ok(result)
     }
 
     /// Returns a broadcast receiver for change notifications.
@@ -335,5 +438,10 @@ where
     ///                             receive a clone of the data whenever it is updated.
     pub fn subscribe(&self) -> broadcast::Receiver<T> {
         self.change_tx.subscribe()
+    }
+
+    /// Returns a receiver for changes loaded from the watched file.
+    pub fn subscribe_external(&self) -> broadcast::Receiver<T> {
+        self.external_change_tx.subscribe()
     }
 }

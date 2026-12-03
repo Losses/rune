@@ -11,6 +11,7 @@ class SettingsBoxToggle extends StatelessWidget {
     required this.subtitle,
     required this.value,
     required this.onChanged,
+    this.busy = false,
   });
 
   final String title;
@@ -18,21 +19,32 @@ class SettingsBoxToggle extends StatelessWidget {
 
   final bool value;
   final Function(bool)? onChanged;
+  final bool busy;
 
   Widget buildExpanderContent(BuildContext context) {
+    final onChanged = busy ? null : this.onChanged;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (busy)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 4),
+            child: SizedBox(
+              width: 16,
+              height: 16,
+              child: ProgressRing(strokeWidth: 2),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: RadioButton(
             checked: value,
             content: Text(S.of(context).enable),
-            onChanged: (isChecked) {
-              if (isChecked && onChanged != null) {
-                onChanged!(true);
-              }
-            },
+            onChanged: onChanged == null
+                ? null
+                : (isChecked) {
+                    if (isChecked) onChanged(true);
+                  },
           ),
         ),
         Padding(
@@ -40,25 +52,34 @@ class SettingsBoxToggle extends StatelessWidget {
           child: RadioButton(
             checked: !value,
             content: Text(S.of(context).disable),
-            onChanged: (isChecked) {
-              if (isChecked && onChanged != null) {
-                onChanged!(false);
-              }
-            },
+            onChanged: onChanged == null
+                ? null
+                : (isChecked) {
+                    if (isChecked) onChanged(false);
+                  },
           ),
-        )
+        ),
       ],
     );
   }
 
   Widget buildDefaultContent(BuildContext context) {
-    return ToggleSwitch(
+    final toggle = ToggleSwitch(
       checked: value,
-      onChanged: (value) {
-        if (onChanged != null) {
-          onChanged!(value);
-        }
-      },
+      onChanged: busy ? null : onChanged,
+    );
+    if (!busy) return toggle;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(
+          width: 16,
+          height: 16,
+          child: ProgressRing(strokeWidth: 2),
+        ),
+        const SizedBox(width: 10),
+        toggle,
+      ],
     );
   }
 

@@ -2,6 +2,8 @@
 
 use sea_orm::entity::prelude::*;
 
+use super::mix_queries::Entity as MixQueriesEntity;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "mixes")]
 pub struct Model {
@@ -14,22 +16,12 @@ pub struct Model {
     pub mode: Option<i32>,
     pub locked: bool,
     pub scriptlet_mode: bool,
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(has_many = "super::mix_queries::Entity")]
+    #[sea_orm(has_many = "MixQueriesEntity")]
     MixQueries,
 }
 

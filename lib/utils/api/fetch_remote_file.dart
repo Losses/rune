@@ -1,14 +1,13 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
 Future<String> fetchRemoteFile(String url) async {
-  FetchRemoteFileRequest(url: url).sendSignalToRust();
-
-  final rustSignal = await FetchRemoteFileResponse.rustSignalStream.first;
-  final response = rustSignal.message;
-
-  if (!response.success) {
-    throw response.error;
-  }
-
-  return response.localPath;
+  final rustSignal = await awaitResponse(
+    'FetchRemoteFileRequest',
+    FetchRemoteFileResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        FetchRemoteFileRequest(url: url, callId: callId).sendSignalToRust(),
+  );
+  return rustSignal.message.localPath;
 }

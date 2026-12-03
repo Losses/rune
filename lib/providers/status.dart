@@ -5,13 +5,14 @@ import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../utils/playing_item.dart';
+import '../widgets/visualizer/engine/tier_frame_pace.dart';
 import '../utils/settings_manager.dart';
 import '../utils/theme_color_manager.dart';
 import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 
 class PlaybackStatusState {
-  String state;
+  PlaybackState state;
   bool ready;
   double progressSeconds;
   double progressPercentage;
@@ -21,12 +22,15 @@ class PlaybackStatusState {
   double duration;
   int? index;
   String? item;
-  int? playbackMode;
+  PlaybackMode? playbackMode;
   String? coverArtPath;
   String? libPath;
 
+  /// Whether a ready playing or paused track can accept a seek.
+  bool get canSeek => ready && state != PlaybackState.stopped;
+
   PlaybackStatusState({
-    this.state = "Stopped",
+    this.state = PlaybackState.stopped,
     this.ready = false,
     this.progressSeconds = 0,
     this.progressPercentage = 0,
@@ -42,19 +46,19 @@ class PlaybackStatusState {
   });
 
   PlaybackStatusState.from(PlaybackStatusState other)
-      : state = other.state,
-        ready = other.ready,
-        progressSeconds = other.progressSeconds,
-        progressPercentage = other.progressPercentage,
-        artist = other.artist,
-        album = other.album,
-        title = other.title,
-        duration = other.duration,
-        index = other.index,
-        item = other.item,
-        playbackMode = other.playbackMode,
-        coverArtPath = other.coverArtPath,
-        libPath = other.libPath;
+    : state = other.state,
+      ready = other.ready,
+      progressSeconds = other.progressSeconds,
+      progressPercentage = other.progressPercentage,
+      artist = other.artist,
+      album = other.album,
+      title = other.title,
+      duration = other.duration,
+      index = other.index,
+      item = other.item,
+      playbackMode = other.playbackMode,
+      coverArtPath = other.coverArtPath,
+      libPath = other.libPath;
 
   // Update from PlaybackStatus (machine generated)
   void updateFrom(PlaybackStatus newStatus) {
@@ -95,20 +99,20 @@ class PlaybackStatusState {
 
   @override
   int get hashCode => Object.hash(
-        state,
-        ready,
-        progressSeconds,
-        progressPercentage,
-        artist,
-        album,
-        title,
-        duration,
-        index,
-        item,
-        playbackMode,
-        coverArtPath,
-        libPath,
-      );
+    state,
+    ready,
+    progressSeconds,
+    progressPercentage,
+    artist,
+    album,
+    title,
+    duration,
+    index,
+    item,
+    playbackMode,
+    coverArtPath,
+    libPath,
+  );
 }
 
 class PlaybackStatusProvider with ChangeNotifier {
@@ -122,24 +126,70 @@ class PlaybackStatusProvider with ChangeNotifier {
 
   bool _hasPendingNotification = false;
 
-  PlaybackStatusProvider() {
-    statusSubscription =
-        PlaybackStatus.rustSignalStream.listen(_updatePlaybackStatus);
+  /// A notification of a new playback position, waiting for the tier's next
+  /// frame ([_scheduleNotification]).
+  Timer? _positionNotification;
+
+  /// The frames the visualizer and the spectrum draw on T0 and T1.
+  final TierFramePace _framePace;
+
+  /// What the library of an item declares about its color; available when it
+  /// declares nothing.
+  final RequestCapability Function(PlayingItem item) _colorCapability;
+
+  PlaybackStatusProvider({
+    Stream<RustSignalPack<PlaybackStatus>>? statusStream,
+    RequestCapability Function(PlayingItem item)? colorCapability,
+    TierFramePace? framePace,
+  }) : _colorCapability =
+           colorCapability ?? ((_) => const RequestCapabilityAvailable()),
+       _framePace = framePace ?? TierFramePace.shared {
+    statusSubscription = (statusStream ?? PlaybackStatus.rustSignalStream)
+        .listen(_updatePlaybackStatus);
   }
 
   @override
   void dispose() {
     super.dispose();
+    _positionNotification?.cancel();
     statusSubscription.cancel();
   }
 
-  void _scheduleNotification() {
+  // Updates that arrive together reach the listeners once, at the start of
+  // the next frame. That frame is asked for here: when nothing else draws, a
+  // post-frame callback would wait, and the page would show the old status
+  // until something else drew.
+  //
+  // A new position alone, ten times a second while playing, waits while the
+  // visualizer or the spectrum sleeps between the frames it draws on T0 and
+  // T1 (TierFramePace), and is drawn with their next frame, at most 50 ms
+  // after it arrived at 20 fps. Asked for at once it took a frame between
+  // theirs, one more frame to raster and composite when the GPU had none to
+  // spare. Anything else (a pause, a new track) still draws at once.
+  void _scheduleNotification({required bool positionOnly}) {
+    if (positionOnly) {
+      final wait = _framePace.untilTickersWake();
+      if (wait != null) {
+        if (!_hasPendingNotification) {
+          _positionNotification ??= Timer(wait, () {
+            _positionNotification = null;
+            _scheduleNotification(positionOnly: false);
+          });
+        }
+        return;
+      }
+    }
+    _positionNotification?.cancel();
+    _positionNotification = null;
     if (!_hasPendingNotification) {
       _hasPendingNotification = true;
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        notifyListeners();
+      SchedulerBinding.instance.scheduleFrameCallback((_) {
         _hasPendingNotification = false;
+        notifyListeners();
       });
+      // A post-frame callback runs only when a frame happens, and an idle
+      // window may not draw one.
+      SchedulerBinding.instance.scheduleFrame();
     }
   }
 
@@ -147,16 +197,19 @@ class PlaybackStatusProvider with ChangeNotifier {
     final newStatus = signal.message;
     final previousState = PlaybackStatusState.from(_playbackStatusState);
 
-    // Create a temporary state to compare
     final tempState = PlaybackStatusState.from(_playbackStatusState);
     tempState.updateFrom(newStatus);
 
     if (previousState != tempState) {
       final bool isNewTrack = _playbackStatusState.item != newStatus.item;
+      final moved = PlaybackStatusState.from(previousState)
+        ..progressSeconds = tempState.progressSeconds
+        ..progressPercentage = tempState.progressPercentage;
+      final positionOnly = moved == tempState;
 
       _playbackStatusState.state = newStatus.state;
 
-      if (newStatus.state != "Stopped" ||
+      if (newStatus.state != PlaybackState.stopped ||
           _playbackStatusState.libPath != newStatus.libPath) {
         _playbackStatusState.progressSeconds = newStatus.progressSeconds;
         _playbackStatusState.progressPercentage = newStatus.progressPercentage;
@@ -171,15 +224,19 @@ class PlaybackStatusProvider with ChangeNotifier {
         _playbackStatusState.coverArtPath = newStatus.coverArtPath;
         _playbackStatusState.libPath = newStatus.libPath;
 
-        final newPlayingItem =
-            newStatus.item?.isEmpty == true || newStatus.item == null
-                ? null
-                : PlayingItem.fromString(newStatus.item!);
+        final newPlayingItem = newStatus.itemRequest != null
+            ? PlayingItem.fromRequest(newStatus.itemRequest!)
+            : newStatus.item?.isEmpty == true || newStatus.item == null
+            ? null
+            : PlayingItem.fromString(newStatus.item!);
         _playingItem = newPlayingItem;
 
         if (isNewTrack) {
           if (newPlayingItem != null) {
-            ThemeColorManager().handleCoverArtColorChange(newPlayingItem);
+            ThemeColorManager().handleCoverArtColorChange(
+              newPlayingItem,
+              _colorCapability(newPlayingItem),
+            );
           }
           if (newStatus.index != null) {
             SettingsManager().setValue(kLastQueueIndexKey, newStatus.index!);
@@ -187,7 +244,7 @@ class PlaybackStatusProvider with ChangeNotifier {
         }
       }
 
-      _scheduleNotification();
+      _scheduleNotification(positionOnly: positionOnly);
     }
   }
 

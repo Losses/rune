@@ -20,12 +20,18 @@ class LargeScreenTrackListItem extends StatefulWidget {
   final InternalMediaFile item;
   final int index;
   final QueryList queries;
-  final int mode;
+  final PlaybackMode? mode;
   final String? coverArtPath;
   final List<int> fallbackFileIds;
   final bool isAlbumQuery;
   final int position;
   final void Function()? reloadData;
+
+  /// Set when the tile lies over something it must hide, such as the title of
+  /// a group it overlaps. The button then sits on the window's solid
+  /// background colour, so its own fill and states look as they do on a plain
+  /// window and nothing shows through.
+  final bool solidBackground;
 
   const LargeScreenTrackListItem({
     super.key,
@@ -38,6 +44,7 @@ class LargeScreenTrackListItem extends StatefulWidget {
     required this.isAlbumQuery,
     required this.position,
     required this.reloadData,
+    this.solidBackground = false,
   });
 
   @override
@@ -58,53 +65,68 @@ class _LargeScreenTrackListItemState extends State<LargeScreenTrackListItem> {
   @override
   Widget build(BuildContext context) {
     final Typography typography = FluentTheme.of(context).typography;
-    final int? trackNumber =
-        widget.item.trackNumber == 0 ? null : widget.item.trackNumber;
-    final int? diskNumber =
-        trackNumber == null ? trackNumber : trackNumber ~/ 1000;
+    final int? trackNumber = widget.item.trackNumber;
+    final int? diskNumber = trackNumber == null
+        ? trackNumber
+        : trackNumber ~/ 1000;
 
     return ContextMenuWrapper(
       contextAttachKey: _contextAttachKey,
       contextController: _contextController,
       onMiddleClick: (_) {
-        executeMiddleClickAction(
-          context,
-          CollectionType.track,
-          widget.item.id,
-        );
+        if (!widget.item.canPlay) return;
+        executeMiddleClickAction(context, CollectionType.track, widget.item.id);
       },
       onContextMenu: (position) {
+        if (widget.item.audioAvailability == AudioAvailability.importPending) {
+          return;
+        }
         final playlistId = getPlaylistIdFromQueryList(widget.queries);
         openTrackItemContextMenu(
           position,
           context,
           _contextAttachKey,
           _contextController,
-          widget.position,
+          widget.item.playlistOccurrenceId,
           widget.item.id,
           playlistId,
           widget.reloadData,
         );
       },
       child: Button(
-        style: const ButtonStyle(
-          padding: WidgetStatePropertyAll(EdgeInsets.all(0)),
+        style: ButtonStyle(
+          padding: const WidgetStatePropertyAll(EdgeInsets.all(0)),
+          // The button's own fill in each state, laid over the window's solid
+          // background colour.
+          backgroundColor: widget.solidBackground
+              ? WidgetStateProperty.resolveWith(
+                  (states) => Color.alphaBlend(
+                    ButtonThemeData.buttonColor(context, states),
+                    FluentTheme.of(
+                      context,
+                    ).resources.solidBackgroundFillColorBase,
+                  ),
+                )
+              : null,
         ),
-        onPressed: () async {
-          if (context.mounted) {
-            await safeOperatePlaybackWithMixQuery(
-              context: context,
-              queries: widget.queries,
-              playbackMode: widget.mode,
-              hintPosition: widget.index,
-              initialPlaybackId: widget.item.id,
-              operateMode: PlaylistOperateMode.replace,
-              instantlyPlay: true,
-              fallbackPlayingItems:
-                  widget.fallbackFileIds.map(PlayingItem.inLibrary).toList(),
-            );
-          }
-        },
+        onPressed: widget.item.canPlay
+            ? () async {
+                if (context.mounted) {
+                  await safeOperatePlaybackWithMixQuery(
+                    context: context,
+                    queries: widget.queries,
+                    playbackMode: widget.mode,
+                    hintPosition: widget.index,
+                    initialPlaybackId: widget.item.id,
+                    operateMode: PlaylistOperateMode.replace,
+                    instantlyPlay: true,
+                    fallbackPlayingItems: widget.fallbackFileIds
+                        .map(PlayingItem.inLibrary)
+                        .toList(),
+                  );
+                }
+              }
+            : null,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(3),
           child: LayoutBuilder(
@@ -123,7 +145,7 @@ class _LargeScreenTrackListItemState extends State<LargeScreenTrackListItem> {
                           hint: (
                             widget.item.album,
                             widget.item.artist,
-                            'Total Time ${formatTime(widget.item.duration)}'
+                            'Total Time ${formatTime(widget.item.duration)}',
                           ),
                         ),
                   Expanded(

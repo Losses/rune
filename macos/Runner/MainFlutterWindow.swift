@@ -1,6 +1,7 @@
 import AppKit
 import Cocoa
-import FlutterMacOS
+@preconcurrency import FlutterMacOS
+import Metal
 import bitsdojo_window_macos
 
 class MainFlutterWindow: BitsdojoWindow {
@@ -8,7 +9,16 @@ class MainFlutterWindow: BitsdojoWindow {
     return BDW_CUSTOM_FRAME | BDW_HIDE_ON_STARTUP
   }
 
-  override func awakeFromNib() {
+  nonisolated override func awakeFromNib() {
+    // Main-window nib loading is synchronous on the main thread.
+    MainActor.assumeIsolated {
+      configureFlutterWindow()
+    }
+
+    super.awakeFromNib()
+  }
+
+  private func configureFlutterWindow() {
     let flutterViewController = FlutterViewController.init()
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
@@ -21,43 +31,75 @@ class MainFlutterWindow: BitsdojoWindow {
       switch call.method {
       case "set_vertical":
         WindowButtonPositioner.shared.setVertical()
+        result(nil)
       case "set_hide":
         WindowButtonPositioner.shared.setHide()
+        result(nil)
       case "set_show":
         WindowButtonPositioner.shared.setShow()
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // Apple Music plays through MusicKit here. Dart only passes the hub's batches and events on.
+    AppleMusicHost.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
+    // Rune's volume control moves the system volume while a platform host plays.
+    SystemVolume.shared.attach(messenger: flutterViewController.engine.binaryMessenger)
+
+    let gpuInfoChannel = FlutterMethodChannel(
+      name: "ci.not.rune/gpu_info",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    gpuInfoChannel.setMethodCallHandler { [weak self] (call, result) in
+      guard call.method == "getRendererGpu" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      MainActor.assumeIsolated {
+        if let screen = self?.screen ?? NSScreen.main,
+           let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+           let device = CGDirectDisplayCopyCurrentMetalDevice(displayID) {
+          result(device.name)
+        } else {
+          result(MTLCreateSystemDefaultDevice()?.name)
+        }
       }
     }
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     WindowButtonPositioner.shared.prepare(window: self)
-
-    super.awakeFromNib()
   }
 }
 
+@MainActor
 class WindowButtonPositioner: NSObject {
   static let shared = WindowButtonPositioner()
 
   var mainFlutterWindow: NSWindow? = nil
+  private var superviewObservation: NSKeyValueObservation?
 
   private override init() {}
 
-  deinit {
+  nonisolated deinit {
+    // The KVO token invalidates itself; notification cleanup needs no AppKit access.
     NotificationCenter.default.removeObserver(self)
-    removeSuperviewObserver()
   }
 
   func addSuperviewObserver() {
     let button = mainFlutterWindow!.standardWindowButton(.miniaturizeButton)
-    button?.addObserver(self, forKeyPath: "superview", options: [.new, .old], context: nil)
+    superviewObservation = button?.observe(\.superview, options: [.new, .old]) { [weak self] _, _ in
+      // AppKit view changes deliver KVO synchronously on the main thread.
+      MainActor.assumeIsolated {
+        self?.setVertical()
+      }
+    }
   }
 
   func removeSuperviewObserver() {
-    let button = mainFlutterWindow!.standardWindowButton(.miniaturizeButton)
-    button?.removeObserver(self, forKeyPath: "superview")
+    superviewObservation?.invalidate()
+    superviewObservation = nil
   }
 
   func prepare(window: NSWindow) {
@@ -152,14 +194,5 @@ class WindowButtonPositioner: NSObject {
       standardWindowButton.topAnchor.constraint(
         equalTo: contentView.topAnchor, constant: offset.y),
     ])
-  }
-
-  override func observeValue(
-    forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?,
-    context: UnsafeMutableRawPointer?
-  ) {
-    if keyPath == "superview" {
-      setVertical()
-    }
   }
 }

@@ -4,10 +4,13 @@ import 'package:mesh_gradient/mesh_gradient.dart';
 import 'package:animated_flip_counter/animated_flip_counter.dart';
 
 import '../../utils/color_brightness.dart';
-import '../../bindings/bindings.dart';
-import '../../providers/library_path.dart';
+import '../../providers/library_open_state.dart';
 import '../../providers/library_manager.dart';
+import '../../bindings/bindings.dart';
 import '../../utils/l10n.dart';
+import '../../utils/api/request_failure.dart';
+import '../../utils/router/navigation.dart';
+import '../../widgets/status_bar_style.dart';
 
 class ScanningPage extends StatefulWidget {
   const ScanningPage({super.key});
@@ -37,15 +40,36 @@ class _ScanningPageState extends State<ScanningPage>
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
     final typography = theme.typography;
+    final labels = S.of(context);
 
-    final libraryPath = Provider.of<LibraryPathProvider>(context);
+    final libraryPath = Provider.of<LibraryOpenStateProvider>(context);
     final libraryManager = Provider.of<LibraryManagerProvider>(context);
 
-    final progress =
-        libraryManager.getScanTaskProgress(libraryPath.currentPath ?? "");
+    final recordId = libraryPath.openRecord?.recordId;
+    final progress = libraryManager.getScanTaskProgress(recordId);
+    final peerSync = libraryManager.getPeerInitialSync(recordId);
 
-    final task = progress?.type ?? ScanTaskType.indexFiles;
     final count = progress?.progress ?? 0;
+
+    // A freshly added replica shows its initial metadata sync here. It can be
+    // left at any time: the sync keeps running in the background.
+    void openAnyway() {
+      libraryManager.cancelPeerInitialSync(recordId ?? '');
+      if ($hasLibraryNavigator) {
+        $replace('/library');
+      } else {
+        $$replace('/library');
+      }
+    }
+
+    void leave() {
+      libraryManager.cancelPeerInitialSync(recordId ?? '');
+      if ($hasLibraryNavigator) {
+        $replace('/library');
+      } else {
+        $$replace('/');
+      }
+    }
 
     return AnimatedMeshGradient(
       colors: [
@@ -56,33 +80,131 @@ class _ScanningPageState extends State<ScanningPage>
       ],
       options: AnimatedMeshGradientOptions(),
       controller: _animationController,
-      child: SizedBox.expand(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Text(
-              S.of(context).thisMightTakeAFewMinutes,
-              style: typography.title?.apply(
-                fontWeightDelta: -20,
-                color: Colors.white,
-              ),
-              textAlign: TextAlign.center,
+      // The page's background is dark in both themes.
+      child: StatusBarStyle(
+        brightness: Brightness.dark,
+        child: SizedBox.expand(
+          child: SafeArea(
+            bottom: false,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                if (peerSync != null &&
+                    (peerSync.retrying ||
+                        peerSync.status == TaskStatus.failed ||
+                        peerSync.status == TaskStatus.cancelled)) ...[
+                  // The hub retries the pass by itself; the page only offers
+                  // to leave it.
+                  Text(
+                    S.of(context).peerMetadataSyncRetrying,
+                    style: const TextStyle(color: Colors.white, height: 1.4),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      FilledButton(
+                        onPressed: openAnyway,
+                        child: Text(S.of(context).openSharedLibrary),
+                      ),
+                      const SizedBox(width: 12),
+                      Button(
+                        onPressed: leave,
+                        child: Text(S.of(context).cancel),
+                      ),
+                    ],
+                  ),
+                ] else if (peerSync != null) ...[
+                  Text(
+                    S.of(context).thisMightTakeAFewMinutes,
+                    style: typography.title?.apply(
+                      fontWeightDelta: -20,
+                      color: Colors.white,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: ProgressRing(),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        S.of(context).syncing,
+                        style: typography.bodyLarge?.apply(
+                          color: Colors.white,
+                          fontWeightDelta: -50,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Button(
+                    onPressed: openAnyway,
+                    child: Text(S.of(context).openSharedLibrary),
+                  ),
+                ] else if (progress?.status == TaskStatus.failed ||
+                    progress?.status == TaskStatus.cancelled) ...[
+                  Text(
+                    progress?.failure != null
+                        ? requestFailureMessage(
+                            S.of(context),
+                            progress!.failure!,
+                          )
+                        : labels.error(progress?.errorMessage(labels) ?? ''),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      FilledButton(
+                        onPressed: () => libraryManager.scanLibrary(
+                          recordId ?? '',
+                          isInitializeTask: true,
+                        ),
+                        child: Text(S.of(context).scan),
+                      ),
+                      const SizedBox(width: 12),
+                      Button(
+                        onPressed: () => $hasLibraryNavigator
+                            ? $replace('/library')
+                            : $$replace('/'),
+                        child: Text(S.of(context).cancel),
+                      ),
+                    ],
+                  ),
+                ] else ...[
+                  Text(
+                    S.of(context).thisMightTakeAFewMinutes,
+                    style: typography.title?.apply(
+                      fontWeightDelta: -20,
+                      color: Colors.white,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  AnimatedFlipCounter(
+                    value: count,
+                    duration: const Duration(milliseconds: 400),
+                    curve: Curves.easeInOut,
+                    suffix: progress?.phase == ScanTaskPhase.indexFiles
+                        ? S.of(context).tracksFound
+                        : S.of(context).albumCoversCollected,
+                    textStyle: typography.bodyLarge?.apply(
+                      color: Colors.white,
+                      fontWeightDelta: -50,
+                    ),
+                  ),
+                ],
+              ],
             ),
-            const SizedBox(height: 12),
-            AnimatedFlipCounter(
-              value: count,
-              duration: const Duration(milliseconds: 400),
-              curve: Curves.easeInOut,
-              suffix: task == ScanTaskType.indexFiles
-                  ? S.of(context).tracksFound
-                  : S.of(context).albumCoversCollected,
-              textStyle: typography.bodyLarge?.apply(
-                color: Colors.white,
-                fontWeightDelta: -50,
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );

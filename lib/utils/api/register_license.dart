@@ -1,9 +1,14 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
-Future<RegisterLicenseResponse> registerLicense(String path) async {
-  RegisterLicenseRequest(path: path).sendSignalToRust();
+Future<String> registerLicense(String path) async {
+  final rustSignal = await awaitResponse(
+    'RegisterLicenseRequest',
+    RegisterLicenseResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        RegisterLicenseRequest(path: path, callId: callId).sendSignalToRust(),
+  );
 
-  final rustSignal = await RegisterLicenseResponse.rustSignalStream.first;
-
-  return rustSignal.message;
+  return rustSignal.message.license;
 }

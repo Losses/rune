@@ -13,6 +13,7 @@ import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../utils/dialogs/remove_dialog_on_band.dart';
 import '../../widgets/context_menu_wrapper.dart';
 import '../../widgets/no_items.dart';
+import '../../widgets/infinite_list_loading.dart';
 import '../../widgets/responsive_dialog_actions.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
@@ -58,7 +59,7 @@ class SettingsLogPageState extends State<SettingsLogPage> {
       final newLogs = await listLogs(_cursor, _pageSize);
       if (newLogs.isNotEmpty) {
         setState(() {
-          _cursor += newLogs.length;
+          _cursor += 1;
           _logs.addAll(newLogs);
         });
       }
@@ -96,15 +97,17 @@ class SettingsLogPageState extends State<SettingsLogPage> {
     setState(() {
       _isRemoving = true;
     });
-    await removeLog(id);
-    setState(() {
-      _isRemoving = false;
-    });
+    try {
+      await removeLog(id);
+    } finally {
+      if (mounted) setState(() => _isRemoving = false);
+    }
   }
 
   void _removeLog(int index) async {
     final id = _logs[index].id;
     final result = await $showModal<bool>(
+      staysUsableWhenShrunk: false,
       context,
       (context, $close) => RemoveDialogOnBand(
         $close: $close,
@@ -145,6 +148,7 @@ class SettingsLogPageState extends State<SettingsLogPage> {
 
   void _clearLog() async {
     final result = await $showModal<bool>(
+      staysUsableWhenShrunk: false,
       context,
       (context, $close) => RemoveDialogOnBand(
         $close: $close,
@@ -219,7 +223,7 @@ class SettingsLogPageState extends State<SettingsLogPage> {
   @override
   Widget build(BuildContext context) {
     return PageContentFrame(
-      child: UnavailablePageOnBand(
+      builder: (context) => UnavailablePageOnBand(
         child: ContextMenuWrapper(
           contextAttachKey: _contextAttachKey,
           contextController: _contextController,
@@ -255,8 +259,11 @@ class SettingsLogPageState extends State<SettingsLogPage> {
                         ),
                       );
                     },
-                    loadingBuilder: (context) =>
-                        const Center(child: ProgressRing()),
+                    // Nothing is drawn at the end while the next page loads.
+                    loadingBuilder: (context) => _logs.isEmpty
+                        ? const Center(child: ProgressRing())
+                        : const SizedBox.shrink(),
+                    cacheExtent: lazyLoadCacheExtent(context, Axis.vertical),
                     emptyBuilder: (context) => Container(),
                   ),
           ),

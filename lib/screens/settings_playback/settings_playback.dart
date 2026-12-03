@@ -9,7 +9,10 @@ import '../../widgets/navigation_bar/page_content_frame.dart';
 import 'widgets/queue_mode_setting.dart';
 import 'widgets/playback_mode_setting.dart';
 import 'widgets/adaptive_switching_setting.dart';
+import 'widgets/mix_with_others_setting.dart';
 import 'widgets/middle_click_action_setting.dart';
+import 'widgets/cast_settings.dart';
+import 'widgets/online_lyrics_setting.dart';
 
 class SettingsPlayback extends StatefulWidget {
   const SettingsPlayback({super.key});
@@ -24,7 +27,7 @@ class _SettingsPlaybackState extends State<SettingsPlayback> {
     final s = S.of(context);
 
     return PageContentFrame(
-      child: UnavailablePageOnBand(
+      builder: (context) => UnavailablePageOnBand(
         child: SingleChildScrollView(
           padding: getScrollContainerPadding(context),
           child: SettingsPagePadding(
@@ -35,11 +38,19 @@ class _SettingsPlaybackState extends State<SettingsPlayback> {
                 MiddleClickActionSetting(),
                 PlaybackModeSetting(),
                 AdaptiveSwitchingSetting(),
+                MixWithOthersSetting(),
+                CastTrackModeSetting(),
+                CastControlRendererSetting(),
                 Padding(
-                  padding:
-                      EdgeInsets.only(top: 8, bottom: 2, left: 6, right: 6),
+                  padding: EdgeInsets.only(
+                    top: 8,
+                    bottom: 2,
+                    left: 6,
+                    right: 6,
+                  ),
                   child: Text(s.onlineServices),
                 ),
+                const OnlineLyricsSetting(),
                 SettingsBoxScrobbleLogin(
                   title: "Last.fm",
                   subtitle: s.lastFmSubtitle,

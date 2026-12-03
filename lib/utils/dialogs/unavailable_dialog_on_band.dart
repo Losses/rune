@@ -6,7 +6,10 @@ import 'package:material_symbols_icons/symbols.dart';
 import '../../widgets/band_screen_fallback_button.dart';
 import '../../providers/responsive_providers.dart';
 
-class UnavailableDialogOnBand extends StatelessWidget {
+/// Minimum virtual height used when an open dialog is larger than the window.
+const double dialogMinimumViewportHeight = 480;
+
+class UnavailableDialogOnBand extends StatefulWidget {
   const UnavailableDialogOnBand({
     super.key,
     required this.child,
@@ -19,35 +22,89 @@ class UnavailableDialogOnBand extends StatelessWidget {
   final void Function(Null) $close;
 
   @override
+  State<UnavailableDialogOnBand> createState() =>
+      _UnavailableDialogOnBandState();
+}
+
+class _UnavailableDialogOnBandState extends State<UnavailableDialogOnBand> {
+  bool _hasShownDialog = false;
+
+  @override
   Widget build(BuildContext context) {
     return DeviceTypeBuilder(
       deviceType: const [
         DeviceType.band,
         DeviceType.dock,
         DeviceType.belt,
-        DeviceType.tv
+        DeviceType.tv,
       ],
       builder: (context, activeBreakpoint) {
-        if (activeBreakpoint == DeviceType.band ||
+        final compact =
+            activeBreakpoint == DeviceType.band ||
             activeBreakpoint == DeviceType.belt ||
-            activeBreakpoint == DeviceType.dock) {
+            activeBreakpoint == DeviceType.dock;
+        if (compact && !_hasShownDialog) {
           return Center(
             child: LayoutBuilder(
               builder: (context, constraint) {
                 return BandScreenFallbackButton(
                   icon: Icon(
-                    icon ?? Symbols.devices,
+                    widget.icon ?? Symbols.devices,
                     size: (min(constraint.maxWidth, constraint.maxHeight) * 0.8)
                         .clamp(0, 48),
                   ),
-                  onPressed: () => $close(null),
+                  onPressed: () => widget.$close(null),
                 );
               },
             ),
           );
         }
+        _hasShownDialog = true;
+        return ScrollableDialogFrame(child: widget.child);
+      },
+    );
+  }
+}
 
-        return child;
+/// Keeps a dialog that is already open usable when the window shrinks: one
+/// stable subtree, laid out at least 320 px wide and
+/// [dialogMinimumViewportHeight] high, that scrolls in both directions rather
+/// than unmounting its form or overflowing.
+class ScrollableDialogFrame extends StatelessWidget {
+  const ScrollableDialogFrame({
+    super.key,
+    required this.child,
+    this.minimumHeight = dialogMinimumViewportHeight,
+  });
+
+  final Widget child;
+
+  /// The least height the dialog is laid out at; a dialog that fills the window
+  /// by design passes 0 and is only kept from getting narrower than 320.
+  final double minimumHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = max(320.0, constraints.maxWidth);
+        final height = max(minimumHeight, constraints.maxHeight);
+        // A dialog that fills the window keeps its exact size; one with a
+        // minimum height may grow past it, and the scroll view then reaches
+        // the rest.
+        final content = minimumHeight == 0
+            ? SizedBox(width: width, height: height, child: child)
+            : ConstrainedBox(
+                constraints: BoxConstraints(minWidth: width, minHeight: height),
+                child: child,
+              );
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: width,
+            child: SingleChildScrollView(child: content),
+          ),
+        );
       },
     );
   }

@@ -19,14 +19,12 @@ class _SettingsAnalysisState extends State<SettingsAnalysis> {
   @override
   Widget build(BuildContext context) {
     return PageContentFrame(
-      child: UnavailablePageOnBand(
+      builder: (context) => UnavailablePageOnBand(
         child: SingleChildScrollView(
           padding: getScrollContainerPadding(context),
           child: SettingsPagePadding(
             child: Column(
               children: const [
-                // The setting has been hidden due to significant stability issues.
-                // ComputingDeviceSetting(),
                 PerformanceLevelSetting(),
                 ClosingWindowBehaviorSetting(),
                 DeduplicateThresholdSetting(),

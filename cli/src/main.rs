@@ -1,5 +1,26 @@
-use std::{fs, path::PathBuf, sync::Arc};
+use database::sync::LibrarySyncStore;
+use database::{
+    actions::{
+        cover_art::scan_cover_arts,
+        metadata::{
+            MissingHostFilePolicy, ScanOptions, empty_progress_callback,
+            get_metadata_summary_by_file_ids, scan_audio_library,
+        },
+        search::search_for,
+    },
+    connection::{check_storage_mode, connect_main_db, connect_recommendation_db},
+    library_registry::{LibraryRegistry, resolve_library},
+};
+use reqwest::header::HeaderMap;
+use reqwest::header::HeaderValue;
+use std::time::Duration;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
 use dunce::canonicalize;
@@ -7,16 +28,12 @@ use log::{error, info};
 use prettytable::{Table, row};
 use tracing_subscriber::filter::EnvFilter;
 
-use database::{
-    actions::{
-        cover_art::scan_cover_arts,
-        metadata::{empty_progress_callback, get_metadata_summary_by_file_ids, scan_audio_library},
-        search::search_for,
-    },
-    connection::{connect_main_db, connect_recommendation_db},
-};
 use fsio::FsIo;
+use rune::sync::sync_library;
 
+use reqwest::Certificate;
+use reqwest::Client;
+use reqwest::header;
 use rune::{
     analysis::*,
     index::index_audio_library,
@@ -24,6 +41,9 @@ use rune::{
     playback::*,
     recommend::*,
 };
+use std::env;
+use std::error as std_error;
+use std::process as std_process;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -41,6 +61,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Synchronize a library with a paired server
+    Sync {
+        #[arg(long)]
+        server: String,
+        /// PEM certificate for the paired server
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// File containing a bearer token; RUNE_SYNC_TOKEN also supported
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
     /// Scan the audio library
     Scan,
 
@@ -48,11 +79,7 @@ enum Commands {
     Index,
 
     /// Analyze the audio files in the library
-    Analyze {
-        /// The compute device to use (cpu/gpu)
-        #[arg(short, long, default_value = "gpu")]
-        computing_device: String,
-    },
+    Analyze,
 
     /// Show information of the track in the library
     Info {
@@ -126,6 +153,15 @@ enum Commands {
     },
 }
 
+async fn resolve_library_id(fsio: &FsIo, config_path: &Path, lib_path: &str) -> Result<Uuid> {
+    let mode = check_storage_mode(fsio, lib_path)?;
+    let mut registry = LibraryRegistry::load(config_path)?;
+    resolve_library(fsio, &mut registry, lib_path, "", mode)
+        .await?
+        .catalog_library_id()
+        .context("Resolved endpoint has no catalog")
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -158,7 +194,7 @@ async fn main() {
         Ok(path) => path,
         Err(e) => {
             error!("Failed to canonicalize path: {e}");
-            return;
+            std_process::exit(1);
         }
     };
 
@@ -166,7 +202,7 @@ async fn main() {
         Some(path) => path,
         _ => {
             error!("Invalid path, could not convert to string");
-            return;
+            std_process::exit(1);
         }
     };
     let fsio = Arc::new(FsIo::new());
@@ -210,11 +246,78 @@ async fn main() {
         Ok(db) => db,
         Err(e) => {
             error!("Failed to connect to main database: {e}");
-            return;
+            std_process::exit(1);
         }
     };
 
-    let analysis_db = match connect_recommendation_db(&fsio, lib_path, None).await {
+    // Each library syncs under its own id from this device's library registry.
+    let library_id = match resolve_library_id(&fsio, &config_path, lib_path).await {
+        Ok(id) => id,
+        Err(e) => {
+            error!("Failed to resolve library identity: {e:#}");
+            std_process::exit(1);
+        }
+    };
+
+    if let Commands::Sync {
+        server,
+        ca,
+        token_file,
+    } = &cli.command
+    {
+        let result: Result<(), Box<dyn std_error::Error>> = async {
+            let mut builder = Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(30));
+            if let Some(path) = ca {
+                builder = builder.add_root_certificate(Certificate::from_pem(&fs::read(path)?)?);
+            }
+            let token = match token_file {
+                Some(path) => Some(fs::read_to_string(path)?),
+                None => env::var("RUNE_SYNC_TOKEN").ok(),
+            };
+            if let Some(token) = token {
+                if !server.starts_with("https://") {
+                    return Err("credentials require an HTTPS server".into());
+                }
+                let mut headers = HeaderMap::new();
+                let mut value = HeaderValue::from_str(&format!("Bearer {}", token.trim()))?;
+                value.set_sensitive(true);
+                headers.insert(header::AUTHORIZATION, value);
+                builder = builder.default_headers(headers);
+            }
+            let library = LibrarySyncStore::open(
+                main_db.clone(),
+                Uuid::parse_str(&node_id)?,
+                Some(library_id),
+            )
+            .await?;
+            library.import_existing(Uuid::parse_str(&node_id)?).await?;
+            let report = sync_library(
+                main_db.clone(),
+                Uuid::parse_str(&node_id)?,
+                server,
+                builder.build()?,
+            )
+            .await?;
+            if !report.artwork_complete {
+                log::warn!("Artwork scan incomplete; some artwork was not checked");
+            }
+            info!(
+                "Metadata sync complete: received through {}, sent through {}",
+                report.pulled.sequence, report.pushed.sequence
+            );
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            error!("Sync failed: {error:#}");
+            std_process::exit(1);
+        }
+        return;
+    }
+
+    let analysis_db = match connect_recommendation_db(&fsio, lib_path, None, &main_db).await {
         Ok(db) => db,
         Err(e) => {
             error!("Failed to connect to analysis database: {e}");
@@ -223,35 +326,74 @@ async fn main() {
     };
 
     match &cli.command {
+        Commands::Sync { .. } => unreachable!(),
         Commands::Scan => {
-            let _ = scan_audio_library(
+            let library = match LibrarySyncStore::open(
+                main_db.clone(),
+                Uuid::parse_str(&node_id).expect("validated device UUID"),
+                Some(library_id),
+            )
+            .await
+            {
+                Ok(library) => library,
+                Err(error) => {
+                    error!("Failed to open metadata replica: {error:#}");
+                    std_process::exit(1);
+                }
+            };
+            if let Err(error) = scan_audio_library(
                 &fsio,
                 &main_db,
                 &node_id,
                 &path,
-                true,
-                false,
+                ScanOptions {
+                    cleanup: true,
+                    force: false,
+                    missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+                    cancel_token: None,
+                },
                 empty_progress_callback,
-                None,
+                &library.record_store(),
             )
-            .await;
-            let _ =
-                scan_cover_arts(fsio, &main_db, &path, &node_id, 10, |_now, _total| {}, None).await;
+            .await
+            {
+                error!("Library scan failed: {error:#}");
+                std_process::exit(1);
+            }
+            if let Err(error) = scan_cover_arts(
+                fsio,
+                &main_db,
+                &path,
+                10,
+                |_now, _total| {},
+                None,
+                &library.record_store(),
+            )
+            .await
+            {
+                error!("Artwork scan failed: {error:#}");
+                std_process::exit(1);
+            }
             info!("Library scanned successfully.");
         }
         Commands::Index => {
-            index_audio_library(&main_db, &node_id).await;
-        }
-        Commands::Analyze { computing_device } => {
-            analyze_audio_library(
-                computing_device.as_str().into(),
-                fsio,
-                &main_db,
-                &analysis_db,
-                &path,
-                "",
-            )
+            let result = async {
+                let library = LibrarySyncStore::open(
+                    main_db.clone(),
+                    Uuid::parse_str(&node_id)?,
+                    Some(library_id),
+                )
+                .await?;
+                index_audio_library(&main_db, &node_id, &library.record_store()).await
+            }
             .await;
+            if let Err(error) = result {
+                error!("Audio indexing failed: {error:#}");
+                std_process::exit(1);
+            }
+        }
+        Commands::Analyze => {
+            analyze_audio_library(fsio, &main_db, &analysis_db, &path).await;
         }
         Commands::Info { file_ids } => {
             match get_metadata_summary_by_file_ids(&main_db, file_ids.to_vec()).await {
@@ -273,7 +415,9 @@ async fn main() {
                             summary.artist,
                             summary.album,
                             summary.title,
-                            summary.track_number,
+                            summary
+                                .track_number
+                                .map_or_else(String::new, |number| number.to_string()),
                             summary.duration,
                             summary.cover_art_id.unwrap_or_default()
                         ]);
@@ -289,11 +433,17 @@ async fn main() {
         // In the main function, update the match statement for Commands::Play
         Commands::Play { mode, id } => match mode.as_deref() {
             Some("random") => {
-                play_random(&main_db, &canonicalized_path).await;
+                play_random(&main_db, &canonicalized_path, &library_id.to_string()).await;
             }
             Some("id") => {
                 if let Some(file_id) = id {
-                    play_by_id(&main_db, &canonicalized_path, *file_id).await;
+                    play_by_id(
+                        &main_db,
+                        &canonicalized_path,
+                        *file_id,
+                        &library_id.to_string(),
+                    )
+                    .await;
                 } else {
                     error!("File ID is required for playById mode.");
                 }
@@ -309,7 +459,7 @@ async fn main() {
             format,
             output,
         } => {
-            recommend_music(
+            if let Err(error) = recommend_music(
                 &main_db,
                 &analysis_db,
                 RecommendMusicOptions {
@@ -322,7 +472,11 @@ async fn main() {
                     output: output.as_ref(),
                 },
             )
-            .await;
+            .await
+            {
+                error!("Recommendation failed: {error:#}");
+                std_process::exit(1);
+            }
         }
         Commands::Mix {
             mix_parameters,
@@ -330,17 +484,22 @@ async fn main() {
             format,
             output,
         } => {
-            mixes(
+            if let Err(error) = mixes(
                 &main_db,
                 &analysis_db,
                 RecommendMixOptions {
+                    library: &canonicalized_path,
                     mix_parameters,
                     num: *num,
                     format: format.as_ref().map(|x| x.as_str()),
                     output: output.as_ref(),
                 },
             )
-            .await;
+            .await
+            {
+                error!("Mix failed: {error:#}");
+                std_process::exit(1);
+            }
         }
         Commands::Search { query, num } => match search_for(&main_db, query, None, *num).await {
             Ok(results) => {

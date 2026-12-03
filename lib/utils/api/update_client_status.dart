@@ -1,20 +1,20 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
-Future<bool> updateClientStatus(
+Future<void> updateClientStatus(
   String fingerprint,
-  ClientStatus status,
-) async {
-  UpdateClientStatusRequest(
-    fingerprint: fingerprint,
-    status: status,
-  ).sendSignalToRust();
-
-  final rustSignal = await UpdateClientStatusResponse.rustSignalStream.first;
-  final response = rustSignal.message;
-
-  if (!response.success) {
-    throw response.error;
-  }
-
-  return response.success;
+  ClientStatus status, {
+  DevicePreset? preset,
+}) async {
+  await awaitResponse(
+    'UpdateClientStatusRequest',
+    UpdateClientStatusResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => UpdateClientStatusRequest(
+      fingerprint: fingerprint,
+      status: status,
+      preset: preset,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
 }

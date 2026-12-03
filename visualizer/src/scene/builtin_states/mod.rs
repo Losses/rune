@@ -1,0 +1,51 @@
+//! 1:1 CPU state simulation ports of the built-in scenes' `state.wgsl` + `update.wgsl` + any
+//! table compute passes (`growth/layers.wgsl`, `crt-wall/plan.wgsl`).
+
+mod armillary;
+mod crt_wall;
+mod emoji_tunnel;
+mod growth;
+mod neon_street;
+mod paperclip;
+mod torii_sea;
+
+use crate::scene::rv::UpdateContext;
+
+pub enum BuiltinSceneState {
+    Paperclip(Box<paperclip::PaperclipState>),
+    Armillary(Box<armillary::ArmillaryState>),
+    EmojiTunnel(Box<emoji_tunnel::EmojiTunnelState>),
+    Growth(Box<growth::GrowthState>),
+    ToriiSea(Box<torii_sea::ToriiSeaState>),
+    CrtWall(Box<crt_wall::CrtWallState>),
+    NeonStreet(Box<neon_street::NeonStreetState>),
+}
+
+impl BuiltinSceneState {
+    /// Instantiate state storage for a built-in scene manifest name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Paperclip" => Some(Self::Paperclip(Box::default())),
+            "Armillary" => Some(Self::Armillary(Box::default())),
+            "Emoji Tunnel" => Some(Self::EmojiTunnel(Box::default())),
+            "Growth" => Some(Self::Growth(Box::default())),
+            "Torii Sea" => Some(Self::ToriiSea(Box::default())),
+            "CRT Wall" => Some(Self::CrtWall(Box::default())),
+            "Neon Street" => Some(Self::NeonStreet(Box::default())),
+            _ => None,
+        }
+    }
+
+    /// Advance the scene's CPU state one frame and return the packed float array for `StatePacker`.
+    pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
+        match self {
+            Self::Paperclip(st) => st.update(ctx),
+            Self::Armillary(st) => st.update(ctx),
+            Self::EmojiTunnel(st) => st.update(ctx),
+            Self::Growth(st) => st.update(ctx),
+            Self::ToriiSea(st) => st.update(ctx),
+            Self::CrtWall(st) => st.update(ctx),
+            Self::NeonStreet(st) => st.update(ctx),
+        }
+    }
+}

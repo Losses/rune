@@ -6,6 +6,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_symbols_icons/material_symbols_icons.dart';
 
 import '../../utils/l10n.dart';
+import '../../utils/gpu_info.dart';
 import '../../utils/settings_manager.dart';
 import '../../utils/settings_page_padding.dart';
 import '../../utils/api/system_info.dart';
@@ -25,53 +26,105 @@ import '../settings_home/settings_home.dart';
 
 const size = 400.0;
 
-class SettingsAboutPage extends StatelessWidget {
+/// The first eight characters of [sha], or all of it when it is shorter: a
+/// build without git information has an empty one.
+String shortBuildHash(String sha) => sha.substring(0, min(8, sha.length));
+
+/// The About page's hidden dialog, opened from the logo's context menu.
+Future<void> showMysteriousDialog(BuildContext context) {
+  return $showModal<void>(
+    context,
+    (context, $close) => NoShortcuts(
+      ContentDialog(
+        title: Text(S.of(context).mysteriousModalTitle),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              S.of(context).mysteriousModalContent,
+              style: TextStyle(height: 1.4),
+            ),
+          ],
+        ),
+        actions: [
+          Button(
+            onPressed: () {
+              $close(null);
+            },
+            child: Text(S.of(context).close),
+          ),
+        ],
+      ),
+    ),
+    barrierDismissible: true,
+    dismissWithEsc: true,
+  );
+}
+
+class SettingsAboutPage extends StatefulWidget {
   const SettingsAboutPage({super.key});
+
+  @override
+  State<SettingsAboutPage> createState() => _SettingsAboutPageState();
+}
+
+class _SettingsAboutPageState extends State<SettingsAboutPage> {
+  late final Future<SystemInfoResponse> _systemInfoFuture = systemInfo();
+  late final Future<GpuPerformanceInfo?> _gpuPerformanceFuture =
+      GpuInfo.getPerformance();
 
   @override
   Widget build(BuildContext context) {
     return PageContentFrame(
-      child: SmallerOrEqualTo(
-        deviceType: DeviceType.tablet,
-        builder: (context, isMini) {
-          if (isMini) {
-            return SingleChildScrollView(
-              padding: getScrollContainerPadding(context),
-              child: SettingsPagePadding(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Column(
+      child: FutureBuilder<SystemInfoResponse>(
+        future: _systemInfoFuture,
+        builder: (context, systemSnapshot) {
+          return FutureBuilder<GpuPerformanceInfo?>(
+            future: _gpuPerformanceFuture,
+            builder: (context, gpuSnapshot) {
+              return SmallerOrEqualTo(
+                deviceType: DeviceType.tablet,
+                builder: (context, isMini) {
+                  if (isMini) {
+                    return SingleChildScrollView(
+                      padding: getScrollContainerPadding(context),
+                      child: SettingsPagePadding(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _LogoSection(),
+                              _InfoSection(
+                                data: systemSnapshot.data,
+                                gpuPerformance: gpuSnapshot.data,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }
+
+                  return Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.max,
                     children: [
-                      _LogoSection(),
-                      FutureBuilder<SystemInfoResponse>(
-                        future: systemInfo(),
-                        builder: (context, snapshot) =>
-                            _InfoSection(data: snapshot.data),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(48, 0, 24, 0),
+                        child: _LogoSection(),
+                      ),
+                      Expanded(
+                        child: _InfoSection(
+                          data: systemSnapshot.data,
+                          gpuPerformance: gpuSnapshot.data,
+                        ),
                       ),
                     ],
-                  ),
-                ),
-              ),
-            );
-          }
-
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.max,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(48, 0, 24, 0),
-                child: _LogoSection(),
-              ),
-              Expanded(
-                child: FutureBuilder<SystemInfoResponse>(
-                  future: systemInfo(),
-                  builder: (context, snapshot) =>
-                      _InfoSection(data: snapshot.data),
-                ),
-              ),
-            ],
+                  );
+                },
+              );
+            },
           );
         },
       ),
@@ -129,34 +182,7 @@ class _LogoSectionState extends State<_LogoSection> {
                           onPressed: () {
                             SettingsManager().setValue(SettingsHomePage.mysteriousKey, true);
 
-                            $showModal<void>(
-                              context,
-                              (context, $close) => NoShortcuts(
-                                ContentDialog(
-                                  title:
-                                      Text(S.of(context).mysteriousModalTitle),
-                                  content: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        S.of(context).mysteriousModalContent,
-                                        style: TextStyle(height: 1.4),
-                                      ),
-                                    ],
-                                  ),
-                                  actions: [
-                                    Button(
-                                      onPressed: () {
-                                        $close(null);
-                                      },
-                                      child: Text(S.of(context).close),
-                                    )
-                                  ],
-                                ),
-                              ),
-                              barrierDismissible: true,
-                              dismissWithEsc: true,
-                            );
+                            showMysteriousDialog(context);
                           },
                         ),
                       ],
@@ -189,8 +215,9 @@ class _LogoSectionState extends State<_LogoSection> {
 
 class _InfoSection extends StatelessWidget {
   final SystemInfoResponse? data;
+  final GpuPerformanceInfo? gpuPerformance;
 
-  const _InfoSection({this.data});
+  const _InfoSection({this.data, this.gpuPerformance});
 
   @override
   Widget build(BuildContext context) {
@@ -204,7 +231,10 @@ class _InfoSection extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _BuildInfo(data: data),
-                  SystemInfo(data: data),
+                  SystemInfo(
+                    data: data,
+                    gpuPerformance: gpuPerformance,
+                  ),
                   _ActivationInfo(),
                   _CopyrightInfo(),
                 ],
@@ -221,7 +251,10 @@ class _InfoSection extends StatelessWidget {
                   runSpacing: 24,
                   children: [
                     _BuildInfo(data: data),
-                    SystemInfo(data: data),
+                    SystemInfo(
+                      data: data,
+                      gpuPerformance: gpuPerformance,
+                    ),
                     _ActivationInfo(),
                     _CopyrightInfo(),
                   ],
@@ -239,19 +272,29 @@ class SystemInfo extends StatelessWidget {
   const SystemInfo({
     super.key,
     required this.data,
+    this.gpuName,
+    this.gpuPerformance,
   });
 
   final SystemInfoResponse? data;
+  final String? gpuName;
+  final GpuPerformanceInfo? gpuPerformance;
 
   @override
   Widget build(BuildContext context) {
+    final s = S.of(context);
+    final score = gpuPerformance?.score;
+    final tier = gpuPerformance?.tier;
     return _InfoTable(
-      title: S.of(context).system,
+      title: s.system,
       rows: [
-        [S.of(context).operatingSystem, data?.systemName ?? ""],
-        [S.of(context).systemVersion, data?.systemOsVersion ?? ""],
-        [S.of(context).kernelVersion, data?.systemKernelVersion ?? ""],
-        [S.of(context).hostName, data?.systemHostName ?? ""],
+        [s.operatingSystem, data?.systemName ?? ""],
+        [s.systemVersion, data?.systemOsVersion ?? ""],
+        [s.kernelVersion, data?.systemKernelVersion ?? ""],
+        [s.hostName, data?.systemHostName ?? ""],
+        [s.gpu, gpuPerformance?.rendererName ?? gpuName ?? ""],
+        [s.gpuScore, score != null ? '$score FPS' : ""],
+        [s.gpuTier, tier != null ? s.gpuTierValue(tier) : ""],
       ],
     );
   }
@@ -269,7 +312,7 @@ class _BuildInfo extends StatelessWidget {
     return _InfoTable(
       title: S.of(context).player,
       rows: [
-        [S.of(context).buildHash, data?.buildSha.substring(0, 8) ?? ""],
+        [S.of(context).buildHash, shortBuildHash(data?.buildSha ?? "")],
         [S.of(context).buildDate, data?.buildDate ?? ""],
         [
           S.of(context).commitDate,

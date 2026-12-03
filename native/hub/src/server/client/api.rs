@@ -13,11 +13,23 @@ pub async fn fetch_mix_queries_by_mix_id(
     mix_id: i32,
     connection: &WSConnection,
 ) -> Result<Vec<MixQuery>> {
-    let request = FetchMixQueriesRequest { mix_id };
-    let response: FetchMixQueriesResponse = connection
-        .request("FetchMixQueriesRequest", request)
-        .await?;
-    Ok(response.result)
+    let request = FetchMixQueriesRequest {
+        call_id: None,
+        mix_id,
+    };
+    let response: FetchMixQueriesResponse = connection.request(&request).await?;
+    anyhow::ensure!(
+        response.result.iter().all(|query| query.available),
+        "mix has unavailable references"
+    );
+    Ok(response
+        .result
+        .into_iter()
+        .map(|query| MixQuery {
+            operator: query.operator,
+            parameter: query.parameter,
+        })
+        .collect())
 }
 
 pub async fn build_query(
@@ -25,7 +37,6 @@ pub async fn build_query(
     id: i32,
     connection: &WSConnection,
 ) -> Result<Vec<(String, String)>> {
-
     if collection_type == CollectionType::Mix {
         let queries = fetch_mix_queries_by_mix_id(id, connection).await?;
         Ok(queries
@@ -67,7 +78,11 @@ pub fn path_to_collection_type(path: &Path) -> Option<CollectionType> {
         "Tracks" => Some(CollectionType::Track),
         "Genres" => Some(CollectionType::Genre),
         _ => {
-            log::warn!("path_to_collection_type: Unknown collection type '{}' from path {:?}", component_str, path);
+            log::warn!(
+                "path_to_collection_type: Unknown collection type '{}' from path {:?}",
+                component_str,
+                path
+            );
             None
         }
     }
@@ -77,11 +92,12 @@ pub async fn fetch_collection_group_summary(
     collection_type: CollectionType,
     connection: &WSConnection,
 ) -> Result<CollectionGroupSummaryResponse> {
-    let request = FetchCollectionGroupSummaryRequest { collection_type };
+    let request = FetchCollectionGroupSummaryRequest {
+        call_id: None,
+        collection_type,
+    };
 
-    connection
-        .request("FetchCollectionGroupSummaryRequest", request)
-        .await
+    connection.request(&request).await
 }
 
 pub async fn fetch_collection_groups(
@@ -90,14 +106,14 @@ pub async fn fetch_collection_groups(
     connection: &WSConnection,
 ) -> Result<FetchCollectionGroupsResponse> {
     let request = FetchCollectionGroupsRequest {
+        call_id: None,
         collection_type,
         bake_cover_arts: false,
         group_titles,
+        queue: CallerQueue::default(),
     };
 
-    connection
-        .request("FetchCollectionGroupsRequest", request)
-        .await
+    connection.request(&request).await
 }
 
 impl From<OperateMode> for PlaylistOperateMode {
@@ -115,33 +131,55 @@ pub async fn operate_playback_with_mix_query_request(
     instant_play: bool,
     operate_mode: OperateMode,
     connection: &WSConnection,
-) -> Result<OperatePlaybackWithMixQueryResponse> {
-    let request = OperatePlaybackWithMixQueryRequest {
-        queries: queries
-            .into_iter()
-            .map(|(operator, parameter)| MixQuery {
-                operator,
-                parameter,
-            })
-            .collect(),
-        playback_mode: playback_mode.into(),
-        hint_position: -1,
-        initial_playback_item: Default::default(),
-        instantly_play: instant_play,
-        operate_mode: operate_mode.into(),
-        fallback_playing_items: vec![],
-    };
+) -> Result<ResolveMixQueryResponse> {
+    let queries = queries
+        .into_iter()
+        .map(|(operator, parameter)| MixQuery {
+            operator,
+            parameter,
+        })
+        .collect();
+    let snapshot: SessionSnapshotResponse = connection
+        .request(&SessionSnapshotRequest { call_id: None })
+        .await?;
+    let resolved: ResolveMixQueryResponse = connection
+        .request(&ResolveMixQueryRequest {
+            call_id: None,
+            queries,
+            hint_position: -1,
+            initial_playback_item: None,
+            instantly_play: instant_play,
+            fallback_playing_items: vec![],
+            excluded: ExcludedItems {
+                items: snapshot.items,
+            },
+        })
+        .await?;
+    let _: LoadResolvedItemsResponse = connection
+        .request(&LoadResolvedItemsRequest {
+            position_seconds: None,
+            play: LoadPlay::Auto,
 
-    connection
-        .request("OperatePlaybackWithMixQueryRequest", request)
-        .await
+            call_id: None,
+            items: resolved.playing_items.clone(),
+            start_index: resolved.start_index,
+            mode: operate_mode.into(),
+            expected_revision: None,
+            playback_mode: instant_play.then(|| playback_mode.requested()).flatten(),
+        })
+        .await?;
+    Ok(resolved)
 }
 
 pub async fn send_mix_query_request(
     queries: Vec<(String, String)>,
     connection: &WSConnection,
 ) -> Result<MixQueryResponse> {
+    let snapshot: SessionSnapshotResponse = connection
+        .request(&SessionSnapshotRequest { call_id: None })
+        .await?;
     let request = MixQueryRequest {
+        call_id: None,
         queries: queries
             .into_iter()
             .map(|(operator, parameter)| MixQuery {
@@ -152,44 +190,50 @@ pub async fn send_mix_query_request(
         cursor: 0,
         page_size: 9999,
         bake_cover_arts: false,
+        queue: CallerQueue {
+            items: snapshot.items,
+        },
+        random_seed: None,
     };
 
-    connection.request("MixQueryRequest", request).await
+    connection.request(&request).await
 }
 
 pub async fn send_play_request(connection: &WSConnection) -> Result<()> {
-    let request = PlayRequest {};
+    let request = PlayRequest { call_id: None };
 
-    connection.request_simple("PlayRequest", request).await
+    connection.request_simple(&request).await
 }
 
 pub async fn send_pause_request(connection: &WSConnection) -> Result<()> {
-    let request = PauseRequest {};
+    let request = PauseRequest { call_id: None };
 
-    connection.request_simple("PauseRequest", request).await
+    connection.request_simple(&request).await
 }
 
 pub async fn send_next_request(connection: &WSConnection) -> Result<()> {
-    let request = NextRequest {};
+    let request = NextRequest { call_id: None };
 
-    connection.request_simple("NextRequest", request).await
+    connection.request_simple(&request).await
 }
 
 pub async fn send_previous_request(connection: &WSConnection) -> Result<()> {
-    let request = PreviousRequest {};
+    let request = PreviousRequest { call_id: None };
 
-    connection.request_simple("PreviousRequest", request).await
+    connection.request_simple(&request).await
 }
 
 pub async fn send_set_playback_mode_request(
     playback_mode: PlaybackMode,
     connection: &WSConnection,
 ) -> Result<()> {
+    let Some(mode) = playback_mode.requested() else {
+        return Ok(());
+    };
     let request = SetPlaybackModeRequest {
-        mode: playback_mode.into(),
+        call_id: None,
+        mode,
     };
 
-    connection
-        .request_simple("SetPlaybackModeRequest", request)
-        .await
+    connection.request_simple(&request).await
 }

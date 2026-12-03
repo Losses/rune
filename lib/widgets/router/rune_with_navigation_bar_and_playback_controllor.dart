@@ -1,8 +1,12 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../config/routes.dart';
+import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/router/router_animation.dart';
 
+import '../../providers/visualizer_lab.dart';
+
+import 'edge_swipe_back.dart';
 import 'no_effect_page_route.dart';
 import 'rune_router_frame_implementation.dart';
 
@@ -32,6 +36,9 @@ final runeWithNavigationBarAndPlaybackControllorNavigatorKey =
 
 class RuneWithNavigationBarAndPlaybackControllorState
     extends State<RuneWithNavigationBarAndPlaybackControllor> {
+  /// Hands the menus shown on the library's pages their routes.
+  final _flyoutRoutes = FlyoutRouteObserver();
+
   @override
   void initState() {
     super.initState();
@@ -45,10 +52,15 @@ class RuneWithNavigationBarAndPlaybackControllorState
         if (didPop) return;
       },
       child: RuneRouterFrameImplementation(
-        child: Navigator(
-          key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
-          initialRoute: widget.routeName,
-          onGenerateRoute: _onGenerateRoute,
+        child: EdgeSwipeBack(
+          // The lab's page handle drags at the left edge.
+          enabled: !watchVisualizerLabMode(context),
+          child: Navigator(
+            key: runeWithNavigationBarAndPlaybackControllorNavigatorKey,
+            initialRoute: widget.routeName,
+            onGenerateRoute: _onGenerateRoute,
+            observers: [routerAnimationObserver, _flyoutRoutes],
+          ),
         ),
       ),
     );
@@ -58,14 +70,16 @@ class RuneWithNavigationBarAndPlaybackControllorState
     final routeName = settings.name;
     final builder = routes[routeName];
 
-    return NoEffectPageRoute(
+    late final NoEffectPageRoute<Widget> route;
+    route = NoEffectPageRoute(
       builder: (context) {
         if (builder == null) {
           return Container();
         }
-        return RouterAnimation(builder(context));
+        return RouterAnimation(builder(context), route: route);
       },
       settings: settings,
     );
+    return route;
   }
 }

@@ -1,3 +1,4 @@
+import '../../utils/api/request_failure.dart';
 import 'dart:async';
 
 import 'package:provider/provider.dart';
@@ -36,9 +37,12 @@ class BandScreenState extends State<BandScreen> {
     layoutManager.dispose();
   }
 
-  _fetchData() async {
+  Future<void> _fetchData({bool retry = false}) async {
+    if (!mounted) return;
     final data = Provider.of<CollectionDataProvider>(context, listen: false);
+    if (data.pageError != null && !retry) return;
     await data.fetchData();
+    if (!mounted || data.pageError != null) return;
 
     Timer(
       Duration(milliseconds: gridAnimationDelay),
@@ -55,12 +59,18 @@ class BandScreenState extends State<BandScreen> {
       child: FutureBuilder<List<Group<InternalCollection>>>(
         future: data.summary,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          // A failed summary keeps its error while the next one loads, so the
+          // spinner also waits for the items: those that stayed are shown.
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              !snapshot.hasData &&
+              data.items.isEmpty) {
             return const Center(
               child: ProgressRing(),
             );
-          } else if (snapshot.hasError) {
-            return Center(child: Text('Error: ${snapshot.error}'));
+          } else if (snapshot.hasError && data.items.isEmpty) {
+            // Only with nothing on screen: a reload whose summary fails keeps
+            // its items.
+            return Center(child: Text(requestErrorText(S.of(context), snapshot.error!)));
           } else {
             final List<InternalCollection> flattenItems =
                 data.items.expand((x) => x.items).toList();
@@ -98,20 +108,34 @@ class BandScreenState extends State<BandScreen> {
     ScrollController? scrollController,
   ) {
     final data = Provider.of<CollectionDataProvider>(context);
+    final pageError = data.pageError;
 
     final isUserGenerated = userGenerated(data.collectionType);
+    final showEmptyDetail = emptyPageShowsDetail(context, data.collectionType);
+
+    final direction =
+        deviceType == DeviceType.band || deviceType == DeviceType.belt
+            ? Axis.horizontal
+            : Axis.vertical;
 
     return InfiniteList(
-      scrollDirection:
-          deviceType == DeviceType.band || deviceType == DeviceType.belt
-              ? Axis.horizontal
-              : Axis.vertical,
+      scrollDirection: direction,
       scrollController: scrollController,
       itemCount: flattenItems.length,
-      loadingBuilder: (context) => const InfiniteListLoading(),
+      // Nothing is drawn at the end while the next page loads.
+      loadingBuilder: (context) => flattenItems.isEmpty
+          ? const InfiniteListLoading()
+          : const SizedBox.shrink(),
+      cacheExtent: lazyLoadCacheExtent(context, direction),
       centerLoading: true,
       centerEmpty: true,
       isLoading: data.isLoading,
+      hasError: pageError != null,
+      centerError: flattenItems.isEmpty,
+      errorBuilder: (_) => InfiniteListRetry(
+        error: pageError!,
+        onRetry: () => _fetchData(retry: true),
+      ),
       padding: getScrollContainerPadding(context),
       emptyBuilder: (context) => Center(
         child: data.initialized
@@ -120,6 +144,7 @@ class BandScreenState extends State<BandScreen> {
                 hasRecommendation: false,
                 reloadData: data.reloadData,
                 userGenerated: isUserGenerated,
+                showDetail: showEmptyDetail,
               )
             : Container(),
       ),

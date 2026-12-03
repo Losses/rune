@@ -3,43 +3,32 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::genres::{Column as GenresColumn, Entity as GenresEntity};
+use super::media_files::{Column as MediaFilesColumn, Entity as MediaFilesEntity};
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "media_file_genres")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
-    pub media_file_id: i32,
-    pub genre_id: i32,
+    pub track_uuid: String,
+    pub genre_uuid: String,
     #[sea_orm(column_type = "Text")]
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::genres::Entity",
-        from = "Column::GenreId",
-        to = "super::genres::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "GenresEntity",
+        from = "Column::GenreUuid",
+        to = "GenresColumn::SourceUuid"
     )]
     Genres,
     #[sea_orm(
-        belongs_to = "super::media_files::Entity",
-        from = "Column::MediaFileId",
-        to = "super::media_files::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "MediaFilesEntity",
+        from = "Column::TrackUuid",
+        to = "MediaFilesColumn::SourceUuid"
     )]
     MediaFiles,
 }

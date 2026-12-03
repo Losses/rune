@@ -26,8 +26,13 @@ class BandScreenTrackList extends StatelessWidget {
   final int totalCount;
   final InternalMediaFile? Function(int) getItem;
   final QueryList queries;
-  final int mode;
-  final bool topPadding;
+  final PlaybackMode? mode;
+  /// Lists the tracks again, after a scan started from the empty list.
+  final VoidCallback reloadData;
+
+  /// Drawn as the list's first item, scrolling away with the tracks. A list
+  /// with no tracks then shows only the header.
+  final Widget? header;
 
   const BandScreenTrackList({
     super.key,
@@ -35,7 +40,8 @@ class BandScreenTrackList extends StatelessWidget {
     required this.getItem,
     required this.queries,
     required this.mode,
-    required this.topPadding,
+    required this.reloadData,
+    this.header,
   });
 
   @override
@@ -68,12 +74,12 @@ class BandScreenTrackList extends StatelessWidget {
     bool hasRecommendation,
     ScrollController? scrollController,
   ) {
-    if (totalCount == 0) {
+    if (totalCount == 0 && header == null) {
       return Center(
         child: NoItems(
           title: S.of(context).noTracksFound,
           hasRecommendation: hasRecommendation,
-          reloadData: () {},
+          reloadData: reloadData,
         ),
       );
     }
@@ -83,18 +89,15 @@ class BandScreenTrackList extends StatelessWidget {
           ? Axis.vertical
           : Axis.horizontal,
       controller: scrollController,
-      padding: getScrollContainerPadding(context, top: topPadding),
-      itemCount: totalCount,
-      itemBuilder: (context, index) {
+      padding: getScrollContainerPadding(context),
+      itemCount: totalCount + (header == null ? 0 : 1),
+      itemBuilder: (context, position) {
+        if (header != null && position == 0) return header!;
+        final index = header == null ? position : position - 1;
         final item = getItem(index);
 
-        if (item == null) {
-          return const SizedBox(
-            width: 64,
-            height: 64,
-            child: Center(child: ProgressRing()),
-          );
-        }
+        // A track that has not loaded leaves its place blank.
+        if (item == null) return const SizedBox(width: 64, height: 64);
 
         return BandViewTrackItem(
           index: index,
@@ -127,7 +130,7 @@ class BandViewTrackItem extends StatefulWidget {
   final int index;
   final InternalMediaFile item;
   final QueryList queries;
-  final int mode;
+  final PlaybackMode? mode;
   final int position;
 
   @override
@@ -159,6 +162,7 @@ class _BandViewTrackItemState extends State<BandViewTrackItem> {
               contextAttachKey: _contextAttachKey,
               contextController: _contextController,
               onMiddleClick: (_) {
+                if (!widget.item.canPlay) return;
                 executeMiddleClickAction(
                   context,
                   CollectionType.track,
@@ -166,38 +170,49 @@ class _BandViewTrackItemState extends State<BandViewTrackItem> {
                 );
               },
               onContextMenu: (position) {
+                if (widget.item.audioAvailability ==
+                    AudioAvailability.importPending) {
+                  return;
+                }
                 final playlistId = getPlaylistIdFromQueryList(widget.queries);
                 openTrackItemContextMenu(
                   position,
                   context,
                   _contextAttachKey,
                   _contextController,
-                  widget.position,
+                  widget.item.playlistOccurrenceId,
                   widget.item.id,
                   playlistId,
                   () {},
                 );
               },
               child: Tile(
-                onPressed: () {
-                  safeOperatePlaybackWithMixQuery(
-                    context: context,
-                    queries: widget.queries,
-                    playbackMode: widget.mode,
-                    hintPosition: widget.index,
-                    initialPlaybackId: widget.item.id,
-                    operateMode: PlaylistOperateMode.replace,
-                    instantlyPlay: true,
-                    fallbackPlayingItems: const [],
-                  );
-                },
-                child: CoverArt(
-                  path: widget.item.coverArtPath,
-                  hint: (
-                    widget.item.album,
-                    widget.item.artist,
-                    'Total Time ${formatTime(widget.item.duration)}',
-                  ),
+                onPressed: widget.item.canPlay
+                    ? () {
+                        safeOperatePlaybackWithMixQuery(
+                          context: context,
+                          queries: widget.queries,
+                          playbackMode: widget.mode,
+                          hintPosition: widget.index,
+                          initialPlaybackId: widget.item.id,
+                          operateMode: PlaylistOperateMode.replace,
+                          instantlyPlay: true,
+                          fallbackPlayingItems: const [],
+                        );
+                      }
+                    : null,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    CoverArt(
+                      path: widget.item.coverArtPath,
+                      hint: (
+                        widget.item.album,
+                        widget.item.artist,
+                        'Total Time ${formatTime(widget.item.duration)}',
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

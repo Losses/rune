@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
@@ -7,7 +9,12 @@ import '../utils/router/navigation.dart';
 import '../screens/settings_library/widgets/progress_button.dart';
 import '../bindings/bindings.dart';
 import '../providers/library_manager.dart';
-import '../providers/library_path.dart';
+import '../providers/library_open_state.dart';
+import '../providers/local_folder_picker.dart';
+import '../utils/dialogs/information/confirm.dart';
+import '../utils/dialogs/information/error.dart';
+import '../utils/api/request_failure.dart';
+import '../utils/api/call_id.dart';
 
 Future<bool?> showCancelDialog(BuildContext context) {
   return $showModal<bool>(
@@ -33,11 +40,13 @@ Future<bool?> showCancelDialog(BuildContext context) {
   );
 }
 
-class LibraryTaskButton extends StatelessWidget {
+class LibraryTaskButton extends StatefulWidget {
   final String title;
   final String progressTitle;
-  final Future<void> Function(LibraryManagerProvider, String) onPressedStart;
-  final Future<void> Function(LibraryManagerProvider, String)? onContextMenu;
+  final Future<void> Function(LibraryManagerProvider, String, Uint64 callId)
+  onPressedStart;
+  final Future<void> Function(LibraryManagerProvider, String, Uint64 callId)?
+  onContextMenu;
   final void Function(LibraryManagerProvider, String) onPressedCancel;
   final bool Function(bool, bool, bool) isTaskWorking;
   final double? progress;
@@ -54,21 +63,71 @@ class LibraryTaskButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    final libraryPath = Provider.of<LibraryPathProvider>(context, listen: true);
-    final itemPath = libraryPath.currentPath;
+  State<LibraryTaskButton> createState() => _LibraryTaskButtonState();
+}
 
-    if (itemPath == null) {
+class _LibraryTaskButtonState extends State<LibraryTaskButton> {
+  StreamSubscription<RequestFailure>? _failureSubscription;
+  final Set<int> _pendingCallIds = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _failureSubscription = context
+        .read<LibraryManagerProvider>()
+        .failureFeedback
+        .listen((failure) {
+          if (!mounted ||
+              failure.callId == null ||
+              !_pendingCallIds.remove(failure.callId)) {
+            return;
+          }
+          showErrorDialog(
+            context: context,
+            title: S.of(context).unavailable,
+            errorMessage: requestFailureMessage(S.of(context), failure),
+          );
+        });
+  }
+
+  @override
+  void dispose() {
+    _failureSubscription?.cancel();
+    super.dispose();
+  }
+
+  void _startTask(
+    LibraryManagerProvider libraryManager,
+    String recordId,
+    Future<void> Function(LibraryManagerProvider, String, Uint64 callId) start,
+  ) {
+    final callId = nextCallId();
+    _pendingCallIds.add(callId.toInt());
+    unawaited(start(libraryManager, recordId, callId));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final libraryPath = Provider.of<LibraryOpenStateProvider>(
+      context,
+      listen: true,
+    );
+    final recordId = libraryPath.openRecord?.recordId;
+
+    if (!libraryPath.hasCatalog || recordId == null) {
       return Container();
     }
 
-    final libraryManager =
-        Provider.of<LibraryManagerProvider>(context, listen: true);
+    final libraryManager = Provider.of<LibraryManagerProvider>(
+      context,
+      listen: true,
+    );
 
-    final scanProgress = libraryManager.getScanTaskProgress(itemPath);
-    final analyzeProgress = libraryManager.getAnalyzeTaskProgress(itemPath);
-    final deduplicateProgress =
-        libraryManager.getDeduplicateTaskProgress(itemPath);
+    final scanProgress = libraryManager.getScanTaskProgress(recordId);
+    final analyzeProgress = libraryManager.getAnalyzeTaskProgress(recordId);
+    final deduplicateProgress = libraryManager.getDeduplicateTaskProgress(
+      recordId,
+    );
 
     final scanWorking = scanProgress?.status == TaskStatus.working;
     final analyzeWorking = analyzeProgress?.status == TaskStatus.working;
@@ -78,33 +137,41 @@ class LibraryTaskButton extends StatelessWidget {
     final isWorking = scanWorking || analyzeWorking || deduplicateWorking;
 
     return isWorking &&
-            isTaskWorking(scanWorking, analyzeWorking, deduplicateWorking)
+            widget.isTaskWorking(
+              scanWorking,
+              analyzeWorking,
+              deduplicateWorking,
+            )
         ? ProgressButton(
-            title: progressTitle,
-            onPressed: () => onPressedCancel(libraryManager, itemPath),
-            progress: progress,
+            title: widget.progressTitle,
+            onPressed: () => widget.onPressedCancel(libraryManager, recordId),
+            progress: widget.progress,
             filled: false,
           )
         : GestureDetector(
-            onSecondaryTapUp: isDesktop
-                ? (details) {
-                    if (onContextMenu != null) {
-                      onContextMenu!(libraryManager, itemPath);
-                    }
-                  }
-                : null,
-            onLongPressEnd: isDesktop
+            onSecondaryTapUp: isWorking || widget.onContextMenu == null
                 ? null
                 : (details) {
+                    _startTask(libraryManager, recordId, widget.onContextMenu!);
+                  },
+            onLongPressEnd: isWorking || isDesktop
+                ? null
+                : (_) {
+                    // Consume the hold so it cannot trigger a normal tap.
+                    final onContextMenu = widget.onContextMenu;
                     if (onContextMenu != null) {
-                      onContextMenu!(libraryManager, itemPath);
+                      _startTask(libraryManager, recordId, onContextMenu);
                     }
                   },
             child: Button(
               onPressed: isWorking
                   ? null
-                  : () => onPressedStart(libraryManager, itemPath),
-              child: Text(title),
+                  : () => _startTask(
+                      libraryManager,
+                      recordId,
+                      widget.onPressedStart,
+                    ),
+              child: Text(widget.title),
             ),
           );
   }
@@ -114,96 +181,236 @@ class ScanLibraryButton extends StatelessWidget {
   final String? title;
   final void Function()? onFinished;
 
-  const ScanLibraryButton({
-    super.key,
-    this.title,
-    this.onFinished,
-  });
+  const ScanLibraryButton({super.key, this.title, this.onFinished});
 
   @override
   Widget build(BuildContext context) {
+    Future<void> scan(
+      LibraryManagerProvider libraryManager,
+      String recordId,
+      Uint64 callId, {
+      bool force = false,
+    }) async {
+      libraryManager.scanLibrary(recordId, force: force, callId: callId);
+      final status = await libraryManager.waitForScanToComplete(recordId);
+      if (!context.mounted) return;
+
+      if (status == TaskStatus.finished) {
+        onFinished?.call();
+      } else if (status == TaskStatus.failed) {
+        final labels = S.of(context);
+        final progress = libraryManager.getScanTaskProgress(recordId);
+        final error = progress?.errorMessage(labels) ?? labels.unknownError;
+        final open = context.read<LibraryOpenStateProvider>().openRecord;
+        final kind = open?.kind;
+        if (open?.recordId == recordId &&
+            kind is LibraryRecordKindSummaryLocal) {
+          if (kind.path.startsWith('content://')) {
+            if (progress?.scanFailure ==
+                ScanFailure.documentFolderUnavailable) {
+              if (await _restoreDocumentFolder(context, recordId, kind.path) &&
+                  context.mounted) {
+                await scan(libraryManager, recordId, callId, force: force);
+              }
+              return;
+            }
+          } else if (await _reviewEmptyLibraryCleanup(context, recordId)) {
+            return;
+          }
+        }
+        if (!context.mounted) return;
+        await showErrorDialog(
+          context: context,
+          title: labels.scanLibrary,
+          errorMessage: error,
+        );
+      }
+    }
+
     return LibraryTaskButton(
       title: title ?? S.of(context).scan,
       progressTitle: S.of(context).scanning,
       progress: null,
-      onPressedCancel: (libraryManager, itemPath) async {
+      onPressedCancel: (libraryManager, recordId) async {
         final confirm = await showCancelDialog(context);
 
         if (confirm == true) {
-          libraryManager.cancelTask(itemPath, CancelTaskType.scanAudioLibrary);
+          libraryManager.cancelTask(recordId, CancelTaskType.scanAudioLibrary);
         }
       },
-      onPressedStart: (libraryManager, itemPath) async {
-        libraryManager.scanLibrary(
-          itemPath,
-          isInitializeTask: false,
-        );
-        await libraryManager.waitForScanToComplete(itemPath);
-
-        if (onFinished != null) {
-          onFinished!();
-        }
-      },
-      onContextMenu: (libraryManager, itemPath) async {
-        libraryManager.scanLibrary(
-          itemPath,
-          isInitializeTask: false,
-          force: true,
-        );
-        await libraryManager.waitForScanToComplete(itemPath);
-
-        if (onFinished != null) {
-          onFinished!();
-        }
-      },
+      onPressedStart: scan,
+      onContextMenu: (libraryManager, recordId, callId) =>
+          scan(libraryManager, recordId, callId, force: true),
       isTaskWorking: (scanWorking, analyzeWorking, deduplicateWorking) =>
           scanWorking,
     );
   }
 }
 
+Future<bool> _restoreDocumentFolder(
+  BuildContext context,
+  String recordId,
+  String path,
+) async {
+  final labels = S.of(context);
+  final registry = context.read<LibraryOpenStateProvider>().registry;
+  final generation = registry.openGeneration;
+  bool stillOpen() =>
+      context.mounted &&
+      !registry.isOpening &&
+      registry.openRecordId == recordId &&
+      registry.openGeneration == generation;
+  final pick = await showConfirmDialog(
+    context: context,
+    title: labels.scanLibrary,
+    subtitle: labels.restoreDocumentFolderAccess,
+    yesLabel: labels.pickDirectory,
+    noLabel: labels.close,
+  );
+  if (pick != true || !context.mounted || !stillOpen()) return false;
+  try {
+    final selected = await context
+        .read<LocalFolderPickerProvider>()
+        .pickRecoveryFolder(context, path);
+    if (selected == null || !context.mounted || !stillOpen()) return false;
+    final folder = _documentTreeRoot(path);
+    if (folder != null && folder == _documentTreeRoot(selected.uri)) {
+      await selected.persistAccess?.call();
+      return stillOpen();
+    }
+    await showErrorDialog(
+      context: context,
+      title: labels.pickDirectory,
+      errorMessage: labels.selectOriginalLibraryFolder,
+    );
+  } on Exception {
+    if (!context.mounted || !stillOpen()) return false;
+    await showErrorDialog(
+      context: context,
+      title: labels.pickDirectory,
+      errorMessage: labels.documentFolderUnavailable,
+    );
+  }
+  return false;
+}
+
+// Android grants the tree URI; its picker can return the root document within
+// that tree. A child document and a folder from another provider stay distinct.
+(String, String)? _documentTreeRoot(String path) {
+  final uri = Uri.tryParse(path);
+  if (uri == null || uri.scheme != 'content' || uri.authority.isEmpty) {
+    return null;
+  }
+  return switch (uri.pathSegments) {
+    ['tree', final id] => (uri.authority, id),
+    ['tree', final id, 'document', final document] when document == id => (
+      uri.authority,
+      id,
+    ),
+    _ => null,
+  };
+}
+
+Future<bool> _reviewEmptyLibraryCleanup(
+  BuildContext context,
+  String recordId,
+) async {
+  bool stillOpen() =>
+      context.mounted &&
+      context.read<LibraryOpenStateProvider>().openRecord?.recordId == recordId;
+
+  if (!stillOpen()) return true;
+  final manager = context.read<LibraryManagerProvider>();
+  final EmptyLibraryCleanupProposal? preview;
+  try {
+    preview = (await manager.requestEmptyLibraryCleanup(recordId)).proposal;
+  } on TimeoutException {
+    return false;
+  } on RequestFailure {
+    return false;
+  }
+  if (!context.mounted || !stillOpen()) return true;
+  if (preview == null) return false;
+  final labels = S.of(context);
+  final confirmed = await showConfirmDialog(
+    context: context,
+    title: labels.emptyLibraryCleanupTitle,
+    subtitle: labels.emptyLibraryCleanupExplanation(preview.count),
+    yesLabel: labels.emptyLibraryCleanupRemove,
+    noLabel: labels.emptyLibraryCleanupKeep,
+  );
+  if (confirmed != true || !stillOpen()) return true;
+  try {
+    final result = await manager.requestEmptyLibraryCleanup(
+      recordId,
+      confirmation: preview,
+    );
+    if (!result.removed && context.mounted && stillOpen()) {
+      await showErrorDialog(
+        context: context,
+        title: labels.emptyLibraryCleanupTitle,
+        errorMessage: labels.emptyLibraryCleanupChanged,
+      );
+    }
+  } on TimeoutException {
+    if (!context.mounted || !stillOpen()) return true;
+    await showErrorDialog(
+      context: context,
+      title: labels.emptyLibraryCleanupTitle,
+      errorMessage: labels.emptyLibraryCleanupOutcomeUnknown,
+    );
+  } on RequestFailure catch (failure) {
+    if (!context.mounted || !stillOpen()) return true;
+    await showErrorDialog(
+      context: context,
+      title: labels.emptyLibraryCleanupTitle,
+      errorMessage: requestFailureMessage(labels, failure),
+    );
+  }
+  return true;
+}
+
+/// The share of a library task that is done, for its progress ring. A task reports a total of
+/// zero until it has counted its work, so the ring stays indeterminate until then.
+double? _shareDone(int progress, int total) =>
+    total > 0 ? progress / total : null;
+
 class AnalyzeLibraryButton extends StatelessWidget {
   final String? title;
   final void Function()? onFinished;
 
-  const AnalyzeLibraryButton({
-    super.key,
-    this.title,
-    this.onFinished,
-  });
+  const AnalyzeLibraryButton({super.key, this.title, this.onFinished});
 
   @override
   Widget build(BuildContext context) {
-    final libraryPath = Provider.of<LibraryPathProvider>(context, listen: true);
-    final itemPath = libraryPath.currentPath;
-
-    if (itemPath == null) return Container();
-
-    final libraryManager =
-        Provider.of<LibraryManagerProvider>(context, listen: true);
-
-    final analyzeProgress = libraryManager.getAnalyzeTaskProgress(itemPath);
+    final libraryManager = Provider.of<LibraryManagerProvider>(context);
+    final recordId = Provider.of<LibraryOpenStateProvider>(
+      context,
+    ).openRecord?.recordId;
+    final analyzeProgress = recordId == null
+        ? null
+        : libraryManager.getAnalyzeTaskProgress(recordId);
 
     final progress = analyzeProgress == null
         ? null
-        : analyzeProgress.progress / analyzeProgress.total;
+        : _shareDone(analyzeProgress.progress, analyzeProgress.total);
 
     return LibraryTaskButton(
       title: title ?? S.of(context).analyze,
       progressTitle: S.of(context).analyzing,
-      onPressedCancel: (libraryManager, itemPath) async {
+      onPressedCancel: (libraryManager, recordId) async {
         final confirm = await showCancelDialog(context);
 
         if (confirm == true) {
           libraryManager.cancelTask(
-            itemPath,
+            recordId,
             CancelTaskType.analyzeAudioLibrary,
           );
         }
       },
-      onPressedStart: (libraryManager, itemPath) async {
-        libraryManager.analyzeLibrary(itemPath, false);
-        await libraryManager.waitForAnalyzeToComplete(itemPath);
+      onPressedStart: (libraryManager, recordId, callId) async {
+        libraryManager.analyzeLibrary(recordId, false, callId);
+        await libraryManager.waitForAnalyzeToComplete(recordId);
 
         if (onFinished != null) {
           onFinished!();
@@ -220,45 +427,38 @@ class DeduplicateLibraryButton extends StatelessWidget {
   final String? title;
   final void Function()? onFinished;
 
-  const DeduplicateLibraryButton({
-    super.key,
-    this.title,
-    this.onFinished,
-  });
+  const DeduplicateLibraryButton({super.key, this.title, this.onFinished});
 
   @override
   Widget build(BuildContext context) {
-    final libraryPath = Provider.of<LibraryPathProvider>(context, listen: true);
-    final itemPath = libraryPath.currentPath;
-
-    if (itemPath == null) return Container();
-
-    final libraryManager =
-        Provider.of<LibraryManagerProvider>(context, listen: true);
-
-    final deduplicateProgress =
-        libraryManager.getDeduplicateTaskProgress(itemPath);
+    final libraryManager = Provider.of<LibraryManagerProvider>(context);
+    final recordId = Provider.of<LibraryOpenStateProvider>(
+      context,
+    ).openRecord?.recordId;
+    final deduplicateProgress = recordId == null
+        ? null
+        : libraryManager.getDeduplicateTaskProgress(recordId);
 
     final progress = deduplicateProgress == null
         ? null
-        : deduplicateProgress.progress / deduplicateProgress.total;
+        : _shareDone(deduplicateProgress.progress, deduplicateProgress.total);
 
     return LibraryTaskButton(
       title: title ?? S.of(context).deduplicate,
       progressTitle: S.of(context).deduplicating,
-      onPressedCancel: (libraryManager, itemPath) async {
+      onPressedCancel: (libraryManager, recordId) async {
         final confirm = await showCancelDialog(context);
 
         if (confirm == true) {
           libraryManager.cancelTask(
-            itemPath,
+            recordId,
             CancelTaskType.deduplicateAudioLibrary,
           );
         }
       },
-      onPressedStart: (libraryManager, itemPath) async {
-        libraryManager.deduplicateLibrary(itemPath);
-        await libraryManager.waitForDeduplicateToComplete(itemPath);
+      onPressedStart: (libraryManager, recordId, callId) async {
+        libraryManager.deduplicateLibrary(recordId, callId: callId);
+        await libraryManager.waitForDeduplicateToComplete(recordId);
 
         if (onFinished != null) {
           onFinished!();

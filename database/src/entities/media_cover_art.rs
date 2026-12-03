@@ -3,6 +3,8 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::media_files::Entity as MediaFilesEntity;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "media_cover_art")]
 pub struct Model {
@@ -13,22 +15,15 @@ pub struct Model {
     #[sea_orm(column_type = "Blob")]
     pub binary: Vec<u8>,
     pub primary_color: Option<i32>,
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub content_hash: Option<String>,
+    pub content_size: Option<i64>,
+    pub local_available: bool,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(has_many = "super::media_files::Entity")]
+    #[sea_orm(has_many = "MediaFilesEntity")]
     MediaFiles,
 }
 

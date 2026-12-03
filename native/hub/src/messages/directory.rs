@@ -1,3 +1,4 @@
+use requests::NamedLibraries;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
@@ -8,10 +9,15 @@ pub struct DirectoryTreeResponse {
     pub children: Vec<DirectoryTreeResponse>,
 }
 
-#[derive(Serialize, Deserialize, DartSignal)]
-pub struct FetchDirectoryTreeRequest {}
+#[derive(Serialize, Deserialize, DartSignal, NamedLibraries)]
+pub struct FetchDirectoryTreeRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
 
 #[derive(Deserialize, Serialize, RustSignal)]
 pub struct FetchDirectoryTreeResponse {
     pub root: DirectoryTreeResponse,
+    #[serde(default)]
+    pub call_id: Option<u64>,
 }

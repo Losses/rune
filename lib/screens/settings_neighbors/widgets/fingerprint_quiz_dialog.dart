@@ -1,3 +1,4 @@
+import '../../../utils/api/request_failure.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/l10n.dart';
@@ -5,15 +6,30 @@ import '../../../utils/api/fetch_server_certificate.dart';
 import '../../../widgets/fingerprint/fingerprint_quiz.dart';
 import '../../../widgets/no_shortcuts.dart';
 
+/// Reads the certificate fingerprint a device at [host] presents.
+typedef FingerprintLoader = Future<String> Function(String host);
+
+/// The user's answer and the certificate fingerprint they checked it against.
+class FingerprintAnswer {
+  const FingerprintAnswer({required this.fingerprint, required this.correct});
+
+  final String fingerprint;
+  final bool correct;
+}
+
 class FingerprintQuizDialog extends StatefulWidget {
   const FingerprintQuizDialog({
     super.key,
     required this.$close,
     required this.host,
+    this.loadFingerprint = fetchServerCertificate,
   });
 
   final String host;
-  final void Function(bool?) $close;
+  final void Function(FingerprintAnswer?) $close;
+
+  /// Reads the fingerprint to check against; defaults to the real lookup.
+  final FingerprintLoader loadFingerprint;
 
   @override
   FingerprintQuizDialogState createState() => FingerprintQuizDialogState();
@@ -25,11 +41,13 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
   @override
   void initState() {
     super.initState();
-    _fingerprintFuture = fetchServerCertificate(widget.host);
+    _fingerprintFuture = widget.loadFingerprint(widget.host);
   }
 
-  void _handleAnswer(bool correct) async {
-    widget.$close(correct);
+  void _handleAnswer(String fingerprint, bool correct) {
+    widget.$close(
+      FingerprintAnswer(fingerprint: fingerprint, correct: correct),
+    );
   }
 
   @override
@@ -39,10 +57,7 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
     return NoShortcuts(
       ContentDialog(
         title: Column(
-          children: [
-            SizedBox(height: 8),
-            Text(S.of(context).pairingTitle),
-          ],
+          children: [SizedBox(height: 8), Text(S.of(context).pairingTitle)],
         ),
         content: FutureBuilder<String>(
           future: _fingerprintFuture,
@@ -59,7 +74,7 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
             }
             if (snapshot.hasError) {
               return Text(
-                'Error: ${snapshot.error}',
+                requestErrorText(S.of(context), snapshot.error!),
                 style: TextStyle(height: 1.4),
               );
             }
@@ -67,24 +82,18 @@ class FingerprintQuizDialogState extends State<FingerprintQuizDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  s.pairingInstructions,
-                  style: TextStyle(height: 1.4),
-                ),
+                Text(s.pairingInstructions, style: TextStyle(height: 1.4)),
                 const SizedBox(height: 24),
                 FingerprintQuiz(
                   fingerprint: snapshot.data!,
-                  onAnswer: _handleAnswer,
-                )
+                  onAnswer: (correct) => _handleAnswer(snapshot.data!, correct),
+                ),
               ],
             );
           },
         ),
         actions: [
-          Button(
-            onPressed: () => widget.$close(null),
-            child: Text(s.cancel),
-          ),
+          Button(onPressed: () => widget.$close(null), child: Text(s.cancel)),
         ],
       ),
     );

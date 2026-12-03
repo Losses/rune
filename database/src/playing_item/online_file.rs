@@ -12,7 +12,11 @@ use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use ::discovery::{client::CertValidator, config::get_config_dir};
+use ::discovery::{
+    client::CertValidator,
+    config::get_config_dir,
+    endpoint::{DEFAULT_DEVICE_PORT, DeviceScheme, device_url},
+};
 use ::fsio::FsIo;
 use ::http_request::{
     BodyExt, Empty, Request, StatusCode, Uri, create_https_client, send_http_request,
@@ -21,7 +25,7 @@ use ::http_request::{Bytes, ClientConfig};
 use ::metadata::{
     cover_art::extract_cover_art_from_stream, streaming::get_metadata_and_codec_from_stream,
 };
-use ::playback::{player::PlayingItem, stream_utils::create_stream_media_source_from_url};
+use ::playback::{player::PlayingItem, stream_utils::create_stream_from_url};
 
 use super::{MediaFileHandle, PlayingFileMetadataProvider, PlayingItemMetadataSummary};
 
@@ -74,14 +78,18 @@ pub async fn get_media_metadata(
     config: Arc<ClientConfig>,
     file_id: i64,
 ) -> Result<MediaMetadataResponse> {
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(format!("{host}:7863"))
-        .path_and_query(format!("/media/{file_id}/metadata"))
-        .build()
-        .context("Invalid URL format")?;
+    let uri: Uri = device_url(
+        host,
+        DEFAULT_DEVICE_PORT,
+        DeviceScheme::Https,
+        &format!("/media/{file_id}/metadata"),
+    )
+    .map_err(anyhow::Error::msg)?
+    .as_str()
+    .parse()
+    .context("Invalid URL format")?;
 
-    let mut sender = create_https_client(host.to_owned(), 7863, config)
+    let mut sender = create_https_client(host.to_owned(), DEFAULT_DEVICE_PORT, config)
         .await
         .context("Failed to create HTTPS client")?;
 
@@ -119,14 +127,18 @@ pub async fn get_media_metadata(
 }
 
 pub async fn get_cover_art(host: &str, config: Arc<ClientConfig>, file_id: i64) -> Result<Bytes> {
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(format!("{host}:7863"))
-        .path_and_query(format!("/media/{file_id}/cover"))
-        .build()
-        .context("Invalid URL format")?;
+    let uri: Uri = device_url(
+        host,
+        DEFAULT_DEVICE_PORT,
+        DeviceScheme::Https,
+        &format!("/media/{file_id}/cover"),
+    )
+    .map_err(anyhow::Error::msg)?
+    .as_str()
+    .parse()
+    .context("Invalid URL format")?;
 
-    let mut sender = create_https_client(host.to_owned(), 7863, config)
+    let mut sender = create_https_client(host.to_owned(), DEFAULT_DEVICE_PORT, config)
         .await
         .context("Failed to create HTTPS client")?;
 
@@ -189,8 +201,8 @@ async fn get_summary_for_online_file(
     item: &PlayingItem,
     url: &str,
 ) -> Result<PlayingItemMetadataSummary> {
-    let source = create_stream_media_source_from_url(url).await?;
-    let mime_type = ""; // Let symphonia detect
+    let source = create_stream_from_url(url).await?;
+    let mime_type = ""; // Let TagLib detect the format.
     let (metadata, duration) = get_metadata_and_codec_from_stream(source, mime_type).await?;
 
     let mut summary = PlayingItemMetadataSummary {
@@ -204,10 +216,16 @@ async fn get_summary_for_online_file(
 
     for (key, value) in metadata {
         match key.to_lowercase().as_str() {
-            "title" => summary.title = value,
+            "track_title" => summary.title = value,
             "artist" => summary.artist = value,
             "album" => summary.album = value,
-            "track" => summary.track_number = value.parse().unwrap_or(0),
+            "track_number" => {
+                summary.track_number = value
+                    .split('/')
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
+            }
             _ => {}
         }
     }
@@ -283,6 +301,14 @@ impl PlayingFileMetadataProvider for OnlineFileProcessor {
         _main_db: &DatabaseConnection,
         items: &[PlayingItem],
     ) -> Result<HashMap<PlayingItem, String>> {
+        // Looking up a library track must not fail because online covers need a config directory.
+        if !items
+            .iter()
+            .any(|item| matches!(item, PlayingItem::Online(..)))
+        {
+            return Ok(HashMap::new());
+        }
+
         let config_path = get_config_dir()?;
         let cert_validator = Arc::new(
             CertValidator::new(config_path)
@@ -305,7 +331,7 @@ impl PlayingFileMetadataProvider for OnlineFileProcessor {
                             .await
                             .map(|bytes| bytes.to_vec())
                     } else {
-                        let source = create_stream_media_source_from_url(&url_clone).await?;
+                        let source = create_stream_from_url(&url_clone).await?;
                         extract_cover_art_from_stream(source, "")
                             .await
                             .map(|cover_art| cover_art.data)

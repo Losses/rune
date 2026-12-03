@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import '../../api/request_failure.dart';
+import '../../../bindings/bindings.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/router/navigation.dart';
@@ -9,14 +13,14 @@ import '../../api/remove_playlist.dart';
 import '../remove_dialog_on_band.dart';
 
 Future<bool?> showRemovePlaylistDialog(
-    BuildContext context, int playlistId) async {
+  BuildContext context,
+  int playlistId,
+) async {
   final result = await $showModal<bool>(
+    staysUsableWhenShrunk: false,
     context,
-    (context, $close) => RemovePlaylistDialog(
-      playlistId: playlistId,
-      $close: $close,
-    ),
-    dismissWithEsc: true,
+    (context, $close) =>
+        RemovePlaylistDialog(playlistId: playlistId, $close: $close),
     barrierDismissible: true,
   );
 
@@ -39,12 +43,38 @@ class RemovePlaylistDialog extends StatefulWidget {
 
 class _RemovePlaylistDialogState extends State<RemovePlaylistDialog> {
   bool isLoading = false;
+  RequestFailure? failure;
+
+  void _showFailure(RequestFailure error) {
+    if (!mounted) return;
+    setState(() {
+      isLoading = false;
+      failure = error;
+    });
+  }
 
   void _onConfirm() async {
+    if (isLoading) return;
     setState(() {
       isLoading = true;
     });
-    await removePlaylist(widget.playlistId);
+    try {
+      await removePlaylist(widget.playlistId);
+    } on RequestFailure catch (error) {
+      if (error.kind != RequestErrorKind.notFound) {
+        _showFailure(error);
+        return;
+      }
+    } on TimeoutException catch (error) {
+      _showFailure(
+        RequestFailure(
+          'RemovePlaylistRequest',
+          RequestErrorKind.unavailable,
+          error.toString(),
+        ),
+      );
+      return;
+    }
 
     if (!mounted) return;
 
@@ -53,9 +83,14 @@ class _RemovePlaylistDialogState extends State<RemovePlaylistDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final error = failure == null
+        ? null
+        : requestFailureMessage(S.of(context), failure!);
     return RemoveDialogOnBand(
       $close: widget.$close,
       onConfirm: _onConfirm,
+      isLoading: isLoading,
+      error: error,
       child: ContentDialog(
         title: Column(
           children: [
@@ -63,7 +98,7 @@ class _RemovePlaylistDialogState extends State<RemovePlaylistDialog> {
             Text(S.of(context).removePlaylistTitle),
           ],
         ),
-        content: Text(S.of(context).removePlaylistSubtitle),
+        content: Text(error ?? S.of(context).removePlaylistSubtitle),
         actions: [
           ResponsiveDialogActions(
             Button(

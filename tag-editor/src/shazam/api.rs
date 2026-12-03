@@ -4,13 +4,14 @@ use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose};
 use chrono::Utc;
 use once_cell::sync::Lazy;
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::rate_limiter::RateLimiter;
 use super::spectrogram::Signature;
+use tokio::time as tokio_time;
 
 #[derive(Serialize, Debug)]
 struct IdentifyRequest<'a> {
@@ -123,7 +124,7 @@ pub async fn identify(signature: Signature) -> Result<(Vec<Match>, Option<Track>
                 header::USER_AGENT,
                 header::HeaderValue::from_static(
                     USER_AGENTS
-                        .choose(&mut rand::thread_rng())
+                        .choose(&mut rand::rng())
                         .ok_or_else(|| anyhow::anyhow!("Failed to choose a user agent"))?,
                 ),
             )
@@ -146,7 +147,7 @@ pub async fn identify(signature: Signature) -> Result<(Vec<Match>, Option<Track>
             }
             StatusCode::TOO_MANY_REQUESTS if attempts < 3 => {
                 attempts += 1;
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio_time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
             _ => {

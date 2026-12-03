@@ -1,10 +1,11 @@
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:desktop_drop/desktop_drop.dart';
+import 'app_drop_target.dart';
 import 'package:fast_file_picker/fast_file_picker.dart';
 
 import '../../main.dart';
 
+import '../../utils/kept_clear.dart';
 import '../../utils/query_list.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/filter_audio_files.dart';
@@ -17,16 +18,21 @@ import '../../widgets/navigation_bar/navigation_back_button.dart';
 import '../../widgets/banding_animation/branding_animation.dart';
 import '../../widgets/playback_controller/cover_art_disk.dart';
 import '../../widgets/playback_controller/playback_controller.dart';
+import '../../widgets/status_bar_style.dart';
 
 import '../../providers/crash.dart';
 import '../../providers/router_path.dart';
-import '../../providers/library_path.dart';
+import '../../providers/library_open_state.dart';
 import '../../providers/responsive_providers.dart';
+import '../visualizer/visualizer_dark_theme.dart';
+import '../visualizer/lab/lab_mode_builder.dart';
+import '../../providers/visualizer_lab.dart';
 
 import '../../bindings/bindings.dart';
 
 import 'rune_stack.dart';
 import 'scale_fade_container.dart';
+import 'startup_open_ring.dart';
 
 class RuneRouterFrameImplementation extends StatefulWidget {
   const RuneRouterFrameImplementation({super.key, required this.child});
@@ -42,9 +48,27 @@ class _RuneRouterFrameImplementationState
     extends State<RuneRouterFrameImplementation> {
   final _playbackControllerKey = GlobalKey();
 
+  /// Whether the one-shot startup branding animation is still shown.
+  ///
+  /// The branding animation only plays once per app launch. Keeping it mounted
+  /// after it finished would leave an invisible layer in the tree that keeps
+  /// scheduling frames (its lens flare used to tick every 16ms), so it is
+  /// removed as soon as it completes.
+  late bool _showBrandingAnimation;
+
   @override
   void initState() {
     super.initState();
+    _showBrandingAnimation = !disableBrandingAnimation;
+  }
+
+  void _handleBrandingAnimationCompleted() {
+    if (!mounted || !_showBrandingAnimation) {
+      return;
+    }
+    setState(() {
+      _showBrandingAnimation = false;
+    });
   }
 
   @override
@@ -53,7 +77,7 @@ class _RuneRouterFrameImplementationState
       return widget.child;
     }
 
-    final library = Provider.of<LibraryPathProvider>(context);
+    final library = Provider.of<LibraryOpenStateProvider>(context);
     final r = Provider.of<ResponsiveProvider>(context);
     final crash = Provider.of<CrashProvider>(context);
 
@@ -64,11 +88,17 @@ class _RuneRouterFrameImplementationState
     final showDisk = isZune || isCar;
 
     if (crash.report != null) {
-      return Bsod(report: crash.report!);
+      // The report is on a dark background in both themes.
+      return StatusBarStyle(
+        brightness: Brightness.dark,
+        child: Bsod(report: crash.report!),
+      );
     }
 
-    if (library.currentPath == null) {
-      return Container();
+    if (!library.hasOpenLibrary) {
+      return library.isOpeningAtStartup
+          ? const StartupOpenRing()
+          : Container();
     }
 
     final mainContent = FocusTraversalOrder(
@@ -78,28 +108,35 @@ class _RuneRouterFrameImplementationState
 
     final path = Provider.of<RouterPathProvider>(context).path;
     final isSpecialLayout = isCoverArtWallLayout(path);
+    final labMode = watchVisualizerLabMode(context);
+    final keptClear = context.keptClear;
 
     // Create the PlaybackController with a key once
     final playbackController = KeyedSubtree(
       key: _playbackControllerKey,
-      child: const FocusTraversalOrder(
-        order: NumericFocusOrder(3),
-        child: PlaybackController(),
+      // Over the visualizer the cover wall is dark, so is the controller.
+      child: VisualizerDarkTheme(
+        enabled: path == '/cover_wall',
+        child: const FocusTraversalOrder(
+          order: NumericFocusOrder(3),
+          child: PlaybackController(),
+        ),
       ),
     );
 
-    return DropTarget(
+    return AppDropTarget(
       onDragDone: (detail) {
         final files = detail.files
             .map((xfile) => FastFilePickerPath.fromPath(xfile.name, xfile.path))
             .toList();
+        if (files.isEmpty) return;
 
         safeOperatePlaybackWithMixQuery(
           context: context,
           queries: QueryList(),
-          playbackMode: 99,
+          playbackMode: null,
           hintPosition: -1,
-          initialPlaybackId: -1,
+          initialPlaybackId: null,
           instantlyPlay: true,
           operateMode: PlaylistOperateMode.replace,
           fallbackPlayingItems: filterAudioFiles(
@@ -109,7 +146,8 @@ class _RuneRouterFrameImplementationState
       },
       child: Stack(
         children: [
-          if (!disableBrandingAnimation) const BrandingAnimation(),
+          if (_showBrandingAnimation)
+            BrandingAnimation(onCompleted: _handleBrandingAnimationCompleted),
           ScaleFadeContainer(
             delay: disableBrandingAnimation
                 ? const Duration(milliseconds: 0)
@@ -132,7 +170,26 @@ class _RuneRouterFrameImplementationState
                       Visibility(
                         visible: true, // Always in the tree
                         maintainState: true, // Keep the state
-                        child: playbackController,
+                        // In the lab mode the controller moves to the top of
+                        // the window. It is the same widget, so it plays on.
+                        // At the bottom it stays above Android's navigation
+                        // bar, and runs under the home indicator on iOS.
+                        child: AnimatedAlign(
+                          alignment: labMode
+                              ? Alignment.topCenter
+                              : Alignment.bottomCenter,
+                          duration: labModeDuration,
+                          curve: labModeCurve,
+                          child: AnimatedPadding(
+                            padding: EdgeInsets.only(
+                              top: labMode ? keptClear.top : 0,
+                              bottom: labMode ? 0 : keptClear.bottom,
+                            ),
+                            duration: labModeDuration,
+                            curve: labModeCurve,
+                            child: playbackController,
+                          ),
+                        ),
                       ),
                     FocusTraversalOrder(
                       order: const NumericFocusOrder(1),
@@ -148,13 +205,28 @@ class _RuneRouterFrameImplementationState
                               activeBreakpoint == DeviceType.dock;
 
                           if (!isSmallView) {
-                            return NavigationBar(path: path);
+                            // The bar slides out through the top of the
+                            // window in the lab mode.
+                            return LabModeBuilder(
+                              builder: (context, value, on, child) =>
+                                  IgnorePointer(
+                                    ignoring: on,
+                                    child: Transform.translate(
+                                      offset: Offset(
+                                        0,
+                                        -value * (240 + keptClear.top),
+                                      ),
+                                      child: child,
+                                    ),
+                                  ),
+                              child: NavigationBar(path: path),
+                            );
                           }
 
-                          return const Positioned(
-                            top: -12,
-                            left: -12,
-                            child: NavigationBackButton(),
+                          return Positioned(
+                            top: -12 + keptClear.top,
+                            left: -12 + keptClear.left,
+                            child: const NavigationBackButton(),
                           );
                         },
                       ),

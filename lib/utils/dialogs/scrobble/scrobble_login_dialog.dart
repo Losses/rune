@@ -62,7 +62,7 @@ class ScrobbleLoginDialogState extends State<ScrobbleLoginDialog> {
         context: context,
         title: s.loginFailed,
         subtitle: s.loginFailedSubtitle,
-        errorMessage: e.toString(),
+        errorMessage: scrobbleLoginFailureMessage(e, s),
       );
     }
 

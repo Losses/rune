@@ -1,8 +1,8 @@
 import 'dart:io';
 
-import 'package:get_storage/get_storage.dart';
 import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
 
+import '../atomic_json_storage.dart';
 import '../settings_manager.dart';
 
 import '../../utils/rune_log.dart';
@@ -13,7 +13,7 @@ class MacSecureManager {
   static final MacSecureManager _instance = MacSecureManager._internal();
   factory MacSecureManager() => _instance;
 
-  late GetStorage _storage;
+  late AtomicJsonStorage _storage;
   bool _initialized = false;
   Future<void>? completed;
 
@@ -28,9 +28,9 @@ class MacSecureManager {
     final path = await getSettingsPath();
     info$("Initializing secure bookmarks at: $path");
 
-    _storage = GetStorage(storageKey, path);
+    _storage = AtomicJsonStorage(storageKey, path);
 
-    await _storage.initStorage;
+    await _storage.init();
 
     await loadBookmark();
 
@@ -43,7 +43,6 @@ class MacSecureManager {
 
   Future<void> saveBookmark(String dir) async {
     if (!isApplePlatform()) return;
-
     await completed;
     final secureBookmarks = SecureBookmarks();
 
@@ -56,12 +55,23 @@ class MacSecureManager {
 
     final secureBookmarks = SecureBookmarks();
 
-    final bookmarks = _storage.getValues<Iterable<dynamic>>().toList();
+    final dirs = _storage.getKeys().toList();
 
-    for (final bookmark in bookmarks) {
-      final resolvedFile =
-          await secureBookmarks.resolveBookmark(bookmark, isDirectory: true);
-      await secureBookmarks.startAccessingSecurityScopedResource(resolvedFile);
+    for (final dir in dirs) {
+      // A folder that was deleted, or sits on a drive that is not plugged in,
+      // cannot be resolved. Skip it so that it does not stop Rune from
+      // starting, and keep the bookmark in case the folder comes back.
+      try {
+        final resolvedFile = await secureBookmarks.resolveBookmark(
+          _storage.read(dir),
+          isDirectory: true,
+        );
+        await secureBookmarks.startAccessingSecurityScopedResource(
+          resolvedFile,
+        );
+      } catch (e) {
+        warn$("Skipping secure bookmark for $dir: $e");
+      }
     }
   }
 }

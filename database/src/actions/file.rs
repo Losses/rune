@@ -1,23 +1,113 @@
+use crate::error::ExpectedError;
+use sea_orm::Condition;
+use sea_orm::sea_query;
+use std::ffi::OsStr;
+mod access;
+mod content;
+mod integrity;
+
+pub use access::{
+    AudioAvailability, AudioOrigin, audio_availability, audio_origin, is_materialized,
+    materialized_path, remote_required_ids, resolve_local_id,
+};
+pub(crate) use content::canonical_download_path;
+pub(super) use content::index_cached_download;
+pub use content::{
+    MANAGED_AUDIO_DIRECTORY, MAX_BLOB_BYTES, attach_download, blob_path, blob_path_for_track,
+    cached_blob_path, catalog_track, hash_file, is_managed_directory, local_audio_path,
+    remote_content_ids, validate_digest, validate_extension,
+};
+pub use integrity::{ManagedAudioVerifier, VerificationStep};
+
+use sea_orm::ExprTrait;
 use std::collections::HashMap;
 use std::path::Path;
+use uuid::Uuid;
 
+use crate::actions::{collection::CollectionQueryType, search::remove_term};
+use crate::entities::{
+    audio_artists, media_file_fingerprint, media_file_genres, source_tags, track_album_sources,
+};
+use crate::sync::SeaOrmSyncStore;
+use crate::sync::model::{Collection, ObjectKey};
 use anyhow::Result;
 use metadata::describe::FileDescription;
 use rust_decimal::prelude::ToPrimitive;
 use sea_orm::entity::prelude::*;
 use sea_orm::{
-    ColumnTrait, EntityTrait, FromQueryResult, Order, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait,
+    ColumnTrait, DatabaseTransaction, EntityTrait, FromQueryResult, Order, QueryFilter, QueryOrder,
+    QuerySelect, QueryTrait,
 };
 
 use migration::{Func, SimpleExpr};
 
 use crate::entities::media_files;
-use crate::{get_by_id, get_by_ids, get_first_n};
 
-get_by_ids!(get_files_by_ids, media_files);
-get_by_id!(get_file_by_id, media_files);
-get_first_n!(list_files, media_files);
+pub async fn get_files_by_ids(
+    db: &DatabaseConnection,
+    ids: &[i32],
+) -> Result<Vec<media_files::Model>, DbErr> {
+    media_files::Entity::find()
+        .filter(media_files::Column::Id.is_in(ids.to_vec()))
+        .all(db)
+        .await
+}
+
+/// Load the rows for stable file identities, keyed by identity.
+pub async fn files_by_uuid(
+    db: &DatabaseConnection,
+    file_uuids: &[Uuid],
+) -> Result<HashMap<Uuid, media_files::Model>> {
+    let identities = file_uuids.iter().map(Uuid::to_string).collect::<Vec<_>>();
+    Ok(media_files::Entity::find()
+        .filter(media_files::Column::SourceUuid.is_in(identities))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|file| {
+            Uuid::parse_str(&file.source_uuid)
+                .ok()
+                .map(|uuid| (uuid, file))
+        })
+        .collect())
+}
+
+/// Resolve stable file identities to the row ids local to this database.
+pub async fn file_ids_by_uuid(
+    db: &DatabaseConnection,
+    file_uuids: &[Uuid],
+) -> Result<HashMap<Uuid, i32>> {
+    Ok(files_by_uuid(db, file_uuids)
+        .await?
+        .into_iter()
+        .map(|(uuid, file)| (uuid, file.id))
+        .collect())
+}
+
+/// Resolve replica-local row ids to stable file identities.
+pub async fn file_uuids_by_id(
+    db: &DatabaseConnection,
+    file_ids: &[i32],
+) -> Result<HashMap<i32, Uuid>> {
+    Ok(get_files_by_ids(db, file_ids)
+        .await?
+        .into_iter()
+        .filter_map(|file| {
+            Uuid::parse_str(&file.source_uuid)
+                .ok()
+                .map(|uuid| (file.id, uuid))
+        })
+        .collect())
+}
+pub async fn get_file_by_id(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<media_files::Model>, DbErr> {
+    media_files::Entity::find_by_id(id).one(db).await
+}
+pub async fn list_files(db: &DatabaseConnection, n: u64) -> Result<Vec<media_files::Model>, DbErr> {
+    media_files::Entity::find().limit(n).all(db).await
+}
 
 pub async fn get_ordered_files_by_ids(
     main_db: &DatabaseConnection,
@@ -42,8 +132,7 @@ pub async fn get_random_files(
     db: &DatabaseConnection,
     n: usize,
 ) -> Result<Vec<media_files::Model>, sea_orm::DbErr> {
-    let mut query: sea_orm::sea_query::SelectStatement =
-        media_files::Entity::find().as_query().to_owned();
+    let mut query: sea_query::SelectStatement = media_files::Entity::find().as_query().to_owned();
     let select = query
         .order_by_expr(SimpleExpr::FunctionCall(Func::random()), Order::Asc)
         .limit(n as u64);
@@ -68,7 +157,7 @@ pub async fn get_file_by_path(
         .to_string();
     let file_name = relative_path
         .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new(""))
+        .unwrap_or_else(|| OsStr::new(""))
         .to_str()
         .unwrap_or("")
         .to_string();
@@ -154,7 +243,7 @@ pub async fn get_file_ids_by_descriptions(
         return Ok(vec![]);
     }
 
-    let mut conditions = sea_orm::Condition::any();
+    let mut conditions = Condition::any();
 
     for description in descriptions {
         match description {
@@ -179,10 +268,7 @@ pub async fn get_file_ids_by_descriptions(
     Ok(file_ids)
 }
 
-pub async fn get_duration_by_file_id(
-    db: &DatabaseConnection,
-    file_id: i32,
-) -> Result<f64, sea_orm::DbErr> {
+pub async fn get_duration_by_file_id(db: &DatabaseConnection, file_id: i32) -> Result<f64> {
     let analysis_entry: Option<media_files::Model> = media_files::Entity::find()
         .filter(media_files::Column::Id.eq(file_id))
         .one(db)
@@ -191,12 +277,110 @@ pub async fn get_duration_by_file_id(
     if let Some(entry) = analysis_entry {
         Ok(entry.duration.to_f64().unwrap())
     } else {
-        Err(sea_orm::DbErr::RecordNotFound(
-            "Analysis record not found".to_string(),
-        ))
+        Err(ExpectedError::NotFound {
+            what: "analysis record",
+        }
+        .into())
     }
 }
 
 pub async fn get_media_files_count(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {
     media_files::Entity::find().count(db).await
+}
+
+/// Remove a locally hosted track and its scanner-owned catalog records.
+pub async fn remove_track(
+    tx: &DatabaseTransaction,
+    store: &SeaOrmSyncStore,
+    file_id: i32,
+) -> Result<()> {
+    let file = media_files::Entity::find_by_id(file_id)
+        .one(tx)
+        .await?
+        .ok_or(ExpectedError::NotFound { what: "track" })?;
+    let track = file.source_uuid.as_str();
+    remove_track_links::<track_album_sources::Entity>(
+        tx,
+        store,
+        Collection::TrackAlbums,
+        track_album_sources::Column::TrackUuid,
+        track_album_sources::Column::SourceUuid,
+        track,
+    )
+    .await?;
+    remove_track_links::<audio_artists::Entity>(
+        tx,
+        store,
+        Collection::FileArtists,
+        audio_artists::Column::TrackUuid,
+        audio_artists::Column::SourceUuid,
+        track,
+    )
+    .await?;
+    remove_track_links::<media_file_genres::Entity>(
+        tx,
+        store,
+        Collection::FileGenres,
+        media_file_genres::Column::TrackUuid,
+        media_file_genres::Column::SourceUuid,
+        track,
+    )
+    .await?;
+    remove_track_links::<media_file_fingerprint::Entity>(
+        tx,
+        store,
+        Collection::Fingerprints,
+        media_file_fingerprint::Column::TrackUuid,
+        media_file_fingerprint::Column::SourceUuid,
+        track,
+    )
+    .await?;
+    source_tags::Entity::delete_many()
+        .filter(source_tags::Column::FileId.eq(file_id))
+        .exec(tx)
+        .await?;
+    media_files::Entity::delete_by_id(file_id).exec(tx).await?;
+    super::resolved_metadata::reconcile_recordings(tx).await?;
+    remove_term(tx, CollectionQueryType::Track, file_id).await?;
+    author_removal(tx, store, Collection::Tracks, track).await
+}
+
+/// Delete the rows of `E` that belong to `track` and author their removal.
+async fn remove_track_links<E: EntityTrait>(
+    tx: &DatabaseTransaction,
+    store: &SeaOrmSyncStore,
+    collection: Collection,
+    track_column: E::Column,
+    uuid_column: E::Column,
+    track: &str,
+) -> Result<()> {
+    let ids: Vec<String> = E::find()
+        .select_only()
+        .column(uuid_column)
+        .filter(track_column.eq(track))
+        .into_tuple()
+        .all(tx)
+        .await?;
+    E::delete_many()
+        .filter(track_column.eq(track))
+        .exec(tx)
+        .await?;
+    for id in ids {
+        author_removal(tx, store, collection, &id).await?;
+    }
+    Ok(())
+}
+
+async fn author_removal(
+    tx: &DatabaseTransaction,
+    store: &SeaOrmSyncStore,
+    collection: Collection,
+    id: &str,
+) -> Result<()> {
+    let key = ObjectKey {
+        collection,
+        id: id.parse()?,
+    };
+    store.author_on(tx, key, None).await?;
+    Ok(())
 }

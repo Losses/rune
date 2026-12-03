@@ -1,0 +1,171 @@
+import 'dart:async';
+
+import 'package:fake_async/fake_async.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../constants/configurations.dart';
+import '../../providers/visualizer_tier.dart';
+import '../../utils/settings_manager.dart';
+import '../../utils/warmup_shaders_mode.dart';
+
+class _FakeSettings implements SettingsManager {
+  _FakeSettings(this.tierOverride);
+
+  final String? tierOverride;
+
+  @override
+  Future<T?> getValue<T>(String key) async =>
+      key == kVisualizerTierOverrideKey ? tierOverride as T? : null;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  group('executableBuildSignature', () {
+    test('identifies the running executable by mtime and size', () {
+      final signature = executableBuildSignature();
+      expect(signature, matches(RegExp(r'^\d+:\d+$')));
+      expect(executableBuildSignature(), signature);
+    });
+  });
+
+  group('resolveWarmupTier', () {
+    test('the persisted override wins', () async {
+      for (final tier in VisualizerTier.values) {
+        expect(await resolveWarmupTier(_FakeSettings(tier.storageValue)), tier);
+      }
+    });
+
+    test('without a usable override the platform default applies', () async {
+      final fallback = VisualizerTierProvider.defaultPlatformTier();
+      expect(await resolveWarmupTier(_FakeSettings(null)), fallback);
+      expect(await resolveWarmupTier(_FakeSettings('not-a-tier')), fallback);
+    });
+  });
+
+  group('runShaderWarmupMode', () {
+    test('a stuck warmup is abandoned after 15 minutes by default', () {
+      fakeAsync((async) {
+        final exits = <int>[];
+        final stuck = Completer<void>();
+        runShaderWarmupMode(
+          start:
+              ({
+                required tier,
+                required disabledScenePaths,
+                required buildSignature,
+              }) => stuck.future,
+          resolveTier: () async => VisualizerTier.t2,
+          buildSignature: 'build-a',
+          exitProcess: exits.add,
+        );
+        async.elapse(const Duration(minutes: 15));
+        // The timeout fired; the settle delay is still pending.
+        expect(exits, isEmpty);
+        async.elapse(const Duration(seconds: 1));
+        expect(exits, [0]);
+      });
+    });
+
+    test('a custom timeout is honored and still exits 0', () {
+      fakeAsync((async) {
+        final exits = <int>[];
+        final stuck = Completer<void>();
+        runShaderWarmupMode(
+          start:
+              ({
+                required tier,
+                required disabledScenePaths,
+                required buildSignature,
+              }) => stuck.future,
+          resolveTier: () async => VisualizerTier.t2,
+          buildSignature: 'build-a',
+          exitProcess: exits.add,
+          timeout: const Duration(seconds: 2),
+        );
+        async.elapse(const Duration(seconds: 2));
+        expect(exits, isEmpty);
+        async.elapse(const Duration(seconds: 1));
+        expect(exits, [0]);
+      });
+    });
+
+    test('a finished warmup settles before exiting 0', () {
+      fakeAsync((async) {
+        final exits = <int>[];
+        VisualizerTier? startedTier;
+        Set<String>? startedDisabled;
+        String? startedSignature;
+        runShaderWarmupMode(
+          start:
+              ({
+                required tier,
+                required disabledScenePaths,
+                required buildSignature,
+              }) async {
+                startedTier = tier;
+                startedDisabled = disabledScenePaths;
+                startedSignature = buildSignature;
+              },
+          resolveTier: () async => VisualizerTier.t1,
+          buildSignature: 'build-a',
+          exitProcess: exits.add,
+          settleDelay: const Duration(seconds: 3),
+        );
+        // The warmup body is scheduled with Timer.run, so let the zero-length
+        // timer fire before checking what start received.
+        async.elapse(Duration.zero);
+        expect(startedTier, VisualizerTier.t1);
+        expect(startedDisabled, isEmpty);
+        expect(startedSignature, 'build-a');
+        // The GPU cache writes get their settle delay before the exit.
+        expect(exits, isEmpty);
+        async.elapse(const Duration(seconds: 3));
+        expect(exits, [0]);
+      });
+    });
+
+    test('a failing warmup still exits 0', () {
+      fakeAsync((async) {
+        final exits = <int>[];
+        runShaderWarmupMode(
+          start:
+              ({
+                required tier,
+                required disabledScenePaths,
+                required buildSignature,
+              }) async => throw StateError('warmup failed'),
+          resolveTier: () async => VisualizerTier.t2,
+          buildSignature: 'build-a',
+          exitProcess: exits.add,
+        );
+        async.elapse(const Duration(seconds: 1));
+        expect(exits, [0]);
+      });
+    });
+
+    test('a failing tier resolution still exits 0', () {
+      fakeAsync((async) {
+        final exits = <int>[];
+        var started = false;
+        runShaderWarmupMode(
+          start:
+              ({
+                required tier,
+                required disabledScenePaths,
+                required buildSignature,
+              }) async {
+                started = true;
+              },
+          resolveTier: () async => throw StateError('no tier'),
+          buildSignature: 'build-a',
+          exitProcess: exits.add,
+        );
+        async.elapse(const Duration(seconds: 1));
+        expect(started, isFalse);
+        expect(exits, [0]);
+      });
+    });
+  });
+}

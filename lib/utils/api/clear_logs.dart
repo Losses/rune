@@ -1,12 +1,15 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
-Future<bool> clearLogs() async {
+Future<void> clearLogs() async {
   final clearRequest = ClearLogRequest();
-  clearRequest.sendSignalToRust();
 
   // Listen for the response from Rust
-  final rustSignal = await ClearLogResponse.rustSignalStream.first;
-  final response = rustSignal.message;
-
-  return response.success;
+  await awaitResponse(
+    'ClearLogRequest',
+    ClearLogResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        clearRequest.copyWith(callId: () => callId).sendSignalToRust(),
+  );
 }

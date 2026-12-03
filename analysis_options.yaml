@@ -7,7 +7,25 @@
 
 # The following line activates a set of recommended lints for Flutter apps,
 # packages, and plugins designed to encourage good coding practices.
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
+    - scripts/**
+    - lib/l10n/**
+    - lib/bindings/**
 include: package:flutter_lints/flutter.yaml
+
+# Rune's own rules. `no_toast` reports every use of a toast (InfoBar,
+# displayInfoBar, SnackBar): Rune tells the user things in a dialog.
+plugins:
+  rune_lints:
+    path: scripts/rune_lints
 
 linter:
   # The lint rules applied to this project can be customized in the

@@ -2,38 +2,31 @@
 
 use sea_orm::entity::prelude::*;
 
+use super::mixes::{Column as MixesColumn, Entity as MixesEntity};
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "mix_queries")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
-    pub mix_id: i32,
+    pub mix_uuid: String,
+    pub position: i32,
+    pub target_uuid: Option<String>,
+    pub local_directory: Option<String>,
     #[sea_orm(column_type = "Text")]
     pub operator: String,
     #[sea_orm(column_type = "Text")]
     pub parameter: String,
     pub group: i32,
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::mixes::Entity",
-        from = "Column::MixId",
-        to = "super::mixes::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "MixesEntity",
+        from = "Column::MixUuid",
+        to = "MixesColumn::SourceUuid"
     )]
     Mixes,
 }

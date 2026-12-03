@@ -2,43 +2,32 @@
 
 use sea_orm::entity::prelude::*;
 
+use super::media_files::{Column as MediaFilesColumn, Entity as MediaFilesEntity};
+use super::playlists::{Column as PlaylistsColumn, Entity as PlaylistsEntity};
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "media_file_playlists")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
-    pub playlist_id: i32,
-    pub media_file_id: i32,
+    pub playlist_uuid: String,
+    pub track_uuid: String,
     pub position: i32,
-    pub hlc_uuid: String,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_ts: String,
-    pub created_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub created_at_hlc_nid: String,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_ts: String,
-    pub updated_at_hlc_ver: i32,
-    #[sea_orm(column_type = "Text")]
-    pub updated_at_hlc_nid: String,
+    pub source_uuid: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(
-        belongs_to = "super::media_files::Entity",
-        from = "Column::MediaFileId",
-        to = "super::media_files::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "MediaFilesEntity",
+        from = "Column::TrackUuid",
+        to = "MediaFilesColumn::SourceUuid"
     )]
     MediaFiles,
     #[sea_orm(
-        belongs_to = "super::playlists::Entity",
-        from = "Column::PlaylistId",
-        to = "super::playlists::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
+        belongs_to = "PlaylistsEntity",
+        from = "Column::PlaylistUuid",
+        to = "PlaylistsColumn::SourceUuid"
     )]
     Playlists,
 }

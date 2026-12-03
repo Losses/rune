@@ -1,11 +1,17 @@
+import 'request_failure.dart';
 import '../../bindings/bindings.dart';
 
 Future<List<Playlist>> getAllPlaylists() async {
   final fetchRequest = FetchAllPlaylistsRequest();
-  fetchRequest.sendSignalToRust(); // GENERATED
 
   // Listen for the response from Rust
-  final rustSignal = await FetchAllPlaylistsResponse.rustSignalStream.first;
+  final rustSignal = await awaitResponse(
+    'FetchAllPlaylistsRequest',
+    FetchAllPlaylistsResponse.rustSignalStream,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) =>
+        fetchRequest.copyWith(callId: () => callId).sendSignalToRust(),
+  );
   final response = rustSignal.message;
 
   return response.playlists;

@@ -14,11 +14,20 @@ use super::{
     independent_file::IndependentFileProcessor, library_item::LibraryItemProcessor,
     online_file::OnlineFileProcessor,
 };
+use uuid::Uuid;
 
 pub struct PlayingItemActionDispatcher {
     in_library_processor: Box<dyn PlayingFileMetadataProvider + Send + Sync>,
     independent_file_processor: Box<dyn PlayingFileMetadataProvider + Send + Sync>,
     online_file_processor: Box<dyn PlayingFileMetadataProvider + Send + Sync>,
+}
+
+/// Whether any of `items` is a track of a library, the only kind the library's database is
+/// asked about. Without one there may be no database at all.
+fn has_library_track(items: &[PlayingItem]) -> bool {
+    items.iter().any(|item| {
+        matches!(item, PlayingItem::LibraryTrack { track, .. } if Uuid::parse_str(track).is_ok())
+    })
 }
 
 impl PlayingItemActionDispatcher {
@@ -108,10 +117,13 @@ impl PlayingItemActionDispatcher {
         main_db: &DatabaseConnection,
         items: &[PlayingItem],
     ) -> Result<Vec<PlayingItemMetadataSummary>> {
-        let in_library_results = self
-            .in_library_processor
-            .get_metadata_summary(fsio, main_db, items)
-            .await?;
+        let in_library_results = if has_library_track(items) {
+            self.in_library_processor
+                .get_metadata_summary(fsio, main_db, items)
+                .await?
+        } else {
+            Vec::new()
+        };
         let independent_results = self
             .independent_file_processor
             .get_metadata_summary(fsio, main_db, items)
@@ -139,10 +151,13 @@ impl PlayingItemActionDispatcher {
         items: &[PlayingItem],
     ) -> Result<HashMap<PlayingItem, String>> {
         let lib_path = lib_path.as_ref();
-        let in_library_results = self
-            .in_library_processor
-            .bake_cover_art(fsio, lib_path, main_db, items)
-            .await?;
+        let in_library_results = if has_library_track(items) {
+            self.in_library_processor
+                .bake_cover_art(fsio, lib_path, main_db, items)
+                .await?
+        } else {
+            HashMap::new()
+        };
         let independent_results = self
             .independent_file_processor
             .bake_cover_art(fsio, lib_path, main_db, items)
@@ -168,7 +183,12 @@ impl PlayingItemActionDispatcher {
         item: &PlayingItem,
     ) -> Option<i32> {
         match item {
-            PlayingItem::InLibrary(_) | PlayingItem::Online(_, Some(_)) => {
+            PlayingItem::LibraryTrack { track, .. } if Uuid::parse_str(track).is_ok() => {
+                self.in_library_processor
+                    .get_cover_art_primary_color(fsio, lib_path, main_db, item)
+                    .await
+            }
+            PlayingItem::Online(_, Some(_)) => {
                 self.in_library_processor
                     .get_cover_art_primary_color(fsio, lib_path, main_db, item)
                     .await
@@ -183,7 +203,7 @@ impl PlayingItemActionDispatcher {
                     .get_cover_art_primary_color(fsio, lib_path, main_db, item)
                     .await
             }
-            PlayingItem::Unknown => None,
+            PlayingItem::LibraryTrack { .. } | PlayingItem::Unknown => None,
         }
     }
 }

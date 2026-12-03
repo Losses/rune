@@ -1,30 +1,40 @@
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{fs::File, io::Read, path::Path};
 
 use anyhow::Result;
-
-use database::connection::MainDbConnection;
 
 use crate::{
     Session, Signal,
     messages::*,
+    request_error::ExpectedRequestError,
     utils::{GlobalParams, ParamsExtractor},
 };
+use anyhow::Error;
 use sha2::{Digest, Sha256};
+use std::env;
+
+#[cfg(target_os = "windows")]
+use windows::Foundation::AsyncStatus;
+
+#[cfg(target_os = "windows")]
+async fn store_operation_result<T>(
+    status: impl Fn() -> windows::core::Result<AsyncStatus>,
+    get_results: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    use tokio::time::{Duration, sleep};
+
+    while status()? == AsyncStatus::Started {
+        sleep(Duration::from_millis(100)).await;
+    }
+    get_results()
+}
 
 #[cfg(target_os = "windows")]
 pub async fn check_store_license() -> Result<Option<(String, bool, bool)>> {
-    use tokio::time::{Duration, sleep};
-    use windows::Foundation::AsyncStatus;
     use windows::Services::Store::StoreContext;
 
     let context = StoreContext::GetDefault()?;
     let operation = context.GetAppLicenseAsync()?;
-
-    while operation.Status()? != AsyncStatus::Completed {
-        sleep(Duration::from_millis(100)).await;
-    }
-
-    let license = operation.GetResults()?;
+    let license = store_operation_result(|| operation.Status(), || operation.GetResults()).await?;
 
     let sku_store_id = license.SkuStoreId()?.to_string();
 
@@ -86,37 +96,29 @@ const LICENSES: [&str; 18] = [
 ];
 
 impl ParamsExtractor for RegisterLicenseRequest {
-    type Params = (Arc<MainDbConnection>,);
+    type Params = ();
 
-    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (Arc::clone(&all_params.main_db),)
-    }
+    fn extract_params(&self, _: &GlobalParams) -> Self::Params {}
 }
 
 impl Signal for RegisterLicenseRequest {
-    type Params = (Arc<MainDbConnection>,);
+    type Params = ();
     type Response = RegisterLicenseResponse;
 
     async fn handle(
         &self,
-        (_main_db,): Self::Params,
+        _: Self::Params,
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let path = &dart_signal.path;
 
-        // Read the file content
-        let file_content = match read_file_content(path).await {
-            Ok(content) => content,
-            Err(e) => {
-                return Ok(Some(RegisterLicenseResponse {
-                    valid: false,
-                    license: None,
-                    success: false,
-                    error: Some(format!("{e:#?}")),
-                }));
-            }
-        };
+        let file_content = read_file_content(path).await.map_err(|error| {
+            Error::from(ExpectedRequestError::Unavailable {
+                what: "license file",
+            })
+            .context(error)
+        })?;
 
         // Compute the SHA256 hash of the file content
         let mut hasher = Sha256::new();
@@ -129,14 +131,13 @@ impl Signal for RegisterLicenseRequest {
         let result = hasher.finalize();
         let validation_hash = format!("{result:x}");
 
-        // Validate the License
-        let valid = LICENSES.contains(&validation_hash.as_str());
+        if !LICENSES.contains(&validation_hash.as_str()) {
+            return Err(ExpectedRequestError::LicenseInvalid.into());
+        }
 
         Ok(Some(RegisterLicenseResponse {
-            valid,
-            license: Some(license_hash),
-            success: true,
-            error: None,
+            call_id: None,
+            license: license_hash,
         }))
     }
 }
@@ -150,20 +151,18 @@ async fn read_file_content<P: AsRef<Path>>(path: P) -> Result<Vec<u8>> {
 }
 
 impl ParamsExtractor for ValidateLicenseRequest {
-    type Params = (Arc<MainDbConnection>,);
+    type Params = ();
 
-    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (Arc::clone(&all_params.main_db),)
-    }
+    fn extract_params(&self, _: &GlobalParams) -> Self::Params {}
 }
 
 impl Signal for ValidateLicenseRequest {
-    type Params = (Arc<MainDbConnection>,);
+    type Params = ();
     type Response = ValidateLicenseResponse;
 
     async fn handle(
         &self,
-        (_main_db,): Self::Params,
+        _: Self::Params,
         _session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -172,7 +171,7 @@ impl Signal for ValidateLicenseRequest {
         let mut is_pro = false;
         let mut is_store_mode = false;
 
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = env::args().collect();
         let pro_via_args = args.contains(&"--pro".to_string());
         let store_via_args = args.contains(&"--store".to_string());
 
@@ -195,20 +194,115 @@ impl Signal for ValidateLicenseRequest {
         let response = match store_license {
             Ok(license) => match license {
                 Some((_, _, is_trial)) => ValidateLicenseResponse {
+                    call_id: None,
                     is_pro: is_pro || !is_trial,
                     is_store_mode: true,
                 },
                 _ => ValidateLicenseResponse {
+                    call_id: None,
                     is_pro,
                     is_store_mode,
                 },
             },
             Err(_) => ValidateLicenseResponse {
+                call_id: None,
                 is_pro,
                 is_store_mode,
             },
         };
 
         Ok(Some(response))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{Result, bail};
+    use std::fs;
+    use std::path as std_path;
+
+    use crate::Signal;
+    use crate::messages::{RegisterLicenseRequest, RequestErrorKind, RequestFailureCause};
+    use crate::request_error::{classify, request_failure_cause};
+
+    #[cfg(target_os = "windows")]
+    mod store {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        use windows::Foundation::AsyncStatus;
+        use windows::core::{Error, HRESULT};
+
+        use super::super::store_operation_result;
+
+        #[tokio::test]
+        async fn an_error_status_finishes_with_the_operation_error() {
+            assert_terminal_error(AsyncStatus::Error, HRESULT(0x80004005_u32 as i32)).await;
+        }
+
+        #[tokio::test]
+        async fn a_canceled_status_finishes_with_the_operation_error() {
+            assert_terminal_error(AsyncStatus::Canceled, HRESULT(0x8000000E_u32 as i32)).await;
+        }
+
+        async fn assert_terminal_error(status: AsyncStatus, code: HRESULT) {
+            let result = timeout(
+                Duration::from_secs(1),
+                store_operation_result::<()>(|| Ok(status), || Err(Error::from_hresult(code))),
+            )
+            .await
+            .expect("a terminal Store operation must finish");
+            assert_eq!(result.unwrap_err().code(), code);
+        }
+
+        #[tokio::test]
+        async fn a_completed_operation_returns_its_result() {
+            let result = store_operation_result(|| Ok(AsyncStatus::Completed), || Ok(42)).await;
+            assert_eq!(result.unwrap(), 42);
+        }
+
+        #[tokio::test]
+        async fn a_status_read_error_returns_without_getting_results() {
+            let code = HRESULT(0x80000013_u32 as i32);
+            let result = store_operation_result::<()>(
+                || Err(Error::from_hresult(code)),
+                || panic!("GetResults after a failed Status call"),
+            )
+            .await;
+            assert_eq!(result.unwrap_err().code(), code);
+        }
+    }
+
+    async fn register(path: &std_path::Path) -> Result<anyhow::Error> {
+        let request = RegisterLicenseRequest {
+            path: path.to_string_lossy().into_owned(),
+            call_id: None,
+        };
+        match request.handle((), None, &request).await {
+            Ok(_) => bail!("{} is not a license and must be refused", path.display()),
+            Err(error) => Ok(error),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_key_is_refused_with_its_own_cause() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("not-a-key.flac");
+        fs::write(&key, b"not a license")?;
+        let error = register(&key).await?;
+        assert_eq!(classify(&error), RequestErrorKind::InvalidInput);
+        assert_eq!(
+            request_failure_cause(&error),
+            Some(RequestFailureCause::LicenseInvalid)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_key_file_is_refused_as_unavailable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let error = register(&dir.path().join("missing.flac")).await?;
+        assert_eq!(classify(&error), RequestErrorKind::Unavailable, "{error:#}");
+        assert_eq!(request_failure_cause(&error), None);
+        Ok(())
     }
 }

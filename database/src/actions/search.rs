@@ -4,20 +4,15 @@ use anyhow::Result;
 use deunicode::deunicode;
 use log::warn;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
-    Statement,
+    ActiveValue::Set,
+    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect,
+    sea_query::{Alias, BinOper, Expr, ExprTrait, Order},
 };
 
 use crate::entities::search_index;
 
 use super::{collection::CollectionQueryType, utils::DatabaseExecutor};
-
-pub fn convert_to_collection_types(input: Vec<String>) -> Vec<CollectionQueryType> {
-    input
-        .into_iter()
-        .filter_map(|s| s.parse::<CollectionQueryType>().ok())
-        .collect()
-}
 
 impl From<CollectionQueryType> for i64 {
     fn from(collection_type: CollectionQueryType) -> Self {
@@ -50,15 +45,35 @@ impl TryFrom<i64> for CollectionQueryType {
     }
 }
 
+/// Build an FTS5 `MATCH` predicate targeting the `(key, entry_type)` owner pair.
+///
+/// Pairing this with exact `key = ? AND entry_type = ?` filters lets SQLite probe
+/// the FTS5 inverted index in O(1) instead of scanning the entire virtual table.
+pub(crate) fn fts5_owner_match(key: &str, entry_type: &str) -> Option<Expr> {
+    if key.is_empty() || entry_type.is_empty() {
+        return None;
+    }
+    let escaped_key = key.replace('"', "\"\"");
+    let escaped_type = entry_type.replace('"', "\"\"");
+    Some(Expr::col(Alias::new("search_index")).binary(
+        BinOper::Custom("MATCH"),
+        format!("key : \"{escaped_key}\" AND entry_type : \"{escaped_type}\""),
+    ))
+}
+
 pub async fn remove_term<E>(main_db: &E, entry_type: CollectionQueryType, id: i32) -> Result<()>
 where
     E: DatabaseExecutor + sea_orm::ConnectionTrait,
 {
-    search_index::Entity::delete_many()
-        .filter(search_index::Column::Key.eq(id.to_string()))
-        .filter(search_index::Column::EntryType.eq(entry_type.to_string()))
-        .exec(main_db)
-        .await?;
+    let key = id.to_string();
+    let entry_type = entry_type.to_string();
+    let mut query = search_index::Entity::delete_many()
+        .filter(search_index::Column::Key.eq(&key))
+        .filter(search_index::Column::EntryType.eq(&entry_type));
+    if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+        query = query.filter(fts_match);
+    }
+    query.exec(main_db).await?;
 
     Ok(())
 }
@@ -74,20 +89,35 @@ where
 {
     remove_term(main_db, entry_type.clone(), id).await?;
 
-    search_index::Entity::find().from_raw_sql(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
-        r#"INSERT INTO search_index (id, key, entry_type, doc) VALUES ('', ?, ?, ?), ('', ?, ?, ?);"#,
-        [
-            id.to_string().into(),
-            entry_type.to_string().into(),
-            name.to_string().into(),
-            id.to_string().into(),
-            entry_type.to_string().into(),
-            deunicode(name).into(),
-        ],
-    )).all(main_db).await?;
+    search_index::Entity::insert_many([name.to_owned(), deunicode(name)].map(|doc| {
+        search_index::ActiveModel {
+            id: Set(String::new()),
+            key: Set(Some(id.to_string())),
+            entry_type: Set(Some(entry_type.to_string())),
+            doc: Set(Some(doc)),
+        }
+    }))
+    .exec_without_returning(main_db)
+    .await?;
 
     Ok(())
+}
+
+/// Builds the FTS5 query for what the user typed. Each word is quoted, so symbols such as `@`
+/// are searched as text instead of read as query syntax, and the words may come in any order.
+/// A trailing `*` makes the last word match as a prefix; it goes after the closing quote,
+/// because inside the quotes it would be plain text.
+fn match_expression(query_str: &str) -> String {
+    let words = query_str.trim_end_matches('*');
+    let mut expression = words
+        .split_whitespace()
+        .map(|word| format!("\"{}\"", deunicode(word).trim().replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if words.len() != query_str.len() && !expression.is_empty() {
+        expression.push('*');
+    }
+    expression
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -105,16 +135,19 @@ pub async fn search_for(
 ) -> Result<HashMap<CollectionQueryType, Vec<i64>>> {
     let mut results: HashMap<CollectionQueryType, Vec<i64>> = HashMap::new();
 
-    if query_str.is_empty() {
+    let expression = match_expression(query_str);
+    if expression.is_empty() {
         return Ok(results);
     }
 
+    // Folders are not indexed.
     for collection_type in [
         CollectionQueryType::Track,
         CollectionQueryType::Artist,
         CollectionQueryType::Album,
-        CollectionQueryType::Directory,
         CollectionQueryType::Playlist,
+        CollectionQueryType::Mix,
+        CollectionQueryType::Genre,
     ] {
         if let Some(ref search_fields) = search_fields
             && !search_fields.contains(&collection_type)
@@ -122,13 +155,23 @@ pub async fn search_for(
             continue;
         }
 
-        let query_str = deunicode(query_str);
-
-        let top_docs = SearchResult::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            r#"SELECT * FROM search_index WHERE doc MATCH ? AND entry_type = ? ORDER BY rank LIMIT ?;"#,
-            [ format!("\"{}\"", query_str.replace("\"", "\"\"")).into(), collection_type.to_string().into(), (n * 2).to_string().into() ],
-        )).all(main_db).await?;
+        let top_docs = search_index::Entity::find()
+            .select_only()
+            .columns([
+                search_index::Column::Key,
+                search_index::Column::EntryType,
+                search_index::Column::Doc,
+            ])
+            .filter(
+                Expr::col(search_index::Column::Doc)
+                    .binary(BinOper::Custom("MATCH"), expression.clone()),
+            )
+            .filter(search_index::Column::EntryType.eq(collection_type.to_string()))
+            .order_by(Expr::col(Alias::new("rank")), Order::Asc)
+            .limit(n.saturating_mul(2) as u64)
+            .into_model::<SearchResult>()
+            .all(main_db)
+            .await?;
 
         for item in top_docs {
             let id = item.key.parse::<i64>();
@@ -140,5 +183,89 @@ pub async fn search_for(
         }
     }
 
+    for (collection, kind) in [
+        (CollectionQueryType::Album, super::browse::Kind::Album),
+        (CollectionQueryType::Artist, super::browse::Kind::Artist),
+    ] {
+        if search_fields
+            .as_ref()
+            .is_some_and(|fields| !fields.contains(&collection))
+        {
+            continue;
+        }
+        let legacy = results.remove(&collection).unwrap_or_default();
+        let ids = super::browse::resolve_search(main_db, kind, query_str, &legacy, n).await?;
+        if !ids.is_empty() {
+            results.insert(collection, ids);
+        }
+    }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{
+        ConnectionTrait, Database, DatabaseBackend, QueryTrait, Statement,
+        sea_query::SqliteQueryBuilder,
+    };
+
+    #[tokio::test]
+    async fn remove_term_uses_fts5_match_index_and_only_removes_exact_owner() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        migration::up_with_actor(&db, Some("test-node"), None).await?;
+
+        add_term(&db, CollectionQueryType::Track, 1, "Alpha Song").await?;
+        add_term(&db, CollectionQueryType::Track, 10, "Beta Song").await?;
+        add_term(&db, CollectionQueryType::Album, 1, "Alpha Album").await?;
+
+        // Verify EXPLAIN QUERY PLAN uses the FTS5 MATCH index rather than a full scan.
+        let key = "1".to_string();
+        let entry_type = CollectionQueryType::Track.to_string();
+        let mut delete_query = search_index::Entity::delete_many()
+            .filter(search_index::Column::Key.eq(&key))
+            .filter(search_index::Column::EntryType.eq(&entry_type));
+        if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+            delete_query = delete_query.filter(fts_match);
+        }
+        let (sql, values) = delete_query.into_query().build(SqliteQueryBuilder);
+        let plan_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {sql}"),
+                values,
+            ))
+            .await?;
+        let plan = plan_rows
+            .iter()
+            .map(|r| r.try_get::<String>("", "detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("VIRTUAL TABLE INDEX 0:M"),
+            "expected FTS5 MATCH index probe in query plan, got:\n{plan}"
+        );
+
+        // Removing Track 1 must leave Track 10 and Album 1 untouched.
+        remove_term(&db, CollectionQueryType::Track, 1).await?;
+        let track_type = CollectionQueryType::Track.to_string();
+        let album_type = CollectionQueryType::Album.to_string();
+        let remaining = search_index::Entity::find().all(&db).await?;
+        assert!(
+            remaining.iter().all(|row| !(row.key.as_deref() == Some("1")
+                && row.entry_type.as_deref() == Some(track_type.as_str()))),
+            "Track 1 should have been removed"
+        );
+        assert!(
+            remaining.iter().any(|row| row.key.as_deref() == Some("10")
+                && row.entry_type.as_deref() == Some(track_type.as_str())),
+            "Track 10 must remain"
+        );
+        assert!(
+            remaining.iter().any(|row| row.key.as_deref() == Some("1")
+                && row.entry_type.as_deref() == Some(album_type.as_str())),
+            "Album 1 must remain"
+        );
+        Ok(())
+    }
 }

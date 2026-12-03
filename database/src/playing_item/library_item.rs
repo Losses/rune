@@ -6,6 +6,7 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
+use uuid::Uuid;
 
 use fsio::FsIo;
 use playback::player::PlayingItem;
@@ -14,23 +15,33 @@ use crate::actions::{
     cover_art::{
         bake_cover_art_by_file_ids, get_cover_art_id_by_track_id, get_primary_color_by_cover_art_id,
     },
-    file::get_files_by_ids,
+    file::{file_ids_by_uuid, get_files_by_ids},
     metadata::get_metadata_summary_by_file_ids,
 };
 
 use super::{MediaFileHandle, PlayingFileMetadataProvider, PlayingItemMetadataSummary};
 
-pub fn extract_in_library_ids(items: Vec<PlayingItem>) -> Vec<i32> {
-    items
-        .into_iter()
-        .filter_map(|item| {
-            if let PlayingItem::InLibrary(id) = item {
-                Some(id)
-            } else {
-                None
-            }
+pub async fn extract_in_library_ids(
+    main_db: &DatabaseConnection,
+    items: &[PlayingItem],
+) -> Result<HashMap<PlayingItem, i32>> {
+    let file_uuids = items
+        .iter()
+        .filter_map(|item| match item {
+            PlayingItem::LibraryTrack { track, .. } => Uuid::parse_str(track).ok(),
+            _ => None,
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let ids = file_ids_by_uuid(main_db, &file_uuids).await?;
+    Ok(items
+        .iter()
+        .filter_map(|item| match item {
+            PlayingItem::LibraryTrack { track, .. } => Uuid::parse_str(track)
+                .ok()
+                .and_then(|file_uuid| ids.get(&file_uuid).map(|id| (item.clone(), *id))),
+            _ => None,
+        })
+        .collect())
 }
 
 pub struct LibraryItemProcessor;
@@ -43,13 +54,26 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         main_db: &DatabaseConnection,
         items: &[PlayingItem],
     ) -> Result<Vec<MediaFileHandle>> {
-        let in_library_ids = extract_in_library_ids(items.to_vec());
+        let in_library_ids = extract_in_library_ids(main_db, items).await?;
 
-        Ok(get_files_by_ids(main_db, &in_library_ids)
-            .await?
-            .into_iter()
-            .map(|x| x.into())
-            .collect())
+        Ok(get_files_by_ids(
+            main_db,
+            &in_library_ids.values().copied().collect::<Vec<_>>(),
+        )
+        .await?
+        .into_iter()
+        .map(|x| {
+            let id = x.id;
+            let mut handle: MediaFileHandle = x.into();
+            if let Some(item) = in_library_ids
+                .iter()
+                .find_map(|(item, item_id)| (*item_id == id).then_some(item))
+            {
+                handle.item = item.clone();
+            }
+            handle
+        })
+        .collect())
     }
 
     async fn get_file_path(
@@ -61,19 +85,37 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
     ) -> Result<HashMap<PlayingItem, PathBuf>> {
         let handles = self.get_file_handle(fsio, main_db, items).await?;
 
-        let mut result: HashMap<PlayingItem, PathBuf> = HashMap::new();
+        // `canonicalize_path` is synchronous filesystem work: on OpenDAL backends
+        // it blocks the calling thread on a runtime, which must not be an async
+        // worker, so the loop runs on a blocking worker like `materialized_path`.
+        let fsio = fsio.clone();
+        let lib_path = lib_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut result: HashMap<PlayingItem, PathBuf> = HashMap::new();
 
-        for handle in handles {
-            let file_path = fsio.canonicalize_path(
-                &Path::new(lib_path)
-                    .join(handle.directory.clone())
-                    .join(handle.file_name.clone()),
-            )?;
+            for handle in handles {
+                // A track whose audio is not materialized locally has no usable
+                // host path: its directory and filename may even be empty, which
+                // would collapse the join onto the library root. Skipping it here
+                // keeps consumers, such as lyric lookup, from resolving files the
+                // track does not own. Mirrors the guard in
+                // `crate::actions::file::access::row_path`.
+                if !handle.local_available || handle.file_name.is_empty() {
+                    continue;
+                }
 
-            result.insert(handle.item.clone(), file_path);
-        }
+                let file_path = fsio.canonicalize_path(
+                    &lib_path
+                        .join(handle.directory.clone())
+                        .join(handle.file_name.clone()),
+                )?;
 
-        Ok(result)
+                result.insert(handle.item.clone(), file_path);
+            }
+
+            Ok(result)
+        })
+        .await?
     }
 
     async fn get_metadata_summary(
@@ -82,13 +124,23 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         main_db: &DatabaseConnection,
         items: &[PlayingItem],
     ) -> Result<Vec<PlayingItemMetadataSummary>> {
-        let in_library_ids = extract_in_library_ids(items.to_vec());
+        let in_library_ids = extract_in_library_ids(main_db, items).await?;
 
         let result: Vec<PlayingItemMetadataSummary> =
-            get_metadata_summary_by_file_ids(main_db, in_library_ids)
+            get_metadata_summary_by_file_ids(main_db, in_library_ids.values().copied().collect())
                 .await?
                 .into_iter()
-                .map(|x| x.into())
+                .map(|x| {
+                    let id = x.id;
+                    let mut summary: PlayingItemMetadataSummary = x.into();
+                    if let Some(item) = in_library_ids
+                        .iter()
+                        .find_map(|(item, item_id)| (*item_id == id).then_some(item))
+                    {
+                        summary.item = item.clone();
+                    }
+                    summary
+                })
                 .collect();
 
         Ok(result)
@@ -101,15 +153,22 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         main_db: &DatabaseConnection,
         items: &[PlayingItem],
     ) -> Result<HashMap<PlayingItem, String>> {
-        let in_library_ids = extract_in_library_ids(items.to_vec());
+        let in_library_ids = extract_in_library_ids(main_db, items).await?;
 
         let result: HashMap<i32, String> =
-            bake_cover_art_by_file_ids(fsio, main_db, in_library_ids).await?;
+            bake_cover_art_by_file_ids(fsio, main_db, in_library_ids.values().copied().collect())
+                .await?;
 
         let mut converted_result = HashMap::new();
 
         for (id, cover_art) in result {
-            converted_result.insert(PlayingItem::InLibrary(id), cover_art);
+            converted_result.insert(
+                in_library_ids
+                    .iter()
+                    .find_map(|(item, item_id)| (*item_id == id).then_some(item.clone()))
+                    .unwrap_or(PlayingItem::Unknown),
+                cover_art,
+            );
         }
 
         Ok(converted_result)
@@ -123,7 +182,14 @@ impl PlayingFileMetadataProvider for LibraryItemProcessor {
         item: &PlayingItem,
     ) -> Option<i32> {
         let track_id = match item {
-            PlayingItem::InLibrary(id) => Some(*id),
+            PlayingItem::LibraryTrack { track, .. } => {
+                let file_uuid = Uuid::parse_str(track).ok()?;
+                file_ids_by_uuid(main_db, &[file_uuid])
+                    .await
+                    .ok()?
+                    .get(&file_uuid)
+                    .copied()
+            }
             PlayingItem::Online(_, Some(file)) => Some(file.id),
             _ => None,
         }?;

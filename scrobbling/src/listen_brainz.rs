@@ -1,13 +1,13 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use reqwest::{Client, Response, header::HeaderValue};
+use reqwest::{Client, header::HeaderValue};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{ScrobblingClient, ScrobblingTrack};
+use crate::{ScrobblingAuthFailure, ScrobblingClient, ScrobblingTrack};
 
 impl From<&ScrobblingTrack> for Value {
     fn from(track: &ScrobblingTrack) -> Self {
@@ -24,7 +24,10 @@ impl From<&ScrobblingTrack> for Value {
 
         let mut additional_info = Map::new();
         if let Some(duration) = track.duration {
-            additional_info.insert("duration".to_string(), Value::Number(duration.into()));
+            additional_info.insert(
+                "duration".to_string(),
+                Value::Number((duration.max(0.0).ceil() as u32).into()),
+            );
         }
 
         additional_info.insert(
@@ -48,6 +51,15 @@ pub struct ListenBrainzClient {
     pub session_key: Option<String>,
 }
 
+#[cfg(test)]
+impl ListenBrainzClient {
+    pub(crate) fn with_base_url(base_url: String) -> Self {
+        let mut client = Self::new().expect("ListenBrainz client");
+        client.base_url = base_url;
+        client
+    }
+}
+
 impl ListenBrainzClient {
     pub fn new() -> Result<Self> {
         let client = Client::builder().build()?;
@@ -62,7 +74,7 @@ impl ListenBrainzClient {
         &self,
         endpoint: &str,
         body: &HashMap<&str, serde_json::Value>,
-    ) -> Result<Response> {
+    ) -> Result<()> {
         if let Some(token) = &self.session_key {
             let response = self
                 .client
@@ -76,9 +88,12 @@ impl ListenBrainzClient {
                 .await?;
 
             if response.status().is_success() {
-                Ok(response)
+                Ok(())
             } else {
-                bail!("Request failed: {:?}", response.text().await?)
+                bail!(
+                    "ListenBrainz request failed with HTTP {}",
+                    response.status()
+                )
             }
         } else {
             bail!("Client is not authenticated.")
@@ -103,36 +118,46 @@ impl ScrobblingClient for ListenBrainzClient {
             let json: Value = response.json().await?;
             if json["valid"].as_bool().unwrap_or(false) {
             } else {
-                bail!(
-                    "Token invalid: {:?}",
-                    json["message"].as_str().unwrap_or("Unknown error")
-                )
+                return Err(ScrobblingAuthFailure::CredentialsRejected {
+                    detail: "ListenBrainz rejected the user token".into(),
+                }
+                .into());
             }
         } else {
-            bail!("Failed to validate token: {:?}", response.text().await?)
+            let status = response.status();
+            if status.is_server_error() {
+                return Err(ScrobblingAuthFailure::ServiceUnreachable {
+                    detail: format!("ListenBrainz validation endpoint returned HTTP {status}"),
+                }
+                .into());
+            }
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                return Err(ScrobblingAuthFailure::CredentialsRejected {
+                    detail: format!("ListenBrainz rejected the user token (HTTP {status})"),
+                }
+                .into());
+            }
+            bail!("ListenBrainz validation endpoint returned HTTP {status}")
         }
 
         self.session_key = Some(password.to_string());
         Ok(())
     }
 
-    async fn update_now_playing(&self, track: &ScrobblingTrack) -> Result<Response> {
+    async fn update_now_playing(&self, track: &ScrobblingTrack) -> Result<()> {
         let track_metadata: Value = track.into();
 
         let mut payload = Map::new();
         payload.insert("track_metadata".to_string(), track_metadata);
 
         let mut body = HashMap::new();
-        body.insert(
-            "listen_type",
-            serde_json::Value::String("playing_now".to_string()),
-        );
+        body.insert("listen_type", Value::String("playing_now".to_string()));
         body.insert("payload", Value::Array(vec![Value::Object(payload)]));
 
         self.post_request("1/submit-listens", &body).await
     }
 
-    async fn scrobble(&self, track: &ScrobblingTrack) -> Result<Response> {
+    async fn scrobble(&self, track: &ScrobblingTrack) -> Result<()> {
         let track_metadata: Value = track.into();
 
         let mut payload = Map::new();
@@ -154,5 +179,42 @@ impl ScrobblingClient for ListenBrainzClient {
 
     fn session_key(&self) -> Option<&str> {
         self.session_key.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::ListenBrainzClient;
+    use crate::{
+        ScrobblingClient,
+        test_support::{sample_track, spawn_sequence_server},
+    };
+
+    #[tokio::test]
+    async fn update_now_playing_and_scrobble_report_http_outcome() {
+        let (base_url, request_count, server) = spawn_sequence_server(vec![
+            ("200 OK", r#"{"status":"ok"}"#.to_string()),
+            ("200 OK", r#"{"status":"ok"}"#.to_string()),
+            ("500 Internal Server Error", "upstream error".to_string()),
+            ("500 Internal Server Error", "upstream error".to_string()),
+        ])
+        .await;
+
+        let mut client = ListenBrainzClient::new().unwrap();
+        client.base_url = base_url.trim_end_matches('/').to_string();
+        client.session_key = Some("synthetic-token".into());
+        let track = sample_track();
+
+        client.update_now_playing(&track).await.unwrap();
+        client.scrobble(&track).await.unwrap();
+        let now_err = client.update_now_playing(&track).await.unwrap_err();
+        let scrobble_err = client.scrobble(&track).await.unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 4);
+        assert!(format!("{now_err:#}").contains("500"));
+        assert!(format!("{scrobble_err:#}").contains("500"));
     }
 }

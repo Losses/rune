@@ -35,11 +35,11 @@ export X86_64_LINUX_ANDROID_OPENSSL_DIR="$WORK_DIR/openssl/x86_64"
 
 if [[ "${NIX_NIX_DEV_SHELL}" = "true" ]]; then
     export ANDROID_NDK_ROOT=$NIX_ANDROID_NDK_ROOT
-    export CFLAGS=$NIX_CFLAGS
-    export CXXFLAGS=$NIX_CXXFLAGS
+    export CFLAGS="-I$WORK_DIR/compat $NIX_CFLAGS"
+    export CXXFLAGS="-I$WORK_DIR/compat $NIX_CXXFLAGS"
     export BINDGEN_EXTRA_CLANG_ARGS=$NIX_BINDGEN_EXTRA_CLANG_ARGS
     export RUSTFLAGS=$NIX_RUSTFLAGS
-    export CMAKE_TOOLCHAIN_FILE=$NIX_CMAKE_TOOLCHAIN_FILE
+    unset CMAKE_TOOLCHAIN_FILE
     export GRADLE_OPTS="-Dorg.gradle.project.android.aapt2FromMavenOverride=$NIX_ANDROID_SDK/share/android-sdk/build-tools/34.0.0/aapt2"
     export PATH=$NIX_TOOLCHAIN_BIN_PATH:$NIX_ANDROID_SDK/share/android-sdk/platform-tools:$NIX_ANDROID_SDK/share/android-sdk/tools:$NIX_ANDROID_SDK/share/android-sdk/tools/bin:$PATH
     export _JAVA_OPTIONS="-Dorg.gradle.projectcachedir=$(mktemp -d)"
@@ -61,6 +61,12 @@ if [[ "${NIX_NIX_DEV_SHELL}" = "true" ]]; then
     echo "=================="
 fi
 
+if [[ "$CFLAGS" != *"-I$WORK_DIR/compat"* ]]; then
+    export CFLAGS="-I$WORK_DIR/compat $CFLAGS"
+    export CXXFLAGS="-I$WORK_DIR/compat $CXXFLAGS"
+fi
+unset CMAKE_TOOLCHAIN_FILE
+
 # Print env variables for debugging purpose
 echo "=== General Environment Setup ==="
 echo "WORK_DIR: $WORK_DIR"
@@ -80,7 +86,7 @@ fi
 
 # Exec Flutter build
 echo "Starting Flutter build..."
-flutter build apk --release --split-per-abi
+flutter build apk --release --split-per-abi "$@" --verbose
 
 # Report build result
 if [ $? -eq 0 ]; then

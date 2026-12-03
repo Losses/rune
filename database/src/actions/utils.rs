@@ -28,49 +28,63 @@ pub fn generate_group_name(x: &str) -> String {
 pub trait CollectionDefinition: EntityTrait {
     fn group_column() -> Self::Column;
     fn id_column() -> Self::Column;
+
+    fn visible() -> sea_orm::Condition {
+        sea_orm::Condition::all()
+    }
 }
 
 #[macro_export]
 macro_rules! get_entity_to_cover_ids {
-    ($db:expr, $entity_ids:expr, $related_entity:ident, $relation_column_name:ident, $magic_cover_art_id:expr) => {
-        paste::paste! {{
-            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-            use std::collections::{HashMap, HashSet};
-            use $crate::entities::media_files;
+    ($db:expr, $entity_ids:expr, $item_entity:ident, $related_entity:ident, $relation_column_name:ident, $magic_cover_art_id:expr) => {{
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect};
+        use std::collections::{HashMap, HashSet};
+        use $crate::entities::{media_cover_art, media_files};
 
-            // Fetch related media files for these entities
-            let media_file_relations = <$related_entity::Entity>::find()
-                .filter(<$related_entity::Column>::$relation_column_name.is_in($entity_ids.clone()))
-                .all($db)
-                .await?;
-
-            let mut entity_to_media_file_ids: HashMap<i32, Vec<i32>> = HashMap::new();
-            for relation in media_file_relations {
-                entity_to_media_file_ids
-                    .entry(relation.[<$relation_column_name:snake:lower>])
-                    .or_default()
-                    .push(relation.media_file_id);
-            }
-
-            let mut entity_to_cover_ids: HashMap<i32, HashSet<i32>> = HashMap::new();
-            for (entity_id, media_file_ids) in entity_to_media_file_ids {
-                let media_files = media_files::Entity::find()
-                    .filter(media_files::Column::Id.is_in(media_file_ids))
-                    .filter(media_files::Column::CoverArtId.ne($magic_cover_art_id))
-                    .all($db)
-                    .await?;
-
-                let cover_ids = media_files
-                    .into_iter()
-                    .filter_map(|media_file| media_file.cover_art_id)
-                    .collect::<HashSet<i32>>();
-
-                entity_to_cover_ids.insert(entity_id, cover_ids);
-            }
-
-            Ok::<HashMap<i32, HashSet<i32>>, sea_orm::DbErr>(entity_to_cover_ids)
-        }}
-    };
+        let rows = <$item_entity::Entity>::find()
+            .select_only()
+            .column_as(<$item_entity::Column>::Id, "owner_id")
+            .column_as(
+                Expr::col((media_cover_art::Entity, media_cover_art::Column::Id)),
+                "artwork_id",
+            )
+            .join(
+                JoinType::InnerJoin,
+                <$item_entity::Entity>::has_many($related_entity::Entity)
+                    .from(<$item_entity::Column>::SourceUuid)
+                    .to(<$related_entity::Column>::$relation_column_name)
+                    .into(),
+            )
+            .join(
+                JoinType::InnerJoin,
+                <$related_entity::Entity>::belongs_to(media_files::Entity)
+                    .from(<$related_entity::Column>::TrackUuid)
+                    .to(media_files::Column::SourceUuid)
+                    .into(),
+            )
+            .join(
+                JoinType::InnerJoin,
+                media_files::Entity::belongs_to(media_cover_art::Entity)
+                    .from(media_files::Column::CoverArtUuid)
+                    .to(media_cover_art::Column::SourceUuid)
+                    .into(),
+            )
+            .filter(<$item_entity::Column>::Id.is_in($entity_ids.clone()))
+            .filter(media_cover_art::Column::Id.ne($magic_cover_art_id))
+            .distinct()
+            .into_tuple::<(i32, i32)>()
+            .all($db)
+            .await?;
+        let mut entity_to_cover_ids: HashMap<i32, HashSet<i32>> = HashMap::new();
+        for (entity_id, cover_id) in rows {
+            entity_to_cover_ids
+                .entry(entity_id)
+                .or_default()
+                .insert(cover_id);
+        }
+        Ok::<HashMap<i32, HashSet<i32>>, sea_orm::DbErr>(entity_to_cover_ids)
+    }};
 }
 
 #[macro_export]
@@ -88,6 +102,7 @@ macro_rules! get_cover_ids {
             get_entity_to_cover_ids!(
                 db,
                 entity_ids,
+                $item_entity,
                 $related_entity,
                 $relation_column_name,
                 magic_cover_art_id
@@ -156,40 +171,46 @@ macro_rules! parallel_media_files_processing {
         $cursor_query:expr,
         $lib_path:expr,
         $fsio:expr,
-        $node_id: expr,
-        $hlc_context: expr,
         $process_fn:expr,
         $result_handler:expr
     ) => {{
         use async_channel;
-        use log::{debug, error, info, warn};
+        use log::{error, info, warn};
         use std::sync::Arc;
         use tokio::sync::{Mutex, Semaphore};
-        use tokio::task;
+        use tokio::task::{self, JoinSet};
+        use tokio_util::sync::CancellationToken;
+        use $crate::actions::utils::ParallelMediaFilesResult;
 
+        anyhow::ensure!($batch_size > 0, "Batch size must be positive");
         let cursor_query_clone = $cursor_query.clone();
         let (tx, rx) = async_channel::bounded($batch_size);
         info!("Batch size: {}", $batch_size);
         let total_tasks = cursor_query_clone.count($main_db).await? as usize;
         info!("Total tasks: {}", { total_tasks });
         let processed_count = Arc::new(Mutex::new(0));
+        // SQLite has one writer. Queue writes before acquiring pool connections
+        // so analysis workers cannot occupy the entire pool waiting for a lock.
+        let result_lock = Arc::new(Mutex::new(()));
 
-        let producer_cancel_token = $cancel_token.clone();
+        let processor_cancel_token = match $cancel_token.as_ref() {
+            Some(token) => token.child_token(),
+            None => CancellationToken::new(),
+        };
+        let task_error = Arc::new(Mutex::new(None));
+        let producer_cancel_token = processor_cancel_token.clone();
         let producer = {
             let cursor_query_clone = $cursor_query.clone();
             let tx = tx.clone(); // Clone sender for producer
             async move {
                 let mut cursor = cursor_query_clone.cursor_by(media_files::Column::Id);
                 loop {
-                    if let Some(ref token) = producer_cancel_token {
-                        if token.is_cancelled() {
-                            info!("Cancellation requested. Exiting producer loop.");
-                            // Handle the error gracefully
-                            if let Err(e) = tx.send(None).await {
-                                warn!("Failed to send termination signal: {:#?}", { e });
-                            }
-                            break;
+                    if producer_cancel_token.is_cancelled() {
+                        info!("Cancellation requested. Exiting producer loop.");
+                        if let Err(e) = tx.send(None).await {
+                            warn!("Failed to send termination signal: {:#?}", { e });
                         }
+                        break;
                     }
 
                     let files = match cursor
@@ -219,14 +240,12 @@ macro_rules! parallel_media_files_processing {
 
                     for file in &files {
                         // Check cancellation before each send
-                        if let Some(ref token) = producer_cancel_token {
-                            if token.is_cancelled() {
-                                info!("Cancellation requested during file sending.");
-                                if let Err(e) = tx.send(None).await {
-                                    warn!("Failed to send termination signal: {:#?}", { e });
-                                }
-                                return Ok(());
+                        if producer_cancel_token.is_cancelled() {
+                            info!("Cancellation requested during file sending.");
+                            if let Err(e) = tx.send(None).await {
+                                warn!("Failed to send termination signal: {:#?}", { e });
                             }
+                            return Ok(());
                         }
 
                         match tx.send(Some(file.clone())).await {
@@ -250,22 +269,21 @@ macro_rules! parallel_media_files_processing {
             }
         };
 
-        let consumer_cancel_token = $cancel_token.clone();
+        let consumer_cancel_token = processor_cancel_token.clone();
         let semaphore = Arc::new(Semaphore::new($batch_size));
         let consumer = {
             let processed_count = Arc::clone(&processed_count);
             let progress_callback = Arc::clone(&$progress_callback);
+            let task_error = Arc::clone(&task_error);
             async move {
-                let mut active_tasks = vec![];
+                let mut active_tasks = JoinSet::new();
 
                 while let Ok(file_option) = rx.recv().await {
                     match file_option {
                         Some(file) => {
-                            if let Some(ref token) = consumer_cancel_token {
-                                if token.is_cancelled() {
-                                    info!("Cancellation requested. Exiting consumer loop.");
-                                    break;
-                                }
+                            if consumer_cancel_token.is_cancelled() {
+                                info!("Cancellation requested. Exiting consumer loop.");
+                                break;
                             }
 
                             let main_db = $main_db.clone();
@@ -277,43 +295,62 @@ macro_rules! parallel_media_files_processing {
                                     continue;
                                 }
                             };
+                            if consumer_cancel_token.is_cancelled() {
+                                drop(permit);
+                                info!("Cancellation requested before starting file work.");
+                                break;
+                            }
 
                             let lib_path = Arc::clone(&$lib_path);
                             let fsio = $fsio.clone();
                             let processed_count = Arc::clone(&processed_count);
                             let progress_callback = Arc::clone(&progress_callback);
-                            let node_id_clone = $node_id.clone();
-                            let hlc_context_clone = $hlc_context.clone();
-                            let process_cancel_token = consumer_cancel_token.clone();
-
+                            let result_lock = Arc::clone(&result_lock);
+                            let task_error = Arc::clone(&task_error);
+                            let processor_cancel_token = consumer_cancel_token.clone();
+                            let process_cancel_token = processor_cancel_token.clone();
                             let file_clone = file.clone();
-                            let task = task::spawn(async move {
+                            while let Some(result) = active_tasks.try_join_next() {
+                                if let Err(e) = result {
+                                    error!("Task join error: {e:?}");
+                                }
+                            }
+                            active_tasks.spawn(async move {
                                 let analysis_result = task::spawn_blocking(move || {
                                     let process_fn = $process_fn;
                                     process_fn(
                                         fsio.as_ref(),
                                         &file_clone,
                                         &lib_path,
-                                        process_cancel_token,
+                                        Some(process_cancel_token),
                                     )
                                     // Pass the cloned token
                                 })
                                 .await;
 
-                                match analysis_result
+                                let handler_result = match analysis_result
                                     .with_context(|| "Failed to spawn analysis task")
                                 {
                                     Ok(analysis_result) => {
-                                        $result_handler(
-                                            &main_db,
-                                            file,
-                                            node_id_clone,
-                                            hlc_context_clone,
-                                            analysis_result,
-                                        )
-                                        .await;
+                                        let _writer = result_lock.lock().await;
+                                        $result_handler(&main_db, file, analysis_result).await
                                     }
-                                    Err(e) => error!("{e:?}"),
+                                    Err(e) => ParallelMediaFilesResult::FileFailed(e),
+                                };
+
+                                match handler_result {
+                                    ParallelMediaFilesResult::Processed => {}
+                                    ParallelMediaFilesResult::FileFailed(error) => {
+                                        warn!("File processing failed: {error:#}");
+                                    }
+                                    ParallelMediaFilesResult::TaskFailed(error) => {
+                                        error!("Task processing failed: {error:#}");
+                                        processor_cancel_token.cancel();
+                                        let mut first_error = task_error.lock().await;
+                                        if first_error.is_none() {
+                                            *first_error = Some(error);
+                                        }
+                                    }
                                 }
 
                                 let mut count = processed_count.lock().await;
@@ -322,21 +359,21 @@ macro_rules! parallel_media_files_processing {
 
                                 drop(permit);
                             });
-
-                            active_tasks.push(task);
                         }
                         None => {
                             info!("No files left, waiting for active tasks to complete...");
-                            for task in active_tasks {
-                                if let Err(e) = task.await {
-                                    error!("Task join error: {e:?}");
-                                }
-                            }
                             break;
                         }
                     }
                 }
 
+                // Close the queue so a blocked producer can finish on cancellation.
+                rx.close();
+                while let Some(result) = active_tasks.join_next().await {
+                    if let Err(e) = result {
+                        error!("Task join error: {e:?}");
+                    }
+                }
                 info!("Scanning task finished.");
 
                 Ok::<(), sea_orm::DbErr>(())
@@ -345,16 +382,18 @@ macro_rules! parallel_media_files_processing {
 
         let (producer_result, consumer_result) = futures::join!(producer, consumer);
 
-        // Handle any errors from producer or consumer
-        if let Err(e) = producer_result {
-            error!("Producer error: {e:?}");
+        producer_result?;
+        consumer_result?;
+        if let Some(error) = task_error.lock().await.take() {
+            return Err(error);
         }
-        if let Err(e) = consumer_result {
-            error!("Consumer error: {e:?}");
-        }
-
-        info!("Total tasks executed: {}", { total_tasks });
-
-        Ok(total_tasks)
+        let processed = *processed_count.lock().await;
+        Ok(processed)
     }};
+}
+
+pub enum ParallelMediaFilesResult {
+    Processed,
+    FileFailed(anyhow::Error),
+    TaskFailed(anyhow::Error),
 }

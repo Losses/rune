@@ -13,7 +13,15 @@ import 'utils/collection_data_provider.dart';
 
 class CollectionPage extends StatefulWidget {
   final CollectionType collectionType;
-  const CollectionPage({super.key, required this.collectionType});
+
+  /// Feeds the page instead of the collections of [collectionType].
+  final CollectionDataProvider Function()? createProvider;
+
+  const CollectionPage({
+    super.key,
+    required this.collectionType,
+    this.createProvider,
+  });
 
   @override
   State<CollectionPage> createState() => _CollectionPageState();
@@ -21,7 +29,14 @@ class CollectionPage extends StatefulWidget {
 
 class _CollectionPageState extends State<CollectionPage> {
   late CollectionDataProvider collectionData =
+      widget.createProvider?.call() ??
       CollectionDataProvider(collectionType: widget.collectionType);
+
+  @override
+  void dispose() {
+    collectionData.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -34,13 +49,11 @@ class _CollectionPageState extends State<CollectionPage> {
             DeviceType.belt,
             DeviceType.dock,
             DeviceType.zune,
-            DeviceType.tv
+            DeviceType.tv,
           ],
           builder: (context, activeBreakpoint) {
             if (activeBreakpoint == DeviceType.belt) {
-              return const BeltContainer(
-                child: BandScreen(),
-              );
+              return const BeltContainer(child: BandScreen());
             }
 
             if (activeBreakpoint == DeviceType.dock ||

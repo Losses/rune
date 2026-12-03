@@ -1,34 +1,49 @@
-use std::{path::PathBuf, sync::Arc};
-
+use database::sync::LibrarySyncStore;
 use database::{
-    actions::metadata::{empty_progress_callback, scan_audio_library},
+    actions::metadata::{
+        MissingHostFilePolicy, ScanOptions, empty_progress_callback, scan_audio_library,
+    },
     connection::connect_main_db,
 };
+use std::{path::PathBuf, sync::Arc};
+
 use fsio::FsIo;
+use std::env;
+use uuid::Uuid;
 
 #[tokio::main]
 async fn main() {
     let path = ".";
     let fsio = FsIo::new();
-    let main_db = connect_main_db(&fsio, path, None, "").await.unwrap();
-    let node_id = "RUNE_EXAMPLE";
+    let node_id = Uuid::new_v4();
+    let main_db = connect_main_db(&fsio, path, None, &node_id.to_string())
+        .await
+        .unwrap();
 
     // Get the first command line argument.
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = env::args().collect();
     let path = args.get(1).cloned().expect("Audio data path not provided");
 
     let root_path = PathBuf::from(&path);
     let fsio = Arc::new(FsIo::new());
 
+    let library = LibrarySyncStore::open(main_db.clone(), node_id, None)
+        .await
+        .unwrap();
+    library.import_existing(node_id).await.unwrap();
     let _ = scan_audio_library(
         &fsio,
         &main_db,
-        node_id,
+        &node_id.to_string(),
         &root_path,
-        true,
-        false,
+        ScanOptions {
+            cleanup: true,
+            force: false,
+            missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+            cancel_token: None,
+        },
         empty_progress_callback,
-        None,
+        &library.record_store(),
     )
     .await;
 

@@ -9,6 +9,12 @@ import 'image_proxy.dart';
 final emptyKey = ImageKey('', 0);
 
 class ImageMemoryManager {
+  /// Upper bound on the decoded images kept in [_syncImageCache]. Once the
+  /// cache grows past this, entries no proxy holds any more are evicted
+  /// (and disposed) least-recently-used first. Entries still held by a
+  /// proxy stay: their holder may be painting them.
+  static const int maxCacheEntries = 120;
+
   static final ImageMemoryManager _instance = ImageMemoryManager._internal();
 
   factory ImageMemoryManager() {
@@ -27,8 +33,22 @@ class ImageMemoryManager {
     return proxy;
   }
 
-  ui.Image? getCachedImage(ImageKey key) {
-    return _syncImageCache[key];
+  /// Hands out the cached image for [key] and registers [proxy] as a holder
+  /// of it, so the image is not disposed while the caller may still paint
+  /// it. Returns null when the key is not decoded yet.
+  ui.Image? getCachedImage(ImageKey key, ImageProxy proxy) {
+    final image = _syncImageCache[key];
+    if (image == null) return null;
+    _retain(key, proxy);
+    // Refresh the LRU order: the entry was just used. The map iterates in
+    // insertion order, so re-inserting moves the key to the most-recent end.
+    _syncImageCache.remove(key);
+    _syncImageCache[key] = image;
+    return image;
+  }
+
+  void _retain(ImageKey key, ImageProxy proxy) {
+    _proxyReference.putIfAbsent(key, () => {}).add(proxy);
   }
 
   Future<ui.Image> loadImage(ImageKey key, ImageProxy proxy) {
@@ -36,17 +56,13 @@ class ImageMemoryManager {
       key = emptyKey;
     }
 
-    final set = _proxyReference[key] ?? {};
-    _proxyReference[key] = set;
+    _retain(key, proxy);
 
     if (_imageCache.containsKey(key)) {
-      set.add(proxy);
       return _imageCache[key]!.future;
     } else {
       final completer = Completer<ui.Image>();
       _imageCache[key] = completer;
-
-      set.add(proxy);
 
       if (key.path == '') {
         _loadAndCacheEmptyImage(completer);
@@ -69,6 +85,7 @@ class ImageMemoryManager {
     final ui.Image emptylImage = frameInfo.image;
 
     _syncImageCache[emptyKey] = emptylImage;
+    _enforceCacheLimit();
 
     completer.complete(emptylImage);
   }
@@ -82,10 +99,25 @@ class ImageMemoryManager {
           await loadAndResizeImage(key.path, key.size);
 
       _syncImageCache[key] = resizedImage;
+      _enforceCacheLimit();
 
       completer.complete(resizedImage);
     } catch (e) {
       completer.completeError(e);
+    }
+  }
+
+  /// Evicts least-recently-used entries once [_syncImageCache] grows past
+  /// [maxCacheEntries]. Only entries no proxy references are evicted: a
+  /// referenced image may still be painted by its holder, and disposing it
+  /// would throw "Image has been disposed" in that holder's painter.
+  void _enforceCacheLimit() {
+    if (_syncImageCache.length <= maxCacheEntries) return;
+    for (final key in _syncImageCache.keys.toList()) {
+      if (_syncImageCache.length <= maxCacheEntries) break;
+      final holders = _proxyReference[key];
+      if (holders != null && holders.isNotEmpty) continue;
+      _evict(key);
     }
   }
 
@@ -118,10 +150,19 @@ class ImageMemoryManager {
       }
     });
 
-    // After iteration, remove the empty keys from the caches
-    _imageCache.removeWhere((value, _) => keysToRemove.contains(value));
-    _syncImageCache.removeWhere((value, _) => keysToRemove.contains(value));
-    _proxyReference.removeWhere((value, _) => keysToRemove.contains(value));
+    // After iteration, evict the empty keys from the caches
+    for (final key in keysToRemove) {
+      _evict(key);
+    }
+  }
+
+  /// Drops [key] from every cache and disposes its decoded image, freeing
+  /// the native/GPU texture. Only call this when no proxy references [key]
+  /// any more, so no painter can still hold the image.
+  void _evict(ImageKey key) {
+    _imageCache.remove(key);
+    _proxyReference.remove(key);
+    _syncImageCache.remove(key)?.dispose();
   }
 }
 

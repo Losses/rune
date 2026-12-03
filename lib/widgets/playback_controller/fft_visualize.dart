@@ -4,10 +4,13 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:provider/provider.dart';
 
 import '../../utils/settings_manager.dart';
 import '../../bindings/bindings.dart';
 import '../../constants/configurations.dart';
+import '../../providers/visualizer_tier.dart';
+import '../visualizer/engine/tier_frame_pace.dart';
 
 class FFTVisualizerRegistry {
   static final FFTVisualizerRegistry _instance =
@@ -41,8 +44,9 @@ class FFTVisualizerRegistry {
   void _updateFFTCalculation() {
     final shouldCalculateFFT = _visualizers.isNotEmpty && _isWindowVisible;
 
-    SetRealtimeFFTEnabledRequest(enabled: shouldCalculateFFT)
-        .sendSignalToRust();
+    SetRealtimeFFTEnabledRequest(
+      enabled: shouldCalculateFFT,
+    ).sendSignalToRust();
   }
 
   void dispose() {
@@ -51,7 +55,13 @@ class FFTVisualizerRegistry {
 }
 
 class FFTVisualize extends StatefulWidget {
-  const FFTVisualize({super.key});
+  const FFTVisualize({super.key, this.alignment = Alignment.topCenter});
+
+  /// Where the bars, drawn twice as tall as the parent, sit against it. At the
+  /// top their middle line is the parent's bottom edge, so that only their
+  /// upper half rises over it; at the bottom the middle line is the parent's
+  /// top edge, and only the lower half hangs under it.
+  final Alignment alignment;
 
   @override
   FFTVisualizeState createState() => FFTVisualizeState();
@@ -71,12 +81,70 @@ double tanh(double angle) {
   return (e1 - e2) / (e1 + e2);
 }
 
+/// The bars the spectrum shows, changed every frame while music plays.
+///
+/// They reach [FFTPainter] through this notifier, which repaints the bars
+/// alone. A rebuild for each change would rebuild inside the layout builders
+/// above the spectrum, and such a rebuild lays out every box up to the nearest
+/// relayout boundary; layout marks each of them for paint, so the page around
+/// the spectrum would repaint every frame too.
+class FFTBars extends ChangeNotifier {
+  List<double> values = [];
+
+  void changed() => notifyListeners();
+}
+
+/// How far the bars move towards the spectrum in [ticks] ticks, moving
+/// [step] of the way on each: one repaint after [ticks] ticks leaves them
+/// where [ticks] repaints would.
+double spectrumStep(double step, int ticks) =>
+    ticks == 1 ? step : 1 - pow(1 - step, ticks).toDouble();
+
+/// When the spectrum repaints. On T0 and T1 it repaints on the frames the
+/// visualizer draws on ([TierFramePace]): on a 60 Hz screen every third
+/// refresh on T0 and every second on T1, on the same frames as the scene. On
+/// T2 and T3 every tick repaints.
+class SpectrumPace {
+  SpectrumPace([TierFramePace? frames])
+    : _frames = frames ?? TierFramePace.shared;
+
+  final TierFramePace _frames;
+
+  /// The frame time of the last repaint, or a refresh before the first tick
+  /// after a start.
+  Duration? _since;
+
+  /// The tick of the frame at [frameTime] (its vsync time): if the spectrum
+  /// repaints on it, returns the refreshes of a [refreshRate] screen since
+  /// the last repaint, this one included, which the bars move by; returns
+  /// null for a tick it skips. [targetFps] is null where every tick repaints.
+  /// Between repaints the ticker may sleep (TierTickerSleep), so the
+  /// refreshes come from the frame times.
+  int? tick(Duration frameTime, int? targetFps, [double refreshRate = 60]) {
+    final period = Duration(microseconds: (1e6 / refreshRate).round());
+    final since = _since ??= frameTime - period;
+    if (targetFps != null && !_frames.due(frameTime, targetFps)) return null;
+    _since = frameTime;
+    if (targetFps == null) return 1;
+    return max(
+      1,
+      ((frameTime - since).inMicroseconds / period.inMicroseconds).round(),
+    );
+  }
+
+  /// Forgets the last repaint, for a ticker that starts again: its first
+  /// repaint moves the bars by the refreshes since it started.
+  void reset() => _since = null;
+}
+
 class FFTVisualizeState extends State<FFTVisualize>
-    with TickerProviderStateMixin {
-  final radius = 12.0;
-  List<double> _currentFftValues = [];
+    with SingleTickerProviderStateMixin {
+  final _bars = FFTBars();
+  final _pace = SpectrumPace();
+  final _sleep = TierTickerSleep();
+  SpectrumGlow? _glow;
   List<double> _targetFftValues = [];
-  Ticker? _ticker;
+  late final Ticker _ticker = createTicker(_onTick);
   bool _hasData = false;
   int _lastUpdateTime = 0;
   final _registry = FFTVisualizerRegistry();
@@ -89,71 +157,98 @@ class FFTVisualizeState extends State<FFTVisualize>
     super.initState();
 
     _registry.register(this);
+    _loadGlow();
 
     SettingsManager().getValue<String>(kMildSpectrumKey).then((x) {
       if (x == 'true') {
-        setState(() {
-          _mildSpectrum = true;
-        });
+        _mildSpectrum = true;
       }
     });
 
     _mildSpectrumSubscription = SettingsManager().listenValue<String>(
       kMildSpectrumKey,
       (x) {
-        setState(
-          () {
-            _mildSpectrum = x == 'true' ? true : false;
-          },
-        );
+        _mildSpectrum = x == 'true' ? true : false;
       },
     );
 
     _fftSubscription = RealtimeFFT.rustSignalStream.listen((rustSignal) {
       if (!mounted) return;
 
-      setState(() {
-        _targetFftValues = _mildSpectrum
-            ? rustSignal.message.value.map(tanh).toList()
-            : rustSignal.message.value;
-        _lastUpdateTime = DateTime.now().millisecondsSinceEpoch;
-        if (!_hasData) {
-          _hasData = true;
-          if (_ticker?.isTicking == false) {
-            _ticker?.start();
-          }
-        }
-      });
-    });
-
-    _ticker = createTicker((Duration elapsed) {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      if (now - _lastUpdateTime > 168) {
-        if (mounted) {
-          final reduced = _currentFftValues.reduce((a, b) => a + b);
-          if (!_hasData && reduced < 1e-2) {
-            _currentFftValues = List.filled(_currentFftValues.length, 0.0);
-            _ticker?.stop();
-          }
-
-          setState(() {
-            _targetFftValues = List.filled(_currentFftValues.length, 0.0);
-            _hasData = false;
-          });
+      _targetFftValues = _mildSpectrum
+          ? rustSignal.message.value.map(tanh).toList()
+          : rustSignal.message.value;
+      _lastUpdateTime = DateTime.now().millisecondsSinceEpoch;
+      if (!_hasData) {
+        _hasData = true;
+        if (!_ticker.isTicking) {
+          _pace.reset();
+          _ticker.start();
         }
       }
-
-      setState(() {
-        _lerpedFftValues();
-      });
     });
+  }
+
+  /// The frame rate the spectrum keeps to, or null to repaint every tick.
+  int? _targetFps() {
+    try {
+      final tier = context.read<VisualizerTierProvider>().effectiveTier;
+      return tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  void _onTick(Duration elapsed) {
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    final targetFps = _targetFps();
+    final refreshRate = screenRefreshRate(context);
+    final ticks = _pace.tick(frameTime, targetFps, refreshRate);
+    if (targetFps != null) {
+      _sleep.untilDue(_ticker, TierFramePace.shared, targetFps, refreshRate);
+    }
+    if (ticks == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastUpdateTime > 168) {
+      final current = _bars.values;
+      final reduced = current.fold<double>(0.0, (a, b) => a + b);
+      if (!_hasData && reduced < 1e-2) {
+        // The bars have fallen: draw them flat once and stop until the next
+        // spectrum arrives.
+        _bars.values = List.filled(current.length, 0.0);
+        _bars.changed();
+        _sleep.cancel();
+        _ticker.stop();
+        return;
+      }
+
+      _targetFftValues = List.filled(current.length, 0.0);
+      _hasData = false;
+    }
+
+    _lerpedFftValues(ticks);
+    _bars.changed();
+  }
+
+  Future<void> _loadGlow() async {
+    final [bars, glow] = await Future.wait([
+      ui.FragmentProgram.fromAsset('lib/shaders/spectrum_bars.frag'),
+      ui.FragmentProgram.fromAsset('lib/shaders/spectrum_glow.frag'),
+    ]);
+    if (!mounted) return;
+    setState(
+      () => _glow = SpectrumGlow(bars.fragmentShader(), glow.fragmentShader()),
+    );
   }
 
   @override
   dispose() {
+    _glow?.dispose();
     _fftSubscription?.cancel();
     _mildSpectrumSubscription?.cancel();
-    _ticker?.dispose();
+    _sleep.cancel();
+    _ticker.dispose();
+    _bars.dispose();
     _registry.unregister(this);
     _registry.dispose();
     super.dispose();
@@ -169,44 +264,29 @@ class FFTVisualizeState extends State<FFTVisualize>
 
         return OverflowBox(
           maxHeight: parentHeight * 2,
-          alignment: Alignment.topCenter,
+          alignment: widget.alignment,
           child: SizedBox(
             height: parentHeight * 2,
-            child: Opacity(
-              opacity: 0.87,
-              child: ImageFiltered(
-                imageFilter:
-                    ui.ImageFilter.blur(sigmaX: radius, sigmaY: radius),
-                child: CustomPaint(
-                  painter: FFTPainter(_currentFftValues, color),
-                ),
-              ),
-            ),
+            child: CustomPaint(painter: FFTPainter(_bars, color, _glow)),
           ),
         );
       },
     );
   }
 
-  void _lerpedFftValues() {
+  /// Moves the bars towards the spectrum as [ticks] ticks of the per-tick
+  /// step would, so that a slower repaint keeps their speed.
+  void _lerpedFftValues(int ticks) {
     if (_targetFftValues.isEmpty) return;
 
-    if (_currentFftValues.isEmpty) {
-      _currentFftValues = List.filled(_targetFftValues.length, 0.0);
+    var current = _bars.values;
+    if (current.length != _targetFftValues.length) {
+      current = _bars.values = List.filled(_targetFftValues.length, 0.0);
     }
 
-    for (int i = 0; i < _currentFftValues.length; i++) {
-      double current = _currentFftValues[i];
-      double target = _targetFftValues[i];
-
-      if (!current.isFinite) current = 0.0;
-      if (!target.isFinite) target = 0.0;
-
-      _currentFftValues[i] = ui.lerpDouble(
-        current,
-        target,
-        _mildSpectrum ? 0.08 : 0.2,
-      )!;
+    final t = spectrumStep(_mildSpectrum ? 0.08 : 0.2, ticks);
+    for (int i = 0; i < current.length; i++) {
+      current[i] = ui.lerpDouble(current[i], _targetFftValues[i], t)!;
     }
   }
 }
@@ -222,27 +302,244 @@ class _WindowVisibilityObserver extends WidgetsBindingObserver {
   }
 }
 
-class FFTPainter extends CustomPainter {
-  final List<double> fftValues;
-  final Color color;
+/// The spectrum's glow: the bars, Gaussian blurred by [blurSigma] and faded
+/// to [glowOpacity], which two shaders work out in two passes.
+///
+/// The glow used to be the bars drawn into a layer that a blur filter and an
+/// opacity layer went over every frame. The shaders give the same pixels,
+/// drawn only over the bars' bounds grown by three deviations, the area the
+/// blur filter drew into: a frame repaints no more of the screen than the glow
+/// reaches, so a quiet spectrum repaints a low strip.
+///
+/// lib/shaders/spectrum_bars.frag blurs the bars up and down, exactly, at the
+/// middle of each column of an image, sharing each bar between the columns
+/// nearest it. lib/shaders/spectrum_glow.frag then blurs those columns across.
+/// Worked out in one pass, each pixel summed every bar within three
+/// deviations: 59 of the player's 512 bars on a screen 640 pixels wide. In
+/// two, a pixel takes the few bars of its column, and then 25 columns. With
+/// nothing else on the screen of a Radxa ZERO 3, its GPU at 400 MHz, the glow
+/// in two passes loads the GPU 20%, in one 69%, and as the old blur filter
+/// drew it 32%.
+///
+/// The image covers the area's upper half. It is drawn scaled up over that
+/// half, and flipped over the lower half, which mirrors it. A blur of 12
+/// leaves no detail finer than a few pixels, so the image has [resolution]
+/// pixels for each logical pixel, 4 for each deviation: a third, on every
+/// screen. The two passes stay within 1.5 levels of 255 of the blur worked
+/// out exactly, at the full resolution and at a third
+/// (lib/test/widgets/spectrum_glow_test.dart).
+class SpectrumGlow {
+  SpectrumGlow(
+    this._barsShader,
+    this._glowShader, {
+    this.resolution = 4 / blurSigma,
+  });
 
-  FFTPainter(this.fftValues, this.color);
+  static const double blurSigma = 12.0;
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = size.width / fftValues.length;
+  /// The glow's opacity, which keeps it as bright as the glow before the
+  /// shaders on the kiosk of a Radxa ZERO 3: a screen 640 pixels wide at a
+  /// pixel ratio of 1.
+  ///
+  /// That glow drew the bars as lines, one after another, at an opacity of
+  /// 0.87. Under Skia, two lines that share a pixel each cover part of it,
+  /// and blending the second over the first leaves seams: how much they take
+  /// off moves with a bar's width in pixels and with where the window sits
+  /// on the pixel grid. The shaders draw the bars whole. On the kiosk, the
+  /// one place where the old glow had a single look, it was 0.891 of theirs
+  /// at 0.87 (on the board, the same spectrum drawn both ways), so the glow
+  /// takes 0.87 * 0.891. On desktops under Skia the old glow lost 4 to 6% at
+  /// a pixel ratio of 1 and up to 4% at 2, and under Impeller nothing, so
+  /// there the glow is up to 11% fainter than it was.
+  static const double glowOpacity = 0.775;
 
-    final midY = size.height / 2;
+  /// The bars the shaders take: the player sends 512 bands, the magnitudes of
+  /// a 512 point FFT (playback/src/internal.rs). lib/shaders/spectrum_bars.frag
+  /// holds no more, so a longer spectrum fails an assertion here, as missing
+  /// bands would leave the glow without them.
+  static const int maxBars = 512;
 
-    for (int i = 0; i < fftValues.length; i++) {
-      final x = i * (size.width / fftValues.length);
-      final y = fftValues[i] * size.height / 2;
-      canvas.drawLine(Offset(x, midY - y), Offset(x, midY + y), paint);
+  /// The columns on each side that lib/shaders/spectrum_glow.frag can take
+  /// in.
+  static const int maxReach = 72;
+
+  /// The reads lib/shaders/spectrum_glow.frag holds room for, four to an
+  /// entry of its arrays: the middle column, then [maxReach] columns on each
+  /// side two to a read, rounded up to whole entries.
+  static const int _glowReads = 40;
+
+  /// lib/shaders/spectrum_bars.frag, the first pass.
+  final ui.FragmentShader _barsShader;
+
+  /// lib/shaders/spectrum_glow.frag, the second pass.
+  final ui.FragmentShader _glowShader;
+
+  /// The pixels of the glow's image for each logical pixel.
+  final double resolution;
+
+  /// The images the last frame drew, kept until the next one replaces them:
+  /// the columns of the first pass and the glow of the second.
+  ui.Image? _lastColumns;
+  ui.Image? _lastImage;
+
+  /// The size in pixels of the image the last frame drew.
+  @visibleForTesting
+  Size? get lastImageSize => _lastImage == null
+      ? null
+      : Size(_lastImage!.width.toDouble(), _lastImage!.height.toDouble());
+
+  /// Draws the glow of [values] over [size].
+  void paint(Canvas canvas, Size size, List<double> values, Color color) {
+    if (values.isEmpty) return;
+    assert(
+      values.length <= maxBars,
+      'The glow draws $maxBars bands at most, but the spectrum has '
+      '${values.length}.',
+    );
+
+    final barWidth = size.width / values.length;
+    final middle = size.height / 2;
+    final count = min(values.length, maxBars);
+    final alpha = color.a * glowOpacity;
+
+    var tallest = 0.0;
+    for (int i = 0; i < maxBars; i++) {
+      final halfHeight = i < count ? (values[i] * size.height / 2).abs() : 0.0;
+      _barsShader.setFloat(i, halfHeight);
+      tallest = max(tallest, halfHeight);
     }
+    if (tallest == 0) return;
+    _barsShader
+      ..setFloat(maxBars, barWidth)
+      ..setFloat(maxBars + 1, middle)
+      ..setFloat(maxBars + 2, count.toDouble())
+      ..setFloat(maxBars + 3, blurSigma)
+      ..setFloat(maxBars + 4, 1 / resolution);
+
+    // The glow below the middle line is the glow above it upside down. The
+    // image covers the upper half of the area the blur filter drew into, and
+    // is drawn a second time flipped over the lower half, so the shaders work
+    // out half the pixels. The half is grown to whole pixels of the image,
+    // counted up from the middle line, where the two halves meet.
+    final reach = 3 * blurSigma;
+    final left = ((-barWidth / 2 - reach) * resolution).floor();
+    final right = (((count - 0.5) * barWidth + reach) * resolution).ceil();
+    final width = right - left;
+    final height = ((tallest + reach) * resolution).ceil();
+    final upper = Rect.fromLTRB(
+      left / resolution,
+      middle - height / resolution,
+      right / resolution,
+      middle,
+    );
+    final source = Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
+
+    // The first pass reads the coordinates before the scaling, so each pixel
+    // of its image is the bars at the middle of the block it stands for.
+    final barsRecorder = ui.PictureRecorder();
+    Canvas(barsRecorder)
+      ..scale(resolution)
+      ..translate(-upper.left, -upper.top)
+      ..drawRect(upper, Paint()..shader = _barsShader);
+    final barsPicture = barsRecorder.endRecording();
+    final columns = barsPicture.toImageSync(width, height);
+    barsPicture.dispose();
+
+    // The first pass's tent spreads each bar as a Gaussian of 1 / sqrt(6)
+    // columns does; the blur across leaves that out, so that the two spread
+    // it by the glow's deviation.
+    final columnSigma = sqrt(pow(blurSigma * resolution, 2) - 1 / 6);
+    final columnReach = (3 * columnSigma).ceil();
+    assert(
+      columnReach <= maxReach,
+      'The glow blurs $maxReach columns across at most, but a resolution of '
+      '$resolution needs $columnReach.',
+    );
+    // The weights of the columns 0..columnReach from the middle, and the
+    // reads that take them: the middle column alone, then each pair of
+    // neighbours (2k - 1, 2k) on either side in one bilinear read at the point
+    // where their weights balance (a last column without a neighbour is read
+    // alone, at its own middle).
+    final weights = [
+      for (int offset = 0; offset <= columnReach; offset++)
+        exp(-0.5 * pow(offset / columnSigma, 2)),
+    ];
+    final total =
+        weights[0] + 2 * weights.skip(1).fold<double>(0.0, (a, b) => a + b);
+    final pairs = (columnReach + 1) ~/ 2;
+    _glowShader
+      ..setFloat(0, 0.0)
+      ..setFloat(_glowReads, weights[0] / total);
+    for (int i = 1; i < _glowReads; i++) {
+      final near = 2 * i - 1;
+      final far = 2 * i;
+      final wNear = near <= columnReach ? weights[near] : 0.0;
+      final wFar = far <= columnReach ? weights[far] : 0.0;
+      final w = wNear + wFar;
+      _glowShader
+        ..setFloat(i, w > 0 ? (near * wNear + far * wFar) / w : 0.0)
+        ..setFloat(_glowReads + i, w / total);
+    }
+    _glowShader
+      ..setFloat(2 * _glowReads, color.r * alpha)
+      ..setFloat(2 * _glowReads + 1, color.g * alpha)
+      ..setFloat(2 * _glowReads + 2, color.b * alpha)
+      ..setFloat(2 * _glowReads + 3, alpha)
+      ..setFloat(2 * _glowReads + 4, width.toDouble())
+      ..setFloat(2 * _glowReads + 5, height.toDouble())
+      ..setFloat(2 * _glowReads + 6, pairs.toDouble());
+    _glowShader.setImageSampler(0, columns, filterQuality: FilterQuality.low);
+    final glowRecorder = ui.PictureRecorder();
+    Canvas(glowRecorder).drawRect(source, Paint()..shader = _glowShader);
+    final glowPicture = glowRecorder.endRecording();
+    final image = glowPicture.toImageSync(width, height);
+    glowPicture.dispose();
+
+    // Antialiased, the two halves would each cover part of a row of pixels
+    // that the middle line crosses, and blending one over the other would
+    // leave that row darker. Without, each pixel is in one half. The image's
+    // other edges are 3 deviations from the bars, where the glow is under
+    // half a level.
+    final paint = Paint()
+      ..filterQuality = FilterQuality.low
+      ..isAntiAlias = false;
+    canvas
+      ..drawImageRect(image, source, upper, paint)
+      ..save()
+      ..translate(0, 2 * middle)
+      ..scale(1, -1)
+      ..drawImageRect(image, source, upper, paint)
+      ..restore();
+    _lastColumns?.dispose();
+    _lastColumns = columns;
+    _lastImage?.dispose();
+    _lastImage = image;
   }
 
+  void dispose() {
+    _lastColumns?.dispose();
+    _lastImage?.dispose();
+    _barsShader.dispose();
+    _glowShader.dispose();
+  }
+}
+
+class FFTPainter extends CustomPainter {
+  FFTPainter(this.bars, this.color, this.glow) : super(repaint: bars);
+
+  final FFTBars bars;
+  final Color color;
+
+  /// The glow, or null while its shaders load.
+  final SpectrumGlow? glow;
+
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+  void paint(Canvas canvas, Size size) =>
+      glow?.paint(canvas, size, bars.values, color);
+
+  @override
+  bool shouldRepaint(FFTPainter oldDelegate) =>
+      oldDelegate.bars != bars ||
+      oldDelegate.color != color ||
+      oldDelegate.glow != glow;
 }

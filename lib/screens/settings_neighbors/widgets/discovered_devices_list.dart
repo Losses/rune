@@ -8,17 +8,18 @@ import '../../../bindings/bindings.dart';
 import '../../../utils/l10n.dart';
 import '../../../widgets/settings/settings_tile_title.dart';
 
-import '../utils/show_fingerprint_quiz_dialog.dart';
-
 class DiscoveredDevicesList extends StatefulWidget {
   const DiscoveredDevicesList({
     super.key,
-    required this.onPaired,
-    required this.onAnswered,
+    required this.onSelected,
+    this.initialDevices,
   });
 
-  final void Function() onPaired;
-  final void Function(DiscoveredDeviceMessage, bool?) onAnswered;
+  /// Called when the user chooses to pair with a device that has an address.
+  final void Function(DiscoveredDeviceMessage) onSelected;
+
+  /// Devices to show without discovering any, for a preview.
+  final List<DiscoveredDeviceMessage>? initialDevices;
 
   @override
   State<DiscoveredDevicesList> createState() => _DiscoveredDevicesListState();
@@ -29,19 +30,25 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
   List<DiscoveredDeviceMessage> _devices = [];
   Timer? _pollingTimer;
   StreamSubscription? _responseSubscription;
-  late StreamSubscription<RustSignalPack<GetDiscoveredDeviceResponse>>
-      _subscription;
+  StreamSubscription<RustSignalPack<GetDiscoveredDeviceResponse>>?
+  _subscription;
 
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialDevices;
+    if (initial != null) {
+      _devices = initial;
+      return;
+    }
     _startListening();
     _startDiscovery();
   }
 
   void _startListening() {
-    _subscription =
-        GetDiscoveredDeviceResponse.rustSignalStream.listen(_onData);
+    _subscription = GetDiscoveredDeviceResponse.rustSignalStream.listen(
+      _onData,
+    );
   }
 
   void _startDiscovery() {
@@ -68,9 +75,11 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
     _pollingTimer?.cancel();
     _responseSubscription?.cancel();
 
-    final stopRequest = StopListeningRequest();
-    stopRequest.sendSignalToRust();
-    _subscription.cancel();
+    if (widget.initialDevices == null) {
+      final stopRequest = StopListeningRequest();
+      stopRequest.sendSignalToRust();
+      _subscription?.cancel();
+    }
 
     super.dispose();
   }
@@ -102,11 +111,13 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     Button(
-                      onPressed: () => _handlePairDevice(device),
+                      onPressed: device.addresses.isEmpty
+                          ? null
+                          : () => widget.onSelected(device),
                       child: Text(s.pair),
                     ),
                   ],
-                )
+                ),
               ],
             ),
           ),
@@ -117,30 +128,21 @@ class _DiscoveredDevicesListState extends State<DiscoveredDevicesList> {
       },
     );
   }
-
-  void _handlePairDevice(DiscoveredDeviceMessage device) async {
-    if (device.ips.isNotEmpty) {
-      widget.onPaired();
-      final result = await showFingerprintQuizDialog(context, device.ips.first);
-
-      widget.onAnswered(device, result);
-    }
-  }
 }
 
-IconData deviceTypeToIcon(String deviceType) {
+IconData deviceTypeToIcon(DeviceTypeMessage deviceType) {
   switch (deviceType) {
-    case "Mobile":
+    case DeviceTypeMessage.mobile:
       return Symbols.smartphone;
-    case "Desktop":
+    case DeviceTypeMessage.desktop:
       return Symbols.computer;
-    case "Web":
+    case DeviceTypeMessage.web:
       return Symbols.public;
-    case "Headless":
+    case DeviceTypeMessage.headless:
       return Symbols.psychology_alt;
-    case "Server":
+    case DeviceTypeMessage.server:
       return Symbols.host;
-    default:
+    case DeviceTypeMessage.unknown:
       return Symbols.help;
   }
 }

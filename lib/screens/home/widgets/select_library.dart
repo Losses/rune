@@ -1,14 +1,17 @@
-import 'dart:io';
-
 import 'package:flutter_svg/svg.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../../utils/apple_music_sign_in.dart';
+import '../../../utils/l10n.dart';
 import '../../../utils/router/navigation.dart';
+import '../../../utils/library_ui/library_ui_state.dart';
+import '../../../bindings/bindings.dart';
 import '../../../utils/dialogs/failed_to_initialize_library.dart';
+import '../../../utils/library_sign_in.dart';
 import '../../../widgets/settings/settings_button.dart';
-import '../../../providers/library_path.dart';
+import '../../../providers/library_registry.dart';
 import '../../../providers/responsive_providers.dart';
 
 import '../../settings_library/widgets/add_library_setting_button.dart';
@@ -21,31 +24,25 @@ class SelectLibraryPage extends StatefulWidget {
 }
 
 class _SelectLibraryPageState extends State<SelectLibraryPage> {
-  bool requested = false;
-  List<String> allOpenedFiles = [];
-
-  @override
-  void didChangeDependencies() {
-    if (requested) return;
-
-    final libraryPath =
-        Provider.of<LibraryPathProvider>(context, listen: false);
-
-    setState(() {
-      allOpenedFiles = libraryPath.getLLPaths().map((x) => x.rawPath).toList();
-    });
-
-    super.didChangeDependencies();
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
 
     final r = Provider.of<ResponsiveProvider>(context);
 
-    final libraryPath =
-        Provider.of<LibraryPathProvider>(context, listen: false);
+    final registry = Provider.of<LibraryRegistryProvider>(context);
+    final records = registry.records
+        .where(
+          (record) => switch (record.kind) {
+            LibraryRecordKindSummaryLocal() ||
+            LibraryRecordKindSummaryReplica() ||
+            LibraryRecordKindSummarySubsonic() ||
+            LibraryRecordKindSummaryOpenDal() ||
+            LibraryRecordKindSummaryAppleMusic() => true,
+            _ => false,
+          },
+        )
+        .toList();
 
     return Center(
       child: ConstrainedBox(
@@ -67,7 +64,7 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                   DeviceType.band,
                   DeviceType.belt,
                   DeviceType.car,
-                  DeviceType.station
+                  DeviceType.station,
                 ],
                 builder: (context, activeBreakpoint) {
                   switch (activeBreakpoint) {
@@ -89,8 +86,11 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                   child: SizedBox(
                     width: double.maxFinite,
                     child: ListView.builder(
+                      // The list is in the middle of the window, not at its
+                      // edges.
+                      padding: EdgeInsets.zero,
                       shrinkWrap: true,
-                      itemCount: allOpenedFiles.length + 1,
+                      itemCount: records.length + 1,
                       itemBuilder: (context, index) {
                         if (index == 0) {
                           return const AddLibrarySettingButton(
@@ -99,35 +99,56 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                           );
                         }
 
-                        final itemPath = allOpenedFiles[index - 1];
-
-                        String fileName = File(itemPath).uri.pathSegments.last;
+                        final record = records[index - 1];
+                        final itemPath = switch (record.kind) {
+                          LibraryRecordKindSummaryLocal(:final path) => path,
+                          _ => '',
+                        };
+                        final fileName = switch (record.kind) {
+                          LibraryRecordKindSummaryReplica() ||
+                          LibraryRecordKindSummarySubsonic() ||
+                          LibraryRecordKindSummaryOpenDal() ||
+                          LibraryRecordKindSummaryAppleMusic() => record.alias,
+                          _ => localFolderName(itemPath),
+                        };
 
                         return SettingsButton(
-                          icon: Symbols.folder,
+                          icon: switch (record.kind) {
+                            LibraryRecordKindSummarySubsonic() ||
+                            LibraryRecordKindSummaryAppleMusic() =>
+                              Symbols.music_note,
+                            LibraryRecordKindSummaryOpenDal() => Symbols.cloud,
+                            _ => Symbols.folder,
+                          },
                           title: fileName,
-                          subtitle: allOpenedFiles[index - 1],
+                          subtitle: switch (record.kind) {
+                            LibraryRecordKindSummarySubsonic(:final endpoint) ||
+                            LibraryRecordKindSummaryOpenDal(
+                              :final endpoint,
+                            ) => endpoint,
+                            LibraryRecordKindSummaryAppleMusic() =>
+                              appleMusicSubtitleText(S.of(context)),
+                            _ => describeLibraryPath(S.of(context), itemPath),
+                          },
                           onPressed: () async {
-                            final path = allOpenedFiles[index - 1];
-
-                            final (switched, cancelled, error) =
-                                await libraryPath.setLibraryPath(
-                              context,
-                              path,
-                              null,
-                            );
-
-                            if (switched) {
+                            try {
+                              // A sign-in the user was told about and closed
+                              // leaves them here.
+                              if (!await openLibraryWithSignIn(
+                                context,
+                                registry,
+                                record.recordId,
+                              )) {
+                                return;
+                              }
                               $$replace('/library');
-                              return;
+                            } catch (error) {
+                              if (!context.mounted) return;
+                              await showFailedToInitializeLibrary(
+                                context,
+                                libraryFailureMessage(S.of(context), error),
+                              );
                             }
-                            if (cancelled) return;
-                            if (!context.mounted) return;
-
-                            await showFailedToInitializeLibrary(
-                              context,
-                              error,
-                            );
                           },
                         );
                       },
