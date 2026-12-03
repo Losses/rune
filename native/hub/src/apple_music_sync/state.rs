@@ -73,6 +73,18 @@ pub(crate) struct PendingCreate {
     pub(crate) group: String,
     /// The songs it was made with, by song key, in order.
     pub(crate) tracks: Vec<String>,
+    /// The Apple playlists of its name there were when it was asked for, none of which is the
+    /// answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) before: Vec<String>,
+    /// The mark of the library it was asked of, whose account alone may hold the answer; None
+    /// when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account: Option<AccountMark>,
+    /// Whether a sync found no answer to it once already: Apple may list a playlist it made
+    /// only a while later, so the next sync that finds none asks for it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) waited: bool,
 }
 
 impl Default for SyncState {

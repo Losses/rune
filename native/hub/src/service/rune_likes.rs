@@ -142,6 +142,41 @@ impl RuneLikes {
             .await
     }
 
+    /// Sets each of `songs` as `set_many` does, unless what the store holds of it, under any of
+    /// its keys, is no longer what `before`, a list of the store read earlier, held: a song the
+    /// user decided about since keeps what the user made of it. Answers, for each song, whether
+    /// it was set.
+    pub(crate) async fn set_many_unless_changed(
+        &self,
+        songs: Vec<(Vec<String>, bool)>,
+        before: &Arc<Vec<StoredLike>>,
+    ) -> Result<Vec<bool>> {
+        if songs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let before = Arc::clone(before);
+        self.store
+            .change(move |likes| {
+                Ok(songs
+                    .into_iter()
+                    .map(|(keys, liked)| {
+                        let of = |list: &[StoredLike]| -> Vec<StoredLike> {
+                            list.iter()
+                                .filter(|like| keys.contains(&like.id))
+                                .cloned()
+                                .collect()
+                        };
+                        let unchanged = of(&before) == of(likes);
+                        if unchanged {
+                            set_in(likes, &keys, liked);
+                        }
+                        unchanged
+                    })
+                    .collect())
+            })
+            .await
+    }
+
     /// Likes the songs `songs`, given oldest first, that the store never heard of, as older than
     /// everything it knows: a song liked or unliked here meanwhile keeps what the user made of it.
     /// Each song is given by the keys it is known by (see `is_liked`) and is kept under the first;
