@@ -29,8 +29,8 @@ pub(crate) struct SyncState {
     /// user deleted, and those deleted on Apple whose Rune playlist Rune keeps as its own.
     #[serde(default)]
     pub(crate) deleted_apple_playlists: BTreeSet<String>,
-    /// The Apple playlist that holds the catalog songs Rune's mixes and likes name that are
-    /// nowhere else in the user's Apple Music, once one was made or found.
+    /// The Apple playlist that holds the catalog songs Rune's mixes play that are nowhere else
+    /// in the user's Apple Music, once one was made or found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) holding_playlist_id: Option<String>,
     /// The songs Rune likes that Apple dislikes, which stay liked in Rune only, by song key, so
@@ -43,6 +43,31 @@ pub(crate) struct SyncState {
     /// Whether a sync was made, after which an import adds nothing to the state.
     #[serde(default)]
     pub(crate) synced: bool,
+    /// The Apple playlists bound to Rune's that Apple no longer listed, many at once, or listed
+    /// none at all, which a sync does not believe at once: they are deleted in Rune only when
+    /// the next sync finds them missing again and Apple answers 404 for each.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) pending_deletes: BTreeSet<String>,
+    /// The Apple playlists bound to Rune's that read empty while they held songs, as Apple
+    /// answers for a while for one it is still making consistent: emptied in Rune only when the
+    /// next sync reads them empty again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) pending_empty: BTreeSet<String>,
+    /// The Rune playlists a sync asked Apple to make and did not hear back about, which may be
+    /// on Apple all the same: the next sync binds such a one to it rather than make it twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_creates: Vec<PendingCreate>,
+}
+
+/// A Rune playlist a sync asked Apple to make, as it was asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingCreate {
+    pub(crate) rune_id: String,
+    pub(crate) name: String,
+    /// The group of the folder it was made in (see `folders`).
+    pub(crate) group: String,
+    /// The songs it was made with, by song key, in order.
+    pub(crate) tracks: Vec<String>,
 }
 
 impl Default for SyncState {
@@ -56,6 +81,9 @@ impl Default for SyncState {
             kept_likes: BTreeSet::new(),
             account: None,
             synced: false,
+            pending_deletes: BTreeSet::new(),
+            pending_empty: BTreeSet::new(),
+            pending_creates: Vec::new(),
         }
     }
 }
@@ -102,16 +130,15 @@ impl AccountMark {
     }
 
     /// Whether a library that holds `songs` and `playlists` is of the account this marks. A mark
-    /// without ids, or a library without any, cannot tell, and counts as the same account.
+    /// without ids cannot tell, and counts as the same account; a library without any of its
+    /// ids, an empty one too, is another account's.
     pub(crate) fn matches(
         &self,
         songs: &std::collections::HashSet<&str>,
         playlists: &std::collections::HashSet<&str>,
     ) -> bool {
         let known = !self.songs.is_empty() || !self.playlists.is_empty();
-        let holds_any = !songs.is_empty() || !playlists.is_empty();
         !known
-            || !holds_any
             || self.songs.iter().any(|id| songs.contains(id.as_str()))
             || self
                 .playlists
@@ -139,9 +166,41 @@ pub(crate) struct PlaylistBase {
     pub(crate) apple_tracks: Vec<String>,
     /// The songs of the Rune playlist, by song key, in order.
     pub(crate) rune_tracks: Vec<String>,
+    /// The songs appended to the Apple playlist since it was read, by song key, in order, which
+    /// count as Apple's once a read shows them (see `confirm_appended`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) appended: Vec<String>,
 }
 
 impl PlaylistBase {
+    /// The songs of the Apple playlist as the last sync left it, with those it appended that
+    /// `apple`, the songs Apple has now, shows, in order; and how many appended songs it does
+    /// not show, which Apple did not take: they stay in Rune, as songs the next sync does not
+    /// append again, and are not taken for songs Apple removed.
+    pub(crate) fn confirm_appended(&self, apple: &[String]) -> (Vec<String>, usize) {
+        let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for key in apple {
+            *left.entry(key.as_str()).or_default() += 1;
+        }
+        for key in &self.apple_tracks {
+            if let Some(count) = left.get_mut(key.as_str()) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        let mut confirmed = self.apple_tracks.clone();
+        let mut missing = 0;
+        for key in &self.appended {
+            match left.get_mut(key.as_str()) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    confirmed.push(key.clone());
+                }
+                _ => missing += 1,
+            }
+        }
+        (confirmed, missing)
+    }
+
     /// Whether `playlist` is as this left it: what the user did since may not be lost.
     pub(crate) fn unchanged(&self, playlist: &StoredPlaylist, keys: &SongKeys) -> bool {
         playlist.name == self.rune_name
@@ -349,6 +408,51 @@ mod tests {
         // A catalog id given later does not replace the first one known.
         keys.note("i.a", Some("999"));
         assert_eq!(keys.key("i.a"), "catalog:100");
+    }
+
+    #[test]
+    fn a_mark_tells_another_account_by_ids_it_does_not_share() {
+        use std::collections::HashSet;
+        let mark = AccountMark::of(["i.1", "i.2", "catalog:9"], ["p.a", "pl.catalog"]);
+        assert_eq!(mark.songs, ["i.1", "i.2"]);
+        assert_eq!(mark.playlists, ["p.a"]);
+        let set = |ids: &[&'static str]| ids.iter().copied().collect::<HashSet<&str>>();
+        assert!(mark.matches(&set(&["i.2", "i.9"]), &set(&[])));
+        assert!(mark.matches(&set(&[]), &set(&["p.a"])));
+        assert!(!mark.matches(&set(&["i.9"]), &set(&["p.z"])));
+        // An empty library holds none of its ids.
+        assert!(!mark.matches(&set(&[]), &set(&[])));
+        // A mark of an empty library cannot tell.
+        let blank = AccountMark::of([], []);
+        assert!(blank.matches(&set(&["i.9"]), &set(&[])));
+    }
+
+    #[test]
+    fn songs_appended_count_once_a_read_shows_them() {
+        let base = PlaylistBase {
+            apple_id: "p".into(),
+            rune_id: "r".into(),
+            name: "N".into(),
+            group: "G".into(),
+            rune_name: "N".into(),
+            rune_group: "G".into(),
+            can_edit: true,
+            apple_tracks: vec!["a".into(), "b".into()],
+            rune_tracks: Vec::new(),
+            appended: vec!["c".into(), "a".into(), "d".into()],
+        };
+        let keys = |list: &str| {
+            list.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            base.confirm_appended(&keys("a b c a d")),
+            (keys("a b c a d"), 0)
+        );
+        // A second "a" Apple does not show, nor "d".
+        assert_eq!(base.confirm_appended(&keys("a b c")), (keys("a b c"), 2));
+        assert_eq!(base.confirm_appended(&[]), (keys("a b"), 3));
     }
 
     #[test]

@@ -287,13 +287,19 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
     return (signedIn, notice);
   }
 
-  /// Saves whether the Apple Music library of [recordId] syncs Rune's mixes,
-  /// and tells here when that fails.
-  Future<void> _setAppleMusicSyncMixes(String recordId, bool enabled) async {
+  /// Saves whether the Apple Music library of [recordId], whose record says
+  /// [recorded], syncs Rune's mixes, and tells here when that fails, as while
+  /// the library waits to be told whose its records are.
+  Future<void> _setAppleMusicSyncMixes(
+    String recordId,
+    bool enabled,
+    bool? recorded,
+  ) async {
     try {
       await context.read<LibraryManagerProvider>().setAppleMusicSyncMixes(
         recordId,
         enabled,
+        recorded: recorded,
       );
     } catch (error) {
       if (!mounted) return;
@@ -646,6 +652,7 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                         _setAppleMusicSyncMixes(
                                           record.recordId,
                                           enabled,
+                                          record.syncMixes,
                                         ),
                                   ),
                                 ],

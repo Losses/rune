@@ -268,6 +268,8 @@ async fn release(binding: &AppleMusicBinding, taken: bool) {
     binding.records_held.store(false, Ordering::SeqCst);
     if taken {
         binding.content_changed();
+        // The list of records shows what the records taken over hold, as their sync settings.
+        binding.tell_records_changed();
     }
 }
 

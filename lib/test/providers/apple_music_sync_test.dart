@@ -170,7 +170,7 @@ void main() {
     expect(manager.appleMusicSyncMixes('a', null), isFalse);
     expect(manager.appleMusicSyncMixes('a', true), isTrue);
 
-    final save = manager.setAppleMusicSyncMixes('a', true);
+    final save = manager.setAppleMusicSyncMixes('a', true, recorded: false);
     expect(manager.isSavingAppleMusicSyncMixes('a'), isTrue);
     expect(manager.appleMusicSyncMixes('a', false), isTrue);
     // A second change while one is saved is not made.
@@ -183,10 +183,27 @@ void main() {
     // Saved here, it is shown before the record catches up.
     expect(manager.appleMusicSyncMixes('a', false), isTrue);
 
-    final failed = manager.setAppleMusicSyncMixes('a', false);
+    final failed = manager.setAppleMusicSyncMixes(
+      'a',
+      false,
+      recorded: false,
+    );
     saving.removeAt(0).completeError(TimeoutException('no answer'));
     await expectLater(failed, throwsA(isA<TimeoutException>()));
     expect(manager.isSavingAppleMusicSyncMixes('a'), isFalse);
     expect(manager.appleMusicSyncMixes('a', false), isTrue);
+  });
+
+  test('a choice saved here yields once the record changes', () async {
+    final save = manager.setAppleMusicSyncMixes('a', true, recorded: false);
+    saving.removeAt(0).complete();
+    await save;
+    // The hub has not told the record yet.
+    expect(manager.appleMusicSyncMixes('a', false), isTrue);
+    // It tells it.
+    expect(manager.appleMusicSyncMixes('a', true), isTrue);
+    // Records taken over tell another choice, which stands.
+    expect(manager.appleMusicSyncMixes('a', false), isFalse);
+    expect(manager.appleMusicSyncMixes('a', null), isFalse);
   });
 }

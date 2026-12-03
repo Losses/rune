@@ -252,8 +252,7 @@ pub struct AppleMusicSyncSummary {
     pub tracks_pulled: u32,
     /// Songs removed from Rune playlists, or moved, as on Apple Music.
     pub tracks_removed: u32,
-    /// Catalog songs of Rune's mixes and likes added to the playlist that holds them on Apple
-    /// Music.
+    /// Catalog songs Rune's mixes play added to the playlist that holds them on Apple Music.
     pub holding_tracks_pushed: u32,
     /// Songs that could not be written to Apple Music, as Apple has no song to name them by.
     pub unsynced_tracks: u32,
@@ -303,8 +302,8 @@ pub struct SetAppleMusicSyncMixesResponse {
 }
 
 /// Syncs the Apple Music library of the record `library_id` with the user's Apple Music account
-/// now: likes both ways, playlists both ways as far as Apple's API allows, and the catalog songs
-/// Rune's mixes and likes hold. The answer comes when the sync has ended.
+/// now: likes both ways, playlists both ways as far as Apple's API allows, and, when the user lets
+/// them, the catalog songs Rune's mixes play. The answer comes when the sync has ended.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SyncAppleMusicLibraryRequest {
     /// The record id of the Apple Music library.

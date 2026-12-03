@@ -370,6 +370,27 @@ impl AppleMusicClient {
         self.library_resource(&path, &[], "library playlist").await
     }
 
+    /// `GET /v1/me/library/playlists/{id}`: whether the library holds the playlist, which is
+    /// None only when Apple answers 404: an answer without the playlist that is not a 404 tells
+    /// nothing, and fails as an unexpected answer.
+    pub async fn find_library_playlist(&self, id: &str) -> Result<Option<LibraryPlaylist>> {
+        let path = format!("/v1/me/library/playlists/{}", segment(id));
+        match self
+            .execute_json::<Page<LibraryPlaylist>>(Method::GET, &path, None, Auth::User)
+            .await
+        {
+            Ok(page) => match page.data.into_iter().next() {
+                Some(playlist) => Ok(Some(playlist)),
+                None => Err(Error::Api {
+                    status: 200,
+                    errors: Vec::new(),
+                }),
+            },
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// `GET /v1/me/library/playlists/{id}/tracks`: the tracks of a playlist,
     /// 100 per request. Apple answers 404 for a playlist without tracks.
     pub fn library_playlist_tracks(&self, id: &str) -> BoxStream<'static, Result<LibrarySong>> {

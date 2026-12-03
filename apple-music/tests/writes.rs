@@ -419,3 +419,47 @@ async fn a_playlist_that_cannot_be_appended_to_fails_typed() {
         Err(Error::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn a_playlist_is_gone_only_when_apple_answers_404() {
+    let server = FixtureServer::start().await;
+    server
+        .on(
+            "GET",
+            "/v1/me/library/playlists/p.there",
+            Reply::json(json!({"data": [{"id": "p.there", "type": "library-playlists"}]})),
+        )
+        .on(
+            "GET",
+            "/v1/me/library/playlists/p.gone",
+            Reply::fixture_status(404, "error_not_found.json"),
+        )
+        .on(
+            "GET",
+            "/v1/me/library/playlists/p.blank",
+            Reply::json(json!({"data": []})),
+        )
+        .on(
+            "GET",
+            "/v1/me/library/playlists/p.down",
+            Reply::fixture_status(503, "error_server.json"),
+        );
+    let c = client(&server, TestTokens::new());
+
+    assert_eq!(
+        c.find_library_playlist("p.there")
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some("p.there".to_owned())
+    );
+    assert!(c.find_library_playlist("p.gone").await.unwrap().is_none());
+    assert!(matches!(
+        c.find_library_playlist("p.blank").await,
+        Err(Error::Api { status: 200, .. })
+    ));
+    assert!(matches!(
+        c.find_library_playlist("p.down").await,
+        Err(Error::Server { status: 503, .. })
+    ));
+}

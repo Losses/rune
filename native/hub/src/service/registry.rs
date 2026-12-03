@@ -10,7 +10,7 @@ use apple_music::{AppleMusicClient, RetryPolicy, TokenSource};
 use database::library_registry::{LibraryRecordId, LibraryRegistry, ServiceKind};
 
 use crate::access_policy::RuneAccessPolicy;
-use crate::apple_music_binding::{AppleMusicBinding, Tokens, verified_tokens};
+use crate::apple_music_binding::{AppleMusicBinding, RecordsChanged, Tokens, verified_tokens};
 use crate::messages::{RegisterLibraryFailureKind, ServiceSignIn};
 use crate::service::{ServiceBinding, lrclib::Lrclib, platform_host, reach::Reach};
 use crate::utils::Broadcaster;
@@ -164,6 +164,9 @@ pub(crate) struct ServiceRegistry {
     /// How many times the library of each record was signed out, so that a sign-in that began
     /// before a sign-out does not undo it (see `sign_in_since`).
     sign_outs: Mutex<HashMap<LibraryRecordId, u64>>,
+    /// Tells the UI the list of records changed, which a binding asks for (see
+    /// `AppleMusicBinding::tell_records_changed`); none until the node gives one.
+    records_changed: std::sync::OnceLock<RecordsChanged>,
 }
 
 impl ServiceRegistry {
@@ -183,6 +186,7 @@ impl ServiceRegistry {
             apple_music: Mutex::default(),
             reach: Mutex::default(),
             sign_outs: Mutex::default(),
+            records_changed: std::sync::OnceLock::new(),
         }
     }
 
@@ -228,6 +232,11 @@ impl ServiceRegistry {
         }
     }
 
+    /// Gives what tells the UI the list of records changed, to every binding made from now on.
+    pub(crate) fn set_records_changed(&self, records_changed: RecordsChanged) {
+        let _ = self.records_changed.set(records_changed);
+    }
+
     /// The Apple Music binding of the library of `record_id`, made if this device holds none yet,
     /// as `hold` makes it.
     pub(crate) fn hold_apple_music(&self, record_id: LibraryRecordId) -> Arc<AppleMusicBinding> {
@@ -243,6 +252,9 @@ impl ServiceRegistry {
                 Arc::clone(&self.setup.clock),
             )
         }));
+        if made && let Some(records_changed) = self.records_changed.get() {
+            binding.set_records_changed(Arc::clone(records_changed));
+        }
         if made
             && binding.availability_follows_connectivity()
             && let Some(host) = platform_host(binding.service())

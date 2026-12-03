@@ -244,6 +244,9 @@ pub(crate) struct RecommendedMix {
     pub(crate) cover: Option<String>,
 }
 
+/// Tells the UI the list of library records changed.
+pub(crate) type RecordsChanged = Arc<dyn Fn() + Send + Sync>;
+
 /// The recommendation groups in Apple's order, each a title with the ids of its mixes.
 pub(crate) type MixGroups = Vec<(String, Vec<i32>)>;
 
@@ -1130,6 +1133,9 @@ pub(crate) struct AppleMusicBinding {
     /// The sync with the user's Apple Music account under way, if any, and the lock that keeps
     /// a sync and an import from running beside each other (see `apple_music_sync`).
     pub(crate) sync: SyncSlot,
+    /// Tells the UI the list of library records changed, as what the binding's records hold
+    /// shows in it (see `tell_records_changed`); none until the node gives one.
+    records_changed: Mutex<Option<RecordsChanged>>,
     /// The clock the kept lists age by.
     clock: Arc<dyn Clock>,
 }
@@ -1263,6 +1269,7 @@ impl AppleMusicBinding {
                 reach: Mutex::default(),
                 content_change: Mutex::default(),
                 sync: SyncSlot::default(),
+                records_changed: Mutex::default(),
                 clock,
             }
         })
@@ -1333,6 +1340,20 @@ impl AppleMusicBinding {
                 }
             }
         });
+    }
+
+    /// Sets what tells the UI the list of library records changed.
+    pub(crate) fn set_records_changed(&self, records_changed: RecordsChanged) {
+        *lock(&self.records_changed) = Some(records_changed);
+    }
+
+    /// Tells the UI the list of library records changed, as when the binding took over records
+    /// a removed library left, whose sync settings the list shows.
+    pub(crate) fn tell_records_changed(&self) {
+        let records_changed = lock(&self.records_changed).clone();
+        if let Some(records_changed) = records_changed {
+            records_changed();
+        }
     }
 
     /// How many times the tokens changed (see `token_changes`), to take before what runs for
@@ -2990,13 +3011,12 @@ impl AppleMusicBinding {
             .await
     }
 
-    /// The library playlist `id`, without its songs, read from Apple as it is now. Apple answers
-    /// one it does not have as not found.
-    pub(crate) async fn read_library_playlist(
-        &self,
-        id: &str,
-    ) -> Result<LibraryPlaylist, AppleError> {
-        self.call(self.client.library_playlist(id)).await
+    /// Whether the library no longer holds the playlist `id`, which only a 404 of Apple's for it
+    /// tells: an answer without the playlist that is not a 404 fails.
+    pub(crate) async fn playlist_gone(&self, id: &str) -> Result<bool, AppleError> {
+        self.call(self.client.find_library_playlist(id))
+            .await
+            .map(|found| found.is_none())
     }
 
     /// The songs of the library playlist `id`, read from Apple as they are now.

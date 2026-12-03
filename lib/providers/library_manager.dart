@@ -173,7 +173,8 @@ class LibraryManagerProvider with ChangeNotifier {
       {};
   final Map<String, Future<void>> _appleMusicSyncFlows = {};
   final Map<String, bool> _appleMusicSyncMixesSaving = {};
-  final Map<String, bool> _appleMusicSyncMixesChosen = {};
+  final Map<String, ({bool chosen, bool? recorded})>
+  _appleMusicSyncMixesChosen = {};
   final Map<String, _PeerSyncStatus> _peerSyncStatuses = {};
   final Map<String, PeerSyncProgress> _peerSyncProgresses = {};
   PeerInitialSyncProgress? _initialPeerSync;
@@ -840,24 +841,40 @@ class LibraryManagerProvider with ChangeNotifier {
       _appleMusicSyncMixesSaving.containsKey(libraryId);
 
   /// Whether the Apple Music library of the record [libraryId] syncs Rune's
-  /// mixes: as being saved or saved here last, else as its record, which says
-  /// [recorded], tells; off when nothing tells.
-  bool appleMusicSyncMixes(String libraryId, bool? recorded) =>
-      _appleMusicSyncMixesSaving[libraryId] ??
-      _appleMusicSyncMixesChosen[libraryId] ??
-      recorded ??
-      false;
+  /// mixes: as being saved, or as saved here last until its record, which says
+  /// [recorded], changes, as it does once the hub tells the saved choice or
+  /// records taken over with their own; else as its record tells; off when
+  /// nothing tells.
+  bool appleMusicSyncMixes(String libraryId, bool? recorded) {
+    final saving = _appleMusicSyncMixesSaving[libraryId];
+    if (saving != null) return saving;
+    final saved = _appleMusicSyncMixesChosen[libraryId];
+    if (saved != null) {
+      if (saved.recorded == recorded) return saved.chosen;
+      // The record changed since: it tells from now on.
+      _appleMusicSyncMixesChosen.remove(libraryId);
+    }
+    return recorded ?? false;
+  }
 
-  /// Saves whether the Apple Music library of the record [libraryId] syncs
-  /// Rune's mixes. A save that fails throws, and what is shown goes back to
-  /// what it was. One while another is saved is not made.
-  Future<void> setAppleMusicSyncMixes(String libraryId, bool enabled) async {
+  /// Saves whether the Apple Music library of the record [libraryId], whose
+  /// record says [recorded], syncs Rune's mixes. A save that fails throws, and
+  /// what is shown goes back to what it was. One while another is saved is not
+  /// made.
+  Future<void> setAppleMusicSyncMixes(
+    String libraryId,
+    bool enabled, {
+    bool? recorded,
+  }) async {
     if (_appleMusicSyncMixesSaving.containsKey(libraryId)) return;
     _appleMusicSyncMixesSaving[libraryId] = enabled;
     notifyListeners();
     try {
       await _setAppleMusicSyncMixes(libraryId, enabled);
-      _appleMusicSyncMixesChosen[libraryId] = enabled;
+      _appleMusicSyncMixesChosen[libraryId] = (
+        chosen: enabled,
+        recorded: recorded,
+      );
     } finally {
       _appleMusicSyncMixesSaving.remove(libraryId);
       if (!_disposed) notifyListeners();
