@@ -286,6 +286,12 @@ where
             .clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_cooling_down(&self) -> bool {
+        let state = lock(&self.0.state);
+        state.reading.is_none() && state.failed.is_some()
+    }
+
     /// Starts a read at `now` for the store's `generation`, which keeps and saves what it brings
     /// unless the list was forgotten since. `background` says that nobody waits for it, so its
     /// failure holds the next read in the background back.

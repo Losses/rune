@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
@@ -211,21 +210,12 @@ Finder _tooltip(String message) => find.byWidgetPredicate(
 );
 
 void main() {
-  late Directory storage;
   setUpAll(() async {
-    // GetStorage writes its file and a backup from unawaited futures, which can
-    // still be on their way when the tests end. Deleting the directory then
-    // fails as not empty, or fails the write. So the directory is left where
-    // it is, in the system's temporary directory; nothing here removes it.
-    storage = await Directory.systemTemp.createTemp('rune-dialog-window');
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-          const MethodChannel('plugins.flutter.io/path_provider'),
-          (_) async => storage.path,
-        );
+    SettingsManager.useInMemoryForTesting();
     StorageKeyManager.initialize(null);
     await SettingsManager().getValue<String>('file-dialog-window-test');
   });
+
   setUp(() async {
     for (final key in [
       'file_dialog_view',

@@ -26,8 +26,12 @@ class AtomicJsonStorage {
   Future<void>? _initFuture;
   Future<void> _writeQueue = Future<void>.value();
   int _tmpSeq = 0;
+  final bool _inMemory;
 
-  AtomicJsonStorage(this.name, this.directoryPath);
+  AtomicJsonStorage(this.name, this.directoryPath) : _inMemory = false;
+
+  /// Creates a non-persistent store that keeps values for this process only.
+  AtomicJsonStorage.inMemory(this.name) : directoryPath = '', _inMemory = true;
 
   String get _primaryPath => '$directoryPath${Platform.pathSeparator}$name.gs';
   String get _backupPath => '$directoryPath${Platform.pathSeparator}$name.bak';
@@ -40,6 +44,10 @@ class AtomicJsonStorage {
 
   Future<void> _initImpl() async {
     if (_initialized) return;
+    if (_inMemory) {
+      _initialized = true;
+      return;
+    }
 
     final dir = Directory(directoryPath);
     if (!await dir.exists()) {
@@ -116,6 +124,7 @@ class AtomicJsonStorage {
 
   Future<void> _enqueueFlush() {
     final snapshot = utf8.encode(jsonEncode(_data));
+    if (_inMemory) return Future<void>.value();
     final next = _writeQueue.then((_) => _flushBytes(snapshot));
     // Keep the queue alive even if a single write fails.
     _writeQueue = next.catchError((Object e) {
@@ -202,7 +211,10 @@ class AtomicJsonStorage {
     try {
       final decoded = jsonDecode(utf8.decode(bytes));
       if (decoded is Map<String, dynamic>) {
-        return _ReadResult(map: Map<String, dynamic>.of(decoded), rawBytes: bytes);
+        return _ReadResult(
+          map: Map<String, dynamic>.of(decoded),
+          rawBytes: bytes,
+        );
       }
       if (decoded is Map) {
         return _ReadResult(

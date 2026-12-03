@@ -2806,6 +2806,7 @@ mod access_policy_tests {
             "ClearLogRequest" => RequestAccess::NodeLocal,
             "RemoveLogRequest" => RequestAccess::NodeLocal,
             "SystemInfoRequest" => RequestAccess::NodeLocal,
+            "CompactLibraryDatabaseRequest" => RequestAccess::ConnectionEdit,
             "RegisterLicenseRequest" => RequestAccess::NodeLocal,
             "ValidateLicenseRequest" => RequestAccess::NodeLocal,
             "StartListeningRequest" => RequestAccess::NodeLocal,
