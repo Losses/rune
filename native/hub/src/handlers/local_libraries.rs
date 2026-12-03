@@ -1,9 +1,14 @@
 use crate::request_error::ExpectedRequestError;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::Result;
 use database::library_registry::{
-    LibraryRecordId, LibraryRegistry, ProtocolAdapter, RuneForwardMode, ServiceKind,
+    CatalogPlacement, LibraryRecordId, LibraryRegistry, ProtocolAdapter, RuneForwardMode,
+    ServiceKind,
 };
 use log::warn;
 use uuid::Uuid;
@@ -18,7 +23,10 @@ use crate::{
         RemoveLibraryRecordResponse,
     },
     node::NodeContext,
-    service::folder::{delete_left_service_library_folders, delete_service_library_folder},
+    service::folder::{
+        delete_left_replica_folders, delete_left_service_library_folders, delete_replica_folder,
+        delete_service_library_folder,
+    },
     utils::{GlobalParams, ParamsExtractor},
 };
 
@@ -232,6 +240,11 @@ impl Signal for RemoveLibraryRecordRequest {
                 .service()
                 .map(|_| record.catalog_library_id().unwrap_or(record.record_id.0))
         });
+        let replica_library_id = record.and_then(|record| {
+            matches!(record.catalog, CatalogPlacement::ConfigReplica)
+                .then(|| record.catalog_library_id())
+                .flatten()
+        });
         if !LibraryRegistry::remove_record(config, LibraryRecordId(id), &node.credentials).await? {
             return Err(removal_failure(
                 RemoveLibraryRecordFailureKind::RecordNotFound,
@@ -257,6 +270,14 @@ impl Signal for RemoveLibraryRecordRequest {
         {
             warn!("Could not delete the folder of service library {library_id}: {error}");
         }
+        // A replica's node-local copy goes only with a reset: its catalog may hold edits of the
+        // user not synced yet, and a library added again takes the copy over.
+        if request.delete_device_data
+            && let Some(library_id) = replica_library_id
+            && let Err(error) = delete_replica_folder(config, library_id).await
+        {
+            warn!("Could not delete the folder of replica library {library_id}: {error}");
+        }
         // A reset also deletes what the user made in Rune in the service libraries removed
         // before, which outlived their library records.
         if request.delete_device_data {
@@ -269,9 +290,9 @@ impl Signal for RemoveLibraryRecordRequest {
     }
 }
 
-/// Deletes the records the service libraries removed before left, those of no library the
-/// registry in `config` still holds. What cannot be deleted is only logged, as the removal that
-/// asked for it is done.
+/// Deletes what the libraries removed before left on this device, of no library the registry in
+/// `config` still holds: the records of service libraries and the node-local copies of replicas.
+/// What cannot be deleted is only logged, as the removal that asked for it is done.
 async fn delete_left_device_data(config: &Path) {
     let registry = match LibraryRegistry::load(config) {
         Ok(registry) => registry,
@@ -280,15 +301,18 @@ async fn delete_left_device_data(config: &Path) {
             return;
         }
     };
-    let known = registry
+    let known: HashSet<Uuid> = registry
         .libraries
         .iter()
         .chain(registry.invalid_records().map(|(record, _)| record))
         .flat_map(|record| [Some(record.record_id.0), record.catalog_library_id()])
         .flatten()
         .collect();
-    if let Err(error) = delete_left_service_library_folders(config, known).await {
+    if let Err(error) = delete_left_service_library_folders(config, known.clone()).await {
         warn!("Could not delete the records removed service libraries left: {error}");
+    }
+    if let Err(error) = delete_left_replica_folders(config, known).await {
+        warn!("Could not delete the copies removed replicas left: {error}");
     }
 }
 
@@ -412,6 +436,104 @@ mod tests {
         expected.sort();
         assert_eq!(again, expected);
         assert_eq!(LibraryRegistry::load(dir.path())?.libraries.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reset_deletes_the_replica_folder_and_the_folders_left_before() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(dir.path().to_string_lossy().into_owned());
+        crate::test_node::disable_media_server(dir.path())?;
+        let node = NodeContext::new(
+            &config,
+            &config,
+            Arc::new(LocalGuiBroadcaster),
+            false,
+            RunMode::App,
+            Arc::new(::visualizer::Visualizer::new()),
+        )
+        .await?;
+        let mut registry = LibraryRegistry::load(dir.path())?;
+        let removed = create_replica(
+            dir.path(),
+            &mut registry,
+            Uuid::new_v4(),
+            "Removed",
+            "owner",
+        )
+        .await?;
+        let kept =
+            create_replica(dir.path(), &mut registry, Uuid::new_v4(), "Kept", "owner").await?;
+        let removed_root = removed.root(dir.path()).unwrap();
+        std::fs::write(removed_root.join(".rune/.0.db"), b"copy")?;
+        // A replica removed before left its folder, named by no record any more.
+        let left = dir.path().join("replicas").join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(left.join(".rune"))?;
+        std::fs::write(left.join(".rune/.0.db"), b"left")?;
+        let request = RemoveLibraryRecordRequest {
+            record_id: removed.record_id.0.to_string(),
+            call_id: None,
+            delete_device_data: true,
+        };
+        request.handle(node.clone(), None, &request).await?.unwrap();
+        assert!(!removed_root.exists());
+        assert!(!left.exists());
+        assert!(
+            kept.root(dir.path())
+                .unwrap()
+                .join(".rune/library.json")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removing_a_replica_record_keeps_its_folder_for_a_later_add() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(dir.path().to_string_lossy().into_owned());
+        crate::test_node::disable_media_server(dir.path())?;
+        let node = NodeContext::new(
+            &config,
+            &config,
+            Arc::new(LocalGuiBroadcaster),
+            false,
+            RunMode::App,
+            Arc::new(::visualizer::Visualizer::new()),
+        )
+        .await?;
+        let mut registry = LibraryRegistry::load(dir.path())?;
+        let removed = create_replica(
+            dir.path(),
+            &mut registry,
+            Uuid::new_v4(),
+            "Removed",
+            "owner",
+        )
+        .await?;
+        let removed_root = removed.root(dir.path()).unwrap();
+        std::fs::write(removed_root.join(".rune/.0.db"), b"copy")?;
+        let request = RemoveLibraryRecordRequest {
+            record_id: removed.record_id.0.to_string(),
+            call_id: None,
+            delete_device_data: false,
+        };
+        request.handle(node.clone(), None, &request).await?.unwrap();
+        assert_eq!(std::fs::read(removed_root.join(".rune/.0.db"))?, b"copy");
+        // Adding the library again takes over the copy the removed record left.
+        let mut registry = LibraryRegistry::load(dir.path())?;
+        let again = create_replica(
+            dir.path(),
+            &mut registry,
+            removed.catalog_library_id().unwrap(),
+            "Removed",
+            "owner",
+        )
+        .await?;
+        assert_eq!(
+            again.root(dir.path()).as_deref(),
+            Some(removed_root.as_path())
+        );
+        assert_eq!(std::fs::read(removed_root.join(".rune/.0.db"))?, b"copy");
         Ok(())
     }
 
