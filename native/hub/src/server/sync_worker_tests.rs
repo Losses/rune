@@ -2647,6 +2647,26 @@ async fn a_new_device_joins_a_published_share_with_its_identity() -> Result<()> 
     Ok(())
 }
 
+/// Some WebDAV providers answer the descriptor GET with 403 instead of 404 while the share is
+/// empty and writable. Detection must still report a writable empty share so the Add Library
+/// guide asks where the library data should live instead of silently choosing this device.
+#[tokio::test]
+async fn an_empty_writable_share_that_forbids_descriptor_reads_is_writable_empty() -> Result<()> {
+    let server = WebDavFixture::start(Vec::new()).await?;
+    server.reject_missing_library_descriptor_reads();
+    let service = OpenDalLibraryService::WebDav {
+        endpoint: server.endpoint.clone(),
+        root: "/dav/library/".into(),
+        username: "user".into(),
+        password: "pass".into(),
+    };
+    assert_eq!(
+        detect_opendal_share_data(&service).await,
+        Ok(OpenDalShareDataDetection::WritableEmpty)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancellation_drops_an_in_flight_share_pass() -> Result<()> {
     let namespace = Uuid::new_v4();

@@ -112,6 +112,8 @@ pub struct WebDavFixture {
     #[allow(dead_code)]
     not_modified_for_every_tag: Arc<AtomicBool>,
     omit_put_etag: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    forbid_missing_descriptor_reads: Arc<AtomicBool>,
     task: Arc<JoinHandle<()>>,
 }
 
@@ -127,6 +129,7 @@ impl WebDavFixture {
         let reject_writes = Arc::new(AtomicBool::new(false));
         let not_modified_for_every_tag = Arc::new(AtomicBool::new(false));
         let omit_put_etag = Arc::new(AtomicBool::new(false));
+        let forbid_missing_descriptor_reads = Arc::new(AtomicBool::new(false));
         let server_state = WebDavServerState {
             files: files.clone(),
             directories: directories.clone(),
@@ -136,6 +139,7 @@ impl WebDavFixture {
             reject_writes: reject_writes.clone(),
             not_modified_for_every_tag: not_modified_for_every_tag.clone(),
             omit_put_etag: omit_put_etag.clone(),
+            forbid_missing_descriptor_reads: forbid_missing_descriptor_reads.clone(),
         };
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -163,6 +167,7 @@ impl WebDavFixture {
             reject_writes,
             not_modified_for_every_tag,
             omit_put_etag,
+            forbid_missing_descriptor_reads,
             task: Arc::new(task),
         })
     }
@@ -221,6 +226,14 @@ impl WebDavFixture {
     #[allow(dead_code)]
     pub fn omit_etag_in_put_responses(&self) {
         self.omit_put_etag.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on answers reads of the library descriptor with 403 while the file is absent,
+    /// as some WebDAV providers do instead of answering 404 for a missing path.
+    #[allow(dead_code)]
+    pub fn reject_missing_library_descriptor_reads(&self) {
+        self.forbid_missing_descriptor_reads
+            .store(true, Ordering::SeqCst);
     }
 }
 
@@ -692,6 +705,7 @@ struct WebDavServerState {
     reject_writes: Arc<AtomicBool>,
     not_modified_for_every_tag: Arc<AtomicBool>,
     omit_put_etag: Arc<AtomicBool>,
+    forbid_missing_descriptor_reads: Arc<AtomicBool>,
 }
 
 async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
@@ -704,6 +718,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
         reject_writes,
         not_modified_for_every_tag,
         omit_put_etag,
+        forbid_missing_descriptor_reads,
     } = state;
     let mut reader = BufReader::new(stream);
     loop {
@@ -763,6 +778,12 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
             || (method == "GET" && reject_reads.load(Ordering::SeqCst))
         {
             (401, "text/plain", String::new(), Vec::new())
+        } else if forbid_missing_descriptor_reads.load(Ordering::SeqCst)
+            && matches!(method.as_str(), "GET" | "HEAD" | "PROPFIND")
+            && path.trim_start_matches("/dav/library/") == ".rune/sync/library.json"
+            && !files_snapshot.contains_key(".rune/sync/library.json")
+        {
+            (403, "text/plain", String::new(), Vec::new())
         } else if method == "PUT" || method == "DELETE" {
             let name = path.trim_start_matches("/dav/library/");
             let current = files_snapshot.get(name);
@@ -924,6 +945,7 @@ async fn serve_webdav(stream: TcpStream, state: WebDavServerState) {
             204 => "No Content",
             304 => "Not Modified",
             401 => "Unauthorized",
+            403 => "Forbidden",
             400 => "Bad Request",
             404 => "Not Found",
             412 => "Precondition Failed",
