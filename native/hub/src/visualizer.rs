@@ -322,11 +322,7 @@ pub(crate) async fn analyze_stream_chart(
     id: String,
     analysis: FeedAnalysis,
 ) -> Option<Vec<u8>> {
-    let whole = tokio::select! {
-        whole = audio.wait() => whole,
-        () = analysis.token.cancelled() => return None,
-    };
-    let stream_audio::Whole::Ready(reader) = whole else {
+    let stream_audio::Whole::Ready(reader) = analysis.until_cancelled(audio.wait()).await? else {
         return None;
     };
     if analysis.is_cancelled() {
@@ -369,6 +365,12 @@ impl FeedAnalysis {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
+    }
+
+    /// What `future` gives, unless the analysis is cancelled first: then none, at once, however
+    /// long `future` would still take (a download that is not over).
+    pub(crate) async fn until_cancelled<F: Future>(&self, future: F) -> Option<F::Output> {
+        self.token.run_until_cancelled(future).await
     }
 
     /// Whether `other` is this same analysis, not another of the same download.

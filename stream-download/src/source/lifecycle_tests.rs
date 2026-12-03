@@ -1061,12 +1061,14 @@ async fn completion_is_finished_only_once_the_task_is_gone() {
         tx.send(Some(Ok(Bytes::copy_from_slice(&content[0..50]))))
             .expect("send a chunk");
         wait_for_prefix(&download.handle, 50).await;
-        if drop_stream {
+        // Kept to the end of the iteration when only cancelled, so its drop cancels nothing.
+        let _kept = if drop_stream {
             drop(download);
+            None
         } else {
             download.cancel_download();
-            std::mem::forget(download);
-        }
+            Some(download)
+        };
         // The task is held in `on_finish`: cancelled, not yet gone.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!completion.is_finished(), "finished before the task ended");

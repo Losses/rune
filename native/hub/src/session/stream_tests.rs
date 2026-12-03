@@ -258,9 +258,34 @@ fn a_session_shown_again_does_not_take_the_chart_from_the_download_playing() {
     assert_eq!(feed.finish(2, &playing, Some(b"chart")), [10]);
 }
 
+/// What a status state does about a download's chart, as `handle_status_event` does it.
+fn report(
+    feed: &StreamFeedChart<u32>,
+    state: &mut ItemEventState,
+    download: u64,
+    controller_set_changed: bool,
+    waiter: u32,
+) -> Option<FeedChartStep> {
+    follow_feed_download(
+        feed,
+        state.re_show,
+        &mut state.feed_chart_download,
+        Some(download),
+    );
+    ask_feed_chart(
+        feed,
+        state.re_show,
+        &mut state.feed_chart_download,
+        download,
+        controller_set_changed,
+        || None,
+        waiter,
+    )
+}
+
 #[test]
 fn the_event_loop_asks_for_the_chart_a_session_shown_again_asked_for_first() {
-    let feed = Arc::new(StreamFeedChart::<u32>::default());
+    let feed = StreamFeedChart::<u32>::default();
     let (gui, controllers) = (1, 2);
     let mut event_loop = ItemEventState::default();
     let mut re_show = ItemEventState {
@@ -270,24 +295,80 @@ fn the_event_loop_asks_for_the_chart_a_session_shown_again_asked_for_first() {
     // The session is shown again first: a state of its own, whose controllers are all new to
     // it. It starts the analysis, for the GUI's broadcaster.
     let download = 7;
-    assert!(asks_for_feed_chart(&re_show, download, true));
-    re_show.feed_chart_download = Some(download);
-    let running = analysis(feed.step(download, None, gui, false));
+    let running = analysis(report(&feed, &mut re_show, download, true, gui).unwrap());
     // The event loop then reports the same download, with the same controllers it had: it still
     // asks, for its own broadcaster, though the download is in hand.
-    assert!(feed.holds(download));
-    assert!(asks_for_feed_chart(&event_loop, download, false));
-    event_loop.feed_chart_download = Some(download);
     assert!(matches!(
-        feed.step(download, None, controllers, true),
-        FeedChartStep::Wait
+        report(&feed, &mut event_loop, download, false, controllers),
+        Some(FeedChartStep::Wait)
     ));
-    // Asked once, it does not ask again until the controllers change or another download plays.
-    assert!(!asks_for_feed_chart(&event_loop, download, false));
-    assert!(asks_for_feed_chart(&event_loop, download, true));
-    assert!(asks_for_feed_chart(&event_loop, download + 1, false));
+    // Asked once, it does not ask again until the controllers change.
+    assert!(report(&feed, &mut event_loop, download, false, controllers).is_none());
+    assert!(!running.is_cancelled());
     assert_eq!(
         feed.finish(download, &running, Some(b"chart")),
         [gui, controllers]
     );
+}
+
+#[test]
+fn a_stale_re_show_neither_cancels_nor_displaces_the_download_playing() {
+    let feed = StreamFeedChart::<u32>::default();
+    let mut event_loop = ItemEventState::default();
+    let mut re_show = ItemEventState {
+        re_show: true,
+        ..ItemEventState::default()
+    };
+    let playing = analysis(report(&feed, &mut event_loop, 8, true, 1).unwrap());
+    // A re-show of a report from the download before.
+    assert!(matches!(
+        report(&feed, &mut re_show, 7, true, 2),
+        Some(FeedChartStep::Wait)
+    ));
+    assert!(!playing.is_cancelled());
+    assert!(feed.holds(8));
+    // The event loop's next download does displace it.
+    let next = analysis(report(&feed, &mut event_loop, 9, false, 1).unwrap());
+    assert!(playing.is_cancelled());
+    assert!(!next.is_cancelled());
+}
+
+#[test]
+fn a_new_download_makes_the_state_ask_again() {
+    let feed = StreamFeedChart::<u32>::default();
+    let mut event_loop = ItemEventState::default();
+    analysis(report(&feed, &mut event_loop, 1, true, 1).unwrap());
+    assert_eq!(event_loop.feed_chart_download, Some(1));
+    // Another download plays: what the state asked for is forgotten, and it asks for this one.
+    follow_feed_download(&feed, false, &mut event_loop.feed_chart_download, Some(2));
+    assert_eq!(event_loop.feed_chart_download, None);
+    analysis(report(&feed, &mut event_loop, 2, false, 1).unwrap());
+    assert_eq!(event_loop.feed_chart_download, Some(2));
+    // No download: nothing asked for, nothing in hand.
+    follow_feed_download(&feed, false, &mut event_loop.feed_chart_download, None);
+    assert_eq!(event_loop.feed_chart_download, None);
+    assert!(!feed.holds(2));
+}
+
+#[tokio::test]
+async fn cancelling_an_analysis_wakes_its_wait_for_the_download() {
+    let feed = StreamFeedChart::<u32>::default();
+    let running = analysis(feed.step(1, None, 1, true));
+    // A download that never ends, as one the player still fetches.
+    let waiting = tokio::spawn({
+        let running = running.clone();
+        async move { running.until_cancelled(std::future::pending::<()>()).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    // The controllers go: the analysis is cancelled, and its wait ends at once.
+    feed.keep_only(None);
+    let woken = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("the wait must end with the cancel")
+        .unwrap();
+    assert_eq!(woken, None);
+    // An analysis not cancelled gives what it waited for.
+    let next = analysis(feed.step(2, None, 1, true));
+    assert_eq!(next.until_cancelled(async { 5 }).await, Some(5));
 }
