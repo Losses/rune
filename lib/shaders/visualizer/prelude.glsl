@@ -1,3 +1,10 @@
+// Phone GPUs honour mediump as fp16; the raymarchers, the Float24 state decode
+// and the HDR-in-RGBA8 decode all need fp32, so opt out of the GLES default
+// before any declaration (including FlutterFragCoord) is emitted.
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
 #include <flutter/runtime_effect.glsl>
 
 // Shared math, color, HDR-in-RGBA8, Float24 state unpacking, and WGSL-faithful
