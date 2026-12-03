@@ -7882,10 +7882,12 @@ async fn playlist_export_keeps_known_songs_when_a_lookup_evicts_the_cache() -> R
     let dir = tempfile::tempdir()?;
     let apple = open_apple(dir.path()).await?;
     let night = make_rune_playlist(&apple, "Night Drive", "Mood").await?;
+    apple.fake.old_songs.store(true, Ordering::SeqCst);
     apple
         .binding
-        .try_read_unknown_tracks(["i.s1".to_owned()])
+        .try_read_unknown_tracks(["i.copy".to_owned()])
         .await?;
+    apple.fake.old_songs.store(false, Ordering::SeqCst);
 
     // One known entry plus these reads fills the fetch cache. The next lookup evicts it.
     let filler: Vec<String> = (0..1999).map(|index| format!("i.f{index}")).collect();
@@ -7909,16 +7911,8 @@ async fn playlist_export_keeps_known_songs_when_a_lookup_evicts_the_cache() -> R
     let read = apple.binding.try_read_unknown_tracks(filler).await?;
     assert_eq!(read.len(), 1999);
 
-    apple
-        .binding
-        .rune_playlists
-        .add(&night.id, "i.s1", Default::default(), None)
-        .await?;
-    apple
-        .binding
-        .rune_playlists
-        .add(&night.id, "i.new", Default::default(), None)
-        .await?;
+    add_song(&apple, night.id, "i.copy", None).await?;
+    add_song(&apple, night.id, "i.new", None).await?;
     let new = apple.fake.song(
         "i.new",
         "New Song",
@@ -7942,8 +7936,8 @@ async fn playlist_export_keeps_known_songs_when_a_lookup_evicts_the_cache() -> R
     assert_eq!(
         exported,
         concat!(
-            "#EXTM3U\n#EXTINF:200,Artist One - First Light\n",
-            "https://music.apple.com/it/song/ci.s1\n",
+            "#EXTM3U\n#EXTINF:200,Old Artist - Copied Tune\n",
+            "https://music.apple.com/it/song/777\n",
             "#EXTINF:200,Artist One - New Song\n",
             "https://music.apple.com/it/song/ci.new\n",
         )
