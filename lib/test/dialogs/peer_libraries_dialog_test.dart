@@ -143,6 +143,16 @@ void main() {
           ownerFingerprint: 'peer-fingerprint',
         ),
       );
+      const staleReplica = LibraryRecordSummary(
+        recordId: 'unrelated-replica',
+        alias: 'Unrelated Replica',
+        shareSync: false,
+        syncAccess: LibraryAccessSummary.read,
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-service-library',
+          ownerFingerprint: 'peer-fingerprint',
+        ),
+      );
       await _pumpDialog(
         tester,
         _Harness(
@@ -154,7 +164,7 @@ void main() {
             sync: DeviceSyncLevel.none,
             kind: PeerLibraryKind.remoteService,
           ),
-          registry: _Libraries(const [record]),
+          registry: _Libraries(const [staleReplica, record]),
           addLibrary: (_, _) async {
             addCalls++;
             return const AddRemoteLibraryResponse(recordId: 'service-rec-1');
@@ -181,7 +191,9 @@ void main() {
 }
 
 Future<void> _pumpDialog(WidgetTester tester, Widget harness) async {
-  final registry = harness is _Harness ? harness.registry : _Libraries(const []);
+  final registry = harness is _Harness
+      ? harness.registry
+      : _Libraries(const []);
   await tester.pumpWidget(
     MultiProvider(
       providers: [
@@ -250,11 +262,12 @@ class _Libraries extends ChangeNotifier implements LibraryRegistryProvider {
   Future<void> refresh() async {}
 
   @override
-  Future<OpenLibraryResponse> open(String recordId) async => OpenLibraryResponse(
-    callId: Uint64.fromBigInt(BigInt.one),
-    recordId: recordId,
-    generation: Uint64.fromBigInt(BigInt.one),
-  );
+  Future<OpenLibraryResponse> open(String recordId) async =>
+      OpenLibraryResponse(
+        callId: Uint64.fromBigInt(BigInt.one),
+        recordId: recordId,
+        generation: Uint64.fromBigInt(BigInt.one),
+      );
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

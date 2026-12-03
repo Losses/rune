@@ -152,7 +152,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
   Future<void> _add(PeerLibrary library) async {
     setState(() => busy.add(library.libraryId));
     try {
-      await widget.addLibrary(library, widget.client.fingerprint);
+      final added = await widget.addLibrary(library, widget.client.fingerprint);
       if (!mounted) return;
       final registry = Provider.of<LibraryRegistryProvider>(
         context,
@@ -161,18 +161,7 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
       await registry.refresh();
       LibraryRecordSummary? record;
       for (final candidate in registry.records) {
-        if (candidate.kind case LibraryRecordKindSummaryReplica(
-          :final libraryId,
-        ) when libraryId == library.libraryId) {
-          record = candidate;
-          break;
-        } else if (candidate.kind
-            case LibraryRecordKindSummaryRunePeerService(
-              :final libraryId,
-              :final ownerFingerprint,
-            )
-            when libraryId == library.libraryId &&
-                ownerFingerprint == widget.client.fingerprint) {
+        if (candidate.recordId == added.recordId) {
           record = candidate;
           break;
         }
@@ -184,7 +173,11 @@ class _PeerLibrariesDialogState extends State<PeerLibrariesDialog> {
           ? Provider.of<LibraryManagerProvider>(context, listen: false)
           : null;
       try {
-        await openLibraryWithSubsonicRelogin(context, registry, record.recordId);
+        await openLibraryWithSubsonicRelogin(
+          context,
+          registry,
+          record.recordId,
+        );
       } catch (error) {
         if (!mounted) return;
         await showFailedToInitializeLibrary(

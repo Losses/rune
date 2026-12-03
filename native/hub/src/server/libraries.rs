@@ -702,10 +702,14 @@ pub(super) async fn list_peer_libraries_with_control(
                     None => {
                         let validator = params.cert_validator.read().await.clone();
                         let tls = Arc::new(tls_config(validator, fingerprint));
-                        fetch_device_info_at_port(address.host(), address.port(), tls)
-                            .await
-                            .ok()
-                            .and_then(|info| info.protocol_version)
+                        tokio_time::timeout(
+                            PAIRED_SERVER_PROBE_TIMEOUT,
+                            fetch_device_info_at_port(address.host(), address.port(), tls),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|info| info.ok())
+                        .and_then(|info| info.protocol_version)
                     }
                 };
                 peer_version.is_some_and(|peer| {

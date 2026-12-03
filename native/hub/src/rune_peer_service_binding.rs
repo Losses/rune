@@ -901,6 +901,15 @@ impl AudioRequest for PeerServiceAudioRequest {
             if response.status() == StatusCode::PARTIAL_CONTENT {
                 return Ok(AudioSourceMode::Ranged);
             }
+            if response.status() != StatusCode::OK {
+                return Err(stream_playback_error(
+                    PeerStreamError::Protocol(format!(
+                        "Remote audio probe returned HTTP {}",
+                        response.status()
+                    )),
+                    &failure_reason,
+                ));
+            }
             // Server ignored the Range header and returned the full audio body with 200 OK;
             // reuse this response directly instead of issuing a second download.
             let bytes = response.bytes().await.map_err(|err| {
@@ -1073,7 +1082,7 @@ impl RunePeerServiceBinding {
     fn item_to_remote(&self, item: &PlayingItemRef) -> Option<PlayingItemRef> {
         match item {
             PlayingItemRef::LibraryTrack { library_id, track }
-                if *library_id == self.local_lib_str() =>
+                if Uuid::parse_str(library_id).ok() == Some(self.library_id) =>
             {
                 Some(PlayingItemRef::LibraryTrack {
                     library_id: self.remote_lib_str(),
@@ -1141,10 +1150,7 @@ impl RunePeerServiceBinding {
             file.audio_origin = AudioOrigin::Remote;
             file.path.clear();
             let cover_token = raw_cover_map
-                .and_then(|m| {
-                    m.get(&file.id)
-                        .or_else(|| file.cover_art_id.and_then(|cid| m.get(&cid)))
-                })
+                .and_then(|m| m.get(&file.id))
                 .filter(|s| !s.is_empty())
                 .cloned();
             let cover_id = match cover_token {
@@ -2052,6 +2058,9 @@ mod tests {
         if track == "svc:forbidden" {
             return AxumStatus::FORBIDDEN.into_response();
         }
+        if track == "svc:no-content" {
+            return AxumStatus::NO_CONTENT.into_response();
+        }
         if track == "svc:redirect" {
             return Response::builder()
                 .status(AxumStatus::FOUND)
@@ -2579,7 +2588,7 @@ mod tests {
         let lyric_resp = binding
             .translate_get_lyric_by_track_id_request(&GetLyricByTrackIdRequest {
                 item: Some(PlayingItemRef::LibraryTrack {
-                    library_id: record_uuid.to_string(),
+                    library_id: record_uuid.to_string().to_uppercase(),
                     track: "svc:101".into(),
                 }),
                 call_id: Some(4),
@@ -2696,6 +2705,41 @@ mod tests {
             1,
             "200 OK probe body must be reused without a second GET"
         );
+        let mut collision = MediaFile {
+            id: 202,
+            library_id: String::new(),
+            track: "svc:collision".into(),
+            path: String::new(),
+            artist: "Mock Artist".into(),
+            album: "Mock Album".into(),
+            title: "Mock Song".into(),
+            duration: 180.5,
+            cover_art_id: Some(101),
+            track_number: Some(3),
+            audio_availability: AudioAvailability::Local,
+            audio_origin: AudioOrigin::Host,
+        };
+        let covers = HashMap::from([(101, "cover-42".to_owned())]);
+        binding.rewrite_media_files_to_local(
+            std::slice::from_mut(&mut collision),
+            Some(&covers),
+            false,
+        );
+        let cache = binding
+            .summaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(matches!(
+            cache.get("svc:collision").map(|meta| &meta.cover_id),
+            Some(CoverIdState::Unknown)
+        ));
+        drop(cache);
+
+        let ServiceTarget::Stream(no_content) = binding.playback_source("svc:no-content").await?
+        else {
+            anyhow::bail!("expected ServiceTarget::Stream");
+        };
+        assert!(no_content.request.prepare().await.is_err());
 
         // Oversized cover is rejected by CoverSource.
         assert!(transport.cover_bytes("oversized").await.is_err());
