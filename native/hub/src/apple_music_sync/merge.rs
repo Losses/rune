@@ -61,6 +61,8 @@ pub(crate) fn like_action(base: Option<bool>, rune: RuneLike, apple: AppleRating
     match (liked_in_rune == base, liked_on_apple == base) {
         // Apple alone changed.
         (true, false) if liked_on_apple => LikeAction::LikeInRune,
+        // Apple went from a like to a dislike: the like Rune holds stays in Rune.
+        (true, false) if apple == AppleRating::Disliked => LikeAction::Nothing,
         (true, false) => LikeAction::UnlikeInRune,
         // Rune alone changed.
         (false, true) if liked_in_rune && apple == AppleRating::Unrated => LikeAction::LikeOnApple,
@@ -282,8 +284,16 @@ pub(crate) fn merge_tracks(
     let base_apple_counts = counts(base_apple);
     let base_rune_counts = counts(base_rune);
     // What Apple removed since the last sync, which Rune removes too, its first entries of the
-    // song first.
-    let mut apple_removed = removed_counts(&base_apple_counts, &apple_counts);
+    // song first, but for as many of the song as Rune removed itself: both removing one of two
+    // leaves one.
+    let rune_removed = removed_counts(&base_rune_counts, &rune_counts);
+    let apple_gone = removed_counts(&base_apple_counts, &apple_counts);
+    let mut apple_removed = apple_gone.clone();
+    for (key, gone) in &rune_removed {
+        if let Some(left) = apple_removed.get_mut(key) {
+            *left = left.saturating_sub(*gone);
+        }
+    }
     let mut removed = 0;
     let mut merged: Vec<Merged> = Vec::with_capacity(rune.len());
     for (at, key) in rune.iter().enumerate() {
@@ -297,7 +307,6 @@ pub(crate) fn merge_tracks(
     }
     // What Apple added since the last sync, unless Rune holds as many of the song as Apple does
     // already, or removed it since the last sync.
-    let rune_removed = removed_counts(&base_rune_counts, &rune_counts);
     let mut held: HashMap<&str, usize> = HashMap::new();
     for merged in &merged {
         if let Merged::Kept(at) = merged {
@@ -337,10 +346,13 @@ pub(crate) fn merge_tracks(
     } else {
         (Vec::new(), missing.len())
     };
-    // Songs Rune removed since the last sync that Apple still holds.
+    // Songs Rune removed since the last sync that Apple still holds: not those Apple removed too.
     let local_removals = rune_removed
         .iter()
-        .map(|(key, gone)| (*gone).min(apple_counts.get(key).copied().unwrap_or_default()))
+        .map(|(key, gone)| {
+            gone.saturating_sub(apple_gone.get(key).copied().unwrap_or_default())
+                .min(apple_counts.get(key).copied().unwrap_or_default())
+        })
         .sum();
     // The songs Rune and its base share, in Rune's order and in the base's.
     let local_reorder =
@@ -469,10 +481,6 @@ mod tests {
             L::UnlikeInRune
         );
         assert_eq!(
-            like_action(Some(true), R::Liked, A::Disliked),
-            L::UnlikeInRune
-        );
-        assert_eq!(
             like_action(Some(true), R::Unknown, A::Unrated),
             L::UnlikeInRune
         );
@@ -526,6 +534,11 @@ mod tests {
                     matches!(action, L::Nothing | L::UnlikeInRune),
                     "{base:?} {rune:?}: {action:?}"
                 );
+                // Nor is a like Rune holds taken back.
+                if rune == R::Liked {
+                    assert_eq!(action, L::Nothing, "{base:?}");
+                    assert!(kept_from_dislike(base, rune, A::Disliked), "{base:?}");
+                }
                 // Whatever it did, the next sync writes nothing to Apple either.
                 for done in [true, false] {
                     let next = Some(liked_after(base, action, done, rune, A::Disliked));
@@ -543,14 +556,15 @@ mod tests {
                 }
             }
         }
-        // A like of Rune's stays in Rune, and is not taken back by the next sync.
-        for base in [None, Some(false)] {
+        // A like of Rune's stays in Rune, and is not taken back by the next sync: one liked on
+        // both sides at the last sync too, which Apple went on to dislike.
+        for base in BASES {
             assert!(kept_from_dislike(base, R::Liked, A::Disliked));
             assert!(!liked_after(base, L::Nothing, true, R::Liked, A::Disliked));
             assert_eq!(like_action(Some(false), R::Liked, A::Disliked), L::Nothing);
         }
         assert!(!kept_from_dislike(None, R::Unliked, A::Disliked));
-        assert!(!kept_from_dislike(Some(true), R::Liked, A::Disliked));
+        assert_eq!(like_action(Some(true), R::Liked, A::Disliked), L::Nothing);
         // Nor is anything but a like ever unliked on Apple.
         for base in BASES {
             for rune in RUNE {
@@ -695,6 +709,26 @@ mod tests {
         let case = merge(Some(("a", "a")), "a n", "a n", true);
         assert!(!case.merge.changes_rune());
         assert_eq!(case.pushed, "");
+    }
+
+    #[test]
+    fn a_song_both_sides_removed_once_of_two_is_removed_once() {
+        let case = merge(Some(("a a", "a a")), "a", "a", true);
+        assert_eq!(case.merged, "a");
+        assert_eq!(case.merge.removed, 0);
+        assert_eq!(case.merge.local_removals, 0);
+        // Apple alone removing one of two leaves one, as does Apple removing more than Rune.
+        assert_eq!(merge(Some(("a a", "a a")), "a", "a a", true).merged, "a");
+        let case = merge(Some(("a a a", "a a a")), "a", "a a", true);
+        assert_eq!(case.merged, "a");
+        assert_eq!(case.merge.local_removals, 0);
+        // Rune removing more than Apple keeps Rune's, the rest staying on Apple as drift.
+        let case = merge(Some(("a a a", "a a a")), "a a", "a", true);
+        assert_eq!(case.merged, "a");
+        assert_eq!(case.merge.local_removals, 1);
+        // Among other changes of the playlist too.
+        let case = merge(Some(("a b a", "a b a")), "b a x", "a b", true);
+        assert_eq!(case.merged, "a b +x");
     }
 
     #[test]

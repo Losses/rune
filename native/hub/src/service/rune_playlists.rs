@@ -282,6 +282,7 @@ impl RunePlaylists {
     /// removed since (see `IMPORTS_EXTENSION`). The playlist is written whole, so an import cut
     /// short keeps all of it or none. Answers whether it was made. The playlists of an import
     /// come in one after another.
+    #[cfg(test)]
     pub(crate) async fn import(
         &self,
         name: &str,

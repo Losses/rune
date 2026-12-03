@@ -10,6 +10,7 @@ use crate::apple_music_account;
 use crate::apple_music_binding::{AppleMusicBinding, SongRef, is_library_song, listed_track};
 use crate::apple_music_sync::{self, state::SyncState};
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
+use crate::service::rune_playlists::StoredPlaylist;
 
 /// How many songs of the library have their ratings read in one step.
 const RATING_BATCH: usize = 400;
@@ -110,13 +111,14 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
 /// are read one after another, so the import adds little to what Apple is asked at once. One
 /// that fails is logged and left for the next sign-in. A change of the sign-in stops it:
 /// `changes` counts the sign-in the import began under, before `read` was read. Answers whether
-/// every playlist is in, Apple's playlists, and those imported this time.
+/// every playlist is in, Apple's playlists, and those imported this time, each with the Rune
+/// playlist made of it as it was made.
 async fn import_playlists(
     binding: &AppleMusicBinding,
     changes: u64,
     read: Option<Vec<LibraryPlaylist>>,
     synced: &SyncState,
-) -> Result<(bool, Vec<LibraryPlaylist>, Vec<LibraryPlaylist>)> {
+) -> Result<(bool, Vec<LibraryPlaylist>, Imported)> {
     let playlists = match read {
         Some(playlists) => playlists,
         None => binding
@@ -150,11 +152,11 @@ async fn import_playlists(
         }
         let index = idx + 1;
         match import_playlist(binding, playlist, changes).await {
-            Ok(true) => {
-                made.push(playlist.clone());
+            Ok(Some(rune)) => {
+                made.push((playlist.clone(), rune));
                 binding.content_changed();
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 log::warn!(
                     "{}",
@@ -185,20 +187,23 @@ fn is_asked_for(playlist: &LibraryPlaylist, synced: &SyncState) -> bool {
         .any(|create| Some(create.name.as_str()) == name)
 }
 
-/// Imports one playlist for the sign-in `changes` counted; answers whether it was made, which it
-/// is not when it was imported meanwhile, or when the sign-in changed while its songs were read:
-/// they may be another account's.
+/// The playlists an import brought in: each of Apple's with the Rune playlist made of it.
+type Imported = Vec<(LibraryPlaylist, StoredPlaylist)>;
+
+/// Imports one playlist for the sign-in `changes` counted; answers the Rune playlist made of it,
+/// or None when it was not made, as when it was imported meanwhile, or when the sign-in changed
+/// while its songs were read: they may be another account's.
 async fn import_playlist(
     binding: &AppleMusicBinding,
     playlist: &LibraryPlaylist,
     changes: u64,
-) -> Result<bool> {
+) -> Result<Option<StoredPlaylist>> {
     let songs = binding
         .read_library_playlist_songs(&playlist.id)
         .await
         .context("reading playlist tracks")?;
     if binding.token_changes() != changes {
-        return Ok(false);
+        return Ok(None);
     }
     let tracks = songs
         .iter()
@@ -215,7 +220,7 @@ async fn import_playlist(
         .unwrap_or_default();
     binding
         .rune_playlists
-        .import(name, APPLE_MUSIC_PLAYLIST_GROUP, &playlist.id, tracks)
+        .bring_in(name, APPLE_MUSIC_PLAYLIST_GROUP, &playlist.id, tracks)
         .await
         .context("saving imported playlist")
 }
