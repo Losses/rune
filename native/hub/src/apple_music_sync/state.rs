@@ -58,8 +58,8 @@ pub(crate) struct SyncState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_creates: Vec<PendingCreate>,
     /// Whether the library was signed in to another account than the one this state was of,
-    /// since which no sync noted the likes whole: until one does, nothing is unliked on Apple,
-    /// as Rune's unlikes were made under the account before.
+    /// since which no sync went through the likes to their end: until one does, nothing is
+    /// unliked on Apple, as Rune's unlikes were made under the account before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) account_reset: bool,
 }
