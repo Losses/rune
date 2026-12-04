@@ -473,10 +473,12 @@ impl SyncRun<'_> {
         next.deleted_apple_playlists.extend(deleted);
     }
 
-    /// Sets aside what the last sync saw when it was of another account than the one whose
-    /// library holds `songs` and `playlists`: the library was signed in to another Apple ID
-    /// since. Both sides are then joined as at a first sync, which removes nothing from Rune.
-    /// Notes the mark of the account signed in now either way.
+    /// Tells which account the state is of, as to the library that holds `songs` and `playlists`
+    /// (see `SyncState::owner`, the one place that tells it). Of another one, what the last sync
+    /// saw is set aside: the library was signed in to another Apple ID since, and both sides are
+    /// joined as at a first sync, which removes nothing from Rune. When it cannot be told, or a
+    /// library that held anything reads empty, nothing is synced. Else the sign-in and the mark
+    /// of the account signed in now are noted.
     fn check_account(&mut self, songs: &SongKeys, playlists: &[LibraryPlaylist]) {
         let library: HashSet<&str> = songs.library_songs().collect();
         let listed: HashSet<&str> = playlists
@@ -484,47 +486,29 @@ impl SyncRun<'_> {
             .map(|playlist| playlist.id.as_str())
             .collect();
         let hash = self.token_hash();
-        if library.is_empty() && listed.is_empty() {
-            // Apple answers an empty library for a while, as when it makes the library
-            // consistent again, which tells nothing of the account: while a library that held
-            // anything before reads empty, nothing is synced. A library that held nothing is
-            // empty indeed: its mark, empty and whole, and the sign-in are noted, so what this
-            // sync makes on Apple tells its account later.
-            let next = self.next();
-            let unsure = next
+        let next = self.next();
+        let verdict = next.owner(hash.as_ref(), &library, &listed);
+        // Apple answers an empty library for a while, as when it makes the library consistent
+        // again: one that held anything before, of this account, is not believed empty. One
+        // that held nothing is empty indeed: its mark, empty and whole, is noted, so what this
+        // sync makes on Apple tells its account later.
+        let read_empty = library.is_empty()
+            && listed.is_empty()
+            && verdict != Verdict::Another
+            && next
                 .known_account()
                 .is_some_and(|account| !account.is_empty());
-            if !unsure {
-                next.account
-                    .get_or_insert_with(|| state::AccountMark::of([], []));
-                next.token_hash = hash;
-            }
-            self.unsure = unsure;
-            return;
-        }
-        let mark = state::AccountMark::of(library.iter().copied(), listed.iter().copied());
-        let next = self.next();
-        // The sign-in the state was last of is of its account; else the ids tell, with every
-        // playlist the state knows to be of its account, as the playlists a sync made on Apple
-        // are not in the mark it took before. A state of no id tells nothing.
-        let verdict = match next.known_account() {
-            _ if hash.is_some() && next.token_hash == hash => Verdict::Same,
-            Some(account) if next.has_base() && !account.is_empty() => {
-                account.verdict(&library, &listed)
-            }
-            _ => Verdict::Same,
-        };
-        if verdict == Verdict::Unknown {
-            // Neither the same account nor another, as far as the ids tell: what the state holds
-            // stays as it is, and nothing is deleted, unliked nor written to Apple, until a sync
-            // can tell.
+        if verdict == Verdict::Unknown || read_empty {
+            // What the state holds stays as it is, and nothing is deleted, unliked nor written
+            // to Apple, until a sync can tell.
             log::warn!(
-                "The Apple Music library shares no kind of ids with the account the last sync \
-                 was of; this sync changes nothing that the account would decide"
+                "The Apple Music library reads empty, or cannot be told to be of the account \
+                 the last sync was of; this sync changes nothing that the account would decide"
             );
             self.unsure = true;
             return;
         }
+        let mark = state::AccountMark::of(library.iter().copied(), listed.iter().copied());
         let other = verdict == Verdict::Another;
         if other {
             log::info!(
@@ -2022,8 +2006,7 @@ pub(crate) async fn journal_import(
     if state.synced {
         return Ok(());
     }
-    state.of_import_under(sign_in.hash.as_ref());
-    state.token_hash.clone_from(&sign_in.hash);
+    state.own_for_import(sign_in.hash.as_ref());
     // One Rune holds already, as an import made it and could not note so, keeps the base noted
     // of it; the import makes it no second time.
     if binding
@@ -2106,7 +2089,7 @@ pub(crate) async fn note_import(
             return false;
         }
     };
-    state.of_import_under(sign_in.hash.as_ref());
+    state.own_for_import(sign_in.hash.as_ref());
     let songs = binding.known_songs();
     let keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
     // Since another account signed in, only a sync notes the likes.

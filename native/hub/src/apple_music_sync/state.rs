@@ -186,33 +186,75 @@ impl SyncState {
 
     /// The mark of the account the state is of, with every playlist it knows to be of it (see
     /// `known_playlists`), which a mark taken before a sync made them on Apple lacks; None
-    /// before the account was known.
+    /// before anything of the account was known.
     pub(crate) fn known_account(&self) -> Option<AccountMark> {
         let known: Vec<String> = self.known_playlists().map(str::to_owned).collect();
-        // Without a mark, the playlists known tell the same account, never another.
         let mut mark = match &self.account {
             Some(account) => account.clone(),
             None if known.is_empty() => return None,
-            None => AccountMark::default(),
+            // The playlists known are all of the account the state knows of.
+            None => AccountMark {
+                complete: true,
+                ..AccountMark::default()
+            },
         };
         mark.playlists.extend(known);
         Some(mark)
     }
 
-    /// Forgets what an import noted under the sign-in `hash` was not of, as when it was cut short
-    /// by another sign-in, whose import notes its own now: the bases of the playlists it noted
-    /// and did not sync yet, which come in as playlists imported without a base, kept in Rune
-    /// whatever the account; the likes, which the first sync joins; and the mark. A state noted
-    /// without a hash is left as it is.
-    pub(crate) fn of_import_under(&mut self, hash: Option<&TokenHash>) {
-        if self.token_hash.is_none() || self.token_hash.as_ref() == hash {
-            return;
+    /// Whether the state holds anything an account decided: what a sync or an import noted.
+    fn holds_anything(&self) -> bool {
+        self.has_base()
+            || !self.kept_likes.is_empty()
+            || self.holding_playlist_id.is_some()
+            || !self.pending_deletes.is_empty()
+            || !self.pending_empty.is_empty()
+            || self
+                .account
+                .as_ref()
+                .is_some_and(|account| !account.is_empty())
+    }
+
+    /// Which account the state is of, as to a library of the sign-in `hash` that holds the
+    /// library songs `library` and the playlists `listed`: the one place a sync or an import
+    /// tells it. The same when it was noted under that sign-in, as a token is one account's, or
+    /// when it holds nothing; else as the ids of the account it knows tell (see
+    /// `AccountMark::verdict`); and another when it holds what an account decided but no id of
+    /// it, as nothing tells it is this one's, and joining both sides removes nothing.
+    pub(crate) fn owner(
+        &self,
+        hash: Option<&TokenHash>,
+        library: &std::collections::HashSet<&str>,
+        listed: &std::collections::HashSet<&str>,
+    ) -> Verdict {
+        if hash.is_some() && self.token_hash.as_ref() == hash {
+            return Verdict::Same;
         }
-        self.playlists.retain(|base| !base.pending_import);
-        self.likes = None;
-        self.account = None;
-        self.library_songs = false;
-        self.token_hash = None;
+        if !self.holds_anything() {
+            return Verdict::Same;
+        }
+        match self.known_account() {
+            Some(mark) if !mark.is_empty() => mark.verdict(library, listed),
+            _ => Verdict::Another,
+        }
+    }
+
+    /// Makes the state one an import under the sign-in `hash` notes to: kept when it is of that
+    /// sign-in, or holds nothing (see `owner`); else, as when an import or a sync of another
+    /// sign-in was cut short, nothing it holds of an account is believed, and it is forgotten
+    /// but the requests to make playlists, told apart on their own, and the playlists deleted
+    /// in Rune: the playlists it bound come in as imported without a base, kept in Rune whatever
+    /// the account, and the likes are joined by the first sync.
+    pub(crate) fn own_for_import(&mut self, hash: Option<&TokenHash>) {
+        let none = std::collections::HashSet::new();
+        if self.owner(hash, &none, &none) != Verdict::Same {
+            *self = SyncState {
+                pending_creates: std::mem::take(&mut self.pending_creates),
+                deleted_apple_playlists: std::mem::take(&mut self.deleted_apple_playlists),
+                ..SyncState::default()
+            };
+        }
+        self.token_hash = hash.cloned();
     }
 }
 

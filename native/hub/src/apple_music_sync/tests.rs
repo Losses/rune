@@ -4529,3 +4529,226 @@ async fn an_import_notes_nothing_once_another_signed_in() {
     );
     assert_eq!(state::read(&binding).await.unwrap(), None);
 }
+
+/// The hash a state keeps of the Music User Token `user`.
+fn hash_of(user: &str) -> String {
+    Tokens::new(DEVELOPER_TOKEN, user).unwrap().user_hash()
+}
+
+/// Signs `binding` in to B, with a token of its own, whose library holds i.b1, the copy of
+/// catalog 101, which B likes, and the playlist p.b1.
+fn account_b(apple: &Apple, binding: &AppleMusicBinding) {
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.songs(vec![song("i.b1", Some("101"))]);
+    apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
+    apple.tracks("p.b1", vec![song("i.b1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.b1", "Theirs", true)]);
+    apple.ratings(&[("i.b1", 1)], &[("101", 1)]);
+    apple.accept("PUT", "/v1/me/ratings/library-songs/i.b1");
+    apple.accept("PUT", "/v1/me/ratings/songs/101");
+}
+
+/// Syncs `binding` three times, and fails on a deletion or on an unlike sent to Apple.
+async fn three_syncs_delete_nothing(apple: &Apple, binding: &Arc<AppleMusicBinding>) {
+    let mut since = apple.server.seen().len();
+    for _ in 0..3 {
+        let (failure, summary) = sync(binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.playlists_removed, 0, "{summary:?}");
+    }
+    let writes = apple.writes(&mut since);
+    assert!(
+        !writes.iter().any(|(at, _)| at.starts_with("DELETE")),
+        "{writes:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_bases_of_a_sync_of_another_sign_in_that_did_not_end_are_not_the_next_account_s() {
+    // A synced Road, and its sync did not end; the playlists were not all imported.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN),
+            "account": {"songs": ["i.1"], "playlists": ["p.road"], "complete": true},
+            "playlists": [{
+                "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+                "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+                "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+                "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"]}]}),
+    )
+    .await;
+    // B imports, then syncs: Road is not on B.
+    account_b(&apple, &binding);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.road",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple_music_import::import(&binding).await;
+    three_syncs_delete_nothing(&apple, &binding).await;
+    rune_playlist(&binding, "Road").await;
+}
+
+#[tokio::test]
+async fn likes_noted_without_a_mark_are_not_taken_for_another_account_s() {
+    // An import noted A's likes, and neither a mark nor a sign-in; Rune unliked 101 since.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    put_state(&binding, json!({"format": 1, "likes": ["catalog:101"]})).await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:101"], false)
+        .await
+        .unwrap();
+    account_b(&apple, &binding);
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    three_syncs_delete_nothing(&apple, &binding).await;
+}
+
+#[tokio::test]
+async fn a_mark_without_a_base_tells_another_account() {
+    // A's sync noted its mark and sign-in, and no likes, as reading them failed.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    put_state(
+        &binding,
+        json!({"format": 1, "synced": true, "token_hash": hash_of(USER_TOKEN),
+            "account": {"songs": ["i.a1"], "playlists": [], "complete": true}}),
+    )
+    .await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:101"], false)
+        .await
+        .unwrap();
+    account_b(&apple, &binding);
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    three_syncs_delete_nothing(&apple, &binding).await;
+}
+
+#[tokio::test]
+async fn an_empty_library_s_likes_are_not_taken_for_another_empty_library_s() {
+    // A held nothing but a like of 700, which Rune unliked since; B holds nothing either, and
+    // likes 700.
+    for b_holds_songs in [false, true] {
+        let apple = Apple::start().await;
+        let (_dir, binding) = signed_in(&apple);
+        put_state(
+            &binding,
+            json!({"format": 1, "synced": true, "token_hash": hash_of(USER_TOKEN),
+                "account": {"songs": [], "playlists": [], "complete": true},
+                "likes": ["catalog:700"]}),
+        )
+        .await;
+        binding
+            .rune_likes
+            .set_liked(&["catalog:700"], false)
+            .await
+            .unwrap();
+        binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+        if b_holds_songs {
+            apple.songs(vec![song("i.b1", Some("801"))]);
+        }
+        apple.ratings(&[], &[("700", 1)]);
+        let mut since = apple.server.seen().len();
+        for _ in 0..2 {
+            let (failure, _) = sync(&binding).await;
+            assert_eq!(failure, None);
+        }
+        let writes = apple.writes(&mut since);
+        assert!(
+            !writes.iter().any(|(at, _)| at.starts_with("DELETE")),
+            "{b_holds_songs}: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bases_an_import_noted_without_a_sign_in_are_not_another_import_s() {
+    // An import of A noted Road before a sign-in was noted.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    account_b(&apple, &binding);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.road",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple_music_import::import(&binding).await;
+    three_syncs_delete_nothing(&apple, &binding).await;
+    rune_playlist(&binding, "Road").await;
+}
+
+#[tokio::test]
+async fn bases_an_import_noted_without_a_mark_tell_another_account_rather_than_wait() {
+    // An import of A noted Road and its sign-in, and no mark.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    binding.rune_playlists.mark_imported().await.unwrap();
+    binding.rune_likes.mark_imported().await.unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    account_b(&apple, &binding);
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    assert_eq!(summary.failed_items, 0, "{summary:?}");
+    rune_playlist(&binding, "Road").await;
+}
