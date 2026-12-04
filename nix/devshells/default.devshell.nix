@@ -8,7 +8,7 @@ let
   # Pinned toolchains. Bump these two lines to upgrade Rust / Flutter;
   # `nix flake update` alone will NOT move them.
   rustVersion = "1.98.1";
-  flutterPkg = pkgs.flutter347;
+  flutterPkg = pkgs.flutter350;
 
   # rinf code generator, pinned to the rinf version in native/hub/Cargo.toml.
   rinfCli = import ../packages/rinf-cli.nix { inherit pkgs; };

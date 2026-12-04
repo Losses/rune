@@ -1,4 +1,4 @@
-# Create a private Flutter 3.47.4 SDK with Flutter PR #193372 applied.
+# Create a private Flutter 3.50.1 SDK with Flutter PR #193372 applied.
 # This never edits the source SDK or global Git/Flutter configuration.
 param(
   [Parameter(Mandatory)][string]$SourceSdk,
@@ -40,7 +40,7 @@ foreach ($patch in $patches) {
 if (-not (Test-Path -LiteralPath (Join-Path $source 'bin\flutter.bat'))) { throw 'Source is not a Flutter SDK.' }
 $gitSource = $source.Replace('\', '/')
 $revision = (& git -c "safe.directory=$gitSource" -C $source rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or $revision -ne '9584c6713b324636289d067944a46fd6b49df14b') { throw "Expected Flutter 3.47.4 revision; got $revision." }
+if ($LASTEXITCODE -ne 0 -or $revision -ne 'ae9b586f34a8443573f82ef57c3bf914a908cbf7') { throw "Expected Flutter 3.50.1 revision; got $revision." }
 & git -c "safe.directory=$gitSource" -C $source diff --quiet HEAD -- packages/flutter/lib/src/semantics/semantics.dart packages/flutter/test/semantics/semantics_update_test.dart packages/flutter/lib/src/services/text_input.dart
 if ($LASTEXITCODE -ne 0) { throw 'Source SDK already has modifications to the patch target files.' }
 if (Test-Path -LiteralPath (Join-Path $source 'packages/flutter/test/widgets/windows_ime_geometry_compat_test.dart')) { throw 'Source SDK already contains the IME regression test.' }
