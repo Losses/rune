@@ -2053,5 +2053,13 @@
         "type": "int"
       }
     }
+  },
+  "appleMusicSyncWaitingPlaylists": "Rune 已請求 Apple Music 建立以下播放列表，但 Apple Music 尚未顯示，因此暫未同步：{names}。Apple Music 顯示後即會同步。",
+  "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
   }
 }

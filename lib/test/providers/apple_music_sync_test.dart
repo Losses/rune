@@ -29,6 +29,7 @@ const _summary = AppleMusicSyncSummary(
   localOnlyLikes: 0,
   accountChanged: false,
   unconfirmedTracks: 0,
+  waitingPlaylists: [],
 );
 
 SyncAppleMusicLibraryResponse _response([AppleMusicSyncFailure? failure]) =>

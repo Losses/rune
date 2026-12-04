@@ -2428,5 +2428,13 @@
         "type": "int"
       }
     }
+  },
+  "appleMusicSyncWaitingPlaylists": "Rune asked Apple Music to make these playlists, but Apple Music has not shown them yet, so they are not synced: {names}. They sync once Apple Music shows them.",
+  "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
   }
 }

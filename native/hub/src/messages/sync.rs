@@ -285,6 +285,10 @@ pub struct AppleMusicSyncSummary {
     /// Songs appended to Apple Music playlists that Apple did not show afterwards: they stay in
     /// Rune, and are not sent again.
     pub unconfirmed_tracks: u32,
+    /// The names of the Rune playlists Apple Music was asked to make without an answer, whose
+    /// Apple Music playlist was not found yet: they are not synced, nor asked for again, until
+    /// Apple Music lists what it made.
+    pub waiting_playlists: Vec<String>,
 }
 
 /// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of

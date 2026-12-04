@@ -49,6 +49,12 @@ String? appleMusicSyncReport(
       s.appleMusicSyncLocalOnlyLikes(summary.localOnlyLikes),
     if (summary.unconfirmedTracks > 0)
       s.appleMusicSyncUnconfirmedTracks(summary.unconfirmedTracks),
+    if (summary.waitingPlaylists.isNotEmpty)
+      s.appleMusicSyncWaitingPlaylists(
+        summary.waitingPlaylists.join(
+          s.localeName.startsWith('zh') ? '、' : ', ',
+        ),
+      ),
     if (summary.unsyncedTracks > 0)
       s.appleMusicSyncUnsyncedTracks(summary.unsyncedTracks),
     if (summary.failedItems > 0)
