@@ -34,6 +34,7 @@ import 'utils/dialogs/remote_reconnecting_dialog.dart';
 import 'utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import 'utils/remote_connection_messages.dart';
 import 'utils/share_sync_messages.dart';
+import 'utils/peer_sync_notification.dart';
 import 'utils/router/navigation.dart';
 import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
@@ -722,6 +723,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   late final RemoteConnectionLossHandler _remoteLoss;
   late final RendererLinkLossHandler _rendererLinkLoss;
   late final LibraryShareSyncNotice _shareSyncNotice;
+  late final PeerSyncNotification _peerSyncNotification;
   late final RemoteLibraryReconnectNotice _remoteReconnect;
   late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
@@ -742,6 +744,9 @@ class RuneLifecycleState extends State<RuneLifecycle> {
 
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
+    );
+    _peerSyncNotification = PeerSyncNotification(
+      title: () => AppLocalizations.of(context)?.syncingRemoteLibrary ?? 'Rune',
     );
     final pendingMediaServerFailure = _pendingMediaServerStartupFailure;
     if (pendingMediaServerFailure != null) {
@@ -1043,6 +1048,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _remoteLoss.dispose();
     _rendererLinkLoss.dispose();
     _shareSyncNotice.dispose();
+    _peerSyncNotification.dispose();
     _hostedPlayer.dispose();
     _requestFailureSubscription?.cancel();
     for (final subscription in _hostSubscriptions) {

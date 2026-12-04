@@ -71,6 +71,15 @@ Future<bool> hasAndroidAllFilesAccess() async =>
     Platform.isAndroid &&
     await _invokePermission('isGranted', _Permission.allFiles);
 
+/// Asks for optional system notifications on Android versions that require permission.
+Future<void> requestAndroidNotificationPermission() async {
+  if (!Platform.isAndroid) return;
+  final sdkInt = (await _channel.invokeMethod<int>('sdkInt'))!;
+  if (sdkInt >= 33) {
+    await _invokePermission('request', _Permission.notification);
+  }
+}
+
 Future<bool> _invokePermission(String method, _Permission permission) async =>
     await _channel.invokeMethod<bool>(method, permission.name) ?? false;
 

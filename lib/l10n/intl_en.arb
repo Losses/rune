@@ -1732,6 +1732,10 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Syncing remote Rune library",
+  "@syncingRemoteLibrary": {
+    "description": "System notification while a paired Rune library syncs in the background."
+  },
   "shareLibraryModeSubtitle": "Where should Rune store your index?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
