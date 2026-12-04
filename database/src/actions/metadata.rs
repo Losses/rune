@@ -1813,6 +1813,34 @@ pub async fn scan_audio_library<F>(
 where
     F: Fn(usize, usize) + Send + Sync,
 {
+    scan_audio_library_with_reconcile_callback(
+        fsio,
+        main_db,
+        node_id,
+        lib_path,
+        options,
+        progress_callback,
+        |_| {},
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_audio_library_with_reconcile_callback<F, R>(
+    fsio: &FsIo,
+    main_db: &DatabaseConnection,
+    node_id: &str,
+    lib_path: &Path,
+    options: ScanOptions,
+    progress_callback: F,
+    reconcile_callback: R,
+    store: &crate::sync::SeaOrmSyncStore,
+) -> Result<usize>
+where
+    F: Fn(usize, usize) + Send + Sync,
+    R: Fn(usize) + Send + Sync,
+{
     let ScanOptions {
         cleanup,
         force,
@@ -2009,6 +2037,8 @@ where
     if skipped_files > 0 {
         info!("Pre-filtering skipped {} unchanged files", skipped_files);
     }
+
+    reconcile_callback(total_files_scanned);
 
     if cleanup
         && walk_complete

@@ -262,6 +262,10 @@
   "@albumCoversCollected": {
     "description": "扫描等待界面上的提示文字，告知用户已扫描到多少张专辑封面。"
   },
+  "tracksIndexedReconciling": " 首曲目已索引，正在整合媒体库",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "编辑播放列表",
   "@editPlaylist": {
     "description": "上下文菜单中的一个条目，允许用户编辑播放列表的元数据。"

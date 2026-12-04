@@ -262,6 +262,10 @@
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
+  "tracksIndexedReconciling": " tracks indexed, reconciling library",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "Edit Playlist",
   "@editPlaylist": {
     "description": "An entry in the context menu that allows users to edit the metadata of a playlist."

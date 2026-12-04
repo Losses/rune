@@ -154,6 +154,7 @@ Future<_LibraryManager> _pumpTaskButtons(
   (int, int) analysisCounts = (25, 100),
   (int, int)? deduplicationCounts,
   (int, int)? scanCounts,
+  ScanTaskPhase scanPhase = ScanTaskPhase.indexFiles,
 }) async {
   final (openState, registry) = await _openState(record);
   final manager = _LibraryManager()
@@ -165,6 +166,7 @@ Future<_LibraryManager> _pumpTaskButtons(
       recordId: record.recordId,
       progress: scanCounts.$1,
       total: scanCounts.$2,
+      phase: scanPhase,
     );
   }
   addTearDown(openState.dispose);
@@ -412,6 +414,19 @@ void main() {
     tester,
   ) async {
     await _pumpTaskButtons(tester, scanCounts: (0, 0));
+
+    expect(tester.takeException(), isNull);
+    expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, isNull);
+  });
+
+  testWidgets('Scan shows an indeterminate ring while the library is reconciled', (
+    tester,
+  ) async {
+    await _pumpTaskButtons(
+      tester,
+      scanCounts: (25, 0),
+      scanPhase: ScanTaskPhase.reconcileLibrary,
+    );
 
     expect(tester.takeException(), isNull);
     expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, isNull);

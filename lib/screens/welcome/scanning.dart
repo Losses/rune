@@ -211,9 +211,13 @@ class _ScanningPageState extends State<ScanningPage>
                     value: count,
                     duration: const Duration(milliseconds: 400),
                     curve: Curves.easeInOut,
-                    suffix: progress?.phase == ScanTaskPhase.indexFiles
-                        ? S.of(context).tracksFound
-                        : S.of(context).albumCoversCollected,
+                    suffix: switch (progress?.phase) {
+                      ScanTaskPhase.reconcileLibrary =>
+                        S.of(context).tracksIndexedReconciling,
+                      ScanTaskPhase.scanCoverArts || null =>
+                        S.of(context).albumCoversCollected,
+                      ScanTaskPhase.indexFiles => S.of(context).tracksFound,
+                    },
                     textStyle: typography.bodyLarge?.apply(
                       color: Colors.white,
                       fontWeightDelta: -50,

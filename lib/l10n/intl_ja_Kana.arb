@@ -262,6 +262,10 @@
   "@albumCoversCollected": {
     "description": "スキャン待ち画面のプロンプトテキストで、何枚のアルバムカバーがスキャンされたかをユーザーに知らせます。"
   },
+  "tracksIndexedReconciling": " トラックをインデックス済み、ライブラリをリコンサイル中",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "プレイリストをエディット",
   "@editPlaylist": {
     "description": "ユーザーがプレイリストのメタデータを編集できるコンテキストメニューのエントリ。"

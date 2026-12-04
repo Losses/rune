@@ -13,6 +13,7 @@ pub enum LibraryTaskKind {
 pub enum ScanTaskPhase {
     IndexFiles,
     ScanCoverArts,
+    ReconcileLibrary,
 }
 
 impl fmt::Display for LibraryTaskKind {

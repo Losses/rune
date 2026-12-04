@@ -252,6 +252,10 @@
   "@albumCoversCollected": {
     "description": "掃描等待界面上的提示文字，告知用戶已掃描到多少張專輯封面。"
   },
+  "tracksIndexedReconciling": " 首曲目已索引，正在整合媒體庫",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "編輯播放列表",
   "@editPlaylist": {
     "description": "上下文菜單中的一個條目，允許用戶編輯播放列表的元數據。"
