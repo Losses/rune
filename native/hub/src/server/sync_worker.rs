@@ -8,7 +8,10 @@ use super::sync::downloads::{
 use super::sync::{library_base, library_notification};
 use super::sync_auth::{Authorization, Challenge, TOKEN_TTL, Token, message};
 use crate::access_policy::{Action, ConnectionLevel, SyncLevel};
-use crate::messages::{LibrarySyncStatusUpdated, PeerMetadataSyncStatusUpdated, ShareSyncFailure};
+use crate::messages::{
+    LibrarySyncStatusUpdated, PeerMetadataSyncProgressUpdated, PeerMetadataSyncStatusUpdated,
+    ShareSyncFailure,
+};
 use crate::request_error::ExpectedRequestError;
 use crate::service::playback_source_without_binding;
 #[cfg(test)]
@@ -1099,6 +1102,26 @@ fn publish_peer_metadata_status(global: &NodeContext, key: &PeerLibraryKey, retr
         });
 }
 
+fn publish_peer_metadata_progress(
+    global: &NodeContext,
+    key: &PeerLibraryKey,
+    work: protocol::ReconcileWork,
+) {
+    // Nothing has been measured yet: an idle or journal-only pass must not
+    // report a fabricated 0/0.
+    if work.total.is_none() && work.applied == 0 {
+        return;
+    }
+    global
+        .gui_broadcaster
+        .broadcast(&PeerMetadataSyncProgressUpdated {
+            library_id: key.1.to_string(),
+            owner_fingerprint: key.0.clone(),
+            applied: work.applied,
+            total: work.total,
+        });
+}
+
 async fn run_loop(
     global: Weak<NodeContext>,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -1209,6 +1232,7 @@ async fn run_loop(
                         let options = PassOptions {
                             credentials: &credentials,
                             metadata,
+                            replica: replica_metadata,
                             locks: &locks,
                             cancel: &cancel,
                             download_progress: &mut download_progress,
@@ -1231,10 +1255,8 @@ async fn run_loop(
                             downloads.lock().await.remove(&key);
                         }
                         if replica_metadata && complete == PeerPass::Complete {
-                            let mut retrying = retrying.lock().unwrap();
-                            if retrying.remove(&key) {
-                                publish_peer_metadata_status(&global, &key, false);
-                            }
+                            retrying.lock().unwrap().remove(&key);
+                            publish_peer_metadata_status(&global, &key, false);
                         }
                         return (key, complete.retry_delay(), false);
                     }
@@ -1551,6 +1573,7 @@ async fn metadata_pass_bounded(
 struct PassOptions<'a> {
     credentials: &'a LocalCredentials,
     metadata: bool,
+    replica: bool,
     locks: &'a ReplicaLocks,
     cancel: &'a tokio_util_sync::CancellationToken,
     download_progress: &'a mut DownloadProgress,
@@ -1566,6 +1589,7 @@ async fn sync_one(
     let PassOptions {
         credentials,
         metadata,
+        replica,
         locks,
         cancel,
         download_progress,
@@ -1650,6 +1674,13 @@ async fn sync_one(
                 _ = grant_changes.changed() => { state.session = None; state.library = None; return Ok(false); },
                 result = operation => result,
             };
+            if replica && let Some(session) = state.session.as_ref() {
+                publish_peer_metadata_progress(
+                    global,
+                    &(endpoint.fingerprint.clone(), library.library_id),
+                    session.receive_work(),
+                );
+            }
             if result.as_ref().err().is_some_and(metadata_unauthorized) {
                 invalidate_sync_token(
                     global,

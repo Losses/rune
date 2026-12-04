@@ -1655,6 +1655,27 @@
   "requestPublicKeyMismatch": "The device key does not match its fingerprint.",
   "requestRegistrationConflict": "A device with this fingerprint is already registered.",
   "peerMetadataSyncRetrying": "Library sync interrupted. Retrying…",
+  "peerMetadataSyncProgress": "Syncing {applied} / {total} items",
+  "@peerMetadataSyncProgress": {
+    "description": "Scanning wait screen text showing the measured metadata sync progress of a replica library.",
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "Syncing {applied} items",
+  "@peerMetadataSyncApplied": {
+    "description": "Scanning wait screen text showing the measured metadata sync count of a replica library when the total is not known yet.",
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "Reconnecting to {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {

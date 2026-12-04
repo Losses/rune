@@ -938,6 +938,11 @@ impl<M: SyncModel> BidirectionalSession<M> {
     pub fn progress(&self) -> Option<(p::ReceiveProgress, p::ReceiveProgress)> {
         Some((self.pulled.clone()?, self.pushed.clone()?))
     }
+
+    /// Measured candidates reconciled by the pull side of this session.
+    pub fn receive_work(&self) -> sync::ReconcileWork {
+        self.pull.reconcile_work()
+    }
 }
 
 /// Read a body of the advertised length, respecting the caller's deadline.

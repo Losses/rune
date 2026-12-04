@@ -1620,6 +1620,25 @@
   "requestPublicKeyMismatch": "设备密钥与指纹不匹配",
   "requestRegistrationConflict": "此指纹对应的设备已注册",
   "peerMetadataSyncRetrying": "资料库同步中断，正在重试…",
+  "peerMetadataSyncProgress": "正在同步 {applied} / {total} 个项目",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "正在同步 {applied} 个项目",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "正在重新连接到 {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
