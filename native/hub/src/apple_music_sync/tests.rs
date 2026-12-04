@@ -4752,3 +4752,70 @@ async fn bases_an_import_noted_without_a_mark_tell_another_account_rather_than_w
     assert_eq!(summary.failed_items, 0, "{summary:?}");
     rune_playlist(&binding, "Road").await;
 }
+
+#[tokio::test]
+async fn an_import_under_another_sign_in_unlikes_nothing_rune_unliked_before() {
+    // A's import was cut short, after it noted Road; Rune unliked 101 meanwhile.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:101"], false)
+        .await
+        .unwrap();
+    // B, which likes 101, imports, then syncs.
+    account_b(&apple, &binding);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.road",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple_music_import::import(&binding).await;
+    three_syncs_delete_nothing(&apple, &binding).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_noted_on_an_empty_library_tells_another_account_signed_in_since() {
+    // A held nothing, and its sync noted its sign-in, but no likes; Rune unliked 700.
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    put_state(
+        &binding,
+        json!({"format": 1, "synced": true, "token_hash": hash_of(USER_TOKEN),
+            "account": {"songs": [], "playlists": [], "complete": true}}),
+    )
+    .await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:700"], false)
+        .await
+        .unwrap();
+    // B, which holds nothing either, likes 700.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.ratings(&[], &[("700", 1)]);
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    three_syncs_delete_nothing(&apple, &binding).await;
+}
