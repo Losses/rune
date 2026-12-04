@@ -29,6 +29,9 @@ const MAX_SPEAK_SECONDS: f32 = 30.0;
 /// Pixels a second of a `MoveTo` travels (an estimate; the window move comes in a later package).
 const MOVE_SPEED: f32 = 200.0;
 const MIN_MOVE_TICKS: i32 = 5;
+/// The most terminal states the ledger keeps. A pet runs for weeks; older outcomes drop off and
+/// a `Wait` on them passes at once, the same as one on a target that already ended.
+const LEDGER_CAP: usize = 1024;
 
 /// A request's unique handle, given out when it is queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -182,9 +185,10 @@ pub struct CharacterRuntime {
     queue: VecDeque<Request>,
     running: Option<Running>,
     waiting: Option<Waiting>,
-    /// Every request that reached a terminal state, so a terminal is decided once and a `Wait`
-    /// can see a target that already ended.
+    /// The latest terminal states, so a terminal is decided once. Entries drop off after
+    /// [`LEDGER_CAP`] newer ones.
     ledger: HashMap<RequestId, Outcome>,
+    ledger_order: VecDeque<RequestId>,
     next_id: u64,
     idle_on: bool,
     acc: f32,
@@ -214,6 +218,7 @@ impl CharacterRuntime {
             running: None,
             waiting: None,
             ledger: HashMap::new(),
+            ledger_order: VecDeque::new(),
             next_id: 0,
             idle_on: true,
             acc: 0.0,
@@ -378,7 +383,7 @@ impl CharacterRuntime {
         self.queue.iter().map(|request| request.id).collect()
     }
 
-    /// A request's terminal state, once it has reached one.
+    /// A request's terminal state, if it is one of the latest [`LEDGER_CAP`] to reach one.
     pub fn outcome(&self, id: RequestId) -> Option<Outcome> {
         self.ledger.get(&id).copied()
     }
@@ -424,6 +429,12 @@ impl CharacterRuntime {
             return;
         }
         self.ledger.insert(id, outcome);
+        self.ledger_order.push_back(id);
+        while self.ledger_order.len() > LEDGER_CAP {
+            if let Some(old) = self.ledger_order.pop_front() {
+                self.ledger.remove(&old);
+            }
+        }
         self.emit(Event::RequestComplete { id, outcome });
     }
 
@@ -907,5 +918,24 @@ mod tests {
         assert!(rt.play("Bounce").is_err());
         run(&mut rt, 10);
         assert_eq!(rt.outcome(a), Some(Outcome::Completed));
+    }
+
+    #[test]
+    fn the_ledger_keeps_only_the_latest_outcomes() {
+        let (mut rt, _events) = runtime();
+        let first = rt.play("Bounce").unwrap();
+        run(&mut rt, 10);
+        assert_eq!(rt.outcome(first), Some(Outcome::Completed));
+        let mut last = first;
+        for _ in 0..LEDGER_CAP {
+            last = rt.wait(first);
+            run(&mut rt, 1);
+        }
+        assert_eq!(rt.outcome(first), None);
+        assert_eq!(rt.outcome(last), Some(Outcome::Completed));
+        // A wait on a dropped outcome still passes at once.
+        let wait = rt.wait(first);
+        run(&mut rt, 1);
+        assert_eq!(rt.outcome(wait), Some(Outcome::Completed));
     }
 }
