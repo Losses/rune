@@ -120,6 +120,7 @@ struct Inner {
     configured_storefront: Option<String>,
     storefront: Mutex<StorefrontCache>,
     permits: Semaphore,
+    max_concurrent: usize,
     retry: RetryPolicy,
 }
 
@@ -206,6 +207,7 @@ impl ClientBuilder {
                     id: self.storefront,
                 }),
                 permits: Semaphore::new(self.max_concurrent),
+                max_concurrent: self.max_concurrent,
                 retry: self.retry,
             }),
         }
@@ -248,6 +250,30 @@ impl AppleMusicClient {
             max_concurrent: 4,
             retry: RetryPolicy::default(),
             http: None,
+        }
+    }
+
+    /// A client like this one, to the same host with the same HTTP client and retry policy,
+    /// that asks `tokens` for its tokens; the storefront is looked up anew unless one was set on
+    /// the builder. A request that must carry the tokens of one sign-in, and no later one, is sent
+    /// with a client of a source that holds them alone.
+    pub fn with_tokens(&self, tokens: Arc<dyn TokenSource>) -> Self {
+        let inner = &*self.inner;
+        AppleMusicClient {
+            inner: Arc::new(Inner {
+                base_url: inner.base_url.clone(),
+                secure: inner.secure,
+                http: inner.http.clone(),
+                tokens,
+                configured_storefront: inner.configured_storefront.clone(),
+                storefront: Mutex::new(StorefrontCache {
+                    epoch: 0,
+                    id: inner.configured_storefront.clone(),
+                }),
+                permits: Semaphore::new(inner.max_concurrent),
+                max_concurrent: inner.max_concurrent,
+                retry: inner.retry.clone(),
+            }),
         }
     }
 

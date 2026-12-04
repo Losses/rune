@@ -302,8 +302,22 @@ impl RunePlaylists {
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
     ) -> Result<Option<StoredPlaylist>> {
+        self.bring_in_as(&Uuid::new_v4().to_string(), name, group, from, tracks)
+            .await
+    }
+
+    /// Keeps a playlist imported from the service's playlist `from` as `bring_in` does, with
+    /// the id `id`, which a caller noted before it was made.
+    pub(crate) async fn bring_in_as(
+        &self,
+        id: &str,
+        name: &str,
+        group: &str,
+        from: &str,
+        tracks: Vec<(String, TrackAbout)>,
+    ) -> Result<Option<StoredPlaylist>> {
         let playlist = StoredPlaylist {
-            id: Uuid::new_v4().to_string(),
+            id: id.to_owned(),
             name: name.to_owned(),
             group: group.to_owned(),
             entries: tracks

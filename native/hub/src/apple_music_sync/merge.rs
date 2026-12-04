@@ -4,7 +4,7 @@
 //! changed, Rune does, as far as Apple's API lets a change of Rune be written. A song is named by
 //! its song key (see `SongKeys`), so a library copy and its catalog song are one song.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How a song stands on Apple Music.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,7 +329,9 @@ pub(crate) fn merge_tracks(
         pulled += 1;
     }
     // What Rune added since the last sync, unless Apple holds as many of the song already.
-    let added = added_positions(rune, &base_rune_counts);
+    let added: HashSet<usize> = added_positions(rune, &base_rune_counts)
+        .into_iter()
+        .collect();
     let mut on_apple = apple_counts.clone();
     let mut missing = Vec::new();
     let mut in_rune: HashMap<&str, usize> = HashMap::new();
