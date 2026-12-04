@@ -463,3 +463,31 @@ async fn a_playlist_is_gone_only_when_apple_answers_404() {
         Err(Error::Server { status: 503, .. })
     ));
 }
+
+#[tokio::test]
+async fn a_client_with_other_tokens_sends_them_to_the_same_host() {
+    let server = FixtureServer::start().await;
+    server.on(
+        "POST",
+        "/v1/me/library/playlists",
+        Reply::json_status(
+            201,
+            json!({"data": [{"id": "p.made", "type": "library-playlists"}]}),
+        ),
+    );
+    let c = client(&server, TestTokens::new());
+    let pinned = c.with_tokens(std::sync::Arc::new(apple_music::StaticTokens::new(
+        "pinned-developer",
+        Some("pinned-user".to_owned()),
+    )));
+    pinned
+        .create_library_playlist("Road", None, None, &[])
+        .await
+        .unwrap();
+    let seen = server.seen_for("POST", "/v1/me/library/playlists");
+    assert_eq!(seen[0].user_token.as_deref(), Some("pinned-user"));
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some("Bearer pinned-developer")
+    );
+}

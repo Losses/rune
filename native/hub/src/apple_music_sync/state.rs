@@ -91,10 +91,6 @@ pub(crate) struct PendingCreate {
     /// None when not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) account: Option<AccountMark>,
-    /// Whether a sync found no answer to it once already: Apple may list a playlist it made
-    /// only a while later, so the next sync that finds none asks for it again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) waited: bool,
 }
 
 impl Default for SyncState {
@@ -124,6 +120,30 @@ impl SyncState {
         self.likes.is_some() || !self.playlists.is_empty()
     }
 
+    /// Names every song the state names by its key as `keys` name it now, each occurrence in
+    /// place: a song first named by its library track is named by its catalog track once its
+    /// catalog id is known, as the lists read now name it, so neither side seems to have
+    /// changed it.
+    pub(crate) fn name_songs_by(&mut self, keys: &SongKeys) {
+        let rename = |list: &mut Vec<String>| {
+            for key in list {
+                *key = keys.key(key);
+            }
+        };
+        for base in &mut self.playlists {
+            rename(&mut base.apple_tracks);
+            rename(&mut base.rune_tracks);
+            rename(&mut base.appended);
+        }
+        for create in &mut self.pending_creates {
+            rename(&mut create.tracks);
+        }
+        if let Some(likes) = &mut self.likes {
+            *likes = likes.iter().map(|key| keys.key(key)).collect();
+        }
+        self.kept_likes = self.kept_likes.iter().map(|key| keys.key(key)).collect();
+    }
+
     /// The playlists the state knows to be of its account besides those of its mark: those
     /// bound, and the one that holds the songs of mixes, which a reset clears alike. Not those
     /// deleted in Rune, which may be of the account before.
@@ -145,19 +165,31 @@ impl SyncState {
     }
 }
 
-/// How many ids of each kind an `AccountMark` keeps.
-const MARK_IDS: usize = 16;
+/// What a library's ids tell of the account a mark is of (see `AccountMark::verdict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The library holds an id of the mark's.
+    Same,
+    /// The library holds none of the mark's ids, of a kind both hold ids of, and the mark holds
+    /// every id the library it marks held.
+    Another,
+    /// The ids cannot tell: no kind of ids is held on both sides, or the mark is a sample.
+    Unknown,
+}
 
-/// Some ids of the songs and playlists of an Apple Music library, which are its account's alone:
-/// the smallest of those known, so mostly the same ones are kept as the library changes. The ids
-/// of another account's library share none of them, which tells a state of the account signed in
-/// before (see `apple_music_account`, which tells the account of left records the same way).
+/// The ids of the songs and playlists of an Apple Music library, which are its account's alone:
+/// the ids of another account's library share none of them, which tells a state of the account
+/// signed in before (see `apple_music_account`, which tells the account of left records alike).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AccountMark {
     #[serde(default)]
     pub(crate) songs: Vec<String>,
     #[serde(default)]
     pub(crate) playlists: Vec<String>,
+    /// Whether it holds every id the library held; a mark kept before it did holds a sample,
+    /// whose ids may all be gone from the same library.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) complete: bool,
 }
 
 impl AccountMark {
@@ -166,16 +198,14 @@ impl AccountMark {
         songs: impl IntoIterator<Item = &'a str>,
         playlists: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let smallest = |ids: &mut dyn Iterator<Item = &'a str>| {
+        let sorted = |ids: &mut dyn Iterator<Item = &'a str>| {
             let ids: BTreeSet<&str> = ids.collect();
-            ids.into_iter()
-                .take(MARK_IDS)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+            ids.into_iter().map(str::to_owned).collect::<Vec<_>>()
         };
         Self {
-            songs: smallest(&mut songs.into_iter().filter(|id| is_library_song_id(id))),
-            playlists: smallest(&mut playlists.into_iter().filter(|id| id.starts_with("p."))),
+            songs: sorted(&mut songs.into_iter().filter(|id| is_library_song_id(id))),
+            playlists: sorted(&mut playlists.into_iter().filter(|id| id.starts_with("p."))),
+            complete: true,
         }
     }
 
@@ -192,23 +222,30 @@ impl AccountMark {
                 .any(|id| playlists.contains(id.as_str()))
     }
 
-    /// Whether a library that holds `songs` and `playlists` is of another account than this
-    /// marks: none of its ids is one of the mark's, and of one kind at least both hold ids. A
-    /// kind one side holds none of cannot tell, as Apple answers a list empty for a while, nor
-    /// can a mark without ids or an empty library: they count as the same account.
-    pub(crate) fn tells_another(
+    /// Whether the mark holds no id at all, which tells nothing of an account.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.songs.is_empty() && self.playlists.is_empty()
+    }
+
+    /// What a library that holds `songs` and `playlists` is of: the account this marks when it
+    /// holds any of the mark's ids; another when it holds none, of a kind both hold ids of, and
+    /// the mark is complete; else the ids cannot tell, as for a kind one side holds none of, as
+    /// Apple answers a list empty for a while, or for a sample whose ids the user removed.
+    pub(crate) fn verdict(
         &self,
         songs: &std::collections::HashSet<&str>,
         playlists: &std::collections::HashSet<&str>,
-    ) -> bool {
+    ) -> Verdict {
+        if self.shares_any(songs, playlists) {
+            return Verdict::Same;
+        }
         let comparable = (!self.songs.is_empty() && !songs.is_empty())
             || (!self.playlists.is_empty() && !playlists.is_empty());
-        comparable
-            && !self.songs.iter().any(|id| songs.contains(id.as_str()))
-            && !self
-                .playlists
-                .iter()
-                .any(|id| playlists.contains(id.as_str()))
+        if comparable && self.complete {
+            Verdict::Another
+        } else {
+            Verdict::Unknown
+        }
     }
 }
 
@@ -235,6 +272,10 @@ pub(crate) struct PlaylistBase {
     /// count as Apple's once a read shows them (see `confirm_appended`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended: Vec<String>,
+    /// Whether an import noted it before it made the Rune playlist, which may not have been
+    /// made: a Rune playlist missing for it was never there, rather than deleted in Rune.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pending_import: bool,
 }
 
 impl PlaylistBase {
@@ -280,8 +321,9 @@ impl PlaylistBase {
     }
 }
 
-/// The state the last sync kept; None when there is none, or it cannot be used, as one of
-/// another format. A file that cannot be read fails.
+/// The state the last sync kept; None when there is none. A file that cannot be read, or holds
+/// what this version cannot use, as a state of another format, fails, and is left as it is: it
+/// may be the only note of what a sync asked of Apple, so no sync runs as a first one over it.
 pub(crate) async fn read(binding: &AppleMusicBinding) -> Result<Option<SyncState>> {
     let Some(bytes) = binding
         .rune_playlists
@@ -291,23 +333,15 @@ pub(crate) async fn read(binding: &AppleMusicBinding) -> Result<Option<SyncState
     else {
         return Ok(None);
     };
-    match serde_json::from_slice::<SyncState>(&bytes) {
-        Ok(state) if state.format == FORMAT => Ok(Some(state)),
-        Ok(state) => {
-            log::warn!(
-                "Ignored the Apple Music sync state of format {}; the next sync starts afresh",
-                state.format
-            );
-            Ok(None)
-        }
-        Err(error) => {
-            log::warn!(
-                "Ignored an Apple Music sync state that could not be read ({error}); the next \
-                 sync starts afresh"
-            );
-            Ok(None)
-        }
+    let state = serde_json::from_slice::<SyncState>(&bytes)
+        .context("reading the Apple Music sync state")?;
+    if state.format != FORMAT {
+        anyhow::bail!(
+            "the Apple Music sync state is of format {}, which this version cannot use",
+            state.format
+        );
     }
+    Ok(Some(state))
 }
 
 /// Keeps `state` for the next sync.
@@ -483,29 +517,63 @@ mod tests {
 
     #[test]
     fn a_mark_tells_another_account_by_ids_it_does_not_share() {
+        use Verdict::*;
         use std::collections::HashSet;
         let mark = AccountMark::of(["i.1", "i.2", "catalog:9"], ["p.a", "pl.catalog"]);
         assert_eq!(mark.songs, ["i.1", "i.2"]);
         assert_eq!(mark.playlists, ["p.a"]);
         let set = |ids: &[&'static str]| ids.iter().copied().collect::<HashSet<&str>>();
-        assert!(!mark.tells_another(&set(&["i.2", "i.9"]), &set(&[])));
-        assert!(!mark.tells_another(&set(&[]), &set(&["p.a"])));
-        assert!(mark.tells_another(&set(&["i.9"]), &set(&["p.z"])));
-        assert!(mark.tells_another(&set(&["i.9"]), &set(&[])));
-        assert!(mark.tells_another(&set(&[]), &set(&["p.z"])));
+        assert_eq!(mark.verdict(&set(&["i.2", "i.9"]), &set(&[])), Same);
+        assert_eq!(mark.verdict(&set(&[]), &set(&["p.a"])), Same);
+        assert_eq!(mark.verdict(&set(&["i.9"]), &set(&["p.z"])), Another);
+        assert_eq!(mark.verdict(&set(&["i.9"]), &set(&[])), Another);
+        assert_eq!(mark.verdict(&set(&[]), &set(&["p.z"])), Another);
         // An empty library cannot tell.
-        assert!(!mark.tells_another(&set(&[]), &set(&[])));
+        assert_eq!(mark.verdict(&set(&[]), &set(&[])), Unknown);
         // Nor a mark of an empty library.
         let blank = AccountMark::of([], []);
-        assert!(!blank.tells_another(&set(&["i.9"]), &set(&[])));
+        assert!(blank.is_empty());
+        assert_eq!(blank.verdict(&set(&["i.9"]), &set(&[])), Unknown);
         // Nor a kind one side holds none of: songs read empty with a mark of songs alone, or
         // playlists listed none with a mark of playlists alone.
         let songs_only = AccountMark::of(["i.1"], []);
-        assert!(!songs_only.tells_another(&set(&[]), &set(&["p.new"])));
-        assert!(songs_only.tells_another(&set(&["i.9"]), &set(&["p.new"])));
+        assert_eq!(songs_only.verdict(&set(&[]), &set(&["p.new"])), Unknown);
+        assert_eq!(
+            songs_only.verdict(&set(&["i.9"]), &set(&["p.new"])),
+            Another
+        );
         let playlists_only = AccountMark::of([], ["p.a"]);
-        assert!(!playlists_only.tells_another(&set(&["i.9"]), &set(&[])));
-        assert!(playlists_only.tells_another(&set(&["i.9"]), &set(&["p.z"])));
+        assert_eq!(playlists_only.verdict(&set(&["i.9"]), &set(&[])), Unknown);
+        assert_eq!(
+            playlists_only.verdict(&set(&["i.9"]), &set(&["p.z"])),
+            Another
+        );
+    }
+
+    #[test]
+    fn a_mark_keeps_every_id_and_a_sample_kept_before_cannot_tell_another() {
+        use std::collections::HashSet;
+        fn set(ids: &[String]) -> HashSet<&str> {
+            ids.iter().map(String::as_str).collect()
+        }
+        // Seventeen songs, and no playlist: the user removes all but the last.
+        let songs: Vec<String> = (10..27).map(|at| format!("i.{at}")).collect();
+        let mark = AccountMark::of(songs.iter().map(String::as_str), []);
+        assert_eq!(mark.songs.len(), 17);
+        assert_eq!(
+            mark.verdict(&set(&songs[16..]), &HashSet::new()),
+            Verdict::Same
+        );
+        // A sample kept before, whose ids are all gone.
+        let sample = AccountMark {
+            songs: songs[..16].to_vec(),
+            playlists: Vec::new(),
+            complete: false,
+        };
+        assert_eq!(
+            sample.verdict(&set(&songs[16..]), &HashSet::new()),
+            Verdict::Unknown
+        );
     }
 
     #[test]
@@ -521,6 +589,7 @@ mod tests {
             apple_tracks: vec!["a".into(), "b".into()],
             rune_tracks: Vec::new(),
             appended: vec!["c".into(), "a".into(), "d".into()],
+            pending_import: false,
         };
         let keys = |list: &str| {
             list.split_whitespace()

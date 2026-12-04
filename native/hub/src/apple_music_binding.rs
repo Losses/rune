@@ -858,6 +858,36 @@ impl TokenSource for SessionTokens {
     }
 }
 
+/// The tokens of one sign-in, which a request that must carry them and no later ones is sent
+/// with: they are handed out only while the binding still holds them.
+struct PinnedTokens {
+    session: Arc<SessionTokens>,
+    pinned: Tokens,
+}
+
+impl PinnedTokens {
+    fn held(&self) -> apple_music::Result<&Tokens> {
+        if self.session.read(|tokens| *tokens == self.pinned) == Some(true) {
+            Ok(&self.pinned)
+        } else {
+            Err(AppleApiError::Token(
+                "the Apple Music sign-in changed".into(),
+            ))
+        }
+    }
+}
+
+#[async_trait]
+impl TokenSource for PinnedTokens {
+    async fn developer_token(&self, _refresh: bool) -> apple_music::Result<String> {
+        Ok(self.held()?.developer.clone())
+    }
+
+    async fn user_token(&self, _refresh: bool) -> apple_music::Result<Option<String>> {
+        Ok(Some(self.held()?.user.clone()))
+    }
+}
+
 /// The tokens of a platform sign-in once Apple accepted them, which it shows by answering with
 /// the user's storefront. The check runs on `client`, a client of its own made for `tokens`, so a
 /// binding keeps its sign-in when new tokens are refused.
@@ -3107,23 +3137,34 @@ impl AppleMusicBinding {
             .await
     }
 
+    /// The tokens of the sign-in now, which a request can be bound to (see
+    /// `create_library_playlist_as`); None when signed out.
+    pub(crate) fn tokens_now(&self) -> Option<Tokens> {
+        self.tokens.read(Tokens::clone)
+    }
+
     /// Makes a library playlist with the first batch of `tracks` (see
-    /// `AppleMusicClient::create_library_playlist`). A failure says too whether Apple may have
-    /// made it all the same: after a server error, a lost answer or one that could not be read,
-    /// it may; after a refusal or a rate limit, which Apple answers before it does anything, it
-    /// did not.
-    pub(crate) async fn create_library_playlist(
+    /// `AppleMusicClient::create_library_playlist`), sent with the tokens `tokens` alone: when
+    /// the binding no longer holds them, as another account signed in, nothing is sent. A failure
+    /// says too whether Apple may have made it all the same: after a server error, a lost answer
+    /// or one that could not be read, it may; after a refusal or a rate limit, which Apple
+    /// answers before it does anything, or when nothing was sent, it did not.
+    pub(crate) async fn create_library_playlist_as(
         &self,
+        tokens: &Tokens,
         name: &str,
         description: Option<&str>,
         parent: Option<&str>,
         tracks: &[TrackRef],
     ) -> Result<LibraryPlaylist, (AppleError, bool)> {
-        if !self.is_signed_in() {
+        let client = self.client.with_tokens(Arc::new(PinnedTokens {
+            session: Arc::clone(&self.tokens),
+            pinned: tokens.clone(),
+        }));
+        if self.tokens.read(|held| held == tokens) != Some(true) {
             return Err((AppleError::SignedOut, false));
         }
-        match self
-            .client
+        match client
             .create_library_playlist(name, description, parent, tracks)
             .await
         {
@@ -3140,14 +3181,29 @@ impl AppleMusicBinding {
         }
     }
 
-    /// Appends `tracks` to the end of the library playlist `id`.
+    /// Appends `tracks` to the end of the library playlist `id`. A failure tells, beside the
+    /// error, whether Apple may have appended them all the same: a server error, a lost
+    /// connection or an answer that cannot be read may follow a write that was made.
     pub(crate) async fn append_to_library_playlist(
         &self,
         id: &str,
         tracks: &[TrackRef],
-    ) -> Result<(), AppleError> {
-        self.call(self.client.add_library_playlist_tracks(id, tracks))
-            .await
+    ) -> Result<(), (AppleError, bool)> {
+        if !self.is_signed_in() {
+            return Err((AppleError::SignedOut, false));
+        }
+        match self.client.add_library_playlist_tracks(id, tracks).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let may_be_made = matches!(
+                    error,
+                    AppleApiError::Server { .. }
+                        | AppleApiError::Http(_)
+                        | AppleApiError::Decode(_)
+                );
+                Err((self.judged(error).await, may_be_made))
+            }
+        }
     }
 
     /// The library songs among `ids` the user rated liked on Apple.
