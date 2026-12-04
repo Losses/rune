@@ -108,6 +108,9 @@ type Take<T> = Box<dyn Fn(&T) + Send + Sync>;
 trait Forget: Send + Sync {
     /// Forgets the list, which belongs to the store's `generation` from now on.
     fn forget(&self, generation: StoreGeneration);
+
+    /// Leaves the read in flight, keeping the list (see [`ServiceLists::leave_reads`]).
+    fn leave_read(&self);
 }
 
 /// The lists one service library keeps, and the folder that keeps them on disk.
@@ -158,6 +161,7 @@ impl ServiceLists {
             restored: OnceCell::new(),
             state: Mutex::new(State {
                 generation: self.store.generation(),
+                reads: 0,
                 kept: None,
                 reading: None,
                 failed: None,
@@ -182,6 +186,18 @@ impl ServiceLists {
             list.forget(generation);
         }
         (self.changed)();
+    }
+
+    /// Leaves the reads in flight, as the sign-in changed to one that may be of another account,
+    /// which a binding that keeps its lists for no account cannot tell: the lists are kept, but
+    /// what a read that began before brings, which may be of the account signed in before or of
+    /// both, is neither kept nor given to a caller that comes after; such a caller starts another
+    /// read. The callers that wait for such a read already still get its list.
+    pub(crate) fn leave_reads(&self) {
+        let lists: Vec<_> = lock(&self.lists).iter().filter_map(Weak::upgrade).collect();
+        for list in &lists {
+            list.leave_read();
+        }
     }
 
     /// Keeps `value` beside the lists as `name`, soon. A clear deletes it with them.
@@ -210,6 +226,9 @@ struct State<T, E> {
     /// what a read that began before brings is neither kept nor saved, and a read takes it with
     /// the list it reads.
     generation: StoreGeneration,
+    /// How many times the reads in flight were left (see [`ServiceLists::leave_reads`]): what a
+    /// read that began before it changed brings is neither kept nor saved.
+    reads: u64,
     kept: Option<Kept<T>>,
     reading: Option<Reading<T, E>>,
     /// When the last read in the background that failed ended.
@@ -272,18 +291,19 @@ where
             .failed
             .is_some_and(|failed| now.saturating_duration_since(failed) < RETRY_AFTER);
         if !current && !retrying && state.reading.is_none() {
-            state.reading = Some(self.start(state.generation, now, true));
+            state.reading = Some(self.start(state, now, true));
         }
         Some(list)
     }
 
     /// The read in flight, or a new one.
     fn reading_locked(&self, state: &mut State<T, E>, now: Instant) -> Reading<T, E> {
-        let generation = state.generation;
-        state
-            .reading
-            .get_or_insert_with(|| self.start(generation, now, false))
-            .clone()
+        if let Some(reading) = &state.reading {
+            return reading.clone();
+        }
+        let reading = self.start(state, now, false);
+        state.reading = Some(reading.clone());
+        reading
     }
 
     #[cfg(test)]
@@ -292,10 +312,12 @@ where
         state.reading.is_none() && state.failed.is_some()
     }
 
-    /// Starts a read at `now` for the store's `generation`, which keeps and saves what it brings
-    /// unless the list was forgotten since. `background` says that nobody waits for it, so its
-    /// failure holds the next read in the background back.
-    fn start(&self, generation: StoreGeneration, now: Instant, background: bool) -> Reading<T, E> {
+    /// Starts a read at `now` for the store's generation and the reads of `state`, which keeps
+    /// and saves what it brings unless the list was forgotten or its reads were left since.
+    /// `background` says that nobody waits for it, so its failure holds the next read in the
+    /// background back.
+    fn start(&self, state: &State<T, E>, now: Instant, background: bool) -> Reading<T, E> {
+        let (generation, reads) = (state.generation, state.reads);
         let list = Arc::downgrade(&self.0);
         let read = (self.0.read)();
         let began = Instant::now();
@@ -304,7 +326,7 @@ where
             if let Some(list) = list.upgrade() {
                 // When it ended, on the clock `now` is read from.
                 let ended = now + began.elapsed();
-                list.finish(generation, now, ended, background, &read);
+                list.finish((generation, reads), now, ended, background, &read);
             }
             read
         }
@@ -346,11 +368,12 @@ where
     T: Serialize + PartialEq + Send + Sync + 'static,
     E: fmt::Display,
 {
-    /// Keeps and saves what a read for the store's `generation` that began at `now` and ended at
-    /// `ended` brought, unless the list was forgotten since.
+    /// Keeps and saves what a read for the store's `generation` and the list's `reads` that began
+    /// at `now` and ended at `ended` brought, unless the list was forgotten or its reads were left
+    /// since.
     fn finish(
         &self,
-        generation: StoreGeneration,
+        (generation, reads): (StoreGeneration, u64),
         now: Instant,
         ended: Instant,
         background: bool,
@@ -358,7 +381,7 @@ where
     ) {
         let changed = {
             let mut state = lock(&self.state);
-            if state.generation != generation {
+            if state.generation != generation || state.reads != reads {
                 return;
             }
             state.reading = None;
@@ -407,6 +430,12 @@ where
         state.kept = None;
         state.reading = None;
         state.failed = None;
+    }
+
+    fn leave_read(&self) {
+        let mut state = lock(&self.state);
+        state.reads += 1;
+        state.reading = None;
     }
 }
 
@@ -772,6 +801,50 @@ mod tests {
         service.answer(3);
         service.release(1);
         assert_eq!(*list.get(start).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_left_is_neither_kept_nor_joined_and_the_list_stays() {
+        let root = TempDir::new().unwrap();
+        let lists = kept_in(&root);
+        let service = Service::gated(1);
+        let list = Arc::new(declare(&lists, &service));
+        let start = Instant::now();
+        service.release(1);
+        assert_eq!(*list.get(start).await.unwrap(), 1);
+
+        // A read under the sign-in before is in flight when the sign-in changes.
+        service.answer(2);
+        let reading = {
+            let list = Arc::clone(&list);
+            tokio::spawn(async move { list.current(start).await })
+        };
+        wait_until("the read", || async {
+            Ok((service.reads() == 2).then_some(()))
+        })
+        .await
+        .unwrap();
+        lists.leave_reads();
+        assert_eq!(list.kept(start).await.as_deref(), Some(&1));
+        // A caller that comes after does not join it, but reads again.
+        let after = {
+            let list = Arc::clone(&list);
+            tokio::spawn(async move { list.current(start).await })
+        };
+        wait_until("the read after", || async {
+            Ok((service.reads() == 3).then_some(()))
+        })
+        .await
+        .unwrap();
+        // The read left ends: its caller gets its list, which is not kept.
+        service.release(1);
+        assert_eq!(*reading.await.unwrap().unwrap(), 2);
+        assert_eq!(list.kept(start).await.as_deref(), Some(&1));
+        // The read after brings the list of the sign-in now, which is kept.
+        service.answer(3);
+        service.release(1);
+        assert_eq!(*after.await.unwrap().unwrap(), 3);
+        kept_becomes(&list, start, 3).await;
     }
 
     #[tokio::test]
