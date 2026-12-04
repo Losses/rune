@@ -5394,3 +5394,141 @@ async fn songs_read_begun_under_the_sign_in_before_do_not_tell_the_account() {
     }
     rune_playlist(&binding, "Road").await;
 }
+
+/// The ids of the account kept beside the records (see `apple_music_account::note`): its songs
+/// and its playlists.
+async fn account_ids(binding: &AppleMusicBinding) -> (Vec<String>, Vec<String>) {
+    let bytes = binding.rune_playlists.account().await.unwrap_or_default();
+    let ids: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let list = |kind: &str| -> Vec<String> {
+        ids[kind]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect()
+    };
+    (list("songs"), list("playlists"))
+}
+
+/// A's library, Road and Jazz, imported but for Jazz, which could not be read.
+async fn account_a_imported() -> (Apple, TempDir, Arc<AppleMusicBinding>) {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.a1", Some("101")), song("i.a2", Some("102"))]);
+    apple.playlists(vec![
+        playlist("p.road", "Road", true),
+        playlist("p.jazz", "Jazz", true),
+    ]);
+    apple.tracks("p.road", vec![song("i.a1", Some("101"))]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.jazz/tracks",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    apple.children(
+        "p.root",
+        vec![
+            playlist("p.road", "Road", true),
+            playlist("p.jazz", "Jazz", true),
+        ],
+    );
+    apple.ratings(&[], &[]);
+    let (dir, binding) = signed_in(&apple);
+    apple_music_import::import(&binding).await;
+    assert_eq!(
+        account_ids(&binding).await,
+        (
+            vec!["i.a1".to_owned(), "i.a2".to_owned()],
+            vec!["p.jazz".to_owned(), "p.road".to_owned()]
+        )
+    );
+    (apple, dir, binding)
+}
+
+#[tokio::test]
+async fn the_ids_of_the_account_grow_with_a_new_token_of_the_same_account() {
+    let (apple, _dir, binding) = account_a_imported().await;
+    // The user removed i.a1 and added i.a3, and signs in again with a new token.
+    apple.songs(vec![song("i.a2", Some("102")), song("i.a3", Some("103"))]);
+    apple.tracks("p.jazz", Vec::new());
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-again").unwrap());
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(
+        account_ids(&binding).await.0,
+        ["i.a1", "i.a2", "i.a3"].map(str::to_owned)
+    );
+}
+
+#[tokio::test]
+async fn the_ids_of_the_account_follow_the_account_signed_in_there_and_back() {
+    let (apple, _dir, binding) = account_a_imported().await;
+    account_b(&apple, &binding);
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    // Only B's: the records are used by B now.
+    assert_eq!(
+        account_ids(&binding).await,
+        (vec!["i.b1".to_owned()], vec!["p.b1".to_owned()])
+    );
+    // A signs in again.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, USER_TOKEN).unwrap());
+    apple.songs(vec![song("i.a1", Some("101")), song("i.a2", Some("102"))]);
+    apple.playlists(vec![
+        playlist("p.road", "Road", true),
+        playlist("p.jazz", "Jazz", true),
+    ]);
+    apple.tracks("p.jazz", Vec::new());
+    apple.children(
+        "p.root",
+        vec![
+            playlist("p.road", "Road", true),
+            playlist("p.jazz", "Jazz", true),
+        ],
+    );
+    apple.ratings(&[], &[]);
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(
+        account_ids(&binding).await,
+        (
+            vec!["i.a1".to_owned(), "i.a2".to_owned()],
+            vec!["p.jazz".to_owned(), "p.road".to_owned()]
+        )
+    );
+}
+
+#[tokio::test]
+async fn the_ids_of_another_account_whose_songs_cannot_be_read_hold_none_of_the_last_one() {
+    let (apple, _dir, binding) = account_a_imported().await;
+    // B signs in; B's songs cannot be read, so the songs kept are A's still.
+    apple.server.set(
+        "GET",
+        "/v1/me/library/songs",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
+    apple.tracks("p.b1", vec![song("i.b1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.b1", "Theirs", true)]);
+    apple_music_import::import(&binding).await;
+    // B's playlists alone tell the account.
+    assert_eq!(
+        account_ids(&binding).await,
+        (Vec::new(), vec!["p.b1".to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn an_empty_library_signed_in_keeps_the_ids_of_the_account_before() {
+    let (apple, _dir, binding) = account_a_imported().await;
+    let before = account_ids(&binding).await;
+    // B holds nothing: no id of B can tell its account.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.songs(Vec::new());
+    apple.playlists(Vec::new());
+    apple.children("p.root", Vec::new());
+    apple_music_import::import(&binding).await;
+    let _ = sync(&binding).await;
+    assert_eq!(account_ids(&binding).await, before);
+}
