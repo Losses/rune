@@ -2,7 +2,7 @@
 //! table compute passes (`growth/layers.wgsl`, `crt-wall/plan.wgsl`).
 
 mod armillary;
-mod bellamy;
+pub(crate) mod bellamy;
 mod crt_wall;
 mod emoji_tunnel;
 mod growth;

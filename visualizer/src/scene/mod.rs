@@ -13,7 +13,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 mod audio;
-mod builtin_states;
+pub(crate) mod builtin_states;
 mod decider;
 mod director;
 #[cfg(test)]

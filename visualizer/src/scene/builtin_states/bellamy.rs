@@ -22,11 +22,11 @@ use std::f32::consts::TAU;
 use crate::scene::rv::UpdateContext;
 
 /// Seconds a tick of the original's clock lasts.
-const TICK: f32 = 0.05;
+pub(crate) const TICK: f32 = 0.05;
 /// The most ticks that one frame takes after a slow frame.
 const MAX_TICKS: u32 = 4;
 /// The original's clock goes round after this many ticks.
-const CLOCK: i32 = 24001;
+pub(crate) const CLOCK: i32 = 24001;
 
 /// Every screen shows this part of the canvas (measured in the original's pixels): the hill, the
 /// fence at the left and the background sheep at the right. A wider screen sees more at the sides,
@@ -365,9 +365,14 @@ pub fn day_clock(hours: f32, sunrise: f32, sunset: f32, twilight: f32) -> f32 {
 /// How far the right ear and the left ear turn about their roots. An ear turns up on its flag
 /// (`flags & 32` for the right ear, `flags & 64` for the left). The original raised its ears the
 /// same way.
-fn ears(flags: i32) -> [f32; 2] {
+pub(crate) fn ears(flags: i32) -> [f32; 2] {
     let up = |bit: i32| if flags & bit != 0 { 1.0 } else { 0.0 };
     [-1.15 * up(32), 1.05 * up(64)]
+}
+
+/// The spin's turn left after a tick: it spends 5 of its 512ths of a turn each tick.
+pub(crate) fn step_spin(spin: i32) -> i32 {
+    if spin < 1 { 0 } else { spin - 5 }
 }
 
 /// The point that the shader's turn about `pivot` by `angle` (`bTurn`) takes to `p`.
@@ -388,21 +393,21 @@ struct Heard {
 
 /// The original's `PoseState`.
 #[derive(Clone, Copy)]
-struct PoseState {
-    pose: i32,
-    prev: i32,
-    timer: i32,
-    lock: i32,
+pub(crate) struct PoseState {
+    pub(crate) pose: i32,
+    pub(crate) prev: i32,
+    pub(crate) timer: i32,
+    pub(crate) lock: i32,
     cycle: i32,
     step: i32,
     turn: i32,
-    t200: i32,
-    t200b: i32,
-    t60: i32,
+    pub(crate) t200: i32,
+    pub(crate) t200b: i32,
+    pub(crate) t60: i32,
     accum: i32,
-    spin: i32,
-    c4: i32,
-    c8: i32,
+    pub(crate) spin: i32,
+    pub(crate) c4: i32,
+    pub(crate) c8: i32,
 }
 
 impl Default for PoseState {
@@ -428,7 +433,7 @@ impl Default for PoseState {
 
 /// How the music asks the sheep to dance at a tick (the original's band sums).
 #[derive(Clone, Copy, Default)]
-struct Dance {
+pub(crate) struct Dance {
     /// The original's bright, busy spectrum (`s1 > 1024`).
     busy: bool,
     /// Some highs (`s2 >= 513`).
@@ -443,17 +448,17 @@ struct Dance {
 
 /// The pose of a tick: the body's and the head's offsets and the expression flags.
 #[derive(Clone, Copy, Default)]
-struct PoseArgs {
-    x: i32,
-    y: i32,
-    hx: i32,
-    hy: i32,
-    flags: i32,
+pub(crate) struct PoseArgs {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) hx: i32,
+    pub(crate) hy: i32,
+    pub(crate) flags: i32,
 }
 
 /// The original's `stepPose`: pick the pose and expand it into drawing arguments. The arguments are
 /// offsets from the sheep's place in the middle of the canvas.
-fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs {
+pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs {
     let mut e4 = [0i32; 64];
     let (mut x, mut y, mut hx, mut hy, mut flags) = (0, 0, 0, 0, 0);
     let mut pose = ps.pose;
@@ -1124,11 +1129,7 @@ impl BellamyState {
         self.mole(ctx, &mut out);
         self.bird(&mut out, pose);
         self.stars(&mut out);
-        if self.ps.spin < 1 {
-            self.ps.spin = 0;
-        } else {
-            self.ps.spin -= 5;
-        }
+        self.ps.spin = step_spin(self.ps.spin);
         self.curr = out;
     }
 

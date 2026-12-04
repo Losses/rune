@@ -1,0 +1,125 @@
+format = 1
+name = "Bellamy"
+
+# Bellamy's own animation list. Each name stands for one pose or expression of the original sheep
+# (the pose machine in builtin_states/bellamy.rs); another character brings a different list.
+# `ticks` counts the original's clock of 20 ticks a second. `pose` is the machine's pose number;
+# `expression` names an overlay the machine already knows.
+
+# ---- Poses ----
+
+[[animation]]
+name = "Idle"
+kind = "pose"
+pose = 0
+ticks = 20
+
+[[animation]]
+name = "Bounce"
+kind = "pose"
+pose = 1
+ticks = 6
+
+[[animation]]
+name = "Nod"
+kind = "pose"
+pose = 2
+ticks = 6
+
+[[animation]]
+name = "SideStepRight"
+kind = "pose"
+pose = 3
+ticks = 7
+
+[[animation]]
+name = "SideStepLeft"
+kind = "pose"
+pose = 4
+ticks = 7
+
+[[animation]]
+name = "Sleep"
+kind = "pose"
+pose = 5
+ticks = 80
+
+[[animation]]
+name = "HeadCircle"
+kind = "pose"
+pose = 6
+ticks = 63
+
+[[animation]]
+name = "Wink"
+kind = "pose"
+pose = 7
+ticks = 21
+
+[[animation]]
+name = "EarTwist"
+kind = "pose"
+pose = 8
+ticks = 21
+
+[[animation]]
+name = "SwayLeft"
+kind = "pose"
+pose = 9
+ticks = 6
+
+[[animation]]
+name = "SwayRight"
+kind = "pose"
+pose = 10
+ticks = 6
+
+[[animation]]
+name = "BigHop"
+kind = "pose"
+pose = 11
+ticks = 21
+
+# ---- Expressions ----
+
+[[animation]]
+name = "Blink"
+kind = "expression"
+expression = "blink"
+ticks = 3
+
+[[animation]]
+name = "TongueOut"
+kind = "expression"
+expression = "tongue"
+ticks = 200
+
+[[animation]]
+name = "Grin"
+kind = "expression"
+expression = "grin"
+ticks = 200
+
+[[animation]]
+name = "HatFlip"
+kind = "expression"
+expression = "hat_flip"
+ticks = 60
+
+[[animation]]
+name = "LegKickPairs"
+kind = "expression"
+expression = "leg_kick_pairs"
+ticks = 21
+
+[[animation]]
+name = "LegKickCycle"
+kind = "expression"
+expression = "leg_kick_cycle"
+ticks = 21
+
+[[animation]]
+name = "Spin"
+kind = "expression"
+expression = "spin"
+ticks = 103

@@ -4,6 +4,7 @@
 
 pub mod bind;
 mod builtin;
+pub mod character;
 mod chart;
 mod course;
 mod engine;
@@ -33,6 +34,10 @@ use log::{debug, error, info, warn};
 use rtrb::Consumer;
 
 pub use bind::{Level, RuntimeBindings, Used};
+pub use character::{
+    CharacterError, CharacterRuntime, CharacterState, Event, Frame, Outcome, Request, RequestId,
+    RequestKind, RequestType,
+};
 
 /// The runtime's decisions as the visualizer is built with them (`runtime.toml`), the text a lab
 /// edits and sends with [`LabCommand::RuntimeBindings`].
