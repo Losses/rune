@@ -1686,6 +1686,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "方同彼器之符聆樂庫",
   "shareLibraryModeSubtitle": "符聆將置曲目索引於何處？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"

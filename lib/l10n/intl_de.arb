@@ -1686,6 +1686,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Remote-Bibliothek von Rune wird synchronisiert",
   "shareLibraryModeSubtitle": "Wo soll Rune Ihren Medienindex speichern?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"

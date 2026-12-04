@@ -35,6 +35,7 @@ import 'utils/dialogs/remote_reconnecting_dialog.dart';
 import 'utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import 'utils/remote_connection_messages.dart';
 import 'utils/share_sync_messages.dart';
+import 'utils/peer_sync_notification.dart';
 import 'utils/router/navigation.dart';
 import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
@@ -158,6 +159,9 @@ void main(List<String> arguments) async {
       warn$('Acrylic shader warm-up failed: $error');
     }
   }
+  // Subscribe before initializing the node, which can start a replica pass
+  // before the Flutter UI is mounted.
+  final peerSyncNotification = PeerSyncNotification();
   await initializeRust(assignRustSignal);
   MediaServerStatusUpdated.rustSignalStream.listen((signal) {
     final failure = signal.message.startupFailure;
@@ -376,7 +380,12 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
 
-  mainLoop(licenseProvider, linuxCustomWindowControls, appScale);
+  mainLoop(
+    licenseProvider,
+    linuxCustomWindowControls,
+    appScale,
+    peerSyncNotification: peerSyncNotification,
+  );
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
   }
@@ -427,12 +436,18 @@ Future<void> _warmupShadersAndExit(List<String> arguments) async {
 void mainLoop(
   LicenseProvider licenseProvider,
   bool linuxCustomWindowControls,
-  AppScaleProvider appScale,
-) {
+  AppScaleProvider appScale, {
+  required PeerSyncNotification peerSyncNotification,
+}) {
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: appScale),
+        Provider(
+          lazy: false,
+          create: (_) => peerSyncNotification,
+          dispose: (_, notification) => notification.dispose(),
+        ),
         ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
@@ -627,6 +642,29 @@ class _RuneState extends State<Rune> {
   /// Hands the menus shown on the app's own navigator their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
 
+  // Resolve system locales separately since Flutter also calls the locale
+  // callback for an explicit app locale.
+  final _systemLocaleResolver = LocalizationsResolver(
+    supportedLocales: AppLocalizations.supportedLocales,
+    localeListResolutionCallback: resolveAppLocale,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _systemLocaleResolver.addListener(_onSystemLocaleChanged);
+  }
+
+  void _onSystemLocaleChanged() {
+    if (appTheme.locale == null) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _systemLocaleResolver.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider.value(
@@ -676,10 +714,14 @@ class _RuneState extends State<Rune> {
             Brightness.dark,
             fontFamily: getWindowsFont(appTheme),
           ),
-          locale: appTheme.locale,
+          locale:
+              resolveAppLocaleOverride(
+                appTheme.locale,
+                AppLocalizations.supportedLocales,
+              ) ??
+              _systemLocaleResolver.locale,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          localeListResolutionCallback: resolveAppLocale,
           builder: (context, child) {
             final theme = FluentTheme.of(context);
 
@@ -1002,6 +1044,9 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   void didChangeDependencies() {
     super.didChangeDependencies();
 
+    context.read<PeerSyncNotification?>()?.start(
+      title: () => S.of(context).syncingRemoteLibrary,
+    );
     final libraryPath = context.read<LibraryOpenStateProvider>();
     if (!_startupOpenChecked) {
       _startupOpenChecked = true;
