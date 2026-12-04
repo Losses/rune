@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::apple_music_binding::{
-    AppleIdKind, AppleMusicBinding, AppleSongs, catalog_track, is_library_song_id, song_of_track,
+    AppleIdKind, AppleMusicBinding, AppleSongs, Tokens, catalog_track, is_library_song_id,
+    song_of_track,
 };
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist};
 
@@ -75,7 +76,26 @@ pub(crate) struct SyncState {
     /// `Tokens::user_hash`): the same hash tells the same account, whatever the ids tell; another
     /// tells nothing, as a sign-in again gets another token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) token_hash: Option<String>,
+    pub(crate) token_hash: Option<TokenHash>,
+}
+
+/// The hash of the Music User Token of a sign-in (see `Tokens::user_hash`), which is never shown:
+/// its `Debug` hides it, so nothing that holds it logs it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct TokenHash(String);
+
+impl TokenHash {
+    /// The hash of the Music User Token of `tokens`.
+    pub(crate) fn of(tokens: &Tokens) -> Self {
+        Self(tokens.user_hash())
+    }
+}
+
+impl std::fmt::Debug for TokenHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// A Rune playlist a sync asked Apple to make, as it was asked.
@@ -99,7 +119,7 @@ pub(crate) struct PendingCreate {
     /// The hash of the Music User Token it was sent with (see `Tokens::user_hash`), which tells
     /// a library of the same sign-in holds its answer, whatever its mark tells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) token_hash: Option<String>,
+    pub(crate) token_hash: Option<TokenHash>,
 }
 
 impl Default for SyncState {
@@ -168,10 +188,31 @@ impl SyncState {
     /// `known_playlists`), which a mark taken before a sync made them on Apple lacks; None
     /// before the account was known.
     pub(crate) fn known_account(&self) -> Option<AccountMark> {
-        let mut mark = self.account.clone()?;
-        mark.playlists
-            .extend(self.known_playlists().map(str::to_owned));
+        let known: Vec<String> = self.known_playlists().map(str::to_owned).collect();
+        // Without a mark, the playlists known tell the same account, never another.
+        let mut mark = match &self.account {
+            Some(account) => account.clone(),
+            None if known.is_empty() => return None,
+            None => AccountMark::default(),
+        };
+        mark.playlists.extend(known);
         Some(mark)
+    }
+
+    /// Forgets what an import noted under the sign-in `hash` was not of, as when it was cut short
+    /// by another sign-in, whose import notes its own now: the bases of the playlists it noted
+    /// and did not sync yet, which come in as playlists imported without a base, kept in Rune
+    /// whatever the account; the likes, which the first sync joins; and the mark. A state noted
+    /// without a hash is left as it is.
+    pub(crate) fn of_import_under(&mut self, hash: Option<&TokenHash>) {
+        if self.token_hash.is_none() || self.token_hash.as_ref() == hash {
+            return;
+        }
+        self.playlists.retain(|base| !base.pending_import);
+        self.likes = None;
+        self.account = None;
+        self.library_songs = false;
+        self.token_hash = None;
     }
 }
 

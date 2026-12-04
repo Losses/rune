@@ -72,7 +72,7 @@ use crate::service::rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout};
 
 use folders::{Folders, folder_path};
 use merge::{AppleRating, FieldMerge, LikeAction, Merged, RuneLike};
-use state::{PendingCreate, PlaylistBase, SongKeys, SyncState, Verdict};
+use state::{PendingCreate, PlaylistBase, SongKeys, SyncState, TokenHash, Verdict};
 
 /// The name of the playlist Rune makes on Apple to hold the catalog songs its mixes play.
 pub(crate) const HOLDING_PLAYLIST_NAME: &str = "Rune Mixes";
@@ -483,19 +483,26 @@ impl SyncRun<'_> {
             .iter()
             .map(|playlist| playlist.id.as_str())
             .collect();
+        let hash = self.token_hash();
         if library.is_empty() && listed.is_empty() {
             // Apple answers an empty library for a while, as when it makes the library
-            // consistent again, which tells nothing of the account: the mark stays, and while a
-            // library with songs before reads empty, the likes and the songs of mixes are left
-            // to a sync that reads it.
-            self.unsure =
-                self.next().account.as_ref().is_some_and(|account| {
-                    !account.songs.is_empty() || !account.playlists.is_empty()
-                });
+            // consistent again, which tells nothing of the account: while a library that held
+            // anything before reads empty, nothing is synced. A library that held nothing is
+            // empty indeed: its mark, empty and whole, and the sign-in are noted, so what this
+            // sync makes on Apple tells its account later.
+            let next = self.next();
+            let unsure = next
+                .known_account()
+                .is_some_and(|account| !account.is_empty());
+            if !unsure {
+                next.account
+                    .get_or_insert_with(|| state::AccountMark::of([], []));
+                next.token_hash = hash;
+            }
+            self.unsure = unsure;
             return;
         }
         let mark = state::AccountMark::of(library.iter().copied(), listed.iter().copied());
-        let hash = self.token_hash();
         let next = self.next();
         // The sign-in the state was last of is of its account; else the ids tell, with every
         // playlist the state knows to be of its account, as the playlists a sync made on Apple
@@ -1051,8 +1058,8 @@ impl SyncRun<'_> {
     }
 
     /// The hash of the Music User Token of the sign-in the sync began under, if any.
-    fn token_hash(&self) -> Option<String> {
-        self.tokens.as_ref().map(Tokens::user_hash)
+    fn token_hash(&self) -> Option<TokenHash> {
+        self.tokens.as_ref().map(TokenHash::of)
     }
 
     /// Notes on disk that the Rune playlist `rune_id` was asked of Apple as `create`, or no
@@ -1931,7 +1938,7 @@ impl SyncRun<'_> {
 /// mark tells; a request without a mark cannot tell.
 fn create_verdict(
     create: &PendingCreate,
-    hash: &Option<String>,
+    hash: &Option<TokenHash>,
     library: &HashSet<&str>,
     listed: &HashSet<&str>,
 ) -> Verdict {
@@ -2005,6 +2012,7 @@ fn rune_likes(likes: &[StoredLike], keys: &SongKeys) -> HashMap<String, RuneLike
 /// state cannot be read or written, and the playlist is then not made.
 pub(crate) async fn journal_import(
     binding: &AppleMusicBinding,
+    sign_in: &ImportSignIn,
     apple: &LibraryPlaylist,
     rune_id: &str,
     name: &str,
@@ -2014,6 +2022,8 @@ pub(crate) async fn journal_import(
     if state.synced {
         return Ok(());
     }
+    state.of_import_under(sign_in.hash.as_ref());
+    state.token_hash.clone_from(&sign_in.hash);
     // One Rune holds already, as an import made it and could not note so, keeps the base noted
     // of it; the import makes it no second time.
     if binding
@@ -2047,7 +2057,30 @@ pub(crate) async fn journal_import(
         appended: Vec::new(),
         pending_import: true,
     });
+    if binding.token_changes() != sign_in.changes {
+        anyhow::bail!("the sign-in changed");
+    }
     state::write(binding, &state).await
+}
+
+/// The sign-in an import runs under, taken as it begins, which what it notes is of alone.
+pub(crate) struct ImportSignIn {
+    /// The changes of the sign-in (see `AppleMusicBinding::token_changes`).
+    pub(crate) changes: u64,
+    /// The hash of its Music User Token, taken after `changes`: should another sign in
+    /// meanwhile, `changes` tells.
+    pub(crate) hash: Option<TokenHash>,
+}
+
+impl ImportSignIn {
+    /// The sign-in of `binding` now.
+    pub(crate) fn of(binding: &AppleMusicBinding) -> Self {
+        let changes = binding.token_changes();
+        Self {
+            changes,
+            hash: binding.tokens_now().as_ref().map(TokenHash::of),
+        }
+    }
 }
 
 /// Keeps, as what the first sync compares with, what an import learned beside its playlists
@@ -2057,6 +2090,7 @@ pub(crate) async fn journal_import(
 /// the songs tell. Answers whether it is kept, or there was nothing to keep.
 pub(crate) async fn note_import(
     binding: &AppleMusicBinding,
+    sign_in: &ImportSignIn,
     liked: Option<&[String]>,
     playlists: Option<&[LibraryPlaylist]>,
 ) -> bool {
@@ -2072,6 +2106,7 @@ pub(crate) async fn note_import(
             return false;
         }
     };
+    state.of_import_under(sign_in.hash.as_ref());
     let songs = binding.known_songs();
     let keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
     // Since another account signed in, only a sync notes the likes.
@@ -2091,7 +2126,11 @@ pub(crate) async fn note_import(
             keys.library_songs(),
             playlists.iter().map(|playlist| playlist.id.as_str()),
         ));
-        state.token_hash = binding.tokens_now().as_ref().map(Tokens::user_hash);
+        state.token_hash.clone_from(&sign_in.hash);
+    }
+    // Under the sign-in the import began under alone.
+    if binding.token_changes() != sign_in.changes {
+        return false;
     }
     match state::write(binding, &state).await {
         Ok(()) => true,

@@ -51,6 +51,7 @@ String? appleMusicSyncReport(
       s.appleMusicSyncUnconfirmedTracks(summary.unconfirmedTracks),
     if (summary.waitingPlaylists.isNotEmpty)
       s.appleMusicSyncWaitingPlaylists(
+        summary.waitingPlaylists.length,
         summary.waitingPlaylists.join(
           s.localeName.startsWith('zh') ? '、' : ', ',
         ),
