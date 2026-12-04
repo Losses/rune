@@ -310,8 +310,11 @@ void main(List<String> arguments) async {
   await registerPlatformHosts();
   try {
     await libraryRegistry.ready;
+    if (isDesktop && initialPath == null) {
+      await libraryRegistry.migrateLegacyLocalHistory();
+    }
   } on Object catch (error) {
-    error$('Could not list the libraries: $error');
+    error$('Could not prepare the library registry: $error');
   }
   hasStartupLibrary = shouldOpenLibraryAtStartup(initialPath, libraryRegistry);
   await findSystemLocale();
