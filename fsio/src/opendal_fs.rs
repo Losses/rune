@@ -11,6 +11,7 @@ use opendal::{ErrorKind, HttpTransporter, OperationContext, Operator, Reader};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use reqwest::Client;
@@ -221,6 +222,7 @@ impl OpenDalFsIo {
         key: &str,
         visited: &mut HashSet<String>,
         nodes: &mut Vec<FsNode>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<(), FileIoError> {
         const LIST_CONCURRENCY: usize = 4;
         let root_key = directory_key(key);
@@ -232,6 +234,9 @@ impl OpenDalFsIo {
         self.handle.block_on(async {
             let mut in_flight = task::JoinSet::new();
             loop {
+                if cancel.is_some_and(|token| token.is_cancelled()) {
+                    return Err(FileIoError::Cancelled);
+                }
                 while in_flight.len() < LIST_CONCURRENCY {
                     let Some(dir_key) = pending.pop_front() else {
                         break;
@@ -548,10 +553,15 @@ impl FileIo for OpenDalFsIo {
         Err(FileIoError::NotSupported("remote delete".into()))
     }
 
-    fn walk_dir(&self, path: &Path, _follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        path: &Path,
+        _follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         let key = self.key(path)?;
         let mut nodes = Vec::new();
-        self.list_recursive(&key, &mut HashSet::new(), &mut nodes)?;
+        self.list_recursive(&key, &mut HashSet::new(), &mut nodes, cancel)?;
         // OpenDAL keys are text, so every entry has a node.
         Ok(DirWalk {
             nodes,

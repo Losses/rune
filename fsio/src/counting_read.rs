@@ -10,6 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     DirWalk, FileIo, FileIoError, FileStream, FsIo, FsNode, OpenMode, StdFsIo, StorageLocation,
@@ -217,8 +218,13 @@ impl FileIo for CountingIo {
         self.inner.remove_dir_all(path).await
     }
 
-    fn walk_dir(&self, path: &Path, follow_links: bool) -> Result<DirWalk, FileIoError> {
-        self.inner.walk_dir(path, follow_links)
+    fn walk_dir(
+        &self,
+        path: &Path,
+        follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
+        self.inner.walk_dir(path, follow_links, cancel)
     }
 
     fn exists(&self, path: &Path) -> Result<bool, FileIoError> {

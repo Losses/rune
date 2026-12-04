@@ -13,6 +13,7 @@ use database::{
     test_fixtures::fixtures,
 };
 use fsio::FsIo;
+use fsio::slow_walk::slow_walks;
 use sea_orm::{
     ConnectOptions, Database, DatabaseConnection, EntityTrait, QueryOrder,
     sqlx::sqlite::SqliteOperation,
@@ -23,6 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use sync_orm::causal_progress;
 use tokio_util::sync::CancellationToken;
@@ -221,5 +223,90 @@ async fn duplicate_mark_cancellation_preserves_the_previous_result_and_audio() -
     for name in names {
         assert_eq!(fs::read(root.path().join(name))?, audio);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_during_the_walk_ends_the_scan_promptly() -> Result<()> {
+    let node = Uuid::new_v4();
+    let root = tempfile::tempdir()?;
+    let db = single_connection_database(node).await?;
+    let library = fixtures::open_library(db.clone(), node, None).await?;
+    let store = library.record_store();
+    let fsio = slow_walks(Duration::from_millis(50), 60);
+    let token = CancellationToken::new();
+    let actor = node.to_string();
+    let scan = scan_audio_library(
+        &fsio,
+        &db,
+        &actor,
+        root.path(),
+        ScanOptions {
+            cleanup: true,
+            force: false,
+            missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+            cancel_token: Some(token.clone()),
+        },
+        |_, _| {},
+        &store,
+    );
+    tokio::pin!(scan);
+    tokio::select! {
+        _ = &mut scan => panic!("the walk finished before the cancel arrived"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    token.cancel();
+    let started = Instant::now();
+    let scanned = (&mut scan).await?;
+    let elapsed = started.elapsed();
+    assert_eq!(scanned, 0);
+    assert!(
+        elapsed <= Duration::from_millis(400),
+        "the scan kept running for {elapsed:?} after the cancel"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_walk_leaves_cleanup_rows_untouched() -> Result<()> {
+    let node = Uuid::new_v4();
+    let root = tempfile::tempdir()?;
+    let fsio = FsIo::new();
+    let db = single_connection_database(node).await?;
+    let library = fixtures::open_library(db.clone(), node, None).await?;
+    let store = library.record_store();
+    let names = ["one.ogg", "two.ogg"];
+    fixtures::scan_audio_fixtures(&fsio, &db, &node.to_string(), root.path(), &store, &names)
+        .await?;
+    for name in names {
+        fs::remove_file(root.path().join(name))?;
+    }
+
+    let token = CancellationToken::new();
+    token.cancel();
+    let slow = slow_walks(Duration::from_millis(10), 4);
+    let scanned = scan_audio_library(
+        &slow,
+        &db,
+        &node.to_string(),
+        root.path(),
+        ScanOptions {
+            cleanup: true,
+            force: false,
+            missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+            cancel_token: Some(token),
+        },
+        |_, _| {},
+        &store,
+    )
+    .await?;
+
+    assert_eq!(scanned, 0);
+    let remaining = media_files::Entity::find().all(&db).await?;
+    assert_eq!(
+        remaining.len(),
+        2,
+        "a cancelled walk let cleanup remove rows for files it never listed"
+    );
     Ok(())
 }

@@ -1821,12 +1821,21 @@ where
     } = options;
     let fsio_for_scan = fsio.clone();
     let root_for_scan = lib_path.to_path_buf();
+    let walk_token = cancel_token.clone();
     // A failed walk reports none of the paths it skipped, so cleanup waits for a
     // later scan, as it does when the walk skips paths.
-    let mut scanner =
-        task::spawn_blocking(move || AudioScanner::new(&fsio_for_scan, &root_for_scan)).await??;
-    // The walk itself has no cancellation check, so honor a cancel that
-    // arrived during it before reading any metadata.
+    let mut scanner = match task::spawn_blocking(move || {
+        AudioScanner::new(&fsio_for_scan, &root_for_scan, walk_token.as_ref())
+    })
+    .await?
+    {
+        Ok(scanner) => scanner,
+        Err(fsio::FileIoError::Cancelled) => {
+            info!("Scan cancelled.");
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
     if cancel_token
         .as_ref()
         .is_some_and(|token| token.is_cancelled())

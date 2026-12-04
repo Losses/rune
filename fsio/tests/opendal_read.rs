@@ -39,7 +39,10 @@ async fn assert_read_contract(config: OpenDalConfig) {
     let fs = FsIo::new_opendal(config, Handle::current()).unwrap();
     let blocking_fs = fs.clone();
     spawn_blocking(move || {
-        let files = blocking_fs.walk_dir(Path::new(""), false).unwrap().nodes;
+        let files = blocking_fs
+            .walk_dir(Path::new(""), false, None)
+            .unwrap()
+            .nodes;
         let audio = files
             .iter()
             .find(|node| node.filename == "audio.mp3")
@@ -247,7 +250,7 @@ async fn wrong_webdav_password_is_redacted_permission_error() {
             .unwrap();
         let fs =
             FsIo::new_opendal(webdav_config(&server, "wrong-secret"), Handle::current()).unwrap();
-        let error = spawn_blocking(move || fs.walk_dir(Path::new(""), false).unwrap_err())
+        let error = spawn_blocking(move || fs.walk_dir(Path::new(""), false, None).unwrap_err())
             .await
             .unwrap();
         assert!(

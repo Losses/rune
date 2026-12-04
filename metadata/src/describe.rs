@@ -212,7 +212,7 @@ mod tests {
 
         let fsio = FsIo::new();
         let node = fsio
-            .walk_dir(&dir, false)
+            .walk_dir(&dir, false, None)
             .expect("walk temp dir")
             .nodes
             .into_iter()

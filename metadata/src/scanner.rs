@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     vec::IntoIter,
 };
+use tokio_util::sync::CancellationToken;
 
 fn is_audio_file(entry: &FsNode) -> bool {
     if !entry.is_file {
@@ -50,8 +51,12 @@ fn load_ignore_set(fsio: &FsIo, nodes: &[FsNode]) -> crate::ignore::IgnoreSet {
     set
 }
 
-fn scan_audio_files(fsio: &FsIo, root: &Path) -> Result<ScanEntries, fsio::FileIoError> {
-    let walk = fsio.walk_dir(root, true)?;
+fn scan_audio_files(
+    fsio: &FsIo,
+    root: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<ScanEntries, fsio::FileIoError> {
+    let walk = fsio.walk_dir(root, true, cancel)?;
     let ignore_set = load_ignore_set(fsio, &walk.nodes);
     let mut candidates = Vec::new();
     let mut cues = Vec::new();
@@ -130,14 +135,18 @@ pub struct AudioScanner {
 }
 
 impl AudioScanner {
-    pub fn new<P: AsRef<Path>>(fsio: &FsIo, path: &P) -> Result<Self, fsio::FileIoError> {
+    pub fn new<P: AsRef<Path>>(
+        fsio: &FsIo,
+        path: &P,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Self, fsio::FileIoError> {
         let root = path.as_ref();
         let ScanEntries {
             files,
             skipped,
             cues,
             external_cover_directories,
-        } = scan_audio_files(fsio, root)?;
+        } = scan_audio_files(fsio, root, cancel)?;
         Ok(AudioScanner {
             root_path: root.to_path_buf(),
             total: files.len(),
@@ -232,7 +241,7 @@ mod tests {
         /// Relative paths of the audio files the scanner yields, sorted.
         fn scanned_audio(&self) -> Vec<String> {
             let fsio = FsIo::new();
-            let mut scanner = AudioScanner::new(&fsio, &self.root).expect("scan library");
+            let mut scanner = AudioScanner::new(&fsio, &self.root, None).expect("scan library");
             let files = scanner.read_files(usize::MAX);
             let mut names: Vec<String> = files
                 .iter()
@@ -250,7 +259,7 @@ mod tests {
 
         fn scan(&self) -> AudioScanner {
             let fsio = FsIo::new();
-            AudioScanner::new(&fsio, &self.root).expect("scan library")
+            AudioScanner::new(&fsio, &self.root, None).expect("scan library")
         }
     }
 
@@ -369,5 +378,16 @@ mod tests {
                 .contains(&library.root.join("Album"))
         );
         assert!(scanner.skipped().is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_walk_cannot_produce_a_scanner() {
+        let library = TestLibrary::new();
+        library.write("Album/song.flac", "audio");
+        let fsio = FsIo::new();
+        let token = CancellationToken::new();
+        token.cancel();
+        let scanner = AudioScanner::new(&fsio, &library.root, Some(&token));
+        assert!(matches!(scanner, Err(fsio::FileIoError::Cancelled)));
     }
 }

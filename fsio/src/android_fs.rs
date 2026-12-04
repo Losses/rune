@@ -11,6 +11,7 @@ use jni::objects::{JObject, JString, JValue};
 use jni::JNIEnv;
 use ndk_saf::{AndroidFile, AndroidFileOps};
 use rusqlite::{params, Connection};
+use tokio_util::sync::CancellationToken;
 
 use super::android_jni::{checked_result, with_document_cursor, with_document_env, Operation};
 use super::saf_resolve::{SafDocument, SafQuery, SafResolver, SafRow, SafSource};
@@ -837,7 +838,12 @@ impl FileIo for AndroidFsIo {
         Ok(())
     }
 
-    fn walk_dir(&self, path: &Path, _follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        path: &Path,
+        _follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         let path_str = path.to_str().unwrap();
         let conn = self.db.lock().unwrap();
 
@@ -863,6 +869,9 @@ impl FileIo for AndroidFsIo {
                 .query_map([], &mut collect)
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             for node in rows {
+                if cancel.is_some_and(|token| token.is_cancelled()) {
+                    return Err(FileIoError::Cancelled);
+                }
                 nodes.push(node.map_err(|e| FileIoError::Database(e.to_string()))?);
             }
         } else {
@@ -875,6 +884,9 @@ impl FileIo for AndroidFsIo {
                 .query_map(params![path_str, format!("{path_str}/%")], &mut collect)
                 .map_err(|e| FileIoError::Database(e.to_string()))?;
             for node in rows {
+                if cancel.is_some_and(|token| token.is_cancelled()) {
+                    return Err(FileIoError::Cancelled);
+                }
                 nodes.push(node.map_err(|e| FileIoError::Database(e.to_string()))?);
             }
         }

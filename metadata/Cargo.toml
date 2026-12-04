@@ -19,6 +19,7 @@ image = "0.25.2"
 palette_extract = "0.1.0"
 fsio = { version = "0.1.0", path = "../fsio" }
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", default-features = false }
 futures = "0.3.30"
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1.11.0", features = ["serde", "v5"] }
