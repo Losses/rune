@@ -1927,5 +1927,29 @@
   "databaseMaintenanceVacuumSkipped": "已略過 VACUUM，部分未使用空間可能仍保留。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "未執行 VACUUM 時附加至維護結果的文字。"
+  },
+  "syncBatteryOptimizationTitle": "讓同步在背景繼續執行",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Android 上媒體庫掃描或複本同步執行時，提供電池最佳化豁免的對話框標題。"
+  },
+  "syncBatteryOptimizationMessage": "Rune 離開前景後，Android 可能會停止媒體庫掃描與複本同步。請將 Rune 排除於電池最佳化之外，讓它們在螢幕關閉時繼續執行。",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Android 上提供電池最佳化豁免的對話框說明。"
+  },
+  "syncBatteryOptimizationAllow": "允許",
+  "@syncBatteryOptimizationAllow": {
+    "description": "開啟系統畫面、要求將 Rune 排除於電池最佳化之外的按鈕。"
+  },
+  "syncInterruptedTitle": "背景同步已停止",
+  "@syncInterruptedTitle": {
+    "description": "Android 拒絕或結束背景同步服務時顯示的對話框標題。"
+  },
+  "syncInterruptedRefused": "Android 不允許 Rune 在背景繼續同步。請回到 Rune 前景以繼續，或將 Rune 排除於電池最佳化之外。",
+  "@syncInterruptedRefused": {
+    "description": "Android 拒絕讓同步服務在前景執行時顯示的說明。"
+  },
+  "syncInterruptedTimeout": "Android 已達每日資料同步時間上限，結束了背景同步。回到 Rune 前景後上限會重設。",
+  "@syncInterruptedTimeout": {
+    "description": "Android 依資料同步時間上限結束同步服務時顯示的說明。"
   }
 }

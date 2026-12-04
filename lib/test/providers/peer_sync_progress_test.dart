@@ -84,6 +84,43 @@ void main() {
     expect(manager.isPeerSyncing('lib'), isFalse);
   });
 
+  test('measured peer sync progress counts as active initialization work', () async {
+    final statuses = StreamController<PeerMetadataSyncStatusUpdated>.broadcast(
+      sync: true,
+    );
+    final progresses =
+        StreamController<PeerMetadataSyncProgressUpdated>.broadcast(sync: true);
+    final manager = LibraryManagerProvider(
+      sendScanRequest: (_) {},
+      peerMetadataStatuses: statuses.stream,
+      peerMetadataProgresses: progresses.stream,
+    );
+    addTearDown(statuses.close);
+    addTearDown(progresses.close);
+    addTearDown(manager.dispose);
+
+    expect(manager.hasActiveInitializationWork, isFalse);
+
+    progresses.add(
+      PeerMetadataSyncProgressUpdated(
+        libraryId: 'lib',
+        ownerFingerprint: 'owner',
+        applied: Uint64(BigInt.from(120)),
+        total: Uint64(BigInt.from(500)),
+      ),
+    );
+    expect(manager.hasActiveInitializationWork, isTrue);
+
+    statuses.add(
+      PeerMetadataSyncStatusUpdated(
+        libraryId: 'lib',
+        ownerFingerprint: 'owner',
+        retrying: false,
+      ),
+    );
+    expect(manager.hasActiveInitializationWork, isFalse);
+  });
+
   testWidgets('the scanning page shows the measured peer sync count', (
     tester,
   ) async {

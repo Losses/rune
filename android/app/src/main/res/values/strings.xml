@@ -8,4 +8,9 @@
     <string name="play">Play</string>
     <string name="pause">Pause</string>
     <string name="next">Next</string>
+    <!-- The sync notification's channel, as system settings list it. -->
+    <string name="sync_channel">Library sync</string>
+    <!-- The sync notification, shown while a scan or replica metadata sync runs. -->
+    <string name="sync_title">Syncing the library</string>
+    <string name="sync_text">Scanning and syncing keep running while Rune is in the background.</string>
 </resources>

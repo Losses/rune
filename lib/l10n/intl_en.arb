@@ -2272,5 +2272,29 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM was skipped, so some unused space may remain.",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Line appended to the maintenance result when VACUUM did not run."
+  },
+  "syncBatteryOptimizationTitle": "Keep Sync Running in the Background",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Title of the dialog offering the battery optimization exemption on Android while a library scan or replica sync runs."
+  },
+  "syncBatteryOptimizationMessage": "Android may stop library scans and replica sync once Rune leaves the foreground. Exempt Rune from battery optimizations so they keep running with the screen off.",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Explanation in the dialog offering the battery optimization exemption on Android."
+  },
+  "syncBatteryOptimizationAllow": "Allow",
+  "@syncBatteryOptimizationAllow": {
+    "description": "Button that opens the system screen asking to exempt Rune from battery optimizations."
+  },
+  "syncInterruptedTitle": "Background Sync Stopped",
+  "@syncInterruptedTitle": {
+    "description": "Title of the dialog shown when Android refused or ended the background sync service."
+  },
+  "syncInterruptedRefused": "Android did not let Rune keep syncing in the background. Bring Rune to the foreground to resume, or exempt Rune from battery optimizations.",
+  "@syncInterruptedRefused": {
+    "description": "Explanation shown when Android refused to run the sync service in the foreground."
+  },
+  "syncInterruptedTimeout": "Android ended background sync at its daily time limit for data sync. Bring Rune to the foreground and the limit resets.",
+  "@syncInterruptedTimeout": {
+    "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
   }
 }

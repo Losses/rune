@@ -838,8 +838,9 @@ class LibraryManagerProvider with ChangeNotifier {
     return initial != null && initial.recordId == recordId ? initial : null;
   }
 
-  /// Whether a local library scan or peer metadata sync is currently running,
-  /// providing a long-running wait window for background shader warmup.
+  /// Whether a local library scan or peer metadata sync is currently running:
+  /// the long-running wait window for background shader warmup, and what keeps
+  /// the Android sync foreground service up.
   bool get hasActiveInitializationWork {
     if (_scanTasks.values.any((task) => task.status == TaskStatus.working)) {
       return true;
@@ -848,6 +849,7 @@ class LibraryManagerProvider with ChangeNotifier {
     if (initial != null && initial.status == TaskStatus.working) {
       return true;
     }
+    if (_peerSyncProgresses.isNotEmpty) return true;
     return _peerSyncStatuses.values.any((status) => status.retrying);
   }
 

@@ -10,6 +10,12 @@
     <!-- The playback service runs in the foreground while Rune plays. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <!-- The sync service runs in the foreground while a scan or replica metadata sync runs. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <!-- The sync service holds a partial wake lock so Doze does not suspend its work. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- Asking the user to exempt Rune from battery optimizations, which lets sync run in the background. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <application
         android:label="@string/app_name"
         android:name="${applicationName}"
@@ -42,6 +48,12 @@
             android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback"/>
+        <!-- Keeps library scans and replica metadata sync running while Rune is not in the
+             foreground, which Dart starts and stops (lib/utils/android_sync_foreground.dart). -->
+        <service
+            android:name=".SyncService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
