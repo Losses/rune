@@ -4,7 +4,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{Mutex as StdMutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -1434,6 +1434,77 @@ pub(crate) async fn registry_write_guard() -> MutexGuard<'static, ()> {
     REGISTRY_WRITE.lock().await
 }
 
+/// The namespace a portable catalog already records, read without opening it as a
+/// library. `None` when the file holds no catalog yet, so a new folder still gets a
+/// fresh identity. Recovery only runs SELECT queries and never migrates the catalog.
+async fn recorded_portable_namespace(fsio: &FsIo, db_file: &Path) -> Result<Option<Uuid>> {
+    use sea_orm::sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
+    // A document-provider catalog has no local path of its own; SQLite needs the
+    // one the provider exposes for it.
+    let path = fsio
+        .ensure_sqlite_path(db_file)
+        .await
+        .context("Failed to reach catalog to recover its identity")?;
+    let readonly_result: Result<Option<Uuid>> = async {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let namespace = query_portable_namespace(&mut connection).await;
+        let _ = connection.close().await;
+        namespace
+    }
+    .await;
+    match readonly_result {
+        Ok(namespace) => Ok(namespace),
+        Err(readonly_err) => {
+            // An unclean shutdown in WAL mode leaves frames a read-only handle
+            // cannot replay, the same limitation recorded_migrations works around.
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if !PathBuf::from(wal_os).exists() {
+                return Err(readonly_err).context("Failed to open catalog to recover its identity");
+            }
+            warn!(
+                "Read-only identity check failed on WAL database ({readonly_err:#}); retrying with WAL recovery"
+            );
+            let mut connection = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5))
+                .connect()
+                .await
+                .context("Failed to open catalog to recover its identity")?;
+            let namespace = query_portable_namespace(&mut connection).await;
+            let _ = connection.close().await;
+            namespace
+        }
+    }
+}
+
+async fn query_portable_namespace(
+    connection: &mut sea_orm::sqlx::SqliteConnection,
+) -> Result<Option<Uuid>> {
+    let has_meta: Option<String> = sea_orm::sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_meta'",
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    if has_meta.is_none() {
+        return Ok(None);
+    }
+    let row: Option<(Vec<u8>,)> =
+        sea_orm::sqlx::query_as("SELECT namespace FROM sync_meta ORDER BY namespace ASC LIMIT 1")
+            .fetch_optional(&mut *connection)
+            .await?;
+    match row {
+        Some((bytes,)) => Ok(Some(Uuid::from_slice(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
 /// Resolve a local library when redirected catalogs use the registry directory as their root.
 pub async fn resolve_library(
     fsio: &FsIo,
@@ -1479,9 +1550,17 @@ pub async fn resolve_library_with_db_root(
                 serde_json::from_slice::<PortableFile>(&data)
                     .context("Invalid library descriptor")?
             } else {
+                // A catalog that outlived its descriptor still records its namespace;
+                // recover that identity instead of minting a new one and stranding replicas.
+                let db_file = rune_dir.join(MAIN_DATABASE_FILE);
+                let recovered = if fsio.exists(&db_file)? {
+                    recorded_portable_namespace(fsio, &db_file).await?
+                } else {
+                    None
+                };
                 PortableFile {
                     version: 1,
-                    library_id: Uuid::new_v4(),
+                    library_id: recovered.unwrap_or_else(Uuid::new_v4),
                     alias: String::new(),
                     authority: None,
                 }
@@ -1556,9 +1635,26 @@ pub async fn resolve_library_with_db_root(
         file.alias.clone_from(&alias);
         fsio.create_dir_all(&rune_dir)
             .context("Failed to create library directory")?;
-        fsio.write(&descriptor_path, &serde_json::to_vec_pretty(&file)?)
+        let data = serde_json::to_vec_pretty(&file)?;
+        // Install through a sibling temp file so a crash cannot leave a catalog
+        // whose descriptor is half-written or missing.
+        let temp = rune_dir.join(format!(".library-{}.tmp", Uuid::new_v4()));
+        fsio.write(&temp, &data)
             .await
             .context("Failed to write library descriptor")?;
+        match fsio.rename_file(&temp, &descriptor_path).await {
+            Ok(()) => {}
+            Err(fsio::FileIoError::NotSupported(_)) => {
+                let _ = fsio.remove_file(&temp).await;
+                fsio.write(&descriptor_path, &data)
+                    .await
+                    .context("Failed to write library descriptor")?;
+            }
+            Err(error) => {
+                let _ = fsio.remove_file(&temp).await;
+                return Err(Error::new(error).context("Failed to install library descriptor"));
+            }
+        }
     }
     let existing = registry
         .libraries
@@ -2402,6 +2498,39 @@ mod tests {
         assert_eq!(loaded.libraries.len(), 2);
         assert!(loaded.libraries.contains(&third));
     }
+
+    #[tokio::test]
+    async fn portable_readd_recovers_identity_from_its_catalog() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let root = fixture.root("media");
+        let original = fixture
+            .resolve(&root, "Original", StorageMode::Portable)
+            .await;
+        let node = Uuid::new_v4();
+        let db = crate::connection::connect_main_db(&fixture.fsio, &root, None, &node.to_string())
+            .await?;
+        crate::sync::LibrarySyncStore::open(db.clone(), node, original.catalog_library_id())
+            .await?;
+        db.close().await?;
+
+        // The descriptor is lost while the catalog keeps its recorded namespace.
+        let descriptor = Path::new(&root).join(".rune/library.json");
+        fs::remove_file(&descriptor)?;
+
+        let restored = fixture
+            .resolve(&root, "Restored", StorageMode::Portable)
+            .await;
+        assert_eq!(
+            restored.catalog_library_id(),
+            original.catalog_library_id(),
+            "a catalog that outlived its descriptor must keep its identity"
+        );
+        assert!(descriptor.is_file(), "the descriptor must be written back");
+        let again = fixture.resolve(&root, "", StorageMode::Portable).await;
+        assert_eq!(again.catalog_library_id(), original.catalog_library_id());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn redirected_reopen() {
         let mut f = Fixture::new();
