@@ -424,6 +424,11 @@ impl AppleSongs {
             .map(|(_, entry)| entry)
     }
 
+    /// The songs Apple listed, in order, without those Rune holds in the library.
+    pub(crate) fn own_songs(&self) -> &[LibrarySong] {
+        &self.songs[..self.held_from()]
+    }
+
     /// The songs Rune holds in the library, in order.
     pub(crate) fn held_songs(&self) -> &[LibrarySong] {
         &self.songs[self.held_from()..]

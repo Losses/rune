@@ -67,8 +67,8 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
                  sign-in: {error:#}"
             );
             if !binding.rune_likes.imported().await {
-                let added = match import_likes(binding, changes).await {
-                    Ok(Some((_, tracks))) if binding.token_changes() == changes => {
+                let added = match import_likes(binding, changes, &mut None).await {
+                    Ok(Some(tracks)) if binding.token_changes() == changes => {
                         keep_likes(binding, &tracks).await
                     }
                     Ok(_) => Ok(()),
@@ -102,23 +102,22 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
     // The library's songs, once read under this sign-in.
     let mut songs = None;
     if !binding.rune_likes.imported().await {
-        match import_likes(binding, changes).await {
+        match import_likes(binding, changes, &mut songs).await {
             // Noted as the base of the first sync before they come into Rune, so likes that
             // came in always have the base they came in with: an import cut short and run again
             // keeps the first one. Noted as imported once they came in, else imported again at
             // the next sign-in, which adds nothing twice.
-            Ok(Some((list, tracks))) => {
-                let noted = binding.token_changes() == changes
+            Ok(Some(tracks)) => {
+                if binding.token_changes() == changes
                     && apple_music_sync::note_import(
                         binding,
                         &sign_in,
-                        Some(&*list),
+                        songs.as_deref(),
                         Some(&tracks),
                         read.as_deref(),
                     )
-                    .await;
-                songs = Some(list);
-                if noted {
+                    .await
+                {
                     let kept = match keep_likes(binding, &tracks).await {
                         Ok(()) => binding.rune_likes.mark_imported().await,
                         Err(error) => Err(error),
@@ -139,13 +138,19 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
     }
     // What was read may be of the account that signed in before; the import that the new
     // sign-in starts notes its own.
-    if binding.token_changes() != changes {
-        read = None;
-    } else {
+    if binding.token_changes() == changes {
         apple_music_sync::note_import(binding, &sign_in, songs.as_deref(), None, read.as_deref())
             .await;
+        apple_music_account::note(
+            binding,
+            changes,
+            songs
+                .iter()
+                .flat_map(|songs| apple_music_account::library_song_ids(songs)),
+            read.iter().flatten().map(|playlist| playlist.id.clone()),
+        )
+        .await;
     }
-    apple_music_account::note(binding, read.as_deref()).await;
 }
 
 /// Imports the playlists of the library into Rune's, with their names and their songs in order,
@@ -287,12 +292,14 @@ async fn import_playlist(
 /// songs are read in steps, in the order the library lists them, which is the order they were
 /// added in. The songs are those Apple lists now, never a list kept from before, which may lack
 /// songs added since. Answers None when the sign-in `changes` counts changed meanwhile, which
-/// stops it. A step that fails fails it, and the next sign-in reads everything again. Answers
-/// the songs read, and the library songs liked on Apple, by track, once every step was read.
+/// stops it. A step that fails fails it, and the next sign-in reads everything again. The songs
+/// read go to `songs` once they are read under the sign-in, also when a later step fails. Answers
+/// the library songs liked on Apple, by track, once every step was read.
 async fn import_likes(
     binding: &AppleMusicBinding,
     changes: u64,
-) -> Result<Option<(Arc<AppleSongs>, Vec<String>)>> {
+    songs: &mut Option<Arc<AppleSongs>>,
+) -> Result<Option<Vec<String>>> {
     let list = binding
         .read_current_songs()
         .await
@@ -300,6 +307,7 @@ async fn import_likes(
     if binding.token_changes() != changes {
         return Ok(None);
     }
+    *songs = Some(Arc::clone(&list));
     let tracks: Vec<String> = list
         .entries()
         .filter(|(_, song)| is_library_song(song))
@@ -322,7 +330,7 @@ async fn import_likes(
         }
         liked.extend(batch.iter().filter(|track| rated.contains(*track)).cloned());
     }
-    Ok(Some((list, liked)))
+    Ok(Some(liked))
 }
 
 /// Adds the songs `liked`, by track, as `import_likes` read them, to Rune's likes, as older than
@@ -512,7 +520,7 @@ mod tests {
             );
         let (_dir1, binding1) = signed_in_binding(&songs_fail);
 
-        let err1 = import_likes(&binding1, binding1.token_changes())
+        let err1 = import_likes(&binding1, binding1.token_changes(), &mut None)
             .await
             .unwrap_err();
         let text1 = format!("{err1:#}");
@@ -572,7 +580,7 @@ mod tests {
             );
         let (_dir2, binding2) = signed_in_binding(&ratings_fail);
 
-        let err2 = import_likes(&binding2, binding2.token_changes())
+        let err2 = import_likes(&binding2, binding2.token_changes(), &mut None)
             .await
             .unwrap_err();
         let text2 = format!("{err2:#}");

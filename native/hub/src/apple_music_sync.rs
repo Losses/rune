@@ -230,6 +230,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         unsure: false,
         songs_unread: false,
         likes_synced: false,
+        account_ids: None,
     };
     // A sync the sign-in changed under is told as interrupted, however far it went: one that
     // ended before the change was seen, or one whose write was refused as the sign-in changed,
@@ -259,6 +260,13 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
                 );
             }
         }
+    }
+    // The ids of the account the records are used by now, read under the sign-in it began
+    // under, once it ended.
+    if result.is_ok()
+        && let Some((songs, playlists)) = sync.account_ids.take()
+    {
+        apple_music_account::note(binding, sync.changes, songs, playlists).await;
     }
     sync.finish();
     let failure = result.err().map(|stop| match stop {
@@ -330,6 +338,9 @@ struct SyncRun<'a> {
     songs_unread: bool,
     /// Whether every like was synced, which ends the import of the likes (see `sync_likes`).
     likes_synced: bool,
+    /// The ids of the library's songs and playlists, as read once the account was told, which
+    /// are kept beside the records once the sync is kept (see `apple_music_account::note`).
+    account_ids: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// What a sync read of the user's Apple Music, besides its likes.
@@ -443,6 +454,13 @@ impl<'a> SyncRun<'a> {
             bump(&mut self.summary.failed_items, 1);
             return Ok(());
         }
+        self.account_ids = Some((
+            apple_music_account::library_song_ids(&seen.songs).collect(),
+            seen.playlists
+                .iter()
+                .map(|playlist| playlist.id.clone())
+                .collect(),
+        ));
 
         self.sync_playlists(&mut seen, &rune).await?;
         if self.songs_unread {
