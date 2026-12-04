@@ -10,10 +10,14 @@ class AddLibrarySettingButton extends StatelessWidget {
     super.key,
     required this.tryClose,
     required this.navigateIfFailed,
+    this.enabled = true,
   });
 
   final bool tryClose;
   final bool navigateIfFailed;
+
+  /// Whether the button can be pressed.
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
@@ -21,8 +25,10 @@ class AddLibrarySettingButton extends StatelessWidget {
       icon: Symbols.add,
       title: S.of(context).addLibrary,
       subtitle: S.of(context).addLibrarySubtitle,
-      onPressed: () =>
-          showAddLibraryGuide(context, navigateIfFailed: navigateIfFailed),
+      onPressed: enabled
+          ? () =>
+                showAddLibraryGuide(context, navigateIfFailed: navigateIfFailed)
+          : null,
     );
   }
 }
