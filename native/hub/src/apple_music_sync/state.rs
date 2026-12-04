@@ -71,6 +71,11 @@ pub(crate) struct SyncState {
     /// reads it empty again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) library_read_empty: bool,
+    /// The hash of the Music User Token of the sign-in the state was last of (see
+    /// `Tokens::user_hash`): the same hash tells the same account, whatever the ids tell; another
+    /// tells nothing, as a sign-in again gets another token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_hash: Option<String>,
 }
 
 /// A Rune playlist a sync asked Apple to make, as it was asked.
@@ -91,6 +96,10 @@ pub(crate) struct PendingCreate {
     /// None when not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) account: Option<AccountMark>,
+    /// The hash of the Music User Token it was sent with (see `Tokens::user_hash`), which tells
+    /// a library of the same sign-in holds its answer, whatever its mark tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_hash: Option<String>,
 }
 
 impl Default for SyncState {
@@ -110,6 +119,7 @@ impl Default for SyncState {
             account_reset: false,
             library_songs: false,
             library_read_empty: false,
+            token_hash: None,
         }
     }
 }

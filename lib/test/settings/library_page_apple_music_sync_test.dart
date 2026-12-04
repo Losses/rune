@@ -115,6 +115,7 @@ AppleMusicSyncSummary _summary({
   localOnlyLikes: 0,
   accountChanged: false,
   unconfirmedTracks: 0,
+  waitingPlaylists: const [],
 );
 
 SyncAppleMusicLibraryResponse _ended({

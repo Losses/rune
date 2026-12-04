@@ -800,6 +800,17 @@ impl Tokens {
             user: user.to_owned(),
         })
     }
+
+    /// The SHA-256 of the Music User Token, in hex: the same for one sign-in, and kept on disk
+    /// to tell a library is still of the account it was signed in to, in place of the token
+    /// itself, which is never kept. Like the token, it is never logged.
+    pub(crate) fn user_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.user.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 impl fmt::Debug for Tokens {

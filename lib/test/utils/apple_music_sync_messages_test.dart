@@ -22,6 +22,7 @@ AppleMusicSyncSummary _summary({
   int localOnlyLikes = 0,
   bool accountChanged = false,
   int unconfirmedTracks = 0,
+  List<String> waitingPlaylists = const [],
 }) => AppleMusicSyncSummary(
   likesPushed: changed,
   unlikesPushed: changed,
@@ -47,6 +48,7 @@ AppleMusicSyncSummary _summary({
   localOnlyLikes: localOnlyLikes,
   accountChanged: accountChanged,
   unconfirmedTracks: unconfirmedTracks,
+  waitingPlaylists: waitingPlaylists,
 );
 
 void main() {
@@ -138,6 +140,29 @@ void main() {
         appleMusicSyncReport(_en, _summary(unconfirmedTracks: 2)),
         '2 songs were sent to Apple Music, but Apple Music does not show '
         'them, so they stay in Rune only.',
+      );
+    });
+
+    test('names the playlists asked of Apple that it does not show yet', () {
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(waitingPlaylists: ['Road Trip', 'Gym']),
+        ),
+        'Rune asked Apple Music to make these playlists, but Apple Music has '
+        'not shown them yet, so they are not synced: Road Trip, Gym. They '
+        'sync once Apple Music shows them.',
+      );
+      final zhHans = lookupAppLocalizations(
+        const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
+      );
+      expect(
+        appleMusicSyncReport(
+          zhHans,
+          _summary(waitingPlaylists: ['公路', '健身']),
+        ),
+        'Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此'
+        '暂未同步：公路、健身。Apple Music 显示后即会同步。',
       );
     });
 

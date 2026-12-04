@@ -1427,6 +1427,7 @@ async fn another_account_signed_in_since_joins_both_sides_and_removes_nothing() 
     let (apple, _dir, binding) = after_two_syncs().await;
     let playlists_before = binding.rune_playlists.list().await.unwrap().len();
     // Another Apple ID: other songs, other playlists, no likes.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
     apple.songs(vec![song("i.other", Some("999"))]);
     apple.playlists(vec![playlist("p.theirs", "Theirs", true)]);
     apple.tracks("p.theirs", vec![song("i.other", Some("999"))]);
@@ -2172,9 +2173,10 @@ fn holding_b() -> Value {
         "description": {"standard": HOLDING_PLAYLIST_DESCRIPTION}}})
 }
 
-/// Signs `binding` in to another account, whose library holds i.other and its playlist, and
-/// which likes 104, which Rune unliked under the account before.
-fn another_account(apple: &Apple) {
+/// Signs `binding` in to another account, with a token of its own, whose library holds i.other
+/// and its playlist, and which likes 104, which Rune unliked under the account before.
+fn another_account(apple: &Apple, binding: &AppleMusicBinding) {
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
     apple.songs(vec![song("i.other", Some("999"))]);
     apple.playlists(vec![playlist("p.theirs", "Theirs", true), holding_b()]);
     apple.tracks("p.theirs", vec![song("i.other", Some("999"))]);
@@ -2188,7 +2190,7 @@ fn another_account(apple: &Apple) {
 #[tokio::test]
 async fn nothing_is_unliked_on_another_account_until_its_likes_were_noted_whole() {
     let (apple, _dir, binding) = after_two_syncs().await;
-    another_account(&apple);
+    another_account(&apple, &binding);
     // The ratings cannot be read in the sync that finds the account.
     apple.server.set(
         "GET",
@@ -2343,7 +2345,7 @@ async fn a_lost_create_is_not_bound_to_what_cannot_be_its_answer() {
         for _ in 0..3 {
             let (failure, summary) = sync(&binding).await;
             assert_eq!(failure, None);
-            assert_eq!(summary.failed_items, 1);
+            assert_eq!(summary.waiting_playlists, ["Mine"]);
             pulled += summary.playlists_pulled;
         }
         assert_eq!(pulled, 1);
@@ -2667,7 +2669,7 @@ async fn answers_to_a_lost_create_that_cannot_be_told_apart_wait() {
     for _ in 0..2 {
         let (failure, summary) = sync(&binding).await;
         assert_eq!(failure, None);
-        assert_eq!(summary.failed_items, 1);
+        assert_eq!(summary.waiting_playlists, ["Mine"]);
         assert_eq!(summary.playlists_created, 0);
         assert_eq!(summary.playlists_pulled, 0);
         let playlists = binding.rune_playlists.list().await.unwrap();
@@ -2749,7 +2751,7 @@ async fn of_answers_to_a_lost_create_holding_just_its_songs_the_first_by_id_is_t
 #[tokio::test]
 async fn a_reset_ends_once_a_sync_went_through_the_likes_though_a_like_failed_to_go() {
     let (apple, _dir, binding) = after_two_syncs().await;
-    another_account(&apple);
+    another_account(&apple, &binding);
     // Apple refuses the like of 105 each time.
     apple.server.set(
         "PUT",
@@ -2853,7 +2855,7 @@ async fn a_create_waiting_for_its_answer_outlives_a_reset_on_the_account_it_was_
     for asked_of_this_one in [true, false] {
         let (apple, _dir, binding) = after_two_syncs().await;
         let before = state::read(&binding).await.unwrap().unwrap().account;
-        another_account(&apple);
+        another_account(&apple, &binding);
         let gym = binding
             .rune_playlists
             .create("Gym", APPLE_MUSIC_PLAYLIST_GROUP)
@@ -2871,6 +2873,7 @@ async fn a_create_waiting_for_its_answer_outlives_a_reset_on_the_account_it_was_
             group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
             tracks: vec!["catalog:999".into()],
             before: Vec::new(),
+            token_hash: None,
             account: if asked_of_this_one {
                 Some(state::AccountMark::of(["i.other"], ["p.theirs"]))
             } else {
@@ -3061,7 +3064,7 @@ async fn a_lost_create_waits_until_apple_lists_its_answer() {
     for _ in 0..3 {
         let (failure, summary) = sync(&binding).await;
         assert_eq!(failure, None);
-        assert_eq!(summary.failed_items, 1);
+        assert_eq!(summary.waiting_playlists, ["Mine"]);
         assert_eq!(summary.playlists_created, 0);
     }
     assert_eq!(apple.writes(&mut since), Vec::new());
@@ -3264,7 +3267,7 @@ async fn the_base_an_import_keeps_is_what_it_brought_in() {
 #[tokio::test]
 async fn a_reset_lasts_while_a_like_changed_meanwhile_left_the_likes_unnoted() {
     let (apple, _dir, binding) = after_two_syncs().await;
-    another_account(&apple);
+    another_account(&apple, &binding);
     // The new account likes its i.other too, which Rune never heard of.
     apple.ratings(&[("i.other", 1)], &[("104", 1)]);
     let path = "/v1/me/ratings/library-songs";
@@ -3463,6 +3466,8 @@ async fn a_lost_create_is_kept_while_the_songs_read_empty() {
             .len(),
         1
     );
+    // Nor is what Apple made brought in as a playlist of its own.
+    assert_eq!(binding.rune_playlists.list().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -3555,6 +3560,7 @@ async fn songs_alone_with_a_playlist_made() -> (Apple, TempDir, Arc<AppleMusicBi
 async fn another_account_of_playlists_alone_is_told_by_the_playlists_a_sync_made() {
     let (apple, _dir, binding) = songs_alone_with_a_playlist_made().await;
     // Signed in to another account: no library song, a playlist of catalog songs alone.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
     apple.songs(Vec::new());
     apple.playlists(vec![playlist("p.b", "Theirs", false)]);
     apple.tracks("p.b", vec![song("a.700", Some("700"))]);
@@ -3616,6 +3622,7 @@ async fn nothing_is_written_to_apple_while_the_whole_library_reads_empty() {
         group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
         tracks: Vec::new(),
         before: Vec::new(),
+        token_hash: None,
         account: state.account.clone(),
     });
     state::write(&binding, &state).await.unwrap();
@@ -3651,7 +3658,7 @@ async fn the_first_sync_after_an_import_waits_while_the_songs_read_empty() {
 async fn signing_in_again_to_the_account_before_is_told_as_another() {
     let (apple, _dir, binding) = after_two_syncs().await;
     // B, which keeps A's imported playlists as deleted in Rune.
-    another_account(&apple);
+    another_account(&apple, &binding);
     apple.ratings(&[("i.other", 1)], &[("104", 1)]);
     let summary = synced(&binding).await;
     assert!(summary.account_changed);
@@ -3660,6 +3667,7 @@ async fn signing_in_again_to_the_account_before_is_told_as_another() {
     assert!(state.deleted_apple_playlists.contains("p.road"));
     assert!(liked(&binding, &["i.other", "catalog:999"]).await);
     // Back to A, which lists no playlist of B's.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, USER_TOKEN).unwrap());
     apple.songs(vec![
         song("i.1", Some("101")),
         song("i.2", Some("102")),
@@ -3723,6 +3731,7 @@ async fn a_lost_create_of_another_account_is_not_bound_by_the_holding_playlist_o
             group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
             tracks: vec!["catalog:700".into()],
             before: Vec::new(),
+            token_hash: None,
             account: Some(state::AccountMark::of(["i.a1"], ["p.a1"])),
         }],
         ..SyncState::default()
@@ -3970,6 +3979,7 @@ async fn a_lost_create_of_a_library_that_could_tell_no_account_is_not_bound() {
     );
     let _ = sync(&binding).await;
     // Another account, holding its own "Mine" of the same song.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
     apple.playlists(vec![playlist("p.b1", "Mine", true)]);
     apple.tracks("p.b1", vec![song("a.700", Some("700"))]);
     apple.children("p.root", vec![playlist("p.b1", "Mine", true)]);
@@ -4141,29 +4151,36 @@ async fn songs_the_mark_once_held_all_gone_but_one_tell_the_same_account() {
 }
 
 #[tokio::test]
-async fn ids_that_cannot_tell_the_account_delete_nothing() {
-    // A: a playlist of catalog songs alone, bound; no library song.
-    let apple = Apple::start().await;
-    apple.playlists(vec![playlist("p.old", "Old", true)]);
-    apple.tracks("p.old", vec![song("a.700", Some("700"))]);
-    apple.children("p.root", vec![playlist("p.old", "Old", true)]);
-    let (_dir, binding) = signed_in(&apple);
-    synced(&binding).await;
-    rune_playlist(&binding, "Old").await;
-    // B: library songs alone; p.old is not there.
-    apple.songs(vec![song("i.b1", Some("801"))]);
-    apple.playlists(Vec::new());
-    apple.children("p.root", Vec::new());
-    apple.server.set(
-        "GET",
-        "/v1/me/library/playlists/p.old",
-        Reply::fixture_status(404, "error_not_found.json"),
-    );
-    for _ in 0..3 {
-        let (failure, summary) = sync(&binding).await;
-        assert_eq!(failure, None);
-        assert_eq!(summary.playlists_removed, 0);
+async fn ids_that_cannot_tell_the_account_delete_nothing_unless_the_sign_in_does() {
+    // Signed in to B with a token of its own, the ids cannot tell; signed in again with A's
+    // token, the account is A's, whatever the ids.
+    for token in ["user-token-of-b", USER_TOKEN] {
+        // A: a playlist of catalog songs alone, bound; no library song.
+        let apple = Apple::start().await;
+        apple.playlists(vec![playlist("p.old", "Old", true)]);
+        apple.tracks("p.old", vec![song("a.700", Some("700"))]);
+        apple.children("p.root", vec![playlist("p.old", "Old", true)]);
+        let (_dir, binding) = signed_in(&apple);
+        synced(&binding).await;
         rune_playlist(&binding, "Old").await;
+        // Library songs alone; p.old is not there.
+        binding.sign_in(Tokens::new(DEVELOPER_TOKEN, token).unwrap());
+        apple.songs(vec![song("i.b1", Some("801"))]);
+        apple.playlists(Vec::new());
+        apple.children("p.root", Vec::new());
+        apple.server.set(
+            "GET",
+            "/v1/me/library/playlists/p.old",
+            Reply::fixture_status(404, "error_not_found.json"),
+        );
+        let mut removed = 0;
+        for _ in 0..3 {
+            let (failure, summary) = sync(&binding).await;
+            assert_eq!(failure, None);
+            assert_eq!(summary.failed_items, u32::from(token != USER_TOKEN));
+            removed += summary.playlists_removed;
+        }
+        assert_eq!(removed, u32::from(token == USER_TOKEN), "{token}");
     }
 }
 
@@ -4223,4 +4240,155 @@ async fn a_song_of_a_mix_on_a_playlist_deleted_in_rune_is_not_held_again() {
     let summary = synced(&binding).await;
     assert_eq!(summary.holding_tracks_pushed, 0);
     assert_eq!(apple.writes(&mut since), Vec::new());
+}
+
+#[tokio::test]
+async fn a_lost_create_of_an_empty_library_is_bound_on_the_same_sign_in() {
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    let mine = binding
+        .rune_playlists
+        .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&mine.id, "catalog:700", about(None), None)
+        .await
+        .unwrap();
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let _ = sync(&binding).await;
+    // Apple lists what it made, under the same sign-in.
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.tracks("p.mine", vec![song("a.700", Some("700"))]);
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    let summary = synced(&binding).await;
+    assert!(summary.waiting_playlists.is_empty());
+    assert_eq!(
+        rune_playlist(&binding, "Mine")
+            .await
+            .imported_from
+            .as_deref(),
+        Some("p.mine")
+    );
+}
+
+#[tokio::test]
+async fn a_lost_create_is_told_of_by_name_and_forgotten_with_its_rune_playlist() {
+    let (apple, _dir, binding) = lost_create().await;
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(summary.waiting_playlists, ["Mine"]);
+    assert_eq!(summary.failed_items, 0);
+    // The user deletes it in Rune: nothing waits any more.
+    let mine = rune_playlist(&binding, "Mine").await;
+    binding.rune_playlists.remove(&mine.id).await.unwrap();
+    let summary = synced(&binding).await;
+    assert!(summary.waiting_playlists.is_empty());
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_creates
+            .is_empty()
+    );
+    let _ = apple;
+}
+
+#[tokio::test]
+async fn nothing_a_sync_that_cannot_tell_the_account_sees_tells_it_later() {
+    let apple = Apple::start().await;
+    // Account A: a liked song, no playlist.
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.ratings(&[("i.1", 1)], &[("101", 1)]);
+    let (_dir, binding) = signed_in(&apple);
+    synced(&binding).await;
+    synced(&binding).await;
+    assert!(liked(&binding, &["i.1", "catalog:101"]).await);
+    let kept = binding.rune_playlists.sync_state().await.unwrap();
+    // Account B, signed in with a token of its own: no song of its own, an empty playlist.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.songs(Vec::new());
+    apple.playlists(vec![playlist("p.b", "B", true)]);
+    apple.tracks("p.b", Vec::new());
+    apple.children("p.root", vec![playlist("p.b", "B", true)]);
+    apple.ratings(&[], &[]);
+    for _ in 0..4 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.failed_items, 1, "{summary:?}");
+    }
+    assert!(binding.rune_playlists.list().await.unwrap().is_empty());
+    assert_eq!(binding.rune_playlists.sync_state().await.unwrap(), kept);
+    assert!(liked(&binding, &["i.1", "catalog:101"]).await);
+}
+
+#[tokio::test]
+async fn an_import_notes_no_base_over_one_of_a_playlist_rune_holds() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    apple_music_import::import(&binding).await;
+    let before = kept_state(&binding).await;
+    let road: LibraryPlaylist = serde_json::from_value(playlist("p.road", "Road", true)).unwrap();
+    journal_import(
+        &binding,
+        &road,
+        "r.again",
+        "Road",
+        &[("i.1".to_owned(), about(Some("101")))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept_state(&binding).await, before);
+}
+
+#[tokio::test]
+async fn a_sync_stopped_by_a_sign_in_before_a_playlist_is_asked_for_leaves_no_note_of_it() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    let mine = binding
+        .rune_playlists
+        .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&mine.id, "i.1", about(Some("101")), None)
+        .await
+        .unwrap();
+    apple.makes_playlist("p.mine");
+    apple.server.delay(
+        "GET",
+        "/v1/me/library/playlist-folders",
+        Duration::from_millis(600),
+    );
+    let running = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "GET", "/v1/me/library/playlist-folders").await;
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "another-user-token").unwrap());
+    let (failure, _) = running.await.unwrap();
+    assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
+    assert!(
+        apple
+            .server
+            .seen_for("POST", "/v1/me/library/playlists")
+            .is_empty()
+    );
+    let pending = state::read(&binding)
+        .await
+        .unwrap()
+        .map(|state| state.pending_creates.len())
+        .unwrap_or_default();
+    assert_eq!(pending, 0);
 }

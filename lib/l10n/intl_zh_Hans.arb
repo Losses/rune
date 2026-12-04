@@ -2017,5 +2017,13 @@
         "type": "int"
       }
     }
+  },
+  "appleMusicSyncWaitingPlaylists": "Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此暂未同步：{names}。Apple Music 显示后即会同步。",
+  "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
   }
 }
