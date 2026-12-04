@@ -58,6 +58,7 @@ pub(crate) struct NodeVisualizer {
 
 impl NodeVisualizer {
     pub(crate) fn new(visualizer: Arc<Visualizer>) -> Self {
+        visualizer.set_local_time(device_local_time);
         Self {
             visualizer,
             cover_source: Mutex::new(None),
@@ -68,6 +69,13 @@ impl NodeVisualizer {
     pub(crate) fn visualizer(&self) -> &Arc<Visualizer> {
         &self.visualizer
     }
+}
+
+/// The hours since local midnight on this device's clock. Scenes that follow the day read them
+/// from the bind source `local_time`.
+fn device_local_time() -> Option<f32> {
+    use chrono::Timelike;
+    Some(chrono::Local::now().num_seconds_from_midnight() as f32 / 3600.0)
 }
 
 /// What finding the covers for scenes needs. The library of the playing item finds them, as

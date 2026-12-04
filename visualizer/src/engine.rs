@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use crate::bind::{self, RuntimeBindings};
+use crate::bind::{self, Frame, RuntimeBindings};
 use crate::builtin;
 use crate::chart::ChartState;
 use crate::inspect::{InspectInput, LabEvent, LabLens, LabOverrides, LabPace, LabTransition};
@@ -124,6 +124,8 @@ pub struct Engine {
     song_seed: Option<u32>,
     song: (f64, bool),
     accent: Option<[f32; 3]>,
+    /// The hours since local midnight on the device's clock (see [`Engine::set_local_time`]).
+    local_time: Option<f32>,
     chances: Chances,
     runtime: Arc<RuntimeBindings>,
     runtime_version: u64,
@@ -151,6 +153,7 @@ impl Engine {
             song_seed: None,
             song: (0.0, false),
             accent: None,
+            local_time: None,
             chances: Chances::default(),
             runtime: Arc::new(RuntimeBindings::default()),
             runtime_version: 0,
@@ -257,6 +260,12 @@ impl Engine {
         self.accent = (argb != 0).then(|| argb_to_linear(argb));
     }
 
+    /// Sets the hours since local midnight on the device's clock (0 to 24) for the next frames:
+    /// the bind source `local_time`. They stay `None` until the app says how to read them.
+    pub fn set_local_time(&mut self, hours: Option<f32>) {
+        self.local_time = hours.map(|h| h.rem_euclid(24.0));
+    }
+
     pub fn set_effect_chances(&mut self, chances: Chances) {
         self.chances = chances;
         self.scene.set_effect_chances(chances);
@@ -326,6 +335,7 @@ impl Engine {
                 resolution: self.resolution,
                 covers_count: self.covers_count,
                 wall: Instant::now(),
+                local_time: self.local_time,
             },
             quality,
         );
@@ -546,8 +556,8 @@ impl Engine {
         self.scene.music()
     }
 
-    pub fn bound_cut(&self) -> bool {
-        self.scene.bound_cut()
+    pub fn bound_frame(&self) -> Frame {
+        self.scene.bound_frame()
     }
 
     pub fn plan_parts(&self) -> (u64, u64, DeciderSettings) {

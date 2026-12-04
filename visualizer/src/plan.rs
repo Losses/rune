@@ -205,7 +205,7 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bind::{Bindings, Level, SOURCES};
+    use crate::bind::{Bindings, Frame, Level, SOURCES};
     use crate::chart::trusted_rhythm;
     use crate::lab::{ColumnKind, ColumnPlan, LabColumns};
     use crate::scene::{MusicValues, Pace, fixtures, mix_seed, song_seed};
@@ -552,7 +552,11 @@ mod tests {
             let values: Vec<f32> = rows
                 .iter()
                 .map(|(music, _, cut)| {
-                    let reading = source.read_in(music, *cut);
+                    let frame = Frame {
+                        cut: *cut,
+                        local_time: None,
+                    };
+                    let reading = source.read_in(music, &frame);
                     match (column.kind, source.name) {
                         (ColumnKind::Event, _) => reading.count as f32,
                         (_, "cue_in") if reading.value < 0.0 => f32::NAN,
@@ -576,7 +580,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, crate::bind::SOURCES.len() - 4);
+        assert_eq!(checked, SOURCES.len() - 5);
         // The song has beats, so some of the events fired.
         assert!(series_of(&plan, &lab, "beats").iter().sum::<f32>() > 100.0);
     }
@@ -620,8 +624,12 @@ how = "follow"
             .enumerate()
             .map(|(frame, (music, _, cut))| {
                 let seed = mix_seed(seed, frame as u32);
+                let frame = Frame {
+                    cut: *cut,
+                    local_time: None,
+                };
                 bindings
-                    .tick_cut(STEP as f32, music, &scene.param_values, seed, *cut)
+                    .tick_frame(STEP as f32, music, &scene.param_values, seed, frame)
                     .to_vec()
             })
             .collect();

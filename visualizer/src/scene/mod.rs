@@ -26,7 +26,7 @@ pub mod rv;
 mod signals;
 mod stepper;
 
-use crate::bind::Bindings;
+use crate::bind::{Bindings, Frame};
 use crate::chart::ChartState;
 use crate::rhythm::Rhythm;
 use audio::{Analyzer, SPECTRUM_WIDTH, WAVEFORM_WIDTH};
@@ -210,6 +210,9 @@ pub struct FrameInput<'a> {
     pub covers_count: u32,
     /// When the frame is drawn on the machine's clock.
     pub wall: Instant,
+    /// The hours since local midnight on the device's clock: the bind source `local_time`. The
+    /// frame has them once the app has said how to read them.
+    pub local_time: Option<f32>,
 }
 
 /// Pure-CPU per-frame state exported for the Flutter shader graph renderer.
@@ -272,7 +275,8 @@ pub struct Scene {
     last_song: f64,
     index: u32,
     first: bool,
-    bound_cut: bool,
+    /// What the bindings heard besides the music in the last frame (see [`Frame`]).
+    bound: Frame,
     builtin_state: Option<builtin_states::BuiltinSceneState>,
 }
 
@@ -316,7 +320,7 @@ impl Scene {
             last_song: 0.0,
             index: 0,
             first: true,
-            bound_cut: false,
+            bound: Frame::default(),
             builtin_state,
             files,
         })
@@ -442,8 +446,10 @@ impl Scene {
         self.cut
     }
 
-    pub fn bound_cut(&self) -> bool {
-        self.bound_cut
+    /// What the bindings heard besides the music in the last frame: whether the scene cut,
+    /// and the time of day.
+    pub fn bound_frame(&self) -> Frame {
+        self.bound
     }
 
     pub fn overlay_this_frame(&self) -> Option<crate::transition::Overlay> {
@@ -712,10 +718,13 @@ impl Scene {
         let params = self.files.exported_params();
         let cut =
             self.cut.is_some() || ((self.first || jumped) && self.decider.director().is_some());
-        self.bound_cut = cut;
+        self.bound = Frame {
+            cut,
+            local_time: input.local_time,
+        };
         let inputs = self
             .bindings
-            .tick_cut(dt, &music, &bind_params, seed, cut)
+            .tick_frame(dt, &music, &bind_params, seed, self.bound)
             .to_vec();
 
         let shot = self.shot_floats(since_step);

@@ -23,4 +23,4 @@ pub use runtime::{
     Ahead, CourseBinds, DirectorBinds, LookBinds, LookCue, MomentBinds, Pick, RuntimeBindings,
     Said, Trigger, counts_here,
 };
-pub use sources::{Reading, SOURCES, Source, audible, find, names};
+pub use sources::{Frame, Reading, SOURCES, Source, audible, find, names};

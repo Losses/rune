@@ -105,6 +105,15 @@ pub type TransportListener = Arc<dyn Fn(Transport) + Send + Sync>;
 /// Told every error (see [`Visualizer::set_error_listener`]): what was being done and the error.
 pub type ErrorListener = Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 
+/// Reads the hours since local midnight on the device's clock (0 to 24). It gives `None` when it
+/// cannot read them.
+pub type LocalTimeReader = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
+
+/// How long the render thread keeps a time of day it read before it reads it again: the sky of a
+/// scene that follows the clock moves in minutes, and reading the zone's offset costs a system
+/// call.
+const LOCAL_TIME_EVERY: Duration = Duration::from_secs(1);
+
 /// Sample rate assumed until the first track tells the real one.
 const FALLBACK_SAMPLE_RATE: u32 = 44_100;
 
@@ -230,6 +239,8 @@ struct Shared {
     /// Asked to provide covers (by calling [`Visualizer::set_covers`]) when a scene that reads
     /// them is loaded.
     covers_requester: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// How to read the time of day on the device's clock (see [`Visualizer::set_local_time`]).
+    local_time: Mutex<Option<LocalTimeReader>>,
     /// Receives each evaluated frame snapshot.
     frame_listener: Mutex<Option<FrameListener>>,
     /// Receives updated cover byte payloads.
@@ -455,6 +466,7 @@ impl Visualizer {
                 feed_covers: Mutex::new(None),
                 playing_cover_job: AtomicU64::new(0),
                 covers_requester: Mutex::new(None),
+                local_time: Mutex::new(None),
                 frame_listener: Mutex::new(None),
                 covers_listener: Mutex::new(None),
                 transport_listener: Mutex::new(None),
@@ -568,6 +580,13 @@ impl Visualizer {
     /// reads covers is loaded; it should end in [`Self::set_covers`].
     pub fn set_covers_requester(&self, request: impl Fn() + Send + Sync + 'static) {
         *lock(&self.shared.covers_requester) = Some(Arc::new(request));
+    }
+
+    /// How to read the time of day on the device's clock. Scenes take it from the bind source
+    /// `local_time` (a sky that follows the time of day). The render thread calls `read` about
+    /// once a second, so it must not block. Without it `local_time` is -1.
+    pub fn set_local_time(&self, read: impl Fn() -> Option<f32> + Send + Sync + 'static) {
+        *lock(&self.shared.local_time) = Some(Arc::new(read));
     }
 
     /// The album covers for scenes that read them: raw compressed image bytes read on a
@@ -1179,6 +1198,8 @@ fn run(
     let mut still_drawn = false;
     let mut drawn_position: Option<Duration> = None;
     let mut tracker = BeatTracker::new(sample_rate);
+    // When the render thread last read the time of day, and what it read (see LOCAL_TIME_EVERY).
+    let mut local_time: Option<(Instant, Option<f32>)> = None;
     let mut feed_spectrum_active = false;
     let mut charts = ChartFollower::new(Arc::clone(&shared.kept_chart));
     let mut planner = Planner::default();
@@ -1365,6 +1386,12 @@ fn run(
         engine.set_song_seed(song_seed);
         engine.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
         engine.set_accent(shared.accent.load(Ordering::Relaxed));
+        let now = Instant::now();
+        if local_time.is_none_or(|(read_at, _)| now.duration_since(read_at) >= LOCAL_TIME_EVERY) {
+            let reader = lock(&shared.local_time).clone();
+            local_time = Some((now, reader.and_then(|read| read())));
+        }
+        engine.set_local_time(local_time.and_then(|(_, hours)| hours));
         engine.set_viewport(
             shared.viewport_width.load(Ordering::Relaxed),
             shared.viewport_height.load(Ordering::Relaxed),
@@ -1705,7 +1732,7 @@ fn inspection(shared: &Shared, engine: &Engine, charts: &ChartFollower, time: f6
         fps: shared.status().measured_fps,
         gpu_ms: None,
         music: InspectMusic::of(engine.music()),
-        signals: InspectSignal::all(engine.music(), engine.bound_cut()),
+        signals: InspectSignal::all(engine.music(), &engine.bound_frame()),
         sections: charts.sections(),
         director: engine.director_view().map(InspectDirector::of),
         looks: engine.looks_view().map(InspectLooks::of),

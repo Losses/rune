@@ -1134,6 +1134,7 @@ mod tests {
                     resolution: [1280.0, 720.0],
                     covers_count: 0,
                     wall: Instant::now(),
+                    local_time: None,
                 },
                 1.0,
             );
