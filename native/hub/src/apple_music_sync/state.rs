@@ -202,17 +202,18 @@ impl SyncState {
         Some(mark)
     }
 
-    /// Whether the state holds anything an account decided: what a sync or an import noted.
+    /// Whether the state holds anything of an account: what a sync or an import noted, or the
+    /// account or sign-in it was noted under, even of a library that held nothing, as the
+    /// decisions Rune holds since may be that account's.
     fn holds_anything(&self) -> bool {
         self.has_base()
             || !self.kept_likes.is_empty()
             || self.holding_playlist_id.is_some()
             || !self.pending_deletes.is_empty()
             || !self.pending_empty.is_empty()
-            || self
-                .account
-                .as_ref()
-                .is_some_and(|account| !account.is_empty())
+            || self.account.is_some()
+            || self.token_hash.is_some()
+            || self.library_songs
     }
 
     /// Which account the state is of, as to a library of the sign-in `hash` that holds the
@@ -244,11 +245,13 @@ impl SyncState {
     /// sign-in was cut short, nothing it holds of an account is believed, and it is forgotten
     /// but the requests to make playlists, told apart on their own, and the playlists deleted
     /// in Rune: the playlists it bound come in as imported without a base, kept in Rune whatever
-    /// the account, and the likes are joined by the first sync.
+    /// the account, and the likes are joined by the first sync, as after another account signed
+    /// in (see `account_reset`): nothing Rune unliked is unliked on this one.
     pub(crate) fn own_for_import(&mut self, hash: Option<&TokenHash>) {
         let none = std::collections::HashSet::new();
         if self.owner(hash, &none, &none) != Verdict::Same {
             *self = SyncState {
+                account_reset: true,
                 pending_creates: std::mem::take(&mut self.pending_creates),
                 deleted_apple_playlists: std::mem::take(&mut self.deleted_apple_playlists),
                 ..SyncState::default()
