@@ -105,7 +105,7 @@ async fn cleanup_cancellation_finishes_only_the_started_removal() -> Result<()> 
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: Some(token.clone()),
         },
-        |_| {},
+        |_, _| {},
         &store,
     )
     .await?;

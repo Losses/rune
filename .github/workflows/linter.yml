@@ -18,6 +18,7 @@ jobs:
   rust-analyze:
     name: Rust Analyze
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     
     steps: 
       - name: Check Out
@@ -91,6 +92,7 @@ jobs:
   flutter-analyze:
     name: Flutter Analyze
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Check Out

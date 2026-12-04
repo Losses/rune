@@ -687,7 +687,8 @@ pub(super) async fn resolve_search(
                     .column(Alias::new("id"))
                     .from(browse_selection(kind))
                     .and_where(Expr::col(Alias::new("id")).is_in(old.iter().copied()))
-                    .union(UnionType::Distinct, legacy_matches(kind, old)),
+                    .union(UnionType::Distinct, legacy_matches(kind, old))
+                    .union(UnionType::Distinct, handle_matches(kind, old)),
             )
             .await?;
         for row in rows {
@@ -698,6 +699,21 @@ pub(super) async fn resolve_search(
         }
     }
     Ok(ids)
+}
+
+fn handle_matches(kind: Kind, ids: &[i64]) -> SelectStatement {
+    // Catalog FTS documents are keyed by the negated browse-handle id.
+    let handles: Vec<i64> = ids.iter().map(|id| -id).collect();
+    Query::select()
+        .column((Alias::new("browse"), Alias::new("id")))
+        .from_as(browse_handles::Entity, "handle")
+        .inner_join(
+            browse_selection(kind),
+            field("browse", "source_uuid").eq(alias_col("handle", "source_uuid")),
+        )
+        .and_where(alias_col("handle", "kind").eq(kind.label()))
+        .and_where(alias_col("handle", "id").is_in(handles))
+        .to_owned()
 }
 
 fn legacy_matches(kind: Kind, ids: &[i64]) -> SelectStatement {

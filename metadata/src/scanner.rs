@@ -122,6 +122,7 @@ pub fn is_cue_file(node: &FsNode) -> bool {
 pub struct AudioScanner {
     root_path: PathBuf,
     iterator: IntoIter<FsNode>,
+    total: usize,
     skipped: Vec<PathBuf>,
     cues: Vec<PathBuf>,
     external_cover_directories: HashSet<PathBuf>,
@@ -139,12 +140,18 @@ impl AudioScanner {
         } = scan_audio_files(fsio, root)?;
         Ok(AudioScanner {
             root_path: root.to_path_buf(),
+            total: files.len(),
             iterator: files.into_iter(),
             skipped,
             cues,
             external_cover_directories,
             ended: false,
         })
+    }
+
+    /// Audio files the walk enumerated, known before the first batch is read.
+    pub fn total(&self) -> usize {
+        self.total
     }
 
     /// Entries under the root that cannot be scanned because their path is not
@@ -251,6 +258,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn total_counts_every_audio_file_before_the_first_batch() {
+        let library = TestLibrary::new();
+        library.write("Album/one.flac", "audio");
+        library.write("Album/two.mp3", "audio");
+        library.write("Album/notes.txt", "text");
+
+        let mut scanner = library.scan();
+        assert_eq!(scanner.total(), 2);
+        assert_eq!(scanner.read_files(1).len(), 1);
+        assert_eq!(scanner.total(), 2);
     }
 
     #[test]

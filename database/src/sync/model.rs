@@ -236,7 +236,7 @@ fn search_index_owner_filter(owner: &[sea_orm::Value]) -> Option<sea_orm::sea_qu
     }
 }
 sync_orm::derived_effect_mapping! { pub struct SearchDocument, SearchMap for search_index::Entity {
-    max_items: 2,
+    max_items: 64,
     owners: [search_index::Column::Key, search_index::Column::EntryType], constants: {},
     fields: { text: Option<String> => search_index::Column::Doc },
     defaults: { search_index::Column::Id => "" },
@@ -246,6 +246,47 @@ fn search_documents(name: Option<&str>) -> Result<Vec<SearchDocument>, DbErr> {
     Ok(name
         .into_iter()
         .flat_map(|name| [name.to_owned(), deunicode::deunicode(name)])
+        .map(|text| SearchDocument { text: Some(text) })
+        .collect())
+}
+
+/// Tag keys whose values make a track findable beyond its title.
+const TRACK_SEARCH_KEYS: &[&str] = &[
+    "artist",
+    "album_artist",
+    "album",
+    "ident_isrc",
+    "ident_catalog_number",
+    "track_subtitle",
+    "disc_subtitle",
+    "label",
+    "genre",
+];
+/// Upper bound on indexed texts per track, keeping the derived effect within its declared bound.
+const TRACK_SEARCH_TEXT_LIMIT: usize = 32;
+
+pub(crate) fn track_search_texts(metadata: &[MetadataTag], filename: &str) -> Vec<String> {
+    let title = metadata
+        .iter()
+        .find(|tag| tag.key == "track_title")
+        .map(|tag| tag.value.as_str())
+        .or_else(|| (!filename.is_empty()).then_some(filename));
+    let mut texts: Vec<String> = title.into_iter().map(str::to_owned).collect();
+    for tag in metadata {
+        if texts.len() >= TRACK_SEARCH_TEXT_LIMIT {
+            break;
+        }
+        if TRACK_SEARCH_KEYS.contains(&tag.key.as_str()) && !tag.value.trim().is_empty() {
+            texts.push(tag.value.clone());
+        }
+    }
+    texts
+}
+
+fn search_documents_many(texts: Vec<String>) -> Result<Vec<SearchDocument>, DbErr> {
+    Ok(texts
+        .into_iter()
+        .flat_map(|text| [text.clone(), deunicode::deunicode(&text)])
         .map(|text| SearchDocument { text: Some(text) })
         .collect())
 }
@@ -445,9 +486,9 @@ sync_orm::row_policies! {
                                 Ok(vec![Some(row.read::<i32>(media_files::Column::Id)?.to_string()).into(), Some("track".to_owned()).into()])
                             },
                             derive: |row: &RowView<media_files::Entity>, value: Option<&Track>| {
-                                let Some(value) = value else { return search_documents(None); };
+                                let Some(value) = value else { return search_documents_many(Vec::new()); };
                                 let filename = row.read::<String>(media_files::Column::FileName)?;
-                                search_documents(value.metadata.iter().find(|tag| tag.key == "track_title").map(|tag| tag.value.as_str()).or_else(|| (!filename.is_empty()).then_some(filename.as_str())))
+                                search_documents_many(track_search_texts(&value.metadata, &filename))
                             },
                         }
                     },
@@ -1128,7 +1169,7 @@ mod tests {
         );
         let full_search = search_rows(&full).await?;
         assert_eq!(full_search, search_rows(&derived).await?);
-        assert_eq!(full_search.len(), 8);
+        assert_eq!(full_search.len(), 10);
         assert_eq!(
             ordered::<browse_handles::Entity>(&full, browse_handles::Column::Id).await?,
             ordered::<browse_handles::Entity>(&derived, browse_handles::Column::Id).await?
@@ -1294,7 +1335,7 @@ mod tests {
         );
         let full_search = search_rows(&full).await?;
         assert_eq!(full_search, search_rows(&batched).await?);
-        assert_eq!(full_search.len(), 20);
+        assert_eq!(full_search.len(), 28);
         assert_eq!(
             ordered::<browse_handles::Entity>(&full, browse_handles::Column::Id).await?,
             ordered::<browse_handles::Entity>(&batched, browse_handles::Column::Id).await?

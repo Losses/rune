@@ -578,7 +578,7 @@ impl DocumentScan {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &self.store,
         )
         .await

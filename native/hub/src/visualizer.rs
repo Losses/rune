@@ -3,10 +3,15 @@
 //! Pure-CPU frame snapshots and cover bytes are pushed to Flutter via `rinf` signals and rendered
 //! by the unified `FragmentProgram` shader graph.
 
-use crate::{node::NodeContext, utils::playback_implementation_for_item};
+use crate::{
+    node::NodeContext,
+    utils::{Broadcaster, playback_implementation_for_item},
+};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use ::database::{
@@ -15,6 +20,7 @@ use ::database::{
 };
 use ::fsio::FsIo;
 use ::playback::player::PlayingItem;
+use ::playback::stream_audio::{self, WeakStreamAudio};
 pub use ::visualizer::ChartItem;
 use anyhow::Result;
 use log::warn;
@@ -262,4 +268,277 @@ async fn read_cover_bytes(path: Option<&std_path::Path>) -> Result<Option<Vec<u8
         return Ok(None);
     }
     Ok(Some(fs::read(path).await?))
+}
+
+/// A streamed track's audio as this device's player keeps it, which the visualizer analyses once
+/// all of it is there. It does not keep the audio: once the player lets it go, it is lost.
+#[derive(Debug)]
+pub(crate) struct PlayerStreamAudio(pub(crate) WeakStreamAudio);
+
+impl visualizer::WholeAudio for PlayerStreamAudio {
+    fn id(&self) -> u64 {
+        self.0.id()
+    }
+
+    fn whole(&self) -> visualizer::Whole {
+        whole(self.0.whole())
+    }
+
+    fn extension(&self) -> Option<String> {
+        self.0.extension().map(str::to_owned)
+    }
+}
+
+/// The player's word for how far a stream's audio is, in the visualizer's.
+pub(crate) fn whole(whole: stream_audio::Whole) -> visualizer::Whole {
+    match whole {
+        stream_audio::Whole::Pending => visualizer::Whole::Pending,
+        stream_audio::Whole::Ready(reader) => visualizer::Whole::Ready(reader),
+        stream_audio::Whole::Lost => visualizer::Whole::Lost,
+    }
+}
+
+/// The id the visualizer knows a streamed track by, the same for every download of it and every
+/// run, which the song's seed is made from: the library and the track, or for an online file a
+/// hash of its address (which can carry a token, and goes to the log).
+pub(crate) fn stream_id(item: &PlayingItem) -> Option<String> {
+    match item {
+        PlayingItem::LibraryTrack { library_id, track } => Some(format!("{library_id}/{track}")),
+        PlayingItem::Online(url, _) => {
+            let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            Some(format!("online/{hash:016x}"))
+        }
+        PlayingItem::IndependentFile(_) | PlayingItem::Unknown => None,
+    }
+}
+
+/// Analyse the whole audio of a streamed track once and encode the chart for a renderer feed. It
+/// waits for the download without keeping it, and stops once `analysis` is cancelled, waiting or
+/// analysing.
+pub(crate) async fn analyze_stream_chart(
+    audio: WeakStreamAudio,
+    id: String,
+    analysis: FeedAnalysis,
+) -> Option<Vec<u8>> {
+    let stream_audio::Whole::Ready(reader) = analysis.until_cancelled(audio.wait()).await? else {
+        return None;
+    };
+    if analysis.is_cancelled() {
+        return None;
+    }
+    let extension = audio.extension().map(str::to_owned);
+    let stop = Arc::clone(&analysis.flag);
+    let analysed = tokio::task::spawn_blocking(move || {
+        visualizer::analyze_chart_source(reader, extension.as_deref(), &id, &stop)
+    })
+    .await;
+    match analysed {
+        Ok(Ok(chart)) => Some(chart),
+        // Cancelled: another download, or none, took its place.
+        Ok(Err(_)) if analysis.is_cancelled() => None,
+        Ok(Err(error)) => {
+            warn!("Could not analyse the streamed track for the controllers: {error:#}");
+            None
+        }
+        Err(error) => {
+            warn!("The analysis of the streamed track for the controllers failed: {error}");
+            None
+        }
+    }
+}
+
+/// One analysis of a download's chart for the controllers. Cancelling it stops the analyser
+/// (which reads the flag) and wakes the wait for the download (which watches the token).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FeedAnalysis {
+    flag: Arc<AtomicBool>,
+    token: CancellationToken,
+}
+
+impl FeedAnalysis {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        self.token.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    /// What `future` gives, unless the analysis is cancelled first: then none, at once, however
+    /// long `future` would still take (a download that is not over).
+    pub(crate) async fn until_cancelled<F: Future>(&self, future: F) -> Option<F::Output> {
+        self.token.run_until_cancelled(future).await
+    }
+
+    /// Whether `other` is this same analysis, not another of the same download.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
+    }
+}
+
+/// The chart of the streamed track a session plays, as it goes to the controllers: one analysis
+/// per download, however often the session reports the track or shows itself again, or
+/// controllers come and go. The session's event loop decides which download that is: another,
+/// or none, cancels the analysis of the one before and forgets its chart. With no controllers
+/// left the analysis stops too, but a chart already analysed is kept for the controllers that
+/// come back while the same download plays.
+/// `W` is who waits for the chart: where it is to go once analysed.
+#[derive(Debug)]
+pub(crate) struct StreamFeedChart<W = Arc<dyn Broadcaster>>(Mutex<Option<(u64, FeedChart<W>)>>);
+
+impl<W> Default for StreamFeedChart<W> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+#[derive(Debug)]
+enum FeedChart<W> {
+    /// Being analysed by `analysis`. The chart goes to `waiting` once done.
+    Pending {
+        analysis: FeedAnalysis,
+        waiting: Vec<W>,
+    },
+    /// Analysed, as it goes to the controllers.
+    Done(Vec<u8>),
+    /// The download was lost, or its analysis failed: not tried again.
+    Failed,
+}
+
+/// Who waits for a chart, told apart from another.
+pub(crate) trait FeedWaiter {
+    fn same(&self, other: &Self) -> bool;
+}
+
+impl FeedWaiter for Arc<dyn Broadcaster> {
+    fn same(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(self), Arc::as_ptr(other))
+    }
+}
+
+/// What to do for the controllers about a download's chart (see [`StreamFeedChart::step`]).
+#[derive(Debug)]
+pub(crate) enum FeedChartStep {
+    /// Nothing: its analysis runs and sends the chart once done, or it has none, or (for a
+    /// caller that does not decide the download) another download is in hand.
+    Wait,
+    /// Send them its chart.
+    Send(Vec<u8>),
+    /// Run this analysis, and [`StreamFeedChart::finish`] it then.
+    Analyse(FeedAnalysis),
+}
+
+impl<W: FeedWaiter> StreamFeedChart<W> {
+    fn lock(&self) -> MutexGuard<'_, Option<(u64, FeedChart<W>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps only what is of `download` (none: nothing), cancelling the analysis of another. Only
+    /// the session's event loop, which follows the player, decides this.
+    pub(crate) fn keep_only(&self, download: Option<u64>) {
+        let mut state = self.lock();
+        if state.as_ref().map(|(kept, _)| *kept) == download {
+            return;
+        }
+        if let Some((_, FeedChart::Pending { analysis, .. })) = state.take() {
+            analysis.cancel();
+        }
+    }
+
+    /// Cancels the analysis running, if any, as no controller waits for it any more; the
+    /// download may be taken in hand again later. A chart already analysed, or a download known
+    /// to have none, is kept. Only the session's event loop decides this.
+    pub(crate) fn cancel_analysis(&self) {
+        let mut state = self.lock();
+        if let Some((_, FeedChart::Pending { analysis, .. })) = state.as_ref() {
+            analysis.cancel();
+            *state = None;
+        }
+    }
+
+    /// Whether `download` was taken in hand, whatever came of it.
+    pub(crate) fn holds(&self, download: u64) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|(kept, _)| *kept == download)
+    }
+
+    /// What to do for `waiter` about the chart of `download`, which may already be known as
+    /// `cached`. An analysis it asks for counts as running from now on; while one runs, `waiter`
+    /// gets the chart once it is done. Another download in hand gives way only if `displace`
+    /// (the event loop's say): a session shown again from an older report must not stop the
+    /// analysis of the download that plays now.
+    pub(crate) fn step(
+        &self,
+        download: u64,
+        cached: Option<Vec<u8>>,
+        waiter: W,
+        displace: bool,
+    ) -> FeedChartStep {
+        let mut state = self.lock();
+        match state.as_mut() {
+            Some((kept, chart)) if *kept == download => {
+                return match chart {
+                    FeedChart::Done(chart) => FeedChartStep::Send(chart.clone()),
+                    FeedChart::Pending { waiting, .. } => {
+                        if !waiting.iter().any(|other| other.same(&waiter)) {
+                            waiting.push(waiter);
+                        }
+                        FeedChartStep::Wait
+                    }
+                    FeedChart::Failed => FeedChartStep::Wait,
+                };
+            }
+            Some(_) if !displace => return FeedChartStep::Wait,
+            Some(_) | None => {}
+        }
+        if let Some((_, FeedChart::Pending { analysis, .. })) = state.take() {
+            analysis.cancel();
+        }
+        if let Some(chart) = cached {
+            *state = Some((download, FeedChart::Done(chart.clone())));
+            return FeedChartStep::Send(chart);
+        }
+        let analysis = FeedAnalysis::default();
+        *state = Some((
+            download,
+            FeedChart::Pending {
+                analysis: analysis.clone(),
+                waiting: vec![waiter],
+            },
+        ));
+        FeedChartStep::Analyse(analysis)
+    }
+
+    /// Records how `analysis` of `download` ended, and tells where its chart is to go: nowhere
+    /// when it has none, or it is no longer the analysis in hand (it was cancelled, and another
+    /// may run for the same download since).
+    pub(crate) fn finish(
+        &self,
+        download: u64,
+        analysis: &FeedAnalysis,
+        chart: Option<&[u8]>,
+    ) -> Vec<W> {
+        let mut state = self.lock();
+        match state.as_ref() {
+            Some((
+                kept,
+                FeedChart::Pending {
+                    analysis: running, ..
+                },
+            )) if *kept == download && running.is(analysis) => {}
+            _ => return Vec::new(),
+        }
+        let done = match chart {
+            Some(chart) => FeedChart::Done(chart.to_vec()),
+            None => FeedChart::Failed,
+        };
+        match state.replace((download, done)) {
+            Some((_, FeedChart::Pending { waiting, .. })) if chart.is_some() => waiting,
+            _ => Vec::new(),
+        }
+    }
 }

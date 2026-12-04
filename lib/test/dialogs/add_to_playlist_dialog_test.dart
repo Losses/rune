@@ -253,7 +253,8 @@ void main() {
     expect(stateOf(tester).failure, isNotNull);
     expect(find.byType(ProgressButton), findsNothing);
     final s = AppLocalizations.of(tester.element(find.byType(ContentDialog)))!;
-    expect(find.text(s.unknownError), findsOneWidget);
+    expect(find.textContaining(s.unknownError), findsOneWidget);
+    expect(find.textContaining('no answer'), findsOneWidget);
     expect(find.byType(FilledButton), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
   });

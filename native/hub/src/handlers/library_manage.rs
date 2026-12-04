@@ -45,6 +45,10 @@ pub struct CloseLibraryParams {
     node: Arc<NodeContext>,
 }
 
+/// How long a cancel request waits for its worker before answering with the
+/// state the cancel already recorded.
+const CANCEL_WORKER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl ParamsExtractor for CloseLibraryRequest {
     type Params = CloseLibraryParams;
 
@@ -178,7 +182,7 @@ impl Signal for ScanAudioLibraryRequest {
                                 missing_host_file,
                                 cancel_token: Some(new_token.clone()),
                             },
-                            |progress| {
+                            |progress, total| {
                                 let state = blocking_owner
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -187,7 +191,7 @@ impl Signal for ScanAudioLibraryRequest {
                                         LibraryTaskKind::Scan,
                                         &blocking_run_id,
                                         progress as i32,
-                                        0,
+                                        total as i32,
                                     );
                                 if let Some(state) = state {
                                     broadcaster_clone.broadcast(&LibraryTaskStateChanged { state });
@@ -783,56 +787,30 @@ impl Signal for CancelTaskRequest {
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let request = dart_signal;
-        let result = match request.r#type {
-            CancelTaskType::AnalyzeAudioLibrary => {
-                let state =
-                    LibraryTaskOwner::cancel(&owner, &request.record_id, LibraryTaskKind::Analyze)
-                        .await
-                        .unwrap_or_else(|| {
-                            owner
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .current(&request.record_id, LibraryTaskKind::Analyze)
-                        });
-                broadcaster.broadcast(&LibraryTaskStateChanged {
-                    state: state.clone(),
-                });
-                state
-            }
-            CancelTaskType::DeduplicateAudioLibrary => {
-                let state = LibraryTaskOwner::cancel(
-                    &owner,
-                    &request.record_id,
-                    LibraryTaskKind::Deduplicate,
-                )
-                .await
-                .unwrap_or_else(|| {
-                    owner
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .current(&request.record_id, LibraryTaskKind::Deduplicate)
-                });
-                broadcaster.broadcast(&LibraryTaskStateChanged {
-                    state: state.clone(),
-                });
-                state
-            }
-            CancelTaskType::ScanAudioLibrary => {
-                let state =
-                    LibraryTaskOwner::cancel(&owner, &request.record_id, LibraryTaskKind::Scan)
-                        .await
-                        .unwrap_or_else(|| {
-                            owner
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .current(&request.record_id, LibraryTaskKind::Scan)
-                        });
-                broadcaster.broadcast(&LibraryTaskStateChanged {
-                    state: state.clone(),
-                });
-                state
-            }
+        let task = match request.r#type {
+            CancelTaskType::AnalyzeAudioLibrary => LibraryTaskKind::Analyze,
+            CancelTaskType::DeduplicateAudioLibrary => LibraryTaskKind::Deduplicate,
+            CancelTaskType::ScanAudioLibrary => LibraryTaskKind::Scan,
         };
+        // A worker stuck in a long filesystem call must not hold this request
+        // until it reaches a cancellation check. The token is already cancelled
+        // and the state marked, so answer with the current state; a committing
+        // empty cleanup still reports its own end.
+        let result = tokio::time::timeout(
+            CANCEL_WORKER_DEADLINE,
+            LibraryTaskOwner::cancel(&owner, &request.record_id, task),
+        )
+        .await
+        .unwrap_or_default()
+        .unwrap_or_else(|| {
+            owner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .current(&request.record_id, task)
+        });
+        broadcaster.broadcast(&LibraryTaskStateChanged {
+            state: result.clone(),
+        });
         Ok(Some(CancelTaskResponse {
             call_id: None,
             record_id: request.record_id.clone(),
@@ -898,7 +876,7 @@ mod scan_task_tests {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &store,
         )
         .await?;
@@ -1639,6 +1617,98 @@ mod scan_task_tests {
             }
         ));
         cancel.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_reports_the_enumerated_file_total_while_running() -> Result<()> {
+        let (_config, node_id, library) = open_test_library().await?;
+        let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/startup_0.ogg");
+        for name in ["one.ogg", "two.ogg"] {
+            fs::copy(&audio, Path::new(&library.media_root).join(name))?;
+        }
+        let capture = Arc::new(Capture::default());
+        let request = ScanAudioLibraryRequest {
+            call_id: None,
+            force: false,
+        };
+        request
+            .handle(
+                (
+                    Some(library),
+                    Arc::new(node_id),
+                    capture.clone(),
+                    Arc::new(RwLock::new(SyncSettings::default())),
+                    Arc::new(StdMutex::new(LibraryTaskOwner::default())),
+                ),
+                None,
+                &request,
+            )
+            .await?;
+        wait_for_task_outcome(&capture, LibraryTaskKind::Scan).await?;
+        let states = capture.states();
+        assert!(
+            states.iter().any(|state| matches!(
+                state,
+                LibraryTaskState::ScanRunning {
+                    total: 2,
+                    phase: ScanTaskPhase::IndexFiles,
+                    ..
+                }
+            )),
+            "no file-indexing scan state reported the two enumerated files: {states:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_answers_promptly_while_the_worker_is_slow_to_stop() -> Result<()> {
+        let owner = Arc::new(StdMutex::new(LibraryTaskOwner::default()));
+        let (running, token) = owner
+            .lock()
+            .unwrap()
+            .start("library", LibraryTaskKind::Scan)?;
+        let LibraryTaskState::ScanRunning { run_id, .. } = running else {
+            anyhow::bail!("expected a running scan");
+        };
+        let (release_tx, release_rx) = oneshot::channel();
+        // A worker stuck in a long filesystem call never reaches a check.
+        let worker = task::spawn(async move {
+            let _ = release_rx.await;
+        });
+        owner
+            .lock()
+            .unwrap()
+            .attach_worker("library", LibraryTaskKind::Scan, &run_id, worker);
+        let capture = Arc::new(Capture::default());
+        let request = CancelTaskRequest {
+            call_id: None,
+            record_id: "library".into(),
+            r#type: CancelTaskType::ScanAudioLibrary,
+        };
+        let response = timeout(
+            std::time::Duration::from_secs(5),
+            request.handle((owner.clone(), capture.clone()), None, &request),
+        )
+        .await
+        .context("cancel waited for a worker that had not reached a cancellation check")??
+        .context("cancel response")?;
+        assert!(token.is_cancelled());
+        assert!(matches!(
+            response.state,
+            LibraryTaskState::ScanEnded {
+                outcome: ScanOutcome::Cancelled,
+                ..
+            }
+        ));
+        assert!(capture.states().iter().any(|state| matches!(
+            state,
+            LibraryTaskState::ScanEnded {
+                outcome: ScanOutcome::Cancelled,
+                ..
+            }
+        )));
+        let _ = release_tx.send(());
         Ok(())
     }
 

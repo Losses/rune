@@ -14,18 +14,26 @@ use metadata::model::MetadataProvenance;
 use migration::catalog_identity;
 use rayon::prelude::*;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
     sea_query::{Condition, Expr},
 };
 use sync_orm::{causal_candidates, causal_compaction, causal_gc, causal_leases};
 use uuid::Uuid;
 
+use crate::actions::collection::CollectionQueryType;
 use crate::actions::cover_art::attach_body;
 use crate::actions::resolved_metadata::encode_provenance;
-use crate::entities::{media_cover_art, media_files};
+use crate::actions::resolved_metadata::lifecycle::{BrowseKind, allocate_handle};
+use crate::actions::resolved_metadata::synced::TAG_LIMIT;
+use crate::actions::search::replace_catalog_terms;
+use crate::entities::music_metadata::{album_summaries, browse_handles};
+use crate::entities::{media_cover_art, media_files, search_index, source_tags};
 use crate::sync::SeaOrmSyncStore;
-use crate::sync::model::{Collection, ObjectKey, PendingAuthor, RuneModel, author_sources_on};
+use crate::sync::model::{
+    Collection, MetadataTag, ObjectKey, PendingAuthor, RuneModel, author_sources_on,
+    track_search_texts,
+};
 
 /// Outcome of one maintenance run over the open library's catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +41,8 @@ pub struct DatabaseMaintenanceReport {
     pub covers_normalized: u64,
     pub provenance_slimmed: u64,
     pub candidates_compressed: u64,
+    pub tracks_reindexed: u64,
+    pub albums_reindexed: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub vacuumed: bool,
@@ -51,6 +61,8 @@ const COMPACTION_STEPS_PER_TX: usize = 32;
 const GC_STEPS_PER_TX: usize = 128;
 /// Legacy candidate bodies compressed per locked transaction.
 const CANDIDATE_COMPRESS_BATCH: u64 = 256;
+/// Source rows visited per batch while backfilling catalog search documents.
+const SEARCH_BACKFILL_BATCH: u64 = 256;
 
 /// Run every maintenance pass in order and report what each one changed.
 pub async fn run_database_maintenance(
@@ -68,6 +80,7 @@ pub async fn run_database_maintenance(
     // Shrink the surviving legacy candidate bodies before VACUUM so the
     // reclaimed pages are actually released to the filesystem.
     let candidates_compressed = compress_legacy_candidates(main_db, store).await?;
+    let (tracks_reindexed, albums_reindexed) = index_catalog_metadata(main_db).await?;
     let vacuumed = reclaim_space(main_db).await?;
 
     checkpoint_wal(main_db).await;
@@ -76,6 +89,8 @@ pub async fn run_database_maintenance(
         covers_normalized,
         provenance_slimmed,
         candidates_compressed,
+        tracks_reindexed,
+        albums_reindexed,
         bytes_before,
         bytes_after,
         vacuumed,
@@ -500,6 +515,113 @@ async fn compress_legacy_candidates(
         log::info!("Maintenance compressed {total} legacy sync candidate bodies before VACUUM");
     }
     Ok(total)
+}
+
+/// Backfill FTS5 documents for catalog metadata that older libraries never indexed:
+/// track artist/album/ISRC/catalog tags and album summary catalog numbers. Owners whose
+/// documents already match are left untouched, so a second run is a no-op.
+async fn index_catalog_metadata(db: &DatabaseConnection) -> Result<(u64, u64)> {
+    let tracks = backfill_track_documents(db).await?;
+    let albums = backfill_album_documents(db).await?;
+    Ok((tracks, albums))
+}
+
+async fn owner_doc_count(
+    db: &DatabaseConnection,
+    entry_type: CollectionQueryType,
+    id: i32,
+) -> Result<u64> {
+    Ok(search_index::Entity::find()
+        .filter(search_index::Column::Key.eq(id.to_string()))
+        .filter(search_index::Column::EntryType.eq(entry_type.to_string()))
+        .count(db)
+        .await?)
+}
+
+fn indexed_doc_count(texts: &[String]) -> u64 {
+    texts.iter().filter(|text| !text.trim().is_empty()).count() as u64 * 2
+}
+
+async fn backfill_track_documents(db: &DatabaseConnection) -> Result<u64> {
+    let mut count = 0u64;
+    let mut last_id = 0i32;
+    loop {
+        let files = media_files::Entity::find()
+            .filter(media_files::Column::Id.gt(last_id))
+            .order_by_asc(media_files::Column::Id)
+            .limit(SEARCH_BACKFILL_BATCH)
+            .all(db)
+            .await?;
+        let Some(last) = files.last() else { break };
+        last_id = last.id;
+        for file in files {
+            let tags = source_tags::Entity::find()
+                .filter(source_tags::Column::FileId.eq(file.id))
+                .order_by_asc(source_tags::Column::Position)
+                .limit(TAG_LIMIT as u64)
+                .all(db)
+                .await?;
+            let metadata: Vec<MetadataTag> = tags
+                .into_iter()
+                .map(|tag| MetadataTag {
+                    id: Uuid::nil(),
+                    position: tag.position,
+                    key: tag.meta_key,
+                    value: tag.meta_value,
+                })
+                .collect();
+            let texts = track_search_texts(&metadata, &file.file_name);
+            if owner_doc_count(db, CollectionQueryType::Track, file.id).await?
+                == indexed_doc_count(&texts)
+            {
+                continue;
+            }
+            replace_catalog_terms(db, CollectionQueryType::Track, file.id, &texts).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+async fn backfill_album_documents(db: &DatabaseConnection) -> Result<u64> {
+    let mut count = 0u64;
+    let mut last: Option<String> = None;
+    loop {
+        let mut query = album_summaries::Entity::find()
+            .order_by_asc(album_summaries::Column::AlbumId)
+            .limit(SEARCH_BACKFILL_BATCH);
+        if let Some(last) = &last {
+            query = query.filter(album_summaries::Column::AlbumId.gt(last));
+        }
+        let rows = query.all(db).await?;
+        let Some(last_row) = rows.last() else { break };
+        last = Some(last_row.album_id.clone());
+        for row in rows {
+            allocate_handle(db, BrowseKind::Album, &row.album_id).await?;
+            let Some(handle) = browse_handles::Entity::find()
+                .filter(browse_handles::Column::Kind.eq("album"))
+                .filter(browse_handles::Column::SourceUuid.eq(&row.album_id))
+                .one(db)
+                .await?
+            else {
+                continue;
+            };
+            let texts = vec![
+                row.title.clone(),
+                row.version.unwrap_or_default(),
+                row.catalog_number.unwrap_or_default(),
+            ];
+            let id = -handle.id;
+            if owner_doc_count(db, CollectionQueryType::Album, id).await?
+                == indexed_doc_count(&texts)
+            {
+                continue;
+            }
+            replace_catalog_terms(db, CollectionQueryType::Album, id, &texts).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Run `PRAGMA optimize` and, when the catalog is file-backed and the disk

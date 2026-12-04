@@ -207,8 +207,12 @@ void main() {
     );
     await _showNotice(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    // The title, and the message of a failure with nothing more to say.
-    expect(find.text(_s.unknownError), findsNWidgets(2));
+    // The title stays generic; the message keeps the hub's real reason.
+    expect(find.text(_s.unknownError), findsOneWidget);
+    expect(
+      find.text('${_s.unknownError}: no such table: media_file_playlists'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

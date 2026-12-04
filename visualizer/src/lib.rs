@@ -38,8 +38,9 @@ pub use bind::{Level, RuntimeBindings, Used};
 /// edits and sends with [`LabCommand::RuntimeBindings`].
 pub const RUNTIME_TOML: &str = bind::RUNTIME_TOML;
 pub use builtin::{Credit, credits as builtin_credits};
-pub use chart::{Chart, ChartItem, ChartSource, ChartState};
+pub use chart::{Chart, ChartItem, ChartSource, ChartState, Whole, WholeAudio};
 use chart::{ChartFollower, Playback};
+pub use chart_analyzer::MediaSource;
 pub use engine::{DEFAULT_PRESET_NAME, FrameSnapshot, Transport, probe_gpu};
 use engine::{Engine, SceneBuild};
 pub use inspect::{
@@ -68,6 +69,21 @@ pub const RANDOM_COVERS: usize = 63;
 pub fn analyze_chart_file(fsio: &FsIo, path: &Path) -> anyhow::Result<Vec<u8>> {
     let cancelled = AtomicBool::new(false);
     Chart::from_analysis(chart_analyzer::analyze_file(fsio, path, &cancelled)?).encode()
+}
+
+/// [`analyze_chart_file`] of audio that is no file here, such as the whole of a streamed track
+/// (see [`chart_analyzer::analyze_source`]); `name` names it. It stops, with an error, once
+/// `cancel` is set.
+pub fn analyze_chart_source(
+    reader: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    name: &str,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Vec<u8>> {
+    Chart::from_analysis(chart_analyzer::analyze_source(
+        reader, extension, name, cancel,
+    )?)
+    .encode()
 }
 
 /// Raw encoded cover bytes pushed to Flutter for cut-in bands and `CRT Wall`.
@@ -480,10 +496,7 @@ impl Visualizer {
         let plan = lock(&self.shared.plan).plan.clone()?;
         // The plan of a song that no longer plays (it changed while the visualizer was stopped or
         // showed the cover wall, and planned nothing) is not this song's.
-        let playing = match &lock(&self.shared.playback).source {
-            ChartSource::LocalFile { path, .. } => Some(path.display().to_string()),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        };
+        let playing = lock(&self.shared.playback).source.song_name();
         (playing.as_deref() == Some(plan.path.as_str())).then_some(plan)
     }
 
@@ -638,7 +651,37 @@ impl Visualizer {
         if playback.source.is_remote() {
             return;
         }
-        self.take_local_playback(playback, path, position, playing, fsio);
+        let source = match path {
+            Some(path) => ChartSource::LocalFile {
+                path: path.to_path_buf(),
+                fsio,
+            },
+            None => ChartSource::None,
+        };
+        self.take_local_playback(playback, source, position, playing);
+    }
+
+    /// [`Self::set_playback`] for a track this device's player streams, which has no file here:
+    /// `id` names the track, the same for every download of it, and `audio` is the player's
+    /// download of it, once it has one. Its chart is analysed from the download once all of it is
+    /// there.
+    pub fn set_stream_playback(
+        &self,
+        id: String,
+        audio: Option<Arc<dyn WholeAudio>>,
+        position: Duration,
+        playing: bool,
+    ) {
+        let playback = lock(&self.shared.playback);
+        if playback.source.is_remote() {
+            return;
+        }
+        self.take_local_playback(
+            playback,
+            ChartSource::Stream { id, audio },
+            position,
+            playing,
+        );
     }
 
     /// End the remote feed's ownership of the playback, as when this device's player becomes
@@ -649,7 +692,7 @@ impl Visualizer {
         if !playback.source.is_remote() {
             return;
         }
-        self.take_local_playback(playback, None, Duration::ZERO, false, None);
+        self.take_local_playback(playback, ChartSource::None, Duration::ZERO, false);
     }
 
     /// The local write behind [`Self::set_playback`], where the caller has decided that this
@@ -657,28 +700,17 @@ impl Visualizer {
     fn take_local_playback(
         &self,
         mut playback: MutexGuard<'_, Playback>,
-        path: Option<&Path>,
+        source: ChartSource,
         position: Duration,
         playing: bool,
-        fsio: Option<Arc<FsIo>>,
     ) {
         let leaving_feed = playback.source.is_remote();
-        let previous_path = match &playback.source {
-            ChartSource::LocalFile { path, .. } => Some(path.as_path()),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        };
-        let track_changed = previous_path != path;
+        let track_changed = local_track(&playback.source) != local_track(&source);
         if track_changed {
             playback.generation += 1;
             *lock(&self.shared.feed_spectrum) = None;
         }
-        playback.source = match path {
-            Some(path) => ChartSource::LocalFile {
-                path: path.to_path_buf(),
-                fsio,
-            },
-            None => ChartSource::None,
-        };
+        playback.source = source;
         playback.position = position;
         playback.playing = playing;
         playback.at = Some(Instant::now());
@@ -736,9 +768,10 @@ impl Visualizer {
         self.shared.playing.store(playing, Ordering::Relaxed);
         let current_item = match &playback.source {
             ChartSource::Remote { item, .. } => Some(item.clone()),
-            ChartSource::None | ChartSource::LocalFile { .. } | ChartSource::RemoteWithoutItem => {
-                None
-            }
+            ChartSource::None
+            | ChartSource::LocalFile { .. }
+            | ChartSource::Stream { .. }
+            | ChartSource::RemoteWithoutItem => None,
         };
         drop(playback);
         if track_changed {
@@ -1070,6 +1103,24 @@ fn update_inputs(
     None
 }
 
+/// The track of this device's player that `source` follows, to tell one track from the next: a
+/// file's path (whatever filesystem it is read through) or a stream's id. None for no track or a
+/// remote feed's.
+fn local_track(source: &ChartSource) -> Option<LocalTrack<'_>> {
+    match source {
+        ChartSource::LocalFile { path, .. } => Some(LocalTrack::File(path)),
+        ChartSource::Stream { id, .. } => Some(LocalTrack::Stream(id)),
+        ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
+    }
+}
+
+/// See [`local_track`].
+#[derive(PartialEq)]
+enum LocalTrack<'a> {
+    File(&'a Path),
+    Stream(&'a str),
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1304,10 +1355,7 @@ fn run(
         engine.set_rhythm(&rhythm);
         engine.set_chart(chart.as_ref());
 
-        let song_seed = charts
-            .path()
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(|path| scene::song_seed(&path.display().to_string()));
+        let song_seed = charts.song_name().map(|name| scene::song_seed(&name));
         let song_chart = charts
             .chart()
             .filter(|_| engine.lab().level.is_none())
@@ -1620,7 +1668,6 @@ impl Planner {
         self.key = Some(key);
         let job = shared.plan_job.fetch_add(1, Ordering::Relaxed) + 1;
         let decider = engine.plan_decider();
-        let path = path.display().to_string();
         let scene = engine.preset_name().to_string();
         let shared = Arc::clone(shared);
         let spawned = thread::Builder::new()
@@ -2129,6 +2176,78 @@ mod tests {
         };
         assert_eq!((last.bucket, last.columns_version), (4800, old));
         assert_eq!((first.bucket, first.columns_version), (0, new));
+    }
+
+    /// Audio that is never whole, for the playback of a streamed track.
+    #[derive(Debug)]
+    struct PendingAudio(u64);
+
+    impl WholeAudio for PendingAudio {
+        fn id(&self) -> u64 {
+            self.0
+        }
+
+        fn whole(&self) -> Whole {
+            Whole::Pending
+        }
+
+        fn extension(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_streamed_track_is_a_new_song_by_its_id_not_by_its_download() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        let stream = |id: &str, download: Option<u64>| {
+            visualizer.set_stream_playback(
+                id.into(),
+                download.map(|id| Arc::new(PendingAudio(id)) as Arc<dyn WholeAudio>),
+                Duration::ZERO,
+                true,
+            );
+        };
+        stream("library/a", None);
+        let a = song();
+        // The player's download comes, and another download of the same track: the same song.
+        stream("library/a", Some(1));
+        stream("library/a", Some(2));
+        assert_eq!(song(), a);
+        // Another track is another song, and so is a file after it and a stream after a file.
+        stream("library/b", Some(3));
+        let b = song();
+        assert_ne!(b, a);
+        visualizer.set_playback(Some(Path::new("/music/a.flac")), Duration::ZERO, true, None);
+        let file = song();
+        assert_ne!(file, b);
+        stream("library/b", Some(3));
+        assert_ne!(song(), file);
+    }
+
+    #[test]
+    fn a_streamed_track_does_not_take_the_playback_from_a_remote_feed() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        visualizer.set_feed_playback(Some(feed_item("remote")), Duration::ZERO, true);
+        let remote = song();
+        visualizer.set_stream_playback(
+            "library/a".into(),
+            Some(Arc::new(PendingAudio(1))),
+            Duration::ZERO,
+            true,
+        );
+        assert_eq!(song(), remote);
+        assert!(visualizer.is_feed_playback());
+        // Once the feed lets go, this device's stream is a new song.
+        visualizer.release_feed();
+        let released = song();
+        visualizer.set_stream_playback("library/a".into(), None, Duration::ZERO, true);
+        assert_ne!(song(), released);
+        assert!(matches!(
+            lock(&visualizer.shared.playback).source,
+            ChartSource::Stream { .. }
+        ));
     }
 
     #[test]

@@ -959,14 +959,21 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
                 continue;
             };
             let state = maintenance.entry(id).or_default();
+            let mut worked = true;
             for _ in 0..32 {
+                if !worked {
+                    break;
+                }
                 let result = tokio::select! {
                     _ = cancel.cancelled() => return,
                     result = library.library_sync.maintain(state) => result,
                 };
-                if let Err(error) = result {
-                    log::warn!("Metadata maintenance failed: {error:#}");
-                    break;
+                match result {
+                    Ok(pending) => worked = pending,
+                    Err(error) => {
+                        log::warn!("Metadata maintenance failed: {error:#}");
+                        break;
+                    }
                 }
                 if let Err(error) = clean_local_orphans(&library.main_db).await {
                     log::warn!("Local metadata cleanup failed: {error:#}");

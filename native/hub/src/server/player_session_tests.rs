@@ -3293,7 +3293,7 @@ async fn webdav_lyric_requests_do_not_panic_in_the_async_runtime() -> Result<()>
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         &library.library_sync.record_store(),
     )
     .await?;
@@ -3391,7 +3391,7 @@ async fn webdav_lyric_sidecar_is_read_through_the_library_backend() -> Result<()
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         &library.library_sync.record_store(),
     )
     .await?;
@@ -5930,6 +5930,11 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
         Ok(())
     })
     .await?;
+    a.global_params
+        .node
+        .library_pool
+        .release_background(removed_id)
+        .await;
     a.global_params.player.lock().await.clear_playlist();
     a.global_params
         .player
@@ -5943,7 +5948,14 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
                 .collect(),
             AddMode::AppendToEnd,
         );
-    wait_player(&a, |status| status.playlist == queue).await?;
+    let status = a
+        .global_params
+        .player
+        .lock()
+        .await
+        .status_after_pending()
+        .await;
+    assert_eq!(status.playlist, queue);
 
     let unavailable =
         playlist_update_with_titles(&signals, &["Unknown Title", "B1", "Unknown Title"]).await?;
@@ -9460,6 +9472,7 @@ mod faulty_player {
         PlaylistStatus, TakeBackBlockResult,
     };
     use playback::pcm_tap::PcmTap;
+    use playback::stream_audio::StreamAudios;
     use playback::{InternalLog, PlayerCommand, SimpleReceiver};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot::{self, Receiver};
@@ -9610,6 +9623,9 @@ mod faulty_player {
         }
         fn pcm_tap(&self) -> Arc<PcmTap> {
             self.0.pcm_tap()
+        }
+        fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+            self.0.stream_audios()
         }
         fn set_adaptive_switching_enabled(&mut self, enabled: bool) {
             self.0.set_adaptive_switching_enabled(enabled)
@@ -9795,6 +9811,9 @@ mod faulty_player {
         }
         fn pcm_tap(&self) -> Arc<PcmTap> {
             self.0.pcm_tap()
+        }
+        fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+            self.0.stream_audios()
         }
         fn set_adaptive_switching_enabled(&mut self, enabled: bool) {
             self.0.set_adaptive_switching_enabled(enabled)
@@ -10588,12 +10607,23 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
         .lock()
         .await
         .set_playback_mode(PlaybackMode::RepeatOne);
+    // A mode change on the target would mark the session dirty and mask a
+    // missing write of the rolled-back playlist.
+    target
+        .global_params
+        .player
+        .lock()
+        .await
+        .set_playback_mode(PlaybackMode::RepeatOne);
     source.global_params.player.lock().await.switch(0);
     let source_before = wait_player(&source, |status| {
         status.state == PlayerPlaybackState::Playing
     })
     .await?;
-    let target_before = wait_player(&target, |status| status.playlist.len() == 1).await?;
+    let target_before = wait_player(&target, |status| {
+        status.playlist.len() == 1 && status.playback_mode == PlaybackMode::RepeatOne
+    })
+    .await?;
     let (resolver, gate) = GatedResolver::new(&target.global_params.node);
     gate.send_replace(false);
     target
@@ -10625,6 +10655,8 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     )
     .await?;
     assert!(!target.global_params.player.lock().await.get_status().ready);
+    let store = target_dir.path().join("sessions/local.json");
+    wait_persisted_queue(&store, 2).await?;
 
     let mut close = start::<CloseLibraryRequest>(params);
     close.send(CloseLibraryRequest { call_id: Some(1) });
@@ -10632,12 +10664,24 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     close.stop().await;
     assert!(params.main_token.is_cancelled());
     handoff.join().await;
-    let (target_after, _) = target.global_params.node.session()?.playback_snapshot().await;
+    let (target_after, revision) = target.global_params.node.session()?.playback_snapshot().await;
     assert_eq!(
         target_after.playlist,
         target_before.playlist,
         "closing the source library must remove the unconfirmed handoff block",
     );
+    assert_eq!(
+        target_after.index, target_before.index,
+        "rolling back an unconfirmed handoff must not leave an idle target's cursor inside the removed block",
+    );
+    wait_until("the rolled-back target queue to persist", || async {
+        let stored = serde_json::from_slice::<SessionState>(&fs::read(&store)?)?;
+        Ok((stored.queue_entries() == target_before.playlist
+            && stored.index == target_before.index
+            && stored.queue_revision == revision)
+            .then_some(()))
+    })
+    .await?;
     assert!(params.node.renderer_link()?.is_none());
     let source_after = wait_player(&source, |status| {
         status.state == PlayerPlaybackState::Playing
@@ -13940,7 +13984,7 @@ async fn assert_opendal_library_scan(service_kind: OpenDalServiceKind) -> Result
                     missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                     cancel_token: None,
                 },
-                |_| {},
+                |_, _| {},
                 &store,
             ))
         })

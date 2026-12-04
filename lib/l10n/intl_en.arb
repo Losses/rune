@@ -1305,6 +1305,18 @@
   "@removeTrustSubtitle": {
     "description": "Explains that deletion removes all historical statuses and requires fresh registration. Use terms like 'erase' or 'clear history' if more natural, but maintain consistency with 'removeTrust' action."
   },
+  "storagePermissionTitle": "Permission Needed",
+  "@storagePermissionTitle": {
+    "description": "Title of the dialog shown when Android will not prompt for a storage permission and the user must grant it in the app settings."
+  },
+  "storagePermissionMedia": "Rune needs permission to read the audio files on this device to build and play a local library. Allow it in Settings, then try again.",
+  "@storagePermissionMedia": {
+    "description": "Explains why the audio media read permission is required and that it must be granted in the app settings."
+  },
+  "storagePermissionAllFiles": "Rune needs the All files access permission to read library folders on this device. Allow it in Settings, then try again.",
+  "@storagePermissionAllFiles": {
+    "description": "Explains why the all-files access permission is required and that it must be granted in the app settings."
+  },
   "pairingTitle": "Pairing",
   "@pairingTitle": {
     "description": "Title for secure device pairing dialog. Should emphasize mutual authentication process."

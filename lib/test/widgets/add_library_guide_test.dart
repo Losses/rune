@@ -1266,6 +1266,65 @@ void main() {
     }
   });
 
+  testWidgets(
+    'an empty WebDAV share whose descriptor read is forbidden asks for placement',
+    (tester) async {
+      // The hub reports a writable empty share when the descriptor GET is answered with 403
+      // but the write probe succeeds, so the guide must ask instead of silently choosing
+      // this device.
+      final registry = _emptyRegistry();
+      final manager = _testManager();
+      final choices = <ShareDataChoice>[];
+      addTearDown(registry.dispose);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _app(
+          registry: registry,
+          manager: manager,
+          home: Builder(
+            builder: (context) => Button(
+              onPressed: () => showAddLibraryGuide(
+                context,
+                dependencies: AddLibraryGuideDependencies(
+                  detectOpenDal: (_) async =>
+                      const DetectOpenDalShareDataResponse(
+                        result: OpenDalShareDataDetectionWritableEmpty(),
+                      ),
+                  registerOpenDal: (_, _, choice) async {
+                    choices.add(choice);
+                    return RegisterLibraryResponse(
+                      record: _record(),
+                      outcome: const RegisterLibraryOutcomeRegistered(),
+                    );
+                  },
+                  openRecord: (_) async {},
+                  scanLibrary: (_) async {},
+                ),
+              ),
+              child: const Text('Open guide'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open guide'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('WebDAV'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.pumpAndSettle();
+      for (var index = 0; index < 4; index++) {
+        await tester.enterText(find.byType(TextBox).at(index), 'value');
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Button, 'Confirm'));
+      await tester.pumpAndSettle();
+      expect(find.text('Where should Rune store your index?'), findsOneWidget);
+      await tester.tap(find.text('In the shared folder'));
+      await tester.pumpAndSettle();
+      expect(choices, [ShareDataChoice.keepInShare]);
+    },
+  );
+
   testWidgets('Subsonic offers both uses and registers the selected player', (
     tester,
   ) async {
