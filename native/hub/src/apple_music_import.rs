@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::apple_music_account;
 use crate::apple_music_binding::{AppleMusicBinding, SongRef, is_library_song, listed_track};
-use crate::apple_music_sync::{self, state::SyncState};
+use crate::apple_music_sync::{self, ImportSignIn, state::SyncState};
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
 use crate::service::rune_playlists::TrackAbout;
 
@@ -45,7 +45,8 @@ fn playlist_import_failure_warning(
 /// is logged and left for the next sign-in; so is the whole import while the sync state cannot
 /// be read, as it may note playlists that are not to come in.
 pub(crate) async fn import(binding: &AppleMusicBinding) {
-    let changes = binding.token_changes();
+    let sign_in = ImportSignIn::of(binding);
+    let changes = sign_in.changes;
     let (ready, mut read) = apple_music_account::attach(binding).await;
     if !ready {
         return;
@@ -63,7 +64,7 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
         }
     };
     if !binding.rune_playlists.imported().await {
-        match import_playlists(binding, changes, read.take(), &synced).await {
+        match import_playlists(binding, &sign_in, read.take(), &synced).await {
             Ok((complete, playlists)) => {
                 read = Some(playlists);
                 if complete && let Err(error) = binding.rune_playlists.mark_imported().await {
@@ -83,7 +84,13 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
             // again at the next sign-in, which adds nothing twice.
             Ok(Some(tracks)) => {
                 if binding.token_changes() == changes
-                    && apple_music_sync::note_import(binding, Some(&tracks), read.as_deref()).await
+                    && apple_music_sync::note_import(
+                        binding,
+                        &sign_in,
+                        Some(&tracks),
+                        read.as_deref(),
+                    )
+                    .await
                     && let Err(error) = binding.rune_likes.mark_imported().await
                 {
                     log::warn!(
@@ -102,7 +109,7 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
     if binding.token_changes() != changes {
         read = None;
     } else {
-        apple_music_sync::note_import(binding, None, read.as_deref()).await;
+        apple_music_sync::note_import(binding, &sign_in, None, read.as_deref()).await;
     }
     apple_music_account::note(binding, read.as_deref()).await;
 }
@@ -117,11 +124,11 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
 /// next sign-in and nothing twice, and the lists that show the playlists reload. The playlists
 /// are read one after another, so the import adds little to what Apple is asked at once. One
 /// that fails is logged and left for the next sign-in. A change of the sign-in stops it:
-/// `changes` counts the sign-in the import began under, before `read` was read. Answers whether
+/// `sign_in` is the sign-in the import began under, taken before `read` was read. Answers whether
 /// every playlist is in, and Apple's playlists.
 async fn import_playlists(
     binding: &AppleMusicBinding,
-    changes: u64,
+    sign_in: &ImportSignIn,
     read: Option<Vec<LibraryPlaylist>>,
     synced: &SyncState,
 ) -> Result<(bool, Vec<LibraryPlaylist>)> {
@@ -151,12 +158,12 @@ async fn import_playlists(
         {
             continue;
         }
-        if binding.token_changes() != changes {
+        if binding.token_changes() != sign_in.changes {
             log::info!("Stopped importing the Apple Music playlists: the sign-in changed");
             return Ok((false, playlists));
         }
         let index = idx + 1;
-        match import_playlist(binding, playlist, changes, !synced.synced).await {
+        match import_playlist(binding, playlist, sign_in, !synced.synced).await {
             Ok(true) => binding.content_changed(),
             Ok(false) => {}
             Err(error) => {
@@ -168,7 +175,10 @@ async fn import_playlists(
             }
         }
     }
-    Ok((complete && binding.token_changes() == changes, playlists))
+    Ok((
+        complete && binding.token_changes() == sign_in.changes,
+        playlists,
+    ))
 }
 
 /// Whether `playlist` may be one a sync asked Apple to make and never heard back about (see
@@ -186,7 +196,7 @@ fn is_asked_for(playlist: &LibraryPlaylist, synced: &SyncState) -> bool {
         .any(|create| Some(create.name.as_str()) == name && !create.before.contains(&playlist.id))
 }
 
-/// Imports one playlist for the sign-in `changes` counted, and, when it is to be the base of the
+/// Imports one playlist for the sign-in `sign_in`, and, when it is to be the base of the
 /// first sync (`as_base`), notes it as such before it is made, so a playlist made is never left
 /// without its base; answers whether it was made, which it is not when it was imported
 /// meanwhile, or when the sign-in changed while its songs were read: they may be another
@@ -194,14 +204,14 @@ fn is_asked_for(playlist: &LibraryPlaylist, synced: &SyncState) -> bool {
 async fn import_playlist(
     binding: &AppleMusicBinding,
     playlist: &LibraryPlaylist,
-    changes: u64,
+    sign_in: &ImportSignIn,
     as_base: bool,
 ) -> Result<bool> {
     let songs = binding
         .read_library_playlist_songs(&playlist.id)
         .await
         .context("reading playlist tracks")?;
-    if binding.token_changes() != changes {
+    if binding.token_changes() != sign_in.changes {
         return Ok(false);
     }
     let tracks: Vec<(String, TrackAbout)> = songs
@@ -219,7 +229,7 @@ async fn import_playlist(
         .unwrap_or_default();
     let id = Uuid::new_v4().to_string();
     if as_base {
-        apple_music_sync::journal_import(binding, playlist, &id, name, &tracks)
+        apple_music_sync::journal_import(binding, sign_in, playlist, &id, name, &tracks)
             .await
             .context("noting the imported playlist as the base of the first sync")?;
     }
@@ -374,7 +384,7 @@ mod tests {
 
         let err = import_playlists(
             &binding,
-            binding.token_changes(),
+            &ImportSignIn::of(&binding),
             None,
             &SyncState::default(),
         )
@@ -409,7 +419,7 @@ mod tests {
             Some(true),
         );
 
-        let err = import_playlist(&binding, &playlist, binding.token_changes(), false)
+        let err = import_playlist(&binding, &playlist, &ImportSignIn::of(&binding), false)
             .await
             .unwrap_err();
         let warning = playlist_import_failure_warning(2, 5, &playlist, &err);

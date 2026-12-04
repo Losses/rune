@@ -2429,9 +2429,12 @@
       }
     }
   },
-  "appleMusicSyncWaitingPlaylists": "Rune asked Apple Music to make these playlists, but Apple Music has not shown them yet, so they are not synced: {names}. They sync once Apple Music shows them.",
+  "appleMusicSyncWaitingPlaylists": "{count, plural, one{Rune asked Apple Music to make this playlist, but Apple Music has not shown it yet, so it is not synced: {names}. It syncs once Apple Music shows it. To stop waiting, delete it in Rune.} other{Rune asked Apple Music to make these playlists, but Apple Music has not shown them yet, so they are not synced: {names}. They sync once Apple Music shows them. To stop waiting, delete them in Rune.}}",
   "@appleMusicSyncWaitingPlaylists": {
     "placeholders": {
+      "count": {
+        "type": "int"
+      },
       "names": {
         "type": "String"
       }

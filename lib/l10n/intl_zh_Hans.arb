@@ -2018,9 +2018,12 @@
       }
     }
   },
-  "appleMusicSyncWaitingPlaylists": "Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此暂未同步：{names}。Apple Music 显示后即会同步。",
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此暂未同步：{names}。Apple Music 显示后即会同步。如不想再等，可在 Rune 中删除对应的播放列表。}}",
   "@appleMusicSyncWaitingPlaylists": {
     "placeholders": {
+      "count": {
+        "type": "int"
+      },
       "names": {
         "type": "String"
       }

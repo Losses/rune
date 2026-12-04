@@ -2844,7 +2844,13 @@ async fn a_reset_ends_once_the_likes_were_synced_whole_with_a_base_or_without() 
         ..SyncState::default()
     };
     state::write(&binding, &reset).await.unwrap();
-    note_import(&binding, Some(&["i.1".to_owned()]), None).await;
+    note_import(
+        &binding,
+        &ImportSignIn::of(&binding),
+        Some(&["i.1".to_owned()]),
+        None,
+    )
+    .await;
     assert_eq!(state::read(&binding).await.unwrap().unwrap().likes, None);
 }
 
@@ -4340,6 +4346,7 @@ async fn an_import_notes_no_base_over_one_of_a_playlist_rune_holds() {
     let road: LibraryPlaylist = serde_json::from_value(playlist("p.road", "Road", true)).unwrap();
     journal_import(
         &binding,
+        &ImportSignIn::of(&binding),
         &road,
         "r.again",
         "Road",
@@ -4391,4 +4398,134 @@ async fn a_sync_stopped_by_a_sign_in_before_a_playlist_is_asked_for_leaves_no_no
         .map(|state| state.pending_creates.len())
         .unwrap_or_default();
     assert_eq!(pending, 0);
+}
+
+#[tokio::test]
+async fn an_import_cut_short_by_another_sign_in_leaves_no_base_the_next_account_deletes_by() {
+    // A's first import: Road comes in; Jazz is read slowly, and B signs in meanwhile.
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![
+        playlist("p.road", "Road", true),
+        playlist("p.jazz", "Jazz", true),
+    ]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.tracks("p.jazz", vec![song("i.1", Some("101"))]);
+    apple.server.delay(
+        "GET",
+        "/v1/me/library/playlists/p.jazz/tracks",
+        Duration::from_millis(600),
+    );
+    let (_dir, binding) = signed_in(&apple);
+    let importing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { apple_music_import::import(&binding).await }
+    });
+    asked(&apple, "GET", "/v1/me/library/playlists/p.jazz/tracks").await;
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    importing.await.unwrap();
+    rune_playlist(&binding, "Road").await;
+    // B's import, then its syncs: Road is not on B, and Apple answers 404 for it.
+    apple.server.delay(
+        "GET",
+        "/v1/me/library/playlists/p.jazz/tracks",
+        Duration::ZERO,
+    );
+    apple.songs(vec![song("i.b1", Some("801"))]);
+    apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
+    apple.tracks("p.b1", vec![song("i.b1", Some("801"))]);
+    apple.children("p.root", vec![playlist("p.b1", "Theirs", true)]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.road",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple_music_import::import(&binding).await;
+    for _ in 0..3 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.playlists_removed, 0, "{summary:?}");
+    }
+    rune_playlist(&binding, "Road").await;
+}
+
+#[tokio::test]
+async fn a_playlist_made_on_an_empty_library_tells_the_account_it_was_made_on() {
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    let mine = binding
+        .rune_playlists
+        .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&mine.id, "catalog:700", about(None), None)
+        .await
+        .unwrap();
+    apple.makes_playlist("p.mine");
+    synced(&binding).await;
+    assert_eq!(
+        rune_playlist(&binding, "Mine")
+            .await
+            .imported_from
+            .as_deref(),
+        Some("p.mine")
+    );
+    // B, signed in with a token of its own: songs and a playlist of its own.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.songs(vec![song("i.b1", Some("801"))]);
+    apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
+    apple.tracks("p.b1", vec![song("i.b1", Some("801"))]);
+    apple.children("p.root", vec![playlist("p.b1", "Theirs", true)]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.mine",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    for _ in 0..2 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.playlists_removed, 0);
+    }
+    rune_playlist(&binding, "Mine").await;
+}
+
+#[test]
+fn the_hash_of_a_token_is_never_shown_by_what_holds_it() {
+    let state: SyncState = serde_json::from_value(json!({
+        "format": 1,
+        "token_hash": "0123456789abcdef-secret-hash",
+        "pending_creates": [{"rune_id": "r", "name": "N", "group": "G", "tracks": [],
+            "token_hash": "0123456789abcdef-secret-hash"}]
+    }))
+    .unwrap();
+    let shown = format!("{state:?} {:?}", state.pending_creates[0]);
+    assert!(!shown.contains("secret-hash"), "{shown}");
+    // It is kept as it was read.
+    assert_eq!(
+        serde_json::to_value(&state).unwrap()["token_hash"],
+        json!("0123456789abcdef-secret-hash")
+    );
+}
+
+#[tokio::test]
+async fn an_import_notes_nothing_once_another_signed_in() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    let sign_in = ImportSignIn::of(&binding);
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    assert!(!note_import(&binding, &sign_in, Some(&["i.1".to_owned()]), Some(&[])).await);
+    assert_eq!(state::read(&binding).await.unwrap(), None);
+    let road: LibraryPlaylist = serde_json::from_value(playlist("p.road", "Road", true)).unwrap();
+    assert!(
+        journal_import(&binding, &sign_in, &road, "r.road", "Road", &[])
+            .await
+            .is_err()
+    );
+    assert_eq!(state::read(&binding).await.unwrap(), None);
 }

@@ -151,7 +151,14 @@ void main() {
         ),
         'Rune asked Apple Music to make these playlists, but Apple Music has '
         'not shown them yet, so they are not synced: Road Trip, Gym. They '
-        'sync once Apple Music shows them.',
+        'sync once Apple Music shows them. To stop waiting, delete them in '
+        'Rune.',
+      );
+      expect(
+        appleMusicSyncReport(_en, _summary(waitingPlaylists: ['Gym'])),
+        'Rune asked Apple Music to make this playlist, but Apple Music has '
+        'not shown it yet, so it is not synced: Gym. It syncs once Apple '
+        'Music shows it. To stop waiting, delete it in Rune.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
@@ -162,7 +169,8 @@ void main() {
           _summary(waitingPlaylists: ['公路', '健身']),
         ),
         'Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此'
-        '暂未同步：公路、健身。Apple Music 显示后即会同步。',
+        '暂未同步：公路、健身。Apple Music 显示后即会同步。如不想再等，可在 Rune '
+        '中删除对应的播放列表。',
       );
     });
 
