@@ -16,6 +16,7 @@ class MainActivity: FlutterActivity() {
     private var gpuInfoChannel: MethodChannel? = null
     private var systemVolume: SystemVolume? = null
     private var documentTreeRecovery: DocumentTreeRecovery? = null
+    private var mediaPermissions: MediaPermissions? = null
 
     companion object {
         init {
@@ -33,6 +34,7 @@ class MainActivity: FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         documentTreeRecovery = DocumentTreeRecovery(this, flutterEngine.dartExecutor.binaryMessenger)
+        mediaPermissions = MediaPermissions(this, flutterEngine.dartExecutor.binaryMessenger)
         // Apple Music, in a build that includes it.
         appleMusicPlugin()?.let { flutterEngine.plugins.add(it) }
         popChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ci.not.rune/pop")
@@ -108,6 +110,8 @@ class MainActivity: FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        mediaPermissions?.detach()
+        mediaPermissions = null
         documentTreeRecovery?.detach()
         documentTreeRecovery = null
         systemVolume?.detach()

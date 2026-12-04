@@ -1,27 +1,24 @@
 import 'dart:io';
 
-import 'package:device_info_plus/device_info_plus.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/services.dart';
 
 import '../l10n/app_localizations.dart';
 import 'dialogs/information/confirm.dart';
 import 'l10n.dart';
 import 'router/navigation.dart';
-import 'rune_log.dart';
+
+const _channel = MethodChannel('ci.not.rune/media_permissions');
+
+enum _Permission { audio, allFiles, notification }
 
 bool? _debugOnAndroid;
-int? _debugAndroidSdkInt;
+bool _requestInProgress = false;
 
 /// Stands in for the Android platform check in a test, which sets it back to
 /// null when it is done.
 @visibleForTesting
 set debugOnAndroid(bool? value) => _debugOnAndroid = value;
-
-/// Stands in for the device's Android SDK level in a test, which sets it back
-/// to null when it is done.
-@visibleForTesting
-set debugAndroidSdkInt(int? value) => _debugAndroidSdkInt = value;
 
 /// Whether Rune may read a local folder library on this device. On Android
 /// this asks for the audio media read permission, the all-files access on
@@ -31,21 +28,30 @@ set debugAndroidSdkInt(int? value) => _debugAndroidSdkInt = value;
 Future<bool> requestAndroidLibraryPermissions() async {
   if (!(_debugOnAndroid ?? Platform.isAndroid)) return true;
 
-  final sdkInt = await _androidSdkInt();
+  // Only the caller that starts the permission flow may continue to the picker.
+  if (_requestInProgress) return false;
+  _requestInProgress = true;
+  try {
+    return await _requestPermissions();
+  } finally {
+    _requestInProgress = false;
+  }
+}
 
-  // Permission.audio maps to READ_MEDIA_AUDIO, which only exists on Android
-  // 13+; below it the plugin reports the group as denied, so ask for the
-  // legacy READ_EXTERNAL_STORAGE through Permission.storage instead.
-  final media = sdkInt >= 33 ? Permission.audio : Permission.storage;
-  if (!await _grantOrResolve(media, (s) => s.storagePermissionMedia)) {
+Future<bool> _requestPermissions() async {
+  // Ask for media read access before opening any other permission prompts.
+  final sdkInt = (await _channel.invokeMethod<int>('sdkInt'))!;
+  if (!await _grantOrResolve(
+    _Permission.audio,
+    (s) => s.storagePermissionMedia,
+  )) {
     return false;
   }
 
-  // Below Android 11 the plugin reports this permission as restricted, since
-  // the system has no all-files access there; the media read covers reads.
+  // All-files access exists from Android 11.
   if (sdkInt >= 30 &&
       !await _grantOrResolve(
-        Permission.manageExternalStorage,
+        _Permission.allFiles,
         (s) => s.storagePermissionAllFiles,
       )) {
     return false;
@@ -55,39 +61,29 @@ Future<bool> requestAndroidLibraryPermissions() async {
     // The playback foreground service shows a notification; without this the
     // notification stays hidden. Playback itself works either way, so a
     // denial here does not block the library.
-    final status = await Permission.notification.status;
-    if (status.isDenied) await Permission.notification.request();
+    await _invokePermission('request', _Permission.notification);
   }
   return true;
 }
 
-Future<int> _androidSdkInt() async {
-  final debug = _debugAndroidSdkInt;
-  if (debug != null) return debug;
-  try {
-    final info = await DeviceInfoPlugin().androidInfo;
-    return info.version.sdkInt;
-  } catch (error) {
-    warn$('Could not read the Android SDK level: $error');
-    return 33;
-  }
-}
+/// Checks whether Android has granted Rune all-files access.
+Future<bool> hasAndroidAllFilesAccess() async =>
+    Platform.isAndroid &&
+    await _invokePermission('isGranted', _Permission.allFiles);
+
+Future<bool> _invokePermission(String method, _Permission permission) async =>
+    await _channel.invokeMethod<bool>(method, permission.name) ?? false;
 
 Future<bool> _grantOrResolve(
-  Permission permission,
+  _Permission permission,
   String Function(AppLocalizations) explanation,
 ) async {
-  var status = await permission.status;
-  if (status.isGranted) return true;
-  if (status.isDenied) {
-    status = await permission.request();
-    if (status.isGranted) return true;
-  }
+  if (await _invokePermission('request', permission)) return true;
   return _resolveInSettings(permission, explanation);
 }
 
 Future<bool> _resolveInSettings(
-  Permission permission,
+  _Permission permission,
   String Function(AppLocalizations) explanation,
 ) async {
   if (!$$hasRootNavigator) return false;
@@ -102,6 +98,5 @@ Future<bool> _resolveInSettings(
     noLabel: s.cancel,
   );
   if (open != true) return false;
-  await openAppSettings();
-  return (await permission.status).isGranted;
+  return _invokePermission('openSettings', permission);
 }

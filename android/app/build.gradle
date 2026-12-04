@@ -163,6 +163,7 @@ flutter {
 }
 
 dependencies {
+    implementation 'com.github.getActivity:XXPermissions:28.3'
     if (appleMusic) {
         implementation project(":apple_music")
     }
