@@ -1686,6 +1686,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "同步緊遠端嘅 Rune 音樂庫",
   "shareLibraryModeSubtitle": "Rune 會將你嘅媒體索引儲存喺邊度？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"

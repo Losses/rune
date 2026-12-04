@@ -1387,10 +1387,18 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
         ALBUMS_PAGE,
         Reply::fixture_status(503, "error_server.json"),
     );
+    // Each attempt is slow, so the failed read takes more than a second in all, as on a loaded
+    // runner.
+    fixtures.delay("GET", "/v1/me/library/albums", Duration::from_millis(300));
+    // In real time, before the failed read starts.
+    let began = Instant::now();
     assert_eq!(binding.albums().await.unwrap().len(), 3);
     // The failed read runs its whole retry policy (five attempts) before it ends. Wait until
     // that failure is in the list's cooldown, not merely until its last request reached Apple.
     until(|| binding.lists.albums.is_cooling_down()).await;
+    // The minute counts from when the read failed: the test's clock when it began, which stands
+    // still, plus the real time the read took, which a loaded runner makes long.
+    let took = began.elapsed();
     assert_eq!(reads(), 6);
     // Once the failed read has ended, asking again starts no other for a minute.
     tokio_time::sleep(Duration::from_millis(300)).await;
@@ -1402,7 +1410,7 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
     assert_eq!(reads(), failed);
 
     // After that minute the next call reads again.
-    clock.advance(Duration::from_secs(61));
+    clock.advance(Duration::from_secs(61) + took);
     assert_eq!(binding.albums().await.unwrap().len(), 3);
     until(|| reads() > failed).await;
     assert_eq!(told.told(), 0);

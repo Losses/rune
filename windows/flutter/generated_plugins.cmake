@@ -9,7 +9,6 @@ list(APPEND FLUTTER_PLUGIN_LIST
   flutter_acrylic
   flutter_window_close
   local_notifier
-  permission_handler_windows
   screen_retriever_windows
   system_theme
   system_tray

@@ -9,8 +9,8 @@ use super::sync::{library_base, library_notification};
 use super::sync_auth::{Authorization, Challenge, TOKEN_TTL, Token, message};
 use crate::access_policy::{Action, ConnectionLevel, SyncLevel};
 use crate::messages::{
-    LibrarySyncStatusUpdated, PeerMetadataSyncProgressUpdated, PeerMetadataSyncStatusUpdated,
-    ShareSyncFailure,
+    LibrarySyncStatusUpdated, PeerMetadataSyncActivityChanged, PeerMetadataSyncProgressUpdated,
+    PeerMetadataSyncStatusUpdated, ShareSyncFailure,
 };
 use crate::request_error::ExpectedRequestError;
 use crate::service::playback_source_without_binding;
@@ -1102,6 +1102,35 @@ fn publish_peer_metadata_status(global: &NodeContext, key: &PeerLibraryKey, retr
         });
 }
 
+/// Publishes the worker's lifetime even when the scheduler aborts the pass.
+struct PeerMetadataActivity<'a> {
+    global: &'a NodeContext,
+    library_id: Uuid,
+}
+
+impl<'a> PeerMetadataActivity<'a> {
+    fn start(global: &'a NodeContext, library_id: Uuid) -> Self {
+        let activity = Self { global, library_id };
+        activity.publish(true);
+        activity
+    }
+
+    fn publish(&self, active: bool) {
+        self.global
+            .gui_broadcaster
+            .broadcast(&PeerMetadataSyncActivityChanged {
+                library_id: self.library_id.to_string(),
+                active,
+            });
+    }
+}
+
+impl Drop for PeerMetadataActivity<'_> {
+    fn drop(&mut self) {
+        self.publish(false);
+    }
+}
+
 fn publish_peer_metadata_progress(
     global: &NodeContext,
     key: &PeerLibraryKey,
@@ -1212,6 +1241,9 @@ async fn run_loop(
                         mode: RuneForwardMode::Replica { .. },
                     } if owner_fingerprint == &key.0
                 );
+            // Only the owner pass imports a remote Rune catalog. Keep its
+            // notification lifecycle independent of the retry state.
+            let _activity = replica_metadata.then(|| PeerMetadataActivity::start(&global, id));
             let mut failed = false;
             for endpoint in hosts {
                 let mut revoked = false;
