@@ -58,7 +58,7 @@ Locale? localeFromString(String? x) {
   return null;
 }
 
-/// Resolves the app locale from [preferredLocales] against [supportedLocales],
+/// Resolves the system's [preferredLocales] against [supportedLocales],
 /// falling back to English (`en`) instead of `supportedLocales.first` (`de`)
 /// when no preferred locale matches (for example under POSIX `C` or an
 /// unsupported system language).
@@ -90,6 +90,16 @@ Locale resolveAppLocale(
       _normalizePreferredLocale(locale, orderedSupported),
   ];
   return basicLocaleListResolution(normalized, orderedSupported);
+}
+
+/// Keeps an explicit [locale] when supported and resolves older variants
+/// through the normal fallback. Null indicates that the app follows the system.
+Locale? resolveAppLocaleOverride(
+  Locale? locale,
+  Iterable<Locale> supportedLocales,
+) {
+  if (locale == null || supportedLocales.contains(locale)) return locale;
+  return resolveAppLocale([locale], supportedLocales);
 }
 
 Locale _normalizePreferredLocale(Locale locale, Set<Locale> supportedLocales) {

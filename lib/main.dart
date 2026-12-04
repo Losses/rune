@@ -638,6 +638,29 @@ class _RuneState extends State<Rune> {
   /// Hands the menus shown on the app's own navigator their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
 
+  // Resolve system locales separately since Flutter also calls the locale
+  // callback for an explicit app locale.
+  final _systemLocaleResolver = LocalizationsResolver(
+    supportedLocales: AppLocalizations.supportedLocales,
+    localeListResolutionCallback: resolveAppLocale,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _systemLocaleResolver.addListener(_onSystemLocaleChanged);
+  }
+
+  void _onSystemLocaleChanged() {
+    if (appTheme.locale == null) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _systemLocaleResolver.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider.value(
@@ -687,10 +710,14 @@ class _RuneState extends State<Rune> {
             Brightness.dark,
             fontFamily: getWindowsFont(appTheme),
           ),
-          locale: appTheme.locale,
+          locale:
+              resolveAppLocaleOverride(
+                appTheme.locale,
+                AppLocalizations.supportedLocales,
+              ) ??
+              _systemLocaleResolver.locale,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          localeListResolutionCallback: resolveAppLocale,
           builder: (context, child) {
             final theme = FluentTheme.of(context);
 
