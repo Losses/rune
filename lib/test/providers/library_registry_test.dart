@@ -8,12 +8,13 @@ import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:rinf/rinf.dart';
-import 'package:rune/bindings/bindings.dart';
-import 'package:rune/l10n/app_localizations.dart';
-import 'package:rune/providers/library_open_state.dart';
-import 'package:rune/providers/library_registry.dart';
-import 'package:rune/utils/api/request_failure.dart';
-import 'package:rune/utils/storage_key_manager.dart';
+
+import '../../bindings/bindings.dart';
+import '../../l10n/app_localizations.dart';
+import '../../providers/library_open_state.dart';
+import '../../providers/library_registry.dart';
+import '../../utils/api/request_failure.dart';
+import '../../utils/storage_key_manager.dart';
 
 LibraryRecordSummary _record() => const LibraryRecordSummary(
   shareSync: false,
@@ -36,74 +37,176 @@ OpenLibraryResponse _opened(String recordId, int callId) => OpenLibraryResponse(
   generation: Uint64.fromBigInt(BigInt.from(9)),
 );
 
-void main() {
-  test('startup restores the last library from pre-registry history', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
-    final profile = await Directory.systemTemp.createTemp('rune-legacy');
-    addTearDown(() => profile.delete(recursive: true));
-    const channel = MethodChannel('plugins.flutter.io/path_provider');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (_) async => profile.path);
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+class _LegacyLibraryHub {
+  final records = <String, LibraryRecordSummary>{};
+  final needsInitialization = <String>{};
+  final registrationFailures = <String, Exception>{};
+  String? lastOpen;
+  Exception? openFailure;
 
-    final older = p.join(profile.path, 'Older Library');
-    final empty = p.join(profile.path, 'Uninitialized Folder');
-    final latest = p.join(profile.path, 'Latest Library');
-    StorageKeyManager.initialize(null);
-    await File(p.join(profile.path, 'rune.gs')).writeAsString(
-      jsonEncode({
-        'ci.not.rune#default:library_path': [older, empty, latest],
-      }),
-    );
-
-    const emptyRegistry = ListLibraryRecordsResponse(
-      records: [],
-      invalidRecords: [],
-      lastOpenRecord: null,
-    );
+  Future<LibraryRegistryProvider> start() async {
     final registry = LibraryRegistryProvider(
-      loadRecords: () async => emptyRegistry,
+      loadRecords: () async => ListLibraryRecordsResponse(
+        records: records.values.toList(),
+        invalidRecords: const [],
+        lastOpenRecord: lastOpen,
+      ),
       registerLocal: (path, alias, mode) async {
-        if (path == empty && mode == null) {
+        expect(mode, isNull, reason: 'Migration must not initialize folders');
+        if (registrationFailures[path] case final error?) throw error;
+        if (needsInitialization.contains(path)) {
           return const RegisterLibraryResponse(
             outcome: RegisterLibraryOutcomeNeedsInitializeMode(),
           );
         }
+        final record = LibraryRecordSummary(
+          shareSync: false,
+          recordId: path,
+          alias: alias,
+          kind: LibraryRecordKindSummaryLocal(libraryId: path, path: path),
+        );
+        records[path] = record;
         return RegisterLibraryResponse(
           outcome: const RegisterLibraryOutcomeRegistered(),
-          record: LibraryRecordSummary(
-            shareSync: false,
-            recordId: path,
-            alias: alias,
-            kind: LibraryRecordKindSummaryLocal(libraryId: path, path: path),
-          ),
+          record: record,
         );
       },
-      openRecord: (recordId, callId) async => _opened(recordId, callId),
+      openRecord: (recordId, callId) async {
+        if (openFailure case final error?) throw error;
+        expect(records, contains(recordId));
+        lastOpen = recordId;
+        return _opened(recordId, callId);
+      },
     );
     addTearDown(registry.dispose);
     await registry.ready;
     await registry.migrateLegacyLocalHistory();
-    expect(shouldOpenLibraryAtStartup(null, registry), isTrue);
-    expect(registry.records.map((record) => record.alias), [
-      'Older Library',
-      'Latest Library',
-    ]);
-    final state = LibraryOpenStateProvider(null, registry);
-    addTearDown(state.dispose);
-    expect(await state.initialOpen, isTrue);
-    expect(state.openLocalFolderPath, latest);
+    return registry;
+  }
+}
 
-    final afterRemoval = LibraryRegistryProvider(
-      loadRecords: () async => emptyRegistry,
-      registerLocal: (_, _, _) async => fail('Removed library was reimported'),
+void main() {
+  group('legacy local library startup', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late Directory profile;
+    late String older, latest, empty, slow, busy, missing;
+
+    setUpAll(() async {
+      profile = await Directory.systemTemp.createTemp('rune-legacy');
+      messenger.setMockMethodCallHandler(channel, (_) async => profile.path);
+      older = p.join(profile.path, 'Older Library');
+      latest = p.join(profile.path, 'Latest Library');
+      empty = p.join(profile.path, 'Uninitialized Folder');
+      slow = p.join(profile.path, 'Slow Library');
+      busy = p.join(profile.path, 'Busy Library');
+      missing = p.join(profile.path, 'Disconnected Drive');
+      await Directory(empty).create();
+      await File(p.join(profile.path, 'rune.gs')).writeAsString(
+        jsonEncode({
+          'ci.not.rune#legacy-fallback:library_path': [older, latest, empty],
+          'ci.not.rune#legacy-partial:library_path': [
+            older,
+            slow,
+            busy,
+            latest,
+            missing,
+          ],
+          'ci.not.rune#legacy-open:library_path': [older, latest],
+        }),
+      );
+    });
+
+    tearDownAll(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+      StorageKeyManager.initialize(null);
+      await profile.delete(recursive: true);
+    });
+
+    test(
+      'opens the newest usable library without initializing a folder',
+      () async {
+        StorageKeyManager.initialize('legacy-fallback');
+        final hub = _LegacyLibraryHub()..needsInitialization.add(empty);
+        final registry = await hub.start();
+        expect(shouldOpenLibraryAtStartup(null, registry), isTrue);
+        expect(registry.records.map((record) => record.alias), [
+          'Older Library',
+          'Latest Library',
+        ]);
+        final state = LibraryOpenStateProvider(null, registry);
+        addTearDown(state.dispose);
+        expect(await state.initialOpen, isTrue);
+        expect(state.openLocalFolderPath, latest);
+
+        hub.records.clear();
+        hub.lastOpen = null;
+        final afterRemoval = await hub.start();
+        expect(afterRemoval.records, isEmpty);
+        expect(shouldOpenLibraryAtStartup(null, afterRemoval), isFalse);
+      },
     );
-    addTearDown(afterRemoval.dispose);
-    await afterRemoval.ready;
-    await afterRemoval.migrateLegacyLocalHistory();
-    expect(afterRemoval.records, isEmpty);
-    expect(shouldOpenLibraryAtStartup(null, afterRemoval), isFalse);
+
+    test(
+      'retries unfinished paths after a partial import and a restart',
+      () async {
+        StorageKeyManager.initialize('legacy-partial');
+        final hub = _LegacyLibraryHub()..needsInitialization.add(missing);
+        hub.registrationFailures[slow] = TimeoutException('put on hold');
+        hub.registrationFailures[busy] = const RequestFailure(
+          'RegisterLocalLibraryRequest',
+          RequestErrorKind.unavailable,
+          'storage busy',
+        );
+
+        final first = await hub.start();
+        expect(first.records.map((record) => record.recordId), [older, latest]);
+        final firstOpen = LibraryOpenStateProvider(null, first);
+        addTearDown(firstOpen.dispose);
+        expect(await firstOpen.initialOpen, isTrue);
+        expect(firstOpen.openLocalFolderPath, latest);
+
+        // The user removes one of the imported records before restarting.
+        hub.records.remove(older);
+        hub.registrationFailures.clear();
+        hub.needsInitialization.clear();
+        final restarted = await hub.start();
+        expect(
+          restarted.records.map((record) => record.recordId),
+          unorderedEquals([slow, busy, latest, missing]),
+        );
+        final reopened = LibraryOpenStateProvider(null, restarted);
+        addTearDown(reopened.dispose);
+        expect(await reopened.initialOpen, isTrue);
+        expect(reopened.openLocalFolderPath, latest);
+      },
+    );
+
+    test(
+      'retries the startup selection after an initial open failure',
+      () async {
+        StorageKeyManager.initialize('legacy-open');
+        final hub = _LegacyLibraryHub()
+          ..openFailure = TimeoutException('could not open this time');
+        final first = await hub.start();
+        final failed = LibraryOpenStateProvider(null, first);
+        addTearDown(failed.dispose);
+        expect(await failed.initialOpen, isFalse);
+        expect(failed.initialOpenFailure, isA<TimeoutException>());
+        expect(hub.lastOpen, isNull);
+
+        hub.openFailure = null;
+        final restarted = await hub.start();
+        expect(shouldOpenLibraryAtStartup(null, restarted), isTrue);
+        final state = LibraryOpenStateProvider(null, restarted);
+        addTearDown(state.dispose);
+        expect(await state.initialOpen, isTrue);
+        expect(state.openLocalFolderPath, latest);
+        expect(hub.lastOpen, latest);
+      },
+    );
   });
 
   test(

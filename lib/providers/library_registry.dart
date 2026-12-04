@@ -112,6 +112,7 @@ class LibraryRegistryProvider extends ChangeNotifier {
   int? _openGeneration;
   int _pendingOpens = 0;
   String? _lastOpenRecordId;
+  bool _completeLegacyMigrationAfterOpen = false;
   bool _disposed = false;
   StreamSubscription<dynamic>? _recordsSubscription;
   late final Future<void> ready;
@@ -195,41 +196,83 @@ class LibraryRegistryProvider extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  // A list journals the remaining paths (possibly empty while waiting for
+  // the first successful open). True means migration is finished.
+  static const _legacyMigrationKey = 'legacy_library_history_migration';
+
   /// Imports pre-registry local library history before the app chooses its
-  /// startup route. Opening the selected record persists it in the registry.
+  /// startup route. Unfinished paths and the startup selection survive a retry.
   Future<void> migrateLegacyLocalHistory() async {
-    const migratedKey = 'legacy_library_history_migrated';
     final settings = SettingsManager();
-    if (await settings.getValue<bool>(migratedKey) == true) return;
+    final progress = await settings.getValue<Object>(_legacyMigrationKey);
+    if (progress == true) return;
     final history = await settings.getValue<List<Object?>>('library_path');
     final paths = history?.whereType<String>().where(p.isAbsolute).toList();
     if (paths == null || paths.isEmpty) return;
 
-    if (_records.isEmpty &&
-        _invalidRecords.isEmpty &&
-        _lastOpenRecordId == null) {
-      for (final path in paths.toSet()) {
-        try {
-          // A null mode registers an existing library without initializing an
-          // empty folder. The old history stored the most recent path last.
-          final response = await registerLocalFolder(
-            path,
-            p.basename(path),
-            null,
-          );
-          if (path == paths.last) _lastOpenRecordId = response.record?.recordId;
-        } on RequestFailure catch (error) {
-          warn$('Could not migrate legacy library $path: $error');
-        }
+    final List<String> pending;
+    if (progress is List<Object?>) {
+      pending = progress.whereType<String>().toList();
+    } else {
+      // Never merge old history into an established registry. Journal first so
+      // records added by an interrupted import don't look like an existing setup.
+      if (_records.isNotEmpty ||
+          _invalidRecords.isNotEmpty ||
+          _lastOpenRecordId != null) {
+        await settings.setValue(_legacyMigrationKey, true);
+        return;
       }
+      pending = paths.toSet().toList();
+      await settings.setValue(_legacyMigrationKey, pending);
     }
 
-    // Keep the old settings for downgrades, but don't re-add a library removed
-    // from the registry by the user. If nothing was reachable, retry next launch.
-    if (_records.isNotEmpty ||
-        _invalidRecords.isNotEmpty ||
-        _lastOpenRecordId != null) {
-      await settings.setValue(migratedKey, true);
+    final retry = <String>[];
+    for (final path in pending) {
+      if (_records.any((record) {
+        final kind = record.kind;
+        return kind is LibraryRecordKindSummaryLocal && kind.path == path;
+      })) {
+        continue;
+      }
+      try {
+        final response = await registerLocalFolder(
+          path,
+          p.basename(path),
+          null,
+        );
+        if (response.record != null) continue;
+        // The hub reports a folder with no database as uninitialized, even
+        // when its drive is unplugged. Only skip folders we can actually see.
+        if (response.outcome is RegisterLibraryOutcomeNeedsInitializeMode &&
+            await Directory(
+              path,
+            ).exists().timeout(const Duration(seconds: 30))) {
+          continue;
+        }
+      } on Exception catch (error) {
+        warn$('Could not migrate legacy library $path: $error');
+      }
+      retry.add(path);
+    }
+
+    final hadPersistedSelection = _lastOpenRecordId != null;
+    if (!hadPersistedSelection) {
+      final recordsByPath = {
+        for (final record in _records)
+          if (record.kind case LibraryRecordKindSummaryLocal(:final path))
+            path: record.recordId,
+      };
+      _lastOpenRecordId = paths.reversed
+          .map((path) => recordsByPath[path])
+          .whereType<String>()
+          .firstOrNull;
+    }
+    _completeLegacyMigrationAfterOpen =
+        retry.isEmpty && !hadPersistedSelection && _lastOpenRecordId != null;
+    if (retry.isEmpty && !_completeLegacyMigrationAfterOpen) {
+      await settings.setValue(_legacyMigrationKey, true);
+    } else if (retry.length != pending.length) {
+      await settings.setValue(_legacyMigrationKey, retry);
     }
   }
 
@@ -270,6 +313,15 @@ class LibraryRegistryProvider extends ChangeNotifier {
           // The library is already open in the hub; do not turn a list-reload
           // failure into an open failure.
           warn$('Could not reload library records after opening: $error');
+        }
+      }
+      if (_completeLegacyMigrationAfterOpen) {
+        // The hub writes last-open before acknowledging a successful open.
+        try {
+          await SettingsManager().setValue(_legacyMigrationKey, true);
+          _completeLegacyMigrationAfterOpen = false;
+        } on Exception catch (error) {
+          warn$('Could not finish legacy library migration: $error');
         }
       }
       return response;
