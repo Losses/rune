@@ -12,8 +12,8 @@ use crate::apple_music_binding::{
 };
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist};
 
-/// The version of the file's format. A file of another version is not read, and the next sync
-/// runs as the first one does.
+/// The version of the file's format. A file of another version is not used: syncs and imports
+/// stop, and leave it as it is (see `read`).
 pub(crate) const FORMAT: u32 = 1;
 
 /// What the last sync saw, both sides agreeing, by song key (see `SongKeys`).
@@ -77,6 +77,14 @@ pub(crate) struct SyncState {
     /// tells nothing, as a sign-in again gets another token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token_hash: Option<TokenHash>,
+    /// The songs sent to the playlist that holds the songs of mixes that a read of it did not
+    /// show yet, as Apple may have taken them whatever it answered: never sent again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) holding_sent: BTreeSet<String>,
+    /// Whether that playlist was asked of Apple without an answer, as Apple may have made it all
+    /// the same: none is asked for again until Apple lists one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) holding_asked: bool,
 }
 
 /// The hash of the Music User Token of a sign-in (see `Tokens::user_hash`), which is never shown:
@@ -140,6 +148,8 @@ impl Default for SyncState {
             library_songs: false,
             library_read_empty: false,
             token_hash: None,
+            holding_sent: BTreeSet::new(),
+            holding_asked: false,
         }
     }
 }
@@ -240,16 +250,27 @@ impl SyncState {
         }
     }
 
-    /// Makes the state one an import under the sign-in `hash` notes to: kept when it is of that
-    /// sign-in, or holds nothing (see `owner`); else, as when an import or a sync of another
+    /// Makes the state one an import under the sign-in `hash`, of a library that holds the
+    /// library songs `library` and the playlists `listed`, notes to, as `owner` tells: kept when
+    /// it is of the same account; else, of another one, as when an import or a sync of another
     /// sign-in was cut short, nothing it holds of an account is believed, and it is forgotten
     /// but the requests to make playlists, told apart on their own, and the playlists deleted
     /// in Rune: the playlists it bound come in as imported without a base, kept in Rune whatever
     /// the account, and the likes are joined by the first sync, as after another account signed
-    /// in (see `account_reset`): nothing Rune unliked is unliked on this one.
-    pub(crate) fn own_for_import(&mut self, hash: Option<&TokenHash>) {
-        let none = std::collections::HashSet::new();
-        if self.owner(hash, &none, &none) != Verdict::Same {
+    /// in (see `account_reset`): nothing Rune unliked is unliked on this one. Answers whether
+    /// the import may note to it: not while the account cannot be told, which a later import
+    /// tells, as a sync does.
+    pub(crate) fn own_for_import(
+        &mut self,
+        hash: Option<&TokenHash>,
+        library: &std::collections::HashSet<&str>,
+        listed: &std::collections::HashSet<&str>,
+    ) -> bool {
+        let verdict = self.owner(hash, library, listed);
+        if verdict == Verdict::Unknown {
+            return false;
+        }
+        if verdict == Verdict::Another {
             *self = SyncState {
                 account_reset: true,
                 pending_creates: std::mem::take(&mut self.pending_creates),
@@ -258,6 +279,7 @@ impl SyncState {
             };
         }
         self.token_hash = hash.cloned();
+        true
     }
 }
 
@@ -364,8 +386,9 @@ pub(crate) struct PlaylistBase {
     pub(crate) apple_tracks: Vec<String>,
     /// The songs of the Rune playlist, by song key, in order.
     pub(crate) rune_tracks: Vec<String>,
-    /// The songs appended to the Apple playlist since it was read, by song key, in order, which
-    /// count as Apple's once a read shows them (see `confirm_appended`).
+    /// The songs appended to the Apple playlist that no read showed yet, by song key, in order,
+    /// which count as Apple's once a read shows them (see `confirm_appended`), and are kept until
+    /// then, however many reads do not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended: Vec<String>,
     /// Whether an import noted it before it made the Rune playlist, which may not have been
@@ -383,8 +406,8 @@ impl PlaylistBase {
 
     /// The songs of the Apple playlist as the last sync left it, with those it appended that
     /// `apple`, the songs Apple has now, shows, in order; and the appended songs it does not
-    /// show, which Apple did not take: they stay in Rune, as songs the next sync does not
-    /// append again, and are not taken for songs Apple removed.
+    /// show yet: they stay in Rune, as songs no sync appends again, are not taken for songs
+    /// Apple removed, and wait for a later read to show them.
     pub(crate) fn confirm_appended(&self, apple: &[String]) -> (Vec<String>, Vec<String>) {
         let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for key in apple {

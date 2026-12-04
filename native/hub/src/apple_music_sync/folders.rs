@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use apple_music::models::PlaylistFolderChild;
 
-use crate::apple_music_binding::{AppleError, AppleMusicBinding};
+use crate::apple_music_binding::{AppleError, AppleMusicBinding, AppleWriter};
 use crate::apple_music_translate::APPLE_MUSIC_PLAYLIST_GROUP;
 
 /// What joins the names of nested folders in a group's name.
@@ -121,7 +121,7 @@ impl Folders {
     /// stands for the group, made with the folders around it that are missing.
     pub(crate) async fn folder_for(
         &mut self,
-        binding: &AppleMusicBinding,
+        writer: &AppleWriter<'_>,
         group: &str,
     ) -> Result<Option<String>, AppleError> {
         let path = folder_path(group);
@@ -137,7 +137,10 @@ impl Folders {
                 Some(id) => id.clone(),
                 None => {
                     let parent = parent.as_deref().filter(|parent| *parent != self.root);
-                    let made = binding.create_playlist_folder(name, parent).await?;
+                    let made = writer
+                        .create_folder(name, parent)
+                        .await
+                        .map_err(|(error, _)| error)?;
                     self.by_group.insert(group, made.id.clone());
                     made.id
                 }

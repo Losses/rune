@@ -42,8 +42,10 @@ fn playlist_import_failure_warning(
 /// sync: each playlist before it is made (see `apple_music_sync::journal_import`), and the likes
 /// before they are noted as imported (see `apple_music_sync::note_import`); last, the ids of the
 /// account are kept beside the records (see `apple_music_account::note`). Each step that fails
-/// is logged and left for the next sign-in; so is the whole import while the sync state cannot
-/// be read, as it may note playlists that are not to come in.
+/// is logged and left for the next sign-in; so are the playlists while the sync state cannot be
+/// read, as it may note playlists that are not to come in, and nothing is noted in it: the likes
+/// alone come in then, as adding them keeps whatever Rune decided, and come in again at the next
+/// sign-in.
 pub(crate) async fn import(binding: &AppleMusicBinding) {
     let sign_in = ImportSignIn::of(binding);
     let changes = sign_in.changes;
@@ -57,9 +59,24 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
         Ok(state) => state.unwrap_or_default(),
         Err(error) => {
             log::warn!(
-                "Could not read the Apple Music sync state; the import waits for the next \
+                "Could not read the Apple Music sync state; the playlists are imported at a later \
                  sign-in: {error:#}"
             );
+            if !binding.rune_likes.imported().await {
+                let added = match import_likes(binding, changes).await {
+                    Ok(Some(tracks)) if binding.token_changes() == changes => {
+                        keep_likes(binding, &tracks).await
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = added {
+                    log::warn!(
+                        "Could not import the Apple Music likes, trying again at the next \
+                         sign-in: {error:#}"
+                    );
+                }
+            }
             return;
         }
     };
@@ -80,8 +97,10 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
     }
     if !binding.rune_likes.imported().await {
         match import_likes(binding, changes).await {
-            // Noted as imported only once they are the base of the first sync, else imported
-            // again at the next sign-in, which adds nothing twice.
+            // Noted as the base of the first sync before they come into Rune, so likes that
+            // came in always have the base they came in with: an import cut short and run again
+            // keeps the first one. Noted as imported once they came in, else imported again at
+            // the next sign-in, which adds nothing twice.
             Ok(Some(tracks)) => {
                 if binding.token_changes() == changes
                     && apple_music_sync::note_import(
@@ -91,11 +110,17 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
                         read.as_deref(),
                     )
                     .await
-                    && let Err(error) = binding.rune_likes.mark_imported().await
                 {
-                    log::warn!(
-                        "Could not note that the Apple Music likes were imported: {error:#}"
-                    );
+                    let kept = match keep_likes(binding, &tracks).await {
+                        Ok(()) => binding.rune_likes.mark_imported().await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = kept {
+                        log::warn!(
+                            "Could not import the Apple Music likes, trying again at the next \
+                             sign-in: {error:#}"
+                        );
+                    }
                 }
             }
             Ok(None) => {}
@@ -163,7 +188,14 @@ async fn import_playlists(
             return Ok((false, playlists));
         }
         let index = idx + 1;
-        match import_playlist(binding, playlist, sign_in, !synced.synced).await {
+        match import_playlist(
+            binding,
+            playlist,
+            sign_in,
+            (!synced.synced).then_some(playlists.as_slice()),
+        )
+        .await
+        {
             Ok(true) => binding.content_changed(),
             Ok(false) => {}
             Err(error) => {
@@ -197,15 +229,15 @@ fn is_asked_for(playlist: &LibraryPlaylist, synced: &SyncState) -> bool {
 }
 
 /// Imports one playlist for the sign-in `sign_in`, and, when it is to be the base of the
-/// first sync (`as_base`), notes it as such before it is made, so a playlist made is never left
-/// without its base; answers whether it was made, which it is not when it was imported
+/// first sync (`as_base`, the playlists Apple lists, which tell the account), notes it as such
+/// before it is made, so a playlist made is never left without its base; answers whether it was made, which it is not when it was imported
 /// meanwhile, or when the sign-in changed while its songs were read: they may be another
 /// account's.
 async fn import_playlist(
     binding: &AppleMusicBinding,
     playlist: &LibraryPlaylist,
     sign_in: &ImportSignIn,
-    as_base: bool,
+    as_base: Option<&[LibraryPlaylist]>,
 ) -> Result<bool> {
     let songs = binding
         .read_library_playlist_songs(&playlist.id)
@@ -228,8 +260,8 @@ async fn import_playlist(
         .and_then(|attributes| attributes.name.as_deref())
         .unwrap_or_default();
     let id = Uuid::new_v4().to_string();
-    if as_base {
-        apple_music_sync::journal_import(binding, sign_in, playlist, &id, name, &tracks)
+    if let Some(listed) = as_base {
+        apple_music_sync::journal_import(binding, sign_in, listed, playlist, &id, name, &tracks)
             .await
             .context("noting the imported playlist as the base of the first sync")?;
     }
@@ -241,16 +273,13 @@ async fn import_playlist(
         .is_some())
 }
 
-/// Imports the songs the user likes on Apple into Rune's likes. Apple has no list of liked songs,
-/// only a rating per song, so the ratings of the library's songs are read in steps. The liked
-/// songs are added once every step was read, in the order the library lists them, which is the
-/// order they were added in, as older than every song Rune's likes know: a song liked or unliked
-/// in Rune meanwhile or before keeps what the user made of it, and one unliked in Rune is not
-/// liked again, under either key of the song. The songs are those Apple lists now, never a list
-/// kept from before, which may lack songs added since. Answers whether the import is finished;
-/// it is not when the sign-in `changes` counts changed meanwhile, which stops it. A step that
-/// fails fails it, and the next sign-in reads everything again. Answers the library songs liked
-/// on Apple, by track, once it is finished.
+/// Reads the songs the user likes on Apple, to import into Rune's likes (see `keep_likes`).
+/// Apple has no list of liked songs, only a rating per song, so the ratings of the library's
+/// songs are read in steps, in the order the library lists them, which is the order they were
+/// added in. The songs are those Apple lists now, never a list kept from before, which may lack
+/// songs added since. Answers None when the sign-in `changes` counts changed meanwhile, which
+/// stops it. A step that fails fails it, and the next sign-in reads everything again. Answers
+/// the library songs liked on Apple, by track, once every step was read.
 async fn import_likes(binding: &AppleMusicBinding, changes: u64) -> Result<Option<Vec<String>>> {
     let list = binding
         .read_current_songs()
@@ -281,14 +310,22 @@ async fn import_likes(binding: &AppleMusicBinding, changes: u64) -> Result<Optio
         }
         liked.extend(batch.iter().filter(|track| rated.contains(*track)).cloned());
     }
-    if !liked.is_empty() {
-        binding
-            .rune_likes
-            .import(liked.iter().map(|track| binding.like_keys(track)).collect())
-            .await
-            .context("saving imported likes")?;
-    }
     Ok(Some(liked))
+}
+
+/// Adds the songs `liked`, by track, as `import_likes` read them, to Rune's likes, as older than
+/// every song Rune's likes know: a song liked or unliked in Rune meanwhile or before keeps what
+/// the user made of it, and one unliked in Rune is not liked again, under either key of the song.
+async fn keep_likes(binding: &AppleMusicBinding, liked: &[String]) -> Result<()> {
+    if liked.is_empty() {
+        return Ok(());
+    }
+    binding
+        .rune_likes
+        .import(liked.iter().map(|track| binding.like_keys(track)).collect())
+        .await
+        .context("saving imported likes")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -419,7 +456,7 @@ mod tests {
             Some(true),
         );
 
-        let err = import_playlist(&binding, &playlist, &ImportSignIn::of(&binding), false)
+        let err = import_playlist(&binding, &playlist, &ImportSignIn::of(&binding), None)
             .await
             .unwrap_err();
         let warning = playlist_import_failure_warning(2, 5, &playlist, &err);

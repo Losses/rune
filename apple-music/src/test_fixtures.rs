@@ -93,7 +93,19 @@ struct State_ {
     targets: HashMap<String, Reply>,
     /// How long to hold the answer to "METHOD /path".
     delays: HashMap<String, Duration>,
+    /// Answers to "METHOD /path" held until a test lets them go (see `FixtureServer::hold`).
+    holds: HashMap<String, Arc<tokio::sync::Semaphore>>,
     seen: Vec<Seen>,
+}
+
+/// Lets the answers `FixtureServer::hold` holds go, one at a time.
+pub struct Release(Arc<tokio::sync::Semaphore>);
+
+impl Release {
+    /// Lets one held answer go, now or as soon as a request for it comes.
+    pub fn one(&self) {
+        self.0.add_permits(1);
+    }
 }
 
 #[derive(Clone)]
@@ -115,7 +127,7 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     };
-    let (reply, delay) = {
+    let (reply, delay, hold) = {
         let mut state = state.lock().unwrap();
         state.seen.push(Seen {
             method: method.to_string(),
@@ -141,7 +153,8 @@ async fn handle(
             None => None,
         });
         let delay = state.delays.get(&key).copied();
-        (reply, delay)
+        let hold = state.holds.get(&key).cloned();
+        (reply, delay, hold)
     };
     let Some(reply) = reply else {
         return (
@@ -152,6 +165,12 @@ async fn handle(
     };
     if let Some(delay) = delay {
         time::sleep(delay).await;
+    }
+    if let Some(hold) = hold {
+        // One answer goes for each one let go.
+        if let Ok(permit) = hold.acquire().await {
+            permit.forget();
+        }
     }
     let mut response = (
         StatusCode::from_u16(reply.status).unwrap(),
@@ -223,6 +242,19 @@ impl FixtureServer {
             .delays
             .insert(format!("{method} {path}"), delay);
         self
+    }
+
+    /// Holds every answer to `METHOD path`, after recording the request, until the test lets it
+    /// go: the answer handed back lets one answer go each time it is told to, whenever the
+    /// request came, so a test can change things while a request waits for its answer.
+    pub fn hold(&self, method: &str, path: &str) -> Release {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state
+            .lock()
+            .unwrap()
+            .holds
+            .insert(format!("{method} {path}"), Arc::clone(&gate));
+        Release(gate)
     }
 
     pub fn seen(&self) -> Vec<Seen> {

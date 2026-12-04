@@ -18,22 +18,20 @@
 //!   removed. A playlist Apple answers empty while it held songs is believed only when the next
 //!   sync reads it empty again, and one Apple no longer lists is deleted only when the next sync
 //!   finds it missing again and Apple answers 404 for it. A song appended counts as Apple's once
-//!   a read shows it.
+//!   a read shows it, however many syncs later: a song Apple shows late, that the user removed
+//!   in Rune meanwhile, stays removed.
 //! - When the user lets mixes sync (see `settings`), the catalog songs Rune's mixes play that are
 //!   nowhere in the user's Apple Music, neither in the library nor in a playlist, are appended to
 //!   a playlist Rune makes to hold them (see `HOLDING_PLAYLIST_NAME`), which Rune never lists
 //!   among its own playlists nor among the library's songs. A like is never a reason for a song
 //!   to go to it, as a like goes to Apple as a like; a liked song a mix plays goes with the mix.
 //!
-//! One drift is accepted, as telling it apart costs more than it does: a song appended that Apple
-//! shows only after another sync, and that the user removed in Rune meanwhile, may come back into
-//! Rune as a song Apple added.
-//!
 //! What each side held after the last sync is kept beside Rune's playlists (see `state`). Nothing
 //! is added to the Apple library itself. A sync reads the library's lists afresh first, and runs
 //! one at a time per library, a sync asked for while one runs waiting for its answer, and never
 //! while what comes in once from Apple is imported (see `apple_music_import`). A change of the
-//! sign-in stops it, without keeping what it saw; another account signed in since the last sync
+//! sign-in stops it, without keeping what it saw, but for what it noted as Apple took writes that
+//! may not be made twice, kept as each was taken (see `SyncRun::keep_progress`); another account signed in since the last sync
 //! sets what that sync saw aside (see `state::AccountMark`), and while the ids cannot tell which
 //! account the library is of, nothing the account would decide is changed. A sync that fails
 //! keeps what it did, and the base of what it did not reach as it was; a state it cannot read
@@ -61,8 +59,8 @@ use uuid::Uuid;
 
 use crate::apple_music_account;
 use crate::apple_music_binding::{
-    AppleError, AppleMusicBinding, AppleSongs, SongRef, Tokens, catalog_track, is_library_song_id,
-    listed_track,
+    AppleError, AppleMusicBinding, AppleSongs, AppleWriter, SongRef, Tokens, catalog_track,
+    is_library_song_id, listed_track,
 };
 use crate::apple_music_held;
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
@@ -216,10 +214,15 @@ impl From<anyhow::Error> for Stop {
 /// Runs one sync, with no other sync or import of the library under way.
 async fn run(binding: &AppleMusicBinding) -> Outcome {
     let _alone = binding.sync.lock.lock().await;
+    // The tokens after the changes they were taken under: should another sign in meanwhile, the
+    // changes tell.
+    let changes = binding.token_changes();
+    let tokens = binding.tokens_now();
     let mut sync = SyncRun {
         binding,
-        changes: binding.token_changes(),
-        tokens: binding.tokens_now(),
+        changes,
+        writer: tokens.as_ref().map(|tokens| binding.writer(tokens)),
+        tokens,
         summary: AppleMusicSyncSummary::default(),
         changed_rune: false,
         wrote: false,
@@ -299,6 +302,9 @@ struct SyncRun<'a> {
     /// The tokens of the sign-in when the sync began, taken after `changes`, which a request to
     /// make a playlist is sent with alone: should another sign in meanwhile, `changes` tells.
     tokens: Option<Tokens>,
+    /// What writes to Apple for the sign-in of `tokens` alone: every write of the sync goes
+    /// through it, so none is sent once another signed in.
+    writer: Option<AppleWriter<'a>>,
     summary: AppleMusicSyncSummary,
     /// Whether Rune's playlists or likes were changed, which the lists that show them reload for.
     changed_rune: bool,
@@ -342,7 +348,7 @@ impl Seen {
     }
 }
 
-impl SyncRun<'_> {
+impl<'a> SyncRun<'a> {
     /// Fails when the sign-in changed since the sync began, or is gone.
     fn check(&self) -> Result<(), Stop> {
         if self.binding.token_changes() != self.changes || !self.binding.is_signed_in() {
@@ -581,6 +587,10 @@ impl SyncRun<'_> {
                     .find(|playlist| is_holding_playlist(playlist, None))
             })
             .cloned();
+        // One asked for without an answer is listed at last.
+        if holding.is_some() {
+            next.holding_asked = false;
+        }
         // One noted that Apple does not list this time is kept, until Apple answers 404 for it
         // (see `hold_catalog_songs`).
         next.holding_playlist_id = holding
@@ -663,6 +673,8 @@ impl SyncRun<'_> {
             .collect();
         let bases = self.next().playlists.clone();
         let deleted = self.next().deleted_apple_playlists.clone();
+        let noted_imports = self.binding.rune_playlists.noted_imports().await;
+        let made_by_import = |id: &str| noted_imports.contains(id);
         let based_rune: HashSet<&str> = bases.iter().map(|base| base.rune_id.as_str()).collect();
         let based_apple: HashSet<&str> = bases.iter().map(|base| base.apple_id.as_str()).collect();
         // Imported before, and not bound yet.
@@ -690,6 +702,11 @@ impl SyncRun<'_> {
             .chain(unbased.iter().map(|(_, from)| from.clone()))
             .filter(|id| !apple.contains_key(id))
             .collect();
+        // A playlist read empty that Apple no longer lists is read empty twice anew once it is
+        // listed again.
+        for id in &missing {
+            self.next().pending_empty.remove(id);
+        }
         // Those listed again, or whose Rune playlist is gone, wait no more; those not reached
         // below keep waiting.
         let pending_before = self.next().pending_deletes.clone();
@@ -704,9 +721,9 @@ impl SyncRun<'_> {
             bound_rune.insert(base.rune_id.clone());
             match (apple.get(&base.apple_id), by_id.get(base.rune_id.as_str())) {
                 (None, None) => self.drop_base(&base.apple_id),
-                // Noted by an import that did not make its Rune playlist after all: it comes in
-                // as new.
-                (Some(_), None) if base.pending_import => {
+                // Noted by an import that did not make its Rune playlist after all, as the notes
+                // of what came in tell: it comes in as new. One it made is deleted in Rune.
+                (Some(_), None) if base.pending_import && !made_by_import(&base.apple_id) => {
                     self.drop_base(&base.apple_id);
                     bound_apple.remove(&base.apple_id);
                 }
@@ -1041,6 +1058,11 @@ impl SyncRun<'_> {
         self.summary.waiting_playlists.push(playlist.name.clone());
     }
 
+    /// What writes to Apple for the sign-in the sync began under; none once signed out.
+    fn writer(&self) -> Result<&AppleWriter<'a>, Stop> {
+        self.writer.as_ref().ok_or(Stop::Interrupted)
+    }
+
     /// The hash of the Music User Token of the sign-in the sync began under, if any.
     fn token_hash(&self) -> Option<TokenHash> {
         self.tokens.as_ref().map(TokenHash::of)
@@ -1130,17 +1152,22 @@ impl SyncRun<'_> {
         }
         self.next().pending_empty.remove(&apple.id);
         let rune_keys = keys.of_entries(&playlist.entries);
-        // A song sent to Apple that Apple does not show stays in Rune: told as such, or as a
-        // song Rune removed when Rune no longer holds it either.
-        if let Some((_, missing)) = &base_apple {
-            for key in missing {
-                if rune_keys.contains(key) {
-                    bump(&mut self.summary.unconfirmed_tracks, 1);
-                } else {
-                    bump(&mut self.summary.local_only_removals, 1);
+        // A song sent to Apple that Apple does not show stays in Rune, and stays sent, to be
+        // confirmed by a later read however many reads do not show it: told as such each time,
+        // or, once, as a song Rune removed when Rune no longer holds it either.
+        let unconfirmed: Vec<String> = match (&base, &base_apple) {
+            (Some(base), Some((_, missing))) => {
+                for key in missing {
+                    if rune_keys.contains(key) {
+                        bump(&mut self.summary.unconfirmed_tracks, 1);
+                    } else if base.rune_tracks.contains(key) {
+                        bump(&mut self.summary.local_only_removals, 1);
+                    }
                 }
+                missing.clone()
             }
-        }
+            _ => Vec::new(),
+        };
         let can_edit = apple.can_append();
         let apple_name = playlist_name(apple).to_owned();
         let known_group = base
@@ -1281,9 +1308,14 @@ impl SyncRun<'_> {
                 can_edit,
                 apple_tracks: apple_keys.clone(),
                 rune_tracks: rune_after,
-                appended: pushing[..pushed]
+                appended: unconfirmed
                     .iter()
-                    .map(|(at, _)| rune_keys[*at].clone())
+                    .cloned()
+                    .chain(
+                        pushing[..pushed]
+                            .iter()
+                            .map(|(at, _)| rune_keys[*at].clone()),
+                    )
                     .collect(),
                 pending_import: false,
             }
@@ -1312,7 +1344,8 @@ impl SyncRun<'_> {
     /// appended it all the same, as a server error or a lost answer leaves it; such a batch counts
     /// as sent, to be confirmed by a later read (see `PlaylistBase::appended`), and is never sent
     /// twice. Each batch appended is counted in the summary's count `counted` names, and `noted`
-    /// is told how many songs, `before` the first of them, are sent after it.
+    /// is told how many songs, `before` the first of them, are sent after it, which is kept at
+    /// once (see `keep_progress`).
     async fn append(
         &mut self,
         id: &str,
@@ -1324,18 +1357,20 @@ impl SyncRun<'_> {
         let mut appended = 0;
         for batch in songs.chunks(PLAYLIST_TRACKS_BATCH) {
             self.check()?;
-            match self.binding.append_to_library_playlist(id, batch).await {
+            match self.writer()?.append(id, batch).await {
                 Ok(()) => {
                     self.wrote = true;
                     appended += batch.len();
                     bump(counted(&mut self.summary), batch.len());
                     noted(self, before + appended);
+                    self.keep_progress().await?;
                 }
                 Err((error, may_be_made)) => {
                     if may_be_made {
                         self.wrote = true;
                         appended += batch.len();
                         noted(self, before + appended);
+                        self.keep_progress().await?;
                     }
                     self.item_failed(error, "append songs to a playlist")?;
                     break;
@@ -1343,6 +1378,17 @@ impl SyncRun<'_> {
             }
         }
         Ok(appended)
+    }
+
+    /// Keeps what the sync noted so far, once Apple took a write that may not be made twice, so a
+    /// sync that stops before it ends, as when the sign-in changes, still knows of it. Everything
+    /// noted so far was seen under the sign-in the sync began under, as it checked the sign-in
+    /// before each write, so it is kept whatever the sign-in is now.
+    async fn keep_progress(&mut self) -> Result<(), Stop> {
+        if let Some(next) = &self.next {
+            state::write(self.binding, next).await?;
+        }
+        Ok(())
     }
 
     /// Brings the Apple playlist `apple`, new since the last sync, into Rune, in the group of its
@@ -1413,7 +1459,10 @@ impl SyncRun<'_> {
                 return Ok(());
             };
             self.check()?;
-            match folders.folder_for(binding, &playlist.group).await {
+            let Some(writer) = &self.writer else {
+                return Err(Stop::Interrupted);
+            };
+            match folders.folder_for(writer, &playlist.group).await {
                 Ok(parent) => parent,
                 Err(error) => return self.item_failed(error, "make a playlist folder"),
             }
@@ -1434,9 +1483,9 @@ impl SyncRun<'_> {
         // noted for: once it is noted, nothing stops the sync before it is sent, and should
         // another sign in meanwhile, nothing is sent and the note is taken back (below).
         self.check()?;
-        let Some(tokens) = self.tokens.clone() else {
+        if self.writer.is_none() {
             return Err(Stop::Interrupted);
-        };
+        }
         let create = PendingCreate {
             rune_id: playlist.id.clone(),
             name: playlist.name.clone(),
@@ -1466,8 +1515,9 @@ impl SyncRun<'_> {
             }),
         };
         self.note_pending_create(&playlist.id, Some(create)).await?;
-        let made = match binding
-            .create_library_playlist_as(&tokens, &playlist.name, None, parent.as_deref(), &refs)
+        let made = match self
+            .writer()?
+            .create_playlist(&playlist.name, None, parent.as_deref(), &refs)
             .await
         {
             Ok(made) => made,
@@ -1526,6 +1576,7 @@ impl SyncRun<'_> {
             }
         };
         self.put_base(based(first));
+        self.keep_progress().await?;
         let pushed = first
             + self
                 .append(
@@ -1689,13 +1740,13 @@ impl SyncRun<'_> {
                     match song {
                         Some(song) => {
                             self.check()?;
-                            match binding.like_on_apple(&song).await {
+                            match self.writer()?.like(&song).await {
                                 Ok(()) => {
                                     self.wrote = true;
                                     bump(&mut self.summary.likes_pushed, 1);
                                     true
                                 }
-                                Err(error) => {
+                                Err((error, _)) => {
                                     self.item_failed(error, "like a song")?;
                                     false
                                 }
@@ -1711,9 +1762,9 @@ impl SyncRun<'_> {
                     let mut done = true;
                     for song in apple_likes {
                         self.check()?;
-                        match binding.remove_rating_on_apple(song).await {
+                        match self.writer()?.remove_rating(song).await {
                             Ok(()) => self.wrote = true,
-                            Err(error) => {
+                            Err((error, _)) => {
                                 self.item_failed(error, "unlike a song")?;
                                 done = false;
                             }
@@ -1828,19 +1879,30 @@ impl SyncRun<'_> {
                     .flat_map(|base| base.apple_tracks.iter().chain(&base.appended).cloned()),
             )
             .collect();
+        // What was sent before and is shown now is the playlist's; what is not shown yet is
+        // never sent again.
+        if holding.is_some() {
+            self.next().holding_sent.retain(|key| !held.contains(key));
+        }
+        let sent_before = self.next().holding_sent.clone();
         let mut seen_keys = HashSet::new();
-        let wanted: Vec<TrackRef> = apple_music_held::mix_tracks(binding)
-            .await
-            .iter()
-            .map(|track| keys.key(track))
-            .filter(|key| {
-                keys.library_copy(key).is_none()
-                    && !elsewhere.contains(key)
-                    && !held.contains(key)
-                    && seen_keys.insert(key.clone())
-            })
-            .filter_map(|key| keys.catalog_id(&key).map(TrackRef::catalog))
-            .collect();
+        let (wanted_keys, wanted): (Vec<String>, Vec<TrackRef>) =
+            apple_music_held::mix_tracks(binding)
+                .await
+                .iter()
+                .map(|track| keys.key(track))
+                .filter(|key| {
+                    keys.library_copy(key).is_none()
+                        && !elsewhere.contains(key)
+                        && !held.contains(key)
+                        && !sent_before.contains(key)
+                        && seen_keys.insert(key.clone())
+                })
+                .filter_map(|key| {
+                    let song = keys.catalog_id(&key).map(TrackRef::catalog)?;
+                    Some((key, song))
+                })
+                .unzip();
         if let Some(holding) = holding
             && !held.is_empty()
         {
@@ -1860,19 +1922,28 @@ impl SyncRun<'_> {
             next.pending_empty.remove(&holding.id);
         }
         self.check()?;
-        let held: fn(&mut AppleMusicSyncSummary) -> &mut u32 =
+        let counted: fn(&mut AppleMusicSyncSummary) -> &mut u32 =
             |summary| &mut summary.holding_tracks_pushed;
+        // The songs sent are noted as such, whatever Apple answered.
+        let noted = |sync: &mut Self, sent: usize| {
+            sync.next()
+                .holding_sent
+                .extend(wanted_keys[..sent].iter().cloned());
+        };
         match holding {
             Some(holding) => {
-                self.append(&holding.id, &wanted, 0, held, |_, _| {})
-                    .await?;
+                self.append(&holding.id, &wanted, 0, counted, noted).await?;
             }
             None => {
                 // One noted before that Apple did not list this time is made again only once
                 // Apple answers 404 for it.
                 if let Some(id) = self.next().holding_playlist_id.clone() {
                     match binding.playlist_gone(&id).await {
-                        Ok(true) => self.next().holding_playlist_id = None,
+                        Ok(true) => {
+                            let next = self.next();
+                            next.holding_playlist_id = None;
+                            next.holding_sent.clear();
+                        }
                         Ok(false) => {
                             log::info!(
                                 "The Apple Music playlist of Rune's mixes was not listed but is \
@@ -1886,13 +1957,22 @@ impl SyncRun<'_> {
                         }
                     }
                 }
+                // One asked for without an answer may be there: none is asked for again until
+                // Apple lists it.
+                if self.next().holding_asked {
+                    log::info!(
+                        "The Apple Music playlist of Rune's mixes asked for is not listed yet; it \
+                         is appended to once it is"
+                    );
+                    bump(&mut self.summary.failed_items, 1);
+                    return Ok(());
+                }
                 self.check()?;
-                let Some(tokens) = &self.tokens else {
-                    return Err(Stop::Interrupted);
-                };
-                let made = match binding
-                    .create_library_playlist_as(
-                        tokens,
+                self.next().holding_asked = true;
+                self.keep_progress().await?;
+                let made = match self
+                    .writer()?
+                    .create_playlist(
                         HOLDING_PLAYLIST_NAME,
                         Some(HOLDING_PLAYLIST_DESCRIPTION),
                         None,
@@ -1901,15 +1981,25 @@ impl SyncRun<'_> {
                     .await
                 {
                     Ok(made) => made,
-                    Err((error, _)) => {
+                    Err((error, may_be_made)) => {
+                        if may_be_made {
+                            noted(self, wanted.len().min(PLAYLIST_TRACKS_BATCH));
+                        } else {
+                            self.next().holding_asked = false;
+                        }
+                        self.keep_progress().await?;
                         return self.item_failed(error, "make the playlist of Rune's mixes");
                     }
                 };
                 self.wrote = true;
-                self.next().holding_playlist_id = Some(made.id.clone());
                 let first = wanted.len().min(PLAYLIST_TRACKS_BATCH);
+                let next = self.next();
+                next.holding_playlist_id = Some(made.id.clone());
+                next.holding_asked = false;
+                noted(self, first);
+                self.keep_progress().await?;
                 bump(&mut self.summary.holding_tracks_pushed, first);
-                self.append(&made.id, &wanted[first..], first, held, |_, _| {})
+                self.append(&made.id, &wanted[first..], first, counted, noted)
                     .await?;
             }
         }
@@ -1997,6 +2087,7 @@ fn rune_likes(likes: &[StoredLike], keys: &SongKeys) -> HashMap<String, RuneLike
 pub(crate) async fn journal_import(
     binding: &AppleMusicBinding,
     sign_in: &ImportSignIn,
+    listed: &[LibraryPlaylist],
     apple: &LibraryPlaylist,
     rune_id: &str,
     name: &str,
@@ -2006,7 +2097,15 @@ pub(crate) async fn journal_import(
     if state.synced {
         return Ok(());
     }
-    state.own_for_import(sign_in.hash.as_ref());
+    let songs = binding.known_songs();
+    let mut keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
+    if !state.own_for_import(
+        sign_in.hash.as_ref(),
+        &keys.library_songs().collect(),
+        &listed.iter().map(|playlist| playlist.id.as_str()).collect(),
+    ) {
+        anyhow::bail!("the account the sync state is of cannot be told yet");
+    }
     // One Rune holds already, as an import made it and could not note so, keeps the base noted
     // of it; the import makes it no second time.
     if binding
@@ -2018,8 +2117,6 @@ pub(crate) async fn journal_import(
     {
         return Ok(());
     }
-    let songs = binding.known_songs();
-    let mut keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
     for (track, about) in tracks {
         keys.note(track, about.catalog_id.as_deref());
     }
@@ -2089,9 +2186,20 @@ pub(crate) async fn note_import(
             return false;
         }
     };
-    state.own_for_import(sign_in.hash.as_ref());
     let songs = binding.known_songs();
     let keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
+    if !state.own_for_import(
+        sign_in.hash.as_ref(),
+        &keys.library_songs().collect(),
+        &playlists
+            .into_iter()
+            .flatten()
+            .map(|playlist| playlist.id.as_str())
+            .collect(),
+    ) {
+        log::info!("The account the Apple Music sync state is of cannot be told yet");
+        return false;
+    }
     // Since another account signed in, only a sync notes the likes.
     if state.likes.is_none()
         && !state.account_reset

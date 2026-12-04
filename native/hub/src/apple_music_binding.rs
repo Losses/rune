@@ -899,6 +899,106 @@ impl TokenSource for PinnedTokens {
     }
 }
 
+/// The writes a sync makes to the user's Apple Music, each sent with the tokens of one sign-in
+/// alone (see `PinnedTokens`): once the binding holds others, as another account signed in,
+/// nothing more is sent, a retry included, and the write fails as not made. A failure tells,
+/// beside the error, whether Apple may have made the write all the same: after a server error,
+/// a lost answer or one that could not be read, it may; after a refusal or a rate limit, which
+/// Apple answers before it does anything, or when nothing was sent, it did not.
+pub(crate) struct AppleWriter<'a> {
+    binding: &'a AppleMusicBinding,
+    tokens: Tokens,
+    client: AppleMusicClient,
+}
+
+/// A write of `AppleWriter` that failed, and whether Apple may have made it.
+pub(crate) type WriteFailure = (AppleError, bool);
+
+impl AppleWriter<'_> {
+    /// Sends `write`, made with the writer's client, unless the binding holds other tokens.
+    async fn send<T>(
+        &self,
+        write: impl Future<Output = apple_music::Result<T>>,
+    ) -> Result<T, WriteFailure> {
+        if self.binding.tokens.read(|held| *held == self.tokens) != Some(true) {
+            return Err((AppleError::SignedOut, false));
+        }
+        match write.await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let may_be_made = matches!(
+                    error,
+                    AppleApiError::Server { .. }
+                        | AppleApiError::Http(_)
+                        | AppleApiError::Decode(_)
+                );
+                Err((self.binding.judged(error).await, may_be_made))
+            }
+        }
+    }
+
+    /// Likes the song `song` on Apple: a rating of `1`.
+    pub(crate) async fn like(&self, song: &TrackRef) -> Result<(), WriteFailure> {
+        match song.kind {
+            TrackKind::LibrarySong => {
+                self.send(self.client.set_library_song_rating(&song.id, 1))
+                    .await
+            }
+            TrackKind::CatalogSong => {
+                self.send(self.client.set_catalog_song_rating(&song.id, 1))
+                    .await
+            }
+        }
+    }
+
+    /// Removes the rating of the song `song` on Apple. The caller asks it only of a like.
+    pub(crate) async fn remove_rating(&self, song: &TrackRef) -> Result<(), WriteFailure> {
+        match song.kind {
+            TrackKind::LibrarySong => {
+                self.send(self.client.delete_library_song_rating(&song.id))
+                    .await
+            }
+            TrackKind::CatalogSong => {
+                self.send(self.client.delete_catalog_song_rating(&song.id))
+                    .await
+            }
+        }
+        .map(drop)
+    }
+
+    /// Makes a playlist folder named `name` in the folder `parent`, or in the root folder.
+    pub(crate) async fn create_folder(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<LibraryPlaylistFolder, WriteFailure> {
+        self.send(self.client.create_library_playlist_folder(name, parent))
+            .await
+    }
+
+    /// Makes a library playlist with the first batch of `tracks` (see
+    /// `AppleMusicClient::create_library_playlist`).
+    pub(crate) async fn create_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        parent: Option<&str>,
+        tracks: &[TrackRef],
+    ) -> Result<LibraryPlaylist, WriteFailure> {
+        self.send(
+            self.client
+                .create_library_playlist(name, description, parent, tracks),
+        )
+        .await
+    }
+
+    /// Appends `tracks` to the end of the library playlist `id`.
+    pub(crate) async fn append(&self, id: &str, tracks: &[TrackRef]) -> Result<(), WriteFailure> {
+        self.send(self.client.add_library_playlist_tracks(id, tracks))
+            .await
+    }
+}
+
 /// The tokens of a platform sign-in once Apple accepted them, which it shows by answering with
 /// the user's storefront. The check runs on `client`, a client of its own made for `tokens`, so a
 /// binding keeps its sign-in when new tokens are refused.
@@ -3093,35 +3193,6 @@ impl AppleMusicBinding {
         Ok((values(library), values(catalog)))
     }
 
-    /// Likes the song `song` on Apple: a rating of `1`.
-    pub(crate) async fn like_on_apple(&self, song: &TrackRef) -> Result<(), AppleError> {
-        match song.kind {
-            TrackKind::LibrarySong => {
-                self.call(self.client.set_library_song_rating(&song.id, 1))
-                    .await
-            }
-            TrackKind::CatalogSong => {
-                self.call(self.client.set_catalog_song_rating(&song.id, 1))
-                    .await
-            }
-        }
-    }
-
-    /// Removes the rating of the song `song` on Apple. The caller asks it only of a like.
-    pub(crate) async fn remove_rating_on_apple(&self, song: &TrackRef) -> Result<(), AppleError> {
-        match song.kind {
-            TrackKind::LibrarySong => {
-                self.call(self.client.delete_library_song_rating(&song.id))
-                    .await
-            }
-            TrackKind::CatalogSong => {
-                self.call(self.client.delete_catalog_song_rating(&song.id))
-                    .await
-            }
-        }
-        .map(drop)
-    }
-
     /// The root folder of the library's playlists.
     pub(crate) async fn read_playlist_root_folder(
         &self,
@@ -3138,82 +3209,22 @@ impl AppleMusicBinding {
             .await
     }
 
-    /// Makes a playlist folder named `name` in the folder `parent`, or in the root folder.
-    pub(crate) async fn create_playlist_folder(
-        &self,
-        name: &str,
-        parent: Option<&str>,
-    ) -> Result<LibraryPlaylistFolder, AppleError> {
-        self.call(self.client.create_library_playlist_folder(name, parent))
-            .await
-    }
-
-    /// The tokens of the sign-in now, which a request can be bound to (see
-    /// `create_library_playlist_as`); None when signed out.
+    /// The tokens of the sign-in now, which writes can be bound to (see `writer`); None when
+    /// signed out.
     pub(crate) fn tokens_now(&self) -> Option<Tokens> {
         self.tokens.read(Tokens::clone)
     }
 
-    /// Makes a library playlist with the first batch of `tracks` (see
-    /// `AppleMusicClient::create_library_playlist`), sent with the tokens `tokens` alone: when
-    /// the binding no longer holds them, as another account signed in, nothing is sent. A failure
-    /// says too whether Apple may have made it all the same: after a server error, a lost answer
-    /// or one that could not be read, it may; after a refusal or a rate limit, which Apple
-    /// answers before it does anything, or when nothing was sent, it did not.
-    pub(crate) async fn create_library_playlist_as(
-        &self,
-        tokens: &Tokens,
-        name: &str,
-        description: Option<&str>,
-        parent: Option<&str>,
-        tracks: &[TrackRef],
-    ) -> Result<LibraryPlaylist, (AppleError, bool)> {
-        let client = self.client.with_tokens(Arc::new(PinnedTokens {
-            session: Arc::clone(&self.tokens),
-            pinned: tokens.clone(),
-        }));
-        if self.tokens.read(|held| held == tokens) != Some(true) {
-            return Err((AppleError::SignedOut, false));
-        }
-        match client
-            .create_library_playlist(name, description, parent, tracks)
-            .await
-        {
-            Ok(made) => Ok(made),
-            Err(error) => {
-                let may_be_made = matches!(
-                    error,
-                    AppleApiError::Server { .. }
-                        | AppleApiError::Http(_)
-                        | AppleApiError::Decode(_)
-                );
-                Err((self.judged(error).await, may_be_made))
-            }
-        }
-    }
-
-    /// Appends `tracks` to the end of the library playlist `id`. A failure tells, beside the
-    /// error, whether Apple may have appended them all the same: a server error, a lost
-    /// connection or an answer that cannot be read may follow a write that was made.
-    pub(crate) async fn append_to_library_playlist(
-        &self,
-        id: &str,
-        tracks: &[TrackRef],
-    ) -> Result<(), (AppleError, bool)> {
-        if !self.is_signed_in() {
-            return Err((AppleError::SignedOut, false));
-        }
-        match self.client.add_library_playlist_tracks(id, tracks).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let may_be_made = matches!(
-                    error,
-                    AppleApiError::Server { .. }
-                        | AppleApiError::Http(_)
-                        | AppleApiError::Decode(_)
-                );
-                Err((self.judged(error).await, may_be_made))
-            }
+    /// What writes to the user's Apple Music for the sign-in of `tokens` alone (see
+    /// `AppleWriter`).
+    pub(crate) fn writer(&self, tokens: &Tokens) -> AppleWriter<'_> {
+        AppleWriter {
+            binding: self,
+            tokens: tokens.clone(),
+            client: self.client.with_tokens(Arc::new(PinnedTokens {
+                session: Arc::clone(&self.tokens),
+                pinned: tokens.clone(),
+            })),
         }
     }
 

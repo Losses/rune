@@ -142,12 +142,14 @@ pub(crate) struct TrackMerge {
 
 #[cfg(test)]
 impl TrackMerge {
-    /// Whether the Rune playlist's entries change.
-    pub(crate) fn changes_rune(&self) -> bool {
-        self.rune
-            .iter()
-            .enumerate()
-            .any(|(at, merged)| *merged != Merged::Kept(at))
+    /// Whether the entries of the Rune playlist, `entries` long, change.
+    pub(crate) fn changes_rune(&self, entries: usize) -> bool {
+        self.rune.len() != entries
+            || self
+                .rune
+                .iter()
+                .enumerate()
+                .any(|(at, merged)| *merged != Merged::Kept(at))
     }
 }
 
@@ -284,8 +286,9 @@ pub(crate) fn merge_tracks(
     let base_apple_counts = counts(base_apple);
     let base_rune_counts = counts(base_rune);
     // What Apple removed since the last sync, which Rune removes too, its first entries of the
-    // song first, but for as many of the song as Rune removed itself, and never below what Apple
-    // holds of it: both removing one of two leaves one, whether at one sync or at two.
+    // song first, but for as many of the song as Rune removed itself, never below what Apple
+    // holds of it, and never more than Rune still holds of what it held: both removing one of
+    // two leaves one, whether at one sync or at two, and a copy Rune added since stays.
     let rune_removed = removed_counts(&base_rune_counts, &rune_counts);
     let apple_gone = removed_counts(&base_apple_counts, &apple_counts);
     let mut apple_removed = apple_gone.clone();
@@ -296,7 +299,15 @@ pub(crate) fn merge_tracks(
             .copied()
             .unwrap_or_default()
             .saturating_sub(apple_counts.get(key).copied().unwrap_or_default());
-        *left = left.saturating_sub(rune_gone).min(above_apple);
+        let based_left = base_rune_counts
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+            .saturating_sub(rune_gone);
+        *left = left
+            .saturating_sub(rune_gone)
+            .min(above_apple)
+            .min(based_left);
     }
     let mut removed = 0;
     let mut merged: Vec<Merged> = Vec::with_capacity(rune.len());
@@ -444,6 +455,14 @@ mod tests {
         merge: TrackMerge,
         merged: String,
         pushed: String,
+        /// How many entries Rune held.
+        entries: usize,
+    }
+
+    impl Case {
+        fn changes_rune(&self) -> bool {
+            self.merge.changes_rune(self.entries)
+        }
     }
 
     fn merge(base: Option<(&str, &str)>, apple: &str, rune: &str, can_edit: bool) -> Case {
@@ -459,6 +478,7 @@ mod tests {
         Case {
             merged: merged(&merge, &apple, &rune),
             pushed: pushed(&merge, &rune),
+            entries: rune.len(),
             merge,
         }
     }
@@ -643,11 +663,11 @@ mod tests {
     #[test]
     fn nothing_changed_since_the_base_changes_nothing() {
         let case = merge(Some(("a b", "a b")), "a b", "a b", true);
-        assert!(!case.merge.changes_rune());
+        assert!(!case.changes_rune());
         assert_eq!(case.pushed, "");
         // Drift kept from before is no change either.
         let case = merge(Some(("a b c", "c a")), "a b c", "c a", true);
-        assert!(!case.merge.changes_rune());
+        assert!(!case.changes_rune());
         assert_eq!(case.merge.local_removals, 0);
         assert!(!case.merge.local_reorder);
     }
@@ -657,7 +677,7 @@ mod tests {
         let case = merge(Some(("a b c", "a b c")), "c a d", "a b c", true);
         assert_eq!(case.merged, "c a +d");
         assert_eq!((case.merge.pulled, case.merge.removed), (1, 1));
-        assert!(case.merge.changes_rune());
+        assert!(case.changes_rune());
         assert_eq!(case.pushed, "");
         // Kept entries are those Rune had, the first of a song first.
         let rune = keys("a b a");
@@ -687,7 +707,7 @@ mod tests {
         assert_eq!(case.pushed, "x b2");
         assert_eq!(case.merge.local_removals, 1);
         assert!(case.merge.local_reorder);
-        assert!(!case.merge.changes_rune());
+        assert!(!case.changes_rune());
         // A song Apple holds already is not appended again.
         let case = merge(Some(("a", "a")), "a x", "a x", true);
         assert_eq!(case.pushed, "");
@@ -713,8 +733,27 @@ mod tests {
         assert_eq!(case.merge.local_removals, 1);
         // Both added the same song: once on each side.
         let case = merge(Some(("a", "a")), "a n", "a n", true);
-        assert!(!case.merge.changes_rune());
+        assert!(!case.changes_rune());
         assert_eq!(case.pushed, "");
+    }
+
+    #[test]
+    fn a_copy_rune_added_since_stays_though_apple_removed_the_song() {
+        // Apple removed both copies it held; Rune held one, and added one since.
+        let case = merge(Some(("a a", "a")), "", "a a", true);
+        assert_eq!(case.merged, "a");
+        assert_eq!(case.pushed, "a");
+        assert_eq!(case.merge.removed, 1);
+    }
+
+    #[test]
+    fn removing_rune_entries_alone_changes_rune() {
+        let merge = TrackMerge {
+            rune: vec![Merged::Kept(0)],
+            ..TrackMerge::default()
+        };
+        assert!(merge.changes_rune(2));
+        assert!(!merge.changes_rune(1));
     }
 
     #[test]
