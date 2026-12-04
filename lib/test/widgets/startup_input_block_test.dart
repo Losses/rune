@@ -23,6 +23,7 @@ import '../../screens/home/widgets/select_library.dart';
 import '../../utils/device_sign_in.dart';
 import '../../utils/settings_manager.dart';
 import '../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
+import '../../widgets/banding_animation/branding_animation.dart';
 import '../../widgets/router/scale_fade_container.dart';
 import '../../widgets/router/rune_router_frame_implementation.dart';
 import '../../widgets/settings/settings_button.dart';
@@ -87,6 +88,39 @@ void main() {
 
       expect(focusNode.hasPrimaryFocus, isTrue);
 
+      await _unmount(tester);
+    });
+  });
+
+  group('branding animation', () {
+    testWidgets('completes when the startup sound cannot be loaded', (
+      tester,
+    ) async {
+      Future<void> chooseSfx(String sfx) async {
+        await tester.runAsync(
+          () => SettingsManager().setValue<String>(kBandingSfxKey, sfx),
+        );
+      }
+
+      await chooseSfx('tech');
+      addTearDown(
+        () => SettingsManager().setValue<String>(kBandingSfxKey, 'mute'),
+      );
+      var completed = 0;
+      await tester.pumpWidget(
+        FluentApp(home: BrandingAnimation(onCompleted: () => completed++)),
+      );
+
+      // The sound is read and loaded with real asynchronous work, which fails
+      // under the test binding; the animation must start regardless.
+      for (var i = 0; i < 100 && completed == 0; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(seconds: 1));
+      }
+
+      expect(completed, 1);
       await _unmount(tester);
     });
   });
