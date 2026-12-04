@@ -425,6 +425,9 @@ pub mod failing_read;
 pub mod test_fixtures;
 use opendal_fs::OpenDalFsIo;
 
+#[cfg(any(target_os = "android", test))]
+mod saf_resolve;
+
 #[cfg(target_os = "android")]
 mod android_fs;
 #[cfg(target_os = "android")]
