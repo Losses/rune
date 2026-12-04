@@ -5343,3 +5343,54 @@ async fn the_holding_playlist_missing_from_the_list_is_read_empty_twice_anew() {
     let _ = sync(&binding).await;
     assert_eq!(apple.writes(&mut since), Vec::new());
 }
+
+/// From the R17 review: a read of the songs begun under the sign-in before, still under way when
+/// another account signs in, must not tell the sync that the new account is the old one.
+#[tokio::test]
+async fn songs_read_begun_under_the_sign_in_before_do_not_tell_the_account() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    let songs_path = "/v1/me/library/songs";
+    let before = apple.server.seen_for("GET", songs_path).len();
+    let release = apple.server.hold("GET", songs_path);
+    // A read of A's songs is under way, as a refresh of the lists in the background would be.
+    let reading = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { binding.read_current_songs().await.map(|songs| songs.len()) }
+    });
+    asked_again(&apple, "GET", songs_path, before).await;
+    // Apple answers as B from now on; B signs in.
+    apple.songs(vec![song("i.other", Some("999"))]);
+    apple.playlists(vec![playlist("p.theirs", "Theirs", true)]);
+    apple.tracks("p.theirs", vec![song("i.other", Some("999"))]);
+    apple.children("p.root", vec![playlist("p.theirs", "Theirs", true)]);
+    apple.ratings(&[], &[]);
+    for id in ["p.road", "p.focus", "p.fav", "p.mine"] {
+        apple.server.set(
+            "GET",
+            &format!("/v1/me/library/playlists/{id}"),
+            Reply::fixture_status(404, "error_not_found.json"),
+        );
+    }
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A's read answers first, with A's songs; then every read of B's.
+    for _ in 0..50 {
+        release.one();
+    }
+    let (failure, summary) = syncing.await.unwrap();
+    assert_eq!(failure, None);
+    assert!(summary.account_changed, "{summary:?}");
+    assert_eq!(summary.unlikes_pulled, 0, "{summary:?}");
+    let _ = reading.await;
+    for _ in 0..3 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.playlists_removed, 0, "{summary:?}");
+        assert_eq!(summary.unlikes_pulled, 0, "{summary:?}");
+    }
+    rune_playlist(&binding, "Road").await;
+}

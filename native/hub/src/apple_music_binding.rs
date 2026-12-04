@@ -1426,6 +1426,10 @@ impl AppleMusicBinding {
         // Counted before the songs Apple did not have are forgotten, so a read under the tokens
         // before that ends now keeps none of its own (see `read_unknown_tracks`).
         if changed {
+            // The reads of the lists under way are left first, as they may be of another account:
+            // a sync or an import that takes the changes counted below reads the lists anew, and
+            // one that took them before tells the change (see `token_changes`).
+            self.lists.kept.leave_reads();
             self.token_changes.fetch_add(1, Ordering::SeqCst);
         }
         let owed = {
