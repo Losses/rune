@@ -33,6 +33,15 @@ pub struct PeerMetadataSyncStatusUpdated {
 
 crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncStatusUpdated);
 
+/// Whether the local worker is running a metadata pass for this paired replica.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct PeerMetadataSyncActivityChanged {
+    pub library_id: String,
+    pub active: bool,
+}
+
+crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncActivityChanged);
+
 /// A device-local selection for persistent audio downloads.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetDownloadRuleRequest {
