@@ -1688,6 +1688,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Sinkronigado de fora Rune-biblioteko",
   "shareLibraryModeSubtitle": "Kie Rune konservu vian mediindekson?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"

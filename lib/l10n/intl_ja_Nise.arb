@@ -1702,6 +1702,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "遠隔 Rune 資料集同期中",
   "shareLibraryModeSubtitle": "貴方資料索引、Rune 何処保存了承？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"

@@ -1,5 +1,32 @@
 import 'package:flutter/widgets.dart';
 
+const _traditionalChinese = Locale.fromSubtags(
+  languageCode: 'zh',
+  scriptCode: 'Hant',
+  countryCode: 'TW',
+);
+
+// Rune stores Esperanto under a regional English locale and bundles the
+// Chinese language variants under the Traditional Chinese script.
+const _languageAliases = {
+  'eo': Locale('en', 'EO'),
+  'yue': Locale.fromSubtags(
+    languageCode: 'zh',
+    scriptCode: 'Hant',
+    countryCode: 'YUE',
+  ),
+  'nan': Locale.fromSubtags(
+    languageCode: 'zh',
+    scriptCode: 'Hant',
+    countryCode: 'NAN',
+  ),
+  'lzh': Locale.fromSubtags(
+    languageCode: 'zh',
+    scriptCode: 'Hant',
+    countryCode: 'LZH',
+  ),
+};
+
 /// Parses a serialized locale string (`language|s_Script|c_Country`) into a
 /// [Locale].
 Locale? localeFromString(String? x) {
@@ -51,10 +78,43 @@ Locale resolveAppLocale(
     return defaultLocale;
   }
 
-  final orderedSupported = <Locale>[
+  // Flutter breaks script-only ties by list order. Prefer the standard
+  // Traditional Chinese bundle over the dialect bundles for such matches.
+  final orderedSupported = <Locale>{
     defaultLocale,
-    ...supportedLocales.where((locale) => locale != defaultLocale),
+    if (supportedLocales.contains(_traditionalChinese)) _traditionalChinese,
+    ...supportedLocales,
+  };
+  final normalized = [
+    for (final locale in preferredLocales)
+      _normalizePreferredLocale(locale, orderedSupported),
   ];
+  return basicLocaleListResolution(normalized, orderedSupported);
+}
 
-  return basicLocaleListResolution(preferredLocales, orderedSupported);
+Locale _normalizePreferredLocale(Locale locale, Set<Locale> supportedLocales) {
+  // Use the bundled alias when the system's language tag has no exact match.
+  final language = locale.languageCode;
+  final alias = _languageAliases[language];
+  if (alias != null &&
+      !supportedLocales.contains(locale) &&
+      supportedLocales.contains(alias)) {
+    return alias;
+  }
+  if (language != 'zh' && language != 'cmn') return locale;
+
+  // Some platforms omit the script. Use the region to infer it while
+  // preserving scripts that were supplied explicitly.
+  final script =
+      locale.scriptCode ??
+      switch (locale.countryCode) {
+        null || 'CN' || 'SG' || 'MY' => 'Hans',
+        'HK' || 'MO' || 'TW' => 'Hant',
+        _ => null,
+      };
+  return Locale.fromSubtags(
+    languageCode: 'zh',
+    scriptCode: script,
+    countryCode: locale.countryCode,
+  );
 }

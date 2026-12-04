@@ -1688,6 +1688,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "當咧同步遠端的 Rune 媒體庫",
   "shareLibraryModeSubtitle": "Rune 欲共你的媒體索引囥佇佗位？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
