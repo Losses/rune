@@ -195,6 +195,15 @@ pkgs.mkShell {
       export I686_LINUX_ANDROID_OPENSSL_DIR="${prebuiltOpenSSL}/x86"
       export X86_64_LINUX_ANDROID_OPENSSL_DIR="${prebuiltOpenSSL}/x86_64"
 
+      # Gradle 9 refuses to configure a project whose directory is read-only,
+      # and the Nix Flutter SDK lives in the read-only store. Give
+      # :integration_test a writable copy; android/settings.gradle picks it up
+      # through this variable.
+      export RUNE_NIX_INTEGRATION_TEST_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/rune/flutter-integration-test-android"
+      rm -rf "$RUNE_NIX_INTEGRATION_TEST_DIR"
+      mkdir -p "$RUNE_NIX_INTEGRATION_TEST_DIR"
+      cp -rL --no-preserve=mode "${flutterPkg}/packages/integration_test/android/." "$RUNE_NIX_INTEGRATION_TEST_DIR/"
+
       export PATH="${toolchainBinPath}:${androidSdk}/share/android-sdk/platform-tools:${androidSdk}/share/android-sdk/tools:${androidSdk}/share/android-sdk/tools/bin:$PATH"
       echo "Android environment is ready."
     }
@@ -204,6 +213,7 @@ pkgs.mkShell {
       if [ -n "$_NATIVE_PATH" ]; then export PATH=$_NATIVE_PATH && unset _NATIVE_PATH; fi
       unset ANDROID_NDK_ROOT ANDROID_NDK_PATH CMAKE_TOOLCHAIN_FILE CFLAGS BINDGEN_EXTRA_CLANG_ARGS RUSTFLAGS GRADLE_OPTS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR
       unset ARMV7_LINUX_ANDROIDEABI_OPENSSL_DIR AARCH64_LINUX_ANDROID_OPENSSL_DIR I686_LINUX_ANDROID_OPENSSL_DIR X86_64_LINUX_ANDROID_OPENSSL_DIR
+      unset RUNE_NIX_INTEGRATION_TEST_DIR
       echo "Native environment restored."
     }
     export -f setup_android_env teardown_android_env

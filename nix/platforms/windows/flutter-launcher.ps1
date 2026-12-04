@@ -47,7 +47,11 @@ try {
         foreach ($item in Get-ChildItem -LiteralPath $source -Force) {
             if ($item.Name -in @('bin', 'packages')) { continue }
             $dest = Join-Path $root $item.Name
-            if ($item.PSIsContainer) { Link-Directory $item.FullName $dest }
+            # The tool's version freshness check runs `git fetch` in FLUTTER_ROOT
+            # and pub workspace resolution writes .dart_tool at the SDK root;
+            # junctions would let both write into the immutable store.
+            if ($item.Name -in @('.git', '.dart_tool')) { Copy-WritableTree $item.FullName $dest }
+            elseif ($item.PSIsContainer) { Link-Directory $item.FullName $dest }
             else { Copy-WritableFile $item.FullName $dest }
         }
         New-Item -ItemType Directory "$root\bin", "$root\bin\cache", "$root\packages" | Out-Null
