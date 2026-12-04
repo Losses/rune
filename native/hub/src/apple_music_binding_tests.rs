@@ -1371,14 +1371,13 @@ async fn an_old_list_is_given_at_once_and_only_one_that_changed_is_told() {
 async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once() {
     let fixtures = FixtureServer::start().await;
     serve_albums(&fixtures);
-    let (
-        _dir,
-        Bound {
-            binding,
-            told,
-            clock,
-        },
-    ) = signed_in(&fixtures);
+    let _dir = tempfile::tempdir().unwrap();
+    let Bound {
+        binding,
+        told,
+        clock,
+    } = bound_in(&fixtures, _dir.path(), Uuid::new_v4());
+    binding.tokens.replace(Some(tokens()));
     let reads = || fixtures.seen_for("GET", "/v1/me/library/albums").len();
     assert_eq!(binding.albums().await.unwrap().len(), 3);
 
