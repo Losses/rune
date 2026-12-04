@@ -74,6 +74,7 @@ mod tests {
             names,
             [
                 "Armillary",
+                "Bellamy",
                 "CRT Wall",
                 "Emoji Tunnel",
                 "Growth",

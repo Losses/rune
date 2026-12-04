@@ -2,6 +2,7 @@
 //! table compute passes (`growth/layers.wgsl`, `crt-wall/plan.wgsl`).
 
 mod armillary;
+mod bellamy;
 mod crt_wall;
 mod emoji_tunnel;
 mod growth;
@@ -14,6 +15,7 @@ use crate::scene::rv::UpdateContext;
 pub enum BuiltinSceneState {
     Paperclip(Box<paperclip::PaperclipState>),
     Armillary(Box<armillary::ArmillaryState>),
+    Bellamy(Box<bellamy::BellamyState>),
     EmojiTunnel(Box<emoji_tunnel::EmojiTunnelState>),
     Growth(Box<growth::GrowthState>),
     ToriiSea(Box<torii_sea::ToriiSeaState>),
@@ -27,6 +29,7 @@ impl BuiltinSceneState {
         match name {
             "Paperclip" => Some(Self::Paperclip(Box::default())),
             "Armillary" => Some(Self::Armillary(Box::default())),
+            "Bellamy" => Some(Self::Bellamy(Box::default())),
             "Emoji Tunnel" => Some(Self::EmojiTunnel(Box::default())),
             "Growth" => Some(Self::Growth(Box::default())),
             "Torii Sea" => Some(Self::ToriiSea(Box::default())),
@@ -41,6 +44,7 @@ impl BuiltinSceneState {
         match self {
             Self::Paperclip(st) => st.update(ctx),
             Self::Armillary(st) => st.update(ctx),
+            Self::Bellamy(st) => st.update(ctx),
             Self::EmojiTunnel(st) => st.update(ctx),
             Self::Growth(st) => st.update(ctx),
             Self::ToriiSea(st) => st.update(ctx),
