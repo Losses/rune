@@ -15,6 +15,7 @@ class MainActivity: FlutterActivity() {
     private var popChannel: MethodChannel? = null
     private var gpuInfoChannel: MethodChannel? = null
     private var systemVolume: SystemVolume? = null
+    private var syncForeground: SyncForeground? = null
     private var documentTreeRecovery: DocumentTreeRecovery? = null
     private var mediaPermissions: MediaPermissions? = null
     private var peerSyncNotification: PeerSyncNotification? = null
@@ -43,6 +44,11 @@ class MainActivity: FlutterActivity() {
 
         // The system volume, which Rune's volume control stands for while a platform host plays.
         systemVolume = SystemVolume(applicationContext).also {
+            it.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
+
+        // The foreground service that keeps scans and replica sync running in the background.
+        syncForeground = SyncForeground(applicationContext).also {
             it.attach(flutterEngine.dartExecutor.binaryMessenger)
         }
 
@@ -120,6 +126,8 @@ class MainActivity: FlutterActivity() {
         documentTreeRecovery = null
         systemVolume?.detach()
         systemVolume = null
+        syncForeground?.detach()
+        syncForeground = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

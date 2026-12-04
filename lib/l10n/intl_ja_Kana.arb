@@ -1631,6 +1631,25 @@
   "requestPublicKeyMismatch": "デバイスキーがフィンガープリントとマッチしません",
   "requestRegistrationConflict": "このフィンガープリントのデバイスはすでにレジスターされています",
   "peerMetadataSyncRetrying": "ライブラリシンクがインタラプトされました。リトライちゅう…",
+  "peerMetadataSyncProgress": "{applied} / {total} ケンをシンクちゅう",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "{applied} ケンをシンクちゅう",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "{alias} にリコネクトしています…",
   "@remoteLibraryReconnecting": {
     "placeholders": {

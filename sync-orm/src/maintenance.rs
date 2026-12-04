@@ -15,12 +15,15 @@ enum Phase {
     Prune,
     Rows,
     Objects,
+    Compress,
 }
 #[derive(Clone, Default)]
 pub struct Maintenance {
     namespace: Option<Uuid>,
     phase: Phase,
     objects: Option<p::Digest>,
+    compress: Option<(Vec<u8>, Vec<u8>, i64)>,
+    compress_swept: bool,
 }
 impl Maintenance {
     /// Commit one bounded unit before advancing its volatile continuation.
@@ -82,6 +85,20 @@ impl Maintenance {
                 let step =
                     crate::causal_gc::step_on(&tx, ns, next.objects, 16, 64, 1024 * 1024).await?;
                 next.objects = if step.done { None } else { step.next };
+                next.phase = Phase::Compress;
+            }
+            Phase::Compress => {
+                let step = crate::causal_candidates::compress_legacy_step_on(
+                    &tx,
+                    ns,
+                    next.compress.clone(),
+                    64,
+                )
+                .await?;
+                next.compress = if step.done { None } else { step.next };
+                // A completed scan proves any remaining legacy rows do not shrink,
+                // so the probe must stop reporting them or idle passes never rest.
+                next.compress_swept |= step.done;
                 next.phase = Phase::Revoke;
             }
         }
@@ -98,7 +115,7 @@ impl Maintenance {
         ns: Uuid,
         now_ms: i64,
     ) -> Result<bool> {
-        if self.namespace != Some(ns) || self.objects.is_some() {
+        if self.namespace != Some(ns) || self.objects.is_some() || self.compress.is_some() {
             return Ok(true);
         }
         let namespace = ns.as_bytes().to_vec();
@@ -122,7 +139,7 @@ impl Maintenance {
         // Both reclaim phases pin at or below state_seq, so testing state_seq alone
         // never hides a row they would remove.
         let state: i64 = meta.try_get_by_index(2)?;
-        let pending = Condition::any()
+        let mut pending = Condition::any()
             .add(probe(
                 "sync_leases",
                 &namespace,
@@ -157,6 +174,13 @@ impl Maintenance {
                     ),
             ))
             .add(Expr::exists(unrooted_manifests(&namespace)));
+        if !self.compress_swept {
+            pending = pending.add(probe(
+                "sync_candidates",
+                &namespace,
+                Condition::all().add(crate::body_codec::legacy_scan_expr()),
+            ));
+        }
         Ok(db
             .query_one(
                 &Query::select()

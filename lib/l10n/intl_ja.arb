@@ -1631,6 +1631,25 @@
   "requestPublicKeyMismatch": "装置の鍵が識別情報と一致しません",
   "requestRegistrationConflict": "この識別情報の装置は既に登録されています",
   "peerMetadataSyncRetrying": "資料集の同期が中断されました。再試行中…",
+  "peerMetadataSyncProgress": "{applied} / {total} 件を同期中",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "{applied} 件を同期中",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "{alias} に再接続しています…",
   "@remoteLibraryReconnecting": {
     "placeholders": {

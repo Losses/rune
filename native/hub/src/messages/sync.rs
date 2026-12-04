@@ -44,6 +44,20 @@ pub struct PeerMetadataSyncActivityChanged {
 
 crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncActivityChanged);
 
+/// Measured work of a running replica metadata receive pass: candidates
+/// reconciled so far, and the exact candidate total of the snapshot being
+/// reconciled when its descriptor has been received. Counts restart when a
+/// recovery opens a new snapshot; an idle peer sends no progress at all.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct PeerMetadataSyncProgressUpdated {
+    pub library_id: String,
+    pub owner_fingerprint: String,
+    pub applied: u64,
+    pub total: Option<u64>,
+}
+
+crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncProgressUpdated);
+
 /// A device-local selection for persistent audio downloads.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetDownloadRuleRequest {

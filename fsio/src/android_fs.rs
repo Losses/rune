@@ -2,7 +2,7 @@ use std::{
     fs,
     io::Read,
     os::unix::{fs::MetadataExt, io::AsRawFd},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -13,6 +13,7 @@ use ndk_saf::{AndroidFile, AndroidFileOps};
 use rusqlite::{params, Connection};
 
 use super::android_jni::{checked_result, with_document_cursor, with_document_env, Operation};
+use super::saf_resolve::{SafDocument, SafQuery, SafResolver, SafRow, SafSource};
 use super::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use std::time as std_time;
 
@@ -41,10 +42,16 @@ const DOCUMENTS_CONTRACT: &str = "android/provider/DocumentsContract";
 const DOCUMENT_URI: &str = "(Landroid/net/Uri;Ljava/lang/String;)Landroid/net/Uri;";
 const DOCUMENT_COLUMNS: [&str; 4] = ["document_id", "_display_name", "_size", "mime_type"];
 
-#[derive(Clone, Copy)]
-enum DocumentQuery {
-    Root,
-    Children,
+fn parse_uri<'local>(env: &mut JNIEnv<'local>, url: &str) -> anyhow::Result<JObject<'local>> {
+    let url = env.new_string(url)?;
+    Ok(env
+        .call_static_method(
+            "android/net/Uri",
+            "parse",
+            "(Ljava/lang/String;)Landroid/net/Uri;",
+            &[(&url).into()],
+        )?
+        .l()?)
 }
 
 fn resolver_and_uri<'local>(
@@ -67,15 +74,7 @@ fn resolver_and_uri<'local>(
             &[],
         )?
         .l()?;
-    let url = env.new_string(url)?;
-    let uri = env
-        .call_static_method(
-            "android/net/Uri",
-            "parse",
-            "(Ljava/lang/String;)Landroid/net/Uri;",
-            &[(&url).into()],
-        )?
-        .l()?;
+    let uri = parse_uri(env, url)?;
     Ok((resolver, uri))
 }
 
@@ -104,11 +103,7 @@ fn uri_string(env: &mut JNIEnv, uri: &JObject, method: &str) -> anyhow::Result<S
     Ok(value)
 }
 
-fn read_cursor(
-    env: &mut JNIEnv,
-    cursor: &JObject,
-    tree: &JObject,
-) -> anyhow::Result<Vec<AndroidFile>> {
+fn read_rows(env: &mut JNIEnv, cursor: &JObject) -> anyhow::Result<Vec<SafRow>> {
     let mut columns = [0; 4];
     for (index, name) in DOCUMENT_COLUMNS.iter().enumerate() {
         let column = env.new_string(name)?;
@@ -121,10 +116,11 @@ fn read_cursor(
             )?
             .i()?;
     }
-    let mut files = Vec::new();
+    let mut rows = Vec::new();
     while env.call_method(cursor, "moveToNext", "()Z", &[])?.z()? {
-        let file = env.with_local_frame(16, |env| -> anyhow::Result<AndroidFile> {
+        let row = env.with_local_frame(8, |env| -> anyhow::Result<SafRow> {
             let document_id = cursor_string(env, cursor, columns[0])?;
+            let document_id: String = env.get_string(&document_id)?.into();
             let name = cursor_string(env, cursor, columns[1])?;
             let filename: String = env.get_string(&name)?.into();
             let size = env
@@ -133,38 +129,49 @@ fn read_cursor(
                 .max(0) as usize;
             let mime = cursor_string(env, cursor, columns[3])?;
             let is_dir = env.get_string(&mime)?.to_bytes() == b"vnd.android.document/directory";
-            let uri = env
-                .call_static_method(
-                    DOCUMENTS_CONTRACT,
-                    "buildDocumentUriUsingTree",
-                    DOCUMENT_URI,
-                    &[tree.into(), (&document_id).into()],
-                )?
-                .l()?;
-            Ok(AndroidFile {
+            Ok(SafRow {
+                document_id,
                 filename,
                 size,
-                path: uri_string(env, &uri, "getPath")?,
-                url: uri_string(env, &uri, "toString")?,
                 is_dir,
             })
         })?;
-        files.push(file);
+        rows.push(row);
     }
-    files.sort_by(|left, right| left.filename.cmp(&right.filename));
-    Ok(files)
+    rows.sort_by(|left, right| left.filename.cmp(&right.filename));
+    Ok(rows)
+}
+
+fn build_document_uri<'local>(
+    env: &mut JNIEnv<'local>,
+    tree: &JObject,
+    document_id: &str,
+) -> anyhow::Result<JObject<'local>> {
+    let id = env.new_string(document_id)?;
+    Ok(env
+        .call_static_method(
+            DOCUMENTS_CONTRACT,
+            "buildDocumentUriUsingTree",
+            DOCUMENT_URI,
+            &[tree.into(), (&id).into()],
+        )?
+        .l()?)
 }
 
 /// Use the provider's cursor directly. ndk-saf's list_files maps a null
 /// cursor to an empty folder and does not expose partial results.
-fn query_documents(url: &str, target: DocumentQuery) -> Result<Vec<AndroidFile>, FileIoError> {
+fn query_with<T>(
+    url: &str,
+    target: SafQuery,
+    read: impl FnOnce(&mut JNIEnv, &JObject, Vec<SafRow>) -> anyhow::Result<T>,
+) -> Result<T, FileIoError> {
     let (get_id, build_uri, operation) = match target {
-        DocumentQuery::Root => (
+        SafQuery::Root => (
             "getTreeDocumentId",
             "buildDocumentUriUsingTree",
             Operation::RootQuery,
         ),
-        DocumentQuery::Children => (
+        SafQuery::Children => (
             "getDocumentId",
             "buildChildDocumentsUriUsingTree",
             Operation::List,
@@ -207,13 +214,85 @@ fn query_documents(url: &str, target: DocumentQuery) -> Result<Vec<AndroidFile>,
                     .call_method(cursor, "getExtras", "()Landroid/os/Bundle;", &[])?
                     .l()?)
             },
-            |env, cursor| read_cursor(env, cursor, &tree),
+            |env, cursor| {
+                let rows = read_rows(env, cursor)?;
+                read(env, &tree, rows)
+            },
         )?)
     })
 }
 
+fn query_rows(url: &str, target: SafQuery) -> Result<Vec<SafRow>, FileIoError> {
+    query_with(url, target, |_, _, rows| Ok(rows))
+}
+
+fn query_documents(url: &str, target: SafQuery) -> Result<Vec<AndroidFile>, FileIoError> {
+    query_with(url, target, |env, tree, rows| {
+        let mut files = Vec::with_capacity(rows.len());
+        for row in rows {
+            let file = env.with_local_frame(8, move |env| -> anyhow::Result<AndroidFile> {
+                let uri = build_document_uri(env, tree, &row.document_id)?;
+                Ok(AndroidFile {
+                    filename: row.filename,
+                    size: row.size,
+                    path: uri_string(env, &uri, "getPath")?,
+                    url: uri_string(env, &uri, "toString")?,
+                    is_dir: row.is_dir,
+                })
+            })?;
+            files.push(file);
+        }
+        Ok(files)
+    })
+}
+
+fn saf_document(file: AndroidFile) -> SafDocument {
+    SafDocument {
+        url: file.url,
+        filename: file.filename,
+        size: file.size,
+        is_dir: file.is_dir,
+    }
+}
+
+struct JniSafSource;
+
+impl SafSource for JniSafSource {
+    fn list(&mut self, url: &str, target: SafQuery) -> Result<Vec<SafRow>, FileIoError> {
+        query_rows(url, target)
+    }
+
+    fn document_uri(&mut self, url: &str, document_id: &str) -> Result<String, FileIoError> {
+        with_saf(Operation::Item("build document uri"), |env| {
+            let tree = parse_uri(env, url)?;
+            let uri = build_document_uri(env, &tree, document_id)?;
+            uri_string(env, &uri, "toString")
+        })
+    }
+
+    fn create_file(&mut self, parent_url: &str, name: &str) -> Result<SafDocument, FileIoError> {
+        let parent = tree_document(parent_url)?;
+        let file = with_saf(Operation::Item("create document"), |_| {
+            parent.create_file("application/octet-stream", name)
+        })?;
+        Ok(saf_document(file))
+    }
+
+    fn create_directory(
+        &mut self,
+        parent_url: &str,
+        name: &str,
+    ) -> Result<SafDocument, FileIoError> {
+        let parent = tree_document(parent_url)?;
+        let file = with_saf(Operation::Item("create directory"), |_| {
+            parent.create_directory(name)
+        })?;
+        Ok(saf_document(file))
+    }
+}
+
 fn root_document(url: &str) -> Result<AndroidFile, FileIoError> {
-    let mut rows = query_documents(url, DocumentQuery::Root)?;
+    let mut rows = query_documents(url, SafQuery::Root)?;
     match rows.len() {
         0 => Err(FileIoError::DocumentRootUnavailable(
             "root document is missing".into(),
@@ -293,12 +372,12 @@ pub(crate) struct AndroidFsIo {
 
 impl AndroidFsIo {
     pub(crate) fn new(db_path: &Path, root_uri: &str) -> Result<Self, FileIoError> {
-        let root_file = root_document(root_uri)?;
-
-        let db_file = Self::find_file_by_path(root_uri, root_file, db_path, true)?;
+        let mut source = JniSafSource;
+        let mut resolver = SafResolver::new(&mut source, root_uri);
+        let db_document = resolver.resolve(db_path, true)?;
 
         let std_file = with_saf(Operation::Item("open cache database"), |_| {
-            db_file.open("rw")
+            ndk_saf::open_content_url(&db_document.url, "rw")
         })?;
         let sqlite_path = match native_sqlite_path(root_uri, &std_file, db_path) {
             Ok(path) => path,
@@ -310,8 +389,9 @@ impl AndroidFsIo {
             Err(error) => return Err(error),
         };
 
-        let db =
-            Connection::open(&sqlite_path).map_err(|e| FileIoError::Database(e.to_string()))?;
+        let db = Connection::open(&sqlite_path).map_err(|e| {
+            FileIoError::Database(format!("{} (path {})", e, sqlite_path.display()))
+        })?;
 
         // Schema v2 caches entry metadata (filename/is_dir/size) so listings
         // don't need a provider IPC per entry. Old caches lack these columns;
@@ -363,45 +443,6 @@ impl AndroidFsIo {
         Ok(instance)
     }
 
-    fn find_file_by_path(
-        root: &str,
-        start_file: AndroidFile,
-        path: &Path,
-        create_if_not_exist: bool,
-    ) -> Result<AndroidFile, FileIoError> {
-        let mut current_file = start_file;
-        for component in path.components() {
-            let component_name = match component {
-                Component::Normal(name) => name.to_str().ok_or(FileIoError::InvalidPath)?,
-                _ => continue,
-            };
-
-            let files = query_documents(&current_file.url, DocumentQuery::Children)
-                .map_err(|error| check_root_after_listing_error(root, error))?;
-            let found_file = files.into_iter().find(|f| f.filename == component_name);
-
-            current_file = match found_file {
-                Some(file) => file,
-                None => {
-                    if create_if_not_exist {
-                        if let Some(_ext) = Path::new(component_name).extension() {
-                            with_saf(Operation::Item("create document"), |_| {
-                                current_file.create_file("application/octet-stream", component_name)
-                            })?
-                        } else {
-                            with_saf(Operation::Item("create directory"), |_| {
-                                current_file.create_directory(component_name)
-                            })?
-                        }
-                    } else {
-                        return Err(FileIoError::PathNotFound(path.display().to_string()));
-                    }
-                }
-            };
-        }
-        Ok(current_file)
-    }
-
     pub fn refresh_cache(&self) -> Result<(), FileIoError> {
         let root_file = root_document(&self.root_uri)?;
         let db = self.db.clone();
@@ -418,7 +459,7 @@ impl AndroidFsIo {
             current_path: &Path,
             tx: &rusqlite::Transaction,
         ) -> Result<(), FileIoError> {
-            let files = query_documents(&file.url, DocumentQuery::Children)?;
+            let files = query_documents(&file.url, SafQuery::Children)?;
             for f in files {
                 let new_path = current_path.join(&f.filename);
                 tx.execute(
@@ -483,8 +524,9 @@ impl AndroidFsIo {
     }
 
     fn resolve_uri(&self, path: &Path) -> Result<String, FileIoError> {
-        let root_file = root_document(&self.root_uri)?;
-        let file = Self::find_file_by_path(&self.root_uri, root_file, path, false)?;
+        let mut source = JniSafSource;
+        let mut resolver = SafResolver::new(&mut source, &self.root_uri);
+        let file = resolver.resolve(path, false)?;
 
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
         let conn = self.db.lock().unwrap();

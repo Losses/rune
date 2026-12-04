@@ -19,6 +19,7 @@ import 'package:system_tray/system_tray.dart';
 
 import 'l10n/app_localizations.dart';
 import 'utils/blink_cursor_option.dart';
+import 'utils/android_sync_foreground.dart';
 import 'utils/profile_option.dart';
 import 'utils/display_blank_option.dart';
 import 'utils/l10n.dart';
@@ -313,8 +314,11 @@ void main(List<String> arguments) async {
   await registerPlatformHosts();
   try {
     await libraryRegistry.ready;
+    if (isDesktop && initialPath == null) {
+      await libraryRegistry.migrateLegacyLocalHistory();
+    }
   } on Object catch (error) {
-    error$('Could not list the libraries: $error');
+    error$('Could not prepare the library registry: $error');
   }
   hasStartupLibrary = shouldOpenLibraryAtStartup(initialPath, libraryRegistry);
   await findSystemLocale();
@@ -1063,9 +1067,12 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     );
     if (_libraryManager != libraryManager) {
       _libraryManager?.removeListener(_updateShaderWarmup);
+      _libraryManager?.removeListener(_updateSyncForeground);
       _libraryManager = libraryManager;
       libraryManager?.addListener(_updateShaderWarmup);
+      libraryManager?.addListener(_updateSyncForeground);
       _updateShaderWarmup();
+      _updateSyncForeground();
     }
 
     status = Provider.of<PlaybackStatusProvider>(context, listen: false);
@@ -1095,6 +1102,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     }
     _libraryState?.removeListener(_libraryChanged);
     _libraryManager?.removeListener(_updateShaderWarmup);
+    _libraryManager?.removeListener(_updateSyncForeground);
     if (_warmupActive) {
       VisualizerShaderWarmup.instance.cancel();
       _warmupActive = false;
@@ -1141,6 +1149,12 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     } else {
       VisualizerShaderWarmup.instance.cancel();
     }
+  }
+
+  void _updateSyncForeground() {
+    if (!mounted) return;
+    final active = _libraryManager?.hasActiveInitializationWork ?? false;
+    unawaited(updateAndroidSyncForeground(active));
   }
 
   void _reconnectChanged() {

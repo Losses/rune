@@ -418,10 +418,15 @@ pub use opendal_fs::OpenDalConfig;
 mod opendal_object_store;
 pub use opendal_object_store::{ObjectStoreCapabilities, OpenDalObjectStore};
 #[cfg(feature = "test-fixtures")]
+pub mod counting_read;
+#[cfg(feature = "test-fixtures")]
 pub mod failing_read;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 use opendal_fs::OpenDalFsIo;
+
+#[cfg(any(target_os = "android", test))]
+mod saf_resolve;
 
 #[cfg(target_os = "android")]
 mod android_fs;

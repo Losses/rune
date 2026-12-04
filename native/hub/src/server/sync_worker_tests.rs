@@ -2897,6 +2897,7 @@ impl TestPeerSession {
                 PassOptions {
                     credentials: &credentials,
                     metadata,
+                    replica: false,
                     locks: &self.locks,
                     cancel: &params.node.token,
                     download_progress: &mut DownloadProgress::default(),

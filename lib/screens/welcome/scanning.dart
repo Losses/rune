@@ -48,6 +48,11 @@ class _ScanningPageState extends State<ScanningPage>
     final recordId = libraryPath.openRecord?.recordId;
     final progress = libraryManager.getScanTaskProgress(recordId);
     final peerSync = libraryManager.getPeerInitialSync(recordId);
+    final peerProgress = peerSync == null
+        ? null
+        : libraryManager.getPeerSyncProgress(peerSync.libraryId);
+    final peerFraction = peerProgress?.fraction;
+    final peerTotal = peerProgress?.total;
 
     final count = progress?.progress ?? 0;
 
@@ -129,14 +134,27 @@ class _ScanningPageState extends State<ScanningPage>
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      const SizedBox(
+                      SizedBox(
                         width: 20,
                         height: 20,
-                        child: ProgressRing(),
+                        child: ProgressRing(
+                          value: peerFraction == null
+                              ? null
+                              : peerFraction * 100,
+                        ),
                       ),
                       const SizedBox(width: 12),
                       Text(
-                        S.of(context).syncing,
+                        peerProgress == null
+                            ? S.of(context).syncing
+                            : peerTotal != null
+                            ? S.of(context).peerMetadataSyncProgress(
+                                peerProgress.applied,
+                                peerTotal,
+                              )
+                            : S.of(context).peerMetadataSyncApplied(
+                                peerProgress.applied,
+                              ),
                         style: typography.bodyLarge?.apply(
                           color: Colors.white,
                           fontWeightDelta: -50,

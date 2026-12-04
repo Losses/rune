@@ -6568,6 +6568,132 @@ mod lifecycle_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replica_metadata_pass_reports_measured_progress_and_completion() -> Result<()> {
+        #[derive(Default)]
+        struct Capture {
+            progress: StdMutex<Vec<(u64, Option<u64>)>>,
+            retrying: StdMutex<Vec<bool>>,
+        }
+        impl Broadcaster for Capture {
+            fn broadcast(&self, message: &dyn RinfRustSignal) {
+                if let Some(progress) = message
+                    .as_any()
+                    .downcast_ref::<PeerMetadataSyncProgressUpdated>()
+                {
+                    self.progress
+                        .lock()
+                        .unwrap()
+                        .push((progress.applied, progress.total));
+                }
+                if let Some(status) = message
+                    .as_any()
+                    .downcast_ref::<PeerMetadataSyncStatusUpdated>()
+                {
+                    self.retrying.lock().unwrap().push(status.retrying);
+                }
+            }
+        }
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let library_id = Uuid::new_v4();
+        let a = fixture_with_library(first.path(), library_id).await?;
+        let capture = Arc::new(Capture::default());
+        let b = fixture_with_broadcaster(
+            second.path(),
+            Uuid::new_v4(),
+            Duration::from_secs(300),
+            capture.clone(),
+        )
+        .await?;
+        let fingerprint = info(&a).await?.fingerprint;
+        // The fixture library already carries candidates of its own, so the
+        // snapshot total is measured rather than assumed.
+        let baseline = {
+            use sea_orm::{ConnectionTrait, DbBackend, Statement};
+            a.global_params
+                .test_library()
+                .main_db
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT COUNT(*) FROM sync_candidates".to_owned(),
+                ))
+                .await?
+                .map(|row| row.try_get_by_index::<i64>(0))
+                .transpose()?
+                .unwrap_or(0) as u64
+        };
+        let expected_total = baseline + 24;
+        for i in 0..24u128 {
+            a.global_params
+                .test_library()
+                .library_sync
+                .write_local(
+                    ObjectKey {
+                        collection: Collection::Tracks,
+                        id: Uuid::from_u128(500 + i),
+                    },
+                    Some(Payload::Track(Track {
+                        extension: "ogg".into(),
+                        content_hash: None,
+                        content_size: None,
+                        duration: "1".to_owned().try_into().unwrap(),
+                        sample_rate: 44100,
+                        cover_art_id: None,
+                        metadata: Vec::new(),
+                    })),
+                )
+                .await?;
+        }
+        let addr = paired_full(&a, &b).await?;
+        a.stop_worker().await?;
+        b.stop_worker().await?;
+        let listed = request_peer_libraries(&b, &fingerprint).await?;
+        request_add_library(&b, &fingerprint, &listed.libraries[0]).await?;
+        let replica = fixture_open_replica(&b, library_id).await?;
+        replica
+            .global_params
+            .cert_validator
+            .read()
+            .await
+            .replace_hosts_for_fingerprint(&fingerprint, vec![format!("127.0.0.1:{}", addr.port())])
+            .await?;
+        replica.manager.start_worker().await?;
+        wait_until("measured replica progress and a settled pass", || async {
+            let measured = !capture.progress.lock().unwrap().is_empty();
+            let settled = capture.retrying.lock().unwrap().last() == Some(&false);
+            Ok((measured && settled).then_some(()))
+        })
+        .await?;
+        let progress = capture.progress.lock().unwrap().clone();
+        assert!(!progress.is_empty(), "no measured progress was broadcast");
+        let mut applied = 0;
+        for (count, total) in &progress {
+            assert_eq!(
+                *total,
+                Some(expected_total),
+                "the snapshot total must be exact"
+            );
+            assert!(*count >= applied, "the applied count regressed");
+            assert!(*count <= expected_total, "the applied count overshot");
+            applied = *count;
+        }
+        assert_eq!(
+            applied, expected_total,
+            "every candidate must be counted once"
+        );
+        assert_eq!(
+            capture.retrying.lock().unwrap().last(),
+            Some(&false),
+            "completion must be reported so the UI can settle"
+        );
+        for manager in [&a, &b, &replica] {
+            manager.stop_worker().await?;
+            manager.global_params.node.token.cancel();
+        }
+        Ok(())
+    }
+
     /// A replica needs pull access. A guest that may browse a library but not
     /// sync it must not be left with a record whose database can never open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

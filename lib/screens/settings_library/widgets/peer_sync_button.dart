@@ -20,12 +20,16 @@ class PeerSyncButton extends StatelessWidget {
       (libraryManager) => libraryManager.isPeerSyncing(libraryId),
     );
     if (!syncing) return const SizedBox.shrink();
+    final fraction = context.select<LibraryManagerProvider, double?>(
+      (libraryManager) =>
+          libraryManager.getPeerSyncProgress(libraryId)?.fraction,
+    );
     // The hub retries the sync by itself, so the running state offers nothing
     // to press.
     return ProgressButton(
       title: S.of(context).syncing,
       onPressed: null,
-      progress: null,
+      progress: fraction,
       filled: false,
     );
   }
