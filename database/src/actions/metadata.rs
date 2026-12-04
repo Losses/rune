@@ -2052,6 +2052,7 @@ where
             scanned_directories,
             scanner.take_external_cover_directories(),
             cancel_token.as_ref(),
+            super::cover_art::EXTERNAL_REFRESH_BYTE_BUDGET,
         )
         .await?;
     }

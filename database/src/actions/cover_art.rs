@@ -309,16 +309,27 @@ where
                 let path = root.join(&file.directory).join(&file.file_name);
                 let expected = file_reference(&file);
                 let inspected = task::spawn_blocking(move || {
+                    let before = if expected.is_some() {
+                        file_version_snapshot(&fs, &path)
+                    } else {
+                        None
+                    };
                     if let Some(expected) = &expected
                         && hash_file(&fs, &path).ok().as_ref() != Some(expected)
                     {
                         return None;
                     }
                     let art = cover_art::extract_cover_art_binary_checked(&fs, Some(&root), &path);
-                    if let Some(expected) = &expected
-                        && hash_file(&fs, &path).ok().as_ref() != Some(expected)
-                    {
-                        return None;
+                    if let Some(expected) = &expected {
+                        // The pre-extraction hash already proved the body matches the
+                        // indexed digest. An unchanged size and modification time across
+                        // the extraction means no new version landed, so a second full
+                        // read is only needed when that cheap proof is unavailable.
+                        let unchanged =
+                            before.is_some() && file_version_snapshot(&fs, &path) == before;
+                        if !unchanged && hash_file(&fs, &path).ok().as_ref() != Some(expected) {
+                            return None;
+                        }
                     }
                     Some(art)
                 })
@@ -367,8 +378,14 @@ where
     Ok(processed)
 }
 
+/// Audio bytes one external-artwork refresh pass may re-hash before yielding.
+pub const EXTERNAL_REFRESH_BYTE_BUDGET: u64 = 256 * 1024 * 1024;
+
 /// Revalidate checked folder artwork from the audio scan's existing local filesystem walk.
-pub(super) async fn refresh_checked_external_artwork(
+/// `byte_budget` caps how many audio bytes one pass re-hashes; tracks left over
+/// stay stale and are picked up by a later pass.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_checked_external_artwork(
     fsio: &FsIo,
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
@@ -376,6 +393,7 @@ pub(super) async fn refresh_checked_external_artwork(
     scanned_directories: collections::HashSet<String>,
     possible_covers: collections::HashSet<PathBuf>,
     cancel: Option<&CancellationToken>,
+    byte_budget: u64,
 ) -> Result<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Ok(());
@@ -396,6 +414,7 @@ pub(super) async fn refresh_checked_external_artwork(
     })
     .await?;
 
+    let mut spent = 0u64;
     'group: for (path, directories) in by_cover {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             break;
@@ -416,6 +435,7 @@ pub(super) async fn refresh_checked_external_artwork(
         });
         let mut art = None;
         for directories in directories.chunks(48) {
+            let mut candidates = Vec::new();
             for current in checked_tracks_without_embedded_artwork(db, directories).await? {
                 if cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Ok(());
@@ -423,34 +443,88 @@ pub(super) async fn refresh_checked_external_artwork(
                 if !artwork_inspection_is_current(&current) || current.cover_art_uuid == wanted {
                     continue;
                 }
-                // An artwork edit may outlive the indexed audio. Verify its
-                // bytes before publishing a new assignment for this identity.
                 let Some(expected) = file_reference(&current) else {
                     continue;
                 };
-                let fs = fsio.clone();
-                let path = root.join(&current.directory).join(&current.file_name);
-                let still_current = task::spawn_blocking(move || {
-                    hash_file(&fs, &path).ok().as_ref() == Some(&expected)
-                })
-                .await?;
-                if !still_current {
-                    continue;
+                candidates.push((current, expected));
+            }
+            let mut index = 0;
+            while index < candidates.len() {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(());
                 }
-                if let Some(bytes) = body.take() {
-                    match task::spawn_blocking(move || cover_art::cover_from_bytes(bytes)).await? {
-                        Ok(decoded) => art = Some(decoded),
-                        Err(error) => {
-                            log::warn!("Unable to decode external artwork: {error:#}");
-                            continue 'group;
+                // Take a window whose audio bytes fit the remaining budget, always
+                // at least one track so a single large file still progresses.
+                let mut window = Vec::new();
+                let mut window_bytes = 0u64;
+                while index < candidates.len() {
+                    let cost = candidates[index].1.size;
+                    if !window.is_empty() && spent + window_bytes + cost > byte_budget {
+                        break;
+                    }
+                    window.push(candidates[index].clone());
+                    window_bytes += cost;
+                    index += 1;
+                }
+                if window.is_empty() {
+                    break;
+                }
+                let verify_fs = fsio.clone();
+                let verify_root = root.to_owned();
+                let verify_cancel = cancel.cloned();
+                let verified = {
+                    use futures::{StreamExt, stream};
+                    stream::iter(window.into_iter().map(|(current, expected)| {
+                        let fs = verify_fs.clone();
+                        let path = verify_root
+                            .join(&current.directory)
+                            .join(&current.file_name);
+                        let token = verify_cancel.clone();
+                        async move {
+                            if token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                                return None;
+                            }
+                            // An artwork edit may outlive the indexed audio. Verify its
+                            // bytes before publishing a new assignment for this identity.
+                            let matches = task::spawn_blocking(move || {
+                                hash_file(&fs, &path).ok().as_ref() == Some(&expected)
+                            })
+                            .await
+                            .ok()?;
+                            matches.then_some(current)
+                        }
+                    }))
+                    .buffer_unordered(8)
+                    .filter_map(|item| async move { item })
+                    .collect::<Vec<_>>()
+                    .await
+                };
+                spent += window_bytes;
+                if !verified.is_empty() {
+                    if let Some(bytes) = body.take() {
+                        match task::spawn_blocking(move || cover_art::cover_from_bytes(bytes))
+                            .await?
+                        {
+                            Ok(decoded) => art = Some(decoded),
+                            Err(error) => {
+                                log::warn!("Unable to decode external artwork: {error:#}");
+                                continue 'group;
+                            }
                         }
                     }
-                }
-                if let Err(error) = assign_inspected(db, store, &current, art.clone()).await {
-                    if super::metadata::is_fatal_scan_error(&error) {
-                        return Err(error);
+                    let items = verified
+                        .into_iter()
+                        .map(|current| (current, art.clone()))
+                        .collect();
+                    for (id, error) in assign_inspected_batch(db, store, items).await? {
+                        if super::metadata::is_fatal_scan_error(&error) {
+                            return Err(error);
+                        }
+                        log::warn!("artwork assignment for {id} failed: {error:#}");
                     }
-                    log::warn!("artwork assignment for {} failed: {error:#}", current.id);
+                }
+                if spent >= byte_budget {
+                    return Ok(());
                 }
             }
         }
@@ -536,6 +610,16 @@ fn file_reference(file: &media_files::Model) -> Option<BlobRef> {
         digest: digest.clone(),
         size: size.try_into().ok()?,
     })
+}
+
+/// Cheap (size, modification time) identity of a file, used to detect a new
+/// version landing during artwork inspection without re-reading the body.
+/// `None` when the backend cannot report both, so the caller falls back to a
+/// full re-hash rather than trusting an incomplete proof.
+fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u64)> {
+    let node = fsio.canonicalize(path).ok()?;
+    let modified = fsio.modified_time(path).ok()?;
+    Some((node.size, modified))
 }
 
 fn artwork_inspection_is_current(file: &media_files::Model) -> bool {
