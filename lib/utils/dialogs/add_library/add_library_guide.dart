@@ -447,11 +447,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           requestFailureMessage(S.of(context), failure),
         );
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         await showFailedToInitializeLibrary(
           context,
-          S.of(context).unknownError,
+          requestErrorText(S.of(context), error),
         );
       }
     }

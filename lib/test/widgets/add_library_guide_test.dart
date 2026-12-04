@@ -537,6 +537,44 @@ void main() {
     expect(find.text('This is not available right now.'), findsOneWidget);
   });
 
+  testWidgets('a local folder check that times out reports the reason', (
+    tester,
+  ) async {
+    final registry = _emptyRegistry();
+    final manager = _testManager();
+    addTearDown(registry.dispose);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(
+      _app(
+        registry: registry,
+        manager: manager,
+        home: Builder(
+          builder: (context) => Button(
+            onPressed: () => showAddLibraryGuide(
+              context,
+              dependencies: AddLibraryGuideDependencies(
+                pickLocalFolder: (_) async => '/picked/music',
+                testLocalLibrary: (_) async => throw TimeoutException(
+                  'TestLibraryInitializedRequest',
+                  const Duration(seconds: 30),
+                ),
+              ),
+            ),
+            child: const Text('Open guide'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open guide'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Local Folder'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Button, 'Confirm'));
+    await tester.pumpAndSettle();
+    expect(find.text('Unable to Open Library'), findsOneWidget);
+    expect(find.textContaining('TimeoutException'), findsOneWidget);
+  });
+
   testWidgets('guide pairing rows call the existing pairing flows', (
     tester,
   ) async {
