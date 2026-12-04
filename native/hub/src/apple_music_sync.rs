@@ -229,8 +229,15 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         next: None,
         unsure: false,
         songs_unread: false,
+        likes_synced: false,
     };
-    let result = sync.run().await;
+    // A sync the sign-in changed under is told as interrupted, however far it went: one that
+    // ended before the change was seen, or one whose write was refused as the sign-in changed,
+    // did not sync the account signed in now.
+    let result = match sync.run().await.and_then(|()| sync.check()) {
+        Err(Stop::Apple(AppleError::SignedOut)) if sync.check().is_err() => Err(Stop::Interrupted),
+        result => result,
+    };
     // What was done is kept: all of it once the sync ended, and what it changed on either side
     // when it stopped, with the base of what it did not reach as it was. Nothing is kept when the
     // sign-in changed, as what was seen may be of two accounts, nor when the account could not be
@@ -321,6 +328,8 @@ struct SyncRun<'a> {
     /// but nothing is written to Apple, and the likes and the songs of mixes are not synced, as
     /// a song's library id is needed for each.
     songs_unread: bool,
+    /// Whether every like was synced, which ends the import of the likes (see `sync_likes`).
+    likes_synced: bool,
 }
 
 /// What a sync read of the user's Apple Music, besides its likes.
@@ -451,7 +460,7 @@ impl<'a> SyncRun<'a> {
         if !binding.rune_playlists.imported().await {
             binding.rune_playlists.mark_imported().await?;
         }
-        if !binding.rune_likes.imported().await {
+        if self.likes_synced && !binding.rune_likes.imported().await {
             binding.rune_likes.mark_imported().await?;
         }
         Ok(())
@@ -1617,6 +1626,11 @@ impl<'a> SyncRun<'a> {
         }
         let base = self.next().likes.clone();
         let kept_before = self.next().kept_likes.clone();
+        // Until the likes are imported, the base may hold likes an import noted and did not
+        // keep in Rune yet (see `apple_music_import::import`): a song Rune holds no decision of
+        // does not follow the base then, and both sides are joined for it, which brings Apple's
+        // like in and unlikes nothing.
+        let imported = binding.rune_likes.imported().await;
 
         let library_ids: Vec<String> = seen
             .songs
@@ -1705,7 +1719,10 @@ impl<'a> SyncRun<'a> {
                 continue;
             };
             let rune_like = rune.get(&key).copied().unwrap_or(RuneLike::Unknown);
-            let was = base.as_ref().map(|base| base.contains(&key));
+            let was = base
+                .as_ref()
+                .filter(|_| imported || rune_like != RuneLike::Unknown)
+                .map(|base| base.contains(&key));
             let mut action = merge::like_action(was, rune_like, *rating);
             if self.next().account_reset && action == LikeAction::UnlikeOnApple {
                 action = LikeAction::Nothing;
@@ -1826,6 +1843,7 @@ impl<'a> SyncRun<'a> {
             next.account_reset = false;
         }
         next.kept_likes = kept;
+        self.likes_synced = true;
         Ok(())
     }
 
@@ -1907,6 +1925,12 @@ impl<'a> SyncRun<'a> {
             && !held.is_empty()
         {
             self.next().pending_empty.remove(&holding.id);
+        }
+        // One Apple did not list is read empty twice anew once listed again, as any playlist.
+        if holding.is_none()
+            && let Some(id) = self.next().holding_playlist_id.clone()
+        {
+            self.next().pending_empty.remove(&id);
         }
         if wanted.is_empty() {
             return Ok(());
@@ -2097,11 +2121,12 @@ pub(crate) async fn journal_import(
     if state.synced {
         return Ok(());
     }
-    let songs = binding.known_songs();
-    let mut keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
+    // The songs kept may be of the account signed in before, as a sign-in keeps the lists until
+    // they are read again: the playlists listed under this sign-in alone tell the account.
+    let mut keys = SongKeys::default();
     if !state.own_for_import(
         sign_in.hash.as_ref(),
-        &keys.library_songs().collect(),
+        &HashSet::new(),
         &listed.iter().map(|playlist| playlist.id.as_str()).collect(),
     ) {
         anyhow::bail!("the account the sync state is of cannot be told yet");
@@ -2167,10 +2192,13 @@ impl ImportSignIn {
 /// (see `journal_import`), while no sync was made yet: when the likes were imported and none are
 /// noted yet, Apple's likes `liked`, by track; whether the library's own list of songs gave
 /// songs; and the mark of the account `playlists`, Apple's playlists when they were read, and
-/// the songs tell. Answers whether it is kept, or there was nothing to keep.
+/// `songs` tell. `songs` are the library's songs as the import read them under `sign_in`, if it
+/// did: never the songs kept, which may be of the account signed in before (see
+/// `AppleMusicBinding::new`). Answers whether it is kept, or there was nothing to keep.
 pub(crate) async fn note_import(
     binding: &AppleMusicBinding,
     sign_in: &ImportSignIn,
+    songs: Option<&AppleSongs>,
     liked: Option<&[String]>,
     playlists: Option<&[LibraryPlaylist]>,
 ) -> bool {
@@ -2186,8 +2214,7 @@ pub(crate) async fn note_import(
             return false;
         }
     };
-    let songs = binding.known_songs();
-    let keys = songs.as_deref().map(SongKeys::of_songs).unwrap_or_default();
+    let keys = songs.map(SongKeys::of_songs).unwrap_or_default();
     if !state.own_for_import(
         sign_in.hash.as_ref(),
         &keys.library_songs().collect(),
@@ -2207,7 +2234,9 @@ pub(crate) async fn note_import(
     {
         state.likes = Some(liked.iter().map(|track| keys.key(track)).collect());
     }
-    if let Some(own) = binding.sync.library_songs_read() {
+    if songs.is_some()
+        && let Some(own) = binding.sync.library_songs_read()
+    {
         state.library_songs = own > 0;
     }
     if state.account.is_none()
