@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use once_cell::sync::Lazy;
 use sea_orm::{
     ActiveValue, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect,
+    QueryOrder, QuerySelect,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -816,6 +816,28 @@ mod tests {
         assert!(verify_body(Uuid::new_v4(), &digest, body.len() as u64, body).is_err());
         assert!(verify_body(id, &digest, MAX_ARTWORK_BYTES as u64 + 1, body).is_err());
     }
+
+    #[test]
+    fn large_body_gets_scaled_fetch_budget_capped_by_deadline() {
+        let now = tokio_time::Instant::now();
+        let far = now + std::time::Duration::from_secs(60);
+        assert_eq!(
+            fetch_limit(8 * 1024 * 1024, now, far),
+            now + std::time::Duration::from_secs(8),
+            "8 MiB body must get more than the small-body floor"
+        );
+        assert_eq!(
+            fetch_limit(1024, now, far),
+            now + std::time::Duration::from_secs(1),
+            "small bodies keep the 1 s floor"
+        );
+        let near = now + std::time::Duration::from_secs(2);
+        assert_eq!(
+            fetch_limit(8 * 1024 * 1024, now, near),
+            near,
+            "pass deadline stays the outer bound"
+        );
+    }
 }
 
 /// Store a verified body in the primary artwork table within the caller transaction.
@@ -1060,7 +1082,9 @@ pub async fn assign_inspected(
     }
 }
 
-/// Return whether the local body fails the accepted artwork's complete identity.
+/// Return whether the local body fails the accepted artwork's identity cheaply.
+/// Only decision columns are read; full body verification is deferred to
+/// [BodyIntegritySweep] so the steady state never reads or hashes stored bytes.
 pub async fn artwork_body_needed(
     db: &DatabaseConnection,
     id: Uuid,
@@ -1068,15 +1092,105 @@ pub async fn artwork_body_needed(
 ) -> Result<bool> {
     let body = expected.body()?;
     let local = media_cover_art::Entity::find()
+        .select_only()
+        .column(media_cover_art::Column::LocalAvailable)
+        .column(media_cover_art::Column::ContentHash)
+        .column(media_cover_art::Column::ContentSize)
+        .column_as(Expr::cust("length(\"binary\")"), "body_len")
         .filter(media_cover_art::Column::SourceUuid.eq(id.to_string()))
+        .into_tuple::<(bool, Option<String>, Option<i64>, i64)>()
         .one(db)
         .await?;
-    Ok(local.is_none_or(|row| {
-        !row.local_available
-            || row.content_hash.as_deref() != Some(body.digest.as_str())
-            || row.content_size != Some(body.size as i64)
-            || verify_body(id, &body.digest, body.size, &row.binary).is_err()
+    Ok(local.is_none_or(|(available, hash, size, body_len)| {
+        !available
+            || hash.as_deref() != Some(body.digest.as_str())
+            || size != Some(body.size as i64)
+            || body_len != body.size as i64
     }))
+}
+
+/// Rotating full-body artwork verification, bounded per pass by bytes read.
+/// The cursor is stored in the caller's state across passes and wraps at the
+/// end of the table; a restart simply begins again at the first row.
+#[derive(Default)]
+pub struct BodyIntegritySweep {
+    after: Option<i32>,
+}
+
+/// Outcome of one bounded integrity pass.
+pub struct BodyIntegrityStep {
+    /// Bodies fully re-verified in this pass.
+    pub verified: usize,
+    /// Identities whose stored body failed verification and were marked unavailable.
+    pub failed: Vec<Uuid>,
+}
+
+impl BodyIntegritySweep {
+    /// Verify stored bodies in primary-key order until the byte budget is spent.
+    /// At least one row is verified per pass so a single large body still progresses.
+    pub async fn step(
+        &mut self,
+        db: &DatabaseConnection,
+        byte_budget: u64,
+    ) -> Result<BodyIntegrityStep> {
+        let mut query = media_cover_art::Entity::find()
+            .select_only()
+            .column(media_cover_art::Column::Id)
+            .column(media_cover_art::Column::SourceUuid)
+            .column(media_cover_art::Column::ContentHash)
+            .column(media_cover_art::Column::ContentSize)
+            .column_as(Expr::cust("length(\"binary\")"), "body_len")
+            .filter(media_cover_art::Column::LocalAvailable.eq(true))
+            .filter(media_cover_art::Column::ContentHash.is_not_null())
+            .order_by_asc(media_cover_art::Column::Id)
+            .limit(64);
+        if let Some(after) = self.after {
+            query = query.filter(media_cover_art::Column::Id.gt(after));
+        }
+        let rows = query
+            .into_tuple::<(i32, String, Option<String>, Option<i64>, i64)>()
+            .all(db)
+            .await?;
+        let mut step = BodyIntegrityStep {
+            verified: 0,
+            failed: Vec::new(),
+        };
+        if rows.is_empty() {
+            self.after = None;
+            return Ok(step);
+        }
+        let mut spent = 0u64;
+        for (row_id, source_uuid, hash, size, body_len) in rows {
+            if step.verified > 0 && spent + Ord::max(body_len, 0) as u64 > byte_budget {
+                break;
+            }
+            self.after = Some(row_id);
+            spent += Ord::max(body_len, 0) as u64;
+            let Ok(id) = source_uuid.parse::<Uuid>() else {
+                continue;
+            };
+            let (Some(hash), Some(size)) = (hash, size) else {
+                continue;
+            };
+            let Some(row) = media_cover_art::Entity::find_by_id(row_id).one(db).await? else {
+                continue;
+            };
+            step.verified += 1;
+            if verify_body(id, &hash, size as u64, &row.binary).is_err() {
+                media_cover_art::Entity::update_many()
+                    .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(false))
+                    .col_expr(
+                        media_cover_art::Column::Binary,
+                        Expr::value(Vec::<u8>::new()),
+                    )
+                    .filter(media_cover_art::Column::Id.eq(row_id))
+                    .exec(db)
+                    .await?;
+                step.failed.push(id);
+            }
+        }
+        Ok(step)
+    }
 }
 
 /// Attach received bytes only while the accepted assignment still matches.
@@ -1226,6 +1340,18 @@ mod received_body_tests {
     }
 }
 
+/// Per-artwork fetch budget, capped by the outer pass deadline.
+/// Assumes at least 1 MiB/s from a LAN or Tailscale peer; small bodies keep a 1 s floor.
+fn fetch_limit(
+    size: i64,
+    now: tokio_time::Instant,
+    deadline: tokio_time::Instant,
+) -> tokio_time::Instant {
+    let bytes = Ord::max(size, 0) as u64;
+    let secs = Ord::max(bytes.div_ceil(1024 * 1024), 1);
+    deadline.min(now + std::time::Duration::from_secs(secs))
+}
+
 /// Fetch missing verified artwork bodies with per-item failure isolation.
 pub async fn fetch_missing(
     db: &DatabaseConnection,
@@ -1238,7 +1364,6 @@ pub async fn fetch_missing(
     use crate::sync::model::Payload;
     use std::ops::ControlFlow;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
     use tokio::time::Instant;
     let attached = AtomicUsize::new(0);
     let pending = AtomicUsize::new(0);
@@ -1267,7 +1392,7 @@ pub async fn fetch_missing(
                 if !artwork_body_needed(db, id, &artwork).await? {
                     return Ok(ControlFlow::Continue(()));
                 }
-                let limit = deadline.min(Instant::now() + Duration::from_secs(1));
+                let limit = fetch_limit(artwork.size, Instant::now(), deadline);
                 let result = tokio_time::timeout_at(limit, async {
                     let body = artwork.body()?;
                     let url = format!("{}/sync/artworks/{id}", server.trim_end_matches('/'));

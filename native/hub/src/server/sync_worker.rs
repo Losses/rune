@@ -18,6 +18,7 @@ use crate::{library_pool::LibraryHandle, node::NodeContext};
 use anyhow::Error;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use database::actions::cover_art::BodyIntegritySweep;
 use database::actions::file::{ManagedAudioVerifier, file_ids_by_uuid, materialized_path};
 use database::actions::library::clean_local_orphans;
 use database::actions::logging::{LogLevel, insert_log};
@@ -937,10 +938,19 @@ async fn device_sync_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
 
 async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::CancellationToken) {
     let mut maintenance = HashMap::<Uuid, Maintenance>::new();
+    let mut integrity = HashMap::<Uuid, BodyIntegritySweep>::new();
     let mut interval = tokio_time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Full-body verification is a backstop behind the cheap identity check, so it
+    // rotates slowly instead of reading every library's artwork on every tick.
+    let mut ticks_until_sweep = 12u32;
     loop {
         tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => () }
+        ticks_until_sweep = ticks_until_sweep.saturating_sub(1);
+        let sweep_due = ticks_until_sweep == 0;
+        if sweep_due {
+            ticks_until_sweep = 12;
+        }
         let Some(global) = global.upgrade() else {
             return;
         };
@@ -949,6 +959,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
         };
         // Kept for every served library, so that a library closing does not reset its pass.
         maintenance.retain(|id, _| ids.contains(id));
+        integrity.retain(|id, _| ids.contains(id));
         for id in ids {
             // Maintenance alone is no reason to open a library, or to keep one open.
             let library = tokio::select! {
@@ -980,6 +991,23 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
                     break;
                 }
                 task::yield_now().await;
+            }
+            if sweep_due {
+                let sweep = integrity.entry(id).or_default();
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    result = sweep.step(&library.main_db, 16 * 1024 * 1024) => result,
+                };
+                match result {
+                    Ok(step) => {
+                        for failed in step.failed {
+                            log::warn!(
+                                "Artwork {failed} failed integrity verification; queued for refetch"
+                            );
+                        }
+                    }
+                    Err(error) => log::warn!("Artwork integrity sweep failed: {error:#}"),
+                }
             }
         }
     }
