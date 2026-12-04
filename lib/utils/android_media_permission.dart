@@ -7,6 +7,7 @@ import '../l10n/app_localizations.dart';
 import 'dialogs/information/confirm.dart';
 import 'l10n.dart';
 import 'router/navigation.dart';
+import 'rune_log.dart';
 
 const _channel = MethodChannel('ci.not.rune/media_permissions');
 
@@ -14,6 +15,7 @@ enum _Permission { audio, allFiles, notification }
 
 bool? _debugOnAndroid;
 bool _requestInProgress = false;
+Future<bool>? _notificationRequest;
 
 /// Stands in for the Android platform check in a test, which sets it back to
 /// null when it is done.
@@ -61,7 +63,11 @@ Future<bool> _requestPermissions() async {
     // The playback foreground service shows a notification; without this the
     // notification stays hidden. Playback itself works either way, so a
     // denial here does not block the library.
-    await _invokePermission('request', _Permission.notification);
+    try {
+      await _requestNotification();
+    } on PlatformException catch (error) {
+      warn$('Could not request playback notification permission: $error');
+    }
   }
   return true;
 }
@@ -71,14 +77,21 @@ Future<bool> hasAndroidAllFilesAccess() async =>
     Platform.isAndroid &&
     await _invokePermission('isGranted', _Permission.allFiles);
 
-/// Asks for optional system notifications on Android versions that require permission.
-Future<void> requestAndroidNotificationPermission() async {
-  if (!Platform.isAndroid) return;
+/// Runs the optional notification permission request and returns whether the OS
+/// has a runtime permission to request.
+Future<bool> requestAndroidNotificationPermission() async {
+  if (!Platform.isAndroid) return false;
   final sdkInt = (await _channel.invokeMethod<int>('sdkInt'))!;
-  if (sdkInt >= 33) {
-    await _invokePermission('request', _Permission.notification);
-  }
+  if (sdkInt < 33) return false;
+  await _requestNotification();
+  return true;
 }
+
+// Playback and sync share the same system permission prompt.
+Future<bool> _requestNotification() => _notificationRequest ??=
+    _invokePermission('request', _Permission.notification).whenComplete(() {
+      _notificationRequest = null;
+    });
 
 Future<bool> _invokePermission(String method, _Permission permission) async =>
     await _channel.invokeMethod<bool>(method, permission.name) ?? false;

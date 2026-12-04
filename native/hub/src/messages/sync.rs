@@ -36,7 +36,9 @@ crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncStatusUpdated);
 /// Whether the local worker is running a metadata pass for this paired replica.
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct PeerMetadataSyncActivityChanged {
+    /// The ID of the local replica library being synchronized.
     pub library_id: String,
+    /// True when a metadata pass starts, false when it ends or is cancelled.
     pub active: bool,
 }
 

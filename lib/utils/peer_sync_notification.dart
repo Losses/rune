@@ -14,13 +14,10 @@ import 'settings_manager.dart';
 
 /// Shows one system notification while any remote Rune library syncs in the background.
 class PeerSyncNotification with WidgetsBindingObserver {
-  PeerSyncNotification({required this.title}) {
-    final binding = WidgetsBinding.instance;
-    _lifecycle = binding.lifecycleState;
-    binding.addObserver(this);
-
+  /// Begins tracking sync activity, even when the UI is still starting up.
+  PeerSyncNotification() {
     // A pass may stop early through cancellation or failure. The worker
-    // reports both transitions independently of the library settings UI.
+    // reports both transitions, including those before the UI is ready.
     _subscription = PeerMetadataSyncActivityChanged.rustSignalStream.listen((
       signal,
     ) {
@@ -31,15 +28,21 @@ class PeerSyncNotification with WidgetsBindingObserver {
       } else {
         _activeLibraries.remove(activity.libraryId);
       }
-      _requestPermissionIfNeeded();
-      _update();
+      if (_started) {
+        _requestPermissionIfNeeded();
+        _update();
+      }
     });
   }
 
   static const _channel = MethodChannel('ci.not.rune/peer_sync_notification');
-  static const _askedKey = 'peer_sync_notification_permission_requested';
+  // The old flag was also written on Android versions without runtime access.
+  static const _askedKey =
+      'peer_sync_runtime_notification_permission_requested';
   static const _showDelay = Duration(seconds: 5);
-  final String Function() title;
+  static const _retryDelay = Duration(seconds: 5);
+
+  late String Function() _title;
   final _clock = Stopwatch()..start();
   final _activeLibraries = <String, Duration>{};
   late final StreamSubscription<RustSignalPack<PeerMetadataSyncActivityChanged>>
@@ -47,12 +50,30 @@ class PeerSyncNotification with WidgetsBindingObserver {
   AppLifecycleState? _lifecycle;
   bool _hasSeenSync = false;
   bool _permissionRequested = false;
-  bool _visible = false;
+  bool _started = false;
   bool _disposed = false;
-  Timer? _transition;
   Future<void>? _permissionRequest;
-  Future<void> _notificationUpdate = Future.value();
+
+  // A null publication state needs reconciliation after a partial failure.
+  bool _shouldShow = false;
+  bool? _published = false;
+  bool _publishing = false;
+  Timer? _transition;
+  Timer? _retry;
   LocalNotification? _desktopNotification;
+
+  /// Starts posting once the app is ready, using [title] for localized text.
+  void start({required String Function() title}) {
+    if (_disposed) return;
+    _title = title;
+    if (_started) return;
+    _started = true;
+    final binding = WidgetsBinding.instance;
+    _lifecycle = binding.lifecycleState;
+    binding.addObserver(this);
+    _requestPermissionIfNeeded();
+    _update();
+  }
 
   bool get _inBackground => switch (_lifecycle) {
     AppLifecycleState.hidden || AppLifecycleState.paused => true,
@@ -70,6 +91,7 @@ class PeerSyncNotification with WidgetsBindingObserver {
   void _requestPermissionIfNeeded() {
     if (!(Platform.isAndroid || Platform.isIOS) ||
         _permissionRequested ||
+        _permissionRequest != null ||
         !_hasSeenSync ||
         _lifecycle != AppLifecycleState.resumed) {
       return;
@@ -89,8 +111,9 @@ class PeerSyncNotification with WidgetsBindingObserver {
           _permissionRequested = false;
           return;
         }
-        await requestAndroidNotificationPermission();
-        await settings.setValue(_askedKey, true);
+        if (await requestAndroidNotificationPermission()) {
+          await settings.setValue(_askedKey, true);
+        }
       } else {
         await _channel.invokeMethod<void>('requestPermission');
       }
@@ -104,62 +127,100 @@ class PeerSyncNotification with WidgetsBindingObserver {
     _transition?.cancel();
     _transition = null;
     if (!_inBackground) {
-      if (_visible) _publish(false);
+      if (_shouldShow) _setVisibility(false);
       return;
     }
 
-    // Keep a shown notification through short gaps between sync passes.
-    if (_visible) {
-      if (_activeLibraries.isEmpty) {
-        _transition = Timer(const Duration(seconds: 1), () => _publish(false));
+    if (_activeLibraries.isEmpty) {
+      // Only keep a successfully posted notice through short gaps.
+      if (_shouldShow && _published == true) {
+        _transition = Timer(
+          const Duration(seconds: 1),
+          () => _setVisibility(false),
+        );
+      } else if (_shouldShow) {
+        _setVisibility(false);
       }
       return;
     }
+    if (_shouldShow && _published == true) return;
 
     // The first active entry is the oldest. Count from its start even if
     // the app was in the foreground at the time.
-    if (_activeLibraries.isEmpty) return;
     final elapsed = _clock.elapsed - _activeLibraries.values.first;
     final remaining = _showDelay - elapsed;
     if (remaining <= Duration.zero) {
-      _publish(true);
+      if (_shouldShow) {
+        unawaited(_publish());
+      } else {
+        _setVisibility(true);
+      }
     } else {
+      if (_shouldShow) _setVisibility(false);
       _transition = Timer(remaining, _update);
     }
   }
 
-  void _publish(bool visible) {
-    _visible = visible;
-    _notificationUpdate = _notificationUpdate
-        .then((_) async {
-          final permissionRequest = _permissionRequest;
-          if (visible && permissionRequest != null) await permissionRequest;
-          if (_visible != visible) return;
-          if (isDesktop) {
-            await _updateDesktopNotification(visible);
-          } else if (Platform.isAndroid || Platform.isIOS) {
-            await _channel.invokeMethod<void>(
-              visible ? 'show' : 'hide',
-              visible ? title() : null,
-            );
-          }
-        })
-        .catchError((Object error) {
-          warn$('Could not update the sync notification: $error');
+  void _setVisibility(bool visible) {
+    _shouldShow = visible;
+    _retry?.cancel();
+    _retry = null;
+    unawaited(_publish());
+  }
+
+  Future<void> _publish() async {
+    if (_publishing || _published == _shouldShow || _retry != null) return;
+    final visible = _shouldShow;
+    _publishing = true;
+    try {
+      final permissionRequest = _permissionRequest;
+      if (visible && permissionRequest != null) await permissionRequest;
+      if (_shouldShow != visible || (visible && _activeLibraries.isEmpty)) {
+        return;
+      }
+
+      // If the platform call throws, a hide must still reach the platform
+      // because the failed show may already have posted the notification.
+      _published = null;
+      _published = await _updatePlatformNotification(visible);
+    } on Object catch (error) {
+      warn$('Could not update the sync notification: $error');
+      if (_shouldShow == visible && !_disposed) {
+        _retry = Timer(_retryDelay, () {
+          _retry = null;
+          unawaited(_publish());
         });
+      }
+    } finally {
+      _publishing = false;
+      if (_shouldShow != visible) unawaited(_publish());
+    }
+  }
+
+  Future<bool> _updatePlatformNotification(bool visible) async {
+    if (isDesktop) {
+      await _updateDesktopNotification(visible);
+      return visible;
+    }
+    if (!(Platform.isAndroid || Platform.isIOS)) return false;
+    if (visible) {
+      return await _channel.invokeMethod<bool>('show', _title()) ?? false;
+    }
+    await _channel.invokeMethod<void>('hide');
+    return false;
   }
 
   Future<void> _updateDesktopNotification(bool visible) async {
     if (visible) {
       final notification = _desktopNotification ??= LocalNotification(
         identifier: 'rune.peer_library_sync',
-        title: title(),
+        title: _title(),
         silent: true,
       );
       await notification.show();
     } else if (_desktopNotification case final notification?) {
-      _desktopNotification = null;
       await notification.destroy();
+      _desktopNotification = null;
     }
   }
 
@@ -169,6 +230,6 @@ class PeerSyncNotification with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_subscription.cancel());
     _transition?.cancel();
-    if (_visible) _publish(false);
+    _setVisibility(false);
   }
 }

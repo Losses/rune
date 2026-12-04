@@ -50,6 +50,10 @@ class SceneDelegate: FlutterSceneDelegate {}
     let center = UNUserNotificationCenter.current()
     let identifier = "rune.peer_library_sync"
 
+    // A previous process may have ended before removing its notice.
+    center.removePendingNotificationRequests(withIdentifiers: [identifier])
+    center.removeDeliveredNotifications(withIdentifiers: [identifier])
+
     // A fixed identifier lets Flutter replace and remove this notice.
     channel.setMethodCallHandler { call, result in
       Task { @MainActor in
@@ -65,11 +69,15 @@ class SceneDelegate: FlutterSceneDelegate {}
               return
             }
             let status = await center.notificationSettings().authorizationStatus
-            if status == .authorized || status == .provisional {
-              let content = UNMutableNotificationContent()
-              content.title = title
-              try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            guard status == .authorized || status == .provisional else {
+              result(false)
+              return
             }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            result(true)
+            return
 
           // Clear both queued and delivered notices when sync is no longer visible.
           case "hide":

@@ -2,6 +2,8 @@ package ci.not.rune
 
 import android.app.Activity
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.hjq.permissions.OnPermissionCallback
 import com.hjq.permissions.XXPermissions
 import com.hjq.permissions.permission.PermissionLists
@@ -12,15 +14,31 @@ import io.flutter.plugin.common.MethodChannel
 /** Bridges Rune's library permissions to XXPermissions. */
 internal class MediaPermissions(private val activity: Activity, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, "ci.not.rune/media_permissions")
+    private val handler = Handler(Looper.getMainLooper())
+    private val requests = ArrayDeque<Pair<MethodCall, MethodChannel.Result>>()
+    private val resumeRequests = Runnable { startNextRequest() }
     private var pending: MethodChannel.Result? = null
 
+    // Status queries can run immediately. Only one system prompt or settings
+    // screen can be open, so wait for an earlier request before launching one.
     init {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "sdkInt" -> result.success(Build.VERSION.SDK_INT)
-                "isGranted", "request", "openSettings" -> handlePermission(call, result)
+                "isGranted" -> handlePermission(call, result)
+                "request", "openSettings" -> {
+                    requests.addLast(call to result)
+                    startNextRequest()
+                }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun startNextRequest() {
+        while (pending == null && requests.isNotEmpty()) {
+            val (call, result) = requests.removeFirst()
+            handlePermission(call, result)
         }
     }
 
@@ -36,22 +54,24 @@ internal class MediaPermissions(private val activity: Activity, messenger: Binar
             }
         }
 
-        // Return the current state without launching a screen when possible.
-        val granted = XXPermissions.isGrantedPermission(activity, permission)
+        // Answer status queries without opening a screen. Handle failures
+        // here because queued requests may be resumed outside the channel.
+        val granted = try {
+            XXPermissions.isGrantedPermission(activity, permission)
+        } catch (error: Exception) {
+            result.error("PERMISSION_REQUEST", error.message, null)
+            return
+        }
         if (call.method == "isGranted" || granted || activity.isFinishing || activity.isDestroyed) {
             result.success(granted)
             return
         }
-        if (pending != null) {
-            result.error("PERMISSION_BUSY", "A permission request is already open", null)
-            return
-        }
-
-        // Complete the method after the OS prompt or settings page returns.
+        // Start the next request after XXPermissions has finished its callback.
         val callback = OnPermissionCallback { _, denied ->
             if (pending === result) {
                 pending = null
                 result.success(denied.isEmpty())
+                handler.post(resumeRequests)
             }
         }
         pending = result
@@ -68,13 +88,17 @@ internal class MediaPermissions(private val activity: Activity, messenger: Binar
             if (pending === result) {
                 pending = null
                 result.error("PERMISSION_REQUEST", error.message, null)
+                handler.post(resumeRequests)
             }
         }
     }
 
     fun detach() {
+        channel.setMethodCallHandler(null)
+        handler.removeCallbacks(resumeRequests)
         pending?.success(false)
         pending = null
-        channel.setMethodCallHandler(null)
+        requests.forEach { (_, result) -> result.success(false) }
+        requests.clear()
     }
 }

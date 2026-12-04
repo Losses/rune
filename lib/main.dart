@@ -158,6 +158,9 @@ void main(List<String> arguments) async {
       warn$('Acrylic shader warm-up failed: $error');
     }
   }
+  // Subscribe before initializing the node, which can start a replica pass
+  // before the Flutter UI is mounted.
+  final peerSyncNotification = PeerSyncNotification();
   await initializeRust(assignRustSignal);
   MediaServerStatusUpdated.rustSignalStream.listen((signal) {
     final failure = signal.message.startupFailure;
@@ -373,7 +376,12 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
 
-  mainLoop(licenseProvider, linuxCustomWindowControls, appScale);
+  mainLoop(
+    licenseProvider,
+    linuxCustomWindowControls,
+    appScale,
+    peerSyncNotification: peerSyncNotification,
+  );
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
   }
@@ -424,12 +432,18 @@ Future<void> _warmupShadersAndExit(List<String> arguments) async {
 void mainLoop(
   LicenseProvider licenseProvider,
   bool linuxCustomWindowControls,
-  AppScaleProvider appScale,
-) {
+  AppScaleProvider appScale, {
+  required PeerSyncNotification peerSyncNotification,
+}) {
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: appScale),
+        Provider(
+          lazy: false,
+          create: (_) => peerSyncNotification,
+          dispose: (_, notification) => notification.dispose(),
+        ),
         ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
@@ -723,7 +737,6 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   late final RemoteConnectionLossHandler _remoteLoss;
   late final RendererLinkLossHandler _rendererLinkLoss;
   late final LibraryShareSyncNotice _shareSyncNotice;
-  late final PeerSyncNotification _peerSyncNotification;
   late final RemoteLibraryReconnectNotice _remoteReconnect;
   late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
@@ -744,9 +757,6 @@ class RuneLifecycleState extends State<RuneLifecycle> {
 
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
-    );
-    _peerSyncNotification = PeerSyncNotification(
-      title: () => AppLocalizations.of(context)?.syncingRemoteLibrary ?? 'Rune',
     );
     final pendingMediaServerFailure = _pendingMediaServerStartupFailure;
     if (pendingMediaServerFailure != null) {
@@ -1003,6 +1013,9 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   void didChangeDependencies() {
     super.didChangeDependencies();
 
+    context.read<PeerSyncNotification?>()?.start(
+      title: () => S.of(context).syncingRemoteLibrary,
+    );
     final libraryPath = context.read<LibraryOpenStateProvider>();
     if (!_startupOpenChecked) {
       _startupOpenChecked = true;
@@ -1048,7 +1061,6 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _remoteLoss.dispose();
     _rendererLinkLoss.dispose();
     _shareSyncNotice.dispose();
-    _peerSyncNotification.dispose();
     _hostedPlayer.dispose();
     _requestFailureSubscription?.cancel();
     for (final subscription in _hostSubscriptions) {
