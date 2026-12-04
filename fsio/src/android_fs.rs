@@ -389,8 +389,9 @@ impl AndroidFsIo {
             Err(error) => return Err(error),
         };
 
-        let db =
-            Connection::open(&sqlite_path).map_err(|e| FileIoError::Database(e.to_string()))?;
+        let db = Connection::open(&sqlite_path).map_err(|e| {
+            FileIoError::Database(format!("{} (path {})", e, sqlite_path.display()))
+        })?;
 
         // Schema v2 caches entry metadata (filename/is_dir/size) so listings
         // don't need a provider IPC per entry. Old caches lack these columns;
