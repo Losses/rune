@@ -21,6 +21,7 @@ pub(crate) struct SourceHandle {
     pub(super) content_length: Option<u64>,
     pub(super) seek_tx: mpsc::Sender<u64>,
     pub(super) notify_read: NotifyRead,
+    pub(super) interrupted: Interrupted,
 }
 
 impl SourceHandle {
@@ -30,6 +31,20 @@ impl SourceHandle {
 
     pub(crate) fn contiguous_end(&self, position: u64) -> u64 {
         self.downloaded.contiguous_end(position)
+    }
+
+    /// Whether every byte of the content is downloaded. With a known length, the downloaded
+    /// ranges cover all of it. A stream of unknown length has no end to check the ranges
+    /// against: it is whole only when it ran from its start to its end in one request, with no
+    /// chunk error, reconnect or seek along the way (see [`Interrupted`]), and one run of bytes.
+    pub(crate) fn has_all_content(&self) -> bool {
+        match self.content_length {
+            Some(length) => self.downloaded.next_gap(0..length).is_none(),
+            None => {
+                !self.interrupted.get()
+                    && self.downloaded.next_gap(0..self.downloaded.end()).is_none()
+            }
+        }
     }
 
     pub(crate) fn is_stream_complete(&self) -> bool {
@@ -208,6 +223,24 @@ impl PositionReached {
     }
 }
 
+/// Whether the download left its single request from the start: a chunk error it skipped, a
+/// reconnect or a seek. With a known length the downloaded ranges tell whether bytes are
+/// missing; with an unknown length nothing else does, since the end of what was downloaded may
+/// not be the end of the content (a body cut short, a seek past the end) and a reconnect to a
+/// server without ranges starts the content again at the writer's position.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Interrupted(Arc<AtomicBool>);
+
+impl Interrupted {
+    pub(super) fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Downloaded(Arc<AssertUnwindSafe<RwLock<RangeSet<u64>>>>);
 
@@ -221,6 +254,11 @@ impl Downloaded {
 
     pub(super) fn get(&self, position: u64) -> Option<Range<u64>> {
         self.0.read().get(&position).cloned()
+    }
+
+    /// One past the last downloaded byte, or 0 when nothing is downloaded.
+    pub(super) fn end(&self) -> u64 {
+        self.0.read().iter().map(|range| range.end).max().unwrap_or(0)
     }
 
     pub(super) fn next_gap(&self, range: Range<u64>) -> Option<Range<u64>> {

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{Future, Stream, StreamExt, TryStream};
 use handle::{
-    DownloadStatus, Downloaded, NotifyRead, PositionReached, RequestedPosition, SourceHandle,
+    DownloadStatus, Downloaded, Interrupted, NotifyRead, PositionReached, RequestedPosition,
+    SourceHandle,
 };
 use tokio::sync::mpsc;
 use tokio::task::yield_now;
@@ -135,6 +136,7 @@ pub(crate) struct Source<S: SourceStream, W: StorageWriter> {
     remaining_bytes: Option<Bytes>,
     cancellation_token: CancellationToken,
     finished: bool,
+    interrupted: Interrupted,
 }
 
 impl<S, W> Source<S, W>
@@ -171,6 +173,7 @@ where
             remaining_bytes: None,
             cancellation_token,
             finished: false,
+            interrupted: Interrupted::default(),
         }
     }
 
@@ -311,6 +314,7 @@ where
 
     async fn handle_reconnect(&mut self, stream: &mut S) -> io::Result<()> {
         warn!("timed out reading next chunk, retrying");
+        self.interrupted.set();
         let pos = self.writer.stream_position()?;
         // We already know there's a network issue if we're attempting a reconnect.
         // A retry policy on the client may cause an exponential backoff to be triggered here, so
@@ -412,6 +416,8 @@ where
             Ok(bytes) => bytes,
             Err(e) => {
                 error!("Error fetching chunk from stream: {e:?}");
+                // The chunk is lost: only the gaps of a known length can tell.
+                self.interrupted.set();
                 if !stream.supports_seek() {
                     // Without seeking, the chunk cannot be fetched again, and the end of the
                     // stream would otherwise look like a normal finish.
@@ -525,6 +531,7 @@ where
     }
 
     async fn seek(&mut self, stream: &mut S, start: u64, end: Option<u64>) -> io::Result<()> {
+        self.interrupted.set();
         stream.seek_range(start, end).await?;
         self.writer.seek(SeekFrom::Start(start))?;
         Ok(())
@@ -608,6 +615,7 @@ where
             position_reached: self.position_reached.clone(),
             seek_tx: self.seek_tx.clone(),
             content_length: self.content_length,
+            interrupted: self.interrupted.clone(),
         }
     }
 }

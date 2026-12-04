@@ -43,6 +43,42 @@ impl StreamHandle {
     }
 }
 
+/// Whether a stream's download ended with every byte of the content, for a reader other than
+/// the stream's own that wants the whole content once it is there (see
+/// [`StreamDownload::completion`]). It does not keep the download going.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    handle: SourceHandle,
+    /// Cancelled by the download task itself once it is gone, after it recorded how it ended;
+    /// not by a cancel, which the task may still be finishing.
+    done: CancellationToken,
+}
+
+impl Completion {
+    /// Whether the download ended and has every byte: it did not fail and was not cancelled,
+    /// and no byte is missing. With a known length the downloaded ranges cover the content; a
+    /// stream of unknown length must also have run from its start to its end without a chunk
+    /// error, reconnect or seek, since nothing else tells whether its end is the content's.
+    pub fn is_complete(&self) -> bool {
+        self.handle.is_stream_complete()
+            && !self.handle.is_failed()
+            && self.handle.has_all_content()
+    }
+
+    /// Whether the download task is gone, however it ended. Once it is, what
+    /// [`Self::is_complete`] says no longer changes: read this first, then that.
+    pub fn is_finished(&self) -> bool {
+        self.done.is_cancelled()
+    }
+
+    /// Wait until the download task is gone, however it ended, and tell whether it left the
+    /// whole content (see [`Self::is_complete`]).
+    pub async fn wait(&self) -> bool {
+        self.done.cancelled().await;
+        self.is_complete()
+    }
+}
+
 /// Represents content streamed from a remote source.
 /// This struct implements [read](https://doc.rust-lang.org/stable/std/io/trait.Read.html)
 /// and [seek](https://doc.rust-lang.org/stable/std/io/trait.Seek.html)
@@ -65,6 +101,8 @@ pub struct StreamDownload<P: StorageProvider> {
     output_reader: P::Reader,
     handle: SourceHandle,
     download_task_cancellation_token: CancellationToken,
+    /// Cancelled once the download task is gone (see [`Completion`]).
+    download_task_done: CancellationToken,
     cancel_on_drop: bool,
     content_length: Option<u64>,
     storage_capacity: Option<usize>,
@@ -377,6 +415,15 @@ impl<P: StorageProvider> StreamDownload<P> {
         }
     }
 
+    /// Returns a [`Completion`] that tells, also after this stream is dropped, whether the
+    /// download ended with the whole content in the storage.
+    pub fn completion(&self) -> Completion {
+        Completion {
+            handle: self.handle.clone(),
+            done: self.download_task_done.clone(),
+        }
+    }
+
     /// Returns the content length of the stream, if available.
     pub fn content_length(&self) -> Option<u64> {
         self.content_length
@@ -405,12 +452,18 @@ impl<P: StorageProvider> StreamDownload<P> {
         let mut source = Source::new(writer, content_length, settings, cancellation_token.clone());
         let handle = source.source_handle();
 
+        let done = CancellationToken::new();
         tokio::spawn({
             let finished = cancellation_token.clone().drop_guard();
+            let done = done.clone().drop_guard();
             async move {
                 let _finished = finished;
                 source.download(stream).await;
                 debug!("download task finished");
+                // How the download ended is recorded before the completion is told it is done.
+                // A task dropped half way never completes, whichever of these goes first.
+                drop(source);
+                drop(done);
             }
         });
 
@@ -418,6 +471,7 @@ impl<P: StorageProvider> StreamDownload<P> {
             output_reader: reader,
             handle,
             download_task_cancellation_token: cancellation_token,
+            download_task_done: done,
             cancel_on_drop,
             content_length,
             storage_capacity,
