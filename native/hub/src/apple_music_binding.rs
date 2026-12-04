@@ -56,7 +56,7 @@ use crate::{
         device_records::device_records_folder,
         folder::prepare_service_library_folder,
         ids::RemoteIdMap,
-        lists::{KeptList, ListSpec, ServiceLists, kept_value, lists_folder},
+        lists::{KeptList, ListSpec, ReadEpoch, ServiceLists, kept_value, lists_folder},
         lrclib::SongQuery,
         reach::Reach,
         registry::{Clock, SignInFailure},
@@ -1430,23 +1430,26 @@ impl AppleMusicBinding {
         let changed = self.tokens.replace(Some(tokens));
         // Counted before the songs Apple did not have are forgotten, so a read under the tokens
         // before that ends now keeps none of its own (see `read_unknown_tracks`).
-        if changed {
+        let epoch = if changed {
             // The reads of the lists under way are left first, as they may be of another account:
             // a sync or an import that takes the changes counted below reads the lists anew, and
             // one that took them before tells the change (see `token_changes`).
-            self.lists.kept.leave_reads();
+            let epoch = self.lists.kept.leave_reads();
             self.token_changes.fetch_add(1, Ordering::SeqCst);
-        }
+            Some(epoch)
+        } else {
+            None
+        };
         let owed = {
             let mut catalog = self.catalog();
             catalog.missing.clear();
             mem::take(&mut catalog.owed)
         };
         apple_music_held::signed_in(self);
-        if changed {
+        if let Some(epoch) = epoch {
             // The storefront belongs to the account, which may be another one.
             self.client.forget_storefront();
-            self.read_again(owed);
+            self.read_again(owed, epoch);
         }
     }
 
@@ -1606,9 +1609,10 @@ impl AppleMusicBinding {
         self.catalog().generation
     }
 
-    /// Reads again in the background, as Apple has them now, the lists that are kept and those
-    /// `owed` names, which were asked for without a sign-in.
-    fn read_again(&self, owed: HashSet<&'static str>) {
+    /// Reads again in the background, as Apple has them now, the lists that were kept before
+    /// `epoch` and those `owed` names, which were asked for without a sign-in. Lists already read
+    /// under `epoch` are not read a second time.
+    fn read_again(&self, owed: HashSet<&'static str>, epoch: ReadEpoch) {
         let Some(binding) = self.this.upgrade() else {
             return;
         };
@@ -1618,50 +1622,51 @@ impl AppleMusicBinding {
         tokio::spawn(async move {
             let now = binding.clock.now();
             let lists = &binding.lists;
-            let wanted = |name: &'static str, kept: bool| owed.contains(name) || kept;
-            let (songs, albums, artists, song_artists, recommendations) = (
-                wanted(SONGS.name, lists.songs.kept(now).await.is_some()),
-                wanted(ALBUMS.name, lists.albums.kept(now).await.is_some()),
-                wanted(ARTISTS.name, lists.artists.kept(now).await.is_some()),
-                wanted(
-                    SONG_ARTISTS.name,
-                    lists.song_artists.kept(now).await.is_some(),
-                ),
-                wanted(
-                    RECOMMENDATIONS.name,
-                    lists.recommendations.kept(now).await.is_some(),
-                ),
-            );
-            let read = async |wanted: bool, name: &str, read: BoxFuture<'_, Option<AppleError>>| {
-                if wanted && let Some(error) = read.await {
+            let read = async |name: &str, read: BoxFuture<'_, Option<AppleError>>| {
+                if let Some(error) = read.await {
                     log::info!("Could not read the Apple Music {name} after the sign-in: {error}");
                 }
             };
             futures::join!(
                 read(
-                    songs,
                     SONGS.name,
-                    lists.songs.current(now).map(Result::err).boxed()
+                    lists
+                        .songs
+                        .read_for_epoch(epoch, now, !owed.contains(SONGS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    albums,
                     ALBUMS.name,
-                    lists.albums.current(now).map(Result::err).boxed()
+                    lists
+                        .albums
+                        .read_for_epoch(epoch, now, !owed.contains(ALBUMS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    artists,
                     ARTISTS.name,
-                    lists.artists.current(now).map(Result::err).boxed()
+                    lists
+                        .artists
+                        .read_for_epoch(epoch, now, !owed.contains(ARTISTS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    song_artists,
                     SONG_ARTISTS.name,
-                    lists.song_artists.current(now).map(Result::err).boxed(),
+                    lists
+                        .song_artists
+                        .read_for_epoch(epoch, now, !owed.contains(SONG_ARTISTS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    recommendations,
                     RECOMMENDATIONS.name,
-                    lists.recommendations.current(now).map(Result::err).boxed(),
+                    lists
+                        .recommendations
+                        .read_for_epoch(epoch, now, !owed.contains(RECOMMENDATIONS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
             );
         });
