@@ -265,7 +265,13 @@ class AssistantWindow {
   /// and rest it at the bottom right of the display's work area.
   void _configure(native.Window window) {
     window.backgroundColor = const native.Color(r: 0, g: 0, b: 0, a: 0);
-    window.setFrameless(true);
+    // On Linux the window is born frameless through Flutter's decorated:false.
+    // nativeapi's setFrameless would also enable its native shadow, which reserves
+    // a 132px gutter around the content and offsets the Flutter child; a transparent
+    // compositor overlay must have neither, so the frameless call is skipped there.
+    if (!Platform.isLinux) {
+      window.setFrameless(true);
+    }
     window.isAlwaysOnTop = true;
     window.isVisibleInTaskbar = false;
     // The assistant watches the music; it must not take focus from the main window.
