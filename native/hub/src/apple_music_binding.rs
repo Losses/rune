@@ -1346,7 +1346,8 @@ impl CoverSource for AppleCovers {
 
 /// The sign-in gate (see `AppleMusicBinding::fence`), held. A write that holds it writes a file
 /// meanwhile, which a slow disk makes slow: a worker of the runtime that waits for it lets the
-/// runtime move its other tasks to other workers first, so they do not wait too.
+/// runtime move its other tasks to other workers first, so they do not wait too. That runtime
+/// must not run the caller in a `LocalSet`, where `block_in_place` panics: the hub runs none.
 fn hold_gate(gate: &Mutex<()>) -> MutexGuard<'_, ()> {
     if let Ok(guard) = gate.try_lock() {
         return guard;

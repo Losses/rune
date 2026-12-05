@@ -234,13 +234,15 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         likes_synced: false,
         account_ids: None,
     };
-    // A sync the sign-in changed under is told as interrupted, however far it went: one that
-    // ended before the change was seen, or one whose write was refused as the sign-in changed,
-    // did not sync the account signed in now.
-    let mut result = match sync.run().await.and_then(|()| sync.check()) {
-        Err(Stop::Apple(AppleError::SignedOut)) if sync.check().is_err() => Err(Stop::Interrupted),
-        result => result,
-    };
+    // A sync the sign-in changed under is told as interrupted, however far it went and however
+    // it failed: one that ended before the change was seen, or one whose write was refused as
+    // the sign-in changed, did not sync the account signed in now. The sign-in is checked once
+    // here, so the sync cannot pass one check and fail a later one: a change after it is told by
+    // the write of the state, which is made under that sign-in alone.
+    let mut result = sync.run().await;
+    if sync.check().is_err() {
+        result = Err(Stop::Interrupted);
+    }
     // What was done is kept: all of it once the sync ended, and what it changed on either side
     // when it stopped, with the base of what it did not reach as it was. Nothing is kept when the
     // sign-in changed, as what was seen may be of two accounts, nor when the account could not be
@@ -248,7 +250,6 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     if (result.is_ok() || sync.wrote)
         && !sync.unsure
         && !matches!(result, Err(Stop::Interrupted))
-        && sync.check().is_ok()
         && let Some(next) = &mut sync.next
     {
         next.synced |= result.is_ok();
@@ -1356,13 +1357,14 @@ impl<'a> SyncRun<'a> {
             .map_or(playlist.group.as_str(), |base| base.group.as_str());
         let apple_group = Self::apple_group(seen, apple, known_group);
         let held = base.as_ref().and_then(|base| base.held_entries(playlist));
-        let merged = merge::merge_tracks(
+        let merged = merge::merge_tracks_awaiting(
             base.as_ref()
                 .zip(base_apple.as_ref())
                 .map(|(base, (confirmed, _))| (confirmed.as_slice(), base.rune_tracks.as_slice())),
             &apple_keys,
             &rune_keys,
             held.as_deref(),
+            &unconfirmed,
             can_edit,
         );
         let name = merge::merge_field(

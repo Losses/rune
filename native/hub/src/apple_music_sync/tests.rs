@@ -6521,3 +6521,31 @@ async fn an_import_whose_confirmation_fails_does_not_note_the_playlists_imported
     flag("nouchg");
     assert!(!binding.rune_playlists.imported().await);
 }
+
+/// R25 review: a song appended that Apple does not show yet, whose entry the user replaced by a
+/// new one of the same song in Rune since, is not appended a second time.
+#[tokio::test]
+async fn a_new_copy_put_in_place_of_one_appended_and_not_shown_yet_is_not_sent_again() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    add_to_road(&binding, &["catalog:102"]).await;
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    assert_eq!(synced(&binding).await.tracks_pushed, 1);
+    // Apple does not show it yet; the user replaces it by a new copy of the same song.
+    let road = rune_playlist(&binding, "Road").await;
+    let sent = road
+        .entries
+        .iter()
+        .find(|entry| entry.track == "catalog:102")
+        .unwrap();
+    binding
+        .rune_playlists
+        .remove_entry(&road.id, &sent.occurrence)
+        .await
+        .unwrap();
+    add_to_road(&binding, &["catalog:102"]).await;
+    let before = apple.server.seen_for("POST", path).len();
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(apple.server.seen_for("POST", path).len(), before);
+}
