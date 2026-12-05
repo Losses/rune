@@ -200,6 +200,19 @@ async fn owner_of(
     Ok((None, playlists))
 }
 
+/// What runs, in a test, before a binding whose config folder it names takes over the records a
+/// removed library left (see `attach`).
+#[cfg(test)]
+pub(crate) type BeforeTakeOver = (
+    std::path::PathBuf,
+    Box<dyn FnMut(&AppleMusicBinding) + Send>,
+);
+
+/// The `BeforeTakeOver` a test set.
+#[cfg(test)]
+pub(crate) static BEFORE_TAKE_OVER: std::sync::Mutex<Vec<BeforeTakeOver>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Tells whose the Rune playlists, mixes and likes removed Apple Music libraries left are, when
 /// the binding's records wait for that (see `prepare`), and takes over those of the account the
 /// binding signs in to: of several, those written to last. Without any, the library starts with
@@ -242,15 +255,30 @@ pub(crate) async fn attach(binding: &AppleMusicBinding) -> (bool, Option<Vec<Lib
         return (false, None);
     }
     if let Some(removed) = owner {
+        #[cfg(test)]
+        for (config_dir, before) in BEFORE_TAKE_OVER.lock().unwrap().iter_mut() {
+            if *config_dir == binding.config_dir {
+                before(binding);
+            }
+        }
         let config_dir = binding.config_dir.clone();
+        // Moved under the sign-in they were told to be of alone: once another signs in, they stay
+        // where they are, and the records keep waiting.
+        let fence = binding.fence(changes);
         let moved = tokio::task::spawn_blocking(move || {
-            take_over_device_records(&config_dir, library_id, removed)
+            fence
+                .run(|| take_over_device_records(&config_dir, library_id, removed))
+                .transpose()
         })
         .await;
         match moved {
-            Ok(Ok(())) => log::info!(
+            Ok(Ok(Some(()))) => log::info!(
                 "Took over the Rune records of the removed Apple Music library {removed} for {library_id}, of the same account"
             ),
+            Ok(Ok(None)) => {
+                log::info!("Did not take over the Rune records left: the sign-in changed");
+                return (false, None);
+            }
             Ok(Err(error)) => {
                 log::warn!("Could not take over the Rune records of {removed}: {error}");
                 return (false, None);

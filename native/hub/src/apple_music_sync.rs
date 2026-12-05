@@ -1306,10 +1306,11 @@ impl<'a> SyncRun<'a> {
     async fn note_request(&mut self, change: impl Fn(&mut SyncState)) -> Result<(), Stop> {
         let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
         change(&mut on_disk);
-        change(self.next());
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
             return Err(Stop::Interrupted);
         }
+        // Kept only once noted on disk: a write never sent is never kept as sent.
+        change(self.next());
         Ok(())
     }
 
@@ -1689,13 +1690,14 @@ impl<'a> SyncRun<'a> {
     /// Notes on disk, beside what the state there holds, the merge `merging` of a Rune playlist
     /// about to be written, which the next sync takes as the base of the playlist if the Rune
     /// playlist is marked as written by it, as when Rune quits before this one notes the base
-    /// (see `take_merges_made`). Of the merges noted before of the playlist, the one the Rune
-    /// playlist is marked as written by, `written`, is kept until this one notes the base; the
-    /// others were never written, and go.
+    /// (see `take_merges_made`). Of the merges noted before of the playlist, on either side,
+    /// the one the Rune playlist is marked as written by, `written`, is kept until this one notes
+    /// the base; the others were never written, and go.
     async fn note_merging(&mut self, merging: Merging, written: Option<&str>) -> Result<(), Stop> {
         let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
         on_disk.merging.retain(|kept| {
-            kept.base.rune_id != merging.base.rune_id || Some(kept.id.as_str()) == written
+            kept.base.rune_id != merging.base.rune_id && kept.base.apple_id != merging.base.apple_id
+                || Some(kept.id.as_str()) == written
         });
         on_disk.merging.push(merging);
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
@@ -2161,7 +2163,6 @@ impl<'a> SyncRun<'a> {
             for (key, ..) in &planned {
                 next.likes_pending.remove(key);
             }
-            next.likes_pending.extend(writes.iter().cloned());
         }
         if !writes.is_empty() {
             self.check()?;

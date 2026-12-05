@@ -122,6 +122,14 @@ impl WriteFence {
         }
     }
 
+    /// Does `work` while the moment is still the one, holding the gate meanwhile, and answers
+    /// what it did; None, and nothing done, once the moment is not. Asked on a thread of its own,
+    /// as the gate is held while the work is done.
+    pub(crate) fn run<A>(&self, work: impl FnOnce() -> A) -> Option<A> {
+        let _held = self.hold()?;
+        Some(work())
+    }
+
     /// The gate, held, while the moment is still the one; None once it is not. Asked on a thread
     /// of its own, as the gate is held while a file is written.
     fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {

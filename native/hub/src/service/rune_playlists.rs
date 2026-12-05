@@ -116,9 +116,9 @@ pub(crate) struct RunePlaylists {
     /// Tells, in a test, whether a write of the sync state fails, by what it writes.
     #[cfg(test)]
     sync_state_fault: std::sync::Mutex<Option<SyncStateFault>>,
-    /// Runs, in a test, before a sync replaces a playlist.
+    /// Runs, in a test, before a sync replaces a playlist or brings one in.
     #[cfg(test)]
-    before_replace: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    before_sync_write: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Tells whether a write of the sync state fails, by what it writes (see
@@ -159,14 +159,23 @@ impl RunePlaylists {
             #[cfg(test)]
             sync_state_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
-            before_replace: std::sync::Mutex::new(None),
+            before_sync_write: std::sync::Mutex::new(None),
         }
     }
 
-    /// Runs `before` before each later replacement of a playlist (see `replace_if_unchanged`).
+    /// Runs `before` before each later replacement of a playlist, or playlist brought in (see
+    /// `replace_if_unchanged`, `bring_in`).
     #[cfg(test)]
-    pub(crate) fn before_replace(&self, before: Option<Box<dyn FnMut() + Send>>) {
-        *self.before_replace.lock().unwrap() = before;
+    pub(crate) fn before_sync_write(&self, before: Option<Box<dyn FnMut() + Send>>) {
+        *self.before_sync_write.lock().unwrap() = before;
+    }
+
+    /// Runs, in a test, what `before_sync_write` asks.
+    fn sync_write_begins(&self) {
+        #[cfg(test)]
+        if let Some(before) = self.before_sync_write.lock().unwrap().as_mut() {
+            before();
+        }
     }
 
     /// Applies `change` to the playlists as the store does, while the moment `fence` stands for
@@ -427,6 +436,7 @@ impl RunePlaylists {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("A playlist brought in names none it came from"))?;
         let from = from.as_str();
+        self.sync_write_begins();
         let mut noted = self.noted_imports().await;
         if noted.contains(from) {
             return Ok(None);
@@ -588,10 +598,7 @@ impl RunePlaylists {
         replacement: Option<StoredPlaylist>,
         fence: Option<WriteFence>,
     ) -> Result<bool> {
-        #[cfg(test)]
-        if let Some(before) = self.before_replace.lock().unwrap().as_mut() {
-            before();
-        }
+        self.sync_write_begins();
         self.change_under(fence, move |playlists| {
             let Some(index) = playlists.iter().position(|kept| *kept == expected) else {
                 return Ok(false);
