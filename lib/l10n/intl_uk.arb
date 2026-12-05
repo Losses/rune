@@ -1868,5 +1868,20 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM пропущено, тому частина невикористаного простору може залишитися.",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Рядок, що додається до результату обслуговування, коли VACUUM не виконано."
-  }
+  },
+  "agentNothingPlaying": "Зараз нічого не відтворюється.",
+  "agentOptionsPrompt": "Що мені зробити?",
+  "agentOptionDance": "Танцювати під музику",
+  "agentOptionNap": "Здрімати",
+  "agentOptionAnnounce": "Оголошувати зміну треку",
+  "agentAnnounceTrack": "Зараз грає: {title} — {artist}",
+  "agentAnnounceTrackNoArtist": "Зараз грає: {title}",
+  "assistant": "Асистент",
+  "assistantSubtitle": "Настільний агент поруч із плеєром.",
+  "assistantEnable": "Показувати настільного агента",
+  "assistantEnableSubtitle": "Прозоре вікно, у якому персонаж спостерігає за музикою.",
+  "assistantCharacter": "Персонаж",
+  "assistantCharacterSubtitle": "Персонаж, який малює вікно агента.",
+  "assistantAnnounce": "Оголошувати зміну треку",
+  "assistantAnnounceSubtitle": "Агент називає назву й виконавця кожного нового треку у своїй бульбашці."
 }

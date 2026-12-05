@@ -1870,5 +1870,20 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM è stato saltato, quindi potrebbe rimanere spazio inutilizzato.",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Riga aggiunta al risultato della manutenzione quando VACUUM non è stato eseguito."
-  }
+  },
+  "agentNothingPlaying": "Al momento non è in riproduzione nulla.",
+  "agentOptionsPrompt": "Cosa vuoi che faccia?",
+  "agentOptionDance": "Ballare a ritmo di musica",
+  "agentOptionNap": "Fare un pisolino",
+  "agentOptionAnnounce": "Annunciare i cambi di brano",
+  "agentAnnounceTrack": "In riproduzione: {title} di {artist}",
+  "agentAnnounceTrackNoArtist": "In riproduzione: {title}",
+  "assistant": "Assistente",
+  "assistantSubtitle": "L’agente desktop accanto al lettore.",
+  "assistantEnable": "Mostra l’agente desktop",
+  "assistantEnableSubtitle": "Una finestra trasparente con il personaggio che osserva la musica.",
+  "assistantCharacter": "Personaggio",
+  "assistantCharacterSubtitle": "Il personaggio disegnato dalla finestra dell’agente.",
+  "assistantAnnounce": "Annunciare i cambi di brano",
+  "assistantAnnounceSubtitle": "L’agente dice titolo e artista di ogni nuovo brano nella sua nuvoletta."
 }

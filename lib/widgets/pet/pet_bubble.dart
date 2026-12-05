@@ -1,0 +1,674 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/widgets.dart';
+import 'package:material_symbols_icons/symbols.dart';
+import 'package:provider/provider.dart';
+
+import '../../bindings/bindings.dart';
+import '../../providers/status.dart';
+import '../../utils/api/get_liked.dart';
+import '../../utils/api/play_mode.dart';
+import '../../utils/api/play_next.dart';
+import '../../utils/api/play_pause.dart';
+import '../../utils/api/play_play.dart';
+import '../../utils/api/play_previous.dart';
+import '../../utils/api/set_liked.dart';
+import '../../utils/l10n.dart';
+import '../../utils/playing_item.dart';
+import '../../utils/process_cover_art_path.dart';
+import '../../utils/rune_log.dart';
+import '../playback_controller/playback_mode_button.dart';
+
+/// What the agent's bubble shows. One mechanism opens, sizes and dismisses all
+/// of them: the media card, the dialogue and the options.
+sealed class PetBubbleContent {
+  const PetBubbleContent();
+
+  /// The box the bubble occupies above the character, in logical pixels.
+  Size get boxSize;
+}
+
+/// The now-playing card: the cover, the title and artist, the position and the
+/// transport controls, as the reference card lays them out.
+class PetMediaBubble extends PetBubbleContent {
+  const PetMediaBubble();
+
+  @override
+  Size get boxSize => const Size(340, 132);
+}
+
+/// A line of speech, as an announcement or a greeting.
+class PetDialogueBubble extends PetBubbleContent {
+  final String text;
+
+  const PetDialogueBubble(this.text);
+
+  @override
+  Size get boxSize => const Size(260, 110);
+}
+
+/// One choice in the options bubble. A checkbox carries a square marker and
+/// toggles; a radio carries the crystal ball and selects one of its group.
+class PetOption {
+  final String label;
+  final bool checkbox;
+  final bool selected;
+  final void Function(bool selected)? onChanged;
+
+  const PetOption({
+    required this.label,
+    this.checkbox = false,
+    this.selected = false,
+    this.onChanged,
+  });
+}
+
+/// A prompt with choices, as the reference letter lays them out.
+class PetOptionsBubble extends PetBubbleContent {
+  final String prompt;
+  final List<PetOption> options;
+
+  const PetOptionsBubble({required this.prompt, required this.options});
+
+  @override
+  Size get boxSize => const Size(280, 190);
+}
+
+/// Holds the bubble the agent shows, if any. The window watches it to grow and
+/// clamp itself; a click toggles it and a lost focus hides it.
+class PetBubbleController extends ChangeNotifier {
+  PetBubbleContent? _content;
+
+  PetBubbleContent? get content => _content;
+  bool get isOpen => _content != null;
+
+  void show(PetBubbleContent content) {
+    _content = content;
+    notifyListeners();
+  }
+
+  void hide() {
+    if (_content == null) return;
+    _content = null;
+    notifyListeners();
+  }
+
+  /// Open [content], or close the bubble when one of its kind is already open.
+  void toggle(PetBubbleContent content) {
+    if (_content != null && _content.runtimeType == content.runtimeType) {
+      hide();
+    } else {
+      show(content);
+    }
+  }
+}
+
+/// The bubble itself: a pale speech box with a tail for dialogue and options,
+/// a plain cream card for the media. It fills the box the layout gave it.
+class PetBubble extends StatelessWidget {
+  final PetBubbleContent content;
+
+  const PetBubble({super.key, required this.content});
+
+  @override
+  Widget build(BuildContext context) {
+    final content = this.content;
+    return switch (content) {
+      PetMediaBubble() => const _MediaCard(),
+      PetDialogueBubble() => _SpeechBox(child: _Dialogue(text: content.text)),
+      PetOptionsBubble() => _SpeechBox(
+        child: _Options(prompt: content.prompt, options: content.options),
+      ),
+    };
+  }
+}
+
+const Color _paper = Color(0xFFFFF9C9);
+const Color _ink = Color(0xFF1A1A1A);
+const Color _card = Color(0xFFF5F1E8);
+
+/// The pale-yellow speech box with the black border and the tail that points
+/// down at the character, as the reference letter draws it.
+class _SpeechBox extends StatelessWidget {
+  final Widget child;
+
+  const _SpeechBox({required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: -12,
+          height: 13,
+          child: CustomPaint(painter: _TailPainter()),
+        ),
+        Container(
+          decoration: BoxDecoration(
+            color: _paper,
+            border: Border.all(color: _ink, width: 1.6),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          child: child,
+        ),
+      ],
+    );
+  }
+}
+
+class _TailPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mid = size.width / 2;
+    final path = Path()
+      ..moveTo(mid - 9, 0)
+      ..lineTo(mid - 1, size.height)
+      ..lineTo(mid + 8, 0);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = _paper
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = _ink
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6
+        ..strokeJoin = StrokeJoin.round,
+    );
+    // The box's own border covers the tail's mouth.
+    canvas.drawRect(
+      Rect.fromLTWH(mid - 9, -1, 17, 2),
+      Paint()..color = _paper,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _TailPainter oldDelegate) => false;
+}
+
+class _Dialogue extends StatelessWidget {
+  final String text;
+
+  const _Dialogue({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.topLeft,
+      child: Text(
+        text,
+        maxLines: 5,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(color: _ink, fontSize: 13, height: 1.35),
+      ),
+    );
+  }
+}
+
+class _Options extends StatelessWidget {
+  final String prompt;
+  final List<PetOption> options;
+
+  const _Options({required this.prompt, required this.options});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          prompt,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(color: _ink, fontSize: 13, height: 1.3),
+        ),
+        const SizedBox(height: 8),
+        for (final option in options)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 7),
+            child: _OptionRow(option: option),
+          ),
+      ],
+    );
+  }
+}
+
+class _OptionRow extends StatelessWidget {
+  final PetOption option;
+
+  const _OptionRow({required this.option});
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => option.onChanged?.call(!option.selected),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: option.checkbox
+                ? _SquareMarker(checked: option.selected)
+                : _CrystalBallMarker(selected: option.selected),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              option.label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _ink, fontSize: 13, height: 1.25),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The crystal ball: a glossy blue sphere. It brightens under the pointer and
+/// darkens while pressed; the selected one carries the brighter gloss.
+class _CrystalBallMarker extends StatefulWidget {
+  final bool selected;
+
+  const _CrystalBallMarker({required this.selected});
+
+  @override
+  State<_CrystalBallMarker> createState() => _CrystalBallMarkerState();
+}
+
+class _CrystalBallMarkerState extends State<_CrystalBallMarker> {
+  bool _hover = false;
+  bool _press = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final light = _press
+        ? const Color(0xFF1D4FA8)
+        : _hover || widget.selected
+        ? const Color(0xFF6FA8FF)
+        : const Color(0xFF3F76D8);
+    final dark = _press
+        ? const Color(0xFF0A2450)
+        : _hover || widget.selected
+        ? const Color(0xFF2A5CB8)
+        : const Color(0xFF173E8C);
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() {
+        _hover = false;
+        _press = false;
+      }),
+      child: GestureDetector(
+        onTapDown: (_) => setState(() => _press = true),
+        onTapUp: (_) => setState(() => _press = false),
+        onTapCancel: () => setState(() => _press = false),
+        child: Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: _ink, width: 1),
+            gradient: RadialGradient(
+              center: const Alignment(-0.4, -0.5),
+              radius: 0.9,
+              colors: [light, dark],
+            ),
+          ),
+          child: Align(
+            alignment: const Alignment(-0.35, -0.45),
+            child: Container(
+              width: 4,
+              height: 3,
+              decoration: BoxDecoration(
+                color: const Color(0xE6FFFFFF),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The checkbox's square marker: a white box with the black border, ticked
+/// when checked.
+class _SquareMarker extends StatelessWidget {
+  final bool checked;
+
+  const _SquareMarker({required this.checked});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 14,
+      height: 14,
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFFFFF),
+        border: Border.all(color: _ink, width: 1.2),
+        borderRadius: BorderRadius.circular(2),
+      ),
+      child: checked
+          ? const Icon(Symbols.check, size: 11, color: _ink)
+          : null,
+    );
+  }
+}
+
+/// The now-playing card of the reference: cover at the left, the title and
+/// artist, the position bar and the transport row at the right.
+class _MediaCard extends StatelessWidget {
+  const _MediaCard();
+
+  @override
+  Widget build(BuildContext context) {
+    final status = context.watch<PlaybackStatusProvider>().playbackStatus;
+    final title = status.title;
+    return Container(
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(width: 132, child: _Cover(path: status.coverArtPath)),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title ?? S.of(context).agentNothingPlaying,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: _ink,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    status.artist ?? '',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF6B6B6B),
+                      fontSize: 12,
+                    ),
+                  ),
+                  const Spacer(),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _PositionBar(
+                          fraction: status.progressPercentage,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _clock(status.progressSeconds),
+                        style: const TextStyle(
+                          color: Color(0xFF6B6B6B),
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  _TransportRow(status: status),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+String _clock(double seconds) {
+  final whole = seconds.floor();
+  final minutes = whole ~/ 60;
+  final rest = whole % 60;
+  return '$minutes:${rest.toString().padLeft(2, '0')}';
+}
+
+class _Cover extends StatefulWidget {
+  final String? path;
+
+  const _Cover({required this.path});
+
+  @override
+  State<_Cover> createState() => _CoverState();
+}
+
+class _CoverState extends State<_Cover> {
+  String? _local;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant _Cover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) _resolve();
+  }
+
+  Future<void> _resolve() async {
+    final generation = ++_generation;
+    final path = widget.path;
+    if (path == null || path.isEmpty) {
+      if (mounted) setState(() => _local = null);
+      return;
+    }
+    try {
+      final local = await processCoverArtPath(path);
+      if (mounted && generation == _generation) {
+        setState(() => _local = local);
+      }
+    } on Object catch (error) {
+      warn$('Could not load the agent cover art: $error');
+      if (mounted && generation == _generation) {
+        setState(() => _local = null);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final local = _local;
+    if (local == null) {
+      return const ColoredBox(color: Color(0xFFE4DFD2));
+    }
+    return Image.file(
+      File(local),
+      fit: BoxFit.cover,
+      errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFFE4DFD2)),
+    );
+  }
+}
+
+class _PositionBar extends StatelessWidget {
+  final double fraction;
+
+  const _PositionBar({required this.fraction});
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 3,
+      child: Stack(
+        children: [
+          Container(color: const Color(0xFFD8D2C4)),
+          FractionallySizedBox(
+            widthFactor: fraction.clamp(0.0, 1.0),
+            child: Container(color: const Color(0xFFC0392B)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TransportRow extends StatelessWidget {
+  final PlaybackStatusState status;
+
+  const _TransportRow({required this.status});
+
+  @override
+  Widget build(BuildContext context) {
+    final mode = status.playbackMode;
+    final playing = status.state == PlaybackState.playing;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        _CardButton(
+          icon: mode == null ? Symbols.repeat : modeToIcon(mode),
+          onPressed: mode == null
+              ? null
+              : () => playMode(nextMode(mode)),
+        ),
+        _CardButton(icon: Symbols.skip_previous, onPressed: playPrevious),
+        _CardButton(
+          icon: playing ? Symbols.pause : Symbols.play_arrow,
+          onPressed: playing ? playPause : playPlay,
+        ),
+        _CardButton(icon: Symbols.skip_next, onPressed: playNext),
+        PetLikeButton(
+          item: context.watch<PlaybackStatusProvider>().playingItem,
+        ),
+      ],
+    );
+  }
+}
+
+class _CardButton extends StatefulWidget {
+  final IconData icon;
+  final void Function()? onPressed;
+
+  const _CardButton({required this.icon, required this.onPressed});
+
+  @override
+  State<_CardButton> createState() => _CardButtonState();
+}
+
+class _CardButtonState extends State<_CardButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      cursor: widget.onPressed == null
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onPressed,
+        child: Padding(
+          padding: const EdgeInsets.all(3),
+          child: Icon(
+            widget.icon,
+            size: 16,
+            color: _hover ? _ink : const Color(0xFF333333),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The card's heart: it reads the item's like and writes its toggle, without
+/// the main window's capability providers. The injected readers stand in for
+/// rinf's in tests.
+class PetLikeButton extends StatefulWidget {
+  final PlayingItem? item;
+  final Future<bool> Function(PlayingItem item)? fetchLiked;
+  final Future<bool> Function(PlayingItem item, bool liked)? writeLiked;
+
+  const PetLikeButton({
+    super.key,
+    required this.item,
+    this.fetchLiked,
+    this.writeLiked,
+  });
+
+  @override
+  State<PetLikeButton> createState() => _PetLikeButtonState();
+}
+
+class _PetLikeButtonState extends State<PetLikeButton> {
+  bool _liked = false;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetch();
+  }
+
+  @override
+  void didUpdateWidget(covariant PetLikeButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item != widget.item) {
+      _liked = false;
+      _fetch();
+    }
+  }
+
+  Future<void> _fetch() async {
+    final generation = ++_generation;
+    final item = widget.item;
+    if (item == null || item.independentFile != null) return;
+    try {
+      final liked = await (widget.fetchLiked?.call(item) ?? getLiked(item));
+      if (mounted && generation == _generation) {
+        setState(() => _liked = liked);
+      }
+    } on Object catch (error) {
+      warn$('Could not read the like of the agent track: $error');
+    }
+  }
+
+  Future<void> _toggle() async {
+    final generation = ++_generation;
+    final item = widget.item;
+    if (item == null || item.independentFile != null) return;
+    try {
+      final liked = await (widget.writeLiked?.call(item, !_liked) ??
+          setLiked(item, !_liked));
+      if (mounted && generation == _generation) {
+        setState(() => _liked = liked);
+      }
+    } on Object catch (error) {
+      warn$('Could not set the like of the agent track: $error');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _CardButton(
+      icon: Symbols.favorite,
+      onPressed: widget.item == null ? null : () => unawaited(_toggle()),
+    );
+  }
+}

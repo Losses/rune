@@ -393,11 +393,23 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
 
+  // The agent window shares these so it reads the same track and declares the
+  // same cover-color capability, without a second provider's side effects.
+  final playingItemCapabilities = PlayingItemCapabilitiesProvider();
+  final playbackStatus = PlaybackStatusProvider(
+    colorCapability: (item) => playingItemCapabilities.capabilityFor(
+      item,
+      (c) => c.getPrimaryColorByTrackIdRequest,
+    ),
+  );
+
   mainLoop(
     licenseProvider,
     linuxCustomWindowControls,
     appScale,
     peerSyncNotification: peerSyncNotification,
+    playbackStatus: playbackStatus,
+    playingItemCapabilities: playingItemCapabilities,
   );
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
@@ -406,7 +418,7 @@ void main(List<String> arguments) async {
   // The desktop agent watches the music from its own transparent window beside
   // the main one. It opens after the main window so it never takes the focus.
   if (isDesktop && !isHeadlessLinux) {
-    unawaited(openPetWindow());
+    unawaited(openPetWindow(status: playbackStatus));
   }
 
   bool? storedFullScreen = await settingsManager.getValue<bool>(
@@ -457,6 +469,8 @@ void mainLoop(
   bool linuxCustomWindowControls,
   AppScaleProvider appScale, {
   required PeerSyncNotification peerSyncNotification,
+  required PlaybackStatusProvider playbackStatus,
+  required PlayingItemCapabilitiesProvider playingItemCapabilities,
 }) {
   runApp(
     MultiProvider(
@@ -485,10 +499,7 @@ void mainLoop(
           lazy: false,
           create: (_) => RequestCapabilitiesProvider(),
         ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => PlayingItemCapabilitiesProvider(),
-        ),
+        ChangeNotifierProvider.value(value: playingItemCapabilities),
         ChangeNotifierProvider(
           lazy: false,
           create: (_) => ControllersProvider(),
@@ -498,21 +509,7 @@ void mainLoop(
           create: (context) =>
               ScreenSizeProvider(context.read<AppScaleProvider>()),
         ),
-        ChangeNotifierProvider(
-          lazy: false,
-          // The theme follows the cover only of an item whose library gives
-          // its color.
-          create: (context) {
-            final capabilities = context
-                .read<PlayingItemCapabilitiesProvider>();
-            return PlaybackStatusProvider(
-              colorCapability: (item) => capabilities.capabilityFor(
-                item,
-                (c) => c.getPrimaryColorByTrackIdRequest,
-              ),
-            );
-          },
-        ),
+        ChangeNotifierProvider.value(value: playbackStatus),
         ChangeNotifierProvider.value(value: libraryRegistry),
         Provider(create: (_) => LocalFolderPickerProvider()),
         // The hub keeps the sign-ins made on this device in memory only, so

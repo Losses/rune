@@ -1956,5 +1956,20 @@
   "syncInterruptedTimeout": "Android 已達每日資料同步時間上限，結束了背景同步。回到 Rune 前景後上限會重設。",
   "@syncInterruptedTimeout": {
     "description": "Android 依資料同步時間上限結束同步服務時顯示的說明。"
-  }
+  },
+  "agentNothingPlaying": "現在沒有播放任何曲目。",
+  "agentOptionsPrompt": "你想讓我做什麼？",
+  "agentOptionDance": "隨著音樂跳舞",
+  "agentOptionNap": "睡個午覺",
+  "agentOptionAnnounce": "播報曲目變更",
+  "agentAnnounceTrack": "正在播放：{artist} 的 {title}",
+  "agentAnnounceTrackNoArtist": "正在播放：{title}",
+  "assistant": "助理",
+  "assistantSubtitle": "播放器旁的桌面助理。",
+  "assistantEnable": "顯示桌面助理",
+  "assistantEnableSubtitle": "一個透明視窗，讓角色在一旁看著音樂。",
+  "assistantCharacter": "角色",
+  "assistantCharacterSubtitle": "助理視窗繪製的角色。",
+  "assistantAnnounce": "播報曲目變更",
+  "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。"
 }

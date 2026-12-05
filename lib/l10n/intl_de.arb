@@ -1868,5 +1868,20 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM wurde übersprungen, daher kann ungenutzter Speicherplatz verbleiben.",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Zeile, die an das Wartungsergebnis angehängt wird, wenn VACUUM nicht ausgeführt wurde."
-  }
+  },
+  "agentNothingPlaying": "Gerade wird nichts abgespielt.",
+  "agentOptionsPrompt": "Was soll ich für dich tun?",
+  "agentOptionDance": "Zur Musik mittanzen",
+  "agentOptionNap": "Ein Nickerchen machen",
+  "agentOptionAnnounce": "Titelwechsel ankündigen",
+  "agentAnnounceTrack": "Jetzt läuft: {title} von {artist}",
+  "agentAnnounceTrackNoArtist": "Jetzt läuft: {title}",
+  "assistant": "Assistent",
+  "assistantSubtitle": "Der Desktop-Agent neben dem Player.",
+  "assistantEnable": "Desktop-Agent anzeigen",
+  "assistantEnableSubtitle": "Ein transparentes Fenster, in dem die Figur die Musik beobachtet.",
+  "assistantCharacter": "Figur",
+  "assistantCharacterSubtitle": "Die Figur, die das Agent-Fenster zeichnet.",
+  "assistantAnnounce": "Titelwechsel ankündigen",
+  "assistantAnnounceSubtitle": "Der Agent nennt Titel und Interpret jedes neuen Stücks in seiner Sprechblase."
 }

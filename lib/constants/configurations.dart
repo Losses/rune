@@ -234,3 +234,8 @@ const kVisualizerShadersWarmedKey = 'visualizer_shaders_warmed';
 const kInterfaceScaleKey = 'interface_scale';
 
 const kOfflineCleanupDefaultKey = "offline_cleanup_default";
+
+/// Whether the desktop agent announces each new track's title and artist in its
+/// bubble. Off by default; the Assistant settings page and the agent's options
+/// bubble both write it.
+const kAgentAnnounceTrackKey = 'agent_announce_track';

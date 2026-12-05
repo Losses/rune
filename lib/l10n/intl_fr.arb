@@ -1870,5 +1870,20 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM a été ignoré ; de l'espace inutilisé peut subsister.",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Ligne ajoutée au résultat de la maintenance quand VACUUM n'a pas été exécuté."
-  }
+  },
+  "agentNothingPlaying": "Rien n’est en lecture pour le moment.",
+  "agentOptionsPrompt": "Que voulez-vous que je fasse ?",
+  "agentOptionDance": "Danser au rythme de la musique",
+  "agentOptionNap": "Faire une sieste",
+  "agentOptionAnnounce": "Annoncer les changements de piste",
+  "agentAnnounceTrack": "Lecture en cours : {title} par {artist}",
+  "agentAnnounceTrackNoArtist": "Lecture en cours : {title}",
+  "assistant": "Assistant",
+  "assistantSubtitle": "L’agent de bureau à côté du lecteur.",
+  "assistantEnable": "Afficher l’agent de bureau",
+  "assistantEnableSubtitle": "Une fenêtre transparente où le personnage regarde la musique.",
+  "assistantCharacter": "Personnage",
+  "assistantCharacterSubtitle": "Le personnage dessiné par la fenêtre de l’agent.",
+  "assistantAnnounce": "Annoncer les changements de piste",
+  "assistantAnnounceSubtitle": "L’agent annonce le titre et l’artiste de chaque nouvelle piste dans sa bulle."
 }

@@ -7,19 +7,36 @@ import 'package:flutter/widgets.dart' hide Characters;
 import 'package:nativeapi/nativeapi.dart' as native;
 import 'package:window_manager/windowing.dart';
 
+import '../../config/theme.dart';
+import '../../constants/configurations.dart';
+import '../../constants/settings_manager.dart';
+import '../../l10n/app_localizations.dart';
+import '../../providers/status.dart';
 import '../../utils/character.dart';
+import '../../utils/locale.dart';
 import '../../utils/rune_log.dart';
+import 'pet_announce.dart';
 import 'pet_app.dart';
+import 'pet_bounds.dart';
+import 'pet_bubble.dart';
+import 'pet_groove.dart';
 
 /// The desktop agent window the app opened, if any. The app keeps it here so a
 /// later package can dismiss it or attach its pointer and focus listeners.
 PetWindow? $petWindow;
 
 /// Open the desktop agent window on a desktop that can show a second window.
-/// Does nothing on the kiosk's headless Linux or off desktop.
-Future<void> openPetWindow() async {
+/// Does nothing on the kiosk's headless Linux or off desktop. [status] is the
+/// main window's playback provider, shared so the agent reads the same track.
+Future<void> openPetWindow({
+  required PlaybackStatusProvider status,
+  String characterName = 'Bellamy',
+}) async {
   if ($petWindow != null) return;
-  $petWindow = await PetWindow.open();
+  $petWindow = await PetWindow.open(
+    status: status,
+    characterName: characterName,
+  );
 }
 
 /// The content size of the agent window, in logical pixels. The sheep's canvas
@@ -36,37 +53,56 @@ const Size kPetWindowSize = Size(240, 220);
 /// only the sheep shows. It does not activate on show, so it never steals focus
 /// from the main window.
 ///
-/// The pointer events (click, double click, drag) and the focus-loss dismissal
-/// come in a later package; [nativeWindow] and [controller] are exposed so that
-/// package can attach its listeners.
+/// The window hosts the character and its bubble together, sized by
+/// [AgentWindowLayout]. A click toggles the now-playing card, a double click the
+/// options, a drag moves the window (clamped to the display work area), and a
+/// lost focus hides the bubble. The groove dances to the visualizer's music and
+/// the announcer speaks each new track while the announce setting is on.
 class PetWindow {
   WindowController? _controller;
   native.Window? _nativeWindow;
   Character? _character;
+  String _characterName = 'Bellamy';
   bool _disposed = false;
+
+  final PetBubbleController _bubble = PetBubbleController();
+  PetGroove? _groove;
+  AgentAnnouncer? _announcer;
+  StreamSubscription? _announceSetting;
+  native.ListenerId? _nativeListener;
+  AgentWindowLayout _layout = agentWindowLayout(characterSize: kPetWindowSize);
+  bool _announceEnabled = false;
 
   /// The Flutter window controller backing the agent window, once opened.
   WindowController? get controller => _controller;
 
-  /// The native window backing the agent window, once opened. A later package
-  /// attaches its pointer and focus listeners here.
+  /// The native window backing the agent window, once opened.
   native.Window? get nativeWindow => _nativeWindow;
 
   /// The character the window draws, once loaded.
   Character? get character => _character;
 
+  /// The bubble the agent shows, if any.
+  PetBubbleController get bubble => _bubble;
+
+  /// Whether the agent announces track changes right now.
+  bool get announceEnabled => _announceEnabled;
+
   /// Whether the window is open.
   bool get isOpen => _controller != null && !_disposed;
 
-  /// Bring up the agent window and load Bellamy into it.
+  /// Bring up the agent window and load [characterName] into it.
   ///
   /// Returns the opened window, or null when the platform cannot create a
   /// second window (the kiosk's headless Linux, or a platform without the
   /// windowing API). A failure here is logged and leaves the app running.
-  static Future<PetWindow?> open() async {
+  static Future<PetWindow?> open({
+    required PlaybackStatusProvider status,
+    String characterName = 'Bellamy',
+  }) async {
     final window = PetWindow._();
     try {
-      await window._open();
+      await window._open(status, characterName);
       return window;
     } on Object catch (error) {
       warn$('Could not open the desktop agent window: $error');
@@ -77,14 +113,23 @@ class PetWindow {
 
   PetWindow._();
 
-  Future<void> _open() async {
-    final character = await Characters().load('Bellamy');
+  Future<void> _open(PlaybackStatusProvider status, String characterName) async {
+    _characterName = characterName;
+    final character = await Characters().load(characterName);
     _character = character;
 
+    _announceEnabled =
+        await $settingsManager.getValue<bool>(kAgentAnnounceTrackKey) ?? false;
+    _announceSetting = $settingsManager.listenValue<bool>(
+      kAgentAnnounceTrackKey,
+      (value) => _announceEnabled = value ?? false,
+    );
+
+    _layout = agentWindowLayout(characterSize: kPetWindowSize);
     final controller = WindowController(
-      size: kPetWindowSize,
-      title: 'Bellamy',
-      delegate: _PetWindowDelegate(),
+      size: _layout.size,
+      title: characterName,
+      delegate: _PetWindowDelegate(onClose: () => unawaited(dispose())),
     );
     _controller = controller;
 
@@ -92,10 +137,35 @@ class PetWindow {
     _nativeWindow = nativeWindow;
     if (nativeWindow != null) {
       _configure(nativeWindow);
+      _nativeListener = nativeWindow.addListener(_onNativeEvent);
     }
 
+    _bubble.addListener(_onBubbleChanged);
+
+    final locale = _agentLocale();
     runWidget(
-      Window(controller: controller, child: PetApp(character: character)),
+      Window(
+        controller: controller,
+        child: PetApp(
+          character: character,
+          bubble: _bubble,
+          status: status,
+          characterSize: kPetWindowSize,
+          locale: locale,
+          onDrag: _dragBy,
+          announceEnabled: () => _announceEnabled,
+          onAnnounceChanged: _setAnnounce,
+        ),
+      ),
+    );
+
+    _groove = PetGroove(character: character);
+    _announcer = AgentAnnouncer(
+      character: character,
+      status: status,
+      bubble: _bubble,
+      enabled: () => _announceEnabled,
+      l10n: () => lookupAppLocalizations(locale),
     );
 
     nativeWindow?.showInactive();
@@ -103,7 +173,7 @@ class PetWindow {
   }
 
   /// Make the window transparent, frameless, always-on-top and skip-taskbar,
-  /// and rest it at the bottom right of the primary display's work area.
+  /// and rest it at the bottom right of the display's work area.
   void _configure(native.Window window) {
     window.backgroundColor = const native.Color(r: 0, g: 0, b: 0, a: 0);
     window.setFrameless(true);
@@ -115,19 +185,158 @@ class PetWindow {
   }
 
   void _restAtBottomRight(native.Window window) {
-    final display = native.DisplayManager.instance.getPrimary();
+    final display = _displayFor(window);
     if (display == null) return;
     final area = display.workArea;
+    final scale = display.scaleFactor;
     const margin = 24.0;
-    final x = area.x + area.width - kPetWindowSize.width - margin;
-    final y = area.y + area.height - kPetWindowSize.height - margin;
-    window.position = native.Point(x: x, y: y);
+    final size = _layout.size * scale;
+    final origin = Offset(
+      area.x + area.width - size.width - margin * scale,
+      area.y + area.height - size.height - margin * scale,
+    );
+    final clamped = clampRectToArea(origin & size, area.toRect());
+    window.position = native.Point(x: clamped.left, y: clamped.top);
+    display.dispose();
+  }
+
+  void _onNativeEvent(native.WindowEvent event) {
+    if (_disposed) return;
+    if (event is native.WindowBlurredEvent) {
+      _bubble.hide();
+    } else if (event is native.WindowScaleFactorChangedEvent) {
+      _reclamp();
+    }
+  }
+
+  /// Grow or shrink the window for the bubble, keeping the character where it
+  /// stood and the whole window inside the display work area.
+  void _onBubbleChanged() {
+    if (_disposed) return;
+    final controller = _controller;
+    if (controller == null) return;
+    final oldLayout = _layout;
+    final newLayout = agentWindowLayout(
+      characterSize: kPetWindowSize,
+      bubbleSize: _bubble.content?.boxSize,
+    );
+    _layout = newLayout;
+    controller.setSize(newLayout.size);
+
+    final window = _nativeWindow;
+    if (window == null) return;
+    final display = _displayFor(window);
+    if (display == null) return;
+    final scale = display.scaleFactor;
+    final area = display.workArea.toRect();
+    final origin = originForLayoutChange(
+      oldOrigin: window.position.toOffset(),
+      oldLayout: oldLayout,
+      newLayout: newLayout,
+      scaleFactor: scale,
+    );
+    final clamped = clampRectToArea(origin & (newLayout.size * scale), area);
+    window.position = native.Point(x: clamped.left, y: clamped.top);
+    display.dispose();
+  }
+
+  /// Move the window by a pointer drag, in logical pixels, clamped so neither
+  /// the character nor the bubble leaves the display work area.
+  void _dragBy(Offset delta) {
+    if (_disposed) return;
+    final window = _nativeWindow;
+    if (window == null) return;
+    final display = _displayFor(window);
+    final scale = display?.scaleFactor ?? 1.0;
+    final origin = window.position.toOffset() + delta * scale;
+    if (display == null) {
+      window.position = native.Point(x: origin.dx, y: origin.dy);
+      return;
+    }
+    final clamped = clampRectToArea(
+      origin & (_layout.size * scale),
+      display.workArea.toRect(),
+    );
+    window.position = native.Point(x: clamped.left, y: clamped.top);
+    display.dispose();
+  }
+
+  /// Keep the window inside the work area after a scale change, holding the
+  /// character's center.
+  void _reclamp() {
+    final window = _nativeWindow;
+    if (window == null) return;
+    final display = _displayFor(window);
+    if (display == null) return;
+    final scale = display.scaleFactor;
+    final origin = originForCharacterTarget(
+      target: window.position.toOffset() +
+          _layout.characterBox.center * scale,
+      layout: _layout,
+      scaleFactor: scale,
+      area: display.workArea.toRect(),
+    );
+    window.position = native.Point(x: origin.dx, y: origin.dy);
+    display.dispose();
+  }
+
+  void _setAnnounce(bool value) {
+    _announceEnabled = value;
+    unawaited($settingsManager.setValue(kAgentAnnounceTrackKey, value));
+  }
+
+  /// The display the window sits on, or the primary when none contains it.
+  /// The caller owns the returned handle and must dispose it.
+  native.Display? _displayFor(native.Window window) {
+    final manager = native.DisplayManager.instance;
+    final origin = window.position;
+    final point = Offset(origin.x, origin.y);
+    native.Display? match;
+    for (final display in manager.getAll()) {
+      final bounds = Rect.fromLTWH(
+        display.position.x,
+        display.position.y,
+        display.size.width,
+        display.size.height,
+      );
+      if (match == null && bounds.contains(point)) {
+        match = display;
+      } else {
+        display.dispose();
+      }
+    }
+    return match ?? manager.getPrimary();
+  }
+
+  Locale _agentLocale() {
+    final override = resolveAppLocaleOverride(
+      appTheme.locale,
+      AppLocalizations.supportedLocales,
+    );
+    return override ??
+        resolveAppLocale(
+          WidgetsBinding.instance.platformDispatcher.locales,
+          AppLocalizations.supportedLocales,
+        );
   }
 
   /// Close the window and unload the character. Safe to call more than once.
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    if ($petWindow == this) $petWindow = null;
+
+    _bubble.removeListener(_onBubbleChanged);
+    _groove?.dispose();
+    _announcer?.dispose();
+    _announceSetting?.cancel();
+    final nativeWindow = _nativeWindow;
+    final listener = _nativeListener;
+    if (nativeWindow != null && listener != null) {
+      nativeWindow.removeListener(listener);
+    }
+    _bubble.dispose();
+
     final character = _character;
     _character = null;
     final controller = _controller;
@@ -135,7 +344,7 @@ class PetWindow {
     _nativeWindow = null;
     try {
       await character?.hide();
-      await Characters().unload('Bellamy');
+      await Characters().unload(_characterName);
     } on Object catch (error) {
       warn$('Could not unload the desktop agent: $error');
     }
@@ -144,10 +353,22 @@ class PetWindow {
 }
 
 /// The agent window's lifecycle delegate. Closing the agent window dismisses the
-/// agent; the focus-loss dismissal comes in a later package.
+/// agent and releases its groove, announcer and bubble.
 class _PetWindowDelegate extends WindowControllerDelegate {
+  final void Function() onClose;
+
+  _PetWindowDelegate({required this.onClose});
+
   @override
   void onWindowCloseRequested(WindowController controller) {
-    controller.destroy();
+    onClose();
   }
+}
+
+extension on native.Rectangle {
+  Rect toRect() => Rect.fromLTWH(x, y, width, height);
+}
+
+extension on native.Point {
+  Offset toOffset() => Offset(x, y);
 }
