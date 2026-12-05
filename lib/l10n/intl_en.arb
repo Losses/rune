@@ -1459,9 +1459,9 @@
   "@interfaceScaleSaveError": {
     "description": "Error title when saving interface scale fails."
   },
-  "interfaceScaleFollowTextSize": "Follow Text Size",
-  "@interfaceScaleFollowTextSize": {
-    "description": "Option that sizes the interface to match the system text size."
+  "interfaceScaleAutomatic": "Automatic",
+  "@interfaceScaleAutomatic": {
+    "description": "Option that sizes the interface by the screen and the system text size, and is the default where it is offered."
   },
   "offlineAvailability": "Offline Availability",
   "@offlineAvailability": {

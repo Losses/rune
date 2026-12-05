@@ -1666,9 +1666,9 @@
   "@visualizerLabSubtitle": {
     "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
   },
-  "interfaceScaleFollowTextSize": "За розміром тексту",
-  "@interfaceScaleFollowTextSize": {
-    "description": "Option that sizes the interface to match the system text size."
+  "interfaceScaleAutomatic": "Автоматично",
+  "@interfaceScaleAutomatic": {
+    "description": "Option that sizes the interface by the screen and the system text size, and is the default where it is offered."
   },
   "autoShareSync": "Автоматично синхронізувати спільні бібліотеки",
   "@autoShareSync": {

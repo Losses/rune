@@ -52,14 +52,14 @@ void main() {
   }
 
   for (final supported in [true, false]) {
-    testWidgets('reset goes to the default (follow supported: $supported)', (
+    testWidgets('reset goes to the default (automatic supported: $supported)', (
       tester,
     ) async {
       final saved = <int>[];
       final scale = AppScaleProvider(
         read: () async => 200,
         write: (value) async => saved.add(value),
-        supportsFollowTextSize: supported,
+        supportsAutomatic: supported,
       );
       await scale.initialize();
       await tester.pumpWidget(
@@ -80,7 +80,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.digit0);
       await tester.sendKeyUpEvent(modifier);
       await tester.pumpAndSettle();
-      final expected = supported ? AppScaleProvider.followTextSize : 100;
+      final expected = supported ? AppScaleProvider.automatic : 100;
       expect(scale.percentage, expected);
       expect(scale.percentage, scale.defaultPercentage);
       expect(saved, [expected]);
