@@ -2053,6 +2053,20 @@
       }
     }
   },
+  "appleMusicSyncOwedRemovalsOfOneSong": "{count, plural, =1{Apple Music 删除了「{song}」（{playlist}）的一份副本，但 Rune 无法分辨删除的是哪一份，因此没有删除。在 Rune 中删除这首歌的一份副本即可结清。} other{Apple Music 删除了「{song}」（{playlist}）的 {count} 份副本，但 Rune 无法分辨删除的是哪几份，因此没有删除。在 Rune 中删除这首歌的 {count} 份副本即可结清。}}",
+  "@appleMusicSyncOwedRemovalsOfOneSong": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "song": {
+        "type": "String"
+      },
+      "playlist": {
+        "type": "String"
+      }
+    }
+  },
   "appleMusicSyncOwedRemoval": "{count, plural, =1{「{song}」（{playlist}）} other{「{song}」{count} 份（{playlist}）}}",
   "@appleMusicSyncOwedRemoval": {
     "placeholders": {

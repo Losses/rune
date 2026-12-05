@@ -844,8 +844,24 @@ impl<'a> SyncRun<'a> {
                 continue;
             }
             bound_apple.insert(from.clone());
+            // Bound to what a request made while the base was not kept yet, as a sync that
+            // stops between the two leaves it: the request tells the base still.
+            let asked = self
+                .next()
+                .pending_creates
+                .iter()
+                .find(|create| create.rune_id == playlist.id)
+                .cloned();
             match apple.get(&from) {
-                Some(apple) => self.merge_playlist(None, apple, playlist, seen).await?,
+                Some(apple) => {
+                    let base = asked.map(|create| {
+                        self.next()
+                            .pending_creates
+                            .retain(|pending| pending.rune_id != create.rune_id);
+                        created_base(&create, apple, playlist)
+                    });
+                    self.merge_playlist(base, apple, playlist, seen).await?
+                }
                 None => {
                     let may_delete = !self.unsure && pending_before.contains(&from);
                     if self.gone_on_apple(&from, may_delete).await? {
@@ -1117,32 +1133,7 @@ impl<'a> SyncRun<'a> {
                 imported_from: Some(answer.id.clone()),
                 ..playlist.clone()
             };
-            // Both sides held the songs asked, as the request was made: what either side did
-            // since is merged as a change of its own, and what Rune holds that was not asked is
-            // appended.
-            let base = PlaylistBase {
-                apple_id: answer.id.clone(),
-                rune_id: playlist.id.clone(),
-                name: create.name.clone(),
-                group: create.group.clone(),
-                rune_name: create.name.clone(),
-                rune_group: playlist.group.clone(),
-                can_edit: answer.can_append(),
-                apple_tracks: create.tracks.clone(),
-                apple_removed: Vec::new(),
-                apple_removed_from: Vec::new(),
-                rune_tracks: create.tracks.clone(),
-                // The entries asked, unless the request was noted before they were.
-                rune_occurrences: if create.occurrences.len() == create.tracks.len() {
-                    create.occurrences.clone()
-                } else {
-                    Vec::new()
-                },
-                appended: Vec::new(),
-                appended_occurrences: Vec::new(),
-                appended_maybe: Vec::new(),
-                pending_import: false,
-            };
+            let base = created_base(&create, &answer, playlist);
             self.merge_playlist(Some(base), &answer, &linked, seen)
                 .await?;
         }
@@ -1503,16 +1494,24 @@ impl<'a> SyncRun<'a> {
         // What Rune added is appended on Apple; a song Apple has no id for stays in Rune. While the
         // library, or its songs, read empty or cannot be told, nothing is: the next sync appends
         // it.
-        let held_back: HashSet<usize> = if self.unsure || self.songs_unread {
+        let mut held_back: HashSet<usize> = if self.unsure || self.songs_unread {
             merged.push.iter().copied().collect()
         } else {
             HashSet::new()
         };
         let mut pushing: Vec<(usize, TrackRef)> = Vec::new();
-        for at in merged.push.iter().filter(|at| !held_back.contains(at)) {
+        for at in &merged.push {
+            if held_back.contains(at) {
+                continue;
+            }
             match track_ref(keys, &playlist.entries[*at].track) {
                 Some(song) => pushing.push((*at, song)),
-                None => bump(&mut self.summary.unsynced_tracks, 1),
+                // It stays in Rune alone, left out of the base as one held back is, so no
+                // removal Apple makes is of it.
+                None => {
+                    held_back.insert(*at);
+                    bump(&mut self.summary.unsynced_tracks, 1);
+                }
             }
         }
         // What both sides hold once the first `pushed` songs were appended, which count as
@@ -2507,6 +2506,39 @@ fn rune_likes(likes: &[StoredLike], keys: &SongKeys) -> HashMap<String, RuneLike
             (keys.key(&like.id), state)
         })
         .collect()
+}
+
+/// The base of the Rune playlist `playlist` bound to `answer`, what Apple made of the request
+/// `create`: both sides held the songs asked, as the request was made, so what either side did
+/// since is merged as a change of its own, and what Rune holds that was not asked is appended.
+/// The entries are those asked, unless the request was noted before they were.
+fn created_base(
+    create: &PendingCreate,
+    answer: &LibraryPlaylist,
+    playlist: &StoredPlaylist,
+) -> PlaylistBase {
+    PlaylistBase {
+        apple_id: answer.id.clone(),
+        rune_id: playlist.id.clone(),
+        name: create.name.clone(),
+        group: create.group.clone(),
+        rune_name: create.name.clone(),
+        rune_group: playlist.group.clone(),
+        can_edit: answer.can_append(),
+        apple_tracks: create.tracks.clone(),
+        apple_removed: Vec::new(),
+        apple_removed_from: Vec::new(),
+        rune_tracks: create.tracks.clone(),
+        rune_occurrences: if create.occurrences.len() == create.tracks.len() {
+            create.occurrences.clone()
+        } else {
+            Vec::new()
+        },
+        appended: Vec::new(),
+        appended_occurrences: Vec::new(),
+        appended_maybe: Vec::new(),
+        pending_import: false,
+    }
 }
 
 /// Notes, as what the first sync compares with, the Apple playlist `apple` an import is about to

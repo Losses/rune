@@ -969,6 +969,51 @@ async fn a_removal_owed_is_told_until_rune_removes_a_copy() {
     assert_eq!(tracks_of(&rune_playlist(&binding, "Road").await), ["i.2"]);
 }
 
+/// R32 review: an import that noted the base of a playlist and stopped before it made the Rune
+/// playlist notes it anew the next time, with the id and the occurrences it makes it with.
+#[tokio::test]
+async fn an_import_run_again_after_it_stopped_notes_the_playlist_it_makes() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101")), song("i.2", Some("102"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks(
+        "p.road",
+        vec![song("i.1", Some("101")), song("i.2", Some("102"))],
+    );
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (_dir, binding) = signed_in(&apple);
+    let road: LibraryPlaylist = serde_json::from_value(playlist("p.road", "Road", true)).unwrap();
+    // Noted, and stopped before the Rune playlist was made.
+    journal_import(
+        &binding,
+        &ImportSignIn::of(&binding),
+        std::slice::from_ref(&road),
+        None,
+        &road,
+        "r.lost",
+        "Road",
+        &[
+            ("i.1".to_owned(), about(Some("101"))),
+            ("i.2".to_owned(), about(Some("102"))),
+        ],
+        &["e.1".to_owned(), "e.2".to_owned()],
+    )
+    .await
+    .unwrap();
+    apple_music_import::import(&binding).await;
+    let made = rune_playlist(&binding, "Road").await;
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert_eq!(state.playlists.len(), 1);
+    assert_eq!(state.playlists[0].rune_id, made.id);
+    let occurrences: Vec<String> = made
+        .entries
+        .iter()
+        .map(|entry| entry.occurrence.clone())
+        .collect();
+    assert_eq!(state.playlists[0].rune_occurrences, occurrences);
+}
+
 #[tokio::test]
 async fn the_import_skips_the_holding_playlist() {
     let apple = Apple::start().await;
@@ -2456,6 +2501,67 @@ async fn a_lost_create_bound_later_tells_its_entries_by_their_occurrences() {
         [new.as_str(), mine.entries[1].occurrence.as_str()]
     );
     assert_eq!(tracks_of(&mine), ["i.1", "i.6"]);
+}
+
+/// R32 review: a sync that bound a lost create and stopped before it kept the base leaves the
+/// Rune playlist linked and the request noted. The next sync takes the base from the request:
+/// the song the user removed since is not brought back.
+#[tokio::test]
+async fn a_lost_create_linked_before_its_base_was_kept_is_merged_from_the_request() {
+    let (apple, _dir, binding) = lost_create().await;
+    let mine = rune_playlist(&binding, "Mine").await;
+    binding
+        .rune_playlists
+        .remove_entry(&mine.id, &mine.entries[0].occurrence)
+        .await
+        .unwrap();
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.tracks(
+        "p.mine",
+        vec![song("i.1", Some("101")), song("i.6", Some("106"))],
+    );
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    // The link was written, and the sync stopped before it kept the base.
+    assert!(
+        binding
+            .rune_playlists
+            .link(&mine.id, "p.mine")
+            .await
+            .unwrap()
+    );
+    synced(&binding).await;
+    assert_eq!(tracks_of(&rune_playlist(&binding, "Mine").await), ["i.6"]);
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert!(state.pending_creates.is_empty());
+    assert_eq!(state.playlists.len(), 1);
+    assert_eq!(state.playlists[0].apple_id, "p.mine");
+}
+
+/// R32 review: a request noted before the occurrences of its entries were is bound all the same,
+/// and, its entries not told apart, nothing is removed on a guess: what Apple removed is owed.
+#[tokio::test]
+async fn a_lost_create_noted_without_occurrences_is_bound_and_removes_nothing() {
+    let (apple, _dir, binding) = lost_create().await;
+    let mut state = state::read(&binding).await.unwrap().unwrap();
+    for create in &mut state.pending_creates {
+        create.occurrences.clear();
+    }
+    state::write(&binding, &state).await.unwrap();
+    let mine = rune_playlist(&binding, "Mine").await;
+    binding
+        .rune_playlists
+        .add(&mine.id, "i.1", about(Some("101")), Some(0))
+        .await
+        .unwrap();
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    apple.accept("POST", "/v1/me/library/playlists/p.mine/tracks");
+    let summary = synced(&binding).await;
+    let mine = rune_playlist(&binding, "Mine").await;
+    assert_eq!(mine.imported_from.as_deref(), Some("p.mine"));
+    assert_eq!(tracks_of(&mine), ["i.1", "i.1", "i.6"]);
+    assert_eq!(summary.owed_removals.len(), 1);
 }
 
 #[tokio::test]

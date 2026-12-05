@@ -225,64 +225,54 @@ void main() {
     });
 
     test('tells of the copies Apple removed that Rune keeps, and how to settle '
-        'them', () {
+        'them, by the songs and by the copies', () {
+      AppleMusicSyncSummary owed(List<(String, String, int)> songs) => _summary(
+        owedRemovals: [
+          for (final (playlist, song, count) in songs)
+            AppleMusicOwedRemoval(playlist: playlist, song: song, count: count),
+        ],
+      );
       expect(
-        appleMusicSyncReport(
-          _en,
-          _summary(
-            owedRemovals: [
-              AppleMusicOwedRemoval(playlist: 'Road', song: 'Blue', count: 1),
-            ],
-          ),
-        ),
-        'Apple Music removed a copy of this song, but Rune cannot tell which '
-        'of its copies was removed, so it removed none: Blue in Road. To '
-        'settle it, remove a copy of the song in Rune.',
+        appleMusicSyncReport(_en, owed([('Road', 'Blue', 1)])),
+        'Apple Music removed a copy of "Blue" in Road, but Rune cannot tell '
+        'which of its copies was removed, so it removed none. To settle it, '
+        'remove a copy of the song in Rune.',
+      );
+      expect(
+        appleMusicSyncReport(_en, owed([('Road', 'Blue', 2)])),
+        'Apple Music removed 2 copies of "Blue" in Road, but Rune cannot tell '
+        'which of its copies were removed, so it removed none. To settle it, '
+        'remove 2 copies of the song in Rune.',
       );
       expect(
         appleMusicSyncReport(
           _en,
-          _summary(
-            owedRemovals: [
-              AppleMusicOwedRemoval(playlist: 'Road', song: 'Blue', count: 2),
-              AppleMusicOwedRemoval(playlist: 'Gym', song: 'Red', count: 1),
-            ],
-          ),
+          owed([('Road', 'Blue', 2), ('Gym', 'Red', 1)]),
         ),
         'Apple Music removed copies of these songs, but Rune cannot tell '
-        'which of its copies were removed, so it removed none: Blue in Road '
-        '(2 copies), Red in Gym. To settle them, remove those copies in '
+        'which of its copies were removed, so it removed none: "Blue" in Road '
+        '(2 copies), "Red" in Gym. To settle them, remove those copies in '
         'Rune.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
       );
       expect(
-        appleMusicSyncReport(
-          zhHans,
-          _summary(
-            owedRemovals: [
-              AppleMusicOwedRemoval(playlist: '公路', song: '蓝', count: 2),
-              AppleMusicOwedRemoval(playlist: '健身', song: '红', count: 1),
-            ],
-          ),
-        ),
+        appleMusicSyncReport(zhHans, owed([('公路', '蓝', 2), ('健身', '红', 1)])),
         'Apple Music 删除了以下歌曲的副本，但 Rune 无法分辨删除的是哪一份，'
         '因此没有删除：「蓝」2 份（公路）、「红」（健身）。在 Rune 中删除对应的'
         '副本即可结清。',
       );
+      expect(
+        appleMusicSyncReport(zhHans, owed([('公路', '蓝', 2)])),
+        'Apple Music 删除了「蓝」（公路）的 2 份副本，但 Rune 无法分辨删除的是'
+        '哪几份，因此没有删除。在 Rune 中删除这首歌的 2 份副本即可结清。',
+      );
       final zh = lookupAppLocalizations(const Locale('zh'));
       expect(
-        appleMusicSyncReport(
-          zh,
-          _summary(
-            owedRemovals: [
-              AppleMusicOwedRemoval(playlist: '公路', song: '藍', count: 1),
-            ],
-          ),
-        ),
-        'Apple Music 刪除了以下歌曲的副本，但 Rune 無法分辨刪除的是哪一份，'
-        '因此沒有刪除：「藍」（公路）。在 Rune 中刪除對應的副本即可結清。',
+        appleMusicSyncReport(zh, owed([('公路', '藍', 1)])),
+        'Apple Music 刪除了「藍」（公路）的一份副本，但 Rune 無法分辨刪除的是'
+        '哪一份，因此沒有刪除。在 Rune 中刪除這首歌的一份副本即可結清。',
       );
     });
 

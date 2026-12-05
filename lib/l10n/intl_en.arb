@@ -2453,7 +2453,7 @@
   },
   "appleMusicSyncWaitingMixesPlaylist": "Rune asked Apple Music to make the Rune Mixes playlist, but Apple Music has not shown it yet, so the songs of your mixes are not synced. They sync once Apple Music shows it. To stop waiting, turn off Sync Mixes to Apple Music.",
   "@appleMusicSyncWaitingMixesPlaylist": {},
-  "appleMusicSyncOwedRemovals": "{count, plural, one{Apple Music removed a copy of this song, but Rune cannot tell which of its copies was removed, so it removed none: {items}. To settle it, remove a copy of the song in Rune.} other{Apple Music removed copies of these songs, but Rune cannot tell which of its copies were removed, so it removed none: {items}. To settle them, remove those copies in Rune.}}",
+  "appleMusicSyncOwedRemovals": "{count, plural, one{Apple Music removed copies of these songs, but Rune cannot tell which of its copies were removed, so it removed none: {items}. To settle them, remove those copies in Rune.} other{Apple Music removed copies of these songs, but Rune cannot tell which of its copies were removed, so it removed none: {items}. To settle them, remove those copies in Rune.}}",
   "@appleMusicSyncOwedRemovals": {
     "placeholders": {
       "count": {
@@ -2464,7 +2464,21 @@
       }
     }
   },
-  "appleMusicSyncOwedRemoval": "{count, plural, =1{{song} in {playlist}} other{{song} in {playlist} ({count} copies)}}",
+  "appleMusicSyncOwedRemovalsOfOneSong": "{count, plural, =1{Apple Music removed a copy of \"{song}\" in {playlist}, but Rune cannot tell which of its copies was removed, so it removed none. To settle it, remove a copy of the song in Rune.} other{Apple Music removed {count} copies of \"{song}\" in {playlist}, but Rune cannot tell which of its copies were removed, so it removed none. To settle it, remove {count} copies of the song in Rune.}}",
+  "@appleMusicSyncOwedRemovalsOfOneSong": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "song": {
+        "type": "String"
+      },
+      "playlist": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncOwedRemoval": "{count, plural, =1{\"{song}\" in {playlist}} other{\"{song}\" in {playlist} ({count} copies)}}",
   "@appleMusicSyncOwedRemoval": {
     "placeholders": {
       "count": {
