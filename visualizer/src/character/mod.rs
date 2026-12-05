@@ -37,6 +37,19 @@ const LEDGER_CAP: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(u64);
 
+impl RequestId {
+    /// The handle as the number a bridge carries on the wire.
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Rebuild a handle from the number a bridge carried. The runtime decides what an unknown
+    /// number means: a `Stop` of it does nothing and a `Wait` on it passes at once.
+    pub fn from_u64(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 impl fmt::Display for RequestId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#{}", self.0)

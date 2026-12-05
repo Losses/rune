@@ -1,5 +1,6 @@
 mod analyze;
 pub(crate) mod artist;
+mod character;
 mod collection;
 mod connection;
 mod controllers;

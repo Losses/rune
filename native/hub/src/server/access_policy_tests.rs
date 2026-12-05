@@ -2750,6 +2750,8 @@ mod access_policy_tests {
             "VisualizerStatusRequest" => RequestAccess::NodeLocal,
             "ListVisualizerPresetsRequest" => RequestAccess::NodeLocal,
             "ListVisualizerCreditsRequest" => RequestAccess::NodeLocal,
+            "CharacterCommandRequest" => RequestAccess::NodeLocal,
+            "CharacterStatusRequest" => RequestAccess::NodeLocal,
             "SfxPlayRequest" => RequestAccess::NodeLocal,
             "IfAnalyzeExistsRequest" => RequestAccess::ConnectionView,
             "GetAnalyzeCountRequest" => RequestAccess::ConnectionView,
