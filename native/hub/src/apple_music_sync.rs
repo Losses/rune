@@ -229,6 +229,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         summary: AppleMusicSyncSummary::default(),
         changed_rune: false,
         wrote: false,
+        took_back: false,
         next: None,
         unsure: false,
         songs_unread: false,
@@ -248,7 +249,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     // when it stopped, with the base of what it did not reach as it was. Nothing is kept when the
     // sign-in changed, as what was seen may be of two accounts, nor when the account could not be
     // told, nor when nothing was changed.
-    if (result.is_ok() || sync.wrote)
+    if (result.is_ok() || sync.wrote || sync.took_back)
         && !sync.unsure
         && !matches!(result, Err(Stop::Interrupted))
         && let Some(next) = &mut sync.next
@@ -346,6 +347,10 @@ struct SyncRun<'a> {
     changed_rune: bool,
     /// Whether anything was written to Apple or to Rune, which the state must then note.
     wrote: bool,
+    /// Whether the note of a write Apple refused could not be taken back on disk: what the sync
+    /// keeps takes it back, and must be kept however the sync ends, else the write stays noted as
+    /// sent, never to be sent again.
+    took_back: bool,
     /// What the next sync compares with, once the last one's was read: what was done is noted
     /// as it is done, and what was not reached stays as it was.
     next: Option<SyncState>,
@@ -1318,11 +1323,18 @@ impl<'a> SyncRun<'a> {
     /// note of a write Apple refused, or that was not sent (see `note_request`), whatever the
     /// sign-in is now: it forgets nothing but what this sync noted.
     async fn take_back(&mut self, change: impl Fn(&mut SyncState)) -> Result<(), Stop> {
-        let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
-        change(&mut on_disk);
+        // Taken back in what this sync keeps first, which its end keeps, should the disk fail.
         change(self.next());
-        state::write(self.binding, &on_disk).await?;
-        Ok(())
+        let taken_back = async {
+            let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
+            change(&mut on_disk);
+            state::write(self.binding, &on_disk).await
+        }
+        .await;
+        if taken_back.is_err() {
+            self.took_back = true;
+        }
+        Ok(taken_back?)
     }
 
     /// The group of the Apple playlist `apple`: its folder's, or, when the folders could not be
@@ -1647,7 +1659,10 @@ impl<'a> SyncRun<'a> {
                         appended += batch.len();
                     } else {
                         noted(self, before + appended);
-                        state::write(self.binding, &before_on_disk).await?;
+                        if let Err(error) = state::write(self.binding, &before_on_disk).await {
+                            self.took_back = true;
+                            return Err(error.into());
+                        }
                     }
                     self.item_failed(error, "append songs to a playlist")?;
                     break;

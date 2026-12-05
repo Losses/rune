@@ -116,6 +116,9 @@ pub(crate) struct RunePlaylists {
     /// Tells, in a test, whether a write of the sync state fails, by what it writes.
     #[cfg(test)]
     sync_state_fault: std::sync::Mutex<Option<SyncStateFault>>,
+    /// Tells, in a test, whether a read of the sync state fails.
+    #[cfg(test)]
+    sync_state_read_fault: std::sync::Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
     /// Runs, in a test, before a sync replaces a playlist or brings one in.
     #[cfg(test)]
     before_sync_write: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -158,6 +161,8 @@ impl RunePlaylists {
             store: store(path),
             #[cfg(test)]
             sync_state_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            sync_state_read_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_sync_write: std::sync::Mutex::new(None),
         }
@@ -202,6 +207,12 @@ impl RunePlaylists {
     #[cfg(test)]
     pub(crate) fn fail_sync_state_writes(&self, fault: Option<SyncStateFault>) {
         *self.sync_state_fault.lock().unwrap() = fault;
+    }
+
+    /// Makes each later read of the sync state fail that `fault` tells; None makes none fail.
+    #[cfg(test)]
+    pub(crate) fn fail_sync_state_reads(&self, fault: Option<Box<dyn FnMut() -> bool + Send>>) {
+        *self.sync_state_read_fault.lock().unwrap() = fault;
     }
 
     /// Fails, in a test, a write of the sync state `bytes` that `fail_sync_state_writes` tells.
@@ -617,6 +628,12 @@ impl RunePlaylists {
     /// What `SYNC_STATE_FILE` holds; None when there is no such file. A file that cannot be read
     /// fails.
     pub(crate) async fn sync_state(&self) -> Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        if let Some(fault) = self.sync_state_read_fault.lock().unwrap().as_mut()
+            && fault()
+        {
+            anyhow::bail!("the sync state could not be read, as a test asked");
+        }
         read_if_there(&self.sync_state).await
     }
 

@@ -1274,8 +1274,8 @@ pub(crate) struct AppleMusicBinding {
     /// artist pages (see `apple_music_classes`).
     pub(crate) classes: ClassStore,
     /// Whether Rune's playlists, mixes and likes wait to be told whose they are (see
-    /// `apple_music_account::attach`).
-    pub(crate) records_held: AtomicBool,
+    /// `apple_music_account::attach`), which is ended under the sign-in that told it alone.
+    pub(crate) records_held: Arc<AtomicBool>,
     /// Where the files kept on this device are.
     pub(crate) config_dir: PathBuf,
     /// Whether what comes in from Apple once, its playlists and likes, is being imported into
@@ -1440,7 +1440,7 @@ impl AppleMusicBinding {
                 },
                 held: HeldStore::default(),
                 classes: ClassStore::default(),
-                records_held: AtomicBool::new(held),
+                records_held: Arc::new(AtomicBool::new(held)),
                 config_dir: config_dir.to_owned(),
                 importing: AtomicBool::new(false),
                 import_again: AtomicBool::new(false),

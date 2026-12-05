@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use apple_music::models::LibraryPlaylist;
@@ -254,39 +255,49 @@ pub(crate) async fn attach(binding: &AppleMusicBinding) -> (bool, Option<Vec<Lib
         log::info!("Stopped telling whose the Rune records left are: the sign-in changed");
         return (false, None);
     }
-    if let Some(removed) = owner {
-        #[cfg(test)]
-        for (config_dir, before) in BEFORE_TAKE_OVER.lock().unwrap().iter_mut() {
-            if *config_dir == binding.config_dir {
-                before(binding);
+    #[cfg(test)]
+    for (config_dir, before) in BEFORE_TAKE_OVER.lock().unwrap().iter_mut() {
+        if *config_dir == binding.config_dir {
+            before(binding);
+        }
+    }
+    // The records the account left are taken over, and the wait ends, under the sign-in they
+    // were told under alone: once another signs in, nothing is moved, and the records keep
+    // waiting for the next sign-in to tell whose they are.
+    let config_dir = binding.config_dir.clone();
+    let fence = binding.fence(changes);
+    let held = Arc::clone(&binding.records_held);
+    let ended = tokio::task::spawn_blocking(move || {
+        fence
+            .run(|| {
+                if let Some(removed) = owner {
+                    take_over_device_records(&config_dir, library_id, removed)?;
+                }
+                held.store(false, Ordering::SeqCst);
+                Ok::<(), std::io::Error>(())
+            })
+            .transpose()
+    })
+    .await;
+    match ended {
+        Ok(Ok(Some(()))) => {
+            if let Some(removed) = owner {
+                log::info!(
+                    "Took over the Rune records of the removed Apple Music library {removed} for {library_id}, of the same account"
+                );
             }
         }
-        let config_dir = binding.config_dir.clone();
-        // Moved under the sign-in they were told to be of alone: once another signs in, they stay
-        // where they are, and the records keep waiting.
-        let fence = binding.fence(changes);
-        let moved = tokio::task::spawn_blocking(move || {
-            fence
-                .run(|| take_over_device_records(&config_dir, library_id, removed))
-                .transpose()
-        })
-        .await;
-        match moved {
-            Ok(Ok(Some(()))) => log::info!(
-                "Took over the Rune records of the removed Apple Music library {removed} for {library_id}, of the same account"
-            ),
-            Ok(Ok(None)) => {
-                log::info!("Did not take over the Rune records left: the sign-in changed");
-                return (false, None);
-            }
-            Ok(Err(error)) => {
-                log::warn!("Could not take over the Rune records of {removed}: {error}");
-                return (false, None);
-            }
-            Err(error) => {
-                log::warn!("Could not take over the Rune records of {removed}: {error}");
-                return (false, None);
-            }
+        Ok(Ok(None)) => {
+            log::info!("Kept the Rune records waiting: the sign-in changed");
+            return (false, None);
+        }
+        Ok(Err(error)) => {
+            log::warn!("Could not take over the Rune records left: {error}");
+            return (false, None);
+        }
+        Err(error) => {
+            log::warn!("Could not take over the Rune records left: {error}");
+            return (false, None);
         }
     }
     release(binding, owner.is_some()).await;
@@ -294,12 +305,12 @@ pub(crate) async fn attach(binding: &AppleMusicBinding) -> (bool, Option<Vec<Lib
 }
 
 /// Lets the binding's records be read, which are what was `taken` over or else the library's
-/// own; the lists that show them reload when they were taken over.
+/// own, once the wait for them ended (see `attach`); the lists that show them reload when they
+/// were taken over.
 async fn release(binding: &AppleMusicBinding, taken: bool) {
     binding.rune_playlists.release().await;
     binding.rune_mixes.release().await;
     binding.rune_likes.release().await;
-    binding.records_held.store(false, Ordering::SeqCst);
     if taken {
         binding.content_changed();
         // The list of records shows what the records taken over hold, as their sync settings.

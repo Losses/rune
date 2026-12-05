@@ -7003,6 +7003,188 @@ async fn playlists_never_brought_in_are_not_noted_one_after_another() {
     assert!(on_disk(&binding).await.merging.is_empty());
 }
 
+/// Fails once the first write of the sync state after the first that `after` tells, by the
+/// state it writes: the write that takes back what that one noted.
+fn fail_once_after(binding: &AppleMusicBinding, after: fn(&state::SyncState) -> bool) {
+    let mut stage = 0;
+    binding
+        .rune_playlists
+        .fail_sync_state_writes(Some(Box::new(move |bytes| match stage {
+            0 => {
+                if serde_json::from_slice::<state::SyncState>(bytes)
+                    .is_ok_and(|state| after(&state))
+                {
+                    stage = 1;
+                }
+                false
+            }
+            1 => {
+                stage = 2;
+                true
+            }
+            _ => false,
+        })));
+}
+
+/// R41 review: Apple refuses a request to make a playlist, and the write that takes back its
+/// note fails, in a sync that changed nothing else: the note is taken back all the same, so the
+/// next sync asks for the playlist.
+#[tokio::test]
+async fn a_refused_request_whose_note_could_not_be_taken_back_is_asked_again() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    let mine = binding
+        .rune_playlists
+        .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&mine.id, "catalog:101", about(None), None)
+        .await
+        .unwrap();
+    let create = "/v1/me/library/playlists";
+    apple.server.set(
+        "POST",
+        create,
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    fail_once_after(&binding, |state| !state.pending_creates.is_empty());
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert!(on_disk(&binding).await.pending_creates.is_empty());
+    apple.makes_playlist("p.mine");
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_created, 1, "{summary:?}");
+}
+
+/// R41 review: as above, but the take-back fails as it reads the state, in a sync that changed
+/// Rune too: what the sync keeps takes it back all the same.
+#[tokio::test]
+async fn a_refused_request_whose_note_could_not_be_read_back_is_asked_again() {
+    let (apple, _dir, binding) = road_grown_on_apple().await;
+    let mine = binding
+        .rune_playlists
+        .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&mine.id, "catalog:101", about(None), None)
+        .await
+        .unwrap();
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists",
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // The first read after the request was noted fails.
+    let noted = Arc::new(AtomicBool::new(false));
+    binding
+        .rune_playlists
+        .fail_sync_state_writes(Some(Box::new({
+            let noted = Arc::clone(&noted);
+            move |bytes| {
+                if serde_json::from_slice::<state::SyncState>(bytes)
+                    .is_ok_and(|state| !state.pending_creates.is_empty())
+                {
+                    noted.store(true, Ordering::SeqCst);
+                }
+                false
+            }
+        })));
+    binding
+        .rune_playlists
+        .fail_sync_state_reads(Some(Box::new(move || noted.swap(false, Ordering::SeqCst))));
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    binding.rune_playlists.fail_sync_state_reads(None);
+    binding.rune_playlists.fail_sync_state_writes(None);
+    assert!(on_disk(&binding).await.pending_creates.is_empty());
+    apple.makes_playlist("p.mine");
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_created, 1, "{summary:?}");
+}
+
+/// R41 review: Apple refuses an append, and the write that takes back its note fails, in a sync
+/// that changed nothing else: the songs are not noted as sent, and go at the next sync.
+#[tokio::test]
+async fn songs_whose_refused_append_could_not_be_taken_back_go_at_the_next_sync() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    add_to_road(&binding, &["catalog:102"]).await;
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.server.set(
+        "POST",
+        path,
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    fail_once_after(&binding, |state| {
+        state.playlists.iter().any(|base| !base.appended.is_empty())
+    });
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert!(
+        on_disk(&binding)
+            .await
+            .playlists
+            .iter()
+            .all(|base| base.appended.is_empty())
+    );
+    apple.accept("POST", path);
+    assert_eq!(synced(&binding).await.tracks_pushed, 1);
+}
+
+/// R41 review, kept as it is: a request to make a playlist whose answer was not heard, and two
+/// playlists Apple lists since that hold just what was asked, of its name, in its folder, made
+/// after it was asked, as when the user made one of them by hand. Which is the answer no list of
+/// Apple's tells, nor when each was made: the first by id is taken, so that the request waits
+/// for none, and the other comes in as a playlist of its own at the next sync.
+#[tokio::test]
+async fn of_two_playlists_that_may_answer_a_lost_request_the_first_is_taken() {
+    let (apple, _dir, binding) = lost_create().await;
+    let mine = |id: &str| playlist(id, "Mine", true);
+    apple.playlists(vec![mine("p.mine.a"), mine("p.mine.b")]);
+    apple.children("p.root", vec![mine("p.mine.a"), mine("p.mine.b")]);
+    for id in ["p.mine.a", "p.mine.b"] {
+        apple.tracks(id, vec![song("i.1", Some("101")), song("i.6", Some("106"))]);
+    }
+    let mut since = apple.server.seen().len();
+    synced(&binding).await;
+    assert_eq!(
+        rune_playlist(&binding, "Mine")
+            .await
+            .imported_from
+            .as_deref(),
+        Some("p.mine.a")
+    );
+    synced(&binding).await;
+    assert_eq!(apple.writes(&mut since), Vec::new());
+    let mut bound: Vec<Option<String>> = binding
+        .rune_playlists
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|playlist| playlist.name == "Mine")
+        .map(|playlist| playlist.imported_from.clone())
+        .collect();
+    bound.sort();
+    assert_eq!(
+        bound,
+        [Some("p.mine.a".to_owned()), Some("p.mine.b".to_owned())]
+    );
+}
+
 /// Invariant A: songs Apple refused to append are no longer noted as sent, and go at the next
 /// sync.
 #[tokio::test]
