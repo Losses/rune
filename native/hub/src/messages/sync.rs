@@ -289,6 +289,11 @@ pub struct AppleMusicSyncSummary {
     /// Apple Music playlist was not found yet: they are not synced, nor asked for again, until
     /// Apple Music lists what it made.
     pub waiting_playlists: Vec<String>,
+    /// The Rune playlists Rune asked Apple Music to make, by name, for which Apple Music lists a
+    /// playlist of the name in its folder that holds other songs than those asked: it is not
+    /// taken for the one asked, and they are not synced until Apple Music shows one holding just
+    /// those songs, or the user deletes them in Rune.
+    pub mismatched_playlists: Vec<String>,
     /// The groups of the playlist folders Apple Music was asked to make without an answer,
     /// whose folder was not found yet: the Rune playlists of each are not made on Apple Music,
     /// nor the folder asked for again, until Apple Music lists it. A playlist moved to another

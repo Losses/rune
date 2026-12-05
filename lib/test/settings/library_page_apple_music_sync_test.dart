@@ -116,6 +116,7 @@ AppleMusicSyncSummary _summary({
   accountChanged: false,
   unconfirmedTracks: 0,
   waitingPlaylists: const [],
+  mismatchedPlaylists: const [],
   waitingFolders: const [],
   waitingMixesPlaylist: false,
 );

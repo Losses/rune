@@ -1051,7 +1051,10 @@ impl<'a> SyncRun<'a> {
         let hash = self.token_hash();
         let verdict = |create: &PendingCreate| create_verdict(create, &hash, &library, &listed);
         // Those whose Rune playlist is gone, or was bound since, are forgotten, as are those
-        // asked of another account, which this one holds no answer to.
+        // asked of another account, which this one holds no answer to. So are those whose Rune
+        // playlist, not bound yet, the user named or grouped anew since: the user gave up waiting
+        // for the answer, which no longer names it, and the playlist is made anew (see
+        // `make_on_apple`), while what Apple made comes in as a playlist of its own.
         let creates: Vec<PendingCreate> = {
             let next = self.next();
             let based: HashSet<String> = next
@@ -1063,7 +1066,13 @@ impl<'a> SyncRun<'a> {
             next.pending_creates.retain(|create| {
                 rune.iter().any(|playlist| {
                     playlist.id == create.rune_id
-                        && (playlist.imported_from.is_none() || !based.contains(&playlist.id))
+                        && match playlist.imported_from {
+                            None => {
+                                playlist.name == create.name
+                                    && apple_group_of(&playlist.group) == create.group
+                            }
+                            Some(_) => !based.contains(&playlist.id),
+                        }
                 }) && verdict(create) != Verdict::Another
             });
             next.pending_creates.clone()
@@ -1101,7 +1110,7 @@ impl<'a> SyncRun<'a> {
                     .collect(),
                 _ => {
                     bound_apple.extend(named.iter().map(|candidate| candidate.id.clone()));
-                    self.create_waits(playlist);
+                    self.create_waits(playlist, false);
                     continue;
                 }
             };
@@ -1114,37 +1123,11 @@ impl<'a> SyncRun<'a> {
                         .collect(),
                 )
             };
-            // One whose songs could not be read may be the answer, as may one read empty when
-            // it was asked with songs, as Apple answers a playlist it is still making: none is
-            // taken, nor brought in, until a later sync tells. One read empty twice is empty,
-            // and no answer.
-            let empty_before = self.next().pending_empty.clone();
-            let unread: Vec<&LibraryPlaylist> = candidates
+            // Of those read, one that holds just the songs asked answers it; of several, which no
+            // later sync can tell apart, the first by id, so that none waits for ever.
+            let read: Vec<(&LibraryPlaylist, Vec<String>)> = candidates
                 .iter()
                 .copied()
-                .filter(|candidate| {
-                    held(candidate).is_none_or(|held| {
-                        held.is_empty()
-                            && !create.tracks.is_empty()
-                            && !empty_before.contains(&candidate.id)
-                    })
-                })
-                .collect();
-            if !unread.is_empty() {
-                bound_apple.extend(candidates.iter().map(|candidate| candidate.id.clone()));
-                for candidate in unread {
-                    if seen.tracks.contains_key(&candidate.id) {
-                        self.next().pending_empty.insert(candidate.id.clone());
-                    }
-                }
-                self.create_waits(playlist);
-                continue;
-            }
-            for candidate in &candidates {
-                self.next().pending_empty.remove(&candidate.id);
-            }
-            let read: Vec<(&LibraryPlaylist, Vec<String>)> = candidates
-                .into_iter()
                 .filter_map(|candidate| Some((candidate, held(candidate)?)))
                 .collect();
             let answers: Vec<&LibraryPlaylist> = read
@@ -1152,35 +1135,60 @@ impl<'a> SyncRun<'a> {
                 .filter(|(_, held)| answers_create(held, &create.tracks))
                 .map(|(candidate, _)| *candidate)
                 .collect();
-            // Of several that hold just the songs asked, which no later sync can tell apart, the
-            // first by id, so that none waits for ever.
             let Some(answer) = answers.iter().min_by(|one, other| one.id.cmp(&other.id)) else {
-                // None answers yet. One that holds some of the songs asked, in order, may be the
-                // answer, which Apple shows a few songs at a time: it is not taken, nor brought
+                // None answers yet. One whose songs could not be read may be the answer, as may
+                // one that holds some of the songs asked alone, in order, or none, as Apple shows
+                // a playlist it is still making a few songs at a time: none is taken, nor brought
                 // in, until it holds them all, or is told to be another.
                 bound_apple.extend(
-                    read.iter()
-                        .filter(|(_, held)| may_answer_create(held, &create.tracks))
-                        .map(|(candidate, _)| candidate.id.clone()),
+                    candidates
+                        .iter()
+                        .filter(|candidate| {
+                            held(candidate)
+                                .is_none_or(|held| may_answer_create(&held, &create.tracks))
+                        })
+                        .map(|candidate| candidate.id.clone()),
                 );
-                self.create_waits(playlist);
+                // The user is told when Apple lists a playlist of the name that holds other songs
+                // than those asked, which is not taken for it.
+                let mismatched = read.iter().any(|(_, held)| !held.is_empty());
+                self.create_waits(playlist, mismatched);
                 continue;
             };
             let answer = (*answer).clone();
-            // The others that answer are not brought in this time either.
+            // The others that answer, or may, are not brought in this time either.
             bound_apple.extend(
-                answers
+                candidates
                     .iter()
-                    .filter(|candidate| candidate.id != answer.id)
+                    .filter(|candidate| {
+                        candidate.id != answer.id
+                            && held(candidate)
+                                .is_none_or(|held| may_answer_create(&held, &create.tracks))
+                    })
                     .map(|candidate| candidate.id.clone()),
             );
             self.check()?;
+            // Apple shows each song asked, in its place: both sides held just what was asked.
+            // Noted as a merge is before the link is made, which marks the Rune playlist with
+            // it, so a sync that stops once it made the link still knows what Apple showed (see
+            // `note_merging`).
+            let base = claimed_base(&create, &answer, playlist);
+            let merge = Uuid::new_v4().to_string();
+            self.note_merging(
+                Merging {
+                    id: merge.clone(),
+                    base: base.clone(),
+                },
+                playlist.merged_by.as_deref(),
+            )
+            .await?;
             if !self
                 .binding
                 .rune_playlists
                 .link(
                     &playlist.id,
                     &answer.id,
+                    Some(merge.clone()),
                     Some(self.binding.fence(self.changes)),
                 )
                 .await?
@@ -1191,9 +1199,9 @@ impl<'a> SyncRun<'a> {
             bound_apple.insert(answer.id.clone());
             let linked = StoredPlaylist {
                 imported_from: Some(answer.id.clone()),
+                merged_by: Some(merge),
                 ..playlist.clone()
             };
-            let base = created_base(&create, &answer, playlist);
             self.merge_playlist(Some(base), &answer, &linked, seen)
                 .await?;
             self.forget_create_once_based(&playlist.id);
@@ -1202,10 +1210,17 @@ impl<'a> SyncRun<'a> {
     }
 
     /// Tells the user of the Rune playlist `playlist`, asked of Apple without an answer, whose
-    /// Apple playlist is not found yet: it is not synced until it is.
-    fn create_waits(&mut self, playlist: &StoredPlaylist) {
+    /// Apple playlist is not found yet: it is not synced until it is. When Apple lists a playlist
+    /// of its name that holds other songs than those asked (`mismatched`), the user is told so.
+    fn create_waits(&mut self, playlist: &StoredPlaylist, mismatched: bool) {
         log::info!("An Apple Music playlist asked for is not listed as made yet; it syncs later");
-        self.summary.waiting_playlists.push(playlist.name.clone());
+        if mismatched {
+            self.summary
+                .mismatched_playlists
+                .push(playlist.name.clone());
+        } else {
+            self.summary.waiting_playlists.push(playlist.name.clone());
+        }
     }
 
     /// The sign-in a write sent now is sent under, to the library that holds `keys` and
@@ -1958,7 +1973,12 @@ impl<'a> SyncRun<'a> {
         // Bound at once, so a sync that stops now never makes it twice.
         let linked = binding
             .rune_playlists
-            .link(&playlist.id, &made.id, Some(binding.fence(self.changes)))
+            .link(
+                &playlist.id,
+                &made.id,
+                None,
+                Some(binding.fence(self.changes)),
+            )
             .await?;
         self.next()
             .pending_creates
@@ -2573,10 +2593,10 @@ fn answers_create(held: &[String], asked: &[String]) -> bool {
 }
 
 /// Whether an Apple playlist holding `held`, by song key, may be the answer to a request to make
-/// one with `asked` that Apple shows a few songs at a time: it holds some of the songs asked, and
-/// just those, in order.
+/// one with `asked` that Apple shows a few songs at a time: it holds some of the songs asked, or
+/// none yet, and just those, in order.
 fn may_answer_create(held: &[String], asked: &[String]) -> bool {
-    !held.is_empty() && is_subsequence(held, asked)
+    is_subsequence(held, asked)
 }
 
 /// Whether `part` is `whole` with some songs left out, in order.
@@ -2619,6 +2639,24 @@ fn rune_likes(likes: &[StoredLike], keys: &SongKeys) -> HashMap<String, RuneLike
             (keys.key(&like.id), state)
         })
         .collect()
+}
+
+/// The base of the Rune playlist `playlist` bound to `answer`, which Apple made of the request
+/// `create` and shows holding just the songs asked: both sides held each song asked, in its
+/// place, as the request was made. What either side did since is merged as a change of its own.
+/// The entries are those asked; of a request noted before they were, the base does not tell them
+/// apart, and the sides are joined (see `merge::plan_songs`).
+fn claimed_base(
+    create: &PendingCreate,
+    answer: &LibraryPlaylist,
+    playlist: &StoredPlaylist,
+) -> PlaylistBase {
+    PlaylistBase {
+        apple_tracks: create.tracks.clone(),
+        appended: Vec::new(),
+        appended_occurrences: Vec::new(),
+        ..created_base(create, answer, playlist)
+    }
 }
 
 /// The base of the Rune playlist `playlist` bound to `answer`, what Apple made of the request

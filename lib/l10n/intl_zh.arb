@@ -2054,8 +2054,19 @@
       }
     }
   },
-  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 已請求 Apple Music 建立以下播放列表，但 Apple Music 尚未顯示，因此暫未同步：{names}。Apple Music 顯示後即會同步。如不想再等，可在 Rune 中刪除對應的播放列表。}}",
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 已請求 Apple Music 建立以下播放列表，但 Apple Music 尚未顯示，因此暫未同步：{names}。Apple Music 顯示後即會同步。如不想再等，可在 Rune 中為播放列表改名，Rune 會以新名稱重新建立；之後如果 Apple Music 顯示出原來的播放列表，它會作為單獨的播放列表導入。}}",
   "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{Apple Music 上已有與以下播放列表同名的播放列表，但其中的歌曲與 Rune 請求建立的不完全一致，因此暫未同步：{names}。Apple Music 顯示出歌曲完全一致的同名播放列表後即會同步。如不想再等，可在 Rune 中為播放列表改名，Rune 會以新名稱重新建立，Apple Music 上的那張會作為單獨的播放列表導入。}}",
+  "@appleMusicSyncMismatchedPlaylists": {
     "placeholders": {
       "count": {
         "type": "int"

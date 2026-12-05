@@ -56,6 +56,13 @@ String? appleMusicSyncReport(
           s.localeName.startsWith('zh') ? '、' : ', ',
         ),
       ),
+    if (summary.mismatchedPlaylists.isNotEmpty)
+      s.appleMusicSyncMismatchedPlaylists(
+        summary.mismatchedPlaylists.length,
+        summary.mismatchedPlaylists.join(
+          s.localeName.startsWith('zh') ? '、' : ', ',
+        ),
+      ),
     if (summary.waitingFolders.isNotEmpty)
       s.appleMusicSyncWaitingFolders(
         summary.waitingFolders.length,

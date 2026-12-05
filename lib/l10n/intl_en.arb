@@ -2429,8 +2429,19 @@
       }
     }
   },
-  "appleMusicSyncWaitingPlaylists": "{count, plural, one{Rune asked Apple Music to make this playlist, but Apple Music has not shown it yet, so it is not synced: {names}. It syncs once Apple Music shows it. To stop waiting, delete it in Rune.} other{Rune asked Apple Music to make these playlists, but Apple Music has not shown them yet, so they are not synced: {names}. They sync once Apple Music shows them. To stop waiting, delete them in Rune.}}",
+  "appleMusicSyncWaitingPlaylists": "{count, plural, one{Rune asked Apple Music to make this playlist, but Apple Music has not shown it yet, so it is not synced: {names}. It syncs once Apple Music shows it. To stop waiting, rename it in Rune: Rune then makes it again under the new name, and if Apple Music shows the first one later, it comes into Rune as a separate playlist.} other{Rune asked Apple Music to make these playlists, but Apple Music has not shown them yet, so they are not synced: {names}. They sync once Apple Music shows them. To stop waiting, rename them in Rune: Rune then makes them again under the new names, and if Apple Music shows the first ones later, they come into Rune as separate playlists.}}",
   "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, one{Apple Music has a playlist with the same name as this playlist that Rune asked it to make, but its songs are not exactly the ones Rune asked for, so this playlist is not synced: {names}. It syncs once Apple Music shows a playlist of this name with exactly those songs. To stop waiting, rename it in Rune: Rune then makes it again under the new name, and the playlist on Apple Music comes into Rune as a separate playlist.} other{Apple Music has playlists with the same names as these playlists that Rune asked it to make, but their songs are not exactly the ones Rune asked for, so these playlists are not synced: {names}. They sync once Apple Music shows playlists of these names with exactly those songs. To stop waiting, rename them in Rune: Rune then makes them again under the new names, and the playlists on Apple Music come into Rune as separate playlists.}}",
+  "@appleMusicSyncMismatchedPlaylists": {
     "placeholders": {
       "count": {
         "type": "int"

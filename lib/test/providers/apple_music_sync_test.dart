@@ -30,6 +30,7 @@ const _summary = AppleMusicSyncSummary(
   accountChanged: false,
   unconfirmedTracks: 0,
   waitingPlaylists: [],
+  mismatchedPlaylists: [],
   waitingFolders: [],
   waitingMixesPlaylist: false,
 );

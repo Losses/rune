@@ -2018,8 +2018,19 @@
       }
     }
   },
-  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此暂未同步：{names}。Apple Music 显示后即会同步。如不想再等，可在 Rune 中删除对应的播放列表。}}",
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此暂未同步：{names}。Apple Music 显示后即会同步。如不想再等，可在 Rune 中给播放列表改名，Rune 会以新名称重新创建；之后如果 Apple Music 显示出原来的播放列表，它会作为单独的播放列表导入。}}",
   "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{Apple Music 上已有与以下播放列表同名的播放列表，但其中的歌曲与 Rune 请求创建的不完全一致，因此暂未同步：{names}。Apple Music 显示出歌曲完全一致的同名播放列表后即会同步。如不想再等，可在 Rune 中给播放列表改名，Rune 会以新名称重新创建，Apple Music 上的那张会作为单独的播放列表导入。}}",
+  "@appleMusicSyncMismatchedPlaylists": {
     "placeholders": {
       "count": {
         "type": "int"

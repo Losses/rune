@@ -494,11 +494,14 @@ impl RunePlaylists {
     }
 
     /// Notes that the playlist `id` is the service's playlist `from` from now on, unless it
-    /// names one already. Answers whether it was noted; a playlist no longer kept is not.
+    /// names one already, marked by the merge `merged_by` of a sync, when told (see
+    /// `StoredPlaylist::merged_by`). Answers whether it was noted; a playlist no longer kept is
+    /// not.
     pub(crate) async fn link(
         &self,
         id: &str,
         from: &str,
+        merged_by: Option<String>,
         fence: Option<WriteFence>,
     ) -> Result<bool> {
         let (id, linked) = (id.to_owned(), from.to_owned());
@@ -510,6 +513,9 @@ impl RunePlaylists {
                 {
                     Some(playlist) => {
                         playlist.imported_from = Some(linked);
+                        if merged_by.is_some() {
+                            playlist.merged_by = merged_by;
+                        }
                         Ok(true)
                     }
                     None => Ok(false),

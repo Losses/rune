@@ -10303,8 +10303,12 @@ async fn records_left_are_not_taken_over_once_another_signs_in() -> Result<()> {
         config_dir.clone(),
         Box::new({
             let signed_in = Arc::clone(&signed_in);
+            // Each time, as the sign-in starts another import that tries again.
+            let mut times = 0;
             move |binding: &AppleMusicBinding| {
-                binding.sign_in(Tokens::new("another-developer-token", USER_TOKEN).unwrap());
+                times += 1;
+                let developer = format!("another-developer-token-{times}");
+                binding.sign_in(Tokens::new(&developer, USER_TOKEN).unwrap());
                 signed_in.store(true, Ordering::SeqCst);
             }
         }),
@@ -10371,8 +10375,12 @@ async fn the_wait_for_records_left_goes_on_once_another_signs_in() -> Result<()>
         config_dir.clone(),
         Box::new({
             let signed_in = Arc::clone(&signed_in);
+            // Each time, as the sign-in starts another import that tries again.
+            let mut times = 0;
             move |binding: &AppleMusicBinding| {
-                binding.sign_in(Tokens::new("another-developer-token", USER_TOKEN).unwrap());
+                times += 1;
+                let developer = format!("another-developer-token-{times}");
+                binding.sign_in(Tokens::new(&developer, USER_TOKEN).unwrap());
                 signed_in.store(true, Ordering::SeqCst);
             }
         }),
