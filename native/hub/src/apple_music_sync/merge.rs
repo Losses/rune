@@ -218,11 +218,14 @@ fn shared_order<'a>(keys: &'a [String], other: &HashMap<&str, usize>) -> Vec<&'a
 /// held what Apple holds since the last sync, Rune takes Apple's songs as they are, in Apple's
 /// order. Else Rune keeps its songs in its order, and takes what Apple removed and added since the
 /// last sync, but not a song Rune removed itself; what Rune added since that Apple lacks is
-/// appended on Apple.
+/// appended on Apple. `held`, when known, tells of each Rune entry whether Rune held it at the
+/// last sync, by its occurrence: a song Apple removed is removed from the entries Rune held then
+/// first, so a copy Rune added since stays where the user put it.
 pub(crate) fn merge_tracks(
     base: Option<(&[String], &[String])>,
     apple: &[String],
     rune: &[String],
+    held: Option<&[bool]>,
     can_edit: bool,
 ) -> TrackMerge {
     let apple_counts = counts(apple);
@@ -309,17 +312,27 @@ pub(crate) fn merge_tracks(
             .min(above_apple)
             .min(based_left);
     }
-    let mut removed = 0;
-    let mut merged: Vec<Merged> = Vec::with_capacity(rune.len());
-    for (at, key) in rune.iter().enumerate() {
-        match apple_removed.get_mut(key.as_str()) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                removed += 1;
+    // The entries Rune held at the last sync first, where they are known, then the others.
+    let mut removing = HashSet::new();
+    for held_only in [true, false] {
+        for (at, key) in rune.iter().enumerate() {
+            let held_then = held.and_then(|held| held.get(at)).copied();
+            if removing.contains(&at) || (held_only && held_then != Some(true)) {
+                continue;
             }
-            _ => merged.push(Merged::Kept(at)),
+            if let Some(left) = apple_removed.get_mut(key.as_str())
+                && *left > 0
+            {
+                *left -= 1;
+                removing.insert(at);
+            }
         }
     }
+    let removed = removing.len();
+    let mut merged: Vec<Merged> = (0..rune.len())
+        .filter(|at| !removing.contains(at))
+        .map(Merged::Kept)
+        .collect();
     // What Apple added since the last sync, unless Rune holds as many of the song as Apple does
     // already, or removed it since the last sync.
     let mut held: HashMap<&str, usize> = HashMap::new();
@@ -383,6 +396,42 @@ pub(crate) fn merge_tracks(
         local_reorder,
         read_only_adds,
     }
+}
+
+/// How the songs a sync appended that Apple does not show yet, `missing`, by song key, stand,
+/// copy by copy: how many Rune still holds, which wait for a read to show them, and how many Rune
+/// removed since, which no other count tells. Of a song, the copies Rune holds beyond those Apple
+/// holds, `apple`, are those that wait; the others were removed in Rune, unless the merge counts
+/// them already as songs Rune removed that Apple holds (see `merge_tracks`), as it does for
+/// copies of a song Apple holds too: `confirmed` and `base_rune` are what each side held at the
+/// last sync, and `rune` what Rune holds now.
+pub(crate) fn unconfirmed(
+    missing: &[String],
+    confirmed: &[String],
+    base_rune: &[String],
+    apple: &[String],
+    rune: &[String],
+) -> (usize, usize) {
+    let (apple, rune) = (counts(apple), counts(rune));
+    let (confirmed, base_rune) = (counts(confirmed), counts(base_rune));
+    let count = |counts: &HashMap<&str, usize>, key: &str| counts.get(key).copied().unwrap_or(0);
+    let (mut waiting, mut removed) = (0, 0);
+    for (key, sent) in counts(missing) {
+        let (on_apple, in_rune) = (count(&apple, key), count(&rune, key));
+        let held = sent.min(in_rune.saturating_sub(on_apple));
+        let gone = base_rune
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(in_rune);
+        let apple_gone = count(&confirmed, key).saturating_sub(on_apple);
+        let counted = gone.saturating_sub(apple_gone).min(on_apple);
+        waiting += held;
+        removed += (sent - held)
+            .saturating_sub(counted)
+            .min(count(&base_rune, key));
+    }
+    (waiting, removed)
 }
 
 /// What a sync does about a playlist's name, or its group.
@@ -473,6 +522,7 @@ mod tests {
                 .map(|(apple, rune)| (apple.as_slice(), rune.as_slice())),
             &apple,
             &rune,
+            None,
             can_edit,
         );
         Case {
@@ -681,7 +731,7 @@ mod tests {
         assert_eq!(case.pushed, "");
         // Kept entries are those Rune had, the first of a song first.
         let rune = keys("a b a");
-        let merge = merge_tracks(Some((&rune, &rune)), &keys("a a b"), &rune, true);
+        let merge = merge_tracks(Some((&rune, &rune)), &keys("a a b"), &rune, None, true);
         assert_eq!(
             merge.rune,
             [Merged::Kept(0), Merged::Kept(2), Merged::Kept(1)]
@@ -746,6 +796,28 @@ mod tests {
         assert_eq!(case.merge.removed, 1);
     }
 
+    /// CodeRabbit 4798947578: Apple removed both copies of `a` it held, of which Rune held one;
+    /// Rune added a copy since, before or after its own: the copy Rune held is removed.
+    #[test]
+    fn a_copy_rune_added_since_stays_where_the_user_put_it() {
+        let (base_apple, base_rune) = (keys("a a b"), keys("b a"));
+        let apple = keys("b");
+        for (rune, held, kept) in [
+            ("a b a", [false, true, true], [0, 1]),
+            ("b a a", [true, true, false], [0, 2]),
+        ] {
+            let merge = merge_tracks(
+                Some((&base_apple, &base_rune)),
+                &apple,
+                &keys(rune),
+                Some(&held),
+                true,
+            );
+            assert_eq!(merge.rune, kept.map(Merged::Kept), "{rune}");
+            assert_eq!(merge.removed, 1, "{rune}");
+        }
+    }
+
     #[test]
     fn removing_rune_entries_alone_changes_rune() {
         let merge = TrackMerge {
@@ -807,7 +879,8 @@ mod tests {
             for base_rune in &lists {
                 for apple in &lists {
                     for rune in &lists {
-                        let merge = merge_tracks(Some((base_apple, base_rune)), apple, rune, true);
+                        let merge =
+                            merge_tracks(Some((base_apple, base_rune)), apple, rune, None, true);
                         let kept: Vec<&str> = merge
                             .rune
                             .iter()

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::apple_music_binding::{
     AppleIdKind, AppleMusicBinding, AppleSongs, Tokens, catalog_track, is_library_song_id,
@@ -12,8 +12,9 @@ use crate::apple_music_binding::{
 };
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist};
 
-/// The version of the file's format. A file of another version is not used: syncs and imports
-/// stop, and leave it as it is (see `read`).
+/// The version of the file's format. A file of another version is not used: syncs stop, and so
+/// do imports, of playlists and of likes alike, which come in at a later sign-in; the file is
+/// left as it is (see `read`).
 pub(crate) const FORMAT: u32 = 1;
 
 /// What the last sync saw, both sides agreeing, by song key (see `SongKeys`).
@@ -81,10 +82,101 @@ pub(crate) struct SyncState {
     /// show yet, as Apple may have taken them whatever it answered: never sent again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) holding_sent: BTreeSet<String>,
-    /// Whether that playlist was asked of Apple without an answer, as Apple may have made it all
-    /// the same: none is asked for again until Apple lists one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) holding_asked: bool,
+    /// The sign-in that playlist was asked of Apple under without an answer, as Apple may have
+    /// made it all the same: none is asked for again until Apple lists one, nor once another
+    /// account signs in, unless the ids tell the playlist was asked of another one. A state kept
+    /// before it noted the sign-in notes the request alone, which the ids cannot tell.
+    #[serde(
+        default,
+        deserialize_with = "asked_or_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) holding_asked: Option<AskedUnder>,
+    /// The playlist folders a sync asked Apple to make without an answer, as Apple may have made
+    /// them all the same: none is asked for again until Apple lists it (see `FolderAsk`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) folders_asked: Vec<FolderAsk>,
+    /// The songs, by song key, whose like a sync sent to Apple, or whose rating it asked Apple to
+    /// remove, without hearing that Apple made it or refused it: Apple may hold either, so the
+    /// next sync that reads their ratings does not take what Apple holds for a change of the
+    /// user's, and joins both sides for them as a first sync does, Rune's decision first.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) likes_pending: BTreeSet<String>,
+}
+
+/// A request a sync asked of Apple under `holding_asked`, as a state kept the flag of it alone.
+fn asked_or_flag<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AskedUnder>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Kept {
+        Flag(bool),
+        Asked(AskedUnder),
+    }
+    Ok(match Option::<Kept>::deserialize(deserializer)? {
+        Some(Kept::Flag(true)) => Some(AskedUnder::default()),
+        Some(Kept::Asked(asked)) => Some(asked),
+        Some(Kept::Flag(false)) | None => None,
+    })
+}
+
+/// The sign-in a write Apple may have made without saying so was sent under, which tells the
+/// libraries that may hold what it made (see `verdict`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AskedUnder {
+    /// The hash of the Music User Token it was sent with (see `Tokens::user_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_hash: Option<TokenHash>,
+    /// The mark of the library it was sent to, with the playlists the state then knew to be of
+    /// its account (see `SyncState::known_playlists`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account: Option<AccountMark>,
+}
+
+impl AskedUnder {
+    /// What account a library of the sign-in `hash` that holds `library` and `listed` is of, as
+    /// to this request (see `asked_verdict`).
+    pub(crate) fn verdict(
+        &self,
+        hash: Option<&TokenHash>,
+        library: &std::collections::HashSet<&str>,
+        listed: &std::collections::HashSet<&str>,
+    ) -> Verdict {
+        asked_verdict(
+            self.token_hash.as_ref(),
+            self.account.as_ref(),
+            hash,
+            library,
+            listed,
+        )
+    }
+}
+
+/// What account a library of the sign-in `hash` that holds `library` and `listed` is of, as to a
+/// request sent under the sign-in `asked` to a library marked `account`: the one it was asked of
+/// when the sign-in is the one it was sent under, else as its mark tells; a request without a
+/// mark cannot tell.
+pub(crate) fn asked_verdict(
+    asked: Option<&TokenHash>,
+    account: Option<&AccountMark>,
+    hash: Option<&TokenHash>,
+    library: &std::collections::HashSet<&str>,
+    listed: &std::collections::HashSet<&str>,
+) -> Verdict {
+    if hash.is_some() && asked == hash {
+        return Verdict::Same;
+    }
+    account.map_or(Verdict::Unknown, |account| account.verdict(library, listed))
+}
+
+/// A playlist folder a sync asked Apple to make without an answer, by the group it stands for
+/// (see `folders`), which names its parent folder and its own name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FolderAsk {
+    pub(crate) group: String,
+    #[serde(flatten)]
+    pub(crate) asked: AskedUnder,
 }
 
 /// The hash of the Music User Token of a sign-in (see `Tokens::user_hash`), which is never shown:
@@ -149,7 +241,9 @@ impl Default for SyncState {
             library_read_empty: false,
             token_hash: None,
             holding_sent: BTreeSet::new(),
-            holding_asked: false,
+            holding_asked: None,
+            folders_asked: Vec::new(),
+            likes_pending: BTreeSet::new(),
         }
     }
 }
@@ -182,6 +276,7 @@ impl SyncState {
             *likes = likes.iter().map(|key| keys.key(key)).collect();
         }
         self.kept_likes = self.kept_likes.iter().map(|key| keys.key(key)).collect();
+        self.likes_pending = self.likes_pending.iter().map(|key| keys.key(key)).collect();
     }
 
     /// The playlists the state knows to be of its account besides those of its mark: those
@@ -224,6 +319,48 @@ impl SyncState {
             || self.account.is_some()
             || self.token_hash.is_some()
             || self.library_songs
+            || !self.likes_pending.is_empty()
+    }
+
+    /// Sets what the state holds of its account aside, as another account signed in since (see
+    /// `account_reset`): what is left is what may have been made on Apple under a sign-in of the
+    /// library of the sign-in `hash` that holds `library` and `listed`, each request as its own
+    /// sign-in tells (see `AskedUnder`), for none may be made twice: the playlists asked for
+    /// without an answer, the folders, and the playlist of mixes with the songs sent to it.
+    /// Requests of another account are forgotten, as this one holds no answer to them.
+    pub(crate) fn set_aside(
+        &mut self,
+        hash: Option<&TokenHash>,
+        library: &std::collections::HashSet<&str>,
+        listed: &std::collections::HashSet<&str>,
+    ) -> SyncState {
+        let ours = |asked: &AskedUnder| asked.verdict(hash, library, listed) != Verdict::Another;
+        let mut pending_creates = std::mem::take(&mut self.pending_creates);
+        pending_creates.retain(|create| {
+            asked_verdict(
+                create.token_hash.as_ref(),
+                create.account.as_ref(),
+                hash,
+                library,
+                listed,
+            ) != Verdict::Another
+        });
+        let mut folders_asked = std::mem::take(&mut self.folders_asked);
+        folders_asked.retain(|ask| ours(&ask.asked));
+        let holding_asked = self.holding_asked.take().filter(|asked| ours(asked));
+        let holding_sent = if holding_asked.is_some() {
+            std::mem::take(&mut self.holding_sent)
+        } else {
+            BTreeSet::new()
+        };
+        SyncState {
+            account_reset: true,
+            pending_creates,
+            folders_asked,
+            holding_asked,
+            holding_sent,
+            ..SyncState::default()
+        }
     }
 
     /// Which account the state is of, as to a library of the sign-in `hash` that holds the
@@ -260,22 +397,31 @@ impl SyncState {
     /// in (see `account_reset`): nothing Rune unliked is unliked on this one. Answers whether
     /// the import may note to it: not while the account cannot be told, which a later import
     /// tells, as a sync does.
+    ///
+    /// `library` is None when the import could not read the songs: playlists alone that tell
+    /// another account then cannot tell it while the state knows songs of its account, as the
+    /// user may have replaced every playlist and kept the songs; the import waits.
     pub(crate) fn own_for_import(
         &mut self,
         hash: Option<&TokenHash>,
-        library: &std::collections::HashSet<&str>,
+        library: Option<&std::collections::HashSet<&str>>,
         listed: &std::collections::HashSet<&str>,
     ) -> bool {
-        let verdict = self.owner(hash, library, listed);
-        if verdict == Verdict::Unknown {
+        let unread = std::collections::HashSet::new();
+        let verdict = self.owner(hash, library.unwrap_or(&unread), listed);
+        let songs_tell = self
+            .known_account()
+            .is_some_and(|account| !account.songs.is_empty());
+        if verdict == Verdict::Unknown
+            || (verdict == Verdict::Another && library.is_none() && songs_tell)
+        {
             return false;
         }
         if verdict == Verdict::Another {
+            let deleted = std::mem::take(&mut self.deleted_apple_playlists);
             *self = SyncState {
-                account_reset: true,
-                pending_creates: std::mem::take(&mut self.pending_creates),
-                deleted_apple_playlists: std::mem::take(&mut self.deleted_apple_playlists),
-                ..SyncState::default()
+                deleted_apple_playlists: deleted,
+                ..self.set_aside(hash, library.unwrap_or(&unread), listed)
             };
         }
         self.token_hash = hash.cloned();
@@ -386,6 +532,11 @@ pub(crate) struct PlaylistBase {
     pub(crate) apple_tracks: Vec<String>,
     /// The songs of the Rune playlist, by song key, in order.
     pub(crate) rune_tracks: Vec<String>,
+    /// The occurrence of each entry of the Rune playlist that `rune_tracks` holds, in order,
+    /// which tells the entries Rune held then from copies of the same song added since; empty
+    /// when not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rune_occurrences: Vec<String>,
     /// The songs appended to the Apple playlist that no read showed yet, by song key, in order,
     /// which count as Apple's once a read shows them (see `confirm_appended`), and are kept until
     /// then, however many reads do not.
@@ -430,6 +581,24 @@ impl PlaylistBase {
             }
         }
         (confirmed, missing)
+    }
+
+    /// Whether each entry of `playlist` is one Rune held when this was noted, by its occurrence;
+    /// None when that is not known.
+    pub(crate) fn held_entries(&self, playlist: &StoredPlaylist) -> Option<Vec<bool>> {
+        if self.rune_occurrences.is_empty() || self.rune_occurrences.len() != self.rune_tracks.len()
+        {
+            return None;
+        }
+        let held: std::collections::HashSet<&str> =
+            self.rune_occurrences.iter().map(String::as_str).collect();
+        Some(
+            playlist
+                .entries
+                .iter()
+                .map(|entry| held.contains(entry.occurrence.as_str()))
+                .collect(),
+        )
     }
 
     /// Whether `playlist` is as this left it: what the user did since may not be lost.
@@ -707,6 +876,7 @@ mod tests {
             can_edit: true,
             apple_tracks: vec!["a".into(), "b".into()],
             rune_tracks: Vec::new(),
+            rune_occurrences: Vec::new(),
             appended: vec!["c".into(), "a".into(), "d".into()],
             pending_import: false,
         };

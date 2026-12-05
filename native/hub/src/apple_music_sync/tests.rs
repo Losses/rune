@@ -3841,7 +3841,8 @@ async fn each_playlist_an_import_makes_is_noted_before_it_is_made() {
     let state = kept_state(&binding).await;
     let base = &state["playlists"][0];
     assert_eq!(base["rune_id"], json!(road.id));
-    assert_eq!(base["pending_import"], json!(true));
+    // Noted as made once it was (see `confirm_import`).
+    assert_eq!(base["pending_import"], Value::Null);
 }
 
 #[tokio::test]
@@ -4051,17 +4052,19 @@ async fn a_write_retried_after_another_signed_in_is_not_sent_again() {
     apple.songs(vec![song("i.1", Some("101"))]);
     let (_dir, binding) = signed_in(&apple);
     binding.rune_likes.set_liked(&["i.1"], true).await.unwrap();
-    // Apple answers the like 503 at first, slowly; B signs in meanwhile.
+    // Apple answers the like 503 at first, once B signed in.
     let path = "/v1/me/ratings/library-songs/i.1";
     apple.server.on("PUT", path, Reply::status(503));
     apple.server.on("PUT", path, Reply::status(204));
-    apple.server.delay("PUT", path, Duration::from_millis(600));
+    let answer = apple.server.hold("PUT", path);
     let running = tokio::spawn({
         let binding = Arc::clone(&binding);
         async move { sync(&binding).await }
     });
     asked(&apple, "PUT", path).await;
     binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    answer.one();
+    answer.one();
     let (failure, _) = running.await.unwrap();
     assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
     let sent: Vec<Option<String>> = apple
@@ -4079,18 +4082,20 @@ async fn a_sync_the_developer_token_is_renewed_under_is_told_as_interrupted() {
     apple.songs(vec![song("i.1", Some("101"))]);
     let (_dir, binding) = signed_in(&apple);
     binding.rune_likes.set_liked(&["i.1"], true).await.unwrap();
-    // Apple answers the like 503 at first, slowly; the developer token is renewed meanwhile,
-    // the account the same.
+    // Apple answers the like 503 at first, once the developer token was renewed, the account
+    // the same.
     let path = "/v1/me/ratings/library-songs/i.1";
     apple.server.on("PUT", path, Reply::status(503));
     apple.server.on("PUT", path, Reply::status(204));
-    apple.server.delay("PUT", path, Duration::from_millis(600));
+    let answer = apple.server.hold("PUT", path);
     let running = tokio::spawn({
         let binding = Arc::clone(&binding);
         async move { sync(&binding).await }
     });
     asked(&apple, "PUT", path).await;
     binding.sign_in(Tokens::new("another-developer-token", USER_TOKEN).unwrap());
+    answer.one();
+    answer.one();
     let (failure, _) = running.await.unwrap();
     assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
     assert_eq!(apple.server.seen_for("PUT", path).len(), 1);
@@ -4416,6 +4421,7 @@ async fn an_import_notes_no_base_over_one_of_a_playlist_rune_holds() {
         &binding,
         &ImportSignIn::of(&binding),
         std::slice::from_ref(&road),
+        None,
         &road,
         "r.again",
         "Road",
@@ -4490,7 +4496,8 @@ async fn an_import_cut_short_by_another_sign_in_leaves_no_base_the_next_account_
         let binding = Arc::clone(&binding);
         async move { apple_music_import::import(&binding).await }
     });
-    asked(&apple, "GET", "/v1/me/library/playlists/p.jazz/tracks").await;
+    // Read once for the song list the import reads first, then for Jazz itself.
+    asked_again(&apple, "GET", "/v1/me/library/playlists/p.jazz/tracks", 1).await;
     binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
     importing.await.unwrap();
     rune_playlist(&binding, "Road").await;
@@ -4601,7 +4608,7 @@ async fn an_import_notes_nothing_once_another_signed_in() {
     assert_eq!(state::read(&binding).await.unwrap(), None);
     let road: LibraryPlaylist = serde_json::from_value(playlist("p.road", "Road", true)).unwrap();
     assert!(
-        journal_import(&binding, &sign_in, &[], &road, "r.road", "Road", &[])
+        journal_import(&binding, &sign_in, &[], None, &road, "r.road", "Road", &[])
             .await
             .is_err()
     );
@@ -4932,10 +4939,11 @@ async fn songs_appended_before_the_sign_in_changed_are_not_sent_again() {
     };
     let kept = road_base(state::read(&binding).await.unwrap().unwrap());
     assert_eq!(kept.appended, ["catalog:105"]);
-    // Apple does not show i.5 yet: it is not sent again.
+    // Apple does not show i.5 yet: the sync goes through Road, and does not send it again.
     answer.one();
     answer.one();
-    let _ = sync(&binding).await;
+    let summary = synced(&binding).await;
+    assert_eq!(summary.unconfirmed_tracks, 1, "{summary:?}");
     assert_eq!(apple.server.seen_for("POST", path).len(), before + 1);
 }
 
@@ -4962,9 +4970,19 @@ async fn songs_of_mixes_appended_without_an_answer_are_not_sent_again() {
         path,
         Reply::fixture_status(500, "error_server.json"),
     );
-    let _ = sync(&binding).await;
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .holding_sent
+            .contains("catalog:950")
+    );
     assert_eq!(apple.server.seen_for("POST", path).len(), 1);
-    let _ = sync(&binding).await;
+    synced(&binding).await;
     assert_eq!(apple.server.seen_for("POST", path).len(), 1);
 }
 
@@ -4992,6 +5010,20 @@ async fn the_playlist_of_mixes_asked_for_without_an_answer_is_not_asked_for_agai
         Reply::fixture_status(500, "error_server.json"),
     );
     let _ = sync(&binding).await;
+    // A mix plays a song more since, which no playlist holds: it waits for the playlist asked.
+    binding
+        .rune_mixes
+        .create(
+            "Another Mix",
+            "Favorite",
+            None,
+            vec![StoredQuery {
+                operator: "lib::track".into(),
+                parameter: "catalog:950".into(),
+            }],
+        )
+        .await
+        .unwrap();
     let _ = sync(&binding).await;
     assert_eq!(
         apple
@@ -5006,8 +5038,20 @@ async fn the_playlist_of_mixes_asked_for_without_an_answer_is_not_asked_for_agai
         "description": {"standard": HOLDING_PLAYLIST_DESCRIPTION}}});
     apple.playlists(vec![holding]);
     apple.tracks("p.hold", vec![song("a.900", Some("900"))]);
+    apple.accept("POST", "/v1/me/library/playlists/p.hold/tracks");
+    let mut since = apple.server.seen().len();
     synced(&binding).await;
-    assert!(!state::read(&binding).await.unwrap().unwrap().holding_asked);
+    assert_eq!(
+        apple.writes(&mut since),
+        [write(
+            "POST /v1/me/library/playlists/p.hold/tracks",
+            json!({"data": [{"id": "950", "type": "songs"}]})
+        )]
+    );
+    assert_eq!(
+        state::read(&binding).await.unwrap().unwrap().holding_asked,
+        None
+    );
 }
 
 #[tokio::test]
@@ -5193,7 +5237,7 @@ async fn a_song_apple_shows_late_that_rune_removed_meanwhile_stays_removed() {
 }
 
 #[tokio::test]
-async fn the_likes_come_in_while_the_sync_state_cannot_be_used() {
+async fn the_likes_wait_while_the_sync_state_cannot_be_used() {
     let apple = Apple::start().await;
     apple.songs(vec![song("i.1", Some("101"))]);
     apple.ratings(&[("i.1", 1)], &[]);
@@ -5205,8 +5249,9 @@ async fn the_likes_come_in_while_the_sync_state_cannot_be_used() {
         .await
         .unwrap();
     apple_music_import::import(&binding).await;
-    // They come in, are not noted as imported, and the state is left as it was.
-    assert!(liked(&binding, &["i.1", "catalog:101"]).await);
+    // They come in at a later sign-in, with the base they come with (CodeRabbit 4798969787);
+    // the state is left as it was.
+    assert!(!liked(&binding, &["i.1", "catalog:101"]).await);
     assert!(!binding.rune_likes.imported().await);
     assert_eq!(
         binding.rune_playlists.sync_state().await.unwrap(),
@@ -5242,10 +5287,22 @@ async fn an_import_tells_the_account_by_the_songs_it_read_under_its_own_sign_in(
     apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
     apple.tracks("p.b1", vec![song("i.b1", Some("101"))]);
     apple.children("p.root", vec![playlist("p.b1", "Theirs", true)]);
+    // B's playlists alone cannot tell the account while the state knows A's songs: Theirs
+    // comes in once B's songs read (owner R4 #4).
     apple_music_import::import(&binding).await;
-    rune_playlist(&binding, "Theirs").await;
+    assert!(
+        !binding
+            .rune_playlists
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|playlist| playlist.name == "Theirs")
+    );
     // B's songs read now; Apple does not know Road.
     apple.songs(vec![song("i.b1", Some("101"))]);
+    apple_music_import::import(&binding).await;
+    rune_playlist(&binding, "Theirs").await;
     apple.server.set(
         "GET",
         "/v1/me/library/playlists/p.road",
@@ -5337,10 +5394,21 @@ async fn the_holding_playlist_missing_from_the_list_is_read_empty_twice_anew() {
         "/v1/me/library/playlists/p.hold",
         data(with_holding(Vec::new())),
     );
+    let pending_empty = async || {
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_empty
+            .contains("p.hold")
+    };
+    assert!(pending_empty().await);
     let _ = sync(&binding).await;
+    assert!(!pending_empty().await);
     // Listed again, and read empty once more: once since it was missing, so nothing goes to it.
     apple.playlists(with_holding(listed()));
-    let _ = sync(&binding).await;
+    synced(&binding).await;
+    assert!(pending_empty().await);
     assert_eq!(apple.writes(&mut since), Vec::new());
 }
 
@@ -5376,7 +5444,8 @@ async fn songs_read_begun_under_the_sign_in_before_do_not_tell_the_account() {
         let binding = Arc::clone(&binding);
         async move { sync(&binding).await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // B's read of the songs is asked while A's is held still.
+    asked_again(&apple, "GET", songs_path, before + 1).await;
     // A's read answers first, with A's songs; then every read of B's.
     for _ in 0..50 {
         release.one();
@@ -5531,4 +5600,529 @@ async fn an_empty_library_signed_in_keeps_the_ids_of_the_account_before() {
     apple_music_import::import(&binding).await;
     let _ = sync(&binding).await;
     assert_eq!(account_ids(&binding).await, before);
+}
+
+// R21: what a sync writes to Apple is noted before it is sent (invariant A), what ends a step is
+// noted only once each thing noted of it was done (invariant B), and what is read under one
+// sign-in is never taken for another's (invariant C).
+
+/// An account of one library song, i.1, the copy of catalog 101, which the user likes, and one
+/// playlist, Road, that holds it; synced once, which brings both into Rune. Its recommendations
+/// cannot be read, so no read of them is kept, nor read again behind a sign-in.
+async fn one_song_synced() -> (Apple, TempDir, Arc<AppleMusicBinding>) {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[("i.1", 1)], &[("101", 1)]);
+    apple.server.set(
+        "GET",
+        "/v1/me/recommendations",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let (dir, binding) = signed_in(&apple);
+    let summary = synced(&binding).await;
+    assert_eq!(summary.likes_pulled, 1, "{summary:?}");
+    assert_eq!(summary.playlists_pulled, 1, "{summary:?}");
+    (apple, dir, binding)
+}
+
+/// Owner R4 #1, CodeRabbit 4798947509: the count of the library's own songs a read begun under
+/// the sign-in before gives, ending after the sync's own read, is not the sync's.
+#[tokio::test]
+async fn a_song_count_read_under_the_sign_in_before_does_not_pass_for_the_sync_s() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    let road_tracks = "/v1/me/library/playlists/p.road/tracks";
+    let before = apple.server.seen_for("GET", road_tracks).len();
+    let road = apple.server.hold("GET", road_tracks);
+    // A read of the songs under the sign-in now is under way: it counted i.1, and waits for Road.
+    let reading = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { binding.read_current_songs().await.map(|songs| songs.len()) }
+    });
+    asked_again(&apple, "GET", road_tracks, before).await;
+    // The library's own songs read empty from now on, as Apple answers for a while; Road is
+    // listed still, not among the playlists the song list joins.
+    apple.songs(Vec::new());
+    apple.playlists(vec![json!({"id": "p.road", "type": "library-playlists",
+        "attributes": {"name": "Road", "canEdit": false, "hasCatalog": true}})]);
+    apple.ratings(&[], &[]);
+    let recommendations = "/v1/me/recommendations";
+    apple.server.set("GET", recommendations, data(Vec::new()));
+    let asked_before = apple.server.seen_for("GET", recommendations).len();
+    let paused = apple.server.hold("GET", recommendations);
+    // The same account signs in again, with a new token, and syncs: it reads the songs, then
+    // waits for the recommendations.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-again").unwrap());
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked_again(&apple, "GET", recommendations, asked_before).await;
+    // The read begun before ends now, after the sync's own.
+    road.one();
+    let _ = reading.await;
+    for _ in 0..10 {
+        road.one();
+        paused.one();
+    }
+    let (failure, summary) = syncing.await.unwrap();
+    assert_eq!(failure, None);
+    // The library's songs read empty: the likes wait, and none is taken back from Rune.
+    assert_eq!(summary.unlikes_pulled, 0, "{summary:?}");
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert!(liked(&binding, &["i.1"]).await);
+}
+
+/// The songs Rune adds to Road, which Apple does not hold.
+async fn add_to_road(binding: &AppleMusicBinding, tracks: &[&str]) {
+    let road = rune_playlist(binding, "Road").await;
+    for track in tracks {
+        binding
+            .rune_playlists
+            .add(&road.id, track, about(None), None)
+            .await
+            .unwrap();
+    }
+}
+
+/// What the sync state on disk notes of the Apple playlist `id`.
+async fn base_of(binding: &AppleMusicBinding, id: &str) -> PlaylistBase {
+    state::read(binding)
+        .await
+        .unwrap()
+        .unwrap()
+        .playlists
+        .into_iter()
+        .find(|base| base.apple_id == id)
+        .unwrap_or_else(|| panic!("no base of {id}"))
+}
+
+/// Owner R4 #2, CodeRabbit 4798947541: songs are noted as appended on disk before they are sent,
+/// so a sync that stops before Apple answers, as when Rune quits, never sends them again.
+#[tokio::test]
+async fn songs_are_noted_as_appended_before_they_are_sent() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    add_to_road(&binding, &["catalog:102"]).await;
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    let answer = apple.server.hold("POST", path);
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "POST", path).await;
+    // Rune stops here, before Apple answers: what is on disk tells the songs were sent.
+    assert_eq!(base_of(&binding, "p.road").await.appended, ["catalog:102"]);
+    answer.one();
+    let (failure, summary) = syncing.await.unwrap();
+    assert_eq!(failure, None);
+    assert_eq!(summary.tracks_pushed, 1, "{summary:?}");
+}
+
+/// Invariant A: songs Apple refused to append are no longer noted as sent, and go at the next
+/// sync.
+#[tokio::test]
+async fn songs_apple_refused_to_append_go_again_at_the_next_sync() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    add_to_road(&binding, &["catalog:102"]).await;
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.server.set(
+        "POST",
+        path,
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert_eq!(
+        base_of(&binding, "p.road").await.appended,
+        Vec::<String>::new()
+    );
+    apple.accept("POST", path);
+    assert_eq!(synced(&binding).await.tracks_pushed, 1);
+}
+
+/// Owner R4 #5, CodeRabbit 4798947572: a folder Apple may have made without saying so is asked
+/// for once, neither again in the same sync nor at a later one until Apple lists it, which the
+/// playlists of its group are then made in.
+#[tokio::test]
+async fn a_folder_asked_for_without_an_answer_is_not_asked_for_again() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    for name in ["Deep", "Calm"] {
+        let made = binding.rune_playlists.create(name, "Work").await.unwrap();
+        binding
+            .rune_playlists
+            .add(&made.id, "catalog:101", about(None), None)
+            .await
+            .unwrap();
+    }
+    let folders = "/v1/me/library/playlist-folders";
+    apple.server.set(
+        "POST",
+        folders,
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let asked_folders = || apple.server.seen_for("POST", folders).len();
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(asked_folders(), 1);
+    // Apple does not list it yet.
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(asked_folders(), 1);
+    assert!(
+        apple
+            .server
+            .seen_for("POST", "/v1/me/library/playlists")
+            .is_empty()
+    );
+    // Apple lists it: both playlists are made in it, and no folder is asked for.
+    apple.children(
+        "p.root",
+        vec![folder("f.work", "Work"), playlist("p.road", "Road", true)],
+    );
+    apple.children("f.work", Vec::new());
+    apple.makes_playlist("p.deep");
+    apple.makes_playlist("p.calm");
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_created, 2, "{summary:?}");
+    assert_eq!(asked_folders(), 1);
+    let made = apple.server.seen_for("POST", "/v1/me/library/playlists");
+    assert!(
+        made.iter().all(|made| made.body.contains("f.work")),
+        "{made:?}"
+    );
+}
+
+/// Owner R4 #3, CodeRabbit 4798947551: a like an import noted, that Rune did not keep, and that
+/// a sync could not ask Apple about, as Apple left its song out of the library for a while, keeps
+/// the import of the likes open, so it comes in once Apple shows it.
+#[tokio::test]
+async fn a_like_an_import_noted_that_apple_does_not_show_keeps_the_import_of_the_likes_open() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.b", None)]);
+    apple.ratings(&[], &[]);
+    let (_dir, binding) = signed_in(&apple);
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "likes": ["i.a"]}),
+    )
+    .await;
+    synced(&binding).await;
+    assert!(!binding.rune_likes.imported().await);
+    // Apple shows i.a again, liked as it was.
+    apple.songs(vec![song("i.a", None), song("i.b", None)]);
+    apple.ratings(&[("i.a", 1)], &[]);
+    let summary = synced(&binding).await;
+    assert_eq!(summary.likes_pulled, 1, "{summary:?}");
+    assert!(liked(&binding, &["i.a"]).await);
+    assert!(binding.rune_likes.imported().await);
+}
+
+/// Invariant A for likes: a like is noted on disk as sent before it is sent, and one Apple may
+/// have made without saying so is not taken for the user's at the next sync, which keeps what
+/// the user decided in Rune since.
+#[tokio::test]
+async fn a_like_apple_may_have_made_is_not_taken_for_the_user_s() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:102"], true)
+        .await
+        .unwrap();
+    let path = "/v1/me/ratings/songs/102";
+    apple
+        .server
+        .set("PUT", path, Reply::fixture_status(500, "error_server.json"));
+    let answer = apple.server.hold("PUT", path);
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "PUT", path).await;
+    assert!(
+        kept_state(&binding).await["likes_pending"]
+            .as_array()
+            .is_some_and(|pending| pending.contains(&json!("catalog:102"))),
+        "{}",
+        kept_state(&binding).await
+    );
+    answer.one();
+    let (failure, summary) = syncing.await.unwrap();
+    assert_eq!(failure, None);
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    // Apple made it; the user unlikes the song in Rune since.
+    apple.ratings(&[("i.1", 1)], &[("101", 1), ("102", 1)]);
+    binding
+        .rune_likes
+        .set_liked(&["catalog:102"], false)
+        .await
+        .unwrap();
+    apple.accept("DELETE", path);
+    let mut since = apple.server.seen().len();
+    synced(&binding).await;
+    assert!(!liked(&binding, &["catalog:102"]).await);
+    assert_eq!(
+        apple.writes(&mut since),
+        [write("DELETE /v1/me/ratings/songs/102", Value::Null)]
+    );
+}
+
+/// CodeRabbit 4798947558 and 4798988707: the songs of mixes sent to a playlist of mixes that
+/// Apple no longer has go to a new one, rather than wait for ever.
+#[tokio::test]
+async fn songs_of_mixes_sent_to_a_playlist_of_mixes_apple_deleted_go_to_a_new_one() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    let mut state = state::read(&binding).await.unwrap().unwrap();
+    state.holding_sent.insert("catalog:900".to_owned());
+    state::write(&binding, &state).await.unwrap();
+    // The user deleted the playlist of mixes on Apple.
+    apple.playlists(vec![
+        playlist("p.road", "Road", true),
+        playlist("p.focus", "Focus", true),
+        json!({"id": "p.fav", "type": "library-playlists",
+            "attributes": {"name": "Favorite Songs", "canEdit": false, "hasCatalog": false}}),
+        playlist("p.mine", "Mine", true),
+    ]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.hold",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple.makes_playlist("p.hold2");
+    let mut since = apple.server.seen().len();
+    let summary = synced(&binding).await;
+    assert_eq!(summary.holding_tracks_pushed, 1, "{summary:?}");
+    let writes = apple.writes(&mut since);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, "POST /v1/me/library/playlists");
+}
+
+/// CodeRabbit 4799006218: the playlist of mixes asked for without an answer on an empty library
+/// is not asked for again once the same account signs in with a new token, which the ids of an
+/// empty library cannot tell from another.
+#[tokio::test]
+async fn the_playlist_of_mixes_asked_on_an_empty_library_is_not_asked_again_under_a_new_token() {
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_mixes
+        .create(
+            "Mix",
+            "Favorite",
+            None,
+            vec![StoredQuery {
+                operator: "lib::track".into(),
+                parameter: "catalog:900".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    settings::set_sync_mixes(&binding, true).await.unwrap();
+    let made = "/v1/me/library/playlists";
+    apple.server.set(
+        "POST",
+        made,
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(apple.server.seen_for("POST", made).len(), 1);
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-again").unwrap());
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(apple.server.seen_for("POST", made).len(), 1);
+}
+
+/// Owner R4 #4, CodeRabbit 4798947567: an import resumed under a new token, after the user
+/// replaced every playlist the state knows, tells the account by the songs it reads under that
+/// token, and keeps the bases of the same account.
+#[tokio::test]
+async fn an_import_resumed_after_the_playlists_were_replaced_tells_the_account_by_its_songs() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![
+        playlist("p.old", "Old", true),
+        playlist("p.jazz", "Jazz", true),
+    ]);
+    apple.tracks("p.old", vec![song("i.1", Some("101"))]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.jazz/tracks",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    apple.ratings(&[("i.1", 1)], &[("101", 1)]);
+    let (_dir, binding) = signed_in(&apple);
+    apple_music_import::import(&binding).await;
+    assert!(binding.rune_likes.imported().await);
+    assert!(!binding.rune_playlists.imported().await);
+    // The user replaced both playlists by New, and signs in again with a new token.
+    apple.playlists(vec![playlist("p.new", "New", true)]);
+    apple.tracks("p.new", vec![song("i.1", Some("101"))]);
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-again").unwrap());
+    apple_music_import::import(&binding).await;
+    rune_playlist(&binding, "New").await;
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert!(!state.account_reset, "{state:?}");
+    assert_eq!(
+        state.likes,
+        Some(BTreeSet::from(["catalog:101".to_owned()]))
+    );
+    assert!(state.playlists.iter().any(|base| base.apple_id == "p.old"));
+}
+
+/// Owner R4 #4: while the songs cannot be read, playlists alone that tell another account do not
+/// set the state aside: the import waits for a sign-in that reads them.
+#[tokio::test]
+async fn an_import_whose_songs_cannot_be_read_sets_no_state_aside_by_its_playlists_alone() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![
+        playlist("p.old", "Old", true),
+        playlist("p.jazz", "Jazz", true),
+    ]);
+    apple.tracks("p.old", vec![song("i.1", Some("101"))]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.jazz/tracks",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    apple.ratings(&[("i.1", 1)], &[("101", 1)]);
+    let (_dir, binding) = signed_in(&apple);
+    apple_music_import::import(&binding).await;
+    let before = state::read(&binding).await.unwrap().unwrap();
+    apple.playlists(vec![playlist("p.new", "New", true)]);
+    apple.tracks("p.new", vec![song("i.1", Some("101"))]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/songs",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-again").unwrap());
+    apple_music_import::import(&binding).await;
+    assert!(
+        !binding
+            .rune_playlists
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|playlist| playlist.name == "New")
+    );
+    assert_eq!(state::read(&binding).await.unwrap().unwrap(), before);
+}
+
+/// CodeRabbit 4798969787: while the sync state cannot be read, no like comes into Rune without
+/// the base it came with, so one Apple unliked by the time the state reads again is not liked
+/// on Apple again by the first sync.
+#[tokio::test]
+async fn likes_wait_while_the_sync_state_cannot_be_read() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.ratings(&[("i.1", 1)], &[("101", 1)]);
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .write_sync_state(br#"{"format": 99}"#.to_vec())
+        .await
+        .unwrap();
+    apple_music_import::import(&binding).await;
+    // The state reads again; Apple unliked i.1 meanwhile.
+    binding
+        .rune_playlists
+        .write_sync_state(br#"{"format": 1}"#.to_vec())
+        .await
+        .unwrap();
+    apple.ratings(&[], &[]);
+    apple_music_import::import(&binding).await;
+    let mut since = apple.server.seen().len();
+    synced(&binding).await;
+    assert_eq!(apple.writes(&mut since), Vec::new());
+    assert!(!liked(&binding, &["i.1", "catalog:101"]).await);
+}
+
+/// CodeRabbit 4798988442: a playlist an import made, whose note of what came in could not be
+/// written, and that the user deleted before the first sync, is not brought in again.
+#[tokio::test]
+async fn a_playlist_imported_without_its_note_and_deleted_before_the_first_sync_stays_deleted() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (dir, binding) = signed_in(&apple);
+    // The note of the playlists brought in cannot be written.
+    let made = binding
+        .rune_playlists
+        .create("Scratch", "Mixes")
+        .await
+        .unwrap();
+    binding.rune_playlists.remove(&made.id).await.unwrap();
+    let playlists = find_file(dir.path(), "playlists.json").unwrap();
+    std::fs::create_dir_all(playlists.with_extension("imports")).unwrap();
+    apple_music_import::import(&binding).await;
+    let road = rune_playlist(&binding, "Road").await;
+    binding.rune_playlists.remove(&road.id).await.unwrap();
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
+    assert_eq!(summary.local_only_deleted_playlists, 1, "{summary:?}");
+}
+
+/// The file named `name` somewhere under `root`.
+fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|file| file == name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// CodeRabbit 4798947529: copies appended that Apple does not show are told as such by the copy:
+/// of two copies of a song sent beside one Apple holds, one the user removed in Rune since is a
+/// removal, and the other is not confirmed yet.
+#[tokio::test]
+async fn copies_appended_that_apple_does_not_show_are_told_copy_by_copy() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    add_to_road(&binding, &["i.1", "i.1"]).await;
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    assert_eq!(synced(&binding).await.tracks_pushed, 2);
+    // Apple does not show the copies yet; the user removes one of them in Rune.
+    let road = rune_playlist(&binding, "Road").await;
+    binding
+        .rune_playlists
+        .remove_entry(&road.id, &road.entries[2].occurrence)
+        .await
+        .unwrap();
+    let summary = synced(&binding).await;
+    assert_eq!(summary.unconfirmed_tracks, 1, "{summary:?}");
+    assert_eq!(summary.local_only_removals, 1, "{summary:?}");
+}
+
+/// Owner R4 #3 at the import: likes noted as the base before, that this import did not read,
+/// keep the import of the likes open, as one the last import noted and Apple left out now.
+#[tokio::test]
+async fn an_import_leaves_the_likes_open_while_a_like_noted_before_is_not_in_rune() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.ratings(&[("i.1", 1)], &[]);
+    let (_dir, binding) = signed_in(&apple);
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN),
+            "likes": ["catalog:101", "i.away"]}),
+    )
+    .await;
+    apple_music_import::import(&binding).await;
+    assert!(liked(&binding, &["i.1", "catalog:101"]).await);
+    assert!(!binding.rune_likes.imported().await);
 }
