@@ -12,6 +12,8 @@ use crate::apple_music_binding::{
 };
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist};
 
+use super::merge::Was;
+
 /// The version of the file's format. A file of another version is not used: syncs stop, and so
 /// do imports, of playlists and of likes alike, which come in at a later sign-in; the file is
 /// left as it is (see `read`).
@@ -542,6 +544,10 @@ pub(crate) struct PlaylistBase {
     /// then, however many reads do not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended: Vec<String>,
+    /// The occurrence of the Rune entry of each song of `appended`, in order, which tells the
+    /// entry Apple does not show yet from the others of its song; empty when not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) appended_occurrences: Vec<String>,
     /// Whether an import noted it before it made the Rune playlist, which may not have been
     /// made: a Rune playlist missing for it was never there, rather than deleted in Rune.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -559,7 +565,20 @@ impl PlaylistBase {
     /// `apple`, the songs Apple has now, shows, in order; and the appended songs it does not
     /// show yet: they stay in Rune, as songs no sync appends again, are not taken for songs
     /// Apple removed, and wait for a later read to show them.
+    #[cfg(test)]
     pub(crate) fn confirm_appended(&self, apple: &[String]) -> (Vec<String>, Vec<String>) {
+        let (confirmed, missing) = self.confirm_appended_at(apple);
+        let missing = missing
+            .into_iter()
+            .map(|at| self.appended[at].clone())
+            .collect();
+        (confirmed, missing)
+    }
+
+    /// The songs of the Apple playlist as the last sync left it with those it appended that
+    /// `apple` shows, as `confirm_appended` answers them, and where in `appended` those it does
+    /// not show are.
+    pub(crate) fn confirm_appended_at(&self, apple: &[String]) -> (Vec<String>, Vec<usize>) {
         let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for key in apple {
             *left.entry(key.as_str()).or_default() += 1;
@@ -571,21 +590,36 @@ impl PlaylistBase {
         }
         let mut confirmed = self.apple_tracks.clone();
         let mut missing = Vec::new();
-        for key in &self.appended {
+        for (at, key) in self.appended.iter().enumerate() {
             match left.get_mut(key.as_str()) {
                 Some(count) if *count > 0 => {
                     *count -= 1;
                     confirmed.push(key.clone());
                 }
-                _ => missing.push(key.clone()),
+                _ => missing.push(at),
             }
         }
         (confirmed, missing)
     }
 
-    /// Whether each entry of `playlist` is one Rune held when this was noted, by its occurrence;
-    /// None when that is not known.
-    pub(crate) fn held_entries(&self, playlist: &StoredPlaylist) -> Option<Vec<bool>> {
+    /// The occurrences of the entries of the songs appended at `at` in `appended`, when they are
+    /// known.
+    pub(crate) fn appended_occurrences_at(&self, at: &[usize]) -> Option<Vec<String>> {
+        (self.appended_occurrences.len() == self.appended.len()).then(|| {
+            at.iter()
+                .map(|at| self.appended_occurrences[*at].clone())
+                .collect()
+        })
+    }
+
+    /// What each entry of `playlist` was when this was noted, by its occurrence (see `Was`): one
+    /// whose occurrence `sent` names was appended, and Apple does not show it yet; None when the
+    /// occurrences are not known.
+    pub(crate) fn entries_were(
+        &self,
+        playlist: &StoredPlaylist,
+        sent: &[String],
+    ) -> Option<Vec<Was>> {
         if self.rune_occurrences.is_empty() || self.rune_occurrences.len() != self.rune_tracks.len()
         {
             return None;
@@ -596,7 +630,15 @@ impl PlaylistBase {
             playlist
                 .entries
                 .iter()
-                .map(|entry| held.contains(entry.occurrence.as_str()))
+                .map(|entry| {
+                    if sent.contains(&entry.occurrence) {
+                        Was::Sent
+                    } else if held.contains(entry.occurrence.as_str()) {
+                        Was::Held
+                    } else {
+                        Was::Added
+                    }
+                })
                 .collect(),
         )
     }
@@ -893,6 +935,7 @@ mod tests {
             rune_tracks: Vec::new(),
             rune_occurrences: Vec::new(),
             appended: vec!["c".into(), "a".into(), "d".into()],
+            appended_occurrences: Vec::new(),
             pending_import: false,
         };
         let keys = |list: &str| {

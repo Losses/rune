@@ -1110,6 +1110,7 @@ impl<'a> SyncRun<'a> {
                 rune_tracks: create.tracks.clone(),
                 rune_occurrences: Vec::new(),
                 appended: Vec::new(),
+                appended_occurrences: Vec::new(),
                 pending_import: false,
             };
             self.merge_playlist(Some(base), &answer, &linked, seen)
@@ -1299,7 +1300,23 @@ impl<'a> SyncRun<'a> {
             .collect();
         // What both sides held, with the songs the last sync appended that Apple shows now; one
         // Apple does not show stays in Rune, and is not appended again.
-        let base_apple = base.as_ref().map(|base| base.confirm_appended(&apple_keys));
+        let confirmed = base
+            .as_ref()
+            .map(|base| base.confirm_appended_at(&apple_keys));
+        let base_apple = base
+            .as_ref()
+            .zip(confirmed)
+            .map(|(base, (confirmed, missing))| {
+                let missing_keys: Vec<String> = missing
+                    .iter()
+                    .map(|at| base.appended[*at].clone())
+                    .collect();
+                (
+                    confirmed,
+                    missing_keys,
+                    base.appended_occurrences_at(&missing),
+                )
+            });
         // Songs were expected on Apple: those the last sync left there, those it appended, or,
         // bound for the first time, those Rune holds.
         let expected = match &base {
@@ -1336,7 +1353,7 @@ impl<'a> SyncRun<'a> {
         // confirmed by a later read however many reads do not show it: told as such each time,
         // or, once, as a song Rune removed when Rune no longer holds it either.
         let unconfirmed: Vec<String> = match (&base, &base_apple) {
-            (Some(base), Some((confirmed, missing))) => {
+            (Some(base), Some((confirmed, missing, _))) => {
                 let (waiting, removed) = merge::unconfirmed(
                     missing,
                     confirmed,
@@ -1356,14 +1373,23 @@ impl<'a> SyncRun<'a> {
             .as_ref()
             .map_or(playlist.group.as_str(), |base| base.group.as_str());
         let apple_group = Self::apple_group(seen, apple, known_group);
-        let held = base.as_ref().and_then(|base| base.held_entries(playlist));
-        let merged = merge::merge_tracks_awaiting(
+        // The occurrences of the entries appended that Apple does not show yet, when known.
+        let sent: Option<Vec<String>> = base_apple.as_ref().and_then(|(_, _, sent)| sent.clone());
+        let was = base
+            .as_ref()
+            .and_then(|base| base.entries_were(playlist, sent.as_deref().unwrap_or_default()));
+        let merged = merge::merge_tracks_with(
             base.as_ref()
                 .zip(base_apple.as_ref())
-                .map(|(base, (confirmed, _))| (confirmed.as_slice(), base.rune_tracks.as_slice())),
+                .map(|(base, (confirmed, _, _))| {
+                    (confirmed.as_slice(), base.rune_tracks.as_slice())
+                }),
             &apple_keys,
             &rune_keys,
-            held.as_deref(),
+            was.as_deref().map(|was| merge::Occurrences {
+                was,
+                sent_known: sent.is_some(),
+            }),
             &unconfirmed,
             can_edit,
         );
@@ -1507,6 +1533,18 @@ impl<'a> SyncRun<'a> {
                             .map(|(at, _)| rune_keys[*at].clone()),
                     )
                     .collect(),
+                // Known only while those of the songs not shown yet are.
+                appended_occurrences: sent
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .chain(
+                        pushing[..pushed]
+                            .iter()
+                            .map(|(at, _)| playlist.entries[*at].occurrence.clone()),
+                    )
+                    .filter(|_| sent.is_some() || unconfirmed.is_empty())
+                    .collect(),
                 pending_import: false,
             }
         };
@@ -1599,6 +1637,7 @@ impl<'a> SyncRun<'a> {
             base.appended.extend(sent.iter().cloned());
             base.rune_tracks.extend(sent.iter().cloned());
             base.rune_occurrences.clear();
+            base.appended_occurrences.clear();
         } else if let Some(base) = self
             .next()
             .playlists
@@ -1672,6 +1711,7 @@ impl<'a> SyncRun<'a> {
             rune_tracks: tracks,
             rune_occurrences,
             appended: Vec::new(),
+            appended_occurrences: Vec::new(),
             pending_import: false,
         });
         Ok(())
@@ -1807,6 +1847,10 @@ impl<'a> SyncRun<'a> {
                 appended: songs[..pushed]
                     .iter()
                     .map(|(at, _)| rune_keys[*at].clone())
+                    .collect(),
+                appended_occurrences: songs[..pushed]
+                    .iter()
+                    .map(|(at, _)| playlist.entries[*at].occurrence.clone())
                     .collect(),
                 pending_import: false,
             }
@@ -2489,6 +2533,7 @@ pub(crate) async fn journal_import(
         rune_tracks: tracks,
         rune_occurrences: Vec::new(),
         appended: Vec::new(),
+        appended_occurrences: Vec::new(),
         pending_import: true,
     });
     if !state::write_under(binding, &state, sign_in.changes).await? {

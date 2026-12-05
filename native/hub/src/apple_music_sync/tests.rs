@@ -6549,3 +6549,25 @@ async fn a_new_copy_put_in_place_of_one_appended_and_not_shown_yet_is_not_sent_a
     assert_eq!(failure, None);
     assert_eq!(apple.server.seen_for("POST", path).len(), before);
 }
+
+/// R26 review: the entry of a song appended that Apple does not show yet is noted by its
+/// occurrence, which tells it from the other entries of the song at the next sync.
+#[tokio::test]
+async fn the_entry_of_a_song_appended_is_noted_by_its_occurrence() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    add_to_road(&binding, &["catalog:102"]).await;
+    apple.accept("POST", "/v1/me/library/playlists/p.road/tracks");
+    assert_eq!(synced(&binding).await.tracks_pushed, 1);
+    let road = rune_playlist(&binding, "Road").await;
+    let sent = road
+        .entries
+        .iter()
+        .find(|entry| entry.track == "catalog:102")
+        .unwrap();
+    let base = base_of(&binding, "p.road").await;
+    assert_eq!(base.appended, ["catalog:102"]);
+    assert_eq!(
+        base.appended_occurrences,
+        std::slice::from_ref(&sent.occurrence)
+    );
+}
