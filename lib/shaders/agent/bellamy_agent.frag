@@ -4,8 +4,8 @@
 // The agent window draws Bellamy alone on a transparent background: the same
 // sheep the visualizer scene draws (bellamy_sheep.glsl), with the coverage of
 // its fills as premultiplied alpha. The CPU lays the pose out from the
-// character runtime's frame signal (lib/widgets/pet/pet_bellamy.dart), the same
-// blocks the scene's state writes (visualizer/src/scene/builtin_states/bellamy.rs).
+// character runtime's frame signal (lib/widgets/agent/agent_bellamy.dart), the
+// same blocks the scene's state writes (visualizer/src/scene/builtin_states/bellamy.rs).
 
 layout(location = 0) out vec4 fragColor;
 

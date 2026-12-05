@@ -23,6 +23,10 @@ const String kAgentSheepShaderAsset = 'lib/shaders/agent/bellamy_agent.frag';
 /// scene slides its blocks, and draws on the frames [TierFramePace.shared]
 /// picks for [targetFps]. The sheep's fills carry their coverage as alpha, so
 /// the window stays transparent around it.
+///
+/// The art faces left; when a frame says the character faces right the view
+/// mirrors it horizontally, so it faces the way it walks. Only the character
+/// flips — the bubble is a sibling of this view and never mirrors.
 class AgentCharacterView extends StatefulWidget {
   final Character character;
   final double targetFps;
@@ -41,6 +45,7 @@ class _AgentCharacterViewState extends State<AgentCharacterView>
     with SingleTickerProviderStateMixin {
   final Stopwatch _clock = Stopwatch()..start();
   final ValueNotifier<Float32List> _blocks = ValueNotifier(Float32List(0));
+  final ValueNotifier<int> _facing = ValueNotifier(-1);
 
   StreamSubscription<CharacterFrameSignal>? _frames;
   Ticker? _ticker;
@@ -59,6 +64,7 @@ class _AgentCharacterViewState extends State<AgentCharacterView>
       _previous = _current ?? pose;
       _current = pose;
       _currentAt = _clock.elapsedMicroseconds;
+      if (_facing.value != pose.facing) _facing.value = pose.facing;
     });
     _ticker = createTicker(_onTick)..start();
     unawaited(_loadShader());
@@ -108,19 +114,28 @@ class _AgentCharacterViewState extends State<AgentCharacterView>
     _ticker?.dispose();
     _shader?.dispose();
     _blocks.dispose();
+    _facing.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
-    return CustomPaint(
-      painter: _AgentSheepPainter(
-        shader: _shader,
-        blocks: _blocks,
-        pixelRatio: pixelRatio,
+    return ValueListenableBuilder<int>(
+      valueListenable: _facing,
+      builder: (context, facing, child) => Transform(
+        alignment: Alignment.center,
+        transform: Matrix4.diagonal3Values(facing > 0 ? -1.0 : 1.0, 1.0, 1.0),
+        child: child,
       ),
-      size: Size.infinite,
+      child: CustomPaint(
+        painter: _AgentSheepPainter(
+          shader: _shader,
+          blocks: _blocks,
+          pixelRatio: pixelRatio,
+        ),
+        size: Size.infinite,
+      ),
     );
   }
 }
