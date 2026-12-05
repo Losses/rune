@@ -555,9 +555,15 @@ pub(crate) struct PlaylistBase {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended: Vec<String>,
     /// The occurrence of the Rune entry of each song of `appended`, in order, which tells the
-    /// entry Apple does not show yet from the others of its song; empty when not known.
+    /// entry Apple does not show yet from the others of its song; an empty one where it is not
+    /// known, and none at all when none is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended_occurrences: Vec<String>,
+    /// The occurrences of the Rune entries that may be those of the songs of `appended` whose
+    /// own are not known: those Rune held of such a song as their occurrences were lost, which
+    /// no removal Apple makes takes until Apple shows those songs (see `Was::Maybe`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) appended_maybe: Vec<String>,
     /// Whether an import noted it before it made the Rune playlist, which may not have been
     /// made: a Rune playlist missing for it was never there, rather than deleted in Rune.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -618,22 +624,31 @@ impl PlaylistBase {
         (confirmed, missing)
     }
 
-    /// The occurrences of the entries of the songs appended at `at` in `appended`, when they are
-    /// known.
-    pub(crate) fn appended_occurrences_at(&self, at: &[usize]) -> Option<Vec<String>> {
-        (self.appended_occurrences.len() == self.appended.len()).then(|| {
-            at.iter()
-                .map(|at| self.appended_occurrences[*at].clone())
-                .collect()
-        })
+    /// The occurrences of the entries of the songs appended at `at` in `appended`: an empty one
+    /// where it is not known.
+    pub(crate) fn appended_occurrences_at(&self, at: &[usize]) -> Vec<String> {
+        let known = self.appended_occurrences.len() == self.appended.len();
+        at.iter()
+            .map(|at| {
+                if known {
+                    self.appended_occurrences[*at].clone()
+                } else {
+                    String::new()
+                }
+            })
+            .collect()
     }
 
     /// What each entry of a Rune playlist, by its occurrence in `occurrences`, was when this was
     /// noted (see `Was`): one whose occurrence `sent` names was appended, and Apple does not show
-    /// it yet; None when the occurrences are not known.
-    pub(crate) fn entries_were(&self, occurrences: &[String], sent: &[String]) -> Option<Vec<Was>> {
-        if self.rune_occurrences.is_empty() || self.rune_occurrences.len() != self.rune_tracks.len()
-        {
+    /// it yet; one `maybe` names may be; None when the occurrences are not known.
+    pub(crate) fn entries_were(
+        &self,
+        occurrences: &[String],
+        sent: &[String],
+        maybe: &[String],
+    ) -> Option<Vec<Was>> {
+        if self.rune_occurrences.len() != self.rune_tracks.len() {
             return None;
         }
         let held: std::collections::HashSet<&str> =
@@ -644,6 +659,8 @@ impl PlaylistBase {
                 .map(|occurrence| {
                     if sent.contains(occurrence) {
                         Was::Sent
+                    } else if maybe.contains(occurrence) {
+                        Was::Maybe
                     } else if held.contains(occurrence.as_str()) {
                         Was::Held
                     } else {
@@ -898,6 +915,7 @@ mod tests {
                 rune_occurrences: vec!["e1".into()],
                 appended: old(),
                 appended_occurrences: vec!["e1".into()],
+                appended_maybe: vec!["e1".into()],
                 pending_import: false,
             }],
             pending_creates: vec![PendingCreate {
@@ -927,6 +945,7 @@ mod tests {
         assert_eq!(base.apple_removed_from, ["e1"]);
         assert_eq!(base.rune_occurrences, ["e1"]);
         assert_eq!(base.appended_occurrences, ["e1"]);
+        assert_eq!(base.appended_maybe, ["e1"]);
         assert_eq!(state.pending_creates[0].tracks, new);
         assert_eq!(
             state.pending_creates[0].account.as_ref().unwrap().songs,
@@ -1013,6 +1032,7 @@ mod tests {
             rune_occurrences: Vec::new(),
             appended: vec!["c".into(), "a".into(), "d".into()],
             appended_occurrences: Vec::new(),
+            appended_maybe: Vec::new(),
             pending_import: false,
         };
         let keys = |list: &str| {

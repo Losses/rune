@@ -1135,6 +1135,7 @@ impl<'a> SyncRun<'a> {
                 rune_occurrences: Vec::new(),
                 appended: Vec::new(),
                 appended_occurrences: Vec::new(),
+                appended_maybe: Vec::new(),
                 pending_import: false,
             };
             self.merge_playlist(Some(base), &answer, &linked, seen)
@@ -1521,6 +1522,7 @@ impl<'a> SyncRun<'a> {
                 rune_occurrences: noted.rune_occurrences,
                 appended: noted.appended,
                 appended_occurrences: noted.appended_occurrences,
+                appended_maybe: noted.appended_maybe,
                 pending_import: false,
             }
         };
@@ -1632,6 +1634,7 @@ impl<'a> SyncRun<'a> {
                 None => {
                     base.rune_occurrences.clear();
                     base.appended_occurrences.clear();
+                    base.appended_maybe.clear();
                 }
             }
             base.appended.extend(sent.iter().cloned());
@@ -1712,6 +1715,7 @@ impl<'a> SyncRun<'a> {
             rune_occurrences,
             appended: Vec::new(),
             appended_occurrences: Vec::new(),
+            appended_maybe: Vec::new(),
             pending_import: false,
         });
         Ok(())
@@ -1854,6 +1858,7 @@ impl<'a> SyncRun<'a> {
                     .iter()
                     .map(|(at, _)| playlist.entries[*at].occurrence.clone())
                     .collect(),
+                appended_maybe: Vec::new(),
                 pending_import: false,
             }
         };
@@ -2542,6 +2547,7 @@ pub(crate) async fn journal_import(
         rune_occurrences: Vec::new(),
         appended: Vec::new(),
         appended_occurrences: Vec::new(),
+        appended_maybe: Vec::new(),
         pending_import: true,
     });
     if !state::write_under(binding, &state, sign_in.changes).await? {
