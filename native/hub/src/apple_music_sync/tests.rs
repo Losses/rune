@@ -6652,3 +6652,66 @@ async fn a_playlist_deleted_before_its_import_was_noted_or_confirmed_stays_delet
             .is_empty()
     );
 }
+
+/// R27 review: the note kept with the playlists of a playlist an import made and the user
+/// deleted outlives a sync at which Apple leaves the playlist out of its list, which drops its
+/// base without noting it deleted in Rune: listed again, it is not brought in again.
+#[tokio::test]
+async fn a_deleted_import_apple_leaves_out_once_is_not_brought_in_when_listed_again() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (dir, binding) = signed_in(&apple);
+    let made = binding
+        .rune_playlists
+        .create("Scratch", "Mixes")
+        .await
+        .unwrap();
+    binding.rune_playlists.remove(&made.id).await.unwrap();
+    let playlists = find_file(dir.path(), "playlists.json").unwrap();
+    std::fs::create_dir_all(playlists.with_extension("imports")).unwrap();
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    binding.rune_playlists.remove(&road.id).await.unwrap();
+    // Apple leaves Road out of its list once.
+    apple.playlists(Vec::new());
+    apple.children("p.root", Vec::new());
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    // Listed again.
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
+    assert!(
+        !binding
+            .rune_playlists
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|playlist| playlist.name == "Road")
+    );
+}

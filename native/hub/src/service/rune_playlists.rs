@@ -233,8 +233,8 @@ impl RunePlaylists {
     /// The service's playlists whose Rune playlist, imported from them, the user removed,
     /// kept with the playlists themselves, so the removal and its note are kept together: a
     /// playlist an import made is told removed, rather than never made, however the notes of
-    /// what came in fared (see `IMPORTS_EXTENSION`). A sync forgets them once it keeps what it
-    /// made of them (see `forget_removed_imports`).
+    /// what came in fared (see `IMPORTS_EXTENSION`). A sync forgets each once the state it kept
+    /// notes it as deleted in Rune (see `forget_removed_imports`).
     pub(crate) async fn removed_imports(&self) -> Result<HashSet<String>> {
         Ok(self.store.removed().await?.iter().cloned().collect())
     }

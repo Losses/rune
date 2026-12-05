@@ -254,18 +254,14 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     {
         next.synced |= result.is_ok();
         match state::write_under(binding, next, sync.changes).await {
-            // The playlists noted as removed in Rune are needed no more once the state kept holds
-            // what the sync made of them: none waits as noted by an import any more.
+            // A playlist noted as removed in Rune is needed no more once the state kept notes it
+            // as deleted in Rune itself: not before, as one Apple leaves out of its list for a
+            // while drops its base without being noted so.
             Ok(true) => {
-                let pending: HashSet<String> = next
-                    .playlists
-                    .iter()
-                    .filter(|base| base.pending_import)
-                    .map(|base| base.apple_id.clone())
-                    .collect();
+                let deleted = next.deleted_apple_playlists.clone();
                 if let Err(error) = binding
                     .rune_playlists
-                    .forget_removed_imports(move |from| pending.contains(from))
+                    .forget_removed_imports(move |from| !deleted.contains(from))
                     .await
                 {
                     log::warn!("Could not forget the Rune playlists noted as removed: {error:#}");
@@ -1133,6 +1129,8 @@ impl<'a> SyncRun<'a> {
                 rune_group: playlist.group.clone(),
                 can_edit: answer.can_append(),
                 apple_tracks: create.tracks.clone(),
+                apple_removed: Vec::new(),
+                apple_removed_from: Vec::new(),
                 rune_tracks: create.tracks.clone(),
                 rune_occurrences: Vec::new(),
                 appended: Vec::new(),
@@ -1324,25 +1322,6 @@ impl<'a> SyncRun<'a> {
             .iter()
             .map(|(track, _)| keys.key(track))
             .collect();
-        // What both sides held, with the songs the last sync appended that Apple shows now; one
-        // Apple does not show stays in Rune, and is not appended again.
-        let confirmed = base
-            .as_ref()
-            .map(|base| base.confirm_appended_at(&apple_keys));
-        let base_apple = base
-            .as_ref()
-            .zip(confirmed)
-            .map(|(base, (confirmed, missing))| {
-                let missing_keys: Vec<String> = missing
-                    .iter()
-                    .map(|at| base.appended[*at].clone())
-                    .collect();
-                (
-                    confirmed,
-                    missing_keys,
-                    base.appended_occurrences_at(&missing),
-                )
-            });
         // Songs were expected on Apple: those the last sync left there, those it appended, or,
         // bound for the first time, those Rune holds.
         let expected = match &base {
@@ -1375,50 +1354,41 @@ impl<'a> SyncRun<'a> {
         }
         self.next().pending_empty.remove(&apple.id);
         let rune_keys = keys.of_entries(&playlist.entries);
+        let occurrences: Vec<String> = playlist
+            .entries
+            .iter()
+            .map(|entry| entry.occurrence.clone())
+            .collect();
+        let can_edit = apple.can_append();
+        // What both sides held, with the songs the last sync appended that Apple shows now; one
+        // Apple does not show stays in Rune, and is not appended again.
+        let plan = merge::plan_songs(
+            base.as_ref(),
+            &apple_keys,
+            &rune_keys,
+            &occurrences,
+            can_edit,
+        );
         // A song sent to Apple that Apple does not show stays in Rune, and stays sent, to be
         // confirmed by a later read however many reads do not show it: told as such each time,
         // or, once, as a song Rune removed when Rune no longer holds it either.
-        let unconfirmed: Vec<String> = match (&base, &base_apple) {
-            (Some(base), Some((confirmed, missing, _))) => {
-                let (waiting, removed) = merge::unconfirmed(
-                    missing,
-                    confirmed,
-                    &base.rune_tracks,
-                    &apple_keys,
-                    &rune_keys,
-                );
-                bump(&mut self.summary.unconfirmed_tracks, waiting);
-                bump(&mut self.summary.local_only_removals, removed);
-                missing.clone()
-            }
-            _ => Vec::new(),
-        };
-        let can_edit = apple.can_append();
+        if let (Some(base), Some(confirmed)) = (&base, &plan.confirmed) {
+            let (waiting, removed) = merge::unconfirmed(
+                &plan.unconfirmed,
+                confirmed,
+                &base.rune_tracks,
+                &apple_keys,
+                &rune_keys,
+            );
+            bump(&mut self.summary.unconfirmed_tracks, waiting);
+            bump(&mut self.summary.local_only_removals, removed);
+        }
+        let merged = &plan.merge;
         let apple_name = playlist_name(apple).to_owned();
         let known_group = base
             .as_ref()
             .map_or(playlist.group.as_str(), |base| base.group.as_str());
         let apple_group = Self::apple_group(seen, apple, known_group);
-        // The occurrences of the entries appended that Apple does not show yet, when known.
-        let sent: Option<Vec<String>> = base_apple.as_ref().and_then(|(_, _, sent)| sent.clone());
-        let was = base
-            .as_ref()
-            .and_then(|base| base.entries_were(playlist, sent.as_deref().unwrap_or_default()));
-        let merged = merge::merge_tracks_with(
-            base.as_ref()
-                .zip(base_apple.as_ref())
-                .map(|(base, (confirmed, _, _))| {
-                    (confirmed.as_slice(), base.rune_tracks.as_slice())
-                }),
-            &apple_keys,
-            &rune_keys,
-            was.as_deref().map(|was| merge::Occurrences {
-                was,
-                sent_known: sent.is_some(),
-            }),
-            &unconfirmed,
-            can_edit,
-        );
         let name = merge::merge_field(
             base.as_ref()
                 .map(|base| (base.name.as_str(), base.rune_name.as_str())),
@@ -1520,25 +1490,22 @@ impl<'a> SyncRun<'a> {
         // What both sides hold once the first `pushed` songs were appended, which count as
         // Apple's once a read shows them. A song whose append did not happen is left out of
         // Rune's side, so the next sync counts it as added in Rune, and appends it.
+        let pushing_at: Vec<usize> = pushing.iter().map(|(at, _)| *at).collect();
+        let merged_occurrences: Vec<String> = merged_playlist
+            .entries
+            .iter()
+            .map(|entry| entry.occurrence.clone())
+            .collect();
         let based = |pushed: usize| {
-            let unpushed: HashSet<usize> = pushing[pushed..]
-                .iter()
-                .map(|(at, _)| *at)
-                .chain(held_back.iter().copied())
-                .collect();
-            let (rune_after, rune_occurrences): (Vec<String>, Vec<String>) = merged
-                .rune
-                .iter()
-                .zip(&merged_playlist.entries)
-                .filter_map(|(merged, entry)| {
-                    let key = match merged {
-                        Merged::Kept(at) if unpushed.contains(at) => return None,
-                        Merged::Kept(at) => rune_keys[*at].clone(),
-                        Merged::Pulled(at) => keys.key(&apple_tracks[*at].0),
-                    };
-                    Some((key, entry.occurrence.clone()))
-                })
-                .unzip();
+            let noted = plan.noted(
+                &apple_keys,
+                &rune_keys,
+                &occurrences,
+                &merged_occurrences,
+                &pushing_at,
+                pushed,
+                &held_back,
+            );
             PlaylistBase {
                 apple_id: apple.id.clone(),
                 rune_id: playlist.id.clone(),
@@ -1547,30 +1514,13 @@ impl<'a> SyncRun<'a> {
                 rune_name: merged_playlist.name.clone(),
                 rune_group: merged_playlist.group.clone(),
                 can_edit,
-                apple_tracks: apple_keys.clone(),
-                rune_tracks: rune_after,
-                rune_occurrences,
-                appended: unconfirmed
-                    .iter()
-                    .cloned()
-                    .chain(
-                        pushing[..pushed]
-                            .iter()
-                            .map(|(at, _)| rune_keys[*at].clone()),
-                    )
-                    .collect(),
-                // Known only while those of the songs not shown yet are.
-                appended_occurrences: sent
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .chain(
-                        pushing[..pushed]
-                            .iter()
-                            .map(|(at, _)| playlist.entries[*at].occurrence.clone()),
-                    )
-                    .filter(|_| sent.is_some() || unconfirmed.is_empty())
-                    .collect(),
+                apple_tracks: noted.apple_tracks,
+                apple_removed: noted.apple_removed,
+                apple_removed_from: noted.apple_removed_from,
+                rune_tracks: noted.rune_tracks,
+                rune_occurrences: noted.rune_occurrences,
+                appended: noted.appended,
+                appended_occurrences: noted.appended_occurrences,
                 pending_import: false,
             }
         };
@@ -1584,10 +1534,14 @@ impl<'a> SyncRun<'a> {
             .iter()
             .map(|(at, _)| rune_keys[*at].clone())
             .collect();
+        let sent_occurrences: Vec<String> = pushing
+            .iter()
+            .map(|(at, _)| occurrences[*at].clone())
+            .collect();
         let pushed = self
             .append(
                 &apple.id,
-                (&refs, &sent),
+                (&refs, &sent, &sent_occurrences),
                 0,
                 |summary| &mut summary.tracks_pushed,
                 |sync, pushed| sync.put_base(based(pushed)),
@@ -1609,7 +1563,7 @@ impl<'a> SyncRun<'a> {
     async fn append(
         &mut self,
         id: &str,
-        (songs, keys): (&[TrackRef], &[String]),
+        (songs, keys, occurrences): (&[TrackRef], &[String], &[String]),
         before: usize,
         counted: fn(&mut AppleMusicSyncSummary) -> &mut u32,
         mut noted: impl FnMut(&mut Self, usize),
@@ -1620,7 +1574,8 @@ impl<'a> SyncRun<'a> {
             self.writer()?;
             noted(self, before + appended + batch.len());
             let sent = &keys[appended..appended + batch.len()];
-            let before_on_disk = self.note_appending(id, sent).await?;
+            let sent_occurrences = occurrences.get(appended..appended + batch.len());
+            let before_on_disk = self.note_appending(id, sent, sent_occurrences).await?;
             match self.writer()?.append(id, batch).await {
                 Ok(()) => {
                     self.wrote = true;
@@ -1643,12 +1598,17 @@ impl<'a> SyncRun<'a> {
         Ok(appended)
     }
 
-    /// Notes on disk the songs `sent`, by song key, as about to be appended to the Apple playlist
-    /// `id`, beside what the state there holds: as songs appended to the playlist, on both sides,
-    /// when the state there notes it, else with what this sync notes of it; as songs sent to the
-    /// playlist that holds the songs of mixes, when it is that one. Answers the state on disk as it
-    /// was, which a refusal puts back.
-    async fn note_appending(&mut self, id: &str, sent: &[String]) -> Result<SyncState, Stop> {
+    /// Notes on disk the songs `sent`, by song key, with the `occurrences` of their entries when
+    /// known, as about to be appended to the Apple playlist `id`, beside what the state there
+    /// holds: as songs appended to the playlist, on both sides, when the state there notes it,
+    /// else with what this sync notes of it; as songs sent to the playlist that holds the songs of
+    /// mixes, when it is that one. Answers the state on disk as it was, which a refusal puts back.
+    async fn note_appending(
+        &mut self,
+        id: &str,
+        sent: &[String],
+        occurrences: Option<&[String]>,
+    ) -> Result<SyncState, Stop> {
         let before = state::read(self.binding).await?.unwrap_or_default();
         let mut on_disk = before.clone();
         if self.next().holding_playlist_id.as_deref() == Some(id)
@@ -1660,10 +1620,22 @@ impl<'a> SyncRun<'a> {
             .iter_mut()
             .find(|base| base.apple_id == id)
         {
+            // With their occurrences while the base knows those of its entries, else none.
+            let known = base.rune_occurrences.len() == base.rune_tracks.len()
+                && base.appended_occurrences.len() == base.appended.len();
+            match occurrences.filter(|occurrences| known && occurrences.len() == sent.len()) {
+                Some(occurrences) => {
+                    base.rune_occurrences.extend(occurrences.iter().cloned());
+                    base.appended_occurrences
+                        .extend(occurrences.iter().cloned());
+                }
+                None => {
+                    base.rune_occurrences.clear();
+                    base.appended_occurrences.clear();
+                }
+            }
             base.appended.extend(sent.iter().cloned());
             base.rune_tracks.extend(sent.iter().cloned());
-            base.rune_occurrences.clear();
-            base.appended_occurrences.clear();
         } else if let Some(base) = self
             .next()
             .playlists
@@ -1734,6 +1706,8 @@ impl<'a> SyncRun<'a> {
             rune_group: group,
             can_edit: apple.can_append(),
             apple_tracks: tracks.clone(),
+            apple_removed: Vec::new(),
+            apple_removed_from: Vec::new(),
             rune_tracks: tracks,
             rune_occurrences,
             appended: Vec::new(),
@@ -1857,6 +1831,8 @@ impl<'a> SyncRun<'a> {
                 rune_group: playlist.group.clone(),
                 can_edit: true,
                 apple_tracks: Vec::new(),
+                apple_removed: Vec::new(),
+                apple_removed_from: Vec::new(),
                 rune_tracks: rune_keys
                     .iter()
                     .enumerate()
@@ -1884,11 +1860,15 @@ impl<'a> SyncRun<'a> {
         self.put_base(based(first));
         self.keep_progress().await?;
         let sent: Vec<String> = songs.iter().map(|(at, _)| rune_keys[*at].clone()).collect();
+        let sent_occurrences: Vec<String> = songs
+            .iter()
+            .map(|(at, _)| playlist.entries[*at].occurrence.clone())
+            .collect();
         let pushed = first
             + self
                 .append(
                     &made.id,
-                    (&refs[first..], &sent[first..]),
+                    (&refs[first..], &sent[first..], &sent_occurrences[first..]),
                     first,
                     |summary| &mut summary.tracks_pushed,
                     |sync, pushed| sync.put_base(based(pushed)),
@@ -2365,7 +2345,7 @@ impl<'a> SyncRun<'a> {
         };
         match holding {
             Some(holding) => {
-                self.append(&holding.id, (&wanted, &wanted_keys), 0, counted, noted)
+                self.append(&holding.id, (&wanted, &wanted_keys, &[]), 0, counted, noted)
                     .await?;
             }
             None => {
@@ -2411,7 +2391,7 @@ impl<'a> SyncRun<'a> {
                 bump(&mut self.summary.holding_tracks_pushed, first);
                 self.append(
                     &made.id,
-                    (&wanted[first..], &wanted_keys[first..]),
+                    (&wanted[first..], &wanted_keys[first..], &[]),
                     first,
                     counted,
                     noted,
@@ -2556,6 +2536,8 @@ pub(crate) async fn journal_import(
         rune_group: APPLE_MUSIC_PLAYLIST_GROUP.to_owned(),
         can_edit: apple.can_append(),
         apple_tracks: tracks.clone(),
+        apple_removed: Vec::new(),
+        apple_removed_from: Vec::new(),
         rune_tracks: tracks,
         rune_occurrences: Vec::new(),
         appended: Vec::new(),

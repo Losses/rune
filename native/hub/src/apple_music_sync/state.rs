@@ -532,6 +532,14 @@ pub(crate) struct PlaylistBase {
     pub(crate) can_edit: bool,
     /// The songs of the Apple playlist, by song key, in order.
     pub(crate) apple_tracks: Vec<String>,
+    /// The songs Apple removed that Rune did not remove yet, one key for each copy (see
+    /// `TrackMerge::deferred`), which the next sync counts as removed on Apple since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) apple_removed: Vec<String>,
+    /// The occurrences of the Rune entries those removals may be of: those Rune held as Apple
+    /// removed the songs; empty when not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) apple_removed_from: Vec<String>,
     /// The songs of the Rune playlist, by song key, in order.
     pub(crate) rune_tracks: Vec<String>,
     /// The occurrence of each entry of the Rune playlist that `rune_tracks` holds, in order,
@@ -612,14 +620,10 @@ impl PlaylistBase {
         })
     }
 
-    /// What each entry of `playlist` was when this was noted, by its occurrence (see `Was`): one
-    /// whose occurrence `sent` names was appended, and Apple does not show it yet; None when the
-    /// occurrences are not known.
-    pub(crate) fn entries_were(
-        &self,
-        playlist: &StoredPlaylist,
-        sent: &[String],
-    ) -> Option<Vec<Was>> {
+    /// What each entry of a Rune playlist, by its occurrence in `occurrences`, was when this was
+    /// noted (see `Was`): one whose occurrence `sent` names was appended, and Apple does not show
+    /// it yet; None when the occurrences are not known.
+    pub(crate) fn entries_were(&self, occurrences: &[String], sent: &[String]) -> Option<Vec<Was>> {
         if self.rune_occurrences.is_empty() || self.rune_occurrences.len() != self.rune_tracks.len()
         {
             return None;
@@ -627,13 +631,12 @@ impl PlaylistBase {
         let held: std::collections::HashSet<&str> =
             self.rune_occurrences.iter().map(String::as_str).collect();
         Some(
-            playlist
-                .entries
+            occurrences
                 .iter()
-                .map(|entry| {
-                    if sent.contains(&entry.occurrence) {
+                .map(|occurrence| {
+                    if sent.contains(occurrence) {
                         Was::Sent
-                    } else if held.contains(entry.occurrence.as_str()) {
+                    } else if held.contains(occurrence.as_str()) {
                         Was::Held
                     } else {
                         Was::Added
@@ -932,6 +935,8 @@ mod tests {
             rune_group: "G".into(),
             can_edit: true,
             apple_tracks: vec!["a".into(), "b".into()],
+            apple_removed: Vec::new(),
+            apple_removed_from: Vec::new(),
             rune_tracks: Vec::new(),
             rune_occurrences: Vec::new(),
             appended: vec!["c".into(), "a".into(), "d".into()],
