@@ -206,11 +206,24 @@ fn validate_mix_clause(value: &MixClause) -> Result<(), DbErr> {
         Err(DbErr::Custom("invalid mix clause".into()))
     }
 }
+fn search_index_fts_filter(owner: &[Value]) -> Option<sea_query::SimpleExpr> {
+    let [Value::String(Some(key)), Value::String(Some(_))] = owner else {
+        return None;
+    };
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(Expr::cust_with_values(
+        "search_index MATCH ?",
+        [format!("key:\"{key}\"")],
+    ))
+}
 sync_orm::derived_effect_mapping! { pub struct SearchDocument, SearchMap for search_index::Entity {
     max_items: 2,
     owners: [search_index::Column::Key, search_index::Column::EntryType], constants: {},
     fields: { text: Option<String> => search_index::Column::Doc },
     defaults: { search_index::Column::Id => "" },
+    extra_filter: search_index_fts_filter,
 } }
 fn search_documents(name: Option<&str>) -> Result<Vec<SearchDocument>, DbErr> {
     Ok(name

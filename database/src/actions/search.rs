@@ -49,11 +49,18 @@ pub async fn remove_term<E>(main_db: &E, entry_type: CollectionQueryType, id: i3
 where
     E: DatabaseExecutor + sea_orm::ConnectionTrait,
 {
-    search_index::Entity::delete_many()
-        .filter(search_index::Column::Key.eq(id.to_string()))
-        .filter(search_index::Column::EntryType.eq(entry_type.to_string()))
-        .exec(main_db)
-        .await?;
+    let key = id.to_string();
+    let kind = entry_type.to_string();
+    let mut query = search_index::Entity::delete_many()
+        .filter(search_index::Column::Key.eq(&key))
+        .filter(search_index::Column::EntryType.eq(&kind));
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        query = query.filter(Expr::cust_with_values(
+            "search_index MATCH ?",
+            [format!("key:\"{key}\"")],
+        ));
+    }
+    query.exec(main_db).await?;
 
     Ok(())
 }

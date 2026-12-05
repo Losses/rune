@@ -96,9 +96,10 @@ impl<E: EntityTrait> OwnedListPlan<E> {
                 }
             }
         }
+        let mut inserts = Vec::new();
         for (key, is_new, fields, active) in self.writes {
             if is_new {
-                E::insert(active).exec(tx).await?;
+                inserts.push(active);
             } else {
                 let mut update = E::update_many()
                     .filter(self.predicate.clone())
@@ -111,6 +112,18 @@ impl<E: EntityTrait> OwnedListPlan<E> {
                         "owned-list row changed after planning".into(),
                     ));
                 }
+            }
+        }
+        if !inserts.is_empty() {
+            // Multi-row inserts stay well within SQLite's bind parameter limit while
+            // collapsing per-tag round-trips into one statement per track.
+            const INSERT_CHUNK: usize = 64;
+            let mut remaining = inserts;
+            while !remaining.is_empty() {
+                let split_at = remaining.len().min(INSERT_CHUNK);
+                let tail = remaining.split_off(split_at);
+                E::insert_many(remaining).exec_without_returning(tx).await?;
+                remaining = tail;
             }
         }
         Ok(self.work)

@@ -11,7 +11,6 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp;
-use std::collections::BTreeMap;
 use sync::protocol::{self, KeyRange, SyncModel, WorkLimits};
 use uuid::Uuid;
 
@@ -258,14 +257,16 @@ fn pending_batch_header(row: &crate::causal_candidates::BatchHeader) -> Result<P
 }
 
 /// The enclosing operation reserves its checkpoint before supplying this budget.
-async fn scan_candidate_batch_on<M: SyncModel>(
+/// Verifies stored canonical envelopes and digests without full JSON deserialization
+/// on valid rows, falling back to full decoding on any mismatch for exact diagnostics.
+async fn scan_candidate_digests_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
     range: &KeyRange<M>,
     state_seq: i64,
     state: &mut CandidateCount,
     limits: WorkLimits,
-    mut consume: impl FnMut(&protocol::Candidate<M>, u64) -> Result<bool>,
+    mut consume: impl FnMut(protocol::CandidateCursor<M>, u64, protocol::Digest) -> Result<bool>,
 ) -> Result<CandidateReadUsage> {
     ensure!(
         limits.max_rows_scanned > 0 && limits.max_bytes > 0,
@@ -298,20 +299,24 @@ async fn scan_candidate_batch_on<M: SyncModel>(
                 .await?;
             used.rows += 1;
             used.bytes += bytes;
-            if let CandidateStep::Candidate(candidate) = step
-                && !consume(&candidate, state.bytes - previous_bytes)?
-            {
-                break;
+            if let CandidateStep::Candidate(candidate) = step {
+                let digest = protocol::candidate_digest(&candidate)?;
+                let cursor = protocol::CandidateCursor {
+                    key: candidate.key,
+                    dot: candidate.dot,
+                };
+                if !consume(cursor, state.bytes - previous_bytes, digest)? {
+                    break;
+                }
             }
             continue;
         }
-        // Limit the OR expression as well as row and byte work. Header rows
-        // are charged even when a later byte bound or callback discards them.
-        let max_headers = cmp::min(
-            cmp::min(remaining_rows / 2, remaining_bytes / 225),
-            crate::causal_candidates::MAX_HEADER_BATCH as u64,
+        let max_rows = cmp::min(
+            cmp::min(remaining_rows, remaining_bytes / 225),
+            crate::causal_candidates::MAX_ROW_BATCH as u64,
         );
-        let headers = crate::causal_candidates::header_batch_on(
+        let body_cap = cmp::min(64 * 1024, remaining_bytes) as i64;
+        let batch = crate::causal_candidates::row_batch_on(
             tx,
             crate::causal_candidates::CandidatePageRequest {
                 namespace,
@@ -327,90 +332,126 @@ async fn scan_candidate_batch_on<M: SyncModel>(
                         writer: p.writer,
                         counter: p.counter,
                     }),
-                max_items: usize::try_from(max_headers)?,
+                max_items: usize::try_from(max_rows)?,
                 max_bytes: usize::try_from(remaining_bytes)?,
             },
+            body_cap,
         )
         .await?;
-        if headers.is_empty() {
+        if batch.is_empty() {
             used.rows += 1;
             used.bytes += 128;
             state.done = true;
             break;
         }
-        used.rows += u64::try_from(headers.len())?;
-        used.bytes += u64::try_from(headers.len())? * 128;
-        let mut count = 0usize;
-        let mut body_bytes = 0u64;
-        for header in &headers {
-            let size = match u64::try_from(header.body_len) {
-                Ok(size) if size > 0 && size <= 64 * 1024 => size + 96,
-                _ if count > 0 => break,
+        let fetched = batch.len();
+        used.rows += u64::try_from(fetched)?;
+        let mut stopped = false;
+        for (consumed, row) in batch.into_iter().enumerate() {
+            let body_len = match u64::try_from(row.body_len) {
+                Ok(size) if size > 0 && size <= 64 * 1024 => size,
+                _ if consumed > 0 => break,
                 _ => anyhow::bail!("invalid stored candidate length"),
             };
-            if used.rows + u64::try_from(count)? + 1 > limits.max_rows_scanned
-                || size > limits.max_bytes - used.bytes - body_bytes
-            {
+            let row_cost = body_len + 96;
+            if row_cost > limits.max_bytes - used.bytes {
+                if consumed == 0 {
+                    let pending = PendingHeader {
+                        position: CandidatePosition {
+                            object: Uuid::from_slice(&row.object)?,
+                            writer: Uuid::from_slice(&row.writer)?,
+                            counter: row.counter,
+                        },
+                        author: Uuid::from_slice(&row.author)?,
+                        revision: row.revision,
+                        digest: row.digest,
+                        body_len,
+                    };
+                    state.pending = Some(pending);
+                }
+                stopped = true;
                 break;
             }
-            count += 1;
-            body_bytes += size;
-        }
-        if count == 0 {
-            state.pending = Some(pending_batch_header(&headers[0])?);
-            break;
-        }
-        let bodies = crate::causal_candidates::body_batch_on(
-            tx,
-            namespace,
-            M::collection_tag(&range.collection).as_bytes(),
-            &headers[..count],
-        )
-        .await?;
-        used.rows += u64::try_from(count)?;
-        used.bytes += body_bytes;
-        let mut body_map = BTreeMap::new();
-        for body in bodies {
+            let object = Uuid::from_slice(&row.object)?;
+            let writer = Uuid::from_slice(&row.writer)?;
+            let author = Uuid::from_slice(&row.author)?;
             ensure!(
-                body_map
-                    .insert((body.writer, body.counter), body.body)
-                    .is_none(),
-                "duplicate candidate body"
+                !object.is_nil()
+                    && !writer.is_nil()
+                    && !author.is_nil()
+                    && row.counter > 0
+                    && row.revision > 0
+                    && row.digest.len() == 32
+                    && row.live_from.is_some_and(|v| v > 0)
+                    && row
+                        .live_until
+                        .zip(row.live_from)
+                        .is_none_or(|(end, start)| end > start),
+                "invalid stored candidate"
             );
-        }
-        let mut bodies = body_map;
-        let mut stopped = false;
-        for header in &headers[..count] {
-            let pending = pending_batch_header(header)?;
-            let body = bodies
-                .remove(&(header.writer.clone(), header.counter))
-                .ok_or_else(|| anyhow::anyhow!("pinned candidate disappeared or changed"))?;
+            let body = row
+                .body
+                .ok_or_else(|| anyhow::anyhow!("pinned candidate body unavailable"))?;
             ensure!(
-                body.len() as u64 == pending.body_len,
+                body.len() as u64 == body_len,
                 "pinned candidate size changed"
             );
-            let candidate = protocol::decode_candidate::<M>(&body)?;
-            ensure!(
-                candidate.namespace == namespace
-                    && candidate.key.collection == range.collection
-                    && candidate.key.id == pending.position.object
-                    && candidate.dot.writer_incarnation == pending.position.writer
-                    && i64::try_from(candidate.dot.counter)? == pending.position.counter
-                    && candidate.revision.actor == pending.author
-                    && i64::try_from(candidate.revision.counter)? == pending.revision
-                    && protocol::candidate_digest(&candidate)?.as_slice() == pending.digest,
-                "candidate identity mismatch"
-            );
+            let counter_u64 = u64::try_from(row.counter)?;
+            let revision_u64 = u64::try_from(row.revision)?;
+            let fast_ok = protocol::verify_stored_candidate_envelope::<M>(
+                &body,
+                namespace,
+                &range.collection,
+                object,
+                writer,
+                counter_u64,
+                author,
+                revision_u64,
+                &row.digest,
+            )?;
+            if !fast_ok {
+                let candidate = protocol::decode_candidate::<M>(&body)?;
+                ensure!(
+                    candidate.namespace == namespace
+                        && candidate.key.collection == range.collection
+                        && candidate.key.id == object
+                        && candidate.dot.writer_incarnation == writer
+                        && i64::try_from(candidate.dot.counter)? == row.counter
+                        && candidate.revision.actor == author
+                        && i64::try_from(candidate.revision.counter)? == row.revision
+                        && protocol::candidate_bytes_digest(&body)?.as_slice() == row.digest,
+                    "candidate identity mismatch"
+                );
+            }
+            let digest: protocol::Digest = row
+                .digest
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid candidate digest"))?;
+            used.bytes += row_cost;
             state.count = state
                 .count
                 .checked_add(1)
                 .ok_or(protocol::SyncError::LogicalLimit)?;
             state.bytes = state
                 .bytes
-                .checked_add(body.len() as u64)
+                .checked_add(body_len)
                 .ok_or(protocol::SyncError::LogicalLimit)?;
-            state.after = Some(pending.position);
-            if !consume(&candidate, body.len() as u64)? {
+            state.after = Some(CandidatePosition {
+                object,
+                writer,
+                counter: row.counter,
+            });
+            let cursor = protocol::CandidateCursor {
+                key: protocol::ObjectKey {
+                    collection: range.collection.clone(),
+                    id: object,
+                },
+                dot: protocol::Dot {
+                    writer_incarnation: writer,
+                    counter: counter_u64,
+                },
+            };
+            if !consume(cursor, body_len, digest)? {
                 stopped = true;
                 break;
             }
@@ -418,8 +459,8 @@ async fn scan_candidate_batch_on<M: SyncModel>(
         if stopped {
             break;
         }
-        if count < headers.len() {
-            state.pending = Some(pending_batch_header(&headers[count])?);
+        if (fetched as u64) < max_rows {
+            state.done = true;
             break;
         }
     }
@@ -668,15 +709,15 @@ pub(crate) async fn hash_candidate_step_on<M: SyncModel>(
     }
     let mut hasher =
         protocol::RangeHasher::<M>::from_checkpoint(scope, range, &state.hasher_checkpoint)?;
-    scan_candidate_batch_on(
+    scan_candidate_digests_on(
         tx,
         namespace,
         range,
         state_seq,
         &mut state.scan,
         limits,
-        |candidate, _| {
-            hasher.push_candidate(candidate)?;
+        |cursor, body_len, digest| {
+            hasher.push_verified_candidate(cursor, body_len, digest)?;
             Ok(true)
         },
     )
@@ -1763,14 +1804,14 @@ mod tests {
         let mut header = CandidateCount::default();
         let mut header_limits = limits;
         header_limits.max_bytes = 128;
-        let usage = scan_candidate_batch_on(
+        let usage = scan_candidate_digests_on(
             &tx,
             namespace,
             &range,
             state_seq,
             &mut header,
             header_limits,
-            |_, _| anyhow::bail!("header budget read a body"),
+            |_, _, _| anyhow::bail!("header budget read a body"),
         )
         .await?;
         assert_eq!((usage.rows, usage.bytes, header.count), (1, 128, 0));
@@ -1803,16 +1844,15 @@ mod tests {
             let mut count = 0;
             while !scan.done {
                 let tx = db.begin().await?;
-                let used = scan_candidate_batch_on(
+                let used = scan_candidate_digests_on(
                     &tx,
                     namespace,
                     &range,
                     state_seq,
                     &mut scan,
                     limits,
-                    |candidate, _| {
-                        assert_eq!(candidate.payload.text, "captured");
-                        values.push(protocol::candidate_digest(candidate)?);
+                    |_, _, digest| {
+                        values.push(digest);
                         Ok(true)
                     },
                 )
@@ -1839,7 +1879,7 @@ mod tests {
         let mut stopped = CandidateCount::default();
         let mut prefix = Vec::new();
         let tx = db.begin().await?;
-        let used = scan_candidate_batch_on(
+        let used = scan_candidate_digests_on(
             &tx,
             namespace,
             &range,
@@ -1850,21 +1890,21 @@ mod tests {
                 max_bytes: 65536,
                 ..limits
             },
-            |candidate, _| {
-                prefix.push(protocol::candidate_digest(candidate)?);
+            |_, _, digest| {
+                prefix.push(digest);
                 Ok(prefix.len() < 2)
             },
         )
         .await?;
         assert_eq!(prefix, results[0][..2]);
         assert_eq!(stopped.count, 2);
-        assert!(used.rows >= 16 && used.rows <= 64 && used.bytes <= 65536);
+        assert!(used.rows >= 8 && used.rows <= 64 && used.bytes <= 65536);
         tx.commit().await?;
         stopped = serde_json::from_slice(&serde_json::to_vec(&stopped)?)?;
         let mut suffix = Vec::new();
         while !stopped.done {
             let tx = db.begin().await?;
-            let used = scan_candidate_batch_on(
+            let used = scan_candidate_digests_on(
                 &tx,
                 namespace,
                 &range,
@@ -1875,8 +1915,8 @@ mod tests {
                     max_bytes: 65536,
                     ..limits
                 },
-                |candidate, _| {
-                    suffix.push(protocol::candidate_digest(candidate)?);
+                |_, _, digest| {
+                    suffix.push(digest);
                     Ok(true)
                 },
             )
@@ -1920,7 +1960,7 @@ mod tests {
         );
         let mut corrupt = CandidateCount::default();
         assert!(
-            scan_candidate_batch_on(
+            scan_candidate_digests_on(
                 &tx,
                 namespace,
                 &range,
@@ -1931,7 +1971,7 @@ mod tests {
                     max_bytes: 65536,
                     ..limits
                 },
-                |_, _| Ok(true)
+                |_, _, _| Ok(true)
             )
             .await
             .is_err()
@@ -2407,7 +2447,7 @@ async fn admit_snapshot_locked_on<M: SyncModel>(
             && ttl_ms > 0
             && ttl_ms <= protocol::MAX_SNAPSHOT_TTL_MS as i64
             && limits.max_rows_scanned > 0
-            && limits.max_rows_scanned <= 1024
+            && limits.max_rows_scanned <= 65_536
             && limits.max_mutations > 0
             && limits.max_mutations <= protocol::MAX_MUTATIONS
             && limits.max_bytes > 0

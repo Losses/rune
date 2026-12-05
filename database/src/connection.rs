@@ -203,10 +203,14 @@ enum WalFallbackReason {
 fn open_sqlite_options(path: &Path) -> SqliteConnectOptions {
     // The storage backend already opened or created the catalog. If it was
     // removed since then, SQLite must not replace it with an empty database.
+    // Keep EXTRA durability while sizing the page cache and temp storage for
+    // large catalog and sync scans.
     SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false)
         .synchronous(SqliteSynchronous::Extra)
+        .pragma("cache_size", "-32768")
+        .pragma("temp_store", "MEMORY")
 }
 
 async fn set_delete_mode(path: &Path, exclusive: bool) -> Result<()> {

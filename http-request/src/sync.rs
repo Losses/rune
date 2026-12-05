@@ -3,14 +3,17 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use reqwest::StatusCode as ReqwestStatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::ops;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{future::Future, pin::Pin};
 use std::{sync::Arc, time::Duration};
 use sync::Coordinator;
@@ -24,6 +27,8 @@ use uuid::Uuid;
 const REQUEST_BYTES: usize = 9 * 1024 * 1024;
 const RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const GZIP_THRESHOLD_BYTES: usize = 4096;
+const ACCEPT_GZIP_HEADER: &str = "x-rune-accept-encoding";
 
 pub trait MetadataStore<M: SyncModel>:
     p::SyncStore<M> + p::SnapshotSource<M> + p::SnapshotSink<M>
@@ -174,44 +179,90 @@ enum MetadataOperation<M: SyncModel> {
     },
 }
 
+#[derive(Deserialize)]
+struct OperationTag {
+    operation: String,
+}
+
+fn header_has_gzip(headers: &HeaderMap, name: header::HeaderName) -> bool {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.split(',').any(|part| {
+                let token = part.split(';').next().unwrap_or("").trim();
+                token.eq_ignore_ascii_case("gzip")
+            })
+        })
+}
+
+fn compress_gzip(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 3), Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < bytes.len()).then_some(compressed)
+}
+
+fn decompress_gzip_bounded(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, p::SyncError> {
+    let decoder = GzDecoder::new(bytes);
+    let mut limited = decoder.take(max_bytes as u64 + 1);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|error| p::SyncError::Invalid(format!("invalid gzip payload: {error}")))?;
+    if out.len() > max_bytes {
+        return Err(p::SyncError::LogicalLimit);
+    }
+    Ok(out)
+}
+
+/// Decompress a `Content-Encoding: gzip` metadata request body within the protocol request bound.
+pub fn decompress_metadata_request(bytes: &[u8]) -> Result<Vec<u8>, p::SyncError> {
+    decompress_gzip_bounded(bytes, REQUEST_BYTES)
+}
+
 /// Classify the actual metadata operation, including snapshot source reads sent via POST.
 pub fn metadata_requires_write<M: SyncModel>(bytes: &[u8]) -> Result<bool, serde_json::Error> {
-    let operation: MetadataOperation<M> = serde_json::from_slice(bytes)?;
-    Ok(match operation {
-        MetadataOperation::Identity
-        | MetadataOperation::Head
-        | MetadataOperation::History { .. }
-        | MetadataOperation::Checkpoint { .. }
-        | MetadataOperation::ReadPage { .. }
-        | MetadataOperation::ReadFragment { .. }
-        | MetadataOperation::OpenSnapshot { .. }
-        | MetadataOperation::Summarize { .. }
-        | MetadataOperation::Split { .. }
-        | MetadataOperation::Leaf { .. }
-        | MetadataOperation::SnapshotFragment { .. }
-        | MetadataOperation::CloseSnapshot { .. }
-        | MetadataOperation::CancelSnapshotBuild { .. }
-        | MetadataOperation::ReleaseRequest { .. }
-        | MetadataOperation::StageStatus { .. }
-        | MetadataOperation::Coverage { .. }
-        | MetadataOperation::LeafProgress { .. } => false,
-        MetadataOperation::ApplyPage { .. }
-        | MetadataOperation::BeginStage { .. }
-        | MetadataOperation::StageFragment { .. }
-        | MetadataOperation::AbandonStage { .. }
-        | MetadataOperation::AbandonOrigin { .. }
-        | MetadataOperation::CommitFragmentedEvent { .. }
-        | MetadataOperation::FinishSession { .. }
-        | MetadataOperation::BeginReconciliation { .. }
-        | MetadataOperation::SplitRange { .. }
-        | MetadataOperation::AcceptEqualRange { .. }
-        | MetadataOperation::StageLeafPage { .. }
-        | MetadataOperation::CommitCompleteRange { .. }
-        | MetadataOperation::PromoteStep { .. }
-        | MetadataOperation::CompleteReconciliation { .. }
-        | MetadataOperation::CancelReconciliation { .. }
-        | MetadataOperation::DiscardRange { .. } => true,
-    })
+    let tag: OperationTag = serde_json::from_slice(bytes)?;
+    match tag.operation.as_str() {
+        "identity"
+        | "head"
+        | "history"
+        | "checkpoint"
+        | "read_page"
+        | "read_fragment"
+        | "open_snapshot"
+        | "summarize"
+        | "split"
+        | "leaf"
+        | "snapshot_fragment"
+        | "close_snapshot"
+        | "cancel_snapshot_build"
+        | "release_request"
+        | "stage_status"
+        | "coverage"
+        | "leaf_progress" => Ok(false),
+        "apply_page"
+        | "begin_stage"
+        | "stage_fragment"
+        | "abandon_stage"
+        | "abandon_origin"
+        | "commit_fragmented_event"
+        | "finish_session"
+        | "begin_reconciliation"
+        | "split_range"
+        | "accept_equal_range"
+        | "stage_leaf_page"
+        | "commit_complete_range"
+        | "promote_step"
+        | "complete_reconciliation"
+        | "cancel_reconciliation"
+        | "discard_range" => Ok(true),
+        _ => {
+            let _: MetadataOperation<M> = serde_json::from_slice(bytes)?;
+            Ok(true)
+        }
+    }
 }
 
 /// The caller supplies a fresh authorized endpoint for each request.
@@ -232,10 +283,24 @@ pub fn router_with_provider<M: SyncModel>(provider: EndpointProvider<M>) -> Rout
         .with_state(provider)
 }
 
-fn reply<T: Serialize>(result: p::Result<T>) -> Response {
-    match serde_json::to_vec(&result) {
+fn reply<T: Serialize>(result: p::Result<T>, accept_gzip: bool) -> Response {
+    let mut response = match serde_json::to_vec(&result) {
         Ok(bytes) if bytes.len() <= RESPONSE_BYTES => {
-            ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+            if accept_gzip
+                && bytes.len() >= GZIP_THRESHOLD_BYTES
+                && let Some(compressed) = compress_gzip(&bytes)
+            {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                    compressed,
+                )
+                    .into_response()
+            } else {
+                ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+            }
         }
         Ok(bytes) => Json(p::Result::<()>::Err(p::SyncError::LimitTooSmall {
             required: bytes.len() as u64,
@@ -245,15 +310,37 @@ fn reply<T: Serialize>(result: p::Result<T>) -> Response {
             error.to_string(),
         )))
         .into_response(),
-    }
+    };
+    response.headers_mut().insert(
+        header::HeaderName::from_static(ACCEPT_GZIP_HEADER),
+        HeaderValue::from_static("gzip"),
+    );
+    response
 }
 
 async fn dispatch<M: SyncModel>(
     State(source): State<EndpointProvider<M>>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
+    let accept_gzip = header_has_gzip(&headers, header::ACCEPT_ENCODING);
+    let body_bytes: Vec<u8>;
+    let payload: &[u8] = if header_has_gzip(&headers, header::CONTENT_ENCODING) {
+        match decompress_gzip_bounded(&bytes, REQUEST_BYTES) {
+            Ok(decoded) => {
+                body_bytes = decoded;
+                &body_bytes
+            }
+            Err(error) => {
+                return (StatusCode::BAD_REQUEST, Json(p::Result::<()>::Err(error)))
+                    .into_response();
+            }
+        }
+    } else {
+        &bytes
+    };
     let store = source().await;
-    let request: MetadataOperation<M> = match serde_json::from_slice(&bytes) {
+    let request: MetadataOperation<M> = match serde_json::from_slice(payload) {
         Ok(request) => request,
         Err(error) => {
             return (
@@ -266,49 +353,63 @@ async fn dispatch<M: SyncModel>(
         }
     };
     match request {
-        MetadataOperation::ReleaseRequest { request_id } => {
-            reply(p::SnapshotSource::release_request(&*store, request_id).await)
-        }
-        MetadataOperation::CancelReconciliation { session } => {
-            reply(p::SnapshotSink::cancel_reconciliation(&*store, session).await)
-        }
-        MetadataOperation::DiscardRange { session, range } => {
-            reply(p::SnapshotSink::discard_range(&*store, session, range).await)
-        }
-        MetadataOperation::Identity => reply(p::ReceiveStore::identity(&*store).await),
-        MetadataOperation::Head => reply(p::SyncStore::head(&*store).await),
-        MetadataOperation::History { key, progress } => {
-            reply(p::SyncStore::history_status(&*store, &key, progress).await)
-        }
-        MetadataOperation::Checkpoint { key } => {
-            reply(p::ReceiveStore::checkpoint(&*store, &key).await)
-        }
+        MetadataOperation::ReleaseRequest { request_id } => reply(
+            p::SnapshotSource::release_request(&*store, request_id).await,
+            accept_gzip,
+        ),
+        MetadataOperation::CancelReconciliation { session } => reply(
+            p::SnapshotSink::cancel_reconciliation(&*store, session).await,
+            accept_gzip,
+        ),
+        MetadataOperation::DiscardRange { session, range } => reply(
+            p::SnapshotSink::discard_range(&*store, session, range).await,
+            accept_gzip,
+        ),
+        MetadataOperation::Identity => reply(p::ReceiveStore::identity(&*store).await, accept_gzip),
+        MetadataOperation::Head => reply(p::SyncStore::head(&*store).await, accept_gzip),
+        MetadataOperation::History { key, progress } => reply(
+            p::SyncStore::history_status(&*store, &key, progress).await,
+            accept_gzip,
+        ),
+        MetadataOperation::Checkpoint { key } => reply(
+            p::ReceiveStore::checkpoint(&*store, &key).await,
+            accept_gzip,
+        ),
         MetadataOperation::ReadPage { request } => {
-            reply(p::SyncStore::read_page(&*store, request).await)
+            reply(p::SyncStore::read_page(&*store, request).await, accept_gzip)
         }
         MetadataOperation::ReadFragment {
             manifest,
             ordinal,
             max_bytes,
-        } => reply(p::SyncStore::read_fragment(&*store, manifest, ordinal, max_bytes).await),
-        MetadataOperation::ApplyPage { page, limits } => {
-            reply(p::ReceiveStore::apply_page(&*store, &page, limits).await)
-        }
-        MetadataOperation::BeginStage { descriptor, limits } => {
-            reply(p::ReceiveStore::begin_stage(&*store, descriptor, limits).await)
-        }
-        MetadataOperation::StageFragment { stage, fragment } => {
-            reply(p::ReceiveStore::stage_fragment(&*store, stage, fragment).await)
-        }
-        MetadataOperation::StageStatus { stage } => {
-            reply(p::ReceiveStore::stage_status(&*store, stage).await)
-        }
-        MetadataOperation::AbandonStage { stage } => {
-            reply(p::ReceiveStore::abandon_stage(&*store, stage).await)
-        }
-        MetadataOperation::AbandonOrigin { origin } => {
-            reply(p::ReceiveStore::abandon_origin(&*store, origin).await)
-        }
+        } => reply(
+            p::SyncStore::read_fragment(&*store, manifest, ordinal, max_bytes).await,
+            accept_gzip,
+        ),
+        MetadataOperation::ApplyPage { page, limits } => reply(
+            p::ReceiveStore::apply_page(&*store, &page, limits).await,
+            accept_gzip,
+        ),
+        MetadataOperation::BeginStage { descriptor, limits } => reply(
+            p::ReceiveStore::begin_stage(&*store, descriptor, limits).await,
+            accept_gzip,
+        ),
+        MetadataOperation::StageFragment { stage, fragment } => reply(
+            p::ReceiveStore::stage_fragment(&*store, stage, fragment).await,
+            accept_gzip,
+        ),
+        MetadataOperation::StageStatus { stage } => reply(
+            p::ReceiveStore::stage_status(&*store, stage).await,
+            accept_gzip,
+        ),
+        MetadataOperation::AbandonStage { stage } => reply(
+            p::ReceiveStore::abandon_stage(&*store, stage).await,
+            accept_gzip,
+        ),
+        MetadataOperation::AbandonOrigin { origin } => reply(
+            p::ReceiveStore::abandon_origin(&*store, origin).await,
+            accept_gzip,
+        ),
         MetadataOperation::CommitFragmentedEvent {
             key,
             sequence,
@@ -316,10 +417,12 @@ async fn dispatch<M: SyncModel>(
             limits,
         } => reply(
             p::ReceiveStore::commit_fragmented_event(&*store, key, sequence, stage, limits).await,
+            accept_gzip,
         ),
-        MetadataOperation::FinishSession { key, through } => {
-            reply(p::ReceiveStore::finish_session(&*store, key, through).await)
-        }
+        MetadataOperation::FinishSession { key, through } => reply(
+            p::ReceiveStore::finish_session(&*store, key, through).await,
+            accept_gzip,
+        ),
         MetadataOperation::OpenSnapshot {
             request_id,
             scope,
@@ -327,25 +430,35 @@ async fn dispatch<M: SyncModel>(
             resume,
         } => reply(
             p::SnapshotSource::open_snapshot(&*store, request_id, scope, limits, resume).await,
+            accept_gzip,
         ),
         MetadataOperation::Summarize {
             snapshot,
             range,
             limits,
             resume,
-        } => reply(p::SnapshotSource::summarize(&*store, snapshot, range, limits, resume).await),
+        } => reply(
+            p::SnapshotSource::summarize(&*store, snapshot, range, limits, resume).await,
+            accept_gzip,
+        ),
         MetadataOperation::Split {
             snapshot,
             range,
             limits,
             resume,
-        } => reply(p::SnapshotSource::split(&*store, snapshot, range, limits, resume).await),
+        } => reply(
+            p::SnapshotSource::split(&*store, snapshot, range, limits, resume).await,
+            accept_gzip,
+        ),
         MetadataOperation::Leaf {
             snapshot,
             range,
             after,
             limits,
-        } => reply(p::SnapshotSource::leaf(&*store, snapshot, range, after, limits).await),
+        } => reply(
+            p::SnapshotSource::leaf(&*store, snapshot, range, after, limits).await,
+            accept_gzip,
+        ),
         MetadataOperation::SnapshotFragment {
             snapshot,
             manifest,
@@ -353,51 +466,69 @@ async fn dispatch<M: SyncModel>(
             max_bytes,
         } => reply(
             p::SnapshotSource::read_fragment(&*store, snapshot, manifest, ordinal, max_bytes).await,
+            accept_gzip,
         ),
-        MetadataOperation::CloseSnapshot { snapshot } => {
-            reply(p::SnapshotSource::close_snapshot(&*store, snapshot).await)
-        }
-        MetadataOperation::CancelSnapshotBuild { cursor } => {
-            reply(p::SnapshotSource::cancel_snapshot_build(&*store, cursor).await)
-        }
+        MetadataOperation::CloseSnapshot { snapshot } => reply(
+            p::SnapshotSource::close_snapshot(&*store, snapshot).await,
+            accept_gzip,
+        ),
+        MetadataOperation::CancelSnapshotBuild { cursor } => reply(
+            p::SnapshotSource::cancel_snapshot_build(&*store, cursor).await,
+            accept_gzip,
+        ),
         MetadataOperation::BeginReconciliation {
             request_id,
             remote,
             local,
-        } => reply(p::SnapshotSink::begin_reconciliation(&*store, request_id, remote, local).await),
+        } => reply(
+            p::SnapshotSink::begin_reconciliation(&*store, request_id, remote, local).await,
+            accept_gzip,
+        ),
         MetadataOperation::Coverage {
             session,
             ledger_revision,
             after,
             limits,
-        } => {
-            reply(p::SnapshotSink::coverage(&*store, session, ledger_revision, after, limits).await)
-        }
+        } => reply(
+            p::SnapshotSink::coverage(&*store, session, ledger_revision, after, limits).await,
+            accept_gzip,
+        ),
         MetadataOperation::SplitRange {
             session,
             parent,
             children,
-        } => reply(p::SnapshotSink::split_range(&*store, session, parent, children).await),
-        MetadataOperation::AcceptEqualRange { session, source } => {
-            reply(p::SnapshotSink::accept_equal_range(&*store, session, source).await)
-        }
-        MetadataOperation::LeafProgress { session, range } => {
-            reply(p::SnapshotSink::leaf_progress(&*store, session, range).await)
-        }
-        MetadataOperation::StageLeafPage { session, page } => {
-            reply(p::SnapshotSink::stage_leaf_page(&*store, session, page).await)
-        }
+        } => reply(
+            p::SnapshotSink::split_range(&*store, session, parent, children).await,
+            accept_gzip,
+        ),
+        MetadataOperation::AcceptEqualRange { session, source } => reply(
+            p::SnapshotSink::accept_equal_range(&*store, session, source).await,
+            accept_gzip,
+        ),
+        MetadataOperation::LeafProgress { session, range } => reply(
+            p::SnapshotSink::leaf_progress(&*store, session, range).await,
+            accept_gzip,
+        ),
+        MetadataOperation::StageLeafPage { session, page } => reply(
+            p::SnapshotSink::stage_leaf_page(&*store, session, page).await,
+            accept_gzip,
+        ),
         MetadataOperation::CommitCompleteRange {
             session,
             range,
             limits,
-        } => reply(p::SnapshotSink::commit_complete_range(&*store, session, range, limits).await),
-        MetadataOperation::PromoteStep { session, limits } => {
-            reply(p::SnapshotSink::promote_step(&*store, session, limits).await)
-        }
-        MetadataOperation::CompleteReconciliation { session } => {
-            reply(p::SnapshotSink::complete_reconciliation(&*store, session).await)
-        }
+        } => reply(
+            p::SnapshotSink::commit_complete_range(&*store, session, range, limits).await,
+            accept_gzip,
+        ),
+        MetadataOperation::PromoteStep { session, limits } => reply(
+            p::SnapshotSink::promote_step(&*store, session, limits).await,
+            accept_gzip,
+        ),
+        MetadataOperation::CompleteReconciliation { session } => reply(
+            p::SnapshotSink::complete_reconciliation(&*store, session).await,
+            accept_gzip,
+        ),
     }
 }
 
@@ -406,6 +537,9 @@ async fn dispatch<M: SyncModel>(
 pub struct MetadataPeer<M: SyncModel> {
     client: reqwest::Client,
     base: String,
+    accept_gzip_responses: bool,
+    compress_requests: bool,
+    server_accepts_gzip: Arc<AtomicBool>,
     model: PhantomData<M>,
 }
 impl<M: SyncModel> MetadataPeer<M> {
@@ -413,8 +547,23 @@ impl<M: SyncModel> MetadataPeer<M> {
         Self {
             client,
             base: base.into().trim_end_matches('/').to_owned(),
+            accept_gzip_responses: false,
+            compress_requests: false,
+            server_accepts_gzip: Arc::new(AtomicBool::new(false)),
             model: PhantomData,
         }
+    }
+
+    /// Advertise `Accept-Encoding: gzip` so the peer may compress large responses.
+    pub fn with_response_compression(mut self, enabled: bool) -> Self {
+        self.accept_gzip_responses = enabled;
+        self
+    }
+
+    /// Enable gzip compression for large outbound requests once the peer advertises support.
+    pub fn with_request_compression(mut self, enabled: bool) -> Self {
+        self.compress_requests = enabled;
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -433,15 +582,46 @@ impl<M: SyncModel> MetadataPeer<M> {
                 required: bytes.len() as u64,
             });
         }
+        let (wire_bytes, gzipped_request) = if self.compress_requests
+            && self.server_accepts_gzip.load(Ordering::Relaxed)
+            && bytes.len() >= GZIP_THRESHOLD_BYTES
+        {
+            match compress_gzip(&bytes) {
+                Some(compressed) => (compressed, true),
+                None => (bytes, false),
+            }
+        } else {
+            (bytes, false)
+        };
         tokio_time::timeout(TIMEOUT, async {
-            let mut response = self
+            let mut req = self
                 .client
                 .post(format!("{}/sync/metadata", self.base))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(bytes)
+                .header(
+                    header::ACCEPT_ENCODING,
+                    if self.accept_gzip_responses {
+                        "gzip"
+                    } else {
+                        "identity"
+                    },
+                );
+            if gzipped_request {
+                req = req.header(header::CONTENT_ENCODING, "gzip");
+            }
+            let mut response = req
+                .body(wire_bytes)
                 .send()
                 .await
                 .map_err(|error| p::SyncError::Transport(error.to_string()))?;
+            if response
+                .headers()
+                .get(ACCEPT_GZIP_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("gzip"))
+            {
+                self.server_accepts_gzip.store(true, Ordering::Relaxed);
+            }
             // Valid engine errors retain their type.
             if response
                 .content_length()
@@ -450,6 +630,11 @@ impl<M: SyncModel> MetadataPeer<M> {
                 return Err(p::SyncError::LogicalLimit);
             }
             let status = response.status();
+            let gzipped_response = response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
             if status == ReqwestStatusCode::UNAUTHORIZED {
                 return Err(p::SyncError::Unauthorized);
             }
@@ -457,15 +642,27 @@ impl<M: SyncModel> MetadataPeer<M> {
                 return Err(p::SyncError::Forbidden);
             }
             let mut body = Vec::new();
-            while let Some(bytes) = response
-                .chunk()
-                .await
-                .map_err(|error| p::SyncError::Transport(error.to_string()))?
-            {
+            while let Some(bytes) = response.chunk().await.map_err(|error| {
+                if error.is_decode() {
+                    p::SyncError::Invalid(format!("invalid metadata response: {error}"))
+                } else {
+                    p::SyncError::Transport(error.to_string())
+                }
+            })? {
                 if bytes.len() > RESPONSE_BYTES.saturating_sub(body.len()) {
                     return Err(p::SyncError::LogicalLimit);
                 }
                 body.extend_from_slice(&bytes);
+            }
+            if gzipped_response {
+                body = decompress_gzip_bounded(&body, RESPONSE_BYTES).map_err(
+                    |error| match error {
+                        p::SyncError::Invalid(detail) => {
+                            p::SyncError::Invalid(format!("invalid metadata response: {detail}"))
+                        }
+                        other => other,
+                    },
+                )?;
             }
             if !status.is_success() {
                 if status == ReqwestStatusCode::NOT_FOUND
@@ -979,6 +1176,17 @@ impl PageCursor {
     pub fn is_complete(&self) -> bool {
         self.complete
     }
+    pub fn after(&self) -> Option<Uuid> {
+        self.after
+    }
+    pub fn advance(&mut self, after: Option<Uuid>, complete: bool) {
+        if after.is_some() {
+            self.after = after;
+        }
+        if complete {
+            self.complete = true;
+        }
+    }
 }
 
 /// Visit one ordered page, retaining progress when the visitor stops early.
@@ -1369,6 +1577,97 @@ mod metadata_tests {
         remote.apply_page(&page, limits().apply).await.unwrap();
         assert!(b.get(&key).await.unwrap().is_none());
         assert_eq!(b.head().await.unwrap().sequence, 1);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn gzip_compression_and_backward_compatibility() {
+        let a = store(101);
+        let b = store(102);
+        let large_text = "rune-sync-compressible-payload-".repeat(256);
+        for index in 1..=20u128 {
+            a.write_local(
+                p::ObjectKey {
+                    collection: 1,
+                    id: Uuid::from_u128(index),
+                },
+                Some(format!("{large_text}-{index}")),
+            )
+            .await
+            .unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(b.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let peer = MetadataPeer::<Model>::new(&base, client.clone())
+            .with_response_compression(true)
+            .with_request_compression(true);
+        // First request learns x-rune-accept-encoding: gzip from the server.
+        let _ = p::SyncPeer::identity(&peer).await.unwrap();
+        assert!(peer.server_accepts_gzip.load(Ordering::Relaxed));
+        // Sync large batch from `a` to `b` using compressed requests and responses.
+        let scope = p::Scope {
+            collections: [1].into_iter().collect(),
+        };
+        let local_peer = p::StorePeer(a.clone());
+        let mut coordinator = p::Coordinator::new(scope, limits()).unwrap();
+        let mut complete = false;
+        for _ in 0..200 {
+            coordinator.start_pass();
+            if matches!(
+                coordinator
+                    .advance(&peer, &peer, &peer, &local_peer, &*a)
+                    .await
+                    .unwrap(),
+                p::SessionAdvance::Complete(_)
+            ) {
+                complete = true;
+                break;
+            }
+        }
+        assert!(complete);
+        for index in 1..=20u128 {
+            let key = p::ObjectKey {
+                collection: 1,
+                id: Uuid::from_u128(index),
+            };
+            assert_eq!(
+                b.get(&key).await.unwrap().unwrap().value,
+                Some(format!("{large_text}-{index}"))
+            );
+        }
+        // Backward compatibility: uncompressed request without Accept-Encoding gets plain JSON.
+        let raw_response = client
+            .post(format!("{base}/sync/metadata"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"operation":"identity"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw_response.status(), StatusCode::OK);
+        assert!(
+            raw_response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_none()
+        );
+        assert_eq!(
+            raw_response
+                .headers()
+                .get(ACCEPT_GZIP_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        // Oversized gzip decompression is bounded against decompression bombs.
+        let big = vec![b'A'; 65_536];
+        let compressed = compress_gzip(&big).unwrap();
+        assert_eq!(
+            decompress_gzip_bounded(&compressed, 1024),
+            Err(p::SyncError::LogicalLimit)
+        );
         task.abort();
         let _ = task.await;
     }

@@ -5,7 +5,6 @@ use sea_orm::{
     sea_query::{Alias, Condition, Expr, Func, Order, Query},
 };
 use std::cmp;
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,13 +119,14 @@ pub async fn page_on(
     let mut rows = Vec::new();
     let mut next = after;
     let mut bytes = 0usize;
+    let body_cap = cmp::min(64 * 1024, max_bytes) as i64;
     loop {
-        // One extra header probes for more while keeping parameter counts bounded.
+        // One extra row probes for more while keeping memory bounded.
         let fetch = cmp::min(
             max_items.saturating_sub(rows.len()).saturating_add(1),
-            MAX_HEADER_BATCH,
+            MAX_ROW_BATCH,
         );
-        let headers = header_batch_on(
+        let batch = row_batch_on(
             tx,
             CandidatePageRequest {
                 namespace: ns,
@@ -138,19 +138,20 @@ pub async fn page_on(
                 max_items: fetch,
                 max_bytes,
             },
+            body_cap,
         )
         .await?;
-        if headers.is_empty() {
+        if batch.is_empty() {
             return Ok(CandidatePage {
                 rows,
                 next,
                 done: true,
             });
         }
-        let mut admitted = 0;
-        let mut admitted_bytes = 0usize;
-        for header in &headers {
-            let body_len = usize::try_from(header.body_len)
+        let fetched = batch.len();
+        let mut admitted = 0usize;
+        for raw in batch {
+            let body_len = usize::try_from(raw.body_len)
                 .map_err(|_| invalid("invalid stored candidate size"))?;
             if body_len > 64 * 1024 {
                 return Err(invalid("invalid stored candidate size"));
@@ -158,63 +159,46 @@ pub async fn page_on(
             let size = body_len
                 .checked_add(96)
                 .ok_or_else(|| invalid("candidate size overflow"))?;
-            if rows.len() + admitted >= max_items
-                || bytes
-                    .checked_add(admitted_bytes)
-                    .and_then(|n| n.checked_add(size))
-                    .is_none_or(|n| n > max_bytes)
-            {
-                if rows.is_empty() && admitted == 0 {
+            if rows.len() >= max_items || bytes.checked_add(size).is_none_or(|n| n > max_bytes) {
+                if rows.is_empty() {
                     return Err(invalid("candidate does not fit requested page"));
                 }
-                break;
+                return Ok(CandidatePage {
+                    rows,
+                    next,
+                    done: false,
+                });
             }
-            admitted += 1;
-            admitted_bytes += size;
-        }
-        let bodies = body_batch_on(tx, ns, collection, &headers[..admitted]).await?;
-        let mut body_map = BTreeMap::new();
-        for body in bodies {
-            if body_map
-                .insert((body.writer, body.counter), body.body)
-                .is_some()
-            {
-                return Err(invalid("duplicate candidate body"));
-            }
-        }
-        for header in headers.iter().take(admitted) {
-            let body = body_map
-                .remove(&(header.writer.clone(), header.counter))
-                .ok_or_else(|| invalid("candidate disappeared or changed during page read"))?;
-            if body.len()
-                != usize::try_from(header.body_len)
-                    .map_err(|_| invalid("invalid stored candidate size"))?
-            {
+            let body = raw
+                .body
+                .ok_or_else(|| invalid("candidate does not fit requested page"))?;
+            if body.len() != body_len {
                 return Err(invalid("candidate changed during page read"));
             }
             let row = CandidateRow {
-                object: header.object.clone(),
-                writer: header.writer.clone(),
-                counter: header.counter,
-                author: header.author.clone(),
-                revision: header.revision,
+                object: raw.object,
+                writer: raw.writer,
+                counter: raw.counter,
+                author: raw.author,
+                revision: raw.revision,
                 body,
-                digest: header.digest.clone(),
-                live_from: header.live_from,
-                live_until: header.live_until,
+                digest: raw.digest,
+                live_from: raw.live_from,
+                live_until: raw.live_until,
             };
             next = Some(cursor(&row)?);
             rows.push(row);
+            bytes += size;
+            admitted += 1;
         }
-        bytes += admitted_bytes;
-        if admitted < headers.len() {
+        if admitted < fetched {
             return Ok(CandidatePage {
                 rows,
                 next,
                 done: false,
             });
         }
-        if headers.len() < fetch {
+        if fetched < fetch {
             return Ok(CandidatePage {
                 rows,
                 next,
@@ -224,7 +208,134 @@ pub async fn page_on(
     }
 }
 
-pub(crate) const MAX_HEADER_BATCH: usize = 200;
+pub(crate) const MAX_HEADER_BATCH: usize = 512;
+pub(crate) const MAX_ROW_BATCH: usize = 256;
+
+/// Header plus guarded body read in a single indexed range scan.
+#[derive(FromQueryResult)]
+pub(crate) struct BatchRow {
+    pub object: Vec<u8>,
+    pub writer: Vec<u8>,
+    pub counter: i64,
+    pub author: Vec<u8>,
+    pub revision: i64,
+    pub digest: Vec<u8>,
+    pub body_len: i64,
+    pub body: Option<Vec<u8>>,
+    pub live_from: Option<i64>,
+    pub live_until: Option<i64>,
+}
+
+/// Fetch ordered candidate headers and bounded bodies in one indexed query.
+/// Bodies exceeding `max_body_bytes` are returned as `None` by SQLite without allocation.
+pub(crate) async fn row_batch_on(
+    tx: &DatabaseTransaction,
+    request: CandidatePageRequest<'_>,
+    max_body_bytes: i64,
+) -> Result<Vec<BatchRow>, DbErr> {
+    let CandidatePageRequest {
+        namespace,
+        collection,
+        state_seq,
+        lower,
+        upper,
+        after,
+        max_items,
+        ..
+    } = request;
+    if namespace.is_nil()
+        || collection.is_empty()
+        || collection.len() > 128
+        || state_seq < 0
+        || max_items == 0
+        || max_items > MAX_ROW_BATCH
+        || max_body_bytes < 0
+        || lower.zip(upper).is_some_and(|(a, b)| a >= b)
+    {
+        return Err(invalid("invalid candidate row batch"));
+    }
+    if after.as_ref().is_some_and(|cursor| {
+        cursor.object.is_nil()
+            || cursor.writer.is_nil()
+            || cursor.counter <= 0
+            || lower.is_some_and(|value| cursor.object < value)
+            || upper.is_some_and(|value| cursor.object >= value)
+    }) {
+        return Err(invalid("invalid candidate row cursor"));
+    }
+    let body_cap = cmp::min(max_body_bytes, 64 * 1024);
+    let mut query = Query::select();
+    query
+        .columns(
+            [
+                "object",
+                "writer",
+                "counter",
+                "author",
+                "revision",
+                "digest",
+                "live_from",
+                "live_until",
+            ]
+            .map(Alias::new),
+        )
+        .expr_as(
+            Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))),
+            Alias::new("body_len"),
+        )
+        .expr_as(
+            Expr::case(
+                Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))))
+                    .lte(body_cap),
+                Expr::col(Alias::new("body")),
+            )
+            .finally(Expr::val(Option::<Vec<u8>>::None)),
+            Alias::new("body"),
+        )
+        .from(Alias::new("sync_candidates"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+        .and_where(Expr::col(Alias::new("collection")).eq(collection.to_vec()))
+        .and_where(Expr::col(Alias::new("live_from")).is_not_null())
+        .and_where(Expr::col(Alias::new("live_from")).lte(state_seq))
+        .cond_where(
+            Condition::any()
+                .add(Expr::col(Alias::new("live_until")).is_null())
+                .add(Expr::col(Alias::new("live_until")).gt(state_seq)),
+        );
+    if let Some(lower) = lower {
+        query.and_where(Expr::col(Alias::new("object")).gte(lower.as_bytes().to_vec()));
+    }
+    if let Some(upper) = upper {
+        query.and_where(Expr::col(Alias::new("object")).lt(upper.as_bytes().to_vec()));
+    }
+    if let Some(c) = after {
+        let object = c.object.as_bytes().to_vec();
+        let writer = c.writer.as_bytes().to_vec();
+        query.cond_where(
+            Condition::any()
+                .add(Expr::col(Alias::new("object")).gt(object.clone()))
+                .add(
+                    Condition::all()
+                        .add(Expr::col(Alias::new("object")).eq(object.clone()))
+                        .add(Expr::col(Alias::new("writer")).gt(writer.clone())),
+                )
+                .add(
+                    Condition::all()
+                        .add(Expr::col(Alias::new("object")).eq(object))
+                        .add(Expr::col(Alias::new("writer")).eq(writer))
+                        .add(Expr::col(Alias::new("counter")).gt(c.counter)),
+                ),
+        );
+    }
+    query
+        .order_by(Alias::new("object"), Order::Asc)
+        .order_by(Alias::new("writer"), Order::Asc)
+        .order_by(Alias::new("counter"), Order::Asc)
+        .limit(max_items as u64);
+    BatchRow::find_by_statement(tx.get_database_backend().build(&query))
+        .all(tx)
+        .await
+}
 
 /// Header returned without loading the retained body; callers validate fields.
 #[derive(FromQueryResult)]
@@ -236,8 +347,6 @@ pub(crate) struct BatchHeader {
     pub revision: i64,
     pub digest: Vec<u8>,
     pub body_len: i64,
-    pub live_from: Option<i64>,
-    pub live_until: Option<i64>,
 }
 
 pub(crate) async fn header_batch_on(
@@ -277,14 +386,7 @@ pub(crate) async fn header_batch_on(
     query
         .columns(
             [
-                "object",
-                "writer",
-                "counter",
-                "author",
-                "revision",
-                "digest",
-                "live_from",
-                "live_until",
+                "object", "writer", "counter", "author", "revision", "digest",
             ]
             .map(Alias::new),
         )
@@ -337,6 +439,8 @@ pub(crate) async fn header_batch_on(
         .await
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(FromQueryResult)]
 pub(crate) struct BatchBody {
     pub writer: Vec<u8>,
@@ -345,6 +449,7 @@ pub(crate) struct BatchBody {
 }
 
 /// The length predicate is checked by the database before body allocation.
+#[cfg(test)]
 pub(crate) async fn body_batch_on(
     tx: &DatabaseTransaction,
     namespace: Uuid,

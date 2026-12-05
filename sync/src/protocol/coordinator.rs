@@ -37,6 +37,7 @@ pub struct Coordinator<M: SyncModel> {
     graph_stage: Option<Uuid>,
     ordinal: u32,
     must_split: bool,
+    page_scan_limit: u32,
     journal: Option<JournalTransfer<M>>,
     object_bytes: Vec<u8>,
     recovery: Recovery,
@@ -220,6 +221,7 @@ impl<M: SyncModel> Coordinator<M> {
             graph_stage: None,
             ordinal: 0,
             must_split: false,
+            page_scan_limit: limits.pages.max_scanned,
             journal: None,
             object_bytes: Vec::new(),
             recovery: Recovery::Refresh,
@@ -311,9 +313,7 @@ impl<M: SyncModel> Coordinator<M> {
         // bytes, including errors; reserve the maximum response before sending.
         macro_rules! endpoint_result {
             ($args:expr, $response_cap:expr, $future:expr) => {{
-                let request_bytes = serde_json::to_vec(&$args)
-                    .map_err(|e| SyncError::Storage(e.to_string()))?
-                    .len() as u64;
+                let request_bytes = json_byte_len(&$args)?;
                 let reserve = request_bytes
                     .checked_add($response_cap)
                     .ok_or(SyncError::WorkLimit)?;
@@ -332,9 +332,7 @@ impl<M: SyncModel> Coordinator<M> {
                 self.pass.requests += 1;
                 self.pass.encoded_bytes += request_bytes;
                 let response = $future.await;
-                let actual = serde_json::to_vec(&response)
-                    .map_err(|e| SyncError::Storage(e.to_string()))?
-                    .len() as u64;
+                let actual = json_byte_len(&response)?;
                 self.pass.encoded_bytes = self
                     .pass
                     .encoded_bytes
@@ -521,9 +519,12 @@ impl<M: SyncModel> Coordinator<M> {
                         {
                             self.phase = Phase::Equal;
                         } else if (item.candidate_count.max(summary.candidate_count)
-                            > u64::from(self.limits.apply.max_projection_items.min(128))
+                            > u64::from(self.limits.apply.max_projection_items)
                             || item.candidate_bytes.max(summary.candidate_bytes)
-                                > DEFAULT_PAGE_BYTES
+                                > self
+                                    .limits
+                                    .pages
+                                    .max_bytes
                                     .min(self.limits.apply.max_projection_bytes / 2)
                                     .max(1))
                             && self.depths[0] < self.limits.work.max_depth
@@ -950,7 +951,10 @@ impl<M: SyncModel> Coordinator<M> {
                     self.phase = Phase::Finish;
                 } else {
                     let mut limits = self.limits.pages;
-                    limits.max_scanned = 1;
+                    limits.max_scanned = self
+                        .page_scan_limit
+                        .min(self.limits.pages.max_scanned)
+                        .max(1);
                     let request = PageRequest {
                         source: self.source.clone().ok_or_else(|| {
                             SyncError::Invalid("coordinator invariant: missing state".into())
@@ -1173,7 +1177,7 @@ impl<M: SyncModel> Coordinator<M> {
                 self.phase = Phase::Read;
             }
             Phase::Apply(page) => {
-                let result = endpoint!(
+                let result = endpoint_result!(
                     ("apply_page", &page, self.limits.apply),
                     self.limits
                         .apply
@@ -1184,7 +1188,17 @@ impl<M: SyncModel> Coordinator<M> {
                         .saturating_add(4096),
                     receiver.apply_page(&page, self.limits.apply)
                 );
+                let result = match result {
+                    Ok(result) => result,
+                    Err(SyncError::WorkLimit) if page.links.len() > 1 => {
+                        self.page_scan_limit = ((page.links.len() as u32) / 2).max(1);
+                        self.phase = Phase::Read;
+                        return Ok(SessionAdvance::Incomplete);
+                    }
+                    Err(error) => return Err(error),
+                };
                 self.restarts = 0;
+                self.page_scan_limit = self.limits.pages.max_scanned;
                 self.progress = Some(result.progress);
                 self.journal = None;
                 self.graph_stage = None;
@@ -1636,5 +1650,129 @@ mod tests {
             run_session(&mut journal_coordinator, &source, &journal_target).await,
             Err(SyncError::LimitTooSmall { required }) if required > 4 * 1024 && required <= 16 * 1024
         ));
+    }
+
+    #[tokio::test]
+    async fn incremental_batch_reads_multiple_events_and_halves_on_work_limit() {
+        let source = test_store(7);
+        let target = test_store(8);
+        // Initial sync establishes a journal checkpoint between source and target.
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::One,
+                    id: Uuid::from_u128(1),
+                },
+                Some("seed".into()),
+            )
+            .await
+            .unwrap();
+        let mut limits = SessionLimits {
+            pages: PageLimits {
+                max_scanned: 32,
+                max_bytes: 256 * 1024,
+            },
+            stages: StageLimits {
+                max_total_bytes: DEFAULT_STAGE_BYTES,
+                max_stages: DEFAULT_STAGES,
+                max_event_bytes: DEFAULT_LOGICAL_BYTES,
+                max_event_items: DEFAULT_LOGICAL_ITEMS,
+                max_fragment_bytes: 64 * 1024,
+            },
+            apply: ApplyLimits {
+                max_projection_items: 32,
+                max_projection_bytes: 256 * 1024,
+                max_mutations: 1024,
+            },
+            work: WorkLimits {
+                max_requests: 64,
+                max_bytes: 512 * 1024,
+                max_depth: 16,
+                max_rows_scanned: 64,
+                max_mutations: 1024,
+            },
+        };
+        let mut init = Coordinator::new(test_scope(), limits).unwrap();
+        run_session(&mut init, &source, &target).await.unwrap();
+
+        // Author 20 incremental writes; batched page reads should apply them in very few steps.
+        for index in 2..=21u128 {
+            source
+                .write_local(
+                    ObjectKey {
+                        collection: Collection::One,
+                        id: Uuid::from_u128(index),
+                    },
+                    Some(format!("value-{index}")),
+                )
+                .await
+                .unwrap();
+        }
+        let mut batched = Coordinator::new(test_scope(), limits).unwrap();
+        let mut steps = 0;
+        let peer = StorePeer(source.clone());
+        loop {
+            steps += 1;
+            match batched
+                .advance(&*target, &*target, &*target, &peer, &*source)
+                .await
+                .unwrap()
+            {
+                SessionAdvance::Complete(_) => break,
+                SessionAdvance::Incomplete => continue,
+                SessionAdvance::BudgetExhausted => batched.start_pass(),
+                SessionAdvance::Cancelled => panic!("unexpected cancel"),
+            }
+        }
+        // With max_scanned = 32, all 20 events fit in a single page (vs 40+ steps at max_scanned = 1).
+        assert!(
+            steps <= 12,
+            "expected batched incremental sync, got {steps} steps"
+        );
+        for index in 2..=21u128 {
+            assert_eq!(
+                target
+                    .get(&ObjectKey {
+                        collection: Collection::One,
+                        id: Uuid::from_u128(index),
+                    })
+                    .await
+                    .unwrap()
+                    .and_then(|r| r.value),
+                Some(format!("value-{index}"))
+            );
+        }
+
+        // Now force a tight apply budget so a multi-event page triggers WorkLimit and
+        // the coordinator halves its page_scan_limit until every write applies cleanly.
+        for index in 22..=31u128 {
+            source
+                .write_local(
+                    ObjectKey {
+                        collection: Collection::One,
+                        id: Uuid::from_u128(index),
+                    },
+                    Some(format!("tight-{index}")),
+                )
+                .await
+                .unwrap();
+        }
+        limits.apply.max_projection_items = 2;
+        limits.apply.max_mutations = 8;
+        let mut fallback = Coordinator::new(test_scope(), limits).unwrap();
+        run_session(&mut fallback, &source, &target).await.unwrap();
+        for index in 22..=31u128 {
+            assert_eq!(
+                target
+                    .get(&ObjectKey {
+                        collection: Collection::One,
+                        id: Uuid::from_u128(index),
+                    })
+                    .await
+                    .unwrap()
+                    .and_then(|r| r.value),
+                Some(format!("tight-{index}"))
+            );
+        }
     }
 }

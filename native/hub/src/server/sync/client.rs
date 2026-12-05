@@ -148,7 +148,8 @@ pub async fn sync_library_with_notify(
     client: reqwest::Client,
     notify: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LibrarySyncReport> {
-    let remote = MetadataPeer::<RuneModel>::new(server, client.clone());
+    let remote =
+        MetadataPeer::<RuneModel>::new(server, client.clone()).with_response_compression(true);
     let identity = remote.identity().await?;
     let local = LibrarySyncStore::open(db.clone(), node_id, Some(identity.namespace)).await?;
     local.import_existing(node_id).await?;
@@ -160,7 +161,7 @@ pub async fn sync_library_with_notify(
     while !session.advance(&remote, notify.clone()).await? {
         task::yield_now().await;
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut cursor = PageCursor::default();
     let (mut attached, mut pending) = (0, 0);
     while !cursor.is_complete() && Instant::now() < deadline {

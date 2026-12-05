@@ -318,6 +318,10 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
     ) -> Result<u64, DbErr> {
         Ok(0)
     }
+    /// Whether `project_children_on` performs any work and requires reloading the row after write.
+    fn has_children() -> bool {
+        true
+    }
     async fn project_children_on(
         _tx: &sea_orm::DatabaseTransaction,
         _row: &RowView<E>,
@@ -818,10 +822,12 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
             active.try_set(M::uuid_column(), id.to_string().into())?;
             E::insert(active).exec(db).await?;
         }
-        let row = Self::row_on(db, id)
-            .await?
-            .ok_or_else(|| DbErr::Custom("source row missing after projection".into()))?;
-        M::project_children_on(db, &row, Some(value)).await?;
+        if M::has_children() {
+            let row = Self::row_on(db, id)
+                .await?
+                .ok_or_else(|| DbErr::Custom("source row missing after projection".into()))?;
+            M::project_children_on(db, &row, Some(value)).await?;
+        }
         M::after_project_on(db, id, existing.as_ref(), Some(value)).await?;
         Ok(())
     }
@@ -943,6 +949,13 @@ macro_rules! row_mapping {
                 )*)?
                 let _ = (db, row, value);
                 Ok(reads)
+            }
+            fn has_children() -> bool {
+                #[allow(unused_mut)]
+                let mut has = false;
+                $($( let _ = stringify!($list); has = true; )*)?
+                $($( let _ = stringify!($effect); has = true; )*)?
+                has
             }
             async fn project_children_on(
                 tx: &sea_orm::DatabaseTransaction, row: &$crate::row_policy::RowView<$entity>, value: Option<&Self::Payload>,

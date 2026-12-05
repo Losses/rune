@@ -1,7 +1,7 @@
 //! Bounded replacement of registered derived rows, such as search documents.
 //! Callers hold the namespace writer lock from preparation through commit.
 use crate::owned_list::{ListBudget, ListWork};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, IdenStatic, QueryFilter,
     QuerySelect, Value,
@@ -18,6 +18,10 @@ pub trait EffectMapping<E: EntityTrait> {
     fn defaults() -> Vec<(E::Column, Value)>;
     fn validate(item: &Self::Item) -> Result<(), DbErr>;
     fn values(item: &Self::Item) -> Vec<Value>;
+    /// Optional index-friendly SQL filter (such as FTS5 `MATCH`) added alongside exact owner equality.
+    fn extra_filter(_owner: &[Value]) -> Option<SimpleExpr> {
+        None
+    }
 }
 pub struct EffectPlan<E: EntityTrait> {
     predicate: Condition,
@@ -33,8 +37,15 @@ impl<E: EntityTrait> EffectPlan<E> {
                 return Err(DbErr::Custom("derived rows changed after planning".into()));
             }
         }
-        for row in self.rows {
-            E::insert(row).exec_without_returning(tx).await?;
+        if !self.rows.is_empty() {
+            const INSERT_CHUNK: usize = 64;
+            let mut remaining = self.rows;
+            while !remaining.is_empty() {
+                let split_at = remaining.len().min(INSERT_CHUNK);
+                let tail = remaining.split_off(split_at);
+                E::insert_many(remaining).exec_without_returning(tx).await?;
+                remaining = tail;
+            }
         }
         Ok(self.work)
     }
@@ -101,6 +112,9 @@ impl<E: EntityTrait, M: EffectMapping<E>> DerivedEffect<E, M> {
             owner_model.try_set(column, value.clone())?;
             predicate = predicate.add(column.eq(value));
         }
+        if let Some(extra) = M::extra_filter(owner) {
+            predicate = predicate.add(extra);
+        }
         let existing = E::find()
             .select_only()
             .expr(Expr::val(1))
@@ -164,6 +178,7 @@ macro_rules! derived_effect_mapping {
             fields: { $($field:ident : $ty:ty => $column:expr),* $(,)? },
             defaults: { $($default:expr => $default_value:expr),* $(,)? },
             $(validate: $validate:expr,)?
+            $(extra_filter: $extra_filter:expr,)?
         }
     ) => {
         #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +197,7 @@ macro_rules! derived_effect_mapping {
                 Ok(())
             }
             fn values(item: &Self::Item) -> Vec<sea_orm::Value> { vec![$(<$ty as $crate::row_policy::FieldCodec>::to_column(&item.$field)),*] }
+            $(fn extra_filter(owner: &[sea_orm::Value]) -> Option<sea_orm::sea_query::SimpleExpr> { ($extra_filter)(owner) })?
         }
     };
 }

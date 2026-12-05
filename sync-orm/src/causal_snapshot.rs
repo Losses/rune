@@ -163,7 +163,7 @@ pub async fn leaf_on<M: SyncModel>(
         done: false,
         candidates: vec![],
     };
-    let base = serde_json::to_vec(&page)?.len();
+    let base = protocol::json_byte_len(&page)? as usize;
     ensure!(
         base as u64 <= limits.max_bytes,
         protocol::SyncError::LimitTooSmall {
@@ -209,14 +209,14 @@ pub async fn leaf_on<M: SyncModel>(
                 && i64::try_from(candidate.dot.counter)? == row.counter
                 && candidate.revision.actor.as_bytes() == row.author.as_slice()
                 && i64::try_from(candidate.revision.counter)? == row.revision
-                && protocol::candidate_digest(&candidate)?.as_slice() == row.digest.as_slice(),
+                && protocol::candidate_bytes_digest(&row.body)?.as_slice() == row.digest.as_slice(),
             "candidate identity mismatch"
         );
         let next = protocol::CandidateCursor {
             key: candidate.key.clone(),
             dot: candidate.dot,
         };
-        let value_size = serde_json::to_vec(&candidate)?.len();
+        let value_size = protocol::json_byte_len(&candidate)? as usize;
         let done = raw.done && index + 1 == raw_len;
         let header = protocol::LeafPage::<M> {
             snapshot_id: id,
@@ -226,8 +226,7 @@ pub async fn leaf_on<M: SyncModel>(
             done,
             candidates: vec![],
         };
-        let total = serde_json::to_vec(&header)?
-            .len()
+        let total = (protocol::json_byte_len(&header)? as usize)
             .checked_add(value_bytes)
             .and_then(|v| v.checked_add(value_size))
             .and_then(|v| v.checked_add(page.candidates.len()))
@@ -252,7 +251,7 @@ pub async fn leaf_on<M: SyncModel>(
         "leaf did not advance"
     );
     ensure!(
-        serde_json::to_vec(&page)?.len() as u64 <= limits.max_bytes,
+        protocol::json_byte_len(&page)? <= limits.max_bytes,
         protocol::SyncError::WorkLimit
     );
     Ok(page)

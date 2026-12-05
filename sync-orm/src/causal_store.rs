@@ -10,7 +10,7 @@ use sea_orm::sea_query::Order;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, ExprTrait,
     FromQueryResult, Statement, TransactionTrait,
-    sea_query::{Alias, Expr, Query},
+    sea_query::{Alias, Condition, Expr, Query},
 };
 use std::cmp;
 use std::collections;
@@ -268,6 +268,7 @@ pub struct LocalPageRead<M: SyncModel> {
 struct DeltaApply<'a, M: SyncModel> {
     delta: &'a protocol::MergeDelta<M>,
     event: &'a protocol::Event<M>,
+    canonical_event: Option<Vec<u8>>,
     revision: u64,
     origin: &'a protocol::StoreIdentity,
     limits: protocol::ApplyLimits,
@@ -276,6 +277,9 @@ struct DeltaApply<'a, M: SyncModel> {
 pub(crate) fn winner<M: SyncModel>(
     values: &[protocol::Candidate<M>],
 ) -> Result<Option<protocol::Candidate<M>>> {
+    if values.len() == 1 {
+        return Ok(Some(values[0].clone()));
+    }
     type CandidateRank = (protocol::Revision, protocol::Digest, protocol::Dot);
     let mut best: Option<(CandidateRank, &protocol::Candidate<M>)> = None;
     for candidate in values {
@@ -975,6 +979,7 @@ impl<M: SyncModel> CausalReplica<M> {
             DeltaApply {
                 delta: &merge,
                 event: &event,
+                canonical_event: None,
                 revision: delta.author.counter,
                 origin,
                 limits,
@@ -1584,7 +1589,7 @@ impl<M: SyncModel> CausalReplica<M> {
             links: vec![],
         };
         let digit_count = |n: u64| n.to_string().len();
-        let initial_size = serde_json::to_vec(&page)?.len();
+        let initial_size = protocol::json_byte_len(&page)? as usize;
         let base = initial_size - digit_count(page.next.sequence) - if page.done { 4 } else { 5 };
         ensure!(
             initial_size as u64 <= request.limits.max_bytes,
@@ -1661,7 +1666,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     .await?;
                     let event = protocol::decode_event::<M>(&body)?;
                     ensure!(
-                        protocol::event_digest(&event)? == digest,
+                        protocol::event_bytes_digest(&body)? == digest,
                         "event digest mismatch"
                     );
                     Some(EventRef::Inline(event))
@@ -1675,7 +1680,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 event_digest: digest,
                 event,
             };
-            let new_link_size = serde_json::to_vec(&link)?.len();
+            let new_link_size = protocol::json_byte_len(&link)? as usize;
             let done = sequence == request.through.sequence;
             let size = base
                 + digit_count(sequence)
@@ -1724,7 +1729,7 @@ impl<M: SyncModel> CausalReplica<M> {
         );
         protocol::validate_scanned_links(&page)?;
         ensure!(
-            serde_json::to_vec(&page)?.len() as u64 <= request.limits.max_bytes,
+            protocol::json_byte_len(&page)? <= request.limits.max_bytes,
             "page exceeds limit"
         );
         tx.commit().await?;
@@ -1824,7 +1829,7 @@ impl<M: SyncModel> CausalReplica<M> {
             .checked_sub(1)
             .ok_or(protocol::SyncError::WorkLimit)?;
         let event = protocol::Event::Merge(Box::new(delta.clone()));
-        protocol::canonical_event(&event)?;
+        let canonical_event = protocol::canonical_event(&event)?;
         let revision = delta
             .added
             .iter()
@@ -1836,6 +1841,7 @@ impl<M: SyncModel> CausalReplica<M> {
             DeltaApply {
                 delta,
                 event: &event,
+                canonical_event: Some(canonical_event),
                 revision,
                 origin,
                 limits,
@@ -1853,6 +1859,7 @@ impl<M: SyncModel> CausalReplica<M> {
         let DeltaApply {
             delta,
             event,
+            canonical_event,
             revision,
             origin,
             limits,
@@ -1893,44 +1900,133 @@ impl<M: SyncModel> CausalReplica<M> {
                 );
             }
         }
-        let mut open = Vec::new();
+        // Validate and encode incoming candidates once, then batch-check storage & observed context.
+        let mut prepared = Vec::with_capacity(delta.added.len());
+        let mut by_writer: BTreeMap<Uuid, Vec<i64>> = BTreeMap::new();
         for candidate in &delta.added {
             ensure!(
                 candidate.namespace == self.namespace,
                 protocol::SyncError::Invalid("candidate namespace mismatch".into())
             );
-            protocol::validate_candidate(candidate)?;
+            let encoded = protocol::canonical_candidate(candidate)?;
+            let digest = protocol::candidate_bytes_digest(&encoded)?;
             keys.insert(candidate.key.id);
             let dot = causal::Dot::new(candidate.dot.writer_incarnation, candidate.dot.counter)?;
             context.insert(dot)?;
+            let counter_i64 = i64::try_from(dot.counter)?;
+            by_writer.entry(dot.writer).or_default().push(counter_i64);
+            prepared.push((candidate, dot, counter_i64, encoded, digest));
+        }
+        type ExistingCandidateMap = BTreeMap<(Vec<u8>, i64), (Vec<u8>, Vec<u8>)>;
+        let mut existing_candidates: ExistingCandidateMap = BTreeMap::new();
+        for (writer, counters) in by_writer {
+            let writer_bytes = writer.as_bytes().to_vec();
+            for chunk in counters.chunks(256) {
+                let q = Query::select()
+                    .columns(["counter", "object", "body"].map(Alias::new))
+                    .from(Alias::new("sync_candidates"))
+                    .and_where(
+                        Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
+                    )
+                    .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
+                    .and_where(Expr::col(Alias::new("writer")).eq(writer_bytes.clone()))
+                    .and_where(Expr::col(Alias::new("counter")).is_in(chunk.iter().copied()))
+                    .to_owned();
+                for row in tx.query_all(&q).await? {
+                    let counter: i64 = row.try_get_by_index(0)?;
+                    let object: Vec<u8> = row.try_get_by_index(1)?;
+                    let body: Vec<u8> = row.try_get_by_index(2)?;
+                    existing_candidates.insert((writer_bytes.clone(), counter), (object, body));
+                }
+            }
+        }
+        let mut check_observed = Vec::new();
+        let mut missing_indices = Vec::new();
+        for (idx, (candidate, dot, counter_i64, encoded, _)) in prepared.iter().enumerate() {
+            if let Some((object, body)) =
+                existing_candidates.get(&(dot.writer.as_bytes().to_vec(), *counter_i64))
+            {
+                ensure!(
+                    object.as_slice() == candidate.key.id.as_bytes() && body == encoded,
+                    protocol::SyncError::ConflictingDot
+                );
+            } else {
+                check_observed.push(*dot);
+                missing_indices.push(idx);
+            }
+        }
+        let already_observed =
+            crate::causal_observed::contains_batch_on(tx, self.namespace, tag, &check_observed)
+                .await?;
+        let mut open = Vec::new();
+        let mut open_len_by_dot: BTreeMap<protocol::Dot, u64> = BTreeMap::new();
+        for idx in missing_indices {
+            let (candidate, dot, counter_i64, encoded, digest) = &prepared[idx];
+            if !already_observed.contains(dot) {
+                open_len_by_dot.insert(candidate.dot, encoded.len() as u64);
+                open.push((*candidate, *counter_i64, encoded.as_slice(), *digest));
+            }
+        }
+        // Batch-load live candidates for all affected keys at meta.state_seq.
+        let mut live_by_key: BTreeMap<Uuid, Vec<protocol::Candidate<M>>> = BTreeMap::new();
+        let key_list: Vec<Uuid> = keys.iter().copied().collect();
+        for chunk in key_list.chunks(256) {
+            let object_bytes: Vec<Vec<u8>> =
+                chunk.iter().map(|id| id.as_bytes().to_vec()).collect();
             let q = Query::select()
-                .columns(["object", "body"].map(Alias::new))
+                .columns(
+                    [
+                        "object", "writer", "counter", "author", "revision", "body", "digest",
+                    ]
+                    .map(Alias::new),
+                )
                 .from(Alias::new("sync_candidates"))
                 .and_where(
                     Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
                 )
                 .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
-                .and_where(Expr::col(Alias::new("writer")).eq(dot.writer.as_bytes().to_vec()))
-                .and_where(Expr::col(Alias::new("counter")).eq(i64::try_from(dot.counter)?))
+                .and_where(Expr::col(Alias::new("live_from")).is_not_null())
+                .and_where(Expr::col(Alias::new("live_from")).lte(meta.state_seq))
+                .cond_where(
+                    Condition::any()
+                        .add(Expr::col(Alias::new("live_until")).is_null())
+                        .add(Expr::col(Alias::new("live_until")).gt(meta.state_seq)),
+                )
+                .and_where(Expr::col(Alias::new("object")).is_in(object_bytes))
+                .order_by(Alias::new("object"), Order::Asc)
+                .order_by(Alias::new("writer"), Order::Asc)
+                .order_by(Alias::new("counter"), Order::Asc)
                 .to_owned();
-            if let Some(row) = tx.query_one(&q).await? {
+            for row in tx.query_all(&q).await? {
+                let object_raw: Vec<u8> = row.try_get_by_index(0)?;
+                let writer_raw: Vec<u8> = row.try_get_by_index(1)?;
+                let counter_raw: i64 = row.try_get_by_index(2)?;
+                let author_raw: Vec<u8> = row.try_get_by_index(3)?;
+                let revision_raw: i64 = row.try_get_by_index(4)?;
+                let body: Vec<u8> = row.try_get_by_index(5)?;
+                let digest_raw: Vec<u8> = row.try_get_by_index(6)?;
+                let object = Uuid::from_slice(&object_raw)?;
+                let c = protocol::decode_candidate::<M>(&body)?;
                 ensure!(
-                    row.try_get_by_index::<Vec<u8>>(0)? == candidate.key.id.as_bytes()
-                        && row.try_get_by_index::<Vec<u8>>(1)?
-                            == protocol::canonical_candidate(candidate)?,
-                    protocol::SyncError::ConflictingDot
+                    c.namespace == self.namespace
+                        && c.key.collection == delta.collection
+                        && c.key.id == object
+                        && c.dot.writer_incarnation.as_bytes() == writer_raw.as_slice()
+                        && i64::try_from(c.dot.counter)? == counter_raw
+                        && c.revision.actor.as_bytes() == author_raw.as_slice()
+                        && i64::try_from(c.revision.counter)? == revision_raw
+                        && protocol::candidate_bytes_digest(&body)?.as_slice()
+                            == digest_raw.as_slice(),
+                    "stored candidate identity mismatch"
                 );
-            } else if !crate::causal_observed::contains_on(tx, self.namespace, tag, dot).await? {
-                open.push(candidate);
+                let bucket = live_by_key.entry(object).or_default();
+                ensure!(bucket.len() < 1024, protocol::SyncError::WorkLimit);
+                bucket.push(c);
             }
         }
         let mut before = BTreeMap::new();
-        for id in &keys {
-            let key = protocol::ObjectKey {
-                collection: delta.collection.clone(),
-                id: *id,
-            };
-            before.insert(*id, winner(&self.key_candidates_on(tx, &key).await?)?);
+        for (&id, candidates) in &live_by_key {
+            before.insert(id, winner(candidates)?);
         }
         let state = meta
             .state_seq
@@ -1940,7 +2036,7 @@ impl<M: SyncModel> CausalReplica<M> {
             crate::causal_observed::insert_on(tx, self.namespace, tag, state, &context, budget)
                 .await?;
         let changed = context_changed || !close.is_empty() || !open.is_empty();
-        for (writer, counter) in close {
+        for (writer, counter) in &close {
             *budget = budget
                 .checked_sub(1)
                 .ok_or(protocol::SyncError::WorkLimit)?;
@@ -1952,51 +2048,54 @@ impl<M: SyncModel> CausalReplica<M> {
                         Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
                     )
                     .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
-                    .and_where(Expr::col(Alias::new("writer")).eq(writer))
-                    .and_where(Expr::col(Alias::new("counter")).eq(counter))
+                    .and_where(Expr::col(Alias::new("writer")).eq(writer.clone()))
+                    .and_where(Expr::col(Alias::new("counter")).eq(*counter))
                     .to_owned(),
             )
             .await?;
         }
-        for c in open {
-            *budget = budget
-                .checked_sub(1)
-                .ok_or(protocol::SyncError::WorkLimit)?;
-            tx.execute(
-                &Query::insert()
-                    .into_table(Alias::new("sync_candidates"))
-                    .columns(
-                        [
-                            "namespace",
-                            "collection",
-                            "writer",
-                            "counter",
-                            "object",
-                            "author",
-                            "revision",
-                            "body",
-                            "digest",
-                            "retention_seq",
-                            "live_from",
-                        ]
-                        .map(Alias::new),
-                    )
-                    .values_panic([
-                        self.namespace.as_bytes().to_vec().into(),
-                        tag.to_vec().into(),
-                        c.dot.writer_incarnation.as_bytes().to_vec().into(),
-                        i64::try_from(c.dot.counter)?.into(),
-                        c.key.id.as_bytes().to_vec().into(),
-                        c.revision.actor.as_bytes().to_vec().into(),
-                        i64::try_from(c.revision.counter)?.into(),
-                        protocol::canonical_candidate(c)?.into(),
-                        protocol::candidate_digest(c)?.to_vec().into(),
-                        state.into(),
-                        state.into(),
-                    ])
-                    .to_owned(),
-            )
-            .await?;
+        *budget = budget
+            .checked_sub(open.len() as u64)
+            .ok_or(protocol::SyncError::WorkLimit)?;
+        for chunk in open.chunks(64) {
+            let mut insert = Query::insert();
+            insert.into_table(Alias::new("sync_candidates")).columns(
+                [
+                    "namespace",
+                    "collection",
+                    "writer",
+                    "counter",
+                    "object",
+                    "author",
+                    "revision",
+                    "body",
+                    "digest",
+                    "retention_seq",
+                    "live_from",
+                ]
+                .map(Alias::new),
+            );
+            for &(c, counter_i64, encoded, digest) in chunk {
+                insert.values_panic([
+                    self.namespace.as_bytes().to_vec().into(),
+                    tag.to_vec().into(),
+                    c.dot.writer_incarnation.as_bytes().to_vec().into(),
+                    counter_i64.into(),
+                    c.key.id.as_bytes().to_vec().into(),
+                    c.revision.actor.as_bytes().to_vec().into(),
+                    i64::try_from(c.revision.counter)?.into(),
+                    encoded.to_vec().into(),
+                    digest.to_vec().into(),
+                    state.into(),
+                    state.into(),
+                ]);
+            }
+            tx.execute(&insert).await?;
+        }
+        // Apply close/open mutations to our in-memory live set to compute winners without re-reading SQLite.
+        let mut opened_by_key: BTreeMap<Uuid, Vec<protocol::Candidate<M>>> = BTreeMap::new();
+        for &(c, _, _, _) in &open {
+            opened_by_key.entry(c.key.id).or_default().push(c.clone());
         }
         let mut batch = protocol::ProjectionBatch {
             changes: vec![],
@@ -2009,15 +2108,30 @@ impl<M: SyncModel> CausalReplica<M> {
                 collection: delta.collection.clone(),
                 id,
             };
-            let after = winner(&self.key_candidates_at_on(tx, &key, state).await?)?;
+            let mut current = live_by_key.remove(&id).unwrap_or_default();
+            if !close.is_empty() {
+                current.retain(|c| {
+                    i64::try_from(c.dot.counter).is_ok_and(|counter| {
+                        !close.contains(&(c.dot.writer_incarnation.as_bytes().to_vec(), counter))
+                    })
+                });
+            }
+            if let Some(added_for_key) = opened_by_key.remove(&id) {
+                current.extend(added_for_key);
+            }
+            let after = winner(&current)?;
             if after.is_none() {
                 M::validate(&key, &None)?;
             }
             let previous = before.remove(&id).flatten();
             if previous != after {
                 for c in [&previous, &after].into_iter().flatten() {
+                    let len = match open_len_by_dot.get(&c.dot) {
+                        Some(&len) => len,
+                        None => protocol::canonical_candidate(c)?.len() as u64,
+                    };
                     projection_bytes = projection_bytes
-                        .checked_add(protocol::canonical_candidate(c)?.len() as u64)
+                        .checked_add(len)
                         .ok_or(protocol::SyncError::WorkLimit)?;
                 }
                 batch.changes.push(protocol::ProjectionChange {
@@ -2034,7 +2148,10 @@ impl<M: SyncModel> CausalReplica<M> {
         );
         let observed_revision = cmp::max(meta.revision_counter, i64::try_from(revision)?);
         if changed {
-            let body = protocol::canonical_event(event)?;
+            let body = match canonical_event {
+                Some(bytes) => bytes,
+                None => protocol::canonical_event(event)?,
+            };
             let kind = match event {
                 protocol::Event::Key(_) => protocol::ManifestKind::KeyEvent,
                 protocol::Event::Merge(_) => protocol::ManifestKind::MergeEvent,
@@ -2050,17 +2167,14 @@ impl<M: SyncModel> CausalReplica<M> {
                 &manifest,
                 &fragments,
                 protocol::MAX_LOGICAL_BYTES,
-                |body| {
-                    protocol::decode_event::<M>(body)?;
-                    Ok(vec![])
-                },
+                |_| Ok(vec![]),
             )
             .await?;
             let sequence = meta
                 .head
                 .checked_add(1)
                 .ok_or(protocol::SyncError::ClockExhausted)?;
-            let digest = protocol::event_digest(event)?;
+            let digest = protocol::event_bytes_digest(&body)?;
             let old_anchor = meta
                 .head_anchor
                 .try_into()

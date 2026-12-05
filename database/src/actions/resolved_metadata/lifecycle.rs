@@ -96,35 +96,36 @@ pub(super) async fn audio_disc(
 pub(super) async fn finish_portable_projection(
     db: &impl ConnectionTrait,
     file: i32,
+    album: &str,
+    current: &str,
     previous: Option<String>,
 ) -> Result<()> {
-    use audio::Column as A;
     use discs::Column as D;
-    let row = db
-        .query_one(
-            Query::select()
-                .column(D::AlbumId.as_column_ref())
-                .expr_as(column(D::Id), "disc_id")
-                .from(audio::Entity)
-                .inner_join(discs::Entity, column(D::Id).eq(column(A::DiscId)))
-                .and_where(A::FileId.eq(file)),
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("missing projected audio {file}"))?;
 
     // A remote retag can move the file to a different disc. Reconcile both sides.
-    let album: String = row.try_get("", "album_id")?;
-    let current: String = row.try_get("", "disc_id")?;
-    audio_layouts::Entity::delete_by_id(file).exec(db).await?;
-    allocate_handle(db, BrowseKind::Album, &album).await?;
+    if previous.is_some() {
+        audio_layouts::Entity::delete_by_id(file).exec(db).await?;
+    }
+    allocate_handle(db, BrowseKind::Album, album).await?;
     if let Some(old) = previous.as_deref().filter(|old| *old != current) {
         // A partial sync can finish before the next browse. Retire empty parents now.
         finish_disc(db, old).await?;
     }
+    if previous.is_none() {
+        db.execute(
+            Query::insert()
+                .into_table(dirty_tracks::Entity)
+                .columns([dirty_tracks::Column::DiscId])
+                .values_panic([Expr::val(current)])
+                .on_conflict(OnConflict::new().do_nothing().to_owned()),
+        )
+        .await?;
+        return Ok(());
+    }
     let discs = Query::select()
         .column(D::Id)
         .from(discs::Entity)
-        .and_where(D::Id.is_in(previous.into_iter().chain([current])))
+        .and_where(D::Id.is_in(previous.into_iter().chain([current.to_owned()])))
         .to_owned();
     queue_discs(db, discs).await
 }

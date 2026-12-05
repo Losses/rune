@@ -133,7 +133,7 @@ fn source_work(mut limits: p::WorkLimits) -> p::Result<p::WorkLimits> {
     }
     // A pass budget is an upper bound. Each durable continuation can consume
     // a smaller unit without rejecting a caller's larger valid allowance.
-    limits.max_rows_scanned = cmp::min(limits.max_rows_scanned, 1024);
+    limits.max_rows_scanned = cmp::min(limits.max_rows_scanned, 65_536);
     limits.max_bytes = cmp::min(limits.max_bytes, p::DEFAULT_LOGICAL_BYTES);
     Ok(limits)
 }
@@ -257,12 +257,58 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
             let limits = source_work(limits)?;
             let result: Result<p::WorkOutcome<p::RangeSummary<M>>> = async {
                 let tx = self.inner.store.connection().begin().await?;
-                lock_on(&tx, self.inner.store.namespace()).await?;
-                let transaction_started = Instant::now();
                 let ns = self.inner.store.namespace();
+                if resume.is_none()
+                    && range.lower.is_none()
+                    && range.upper.is_none()
+                    && let Ok(summary) = crate::causal_source::summary_ready_on(
+                        &tx,
+                        ns,
+                        snapshot,
+                        &range,
+                        now() as i64,
+                    )
+                    .await
+                {
+                    tx.commit().await?;
+                    return Ok(p::WorkOutcome::Ready(summary));
+                }
+                lock_on(&tx, ns).await?;
+                let transaction_started = Instant::now();
+                let max_steps = if limits.max_rows_scanned > 1 && limits.max_requests > 1 {
+                    cmp::min(limits.max_requests, 64)
+                } else {
+                    1
+                };
+                let mut cursor = resume;
+                let mut value = None;
+                for step in 0..max_steps {
+                    if step > 0 && transaction_started.elapsed() >= Duration::from_millis(200) {
+                        break;
+                    }
+                    let outcome = summarize_locked_on(
+                        &tx,
+                        ns,
+                        snapshot,
+                        range.clone(),
+                        now() as i64,
+                        limits,
+                        cursor.take(),
+                    )
+                    .await?;
+                    match outcome {
+                        p::WorkOutcome::Ready(summary) => {
+                            value = Some(p::WorkOutcome::Ready(summary));
+                            break;
+                        }
+                        p::WorkOutcome::Incomplete { cursor: next } => {
+                            cursor = Some(next.clone());
+                            value = Some(p::WorkOutcome::Incomplete { cursor: next });
+                        }
+                    }
+                }
                 let value =
-                    summarize_locked_on(&tx, ns, snapshot, range, now() as i64, limits, resume)
-                        .await?;
+                    value.ok_or_else(|| anyhow::anyhow!("summarize produced no outcome"))?;
                 tx.commit().await?;
                 if let Some(observer) = &self.lock_holder_observer {
                     observer("summarize_on", transaction_started.elapsed());
@@ -287,8 +333,39 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
                 lock_on(&tx, self.inner.store.namespace()).await?;
                 let transaction_started = Instant::now();
                 let ns = self.inner.store.namespace();
-                let value =
-                    split_locked_on(&tx, ns, snapshot, range, now() as i64, limits, resume).await?;
+                let max_steps = if limits.max_rows_scanned > 1 && limits.max_requests > 1 {
+                    cmp::min(limits.max_requests, 64)
+                } else {
+                    1
+                };
+                let mut cursor = resume;
+                let mut value = None;
+                for step in 0..max_steps {
+                    if step > 0 && transaction_started.elapsed() >= Duration::from_millis(200) {
+                        break;
+                    }
+                    let outcome = split_locked_on(
+                        &tx,
+                        ns,
+                        snapshot,
+                        range.clone(),
+                        now() as i64,
+                        limits,
+                        cursor.take(),
+                    )
+                    .await?;
+                    match outcome {
+                        p::WorkOutcome::Ready(ranges) => {
+                            value = Some(p::WorkOutcome::Ready(ranges));
+                            break;
+                        }
+                        p::WorkOutcome::Incomplete { cursor: next } => {
+                            cursor = Some(next.clone());
+                            value = Some(p::WorkOutcome::Incomplete { cursor: next });
+                        }
+                    }
+                }
+                let value = value.ok_or_else(|| anyhow::anyhow!("split produced no outcome"))?;
                 tx.commit().await?;
                 if let Some(observer) = &self.lock_holder_observer {
                     observer("split_on", transaction_started.elapsed());
@@ -381,7 +458,7 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                 let mut plan: Option<SnapshotStepPlan> = None;
                 loop {
                     if let Some(cursor) = &committed
-                        && (!budget.has_work() || started.elapsed() >= Duration::from_millis(200))
+                        && (!budget.has_work() || started.elapsed() >= Duration::from_millis(500))
                     {
                         return Ok(p::WorkOutcome::Incomplete {
                             cursor: cursor.clone(),
@@ -1111,25 +1188,30 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                                 && i64::try_from(candidate.dot.counter)? == row.counter
                                 && candidate.revision.actor.as_bytes() == row.author.as_slice()
                                 && i64::try_from(candidate.revision.counter)? == row.revision
-                                && p::candidate_digest(&candidate)?.as_slice() == row.digest,
+                                && p::candidate_bytes_digest(&row.body)?.as_slice() == row.digest,
                             "stored candidate identity mismatch"
                         );
                         Ok(candidate)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let mut observed = BTreeSet::new();
-                for c in &input.candidates {
-                    if crate::causal_observed::contains_on(
-                        &tx,
-                        self.inner.store.namespace(),
-                        M::collection_tag(&range.collection).as_bytes(),
-                        Dot::new(c.dot.writer_incarnation, c.dot.counter)?,
-                    )
-                    .await?
-                    {
-                        observed.insert(c.dot);
-                    }
-                }
+                let candidate_dots: Vec<Dot> = input
+                    .candidates
+                    .iter()
+                    .map(|c| Dot::new(c.dot.writer_incarnation, c.dot.counter))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let observed: BTreeSet<p::Dot> = crate::causal_observed::contains_batch_on(
+                    &tx,
+                    self.inner.store.namespace(),
+                    M::collection_tag(&range.collection).as_bytes(),
+                    &candidate_dots,
+                )
+                .await?
+                .into_iter()
+                .map(|dot| p::Dot {
+                    writer_incarnation: dot.writer,
+                    counter: dot.counter,
+                })
+                .collect();
                 let mut budget = limits.max_mutations;
                 let projection = match p::plan_leaf_merge(
                     &range.collection,
