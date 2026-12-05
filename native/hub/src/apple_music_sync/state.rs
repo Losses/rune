@@ -270,6 +270,7 @@ impl SyncState {
             rename(&mut base.apple_tracks);
             rename(&mut base.rune_tracks);
             rename(&mut base.appended);
+            rename(&mut base.apple_removed);
         }
         for create in &mut self.pending_creates {
             rename(&mut create.tracks);
@@ -279,6 +280,7 @@ impl SyncState {
         }
         self.kept_likes = self.kept_likes.iter().map(|key| keys.key(key)).collect();
         self.likes_pending = self.likes_pending.iter().map(|key| keys.key(key)).collect();
+        self.holding_sent = self.holding_sent.iter().map(|key| keys.key(key)).collect();
     }
 
     /// The playlists the state knows to be of its account besides those of its mark: those
@@ -867,6 +869,70 @@ mod tests {
         // A catalog id given later does not replace the first one known.
         keys.note("i.a", Some("999"));
         assert_eq!(keys.key("i.a"), "catalog:100");
+    }
+
+    /// R28 review: a song known by its library id is named by its catalog id in every field
+    /// that holds songs by key; the occurrences of Rune's entries and the ids of the account's
+    /// mark are no song keys, and stay as they are.
+    #[test]
+    fn every_song_the_state_holds_by_key_is_named_anew() {
+        let old = || vec!["i.1".to_owned()];
+        let set = || old().into_iter().collect::<BTreeSet<String>>();
+        let mut state = SyncState {
+            likes: Some(set()),
+            kept_likes: set(),
+            likes_pending: set(),
+            holding_sent: set(),
+            playlists: vec![PlaylistBase {
+                apple_id: "p.1".into(),
+                rune_id: "r1".into(),
+                name: "N".into(),
+                group: String::new(),
+                rune_name: "N".into(),
+                rune_group: String::new(),
+                can_edit: true,
+                apple_tracks: old(),
+                apple_removed: old(),
+                apple_removed_from: vec!["e1".into()],
+                rune_tracks: old(),
+                rune_occurrences: vec!["e1".into()],
+                appended: old(),
+                appended_occurrences: vec!["e1".into()],
+                pending_import: false,
+            }],
+            pending_creates: vec![PendingCreate {
+                rune_id: "r2".into(),
+                name: "M".into(),
+                group: String::new(),
+                tracks: old(),
+                before: Vec::new(),
+                account: Some(AccountMark::of(["i.1"], [])),
+                token_hash: None,
+            }],
+            account: Some(AccountMark::of(["i.1"], [])),
+            ..SyncState::default()
+        };
+        let mut keys = SongKeys::default();
+        keys.note("i.1", Some("1"));
+        state.name_songs_by(&keys);
+        let new = vec!["catalog:1".to_owned()];
+        let new_set: BTreeSet<String> = new.iter().cloned().collect();
+        assert_eq!(state.likes, Some(new_set.clone()));
+        assert_eq!(state.kept_likes, new_set);
+        assert_eq!(state.likes_pending, new_set);
+        assert_eq!(state.holding_sent, new_set);
+        let base = &state.playlists[0];
+        assert_eq!((&base.apple_tracks, &base.apple_removed), (&new, &new));
+        assert_eq!((&base.rune_tracks, &base.appended), (&new, &new));
+        assert_eq!(base.apple_removed_from, ["e1"]);
+        assert_eq!(base.rune_occurrences, ["e1"]);
+        assert_eq!(base.appended_occurrences, ["e1"]);
+        assert_eq!(state.pending_creates[0].tracks, new);
+        assert_eq!(
+            state.pending_creates[0].account.as_ref().unwrap().songs,
+            ["i.1"]
+        );
+        assert_eq!(state.account.as_ref().unwrap().songs, ["i.1"]);
     }
 
     #[test]
