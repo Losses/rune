@@ -29,7 +29,30 @@ float bMark(vec2 P, vec4 m0, vec4 m1, float kind) {
   return bTriangle(P, m0.xy, m0.zw + n, m0.zw - n);
 }
 
+// The covered paints accumulate the coverage of every fill as premultiplied
+// alpha, so a pass that draws the sheep alone on a transparent background (the
+// agent window) knows how much of the pixel the sheep covers.
+vec3 bSolidC(vec3 bg, float d, vec3 col, float aa, inout float cover) {
+  float f = bFill(d, aa);
+  cover = f + cover * (1.0 - f);
+  return bSolid(bg, d, col, aa);
+}
+
+vec3 bPaintC(vec3 bg, float d, vec3 col, float aa, float grain, inout float cover) {
+  float f = bFill(d, aa);
+  cover = f + cover * (1.0 - f);
+  return bPaint(bg, d, col, aa, grain);
+}
+
+vec3 bSheepCovered(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol, out float cover);
+
 vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
+  float cover = 0.0;
+  return bSheepCovered(col, P, aa, grain, shadowCol, cover);
+}
+
+vec3 bSheepCovered(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol, out float cover) {
+  cover = 0.0;
   vec4 body = uHead[BLK_SHEEP];
   float x = body.x;
   float y = body.y;
@@ -44,7 +67,9 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
   float dShadow = bEllipse(P - vec2(x - 4.0, 35.5), vec2(25.0, 3.6) * shScale);
   if (dShadow < 1.0) {
     float g = step(0.38, bHash(floor(P * 2.0)));
-    col = mix(col, shadowCol, (1.0 - smoothstep(-2.5, 1.0, dShadow)) * g * 0.52);
+    float fShadow = (1.0 - smoothstep(-2.5, 1.0, dShadow)) * g * 0.52;
+    col = mix(col, shadowCol, fShadow);
+    cover = fShadow + cover * (1.0 - fShadow);
   }
 
   // The legs: hip, knee, foot. The punk and the cowboy wear boots of their colour
@@ -59,10 +84,10 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
     float footY = leg == 0 ? feet.x : (leg == 1 ? feet.y : (leg == 2 ? feet.z : feet.w));
     vec2 knee = vec2(l.y + 0.5, l.z);
     vec2 foot = vec2(l.w + 0.5, footY);
-    col = bSolid(col, bSegment(P, vec2(l.x + 0.5, topY), knee, 0.78), B_INK, aa);
-    col = bSolid(col, bSegment(P, knee, foot, 0.78), boot, aa);
+    col = bSolidC(col, bSegment(P, vec2(l.x + 0.5, topY), knee, 0.78), B_INK, aa, cover);
+    col = bSolidC(col, bSegment(P, knee, foot, 0.78), boot, aa, cover);
     if (spurs) {
-      col = bSolid(col, bSegment(P, knee + vec2(0.0, 4.0), vec2(foot.x - 4.0, foot.y), 0.78), boot, aa);
+      col = bSolidC(col, bSegment(P, knee + vec2(0.0, 4.0), vec2(foot.x - 4.0, foot.y), 0.78), boot, aa, cover);
     }
   }
 
@@ -81,10 +106,12 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
         float dPuff = bEllipse(d, puff.zw);
         float pRim = smoothstep(-3.0, 0.0, dPuff) * smoothstep(-1.0, 3.0, d.x * 0.3 + d.y);
         vec3 pCol = mix(shadedWool, shadedWool * vec3(0.91, 0.77, 0.65), pRim * pg * 0.65);
-        col = mix(col, pCol, bFill(dPuff, aa));
+        float fPuff = bFill(dPuff, aa);
+        col = mix(col, pCol, fPuff);
+        cover = fPuff + cover * (1.0 - fPuff);
       }
     }
-    col = bSolid(col, bEllipse(P - vec2(x, y), vec2(29.4, 14.4)), shadedWool, aa);
+    col = bSolidC(col, bEllipse(P - vec2(x, y), vec2(29.4, 14.4)), shadedWool, aa, cover);
   }
 
   float headX = x - 35.0 + body.z;
@@ -92,7 +119,7 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
   if (P.x > headX - 30.0 && P.x < headX + 30.0 && P.y > headY - 22.0 && P.y < headY + 22.0) {
     // The tongue lies under the head. It turns by 40/512 of a turn.
     if (face.x > 0.5) {
-      col = bSolid(col, bPhaseEll(P - vec2(headX, headY + 10.0), 8.0, 10.0, 0.47139674, 0.88192126), vec3(1.0, 0.53, 0.53), aa);
+      col = bSolidC(col, bPhaseEll(P - vec2(headX, headY + 10.0), 8.0, 10.0, 0.47139674, 0.88192126), vec3(1.0, 0.53, 0.53), aa, cover);
     }
 
     // The head turns by -20/512 of a turn and its ears by 100/512. The ears also
@@ -105,7 +132,9 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
     float dEarL = bPhaseEll(pEarL - vec2(headX - 9.5, headY - 9.0), 12.0, 5.0, -0.94154407, 0.33688985);
     float dHeadAll = min(dHead, min(dEarR, dEarL));
     if (dHeadAll < aa) {
-      col = mix(col, B_INK, bFill(dHeadAll, aa));
+      float fHead = bFill(dHeadAll, aa);
+      col = mix(col, B_INK, fHead);
+      cover = fHead + cover * (1.0 - fHead);
       // A warm light along the head's upper left rim.
       float hRim = smoothstep(-4.8, 0.0, dHeadAll) * smoothstep(2.0, -6.0, (P.x - headX) * 0.5 + (P.y - headY));
       float g = step(1.0 - hRim * 0.85, bHash(floor(P * 2.4)));
@@ -131,7 +160,7 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
         shape = join < 0.5 ? d : (join < 1.5 ? min(shape, d) : (join < 2.5 ? max(shape, -d) : max(shape, d)));
         if (paint > 0.5) {
           vec3 c = bUnpackColour(m1.w);
-          col = paint > 1.5 ? bPaint(col, shape, c, aa, grain) : bSolid(col, shape, c, aa);
+          col = paint > 1.5 ? bPaintC(col, shape, c, aa, grain, cover) : bSolidC(col, shape, c, aa, cover);
           shape = 1e5;
         }
       }
@@ -144,12 +173,12 @@ vec3 bSheep(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol) {
     if (abs(qG.x) < 9.0 && abs(qG.y) < 8.0) {
       float yTopLip = -1.8 + 1.65 * (1.0 - clamp((qG.x * qG.x) / 48.0, 0.0, 1.0));
       float dGrin = max(bEllipse(qG, vec2(7.6, 6.5)), -(qG.y - yTopLip));
-      col = bSolid(col, dGrin, vec3(1.0, 1.0, 0.98), aa);
+      col = bSolidC(col, dGrin, vec3(1.0, 1.0, 0.98), aa, cover);
       if (dGrin < -0.35) {
         float yPart = 3.1 - 0.095 * (qG.x * qG.x);
         float dPart = max(abs(qG.y - yPart) - 0.46, abs(qG.x) - 5.8);
         float dVert = max(min(abs(qG.x), abs(abs(qG.x) - 3.3)) - 0.36, max(0.4 - qG.y, qG.y - 5.6));
-        col = bSolid(col, min(dPart, dVert), B_INK, aa);
+        col = bSolidC(col, min(dPart, dVert), B_INK, aa, cover);
       }
     }
   }

@@ -1,6 +1,9 @@
+// ignore_for_file: implementation_imports, invalid_use_of_internal_member
+
 import 'dart:io';
 import 'dart:async';
 
+import 'package:flutter/src/foundation/_features.dart';
 import 'package:rinf/rinf.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/foundation.dart';
@@ -67,6 +70,7 @@ import 'config/shortcuts.dart';
 
 import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
+import 'widgets/pet/pet_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/visualizer/engine/shader_warmup.dart';
@@ -127,6 +131,13 @@ bool isWindows11 = false;
 late bool cafeMode;
 
 void main(List<String> arguments) async {
+  // The desktop agent lives in a second Flutter window. The windowing API is
+  // experimental and off by default; turn it on before the binding starts so
+  // the agent window can be created. The kiosk's headless Linux has no display
+  // server and no second window.
+  if (isDesktop && !isHeadlessLinux) {
+    isWindowingEnabled = true;
+  }
   WidgetsFlutterBinding.ensureInitialized();
   if (warmupShadersAtLaunch(arguments)) {
     await _warmupShadersAndExit(arguments);
@@ -390,6 +401,12 @@ void main(List<String> arguments) async {
   );
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
+  }
+
+  // The desktop agent watches the music from its own transparent window beside
+  // the main one. It opens after the main window so it never takes the focus.
+  if (isDesktop && !isHeadlessLinux) {
+    unawaited(openPetWindow());
   }
 
   bool? storedFullScreen = await settingsManager.getValue<bool>(
