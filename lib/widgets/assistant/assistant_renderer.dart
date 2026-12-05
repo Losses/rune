@@ -120,7 +120,6 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
 
   @override
   Widget build(BuildContext context) {
-    final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     return ValueListenableBuilder<int>(
       valueListenable: _facing,
       builder: (context, facing, child) => Transform(
@@ -129,11 +128,7 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
         child: child,
       ),
       child: CustomPaint(
-        painter: _AssistantSheepPainter(
-          shader: _shader,
-          blocks: _blocks,
-          pixelRatio: pixelRatio,
-        ),
+        painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
         size: Size.infinite,
       ),
     );
@@ -143,30 +138,28 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
 class _AssistantSheepPainter extends CustomPainter {
   final ui.FragmentShader? shader;
   final ValueNotifier<Float32List> blocks;
-  final double pixelRatio;
 
-  _AssistantSheepPainter({
-    required this.shader,
-    required this.blocks,
-    required this.pixelRatio,
-  }) : super(repaint: blocks);
+  _AssistantSheepPainter({required this.shader, required this.blocks})
+    : super(repaint: blocks);
 
   @override
   void paint(Canvas canvas, Size size) {
     final shader = this.shader;
     final data = blocks.value;
     if (shader == null || data.isEmpty || size.isEmpty) return;
-    final physical = size * pixelRatio;
-    shader.setFloat(0, physical.width);
-    shader.setFloat(1, physical.height);
+    // FlutterFragCoord is in the canvas' logical space, so the sheep's canvas
+    // size goes in as logical pixels too; the view's own scale maps it to the
+    // window's device pixels.
+    shader.setFloat(0, size.width);
+    shader.setFloat(1, size.height);
     for (var i = 0; i < data.length; i++) {
       shader.setFloat(2 + i, data[i]);
     }
     shader.setFloat(
       2 + data.length,
       math.min(
-        physical.width / kBellamyCanvasWidth,
-        physical.height / kBellamyCanvasHeight,
+        size.width / kBellamyCanvasWidth,
+        size.height / kBellamyCanvasHeight,
       ),
     );
     canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
@@ -174,5 +167,5 @@ class _AssistantSheepPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _AssistantSheepPainter oldDelegate) =>
-      oldDelegate.shader != shader || oldDelegate.pixelRatio != pixelRatio;
+      oldDelegate.shader != shader;
 }
