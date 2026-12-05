@@ -183,6 +183,16 @@ mod node_request_loop_tests {
             ListVisualizerPresetsResponse
         );
         error_handler!(
+            handle_character_command_request,
+            CharacterCommandRequest,
+            CharacterCommandResponse
+        );
+        error_handler!(
+            handle_character_status_request,
+            CharacterStatusRequest,
+            CharacterStatusResponse
+        );
+        error_handler!(
             handle_test_library_initialized_request,
             TestLibraryInitializedRequest,
             TestLibraryInitializedResponse
@@ -463,6 +473,8 @@ mod node_request_loop_tests {
         let (_set_device_alias_tx, set_device_alias_rx) = signal_channel();
         let (visualizer_support_tx, visualizer_support_rx) = signal_channel();
         let (visualizer_presets_tx, visualizer_presets_rx) = signal_channel();
+        let (_character_command_tx, character_command_rx) = signal_channel();
+        let (_character_status_tx, character_status_rx) = signal_channel();
         let (listening_tx, listening_rx) = signal_channel();
         let (stop_listening_tx, stop_listening_rx) = signal_channel();
         let (visualizer_scenes_tx, visualizer_scenes_rx) = signal_channel();
@@ -529,6 +541,8 @@ mod node_request_loop_tests {
                 set_device_alias_request_receiver: set_device_alias_rx,
                 visualizer_support_request_receiver: visualizer_support_rx,
                 list_visualizer_presets_request_receiver: visualizer_presets_rx,
+                character_command_request_receiver: character_command_rx,
+                character_status_request_receiver: character_status_rx,
                 start_listening_request_receiver: listening_rx,
                 stop_listening_request_receiver: stop_listening_rx,
                 set_visualizer_scenes_request_receiver: visualizer_scenes_rx,
