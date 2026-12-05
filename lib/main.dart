@@ -134,8 +134,10 @@ void main(List<String> arguments) async {
   // The desktop agent lives in a second Flutter window. The windowing API is
   // experimental and off by default; turn it on before the binding starts so
   // the agent window can be created. The kiosk's headless Linux has no display
-  // server and no second window.
-  if (isDesktop && !isHeadlessLinux) {
+  // server and no second window. Linux is excluded entirely: the 3.50.1 GTK
+  // embedder's multi-window subsurface path never delivers a frame (it times
+  // out at 0x0) and enabling it blanks the main window too.
+  if (isDesktop && !isHeadlessLinux && !Platform.isLinux) {
     isWindowingEnabled = true;
   }
   WidgetsFlutterBinding.ensureInitialized();
@@ -418,8 +420,9 @@ void main(List<String> arguments) async {
   // The desktop agent watches the music from its own transparent window beside
   // the main one. It opens after the main window so it never takes the focus.
   // The Assistant settings page drives the enable setting live from here,
-  // where the main window's playback provider is in scope.
-  if (isDesktop && !isHeadlessLinux) {
+  // where the main window's playback provider is in scope. Linux is excluded
+  // because the experimental multi-window API blanks the renderer there.
+  if (isDesktop && !isHeadlessLinux && !Platform.isLinux) {
     Future<void> openAgent() async {
       final skin =
           await settingsManager.getValue<String>(kAgentSkinKey) ??
