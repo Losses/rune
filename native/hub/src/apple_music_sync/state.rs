@@ -61,6 +61,11 @@ pub(crate) struct SyncState {
     /// on Apple all the same: the next sync binds such a one to it rather than make it twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_creates: Vec<PendingCreate>,
+    /// The merges of Rune playlists a sync was writing, noted before it wrote each, until it noted
+    /// the base: the next sync takes the base of each that Rune holds as written (see
+    /// `Merging`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) merging: Vec<Merging>,
     /// Whether the library was signed in to another account than the one this state was of,
     /// since which no sync went through the likes to their end and noted them: until one does,
     /// nothing is unliked on Apple, as Rune's unlikes were made under the account before.
@@ -200,6 +205,15 @@ impl std::fmt::Debug for TokenHash {
     }
 }
 
+/// The merge of a Rune playlist a sync was writing: the base it notes once it wrote the Rune
+/// playlist, before it sent Apple anything, and the occurrences of the entries it wrote, by which
+/// the next sync tells whether Rune holds what was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Merging {
+    pub(crate) base: PlaylistBase,
+    pub(crate) entries: Vec<String>,
+}
+
 /// A Rune playlist a sync asked Apple to make, as it was asked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingCreate {
@@ -243,6 +257,7 @@ impl Default for SyncState {
             pending_deletes: BTreeSet::new(),
             pending_empty: BTreeSet::new(),
             pending_creates: Vec::new(),
+            merging: Vec::new(),
             account_reset: false,
             library_songs: false,
             library_read_empty: false,

@@ -6269,6 +6269,224 @@ async fn a_copy_taken_from_apple_as_rune_appends_one_of_its_song_is_not_appended
     );
 }
 
+/// Road holds `i.1` on both sides; Rune adds `i.3`, which a sync appends to Apple, and Apple
+/// adds `i.2`, which the sync takes into Rune.
+async fn both_sides_added() -> (Apple, TempDir, Arc<AppleMusicBinding>) {
+    let (apple, dir, binding) = one_song_synced().await;
+    apple.songs(vec![
+        song("i.1", Some("101")),
+        song("i.2", Some("102")),
+        song("i.3", Some("103")),
+    ]);
+    add_to_road(&binding, &["catalog:103"]).await;
+    apple.tracks(
+        "p.road",
+        vec![song("i.1", Some("101")), song("i.2", Some("102"))],
+    );
+    (apple, dir, binding)
+}
+
+/// Whether the sync state `bytes` notes `i.3` as appended.
+fn notes_i3_appended(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<state::SyncState>(bytes).is_ok_and(|state| {
+        state
+            .playlists
+            .iter()
+            .any(|base| base.appended.iter().any(|key| key == "catalog:103"))
+    })
+}
+
+/// Fails every write of the sync state from the one after the first that `from` tells, as Rune
+/// quitting there leaves the disk.
+fn quit_after(binding: &AppleMusicBinding, from: fn(&[u8]) -> bool) {
+    let mut quit = false;
+    binding
+        .rune_playlists
+        .fail_sync_state_writes(Some(Box::new(move |bytes| {
+            let fails = quit;
+            quit |= from(bytes);
+            fails
+        })));
+}
+
+/// The syncs after the user removed `i.2` on Apple, Apple showing `i.3` or not: Rune removes
+/// `i.2` too, and keeps `i.3`; `i.3` is appended `appends` times, and `i.2` never.
+async fn i2_removed_on_apple(
+    apple: &Apple,
+    binding: &Arc<AppleMusicBinding>,
+    shown: bool,
+    appends: usize,
+) {
+    binding.rune_playlists.fail_sync_state_writes(None);
+    let mut tracks = vec![song("i.1", Some("101"))];
+    if shown {
+        tracks.push(song("i.3", Some("103")));
+    }
+    apple.tracks("p.road", tracks);
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    let mut since = apple.server.seen().len();
+    for _ in 0..3 {
+        let (failure, summary) = sync(binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.failed_items, 0, "{summary:?}");
+    }
+    let appended = write(
+        &format!("POST {path}"),
+        json!({"data": [{"id": "103", "type": "songs"}]}),
+    );
+    assert_eq!(apple.writes(&mut since), vec![appended; appends]);
+    assert_eq!(
+        tracks_of(&rune_playlist(binding, "Road").await),
+        ["i.1", "catalog:103"]
+    );
+}
+
+/// R37 review: Rune quits after it wrote the merge into the Rune playlist and before it noted
+/// the base: the next sync takes what it noted of the merge, so `i.2`, which Rune took from
+/// Apple, is Apple's, and goes as Apple removes it, rather than being sent back.
+#[tokio::test]
+async fn a_sync_that_quits_after_it_wrote_rune_knows_what_it_took_from_apple() {
+    let (apple, _dir, binding) = both_sides_added().await;
+    quit_after(&binding, |bytes| {
+        serde_json::from_slice::<state::SyncState>(bytes)
+            .is_ok_and(|state| !state.merging.is_empty())
+    });
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "Road").await),
+        ["i.1", "catalog:103", "i.2"]
+    );
+    i2_removed_on_apple(&apple, &binding, false, 1).await;
+}
+
+/// R37 review: the note of an append cannot be written: nothing is sent, and the end of the sync
+/// notes the songs as not sent, so the next sync sends them.
+#[tokio::test]
+async fn songs_whose_append_could_not_be_noted_are_not_noted_as_sent() {
+    let (apple, _dir, binding) = both_sides_added().await;
+    let mut failed = false;
+    binding
+        .rune_playlists
+        .fail_sync_state_writes(Some(Box::new(move |bytes| {
+            let fails = !failed && notes_i3_appended(bytes);
+            failed |= fails;
+            fails
+        })));
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    let mut since = apple.server.seen().len();
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert_eq!(apple.writes(&mut since), Vec::new());
+    assert!(!notes_i3_appended(
+        &binding.rune_playlists.sync_state().await.unwrap().unwrap()
+    ));
+    i2_removed_on_apple(&apple, &binding, false, 1).await;
+}
+
+/// R37 review: Rune quits once it noted the append, before Apple took it: the songs count as
+/// sent, and are not sent again, while `i.2` goes as Apple removes it.
+#[tokio::test]
+async fn a_sync_that_quits_before_it_sends_an_append_noted_sends_it_never() {
+    let (apple, _dir, binding) = both_sides_added().await;
+    quit_after(&binding, notes_i3_appended);
+    // Apple never takes it: as Rune quitting before it sends it leaves Apple.
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists/p.road/tracks",
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    i2_removed_on_apple(&apple, &binding, false, 0).await;
+}
+
+/// R37 review: Rune quits once Apple took the append, before it answers or the sync ends: the
+/// songs are not sent again, and `i.2` goes as Apple removes it.
+#[tokio::test]
+async fn a_sync_that_quits_after_it_sends_an_append_sends_it_once() {
+    let (apple, _dir, binding) = both_sides_added().await;
+    quit_after(&binding, notes_i3_appended);
+    apple.accept("POST", "/v1/me/library/playlists/p.road/tracks");
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    i2_removed_on_apple(&apple, &binding, true, 0).await;
+}
+
+/// R37 review: Apple refuses the append, and Rune quits right after it noted so: the base it
+/// left on disk holds `i.2` as Apple's, so `i.2` goes as Apple removes it, and `i.3` is sent
+/// again.
+#[tokio::test]
+async fn a_sync_that_quits_after_apple_refused_an_append_knows_what_it_took_from_apple() {
+    let (apple, _dir, binding) = both_sides_added().await;
+    // The note of the append, then its taking back, are written: no later write is.
+    let mut seen = 0;
+    binding
+        .rune_playlists
+        .fail_sync_state_writes(Some(Box::new(move |bytes| {
+            let fails = seen == 2;
+            if seen == 1 || notes_i3_appended(bytes) {
+                seen = (seen + 1).min(2);
+            }
+            fails
+        })));
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists/p.road/tracks",
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert!(!notes_i3_appended(
+        &binding.rune_playlists.sync_state().await.unwrap().unwrap()
+    ));
+    i2_removed_on_apple(&apple, &binding, false, 1).await;
+}
+
+/// R37 review: Apple took the append, and the end of the sync cannot be noted: the note of the
+/// append stands, so the songs are not sent again, and `i.2` goes as Apple removes it.
+#[tokio::test]
+async fn songs_appended_by_a_sync_whose_end_could_not_be_noted_are_not_sent_again() {
+    let (apple, _dir, binding) = both_sides_added().await;
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    let answer = apple.server.hold("POST", path);
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "POST", path).await;
+    binding
+        .rune_playlists
+        .fail_sync_state_writes(Some(Box::new(|_| true)));
+    answer.one();
+    let (failure, summary) = syncing.await.unwrap();
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert_eq!(summary.tracks_pushed, 1, "{summary:?}");
+    i2_removed_on_apple(&apple, &binding, true, 0).await;
+}
+
 /// Invariant A: songs Apple refused to append are no longer noted as sent, and go at the next
 /// sync.
 #[tokio::test]

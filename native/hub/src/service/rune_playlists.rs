@@ -108,7 +108,15 @@ pub(crate) struct RunePlaylists {
     sync_state: PathBuf,
     /// See `SYNC_SETTINGS_FILE`.
     sync_settings: PathBuf,
+    /// Tells, in a test, whether a write of the sync state fails, by what it writes.
+    #[cfg(test)]
+    sync_state_fault: std::sync::Mutex<Option<SyncStateFault>>,
 }
+
+/// Tells whether a write of the sync state fails, by what it writes (see
+/// `RunePlaylists::fail_sync_state_writes`).
+#[cfg(test)]
+pub(crate) type SyncStateFault = Box<dyn FnMut(&[u8]) -> bool + Send>;
 
 fn playlist_not_found() -> anyhow::Error {
     ExpectedError::NotFound { what: "playlist" }.into()
@@ -140,7 +148,27 @@ impl RunePlaylists {
             sync_state: path.with_file_name(SYNC_STATE_FILE),
             sync_settings: path.with_file_name(SYNC_SETTINGS_FILE),
             store: store(path),
+            #[cfg(test)]
+            sync_state_fault: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Makes each later write of the sync state fail that `fault` tells, by what it writes, as a
+    /// disk that fails, or Rune quitting, does; None makes none fail.
+    #[cfg(test)]
+    pub(crate) fn fail_sync_state_writes(&self, fault: Option<SyncStateFault>) {
+        *self.sync_state_fault.lock().unwrap() = fault;
+    }
+
+    /// Fails, in a test, a write of the sync state `bytes` that `fail_sync_state_writes` tells.
+    fn sync_state_fault(&self, _bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if let Some(fault) = self.sync_state_fault.lock().unwrap().as_mut()
+            && fault(_bytes)
+        {
+            anyhow::bail!("the sync state could not be written, as a test asked");
+        }
+        Ok(())
     }
 
     /// The store the playlists are kept in, which a test holds to make a write wait.
@@ -572,6 +600,7 @@ impl RunePlaylists {
 
     /// Writes `SYNC_STATE_FILE` whole, unless the store was closed or is held.
     pub(crate) async fn write_sync_state(&self, bytes: Vec<u8>) -> Result<()> {
+        self.sync_state_fault(&bytes)?;
         self.store
             .write_beside(self.sync_state.clone(), bytes)
             .await
@@ -584,6 +613,7 @@ impl RunePlaylists {
         bytes: Vec<u8>,
         fence: WriteFence,
     ) -> Result<bool> {
+        self.sync_state_fault(&bytes)?;
         self.store
             .write_beside_fenced(self.sync_state.clone(), bytes, fence)
             .await

@@ -71,7 +71,8 @@ use crate::service::rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout};
 use folders::{Folders, folder_path};
 use merge::{AppleRating, FieldMerge, LikeAction, Merged, RuneLike};
 use state::{
-    AskedUnder, FolderAsk, PendingCreate, PlaylistBase, SongKeys, SyncState, TokenHash, Verdict,
+    AskedUnder, FolderAsk, Merging, PendingCreate, PlaylistBase, SongKeys, SyncState, TokenHash,
+    Verdict,
 };
 
 /// The name of the playlist Rune makes on Apple to hold the catalog songs its mixes play.
@@ -476,6 +477,7 @@ impl<'a> SyncRun<'a> {
 
         self.next = Some(state::read(binding).await?.unwrap_or_default());
         let rune = binding.rune_playlists.list().await?;
+        self.take_merges_made(&rune);
         let mut seen = self.see(songs, own, &rune).await?;
         self.check()?;
         // The state of another account set aside is kept whole before anything is written: the
@@ -1456,44 +1458,6 @@ impl<'a> SyncRun<'a> {
             ..playlist.clone()
         };
         let wrote_rune = merged_playlist != *playlist;
-        if wrote_rune {
-            self.check()?;
-            if !self
-                .binding
-                .rune_playlists
-                .replace_if_unchanged(playlist.clone(), Some(merged_playlist.clone()))
-                .await?
-            {
-                // The user changed it meanwhile: the next sync merges that.
-                log::info!(
-                    "A Rune playlist changed during the Apple Music sync; it syncs next time"
-                );
-                bump(&mut self.summary.failed_items, 1);
-                return Ok(());
-            }
-            self.changed_rune = true;
-            self.wrote = true;
-            bump(&mut self.summary.tracks_pulled, merged.pulled);
-            bump(&mut self.summary.tracks_removed, merged.removed);
-            if name == FieldMerge::TakeApple || group == FieldMerge::TakeApple {
-                bump(&mut self.summary.playlists_updated, 1);
-            }
-        }
-        if name == FieldMerge::Drift {
-            bump(&mut self.summary.local_only_renames, 1);
-        }
-        if group == FieldMerge::Drift {
-            bump(&mut self.summary.local_only_regroups, 1);
-        }
-        bump(&mut self.summary.local_only_removals, merged.local_removals);
-        if merged.local_reorder {
-            bump(&mut self.summary.local_only_reorders, 1);
-        }
-        bump(
-            &mut self.summary.read_only_playlist_edits,
-            merged.read_only_adds,
-        );
-
         // What Rune added is appended on Apple; a song Apple has no id for stays in Rune. While the
         // library, or its songs, read empty or cannot be told, nothing is: the next sync appends
         // it.
@@ -1503,6 +1467,7 @@ impl<'a> SyncRun<'a> {
             HashSet::new()
         };
         let mut pushing: Vec<(usize, TrackRef)> = Vec::new();
+        let mut unsynced = 0;
         for at in &merged.push {
             if held_back.contains(at) {
                 continue;
@@ -1513,7 +1478,7 @@ impl<'a> SyncRun<'a> {
                 // removal Apple makes is of it.
                 None => {
                     held_back.insert(*at);
-                    bump(&mut self.summary.unsynced_tracks, 1);
+                    unsynced += 1;
                 }
             }
         }
@@ -1554,20 +1519,60 @@ impl<'a> SyncRun<'a> {
                 pending_import: false,
             }
         };
-        // What Rune took is noted at once, and what Apple took batch by batch, so a sync that
-        // stops between them keeps each, and only each.
+        // What Rune took is noted on disk as it is taken, before anything is sent to Apple, and
+        // what Apple took batch by batch, so a sync that stops anywhere keeps each, and only
+        // each: what Apple added that Rune took is never sent back to Apple as Rune's.
         if wrote_rune {
+            self.check()?;
+            self.note_merging(Merging {
+                base: based(0),
+                entries: merged_occurrences.clone(),
+            })
+            .await?;
+            if !self
+                .binding
+                .rune_playlists
+                .replace_if_unchanged(playlist.clone(), Some(merged_playlist.clone()))
+                .await?
+            {
+                // The user changed it meanwhile: the next sync merges that.
+                log::info!(
+                    "A Rune playlist changed during the Apple Music sync; it syncs next time"
+                );
+                bump(&mut self.summary.failed_items, 1);
+                return Ok(());
+            }
+            self.changed_rune = true;
+            self.wrote = true;
             self.put_base(based(0));
+            self.keep_on_disk(&apple.id).await?;
+            bump(&mut self.summary.tracks_pulled, merged.pulled);
+            bump(&mut self.summary.tracks_removed, merged.removed);
+            if name == FieldMerge::TakeApple || group == FieldMerge::TakeApple {
+                bump(&mut self.summary.playlists_updated, 1);
+            }
         }
+        if name == FieldMerge::Drift {
+            bump(&mut self.summary.local_only_renames, 1);
+        }
+        if group == FieldMerge::Drift {
+            bump(&mut self.summary.local_only_regroups, 1);
+        }
+        bump(&mut self.summary.local_only_removals, merged.local_removals);
+        if merged.local_reorder {
+            bump(&mut self.summary.local_only_reorders, 1);
+        }
+        bump(
+            &mut self.summary.read_only_playlist_edits,
+            merged.read_only_adds,
+        );
+
+        bump(&mut self.summary.unsynced_tracks, unsynced);
         let refs: Vec<TrackRef> = pushing.iter().map(|(_, song)| song.clone()).collect();
-        let sent: Vec<String> = pushing
-            .iter()
-            .map(|(at, _)| rune_keys[*at].clone())
-            .collect();
         let pushed = self
             .append(
                 &apple.id,
-                (&refs, &sent),
+                &refs,
                 0,
                 |summary| &mut summary.tracks_pushed,
                 |sync, pushed| sync.put_base(based(pushed)),
@@ -1577,19 +1582,20 @@ impl<'a> SyncRun<'a> {
         Ok(())
     }
 
-    /// Appends `songs` to the Apple playlist `id`, each with its song key, a batch at a time, and
-    /// answers how many were sent: those of the batches before one that failed, and that one too
-    /// when Apple may have appended it all the same, as a server error or a lost answer leaves
-    /// it; such a batch counts as sent, to be confirmed by a later read (see
+    /// Appends `songs` to the Apple playlist `id`, a batch at a time, and answers how many were
+    /// sent: those of the batches before one that failed, and that one too when Apple may have
+    /// appended it all the same, as a server error or a lost answer leaves it; such a batch
+    /// counts as sent, to be confirmed by a later read (see
     /// `PlaylistBase::appended`), and is never sent twice. Each batch appended is counted in the
     /// summary's count `counted` names, and `noted` is told how many songs, `before` the first of
     /// them, count as sent. Each batch is noted on disk as sent before it is sent (see
-    /// `note_appending`), so a sync that never hears back, as when Rune quits meanwhile, finds it
-    /// sent; only a refusal, which tells it was not appended, takes it back.
+    /// `keep_on_disk`), so a sync that never hears back, as when Rune quits meanwhile, finds it
+    /// sent; only a refusal, which tells it was not appended, takes it back, as it was on disk
+    /// before, and a failure to note it, as it was not sent then.
     async fn append(
         &mut self,
         id: &str,
-        (songs, keys): (&[TrackRef], &[String]),
+        songs: &[TrackRef],
         before: usize,
         counted: fn(&mut AppleMusicSyncSummary) -> &mut u32,
         mut noted: impl FnMut(&mut Self, usize),
@@ -1599,8 +1605,14 @@ impl<'a> SyncRun<'a> {
             self.check()?;
             self.writer()?;
             noted(self, before + appended + batch.len());
-            let sent = &keys[appended..appended + batch.len()];
-            let before_on_disk = self.note_appending(id, sent).await?;
+            // Nothing was sent when it cannot be noted: the sync notes no more than was.
+            let before_on_disk = match self.keep_on_disk(id).await {
+                Ok(before_on_disk) => before_on_disk,
+                Err(stop) => {
+                    noted(self, before + appended);
+                    return Err(stop);
+                }
+            };
             match self.writer()?.append(id, batch).await {
                 Ok(()) => {
                     self.wrote = true;
@@ -1623,36 +1635,70 @@ impl<'a> SyncRun<'a> {
         Ok(appended)
     }
 
-    /// Notes on disk the songs `sent`, by song key, as about to be appended to the Apple playlist
-    /// `id`: as songs sent to the playlist that holds the songs of mixes, when it is that one, else
-    /// with the base this sync notes of the playlist, which counts them as appended (see
-    /// `append`). That base, in place of the one on disk, holds what this sync read of Apple's
+    /// Keeps on disk, beside what the state there holds, what this sync notes now of the Apple
+    /// playlist `id`: the songs sent to the playlist that holds the songs of mixes, when it is that
+    /// one; else the base of the playlist, in place of the one there, which also ends the merge
+    /// noted as under way (see `note_merging`). That base holds what this sync read of Apple's
     /// side and took into Rune's: what the last sync left lacks the copies Apple added since, of
-    /// which Rune took some, which a later sync would take for the songs appended, and append
-    /// again. Answers the state on disk as it was, which a refusal puts back.
-    async fn note_appending(&mut self, id: &str, sent: &[String]) -> Result<SyncState, Stop> {
+    /// which Rune took some, which a later sync would take for songs Rune added, or appended.
+    /// Answers the state on disk as it was.
+    async fn keep_on_disk(&mut self, id: &str) -> Result<SyncState, Stop> {
         let before = state::read(self.binding).await?.unwrap_or_default();
         let mut on_disk = before.clone();
-        if self.next().holding_playlist_id.as_deref() == Some(id)
-            && !self.next().playlists.iter().any(|base| base.apple_id == id)
+        let next = self.next();
+        if next.holding_playlist_id.as_deref() == Some(id)
+            && !next.playlists.iter().any(|base| base.apple_id == id)
         {
-            on_disk.holding_sent.extend(sent.iter().cloned());
-        } else if let Some(base) = self
-            .next()
-            .playlists
-            .iter()
-            .find(|base| base.apple_id == id)
-            .cloned()
-        {
+            on_disk.holding_sent = next.holding_sent.clone();
+        } else if let Some(base) = next.playlists.iter().find(|base| base.apple_id == id) {
+            on_disk
+                .merging
+                .retain(|merging| merging.base.rune_id != base.rune_id);
             on_disk
                 .playlists
                 .retain(|kept| kept.apple_id != base.apple_id && kept.rune_id != base.rune_id);
-            on_disk.playlists.push(base);
+            on_disk.playlists.push(base.clone());
         }
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
             return Err(Stop::Interrupted);
         }
         Ok(before)
+    }
+
+    /// Notes on disk, beside what the state there holds, the merge `merging` of a Rune playlist
+    /// about to be written, which the next sync takes as the base of the playlist if Rune holds
+    /// what was written, as when Rune quits before this one notes the base (see
+    /// `take_merges_made`).
+    async fn note_merging(&mut self, merging: Merging) -> Result<(), Stop> {
+        let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
+        on_disk
+            .merging
+            .retain(|kept| kept.base.rune_id != merging.base.rune_id);
+        on_disk.merging.push(merging);
+        if !state::write_under(self.binding, &on_disk, self.changes).await? {
+            return Err(Stop::Interrupted);
+        }
+        Ok(())
+    }
+
+    /// Takes as the base of each playlist whose merge a sync noted as under way (see
+    /// `note_merging`) what that sync noted, when the Rune playlist, among `rune`, holds the
+    /// entries the merge wrote: the sync stopped after it wrote them, before it noted the base.
+    /// Else the merge was not written, and the base is as it was.
+    fn take_merges_made(&mut self, rune: &[StoredPlaylist]) {
+        for merging in std::mem::take(&mut self.next().merging) {
+            let made = rune.iter().any(|playlist| {
+                playlist.id == merging.base.rune_id
+                    && playlist
+                        .entries
+                        .iter()
+                        .map(|entry| &entry.occurrence)
+                        .eq(&merging.entries)
+            });
+            if made {
+                self.put_base(merging.base);
+            }
+        }
     }
 
     /// Keeps what the sync noted so far, once it set the state of another account aside, or once
@@ -1872,12 +1918,11 @@ impl<'a> SyncRun<'a> {
         };
         self.put_base(based(first));
         self.keep_progress().await?;
-        let sent: Vec<String> = songs.iter().map(|(at, _)| rune_keys[*at].clone()).collect();
         let pushed = first
             + self
                 .append(
                     &made.id,
-                    (&refs[first..], &sent[first..]),
+                    &refs[first..],
                     first,
                     |summary| &mut summary.tracks_pushed,
                     |sync, pushed| sync.put_base(based(pushed)),
@@ -2354,8 +2399,7 @@ impl<'a> SyncRun<'a> {
         };
         match holding {
             Some(holding) => {
-                self.append(&holding.id, (&wanted, &wanted_keys), 0, counted, noted)
-                    .await?;
+                self.append(&holding.id, &wanted, 0, counted, noted).await?;
             }
             None => {
                 self.check()?;
@@ -2398,14 +2442,8 @@ impl<'a> SyncRun<'a> {
                 next.holding_asked = None;
                 self.keep_progress().await?;
                 bump(&mut self.summary.holding_tracks_pushed, first);
-                self.append(
-                    &made.id,
-                    (&wanted[first..], &wanted_keys[first..]),
-                    first,
-                    counted,
-                    noted,
-                )
-                .await?;
+                self.append(&made.id, &wanted[first..], first, counted, noted)
+                    .await?;
             }
         }
         Ok(())
