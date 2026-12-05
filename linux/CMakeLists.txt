@@ -71,6 +71,10 @@ add_executable(${BINARY_NAME}
 apply_standard_settings(${BINARY_NAME})
 
 # Add dependency libraries. Add any application-specific dependencies here.
+# Link libgcc_s before the engine so its versioned unwinder wins over the
+# unversioned symbols the engine exports since Flutter 3.50 (flutter/flutter#196402).
+# Remove once flutter/flutter#196451 ships in stable.
+target_link_libraries(${BINARY_NAME} PRIVATE "-Wl,--push-state,--no-as-needed" gcc_s "-Wl,--pop-state")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE ${CMAKE_DL_LIBS})
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
