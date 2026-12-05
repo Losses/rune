@@ -1,0 +1,181 @@
+import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:rune/constants/configurations.dart';
+import 'package:rune/constants/settings_manager.dart';
+import 'package:rune/l10n/app_localizations.dart';
+import 'package:rune/providers/responsive_providers.dart';
+import 'package:rune/screens/settings_assistant/widgets/assistant_announce_setting.dart';
+import 'package:rune/screens/settings_assistant/widgets/assistant_character_setting.dart';
+import 'package:rune/screens/settings_assistant/widgets/assistant_enable_setting.dart';
+import 'package:rune/utils/settings_manager.dart';
+import 'package:rune/widgets/settings/settings_box_combo_box.dart';
+import 'package:rune/widgets/settings/settings_box_toggle.dart';
+
+class _Responsive extends ChangeNotifier implements ResponsiveProvider {
+  @override
+  bool smallerOrEqualTo(DeviceType type, [bool autoOrientation = true]) =>
+      false;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Screen extends ChangeNotifier implements ScreenSizeProvider {
+  @override
+  Size get screenSize => const Size(1200, 800);
+  @override
+  Size get layoutSize => screenSize;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+Widget _app() => MultiProvider(
+  providers: [
+    ChangeNotifierProvider<ResponsiveProvider>(create: (_) => _Responsive()),
+    ChangeNotifierProvider<ScreenSizeProvider>(create: (_) => _Screen()),
+  ],
+  child: const FluentApp(
+    localizationsDelegates: AppLocalizations.localizationsDelegates,
+    supportedLocales: AppLocalizations.supportedLocales,
+    home: ScaffoldPage(
+      content: Column(
+        children: [
+          AssistantEnableSetting(),
+          AssistantCharacterSetting(),
+          AssistantAnnounceSetting(),
+        ],
+      ),
+    ),
+  ),
+);
+
+SettingsBoxToggle _toggle(WidgetTester tester, String title) =>
+    tester.widget<SettingsBoxToggle>(
+      find.widgetWithText(SettingsBoxToggle, title),
+    );
+
+SettingsBoxComboBox<String> _characterPicker(WidgetTester tester) =>
+    tester.widget<SettingsBoxComboBox<String>>(
+      find.byType(SettingsBoxComboBox<String>),
+    );
+
+/// Lets the controls' async loads and writes finish, then rebuilds. The
+/// settings manager's futures are created outside the test's fake async zone,
+/// so their continuations only run while the real event loop turns — which
+/// [WidgetTester.runAsync] allows and plain pumps do not.
+Future<void> _settle(WidgetTester tester) async {
+  await tester.runAsync(
+    () => Future<void>.delayed(const Duration(milliseconds: 10)),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<T?> _stored<T>(WidgetTester tester, String key) async =>
+    tester.runAsync<T?>(() => $settingsManager.getValue<T>(key));
+
+void main() {
+  setUpAll(SettingsManager.useInMemoryForTesting);
+
+  setUp(() async {
+    await $settingsManager.removeValue<bool>(kAgentEnabledKey);
+    await $settingsManager.removeValue<String>(kAgentSkinKey);
+    await $settingsManager.removeValue<bool>(kAgentAnnounceTrackKey);
+  });
+
+  group('on desktop', () {
+    testWidgets('the controls default to on, Bellamy and announcements off', (
+      tester,
+    ) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      expect(_toggle(tester, 'Show the desktop agent').value, isTrue);
+      final picker = _characterPicker(tester);
+      expect(picker.value, 'Bellamy');
+      expect(picker.items.map((item) => item.value), ['Bellamy']);
+      expect(_toggle(tester, 'Announce track changes').value, isFalse);
+    }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('toggling the agent persists the choice', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      _toggle(tester, 'Show the desktop agent').onChanged!(false);
+      await _settle(tester);
+      expect(await _stored<bool>(tester, kAgentEnabledKey), isFalse);
+      expect(_toggle(tester, 'Show the desktop agent').value, isFalse);
+
+      _toggle(tester, 'Show the desktop agent').onChanged!(true);
+      await _settle(tester);
+      expect(await _stored<bool>(tester, kAgentEnabledKey), isTrue);
+      expect(_toggle(tester, 'Show the desktop agent').value, isTrue);
+    }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('choosing a character persists the choice', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      _characterPicker(tester).onChanged!('Bellamy');
+      await _settle(tester);
+      expect(await _stored<String>(tester, kAgentSkinKey), 'Bellamy');
+      expect(_characterPicker(tester).value, 'Bellamy');
+    }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('toggling announcements persists the choice', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      _toggle(tester, 'Announce track changes').onChanged!(true);
+      await _settle(tester);
+      expect(await _stored<bool>(tester, kAgentAnnounceTrackKey), isTrue);
+      expect(_toggle(tester, 'Announce track changes').value, isTrue);
+
+      _toggle(tester, 'Announce track changes').onChanged!(false);
+      await _settle(tester);
+      expect(await _stored<bool>(tester, kAgentAnnounceTrackKey), isFalse);
+      expect(_toggle(tester, 'Announce track changes').value, isFalse);
+    }, variant: TargetPlatformVariant.desktop());
+  });
+
+  group('with stored choices', () {
+    setUp(() async {
+      await $settingsManager.setValue(kAgentEnabledKey, false);
+      await $settingsManager.setValue(kAgentSkinKey, 'Bellamy');
+      await $settingsManager.setValue(kAgentAnnounceTrackKey, true);
+    });
+
+    testWidgets('the controls read the stored choices back', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      expect(_toggle(tester, 'Show the desktop agent').value, isFalse);
+      expect(_characterPicker(tester).value, 'Bellamy');
+      expect(_toggle(tester, 'Announce track changes').value, isTrue);
+    }, variant: TargetPlatformVariant.desktop());
+  });
+
+  group('with a retired skin stored', () {
+    setUp(() async {
+      await $settingsManager.setValue(kAgentSkinKey, 'RetiredSkin');
+    });
+
+    testWidgets('the picker falls back to Bellamy', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      expect(_characterPicker(tester).value, 'Bellamy');
+    }, variant: TargetPlatformVariant.desktop());
+  });
+
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    testWidgets('the controls render nothing on ${platform.name}', (
+      tester,
+    ) async {
+      await tester.pumpWidget(_app());
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SettingsBoxToggle), findsNothing);
+      expect(find.byType(SettingsBoxComboBox<String>), findsNothing);
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+}

@@ -170,6 +170,10 @@ final List<NavigationItem> navigationItems = [
             '/settings/media_controller',
           ),
           NavigationItem(
+            (context) => S.of(context).assistant,
+            '/settings/assistant',
+          ),
+          NavigationItem(
             (context) => S.of(context).home,
             '/settings/library_home',
           ),

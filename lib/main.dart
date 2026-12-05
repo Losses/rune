@@ -417,8 +417,26 @@ void main(List<String> arguments) async {
 
   // The desktop agent watches the music from its own transparent window beside
   // the main one. It opens after the main window so it never takes the focus.
+  // The Assistant settings page drives the enable setting live from here,
+  // where the main window's playback provider is in scope.
   if (isDesktop && !isHeadlessLinux) {
-    unawaited(openPetWindow(status: playbackStatus));
+    Future<void> openAgent() async {
+      final skin =
+          await settingsManager.getValue<String>(kAgentSkinKey) ??
+          kAgentDefaultSkin;
+      await openPetWindow(status: playbackStatus, characterName: skin);
+    }
+
+    if (await settingsManager.getValue<bool>(kAgentEnabledKey) ?? true) {
+      unawaited(openAgent());
+    }
+    settingsManager.listenValue<bool>(kAgentEnabledKey, (enabled) {
+      if (enabled ?? true) {
+        unawaited(openAgent());
+      } else {
+        unawaited($petWindow?.dispose());
+      }
+    });
   }
 
   bool? storedFullScreen = await settingsManager.getValue<bool>(
