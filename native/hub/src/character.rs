@@ -283,6 +283,7 @@ fn frame_signal(character: &str, loaded: &Loaded) -> CharacterFrameSignal {
         spin: frame.spin,
         left,
         top,
+        facing: loaded.runtime.facing(),
         state: loaded.runtime.state().into(),
         visible: loaded.visible,
         idle_on: loaded.runtime.idle_on(),
@@ -657,6 +658,7 @@ mod tests {
         assert_eq!(frame.character, "Bellamy");
         assert!(frame.visible);
         assert_eq!((frame.left, frame.top), (40.0, 10.0));
+        assert_eq!(frame.facing, 1);
         assert_eq!(frame.ears.len(), 2);
         assert_eq!(frame.state, CharacterState::Idle);
     }

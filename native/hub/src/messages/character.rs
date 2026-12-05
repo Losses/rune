@@ -189,7 +189,9 @@ pub struct CharacterEventSignal {
 
 /// One tick's pose for the renderer: the body's and the head's offsets in the original's pixels,
 /// the expression flags, the ears' turns and the wool's spin, with the character's place, state and
-/// visibility beside them. The window package draws this and maps the place onto the screen.
+/// visibility beside them. `facing` is -1 left (the art's natural facing) or 1 right; the renderer
+/// mirrors the art when it faces right. The window package draws this and maps the place onto the
+/// screen.
 #[derive(Serialize, Deserialize, RustSignal, Clone, Debug, PartialEq)]
 pub struct CharacterFrameSignal {
     pub character: String,
@@ -202,6 +204,7 @@ pub struct CharacterFrameSignal {
     pub spin: i32,
     pub left: f32,
     pub top: f32,
+    pub facing: i32,
     pub state: CharacterState,
     pub visible: bool,
     pub idle_on: bool,

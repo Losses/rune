@@ -10,6 +10,7 @@ CharacterFrameSignal _pose({
   int flags = 0,
   int spin = 0,
   List<double> ears = const [0, 0],
+  int facing = -1,
 }) => CharacterFrameSignal(
   character: 'Bellamy',
   x: x,
@@ -21,6 +22,7 @@ CharacterFrameSignal _pose({
   spin: spin,
   left: 0,
   top: 0,
+  facing: facing,
   state: CharacterState.idle,
   visible: true,
   idleOn: true,

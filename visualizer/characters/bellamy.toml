@@ -38,6 +38,13 @@ kind = "pose"
 pose = 4
 ticks = 7
 
+# The step a MoveTo loops while it travels; the renderer mirrors it when the character faces right.
+[[animation]]
+name = "Walk"
+kind = "pose"
+pose = 4
+ticks = 7
+
 [[animation]]
 name = "Sleep"
 kind = "pose"

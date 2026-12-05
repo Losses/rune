@@ -26,9 +26,13 @@ const MAX_TICKS: u32 = 4;
 const CHARS_PER_SECOND: f32 = 14.0;
 const MIN_SPEAK_SECONDS: f32 = 0.5;
 const MAX_SPEAK_SECONDS: f32 = 30.0;
-/// Pixels a second of a `MoveTo` travels (an estimate; the window move comes in a later package).
+/// Pixels a second of a `MoveTo` travels. The window package follows the place the frames carry.
 const MOVE_SPEED: f32 = 200.0;
 const MIN_MOVE_TICKS: i32 = 5;
+/// The direction the character faces: left is the art's natural facing, right is mirrored by the
+/// renderer. A travel or a gesture turns the character toward its point.
+const FACING_LEFT: i32 = -1;
+const FACING_RIGHT: i32 = 1;
 /// The most terminal states the ledger keeps. A pet runs for weeks; older outcomes drop off and
 /// a `Wait` on them passes at once, the same as one on a target that already ended.
 const LEDGER_CAP: usize = 1024;
@@ -71,7 +75,7 @@ pub enum RequestType {
 pub enum RequestKind {
     /// Run an animation from the character's catalog.
     Play { animation: String },
-    /// Travel to a point (the window move comes in a later package).
+    /// Travel to a point, stepping while the window package follows the place.
     MoveTo { x: f32, y: f32 },
     /// Say text (the bubble comes in a later package).
     Speak { text: String },
@@ -171,6 +175,10 @@ pub trait Driver {
     fn start(&mut self, spec: &AnimationSpec);
     /// Advance one tick and return the frame.
     fn tick(&mut self) -> Frame;
+    /// Keep the character stepping while a `MoveTo` travels. The renderer mirrors the art when the
+    /// character faces right, so the step poses toward the art's own left and the mirror turns it
+    /// into the direction of travel.
+    fn walk(&mut self);
     /// Let the running animation end on its own.
     fn finish(&mut self);
     /// Cut the running animation short.
@@ -191,6 +199,14 @@ struct Waiting {
     target: RequestId,
 }
 
+/// A travel on stage: the place it left, the place it heads to and the ticks it lasts, so each
+/// tick can carry the place between them.
+struct Travel {
+    from: (f32, f32),
+    to: (f32, f32),
+    ticks: i32,
+}
+
 /// A character's animation queue and clock.
 pub struct CharacterRuntime {
     catalog: Catalog,
@@ -208,6 +224,8 @@ pub struct CharacterRuntime {
     frame: Frame,
     state: CharacterState,
     position: (f32, f32),
+    travel: Option<Travel>,
+    facing: i32,
     sink: Box<dyn FnMut(Event)>,
 }
 
@@ -238,6 +256,8 @@ impl CharacterRuntime {
             frame: Frame::default(),
             state: CharacterState::Idle,
             position: (0.0, 0.0),
+            travel: None,
+            facing: FACING_LEFT,
             sink: Box::new(sink),
         })
     }
@@ -265,7 +285,8 @@ impl CharacterRuntime {
         }))
     }
 
-    /// Queue a travel to a point. It holds the queue for a time estimated from the distance.
+    /// Queue a travel to a point. It holds the queue for a time estimated from the distance,
+    /// steps while it travels and turns to face the way it goes.
     pub fn move_to(&mut self, x: f32, y: f32) -> RequestId {
         self.enqueue(RequestKind::MoveTo { x, y })
     }
@@ -302,6 +323,7 @@ impl CharacterRuntime {
             .is_some_and(|run| run.request.id == id)
         {
             self.running = None;
+            self.travel = None;
             self.driver.interrupt();
             self.complete(id, Outcome::Cancelled);
         } else if self
@@ -321,6 +343,7 @@ impl CharacterRuntime {
         let matches = |kind: &RequestKind| filter.is_none_or(|t| kind.request_type() == t);
         if let Some(run) = self.running.take() {
             if matches(&run.request.kind) {
+                self.travel = None;
                 self.driver.interrupt();
                 self.complete(run.request.id, Outcome::Cancelled);
             } else {
@@ -416,9 +439,16 @@ impl CharacterRuntime {
             .or_else(|| self.queue.iter().find(|request| request.id == id))
     }
 
-    /// The point the last completed `MoveTo` reached.
+    /// The point the character stands at: the target of the last completed `MoveTo`, or the place
+    /// between them while a travel runs.
     pub fn position(&self) -> (f32, f32) {
         self.position
+    }
+
+    /// The direction the character faces: -1 left (the art's natural facing) or 1 right. The
+    /// renderer mirrors the art when it faces right.
+    pub fn facing(&self) -> i32 {
+        self.facing
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -430,6 +460,16 @@ impl CharacterRuntime {
         self.next_id += 1;
         self.queue.push_back(Request { id, kind });
         id
+    }
+
+    /// Face the way a point lies, keeping the current facing when it lies straight above or below.
+    fn turn_toward(&mut self, x: f32) {
+        let dx = x - self.position.0;
+        if dx > 0.0 {
+            self.facing = FACING_RIGHT;
+        } else if dx < 0.0 {
+            self.facing = FACING_LEFT;
+        }
     }
 
     fn emit(&mut self, event: Event) {
@@ -454,14 +494,27 @@ impl CharacterRuntime {
     fn clock_tick(&mut self) {
         // The animation on stage takes its tick.
         if let Some(mut run) = self.running.take() {
+            if matches!(run.request.kind, RequestKind::MoveTo { .. }) {
+                self.driver.walk();
+            }
             self.frame = self.driver.tick();
             run.remaining -= 1;
+            if matches!(run.request.kind, RequestKind::MoveTo { .. })
+                && let Some(travel) = &self.travel
+            {
+                let progress = (travel.ticks - run.remaining) as f32 / travel.ticks as f32;
+                self.position = (
+                    travel.from.0 + (travel.to.0 - travel.from.0) * progress,
+                    travel.from.1 + (travel.to.1 - travel.from.1) * progress,
+                );
+            }
             if run.remaining > 0 {
                 self.running = Some(run);
             } else {
                 self.driver.finish();
                 if let RequestKind::MoveTo { x, y } = run.request.kind {
                     self.position = (x, y);
+                    self.travel = None;
                 }
                 self.complete(run.request.id, Outcome::Completed);
             }
@@ -511,13 +564,24 @@ impl CharacterRuntime {
         }
         let request = self.queue.pop_front().expect("the head was just seen");
         let remaining = self.duration(&request.kind);
-        if let RequestKind::Play { animation } = &request.kind {
-            let spec = self
-                .catalog
-                .get(animation)
-                .expect("checked when queued")
-                .clone();
-            self.driver.start(&spec);
+        match &request.kind {
+            RequestKind::Play { animation } => {
+                let spec = self
+                    .catalog
+                    .get(animation)
+                    .expect("checked when queued")
+                    .clone();
+                self.driver.start(&spec);
+            }
+            RequestKind::MoveTo { x, y } => {
+                self.turn_toward(*x);
+                self.travel = Some(Travel {
+                    from: self.position,
+                    to: (*x, *y),
+                    ticks: remaining,
+                });
+            }
+            _ => {}
         }
         self.emit(Event::RequestStart {
             id: request.id,
@@ -900,6 +964,50 @@ mod tests {
         rt.stop(b);
         assert_eq!(rt.outcome(b), Some(Outcome::Cancelled));
         assert_eq!(rt.position(), (200.0, 0.0));
+    }
+
+    #[test]
+    fn move_to_steps_and_faces_the_way_it_travels() {
+        let (mut rt, _events) = runtime();
+        let a = rt.move_to(200.0, 0.0);
+        run(&mut rt, 1);
+        assert_eq!(rt.facing(), 1);
+        // Every tick of the travel steps, past one cycle of the step pose, and the place rides
+        // between the two points.
+        let mut steps = Vec::new();
+        for _ in 0..19 {
+            rt.tick(TICK);
+            steps.push(rt.frame().x);
+        }
+        assert!(steps.iter().all(|x| *x < 0.0), "{steps:?}");
+        assert_eq!(rt.position(), (190.0, 0.0));
+        rt.tick(TICK);
+        assert_eq!(rt.outcome(a), Some(Outcome::Completed));
+        assert_eq!(rt.position(), (200.0, 0.0));
+        run(&mut rt, 1);
+        assert_eq!(rt.frame().x, 0.0);
+        // The way back turns the character around.
+        let b = rt.move_to(0.0, 0.0);
+        run(&mut rt, 1);
+        assert_eq!(rt.facing(), -1);
+        rt.stop(b);
+        // A travel straight up or down keeps the facing it had.
+        let c = rt.move_to(200.0, 100.0);
+        run(&mut rt, 1);
+        assert_eq!(rt.facing(), -1);
+        rt.stop(c);
+    }
+
+    #[test]
+    fn a_stopped_travel_leaves_the_character_where_it_got_to() {
+        let (mut rt, _events) = runtime();
+        let a = rt.move_to(200.0, 0.0);
+        run(&mut rt, 6);
+        rt.stop(a);
+        assert_eq!(rt.outcome(a), Some(Outcome::Cancelled));
+        assert_eq!(rt.position(), (50.0, 0.0));
+        run(&mut rt, 1);
+        assert_eq!(rt.frame().x, 0.0);
     }
 
     #[test]

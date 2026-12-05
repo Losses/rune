@@ -121,6 +121,7 @@ mod tests {
             "Nod",
             "SideStepRight",
             "SideStepLeft",
+            "Walk",
             "Sleep",
             "HeadCircle",
             "Wink",

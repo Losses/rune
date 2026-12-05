@@ -139,6 +139,20 @@ impl Driver for BellamyDriver {
         self.frame
     }
 
+    fn walk(&mut self) {
+        // The step poses toward the art's own left; the renderer's mirror turns it into the
+        // direction of travel. Start the cycle over whenever the last one ended.
+        if self.ps.pose != 4 {
+            self.start(&AnimationSpec {
+                name: "Walk".to_string(),
+                kind: AnimationKind::Pose,
+                pose: Some(4),
+                expression: None,
+                ticks: 7,
+            });
+        }
+    }
+
     fn finish(&mut self) {
         // A pose ends standing; an expression has already spent its counter.
         if matches!(self.started, Some(Started::Pose)) {
@@ -238,6 +252,17 @@ mod tests {
         driver.finish();
         assert!(!driver.sleeping());
         assert_eq!(driver.tick().y, 0.0);
+    }
+
+    #[test]
+    fn a_walk_keeps_stepping_past_one_cycle() {
+        let mut driver = driver();
+        for _ in 0..20 {
+            driver.walk();
+            assert!(driver.tick().x < 0.0);
+        }
+        driver.finish();
+        assert_eq!(driver.tick().x, 0.0);
     }
 
     #[test]
