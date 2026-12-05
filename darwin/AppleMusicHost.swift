@@ -1486,7 +1486,8 @@ final class MusicKitPlayback {
       return
     }
     let before = Set(player.queue.entries.map(\.id))
-    let work = Task { try await self.player.queue.insert([song], position: .tail) }
+    // The SDK marks queue insert @concurrent, so the work runs outside the main actor region.
+    let work = Task { @concurrent in try await self.player.queue.insert([song], position: .tail) }
     do {
       try await bounded(until: deadline) { try await work.value }
     } catch {
