@@ -104,4 +104,70 @@ void main() {
       expect(origin, const Offset(50, 0));
     });
   });
+
+  group('origin for command place', () {
+    final layout = agentWindowLayout(
+      characterSize: const Size(240, 220),
+      bubbleSize: const Size(340, 132),
+    );
+    const area = Rect.fromLTWH(0, 0, 800, 600);
+
+    test('the resting place keeps the window where it rested', () {
+      final origin = originForCommandPlace(
+        restCenter: const Offset(600, 400),
+        place: Offset.zero,
+        layout: layout,
+        scaleFactor: 1,
+        area: area,
+      );
+      expect(origin, const Offset(430, 144));
+    });
+
+    test('a travel right clamps so the bubble stays on screen', () {
+      final origin = originForCommandPlace(
+        restCenter: const Offset(600, 400),
+        place: const Offset(100, -50),
+        layout: layout,
+        scaleFactor: 1,
+        area: area,
+      );
+      // Unclamped origin (530, 94); the right edge shifts back to 800.
+      expect(origin, const Offset(460, 94));
+    });
+
+    test('a travel far off the top left clamps to the area origin', () {
+      final origin = originForCommandPlace(
+        restCenter: const Offset(600, 400),
+        place: const Offset(-1000, -1000),
+        layout: layout,
+        scaleFactor: 1,
+        area: area,
+      );
+      expect(origin, Offset.zero);
+    });
+
+    test('the place maps through the display scale', () {
+      final origin = originForCommandPlace(
+        restCenter: const Offset(600, 400),
+        place: const Offset(50, 0),
+        layout: layout,
+        scaleFactor: 2,
+        area: const Rect.fromLTWH(0, 0, 1600, 1200),
+      );
+      // Target (1300, 800); unclamped origin (960, 288), right edge 1640.
+      expect(origin, const Offset(920, 288));
+    });
+
+    test('the character alone follows the place without a bubble', () {
+      final alone = agentWindowLayout(characterSize: const Size(240, 220));
+      final origin = originForCommandPlace(
+        restCenter: const Offset(300, 300),
+        place: const Offset(40, -20),
+        layout: alone,
+        scaleFactor: 1,
+        area: area,
+      );
+      expect(origin, const Offset(220, 170));
+    });
+  });
 }

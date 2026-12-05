@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart' hide Characters;
 import 'package:nativeapi/nativeapi.dart' as native;
 import 'package:window_manager/windowing.dart';
 
+import '../../bindings/bindings.dart';
 import '../../config/theme.dart';
 import '../../constants/configurations.dart';
 import '../../constants/settings_manager.dart';
@@ -56,8 +57,10 @@ const Size kAgentWindowSize = Size(240, 220);
 /// The window hosts the character and its bubble together, sized by
 /// [AgentWindowLayout]. A click toggles the now-playing card, a double click the
 /// options, a drag moves the window (clamped to the display work area), and a
-/// lost focus hides the bubble. The groove dances to the visualizer's music and
-/// the announcer speaks each new track while the announce setting is on.
+/// lost focus hides the bubble. A command-driven travel (MoveTo) moves the
+/// window with the character, clamped the same way. The groove dances to the
+/// visualizer's music and the announcer speaks each new track while the announce
+/// setting is on.
 class AgentWindow {
   WindowController? _controller;
   native.Window? _nativeWindow;
@@ -69,9 +72,16 @@ class AgentWindow {
   AgentGroove? _groove;
   AgentAnnouncer? _announcer;
   StreamSubscription? _announceSetting;
+  StreamSubscription<CharacterFrameSignal>? _commandFrames;
   native.ListenerId? _nativeListener;
   AgentWindowLayout _layout = agentWindowLayout(characterSize: kAgentWindowSize);
   bool _announceEnabled = false;
+
+  /// The screen point, in logical pixels, where the character rested when the
+  /// window opened. The runtime's place starts at (0, 0) and is measured from
+  /// here; moves the runtime did not drive (drag, clamping) re-anchor it.
+  Offset? _restCenter;
+  (double, double)? _lastPlace;
 
   /// The Flutter window controller backing the agent window, once opened.
   WindowController? get controller => _controller;
@@ -141,6 +151,7 @@ class AgentWindow {
     }
 
     _bubble.addListener(_onBubbleChanged);
+    _commandFrames = character.frames.listen(_onCommandFrame);
 
     final locale = _agentLocale();
     runWidget(
@@ -197,6 +208,7 @@ class AgentWindow {
     );
     final clamped = clampRectToArea(origin & size, area.toRect());
     window.position = native.Point(x: clamped.left, y: clamped.top);
+    _rememberRest(window, scale);
     display.dispose();
   }
 
@@ -237,7 +249,40 @@ class AgentWindow {
     );
     final clamped = clampRectToArea(origin & (newLayout.size * scale), area);
     window.position = native.Point(x: clamped.left, y: clamped.top);
+    _rememberRest(window, scale);
     display.dispose();
+  }
+
+  /// Follow a command-driven travel: the runtime's place is measured from where
+  /// the character rested, and the whole window — the agent and its bubble —
+  /// clamps to the display work area, the same as the drag path.
+  void _onCommandFrame(CharacterFrameSignal frame) {
+    if (_disposed || !frame.visible) return;
+    final place = (frame.left, frame.top);
+    if (place == _lastPlace) return;
+    final window = _nativeWindow;
+    final restCenter = _restCenter;
+    if (window == null || restCenter == null) return;
+    final display = _displayFor(window);
+    if (display == null) return;
+    final origin = originForCommandPlace(
+      restCenter: restCenter,
+      place: Offset(place.$1, place.$2),
+      layout: _layout,
+      scaleFactor: display.scaleFactor,
+      area: display.workArea.toRect(),
+    );
+    _lastPlace = place;
+    window.position = native.Point(x: origin.dx, y: origin.dy);
+    display.dispose();
+  }
+
+  /// Anchor the runtime's (0, 0) to where the character now stands, after a
+  /// move the runtime did not drive.
+  void _rememberRest(native.Window window, double scale) {
+    _restCenter =
+        (window.position.toOffset() + _layout.characterBox.center * scale) /
+        scale;
   }
 
   /// Move the window by a pointer drag, in logical pixels, clamped so neither
@@ -251,6 +296,7 @@ class AgentWindow {
     final origin = window.position.toOffset() + delta * scale;
     if (display == null) {
       window.position = native.Point(x: origin.dx, y: origin.dy);
+      _rememberRest(window, scale);
       return;
     }
     final clamped = clampRectToArea(
@@ -258,6 +304,7 @@ class AgentWindow {
       display.workArea.toRect(),
     );
     window.position = native.Point(x: clamped.left, y: clamped.top);
+    _rememberRest(window, scale);
     display.dispose();
   }
 
@@ -277,6 +324,7 @@ class AgentWindow {
       area: display.workArea.toRect(),
     );
     window.position = native.Point(x: origin.dx, y: origin.dy);
+    _rememberRest(window, scale);
     display.dispose();
   }
 
@@ -330,6 +378,7 @@ class AgentWindow {
     _groove?.dispose();
     _announcer?.dispose();
     _announceSetting?.cancel();
+    _commandFrames?.cancel();
     final nativeWindow = _nativeWindow;
     final listener = _nativeListener;
     if (nativeWindow != null && listener != null) {

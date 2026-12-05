@@ -52,9 +52,8 @@ AgentWindowLayout agentWindowLayout({
 }
 
 /// Shift [rect] to lie inside [area], keeping its size. A rect wider or taller
-/// than the area keeps the area's left or top edge. The drag and the bubble's
-/// growth both clamp through here, and the character's own travels (MoveTo)
-/// will clamp the window they imply the same way.
+/// than the area keeps the area's left or top edge. The drag, the bubble's
+/// growth and the character's own travels (MoveTo) all clamp through here.
 Rect clampRectToArea(Rect rect, Rect area) {
   double axis(double lo, double hi, double aLo, double aHi) {
     if (hi - lo >= aHi - aLo) return aLo - lo;
@@ -95,3 +94,21 @@ Offset originForCharacterTarget({
   final rect = origin & (layout.size * scaleFactor);
   return clampRectToArea(rect, area).topLeft;
 }
+
+/// The window origin, in native pixels, for a place the character runtime
+/// carries on its frames. [place] is measured in logical pixels from
+/// [restCenter], the screen point where the character rested when the window
+/// opened (the runtime starts at (0, 0)). The whole window — the agent and its
+/// bubble — clamps inside [area], the same as the drag path.
+Offset originForCommandPlace({
+  required Offset restCenter,
+  required Offset place,
+  required AgentWindowLayout layout,
+  required double scaleFactor,
+  required Rect area,
+}) => originForCharacterTarget(
+  target: (restCenter + place) * scaleFactor,
+  layout: layout,
+  scaleFactor: scaleFactor,
+  area: area,
+);
