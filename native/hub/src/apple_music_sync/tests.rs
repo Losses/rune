@@ -6434,6 +6434,14 @@ async fn an_import_confirms_a_playlist_made_before_whose_confirmation_was_lost()
 async fn a_sync_whose_end_is_not_kept_as_another_signs_in_is_told_as_interrupted() {
     let (apple, _dir, binding) = one_song_synced().await;
     synced(&binding).await;
+    // A playlist imported before, removed in Rune: its note is kept until a sync keeps its state.
+    binding
+        .rune_playlists
+        .import("Gone", APPLE_MUSIC_PLAYLIST_GROUP, "p.gone", Vec::new())
+        .await
+        .unwrap();
+    let gone = rune_playlist(&binding, "Gone").await;
+    binding.rune_playlists.remove(&gone.id).await.unwrap();
     let ratings = "/v1/me/ratings/songs";
     let before = apple.server.seen_for("GET", ratings).len();
     let answer = apple.server.hold("GET", ratings);
@@ -6470,6 +6478,15 @@ async fn a_sync_whose_end_is_not_kept_as_another_signs_in_is_told_as_interrupted
     holder.await.unwrap().unwrap();
     let (failure, _) = syncing.await.unwrap();
     assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
+    // The state was not kept: the note stays.
+    assert!(
+        binding
+            .rune_playlists
+            .removed_imports()
+            .await
+            .unwrap()
+            .contains("p.gone")
+    );
 }
 
 /// R24 review: an import whose confirmation of the playlists made before fails does not note
@@ -6569,5 +6586,69 @@ async fn the_entry_of_a_song_appended_is_noted_by_its_occurrence() {
     assert_eq!(
         base.appended_occurrences,
         std::slice::from_ref(&sent.occurrence)
+    );
+}
+
+/// Owner R5 #3: an import made Road, and neither its note of what came in nor its confirmation
+/// could be written; the user deletes Road before the first sync, or any import, confirms it: it
+/// stays deleted, as the deletion is kept with what it deleted.
+#[tokio::test]
+async fn a_playlist_deleted_before_its_import_was_noted_or_confirmed_stays_deleted() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (dir, binding) = signed_in(&apple);
+    let made = binding
+        .rune_playlists
+        .create("Scratch", "Mixes")
+        .await
+        .unwrap();
+    binding.rune_playlists.remove(&made.id).await.unwrap();
+    let playlists = find_file(dir.path(), "playlists.json").unwrap();
+    std::fs::create_dir_all(playlists.with_extension("imports")).unwrap();
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    binding.rune_playlists.remove(&road.id).await.unwrap();
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
+    assert_eq!(summary.local_only_deleted_playlists, 1, "{summary:?}");
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .deleted_apple_playlists
+            .contains("p.road")
+    );
+    // The state kept holds it now: the note kept with the playlists is needed no more.
+    assert!(
+        binding
+            .rune_playlists
+            .removed_imports()
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

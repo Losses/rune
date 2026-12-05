@@ -86,6 +86,9 @@ impl StoredRecord for StoredPlaylist {
     const FIELD: &'static str = "playlists";
     const FORMAT: u32 = 1;
     const WHAT: &'static str = "Rune playlists";
+    /// The service's playlists whose Rune playlist, imported from them, was removed (see
+    /// `RunePlaylists::removed_imports`).
+    const REMOVED_FIELD: Option<&'static str> = Some("removed_imports");
 
     fn id(&self) -> &str {
         &self.id
@@ -206,16 +209,48 @@ impl RunePlaylists {
             .await
     }
 
-    /// Removes the playlist `id` with its tracks.
+    /// Removes the playlist `id` with its tracks. One imported from a service's playlist is
+    /// noted as removed in the same write (see `removed_imports`).
     pub(crate) async fn remove(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.store
-            .change(move |playlists| {
+            .change_removing(move |playlists, removed| {
                 let index = playlists
                     .iter()
                     .position(|playlist| playlist.id == id)
                     .ok_or_else(playlist_not_found)?;
-                playlists.remove(index);
+                let playlist = playlists.remove(index);
+                if let Some(from) = playlist.imported_from
+                    && !removed.contains(&from)
+                {
+                    removed.push(from);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// The service's playlists whose Rune playlist, imported from them, the user removed,
+    /// kept with the playlists themselves, so the removal and its note are kept together: a
+    /// playlist an import made is told removed, rather than never made, however the notes of
+    /// what came in fared (see `IMPORTS_EXTENSION`). A sync forgets them once it keeps what it
+    /// made of them (see `forget_removed_imports`).
+    pub(crate) async fn removed_imports(&self) -> Result<HashSet<String>> {
+        Ok(self.store.removed().await?.iter().cloned().collect())
+    }
+
+    /// Forgets the service's playlists noted as removed (see `removed_imports`) that `needed`
+    /// does not name. Nothing is written when none is forgotten.
+    pub(crate) async fn forget_removed_imports(
+        &self,
+        needed: impl Fn(&str) -> bool + Send + 'static,
+    ) -> Result<()> {
+        if self.store.removed().await?.iter().all(|from| needed(from)) {
+            return Ok(());
+        }
+        self.store
+            .change_removing(move |_, removed| {
+                removed.retain(|from| needed(from));
                 Ok(())
             })
             .await
@@ -410,10 +445,12 @@ impl RunePlaylists {
     }
 
     /// The service's playlists an import brought in: those a playlist kept was imported from,
-    /// and those noted beside them, which the user may have removed since. A file that cannot be
-    /// read fails with `UnreadableStore`, which names it.
+    /// those noted beside them, which the user may have removed since, and those noted as removed
+    /// with the playlists (see `removed_imports`). A file that cannot be read fails with
+    /// `UnreadableStore`, which names it.
     pub(crate) async fn imported_sources(&self) -> Result<HashSet<String>> {
         let mut sources = self.noted_imports().await;
+        sources.extend(self.removed_imports().await?);
         sources.extend(
             self.list()
                 .await?
@@ -786,6 +823,39 @@ mod tests {
         let sources = playlists.imported_sources().await?;
         assert_eq!(sources, HashSet::from(["p.1".to_owned(), "p.2".to_owned()]));
         assert_eq!(playlists.list().await?.len(), 1);
+        Ok(())
+    }
+
+    /// Owner R5 #3: removing a playlist imported from the service notes its source in the same
+    /// write, which the imports read as brought in and a sync forgets once needed no more; what
+    /// is listed, for the UI, the mixes or an export, holds the playlists alone.
+    #[tokio::test]
+    async fn a_removed_import_is_noted_with_the_playlists_and_lists_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (path, playlists) = store(dir.path());
+        // The note of what came in cannot be written.
+        std::fs::create_dir_all(path.with_extension(IMPORTS_EXTENSION))?;
+        assert!(
+            playlists
+                .import("Road", "Imported", "p.1", Vec::new())
+                .await?
+        );
+        let mine = playlists.create("Mine", "Mixes").await?;
+        let road = playlists.list().await?[0].id.clone();
+        playlists.remove(&road).await?;
+        playlists.remove(&mine.id).await?;
+        let again = RunePlaylists::new(path.clone());
+        assert_eq!(
+            again.removed_imports().await?,
+            HashSet::from(["p.1".to_owned()])
+        );
+        assert!(again.imported_sources().await?.contains("p.1"));
+        assert!(again.list().await?.is_empty());
+        assert!(again.listed().await?.is_empty());
+        let kept = again.create("Kept", "Mixes").await?;
+        assert_eq!(*again.list().await?, [kept]);
+        again.forget_removed_imports(|from| from == "p.2").await?;
+        assert!(RunePlaylists::new(path).removed_imports().await?.is_empty());
         Ok(())
     }
 

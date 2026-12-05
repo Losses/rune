@@ -254,7 +254,23 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     {
         next.synced |= result.is_ok();
         match state::write_under(binding, next, sync.changes).await {
-            Ok(true) => {}
+            // The playlists noted as removed in Rune are needed no more once the state kept holds
+            // what the sync made of them: none waits as noted by an import any more.
+            Ok(true) => {
+                let pending: HashSet<String> = next
+                    .playlists
+                    .iter()
+                    .filter(|base| base.pending_import)
+                    .map(|base| base.apple_id.clone())
+                    .collect();
+                if let Err(error) = binding
+                    .rune_playlists
+                    .forget_removed_imports(move |from| pending.contains(from))
+                    .await
+                {
+                    log::warn!("Could not forget the Rune playlists noted as removed: {error:#}");
+                }
+            }
             // Another signed in as it waited to be kept: it is not, and the sync did not end.
             Ok(false) => result = Err(Stop::Interrupted),
             Err(error) => {
@@ -523,7 +539,14 @@ impl<'a> SyncRun<'a> {
             .iter()
             .filter_map(|playlist| playlist.imported_from.as_deref())
             .collect();
-        let noted = self.binding.rune_playlists.noted_imports().await;
+        let mut noted = self.binding.rune_playlists.noted_imports().await;
+        noted.extend(
+            self.binding
+                .rune_playlists
+                .removed_imports()
+                .await
+                .unwrap_or_default(),
+        );
         let next = self.next();
         let based: HashSet<&str> = next
             .playlists
@@ -739,7 +762,10 @@ impl<'a> SyncRun<'a> {
             .collect();
         let bases = self.next().playlists.clone();
         let deleted = self.next().deleted_apple_playlists.clone();
-        let noted_imports = self.binding.rune_playlists.noted_imports().await;
+        // Made by an import, as its notes of what came in tell, or as the removal of what it made
+        // does, which is kept with the playlists (see `RunePlaylists::removed_imports`).
+        let mut noted_imports = self.binding.rune_playlists.noted_imports().await;
+        noted_imports.extend(self.binding.rune_playlists.removed_imports().await?);
         let made_by_import = |id: &str| noted_imports.contains(id);
         let based_rune: HashSet<&str> = bases.iter().map(|base| base.rune_id.as_str()).collect();
         let based_apple: HashSet<&str> = bases.iter().map(|base| base.apple_id.as_str()).collect();
