@@ -4,7 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/utils/character.dart';
-import 'package:rune/widgets/agent/agent_renderer.dart';
+import 'package:rune/widgets/assistant/assistant_renderer.dart';
 
 CharacterFrameSignal _frame({int facing = -1}) => CharacterFrameSignal(
   character: 'Bellamy',
@@ -41,7 +41,7 @@ void main() {
         child: SizedBox(
           width: 240,
           height: 220,
-          child: AgentCharacterView(character: character),
+          child: AssistantCharacterView(character: character),
         ),
       ),
     );

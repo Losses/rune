@@ -3,36 +3,36 @@ import 'dart:ui';
 
 /// The gap between the bubble's tail and the character's box, in logical
 /// pixels.
-const double kAgentBubbleGap = 14;
+const double kAssistantBubbleGap = 14;
 
-/// Where the character and its bubble sit inside the agent window, in logical
+/// Where the character and its bubble sit inside the assistant window, in logical
 /// pixels. The character keeps the bottom of the window; the bubble opens above
 /// it, and the window grows to hold both.
-class AgentWindowLayout {
+class AssistantWindowLayout {
   final Size size;
   final Rect characterBox;
   final Rect? bubbleBox;
 
-  const AgentWindowLayout({
+  const AssistantWindowLayout({
     required this.size,
     required this.characterBox,
     this.bubbleBox,
   });
 }
 
-/// Lay out the agent window for the character alone, or with a bubble of
+/// Lay out the assistant window for the character alone, or with a bubble of
 /// [bubbleSize] above it. Both boxes center horizontally; the character keeps
 /// the bottom so it stands where it stood before the bubble opened.
-AgentWindowLayout agentWindowLayout({
+AssistantWindowLayout assistantWindowLayout({
   required Size characterSize,
   Size? bubbleSize,
-  double gap = kAgentBubbleGap,
+  double gap = kAssistantBubbleGap,
 }) {
   final width = math.max(characterSize.width, bubbleSize?.width ?? 0);
   final height =
       characterSize.height +
       (bubbleSize == null ? 0 : bubbleSize.height + gap);
-  return AgentWindowLayout(
+  return AssistantWindowLayout(
     size: Size(width, height),
     characterBox: Rect.fromLTWH(
       (width - characterSize.width) / 2,
@@ -74,8 +74,8 @@ Rect clampRectToArea(Rect rect, Rect area) {
 /// the screen where [oldLayout] put it while the window takes [newLayout].
 Offset originForLayoutChange({
   required Offset oldOrigin,
-  required AgentWindowLayout oldLayout,
-  required AgentWindowLayout newLayout,
+  required AssistantWindowLayout oldLayout,
+  required AssistantWindowLayout newLayout,
   required double scaleFactor,
 }) {
   final center = oldOrigin + oldLayout.characterBox.center * scaleFactor;
@@ -86,7 +86,7 @@ Offset originForLayoutChange({
 /// [target] on the screen and keeps the whole window inside [area].
 Offset originForCharacterTarget({
   required Offset target,
-  required AgentWindowLayout layout,
+  required AssistantWindowLayout layout,
   required double scaleFactor,
   required Rect area,
 }) {
@@ -98,12 +98,12 @@ Offset originForCharacterTarget({
 /// The window origin, in native pixels, for a place the character runtime
 /// carries on its frames. [place] is measured in logical pixels from
 /// [restCenter], the screen point where the character rested when the window
-/// opened (the runtime starts at (0, 0)). The whole window — the agent and its
+/// opened (the runtime starts at (0, 0)). The whole window — the assistant and its
 /// bubble — clamps inside [area], the same as the drag path.
 Offset originForCommandPlace({
   required Offset restCenter,
   required Offset place,
-  required AgentWindowLayout layout,
+  required AssistantWindowLayout layout,
   required double scaleFactor,
   required Rect area,
 }) => originForCharacterTarget(

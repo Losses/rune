@@ -21,11 +21,11 @@ class CharacterRequest {
   int get hashCode => id.hashCode;
 }
 
-/// One desktop agent, in the shape of the Microsoft Agent character object. Its methods queue
+/// One desktop assistant, in the shape of the Microsoft Agent character object. Its methods queue
 /// requests on the character's own clock; [events] and [frames] stream what the runtime produces,
 /// and [status] reads its properties and the animation names its catalog declares.
 ///
-/// The agent's width and height belong to the window that draws it, and its speed, popup commands
+/// The assistant's width and height belong to the window that draws it, and its speed, popup commands
 /// and pointer events (click, double click, drag) come in the window package, so none of those are
 /// here. [speak] and [think] carry text only; any voice comes later.
 class Character {
@@ -78,9 +78,9 @@ class Character {
   Future<CharacterRequest> think(String text) =>
       _queue(CharacterCommandThink(text: text));
 
-  /// Travel to a point, stepping and facing the way it goes. The agent window
+  /// Travel to a point, stepping and facing the way it goes. The assistant window
   /// measures the point from where the character rested when it opened and
-  /// clamps the travel so neither the agent nor its bubble leaves the screen.
+  /// clamps the travel so neither the assistant nor its bubble leaves the screen.
   Future<CharacterRequest> moveTo(double x, double y) =>
       _queue(CharacterCommandMoveTo(x: x, y: y));
 
@@ -126,7 +126,7 @@ class Character {
   }
 }
 
-/// The collection of desktop agents, in the shape of the Microsoft Agent Characters collection.
+/// The collection of desktop assistants, in the shape of the Microsoft Agent Characters collection.
 class Characters {
   final Future<CharacterCommandResponse> Function(
     String character,

@@ -2305,29 +2305,29 @@
   "@syncInterruptedTimeout": {
     "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
   },
-  "agentNothingPlaying": "Nothing is playing right now.",
-  "@agentNothingPlaying": {
-    "description": "The agent media card when no track is playing."
+  "assistantNothingPlaying": "Nothing is playing right now.",
+  "@assistantNothingPlaying": {
+    "description": "The assistant media card when no track is playing."
   },
-  "agentOptionsPrompt": "What would you like me to do?",
-  "@agentOptionsPrompt": {
-    "description": "The prompt at the top of the agent options bubble."
+  "assistantOptionsPrompt": "What would you like me to do?",
+  "@assistantOptionsPrompt": {
+    "description": "The prompt at the top of the assistant options bubble."
   },
-  "agentOptionDance": "Dance along to the music",
-  "@agentOptionDance": {
+  "assistantOptionDance": "Dance along to the music",
+  "@assistantOptionDance": {
     "description": "Agent option: keep dancing to the music."
   },
-  "agentOptionNap": "Take a nap",
-  "@agentOptionNap": {
+  "assistantOptionNap": "Take a nap",
+  "@assistantOptionNap": {
     "description": "Agent option: play the sleep animation."
   },
-  "agentOptionAnnounce": "Announce track changes",
-  "@agentOptionAnnounce": {
+  "assistantOptionAnnounce": "Announce track changes",
+  "@assistantOptionAnnounce": {
     "description": "Agent option checkbox: announce track changes."
   },
-  "agentAnnounceTrack": "Now playing: {title} by {artist}",
-  "@agentAnnounceTrack": {
-    "description": "The agent announcement of a new track with its artist.",
+  "assistantAnnounceTrack": "Now playing: {title} by {artist}",
+  "@assistantAnnounceTrack": {
+    "description": "The assistant announcement of a new track with its artist.",
     "placeholders": {
       "title": {
         "type": "String"
@@ -2337,9 +2337,9 @@
       }
     }
   },
-  "agentAnnounceTrackNoArtist": "Now playing: {title}",
-  "@agentAnnounceTrackNoArtist": {
-    "description": "The agent announcement of a new track without an artist.",
+  "assistantAnnounceTrackNoArtist": "Now playing: {title}",
+  "@assistantAnnounceTrackNoArtist": {
+    "description": "The assistant announcement of a new track without an artist.",
     "placeholders": {
       "title": {
         "type": "String"
@@ -2348,33 +2348,33 @@
   },
   "assistant": "Assistant",
   "@assistant": {
-    "description": "Settings page and navigation title of the desktop agent."
+    "description": "Settings page and navigation title of the desktop assistant."
   },
-  "assistantSubtitle": "The desktop agent beside the player.",
+  "assistantSubtitle": "The desktop assistant beside the player.",
   "@assistantSubtitle": {
-    "description": "Settings navigation subtitle of the desktop agent page."
+    "description": "Settings navigation subtitle of the desktop assistant page."
   },
-  "assistantEnable": "Show the desktop agent",
+  "assistantEnable": "Show the desktop assistant",
   "@assistantEnable": {
-    "description": "Settings toggle: open the desktop agent window."
+    "description": "Settings toggle: open the desktop assistant window."
   },
   "assistantEnableSubtitle": "A transparent window with the character watching the music.",
   "@assistantEnableSubtitle": {
-    "description": "Settings toggle subtitle: open the desktop agent window."
+    "description": "Settings toggle subtitle: open the desktop assistant window."
   },
   "assistantCharacter": "Character",
   "@assistantCharacter": {
-    "description": "Settings picker: the agent character."
+    "description": "Settings picker: the assistant character."
   },
-  "assistantCharacterSubtitle": "The character the agent window draws.",
+  "assistantCharacterSubtitle": "The character the assistant window draws.",
   "@assistantCharacterSubtitle": {
-    "description": "Settings picker subtitle: the agent character."
+    "description": "Settings picker subtitle: the assistant character."
   },
   "assistantAnnounce": "Announce track changes",
   "@assistantAnnounce": {
     "description": "Settings toggle: announce track changes."
   },
-  "assistantAnnounceSubtitle": "The agent says each new track’s title and artist in its bubble.",
+  "assistantAnnounceSubtitle": "The assistant says each new track’s title and artist in its bubble.",
   "@assistantAnnounceSubtitle": {
     "description": "Settings toggle subtitle: announce track changes."
   }

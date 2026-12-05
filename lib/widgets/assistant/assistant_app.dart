@@ -8,21 +8,21 @@ import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/l10n.dart';
 import '../../utils/rune_log.dart';
-import 'agent_bounds.dart';
-import 'agent_bubble.dart';
-import 'agent_renderer.dart';
+import 'assistant_bounds.dart';
+import 'assistant_bubble.dart';
+import 'assistant_renderer.dart';
 
-/// The widget tree rendered into the agent window: the character drawn from the
+/// The widget tree rendered into the assistant window: the character drawn from the
 /// poses its clock produces, with its bubble opening above it, on a window that
 /// stays transparent around them.
 ///
 /// The character answers the pointer: a click toggles the now-playing card, a
 /// double click opens the options, and a drag moves the window (through
 /// [onDrag]). The bubble's media card reads the shared [status] provider, so the
-/// agent shows the same track as the main window.
-class AgentApp extends StatelessWidget {
+/// assistant shows the same track as the main window.
+class AssistantApp extends StatelessWidget {
   final Character character;
-  final AgentBubbleController bubble;
+  final AssistantBubbleController bubble;
   final PlaybackStatusProvider status;
 
   /// The character's box, in logical pixels; the window grows above it for the
@@ -33,11 +33,11 @@ class AgentApp extends StatelessWidget {
   /// Move the window by a pointer delta, in logical pixels.
   final void Function(Offset delta) onDrag;
 
-  /// Whether the agent announces track changes, for the options checkbox.
+  /// Whether the assistant announces track changes, for the options checkbox.
   final bool Function() announceEnabled;
   final void Function(bool value) onAnnounceChanged;
 
-  const AgentApp({
+  const AssistantApp({
     super.key,
     required this.character,
     required this.bubble,
@@ -62,7 +62,7 @@ class AgentApp extends StatelessWidget {
             listenable: bubble,
             builder: (context, _) {
               final content = bubble.content;
-              final layout = agentWindowLayout(
+              final layout = assistantWindowLayout(
                 characterSize: characterSize,
                 bubbleSize: content?.boxSize,
               );
@@ -72,16 +72,16 @@ class AgentApp extends StatelessWidget {
                     rect: layout.characterBox,
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: () => bubble.toggle(const AgentMediaBubble()),
+                      onTap: () => bubble.toggle(const AssistantMediaBubble()),
                       onDoubleTap: () => _showOptions(context),
                       onPanUpdate: (details) => onDrag(details.delta),
-                      child: AgentCharacterView(character: character),
+                      child: AssistantCharacterView(character: character),
                     ),
                   ),
                   if (content != null && layout.bubbleBox != null)
                     Positioned.fromRect(
                       rect: layout.bubbleBox!,
-                      child: AgentBubble(content: content),
+                      child: AssistantBubble(content: content),
                     ),
                 ],
               );
@@ -95,16 +95,16 @@ class AgentApp extends StatelessWidget {
   void _showOptions(BuildContext context) {
     final s = S.of(context);
     bubble.show(
-      AgentOptionsBubble(
-        prompt: s.agentOptionsPrompt,
+      AssistantOptionsBubble(
+        prompt: s.assistantOptionsPrompt,
         options: [
-          AgentOption(
-            label: s.agentOptionDance,
+          AssistantOption(
+            label: s.assistantOptionDance,
             onChanged: (_) => _play('Bounce'),
           ),
-          AgentOption(label: s.agentOptionNap, onChanged: (_) => _play('Sleep')),
-          AgentOption(
-            label: s.agentOptionAnnounce,
+          AssistantOption(label: s.assistantOptionNap, onChanged: (_) => _play('Sleep')),
+          AssistantOption(
+            label: s.assistantOptionAnnounce,
             checkbox: true,
             selected: announceEnabled(),
             onChanged: (value) {
@@ -126,7 +126,7 @@ class AgentApp extends StatelessWidget {
     try {
       await character.play(animation);
     } on Object catch (error) {
-      warn$('Could not queue the agent option $animation: $error');
+      warn$('Could not queue the assistant option $animation: $error');
     }
   }
 }

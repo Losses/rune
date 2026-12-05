@@ -77,9 +77,9 @@ void main() {
   setUpAll(SettingsManager.useInMemoryForTesting);
 
   setUp(() async {
-    await $settingsManager.removeValue<bool>(kAgentEnabledKey);
-    await $settingsManager.removeValue<String>(kAgentSkinKey);
-    await $settingsManager.removeValue<bool>(kAgentAnnounceTrackKey);
+    await $settingsManager.removeValue<bool>(kAssistantEnabledKey);
+    await $settingsManager.removeValue<String>(kAssistantSkinKey);
+    await $settingsManager.removeValue<bool>(kAssistantAnnounceTrackKey);
   });
 
   group('on desktop', () {
@@ -89,26 +89,26 @@ void main() {
       await tester.pumpWidget(_app());
       await _settle(tester);
 
-      expect(_toggle(tester, 'Show the desktop agent').value, isTrue);
+      expect(_toggle(tester, 'Show the desktop assistant').value, isTrue);
       final picker = _characterPicker(tester);
       expect(picker.value, 'Bellamy');
       expect(picker.items.map((item) => item.value), ['Bellamy']);
       expect(_toggle(tester, 'Announce track changes').value, isFalse);
     }, variant: TargetPlatformVariant.desktop());
 
-    testWidgets('toggling the agent persists the choice', (tester) async {
+    testWidgets('toggling the assistant persists the choice', (tester) async {
       await tester.pumpWidget(_app());
       await _settle(tester);
 
-      _toggle(tester, 'Show the desktop agent').onChanged!(false);
+      _toggle(tester, 'Show the desktop assistant').onChanged!(false);
       await _settle(tester);
-      expect(await _stored<bool>(tester, kAgentEnabledKey), isFalse);
-      expect(_toggle(tester, 'Show the desktop agent').value, isFalse);
+      expect(await _stored<bool>(tester, kAssistantEnabledKey), isFalse);
+      expect(_toggle(tester, 'Show the desktop assistant').value, isFalse);
 
-      _toggle(tester, 'Show the desktop agent').onChanged!(true);
+      _toggle(tester, 'Show the desktop assistant').onChanged!(true);
       await _settle(tester);
-      expect(await _stored<bool>(tester, kAgentEnabledKey), isTrue);
-      expect(_toggle(tester, 'Show the desktop agent').value, isTrue);
+      expect(await _stored<bool>(tester, kAssistantEnabledKey), isTrue);
+      expect(_toggle(tester, 'Show the desktop assistant').value, isTrue);
     }, variant: TargetPlatformVariant.desktop());
 
     testWidgets('choosing a character persists the choice', (tester) async {
@@ -117,7 +117,7 @@ void main() {
 
       _characterPicker(tester).onChanged!('Bellamy');
       await _settle(tester);
-      expect(await _stored<String>(tester, kAgentSkinKey), 'Bellamy');
+      expect(await _stored<String>(tester, kAssistantSkinKey), 'Bellamy');
       expect(_characterPicker(tester).value, 'Bellamy');
     }, variant: TargetPlatformVariant.desktop());
 
@@ -127,28 +127,28 @@ void main() {
 
       _toggle(tester, 'Announce track changes').onChanged!(true);
       await _settle(tester);
-      expect(await _stored<bool>(tester, kAgentAnnounceTrackKey), isTrue);
+      expect(await _stored<bool>(tester, kAssistantAnnounceTrackKey), isTrue);
       expect(_toggle(tester, 'Announce track changes').value, isTrue);
 
       _toggle(tester, 'Announce track changes').onChanged!(false);
       await _settle(tester);
-      expect(await _stored<bool>(tester, kAgentAnnounceTrackKey), isFalse);
+      expect(await _stored<bool>(tester, kAssistantAnnounceTrackKey), isFalse);
       expect(_toggle(tester, 'Announce track changes').value, isFalse);
     }, variant: TargetPlatformVariant.desktop());
   });
 
   group('with stored choices', () {
     setUp(() async {
-      await $settingsManager.setValue(kAgentEnabledKey, false);
-      await $settingsManager.setValue(kAgentSkinKey, 'Bellamy');
-      await $settingsManager.setValue(kAgentAnnounceTrackKey, true);
+      await $settingsManager.setValue(kAssistantEnabledKey, false);
+      await $settingsManager.setValue(kAssistantSkinKey, 'Bellamy');
+      await $settingsManager.setValue(kAssistantAnnounceTrackKey, true);
     });
 
     testWidgets('the controls read the stored choices back', (tester) async {
       await tester.pumpWidget(_app());
       await _settle(tester);
 
-      expect(_toggle(tester, 'Show the desktop agent').value, isFalse);
+      expect(_toggle(tester, 'Show the desktop assistant').value, isFalse);
       expect(_characterPicker(tester).value, 'Bellamy');
       expect(_toggle(tester, 'Announce track changes').value, isTrue);
     }, variant: TargetPlatformVariant.desktop());
@@ -156,7 +156,7 @@ void main() {
 
   group('with a retired skin stored', () {
     setUp(() async {
-      await $settingsManager.setValue(kAgentSkinKey, 'RetiredSkin');
+      await $settingsManager.setValue(kAssistantSkinKey, 'RetiredSkin');
     });
 
     testWidgets('the picker falls back to Bellamy', (tester) async {

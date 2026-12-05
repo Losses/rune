@@ -6,11 +6,11 @@ import '../../../widgets/settings/settings_box_combo_box.dart';
 import '../../../constants/configurations.dart';
 import '../../../constants/settings_manager.dart';
 
-/// The characters the agent can draw, each backed by a catalog in
+/// The characters the assistant can draw, each backed by a catalog in
 /// `visualizer/characters/`. Add a name here when its catalog lands.
-const kAgentCharacters = <String>[kAgentDefaultSkin];
+const kAssistantCharacters = <String>[kAssistantDefaultSkin];
 
-/// The picker for the agent's character. The agent reads the stored skin when
+/// The picker for the assistant's character. The assistant reads the stored skin when
 /// it opens.
 class AssistantCharacterSetting extends StatefulWidget {
   const AssistantCharacterSetting({super.key});
@@ -21,7 +21,7 @@ class AssistantCharacterSetting extends StatefulWidget {
 }
 
 class AssistantCharacterSettingState extends State<AssistantCharacterSetting> {
-  String character = kAgentDefaultSkin;
+  String character = kAssistantDefaultSkin;
 
   @override
   void initState() {
@@ -30,13 +30,13 @@ class AssistantCharacterSettingState extends State<AssistantCharacterSetting> {
   }
 
   Future<void> _loadCharacter() async {
-    final stored = await $settingsManager.getValue<String>(kAgentSkinKey);
+    final stored = await $settingsManager.getValue<String>(kAssistantSkinKey);
     if (!mounted) return;
     setState(() {
       // A skin stored by an older build may no longer have a catalog.
-      character = kAgentCharacters.contains(stored)
+      character = kAssistantCharacters.contains(stored)
           ? stored!
-          : kAgentDefaultSkin;
+          : kAssistantDefaultSkin;
     });
   }
 
@@ -44,12 +44,12 @@ class AssistantCharacterSettingState extends State<AssistantCharacterSetting> {
     setState(() {
       character = value;
     });
-    await $settingsManager.setValue(kAgentSkinKey, value);
+    await $settingsManager.setValue(kAssistantSkinKey, value);
   }
 
   @override
   Widget build(BuildContext context) {
-    // The agent only lives on desktops.
+    // The assistant only lives on desktops.
     if (!isDesktop) return const SizedBox.shrink();
 
     final s = S.of(context);
@@ -58,7 +58,7 @@ class AssistantCharacterSettingState extends State<AssistantCharacterSetting> {
       subtitle: s.assistantCharacterSubtitle,
       value: character,
       items: [
-        for (final name in kAgentCharacters)
+        for (final name in kAssistantCharacters)
           SettingsBoxComboBoxItem(value: name, title: name),
       ],
       onChanged: (newValue) {

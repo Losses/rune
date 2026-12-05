@@ -1871,19 +1871,19 @@
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Ligne ajoutée au résultat de la maintenance quand VACUUM n'a pas été exécuté."
   },
-  "agentNothingPlaying": "Rien n’est en lecture pour le moment.",
-  "agentOptionsPrompt": "Que voulez-vous que je fasse ?",
-  "agentOptionDance": "Danser au rythme de la musique",
-  "agentOptionNap": "Faire une sieste",
-  "agentOptionAnnounce": "Annoncer les changements de piste",
-  "agentAnnounceTrack": "Lecture en cours : {title} par {artist}",
-  "agentAnnounceTrackNoArtist": "Lecture en cours : {title}",
+  "assistantNothingPlaying": "Rien n’est en lecture pour le moment.",
+  "assistantOptionsPrompt": "Que voulez-vous que je fasse ?",
+  "assistantOptionDance": "Danser au rythme de la musique",
+  "assistantOptionNap": "Faire une sieste",
+  "assistantOptionAnnounce": "Annoncer les changements de piste",
+  "assistantAnnounceTrack": "Lecture en cours : {title} par {artist}",
+  "assistantAnnounceTrackNoArtist": "Lecture en cours : {title}",
   "assistant": "Assistant",
-  "assistantSubtitle": "L’agent de bureau à côté du lecteur.",
-  "assistantEnable": "Afficher l’agent de bureau",
+  "assistantSubtitle": "L’assistant de bureau à côté du lecteur.",
+  "assistantEnable": "Afficher l’assistant de bureau",
   "assistantEnableSubtitle": "Une fenêtre transparente où le personnage regarde la musique.",
   "assistantCharacter": "Personnage",
-  "assistantCharacterSubtitle": "Le personnage dessiné par la fenêtre de l’agent.",
+  "assistantCharacterSubtitle": "Le personnage dessiné par la fenêtre de l’assistant.",
   "assistantAnnounce": "Annoncer les changements de piste",
-  "assistantAnnounceSubtitle": "L’agent annonce le titre et l’artiste de chaque nouvelle piste dans sa bulle."
+  "assistantAnnounceSubtitle": "L’assistant annonce le titre et l’artiste de chaque nouvelle piste dans sa bulle."
 }

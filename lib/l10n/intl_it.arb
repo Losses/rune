@@ -1871,19 +1871,19 @@
   "@databaseMaintenanceVacuumSkipped": {
     "description": "Riga aggiunta al risultato della manutenzione quando VACUUM non è stato eseguito."
   },
-  "agentNothingPlaying": "Al momento non è in riproduzione nulla.",
-  "agentOptionsPrompt": "Cosa vuoi che faccia?",
-  "agentOptionDance": "Ballare a ritmo di musica",
-  "agentOptionNap": "Fare un pisolino",
-  "agentOptionAnnounce": "Annunciare i cambi di brano",
-  "agentAnnounceTrack": "In riproduzione: {title} di {artist}",
-  "agentAnnounceTrackNoArtist": "In riproduzione: {title}",
+  "assistantNothingPlaying": "Al momento non è in riproduzione nulla.",
+  "assistantOptionsPrompt": "Cosa vuoi che faccia?",
+  "assistantOptionDance": "Ballare a ritmo di musica",
+  "assistantOptionNap": "Fare un pisolino",
+  "assistantOptionAnnounce": "Annunciare i cambi di brano",
+  "assistantAnnounceTrack": "In riproduzione: {title} di {artist}",
+  "assistantAnnounceTrackNoArtist": "In riproduzione: {title}",
   "assistant": "Assistente",
-  "assistantSubtitle": "L’agente desktop accanto al lettore.",
-  "assistantEnable": "Mostra l’agente desktop",
+  "assistantSubtitle": "L’assistante desktop accanto al lettore.",
+  "assistantEnable": "Mostra l’assistante desktop",
   "assistantEnableSubtitle": "Una finestra trasparente con il personaggio che osserva la musica.",
   "assistantCharacter": "Personaggio",
-  "assistantCharacterSubtitle": "Il personaggio disegnato dalla finestra dell’agente.",
+  "assistantCharacterSubtitle": "Il personaggio disegnato dalla finestra dell’assistante.",
   "assistantAnnounce": "Annunciare i cambi di brano",
-  "assistantAnnounceSubtitle": "L’agente dice titolo e artista di ogni nuovo brano nella sua nuvoletta."
+  "assistantAnnounceSubtitle": "L’assistante dice titolo e artista di ogni nuovo brano nella sua nuvoletta."
 }

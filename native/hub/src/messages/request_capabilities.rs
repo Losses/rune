@@ -209,7 +209,7 @@ impl RequestCapabilities {
     /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
     /// request, the two relayed control requests, the request that reads the online lyrics
     /// setting, the collection export request, the local database maintenance request, and the two
-    /// desktop pet requests.
+    /// desktop assistant requests.
     const APPENDED_SINCE_2_0: usize = 17;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the

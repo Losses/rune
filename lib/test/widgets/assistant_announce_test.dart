@@ -9,8 +9,8 @@ import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/status.dart';
 import 'package:rune/utils/character.dart';
 import 'package:rune/utils/settings_manager.dart';
-import 'package:rune/widgets/agent/agent_announce.dart';
-import 'package:rune/widgets/agent/agent_bubble.dart';
+import 'package:rune/widgets/assistant/assistant_announce.dart';
+import 'package:rune/widgets/assistant/assistant_bubble.dart';
 
 PlaybackStatus _track({
   required String item,
@@ -39,9 +39,9 @@ void main() {
   late PlaybackStatusProvider status;
   late List<CharacterCommand> sent;
   late Character character;
-  late AgentBubbleController bubble;
+  late AssistantBubbleController bubble;
   late bool enabled;
-  late AgentAnnouncer announcer;
+  late AssistantAnnouncer announcer;
 
   setUp(() {
     messages = StreamController<RustSignalPack<PlaybackStatus>>.broadcast(
@@ -63,9 +63,9 @@ void main() {
       events: events.stream,
       frames: const Stream.empty(),
     );
-    bubble = AgentBubbleController();
+    bubble = AssistantBubbleController();
     enabled = true;
-    announcer = AgentAnnouncer(
+    announcer = AssistantAnnouncer(
       character: character,
       status: status,
       bubble: bubble,
@@ -98,9 +98,9 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(bubble.content, isA<AgentDialogueBubble>());
+    expect(bubble.content, isA<AssistantDialogueBubble>());
     expect(
-      (bubble.content! as AgentDialogueBubble).text,
+      (bubble.content! as AssistantDialogueBubble).text,
       'Now playing: Song by Artist',
     );
     expect(spoken(), ['Now playing: Song by Artist']);

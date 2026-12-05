@@ -6,7 +6,7 @@ import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
 import '../visualizer/visualizer_surface.dart';
 
-/// The energy above which the agent bounces, nods or steps, over the span the
+/// The energy above which the assistant bounces, nods or steps, over the span the
 /// Bellamy scene spreads its usual energy across (`scene.toml`'s Dance group).
 const double kGrooveBusyAt = 0.65;
 const double kGrooveGrooveAt = 0.3;
@@ -14,7 +14,7 @@ const double kGrooveKickAt = 0.5;
 const double _energyLow = 0.2;
 const double _energyHigh = 0.85;
 
-/// Picks the agent's next dance move from the music, the way the Bellamy scene
+/// Picks the assistant's next dance move from the music, the way the Bellamy scene
 /// picks its poses: above [kGrooveBusyAt] it bounces with a rare flourish, above
 /// [kGrooveGrooveAt] it nods and sways in cycles, and in a quiet passage it
 /// steps from side to side on a strong kick. A move starts only on a hit.
@@ -63,7 +63,7 @@ class GroovePicker {
   }
 }
 
-/// Drives the agent's dance from the visualizer's music signals.
+/// Drives the assistant's dance from the visualizer's music signals.
 ///
 /// The character runtime runs its pose machine without music; the groove lives
 /// here, queueing one catalog move per hit on the character's serial request
@@ -72,7 +72,7 @@ class GroovePicker {
 /// it starts and stops the engine, and the groove starts it at the character
 /// clock's own 20 ticks a second only when no surface is around, stopping it
 /// again on dispose only if it still owns it.
-class AgentGroove {
+class AssistantGroove {
   final Character _character;
   final Future<VisualizerStatusResponse> Function() _readStatus;
   final void Function(int fps) _startEngine;
@@ -91,7 +91,7 @@ class AgentGroove {
 
   /// Start watching the music for [character]. The injected readers and
   /// streams stand in for rinf's in tests.
-  AgentGroove({
+  AssistantGroove({
     required Character character,
     Stream<VisualizerFrameSignal>? frames,
     Stream<CharacterEvent>? events,
@@ -151,7 +151,7 @@ class AgentGroove {
       _pending = request.id;
       _pendingAge = 0;
     } on Object catch (error) {
-      warn$('Could not queue the agent dance move $move: $error');
+      warn$('Could not queue the assistant dance move $move: $error');
     } finally {
       _queuing = false;
     }
@@ -184,7 +184,7 @@ class AgentGroove {
     } on TimeoutException {
       // The next poll asks again.
     } on RequestFailure catch (failure) {
-      warn$('Could not read visualizer status for the agent: ${failure.detail}');
+      warn$('Could not read visualizer status for the assistant: ${failure.detail}');
     }
   }
 

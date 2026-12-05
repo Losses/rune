@@ -8,7 +8,7 @@ import 'widgets/assistant_enable_setting.dart';
 import 'widgets/assistant_character_setting.dart';
 import 'widgets/assistant_announce_setting.dart';
 
-/// The Assistant settings page: the desktop agent's enable toggle, character
+/// The Assistant settings page: the desktop assistant's enable toggle, character
 /// picker and track-announcement toggle.
 class SettingsAssistantPage extends StatelessWidget {
   const SettingsAssistantPage({super.key});

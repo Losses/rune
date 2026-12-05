@@ -7,7 +7,7 @@ import '../../bindings/bindings.dart';
 /// blocks of the Bellamy scene's state (`bellamy_blocks.glsl`).
 const int kBellamySheepBlockFloats = 256;
 
-/// The sheep's canvas in the original's pixels, as the agent shader draws it:
+/// The sheep's canvas in the original's pixels, as the assistant shader draws it:
 /// wide enough for the head and tail, tall enough for a bounce and a sleep.
 const double kBellamyCanvasWidth = 124;
 const double kBellamyCanvasHeight = 140;

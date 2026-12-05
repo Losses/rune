@@ -70,7 +70,7 @@ import 'config/shortcuts.dart';
 
 import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
-import 'widgets/agent/agent_window.dart';
+import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/visualizer/engine/shader_warmup.dart';
@@ -131,9 +131,9 @@ bool isWindows11 = false;
 late bool cafeMode;
 
 void main(List<String> arguments) async {
-  // The desktop agent lives in a second Flutter window. The windowing API is
+  // The desktop assistant lives in a second Flutter window. The windowing API is
   // experimental and off by default; turn it on before the binding starts so
-  // the agent window can be created. The kiosk's headless Linux has no display
+  // the assistant window can be created. The kiosk's headless Linux has no display
   // server and no second window.
   if (isDesktop && !isHeadlessLinux) {
     isWindowingEnabled = true;
@@ -393,7 +393,7 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
 
-  // The agent window shares these so it reads the same track and declares the
+  // The assistant window shares these so it reads the same track and declares the
   // same cover-color capability, without a second provider's side effects.
   final playingItemCapabilities = PlayingItemCapabilitiesProvider();
   final playbackStatus = PlaybackStatusProvider(
@@ -415,26 +415,26 @@ void main(List<String> arguments) async {
     appWindow.show();
   }
 
-  // The desktop agent watches the music from its own transparent window beside
+  // The desktop assistant watches the music from its own transparent window beside
   // the main one. It opens after the main window so it never takes the focus.
   // The Assistant settings page drives the enable setting live from here,
   // where the main window's playback provider is in scope.
   if (isDesktop && !isHeadlessLinux) {
-    Future<void> openAgent() async {
+    Future<void> openAssistant() async {
       final skin =
-          await settingsManager.getValue<String>(kAgentSkinKey) ??
-          kAgentDefaultSkin;
-      await openAgentWindow(status: playbackStatus, characterName: skin);
+          await settingsManager.getValue<String>(kAssistantSkinKey) ??
+          kAssistantDefaultSkin;
+      await openAssistantWindow(status: playbackStatus, characterName: skin);
     }
 
-    if (await settingsManager.getValue<bool>(kAgentEnabledKey) ?? true) {
-      unawaited(openAgent());
+    if (await settingsManager.getValue<bool>(kAssistantEnabledKey) ?? true) {
+      unawaited(openAssistant());
     }
-    settingsManager.listenValue<bool>(kAgentEnabledKey, (enabled) {
+    settingsManager.listenValue<bool>(kAssistantEnabledKey, (enabled) {
       if (enabled ?? true) {
-        unawaited(openAgent());
+        unawaited(openAssistant());
       } else {
-        unawaited($agentWindow?.dispose());
+        unawaited($assistantWindow?.dispose());
       }
     });
   }
@@ -584,15 +584,15 @@ void mainLoop(
     ],
     child: const Rune(),
   );
-  // The agent window renders as a side view of this same root tree. A second
+  // The assistant window renders as a side view of this same root tree. A second
   // runApp/runWidget would replace the root and detach the main window's view,
-  // blanking both windows, so the agent joins through a ViewAnchor instead. The
-  // main app widget is held constant so toggling the agent never rebuilds it.
+  // blanking both windows, so the assistant joins through a ViewAnchor instead. The
+  // main app widget is held constant so toggling the assistant never rebuilds it.
   runApp(
     ListenableBuilder(
-      listenable: $agentWindowHost,
+      listenable: $assistantWindowHost,
       builder: (_, __) =>
-          ViewAnchor(view: $agentWindowHost.window, child: mainApp),
+          ViewAnchor(view: $assistantWindowHost.window, child: mainApp),
     ),
   );
 }

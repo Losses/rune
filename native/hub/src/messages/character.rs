@@ -1,8 +1,8 @@
-//! The desktop pet's bridge to Dart, in the shape of the Microsoft Agent character object.
+//! The desktop assistant's bridge to Dart, in the shape of the Microsoft Agent character object.
 //!
 //! A command tells a character to do something now. The runtime queues it and answers with its
 //! handle. The character's own clock drives events and frames out through signals. That clock runs
-//! regardless of the visualizer worker's playing and visible gates. The pet window draws the pose a
+//! regardless of the visualizer worker's playing and visible gates. The assistant window draws the pose a
 //! frame carries, and the window package maps a `MoveTo` or `GestureAt` point onto the screen.
 
 use rinf::{DartSignal, RustSignal, SignalPiece};
@@ -156,7 +156,7 @@ pub struct CharacterCommandResponse {
     pub call_id: Option<u64>,
 }
 
-/// Read a character's properties and the animation names its catalog declares. The pet's width and
+/// Read a character's properties and the animation names its catalog declares. The assistant's width and
 /// height belong to the window that draws it, and its speed and popup commands come in a later
 /// package, so none of those are read here.
 #[derive(Serialize, Deserialize, DartSignal)]

@@ -4,7 +4,7 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/utils/character.dart';
-import 'package:rune/widgets/agent/agent_groove.dart';
+import 'package:rune/widgets/assistant/assistant_groove.dart';
 
 VisualizerFrameSignal _frame({
   double energy = 0,
@@ -134,12 +134,12 @@ void main() {
     });
   });
 
-  group('agent groove dance queue', () {
+  group('assistant groove dance queue', () {
     late StreamController<VisualizerFrameSignal> frames;
     late StreamController<CharacterEvent> events;
     late List<CharacterCommand> sent;
     late Character character;
-    late AgentGroove groove;
+    late AssistantGroove groove;
     var nextId = 1;
 
     setUp(() {
@@ -174,7 +174,7 @@ void main() {
     // Build the groove inside the fakeAsync zone so its stream subscriptions and
     // status timer are owned by that zone; `flushMicrotasks` then drains every
     // frame, event and queued-move continuation deterministically.
-    AgentGroove buildGroove() => AgentGroove(
+    AssistantGroove buildGroove() => AssistantGroove(
       character: character,
       frames: frames.stream,
       events: events.stream,
@@ -239,12 +239,12 @@ void main() {
     });
   });
 
-  group('agent groove engine ownership', () {
+  group('assistant groove engine ownership', () {
     test('starts the engine at the character clock when none runs', () {
       fakeAsync((async) {
         final starts = <int>[];
         final stops = <int>[];
-        final groove = AgentGroove(
+        final groove = AssistantGroove(
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
@@ -269,7 +269,7 @@ void main() {
         final starts = <int>[];
         final stops = <int>[];
         var surfaces = 1;
-        final groove = AgentGroove(
+        final groove = AssistantGroove(
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
@@ -286,7 +286,7 @@ void main() {
         // The surface leaves while the groove owns the engine: the dispose
         // must not stop the engine the surface still draws with.
         surfaces = 0;
-        final owner = AgentGroove(
+        final owner = AssistantGroove(
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
@@ -307,7 +307,7 @@ void main() {
     test('a running engine is left alone', () {
       fakeAsync((async) {
         final starts = <int>[];
-        final groove = AgentGroove(
+        final groove = AssistantGroove(
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),

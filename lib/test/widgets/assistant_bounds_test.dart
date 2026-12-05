@@ -1,30 +1,30 @@
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rune/widgets/agent/agent_bounds.dart';
+import 'package:rune/widgets/assistant/assistant_bounds.dart';
 
 void main() {
-  group('agent window layout', () {
+  group('assistant window layout', () {
     test('the character alone fills the window', () {
-      final layout = agentWindowLayout(characterSize: const Size(240, 220));
+      final layout = assistantWindowLayout(characterSize: const Size(240, 220));
       expect(layout.size, const Size(240, 220));
       expect(layout.characterBox, const Rect.fromLTWH(0, 0, 240, 220));
       expect(layout.bubbleBox, isNull);
     });
 
     test('a wider bubble grows the window and centers both boxes', () {
-      final layout = agentWindowLayout(
+      final layout = assistantWindowLayout(
         characterSize: const Size(240, 220),
         bubbleSize: const Size(340, 132),
       );
-      expect(layout.size, const Size(340, 220 + 132 + kAgentBubbleGap));
+      expect(layout.size, const Size(340, 220 + 132 + kAssistantBubbleGap));
       // The character keeps the bottom, centered under the wider bubble.
       expect(layout.characterBox, const Rect.fromLTWH(50, 146, 240, 220));
       expect(layout.bubbleBox, const Rect.fromLTWH(0, 0, 340, 132));
     });
 
     test('a narrower bubble does not shrink the character window', () {
-      final layout = agentWindowLayout(
+      final layout = assistantWindowLayout(
         characterSize: const Size(240, 220),
         bubbleSize: const Size(200, 100),
       );
@@ -59,8 +59,8 @@ void main() {
   });
 
   group('origin for layout change', () {
-    final oldLayout = agentWindowLayout(characterSize: const Size(240, 220));
-    final newLayout = agentWindowLayout(
+    final oldLayout = assistantWindowLayout(characterSize: const Size(240, 220));
+    final newLayout = assistantWindowLayout(
       characterSize: const Size(240, 220),
       bubbleSize: const Size(340, 132),
     );
@@ -88,7 +88,7 @@ void main() {
   });
 
   group('origin for character target', () {
-    final layout = agentWindowLayout(
+    final layout = assistantWindowLayout(
       characterSize: const Size(240, 220),
       bubbleSize: const Size(340, 132),
     );
@@ -106,7 +106,7 @@ void main() {
   });
 
   group('origin for command place', () {
-    final layout = agentWindowLayout(
+    final layout = assistantWindowLayout(
       characterSize: const Size(240, 220),
       bubbleSize: const Size(340, 132),
     );
@@ -159,7 +159,7 @@ void main() {
     });
 
     test('the character alone follows the place without a bubble', () {
-      final alone = agentWindowLayout(characterSize: const Size(240, 220));
+      final alone = assistantWindowLayout(characterSize: const Size(240, 220));
       final origin = originForCommandPlace(
         restCenter: const Offset(300, 300),
         place: const Offset(40, -20),

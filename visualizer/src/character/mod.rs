@@ -1,4 +1,4 @@
-//! The character runtime: a desktop pet's own animation catalog, request queue and clock.
+//! The character runtime: a desktop assistant's own animation catalog, request queue and clock.
 //!
 //! Each character brings its own list of animation names (see `characters/`); the runtime only
 //! knows the names the current character's catalog declares, and a `Play` of any other name is a
@@ -35,7 +35,7 @@ const GESTURE_TICKS: i32 = 21;
 /// renderer. A travel or a gesture turns the character toward its point.
 const FACING_LEFT: i32 = -1;
 const FACING_RIGHT: i32 = 1;
-/// The most terminal states the ledger keeps. A pet runs for weeks; older outcomes drop off and
+/// The most terminal states the ledger keeps. A assistant runs for weeks; older outcomes drop off and
 /// a `Wait` on them passes at once, the same as one on a target that already ended.
 const LEDGER_CAP: usize = 1024;
 

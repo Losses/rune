@@ -16,37 +16,37 @@ import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/locale.dart';
 import '../../utils/rune_log.dart';
-import 'agent_announce.dart';
-import 'agent_app.dart';
-import 'agent_bounds.dart';
-import 'agent_bubble.dart';
-import 'agent_groove.dart';
+import 'assistant_announce.dart';
+import 'assistant_app.dart';
+import 'assistant_bounds.dart';
+import 'assistant_bubble.dart';
+import 'assistant_groove.dart';
 
-/// The desktop agent window the app opened, if any. The app keeps it here so a
+/// The desktop assistant window the app opened, if any. The app keeps it here so a
 /// later package can dismiss it or attach its pointer and focus listeners.
-AgentWindow? $agentWindow;
+AssistantWindow? $assistantWindow;
 
-/// Holds the agent window's [Window] widget so the main app can render it as a
+/// Holds the assistant window's [Window] widget so the main app can render it as a
 /// side view of its own root tree.
 ///
 /// Flutter's binding has a single root element: a second `runWidget`/`runApp`
-/// call replaces the first tree and detaches its view, so the agent window must
+/// call replaces the first tree and detaches its view, so the assistant window must
 /// join the main window's tree through a [ViewAnchor] instead of booting its own
 /// root. The main app listens to this host and mounts [window] in the anchor's
-/// view slot; the agent window sets it on open and clears it on dispose.
-class AgentWindowHost extends ChangeNotifier {
+/// view slot; the assistant window sets it on open and clears it on dispose.
+class AssistantWindowHost extends ChangeNotifier {
   Widget? _window;
 
-  /// The agent window's widget to render beside the main window, or null.
+  /// The assistant window's widget to render beside the main window, or null.
   Widget? get window => _window;
 
-  /// Mount [window] as the agent's side view.
+  /// Mount [window] as the assistant's side view.
   void attach(Widget window) {
     _window = window;
     notifyListeners();
   }
 
-  /// Drop the agent's side view from the tree.
+  /// Drop the assistant's side view from the tree.
   void detach() {
     if (_window == null) return;
     _window = null;
@@ -54,29 +54,29 @@ class AgentWindowHost extends ChangeNotifier {
   }
 }
 
-/// The host the main app's root [ViewAnchor] reads to show the agent window.
-final AgentWindowHost $agentWindowHost = AgentWindowHost();
+/// The host the main app's root [ViewAnchor] reads to show the assistant window.
+final AssistantWindowHost $assistantWindowHost = AssistantWindowHost();
 
-/// Open the desktop agent window on a desktop that can show a second window.
+/// Open the desktop assistant window on a desktop that can show a second window.
 /// Does nothing on the kiosk's headless Linux or off desktop. [status] is the
-/// main window's playback provider, shared so the agent reads the same track.
-Future<void> openAgentWindow({
+/// main window's playback provider, shared so the assistant reads the same track.
+Future<void> openAssistantWindow({
   required PlaybackStatusProvider status,
   String characterName = 'Bellamy',
 }) async {
-  if ($agentWindow != null) return;
-  $agentWindow = await AgentWindow.open(
+  if ($assistantWindow != null) return;
+  $assistantWindow = await AssistantWindow.open(
     status: status,
     characterName: characterName,
   );
 }
 
-/// The content size of the agent window, in logical pixels. The sheep's canvas
+/// The content size of the assistant window, in logical pixels. The sheep's canvas
 /// (see kBellamyCanvasWidth) is drawn into this box; the window itself is transparent
 /// around it.
-const Size kAgentWindowSize = Size(240, 220);
+const Size kAssistantWindowSize = Size(240, 220);
 
-/// The transparent, frameless, always-on-top window the desktop agent lives in.
+/// The transparent, frameless, always-on-top window the desktop assistant lives in.
 ///
 /// It is a second Flutter window beside the main Rune window, created through
 /// Flutter's experimental multi-window API and configured through nativeapi
@@ -86,27 +86,27 @@ const Size kAgentWindowSize = Size(240, 220);
 /// from the main window.
 ///
 /// The window hosts the character and its bubble together, sized by
-/// [AgentWindowLayout]. A click toggles the now-playing card, a double click the
+/// [AssistantWindowLayout]. A click toggles the now-playing card, a double click the
 /// options, a drag moves the window (clamped to the display work area), and a
 /// lost focus hides the bubble. A command-driven travel (MoveTo) moves the
 /// window with the character, clamped the same way. The groove dances to the
 /// visualizer's music and the announcer speaks each new track while the announce
 /// setting is on.
-class AgentWindow {
+class AssistantWindow {
   WindowController? _controller;
   native.Window? _nativeWindow;
   Character? _character;
   String _characterName = 'Bellamy';
   bool _disposed = false;
 
-  final AgentBubbleController _bubble = AgentBubbleController();
-  AgentGroove? _groove;
-  AgentAnnouncer? _announcer;
+  final AssistantBubbleController _bubble = AssistantBubbleController();
+  AssistantGroove? _groove;
+  AssistantAnnouncer? _announcer;
   StreamSubscription? _announceSetting;
   StreamSubscription<CharacterFrameSignal>? _commandFrames;
   native.ListenerId? _nativeListener;
-  AgentWindowLayout _layout = agentWindowLayout(
-    characterSize: kAgentWindowSize,
+  AssistantWindowLayout _layout = assistantWindowLayout(
+    characterSize: kAssistantWindowSize,
   );
   bool _announceEnabled = false;
 
@@ -116,45 +116,45 @@ class AgentWindow {
   Offset? _restCenter;
   (double, double)? _lastPlace;
 
-  /// The Flutter window controller backing the agent window, once opened.
+  /// The Flutter window controller backing the assistant window, once opened.
   WindowController? get controller => _controller;
 
-  /// The native window backing the agent window, once opened.
+  /// The native window backing the assistant window, once opened.
   native.Window? get nativeWindow => _nativeWindow;
 
   /// The character the window draws, once loaded.
   Character? get character => _character;
 
-  /// The bubble the agent shows, if any.
-  AgentBubbleController get bubble => _bubble;
+  /// The bubble the assistant shows, if any.
+  AssistantBubbleController get bubble => _bubble;
 
-  /// Whether the agent announces track changes right now.
+  /// Whether the assistant announces track changes right now.
   bool get announceEnabled => _announceEnabled;
 
   /// Whether the window is open.
   bool get isOpen => _controller != null && !_disposed;
 
-  /// Bring up the agent window and load [characterName] into it.
+  /// Bring up the assistant window and load [characterName] into it.
   ///
   /// Returns the opened window, or null when the platform cannot create a
   /// second window (the kiosk's headless Linux, or a platform without the
   /// windowing API). A failure here is logged and leaves the app running.
-  static Future<AgentWindow?> open({
+  static Future<AssistantWindow?> open({
     required PlaybackStatusProvider status,
     String characterName = 'Bellamy',
   }) async {
-    final window = AgentWindow._();
+    final window = AssistantWindow._();
     try {
       await window._open(status, characterName);
       return window;
     } on Object catch (error) {
-      warn$('Could not open the desktop agent window: $error');
+      warn$('Could not open the desktop assistant window: $error');
       await window.dispose();
       return null;
     }
   }
 
-  AgentWindow._();
+  AssistantWindow._();
 
   Future<void> _open(
     PlaybackStatusProvider status,
@@ -165,17 +165,17 @@ class AgentWindow {
     _character = character;
 
     _announceEnabled =
-        await $settingsManager.getValue<bool>(kAgentAnnounceTrackKey) ?? false;
+        await $settingsManager.getValue<bool>(kAssistantAnnounceTrackKey) ?? false;
     _announceSetting = $settingsManager.listenValue<bool>(
-      kAgentAnnounceTrackKey,
+      kAssistantAnnounceTrackKey,
       (value) => _announceEnabled = value ?? false,
     );
 
-    _layout = agentWindowLayout(characterSize: kAgentWindowSize);
+    _layout = assistantWindowLayout(characterSize: kAssistantWindowSize);
     final controller = WindowController(
       size: _layout.size,
       title: characterName,
-      delegate: _AgentWindowDelegate(onClose: () => unawaited(dispose())),
+      delegate: _AssistantWindowDelegate(onClose: () => unawaited(dispose())),
     );
     _controller = controller;
 
@@ -189,15 +189,15 @@ class AgentWindow {
     _bubble.addListener(_onBubbleChanged);
     _commandFrames = character.frames.listen(_onCommandFrame);
 
-    final locale = _agentLocale();
-    $agentWindowHost.attach(
+    final locale = _assistantLocale();
+    $assistantWindowHost.attach(
       Window(
         controller: controller,
-        child: AgentApp(
+        child: AssistantApp(
           character: character,
           bubble: _bubble,
           status: status,
-          characterSize: kAgentWindowSize,
+          characterSize: kAssistantWindowSize,
           locale: locale,
           onDrag: _dragBy,
           announceEnabled: () => _announceEnabled,
@@ -206,8 +206,8 @@ class AgentWindow {
       ),
     );
 
-    _groove = AgentGroove(character: character);
-    _announcer = AgentAnnouncer(
+    _groove = AssistantGroove(character: character);
+    _announcer = AssistantAnnouncer(
       character: character,
       status: status,
       bubble: _bubble,
@@ -226,7 +226,7 @@ class AgentWindow {
     window.setFrameless(true);
     window.isAlwaysOnTop = true;
     window.isVisibleInTaskbar = false;
-    // The agent watches the music; it must not take focus from the main window.
+    // The assistant watches the music; it must not take focus from the main window.
     window.isNonActivating = true;
     _restAtBottomRight(window);
   }
@@ -264,8 +264,8 @@ class AgentWindow {
     final controller = _controller;
     if (controller == null) return;
     final oldLayout = _layout;
-    final newLayout = agentWindowLayout(
-      characterSize: kAgentWindowSize,
+    final newLayout = assistantWindowLayout(
+      characterSize: kAssistantWindowSize,
       bubbleSize: _bubble.content?.boxSize,
     );
     _layout = newLayout;
@@ -290,7 +290,7 @@ class AgentWindow {
   }
 
   /// Follow a command-driven travel: the runtime's place is measured from where
-  /// the character rested, and the whole window — the agent and its bubble —
+  /// the character rested, and the whole window — the assistant and its bubble —
   /// clamps to the display work area, the same as the drag path.
   void _onCommandFrame(CharacterFrameSignal frame) {
     if (_disposed || !frame.visible) return;
@@ -365,7 +365,7 @@ class AgentWindow {
 
   void _setAnnounce(bool value) {
     _announceEnabled = value;
-    unawaited($settingsManager.setValue(kAgentAnnounceTrackKey, value));
+    unawaited($settingsManager.setValue(kAssistantAnnounceTrackKey, value));
   }
 
   /// The display the window sits on, or the primary when none contains it.
@@ -391,7 +391,7 @@ class AgentWindow {
     return match ?? manager.getPrimary();
   }
 
-  Locale _agentLocale() {
+  Locale _assistantLocale() {
     final override = resolveAppLocaleOverride(
       appTheme.locale,
       AppLocalizations.supportedLocales,
@@ -407,10 +407,10 @@ class AgentWindow {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    if ($agentWindow == this) $agentWindow = null;
+    if ($assistantWindow == this) $assistantWindow = null;
     // Drop the side view first; the awaits below let the tree unmount it before
     // the controller destroys the native window at the end.
-    $agentWindowHost.detach();
+    $assistantWindowHost.detach();
 
     _bubble.removeListener(_onBubbleChanged);
     _groove?.dispose();
@@ -433,18 +433,18 @@ class AgentWindow {
       await character?.hide();
       await Characters().unload(_characterName);
     } on Object catch (error) {
-      warn$('Could not unload the desktop agent: $error');
+      warn$('Could not unload the desktop assistant: $error');
     }
     controller?.destroy();
   }
 }
 
-/// The agent window's lifecycle delegate. Closing the agent window dismisses the
-/// agent and releases its groove, announcer and bubble.
-class _AgentWindowDelegate extends WindowControllerDelegate {
+/// The assistant window's lifecycle delegate. Closing the assistant window dismisses the
+/// assistant and releases its groove, announcer and bubble.
+class _AssistantWindowDelegate extends WindowControllerDelegate {
   final void Function() onClose;
 
-  _AgentWindowDelegate({required this.onClose});
+  _AssistantWindowDelegate({required this.onClose});
 
   @override
   void onWindowCloseRequested(WindowController controller) {

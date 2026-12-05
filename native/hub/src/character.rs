@@ -1,4 +1,4 @@
-//! The desktop pet host: the characters the app drives and the thread that runs their clocks.
+//! The desktop assistant host: the characters the app drives and the thread that runs their clocks.
 //!
 //! A [`CharacterRuntime`] is not `Send` (its driver and its event sink are not), so it lives on one
 //! thread of its own, as the visualizer worker does. Commands reach that thread over a channel and

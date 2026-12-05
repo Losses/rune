@@ -10,12 +10,12 @@ import '../../bindings/bindings.dart';
 import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
 import '../visualizer/engine/tier_frame_pace.dart';
-import 'agent_bellamy.dart';
+import 'assistant_bellamy.dart';
 
-/// The asset of the shader that draws the agent's sheep alone, on transparency.
-const String kAgentSheepShaderAsset = 'lib/shaders/agent/bellamy_agent.frag';
+/// The asset of the shader that draws the assistant's sheep alone, on transparency.
+const String kAssistantSheepShaderAsset = 'lib/shaders/assistant/bellamy_assistant.frag';
 
-/// Draws the character the agent window hosts, from the poses its clock
+/// Draws the character the assistant window hosts, from the poses its clock
 /// produces ([Character.frames]).
 ///
 /// The poses arrive at the character clock's 20 ticks a second; between two of
@@ -27,21 +27,21 @@ const String kAgentSheepShaderAsset = 'lib/shaders/agent/bellamy_agent.frag';
 /// The art faces left; when a frame says the character faces right the view
 /// mirrors it horizontally, so it faces the way it walks. Only the character
 /// flips — the bubble is a sibling of this view and never mirrors.
-class AgentCharacterView extends StatefulWidget {
+class AssistantCharacterView extends StatefulWidget {
   final Character character;
   final double targetFps;
 
-  const AgentCharacterView({
+  const AssistantCharacterView({
     super.key,
     required this.character,
     this.targetFps = 30,
   });
 
   @override
-  State<AgentCharacterView> createState() => _AgentCharacterViewState();
+  State<AssistantCharacterView> createState() => _AssistantCharacterViewState();
 }
 
-class _AgentCharacterViewState extends State<AgentCharacterView>
+class _AssistantCharacterViewState extends State<AssistantCharacterView>
     with SingleTickerProviderStateMixin {
   final Stopwatch _clock = Stopwatch()..start();
   final ValueNotifier<Float32List> _blocks = ValueNotifier(Float32List(0));
@@ -72,13 +72,13 @@ class _AgentCharacterViewState extends State<AgentCharacterView>
 
   Future<void> _loadShader() async {
     try {
-      final program = await ui.FragmentProgram.fromAsset(kAgentSheepShaderAsset);
+      final program = await ui.FragmentProgram.fromAsset(kAssistantSheepShaderAsset);
       if (_disposed) return;
       setState(() {
         _shader = program.fragmentShader();
       });
     } on Object catch (error) {
-      warn$('Could not load the agent sheep shader: $error');
+      warn$('Could not load the assistant sheep shader: $error');
     }
   }
 
@@ -129,7 +129,7 @@ class _AgentCharacterViewState extends State<AgentCharacterView>
         child: child,
       ),
       child: CustomPaint(
-        painter: _AgentSheepPainter(
+        painter: _AssistantSheepPainter(
           shader: _shader,
           blocks: _blocks,
           pixelRatio: pixelRatio,
@@ -140,12 +140,12 @@ class _AgentCharacterViewState extends State<AgentCharacterView>
   }
 }
 
-class _AgentSheepPainter extends CustomPainter {
+class _AssistantSheepPainter extends CustomPainter {
   final ui.FragmentShader? shader;
   final ValueNotifier<Float32List> blocks;
   final double pixelRatio;
 
-  _AgentSheepPainter({
+  _AssistantSheepPainter({
     required this.shader,
     required this.blocks,
     required this.pixelRatio,
@@ -173,6 +173,6 @@ class _AgentSheepPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _AgentSheepPainter oldDelegate) =>
+  bool shouldRepaint(covariant _AssistantSheepPainter oldDelegate) =>
       oldDelegate.shader != shader || oldDelegate.pixelRatio != pixelRatio;
 }

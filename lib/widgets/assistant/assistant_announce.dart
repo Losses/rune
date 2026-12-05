@@ -5,9 +5,9 @@ import '../../l10n/app_localizations.dart';
 import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
-import 'agent_bubble.dart';
+import 'assistant_bubble.dart';
 
-/// Announces each new track in the agent's bubble, the way the Microsoft Agent
+/// Announces each new track in the assistant's bubble, the way the Microsoft Agent
 /// character speaks a balloon.
 ///
 /// A track change is the playing [PlaybackStatusProvider.playbackStatus]'s item
@@ -15,10 +15,10 @@ import 'agent_bubble.dart';
 /// dialogue bubble and queues the character's speak request; the bubble hides
 /// again when that request completes. The injected getters stand in for the
 /// stored setting and the app locale in tests.
-class AgentAnnouncer {
+class AssistantAnnouncer {
   final Character _character;
   final PlaybackStatusProvider _status;
-  final AgentBubbleController _bubble;
+  final AssistantBubbleController _bubble;
   final bool Function() _enabled;
   final AppLocalizations Function() _l10n;
 
@@ -28,10 +28,10 @@ class AgentAnnouncer {
   bool _disposed = false;
 
   /// Start watching [status] for track changes on behalf of [character].
-  AgentAnnouncer({
+  AssistantAnnouncer({
     required Character character,
     required PlaybackStatusProvider status,
-    required AgentBubbleController bubble,
+    required AssistantBubbleController bubble,
     required bool Function() enabled,
     required AppLocalizations Function() l10n,
     Stream<CharacterEvent>? events,
@@ -65,9 +65,9 @@ class AgentAnnouncer {
     final artist = playback.artist;
     final s = _l10n();
     final text = artist == null || artist.isEmpty
-        ? s.agentAnnounceTrackNoArtist(title)
-        : s.agentAnnounceTrack(title, artist);
-    _bubble.show(AgentDialogueBubble(text));
+        ? s.assistantAnnounceTrackNoArtist(title)
+        : s.assistantAnnounceTrack(title, artist);
+    _bubble.show(AssistantDialogueBubble(text));
     unawaited(_speak(text));
   }
 
@@ -77,7 +77,7 @@ class AgentAnnouncer {
       if (_disposed) return;
       _pendingSpeak = request.id;
     } on Object catch (error) {
-      warn$('Could not queue the agent track announcement: $error');
+      warn$('Could not queue the assistant track announcement: $error');
     }
   }
 
@@ -86,7 +86,7 @@ class AgentAnnouncer {
     if (event is CharacterEventRequestComplete &&
         event.id.toInt() == _pendingSpeak) {
       _pendingSpeak = null;
-      if (_bubble.content is AgentDialogueBubble) _bubble.hide();
+      if (_bubble.content is AssistantDialogueBubble) _bubble.hide();
     }
   }
 }

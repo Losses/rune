@@ -20,10 +20,10 @@ import '../../utils/process_cover_art_path.dart';
 import '../../utils/rune_log.dart';
 import '../playback_controller/playback_mode_button.dart';
 
-/// What the agent's bubble shows. One mechanism opens, sizes and dismisses all
+/// What the assistant's bubble shows. One mechanism opens, sizes and dismisses all
 /// of them: the media card, the dialogue and the options.
-sealed class AgentBubbleContent {
-  const AgentBubbleContent();
+sealed class AssistantBubbleContent {
+  const AssistantBubbleContent();
 
   /// The box the bubble occupies above the character, in logical pixels.
   Size get boxSize;
@@ -31,18 +31,18 @@ sealed class AgentBubbleContent {
 
 /// The now-playing card: the cover, the title and artist, the position and the
 /// transport controls, as the reference card lays them out.
-class AgentMediaBubble extends AgentBubbleContent {
-  const AgentMediaBubble();
+class AssistantMediaBubble extends AssistantBubbleContent {
+  const AssistantMediaBubble();
 
   @override
   Size get boxSize => const Size(340, 132);
 }
 
 /// A line of speech, as an announcement or a greeting.
-class AgentDialogueBubble extends AgentBubbleContent {
+class AssistantDialogueBubble extends AssistantBubbleContent {
   final String text;
 
-  const AgentDialogueBubble(this.text);
+  const AssistantDialogueBubble(this.text);
 
   @override
   Size get boxSize => const Size(260, 110);
@@ -50,13 +50,13 @@ class AgentDialogueBubble extends AgentBubbleContent {
 
 /// One choice in the options bubble. A checkbox carries a square marker and
 /// toggles; a radio carries the crystal ball and selects one of its group.
-class AgentOption {
+class AssistantOption {
   final String label;
   final bool checkbox;
   final bool selected;
   final void Function(bool selected)? onChanged;
 
-  const AgentOption({
+  const AssistantOption({
     required this.label,
     this.checkbox = false,
     this.selected = false,
@@ -65,25 +65,25 @@ class AgentOption {
 }
 
 /// A prompt with choices, as the reference letter lays them out.
-class AgentOptionsBubble extends AgentBubbleContent {
+class AssistantOptionsBubble extends AssistantBubbleContent {
   final String prompt;
-  final List<AgentOption> options;
+  final List<AssistantOption> options;
 
-  const AgentOptionsBubble({required this.prompt, required this.options});
+  const AssistantOptionsBubble({required this.prompt, required this.options});
 
   @override
   Size get boxSize => const Size(280, 190);
 }
 
-/// Holds the bubble the agent shows, if any. The window watches it to grow and
+/// Holds the bubble the assistant shows, if any. The window watches it to grow and
 /// clamp itself; a click toggles it and a lost focus hides it.
-class AgentBubbleController extends ChangeNotifier {
-  AgentBubbleContent? _content;
+class AssistantBubbleController extends ChangeNotifier {
+  AssistantBubbleContent? _content;
 
-  AgentBubbleContent? get content => _content;
+  AssistantBubbleContent? get content => _content;
   bool get isOpen => _content != null;
 
-  void show(AgentBubbleContent content) {
+  void show(AssistantBubbleContent content) {
     _content = content;
     notifyListeners();
   }
@@ -95,7 +95,7 @@ class AgentBubbleController extends ChangeNotifier {
   }
 
   /// Open [content], or close the bubble when one of its kind is already open.
-  void toggle(AgentBubbleContent content) {
+  void toggle(AssistantBubbleContent content) {
     if (_content != null && _content.runtimeType == content.runtimeType) {
       hide();
     } else {
@@ -106,18 +106,18 @@ class AgentBubbleController extends ChangeNotifier {
 
 /// The bubble itself: a pale speech box with a tail for dialogue and options,
 /// a plain cream card for the media. It fills the box the layout gave it.
-class AgentBubble extends StatelessWidget {
-  final AgentBubbleContent content;
+class AssistantBubble extends StatelessWidget {
+  final AssistantBubbleContent content;
 
-  const AgentBubble({super.key, required this.content});
+  const AssistantBubble({super.key, required this.content});
 
   @override
   Widget build(BuildContext context) {
     final content = this.content;
     return switch (content) {
-      AgentMediaBubble() => const _MediaCard(),
-      AgentDialogueBubble() => _SpeechBox(child: _Dialogue(text: content.text)),
-      AgentOptionsBubble() => _SpeechBox(
+      AssistantMediaBubble() => const _MediaCard(),
+      AssistantDialogueBubble() => _SpeechBox(child: _Dialogue(text: content.text)),
+      AssistantOptionsBubble() => _SpeechBox(
         child: _Options(prompt: content.prompt, options: content.options),
       ),
     };
@@ -215,7 +215,7 @@ class _Dialogue extends StatelessWidget {
 
 class _Options extends StatelessWidget {
   final String prompt;
-  final List<AgentOption> options;
+  final List<AssistantOption> options;
 
   const _Options({required this.prompt, required this.options});
 
@@ -242,7 +242,7 @@ class _Options extends StatelessWidget {
 }
 
 class _OptionRow extends StatelessWidget {
-  final AgentOption option;
+  final AssistantOption option;
 
   const _OptionRow({required this.option});
 
@@ -391,7 +391,7 @@ class _MediaCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    title ?? S.of(context).agentNothingPlaying,
+                    title ?? S.of(context).assistantNothingPlaying,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -485,7 +485,7 @@ class _CoverState extends State<_Cover> {
         setState(() => _local = local);
       }
     } on Object catch (error) {
-      warn$('Could not load the agent cover art: $error');
+      warn$('Could not load the assistant cover art: $error');
       if (mounted && generation == _generation) {
         setState(() => _local = null);
       }
@@ -552,7 +552,7 @@ class _TransportRow extends StatelessWidget {
           onPressed: playing ? playPause : playPlay,
         ),
         _CardButton(icon: Symbols.skip_next, onPressed: playNext),
-        AgentLikeButton(
+        AssistantLikeButton(
           item: context.watch<PlaybackStatusProvider>().playingItem,
         ),
       ],
@@ -600,12 +600,12 @@ class _CardButtonState extends State<_CardButton> {
 /// The card's heart: it reads the item's like and writes its toggle, without
 /// the main window's capability providers. The injected readers stand in for
 /// rinf's in tests.
-class AgentLikeButton extends StatefulWidget {
+class AssistantLikeButton extends StatefulWidget {
   final PlayingItem? item;
   final Future<bool> Function(PlayingItem item)? fetchLiked;
   final Future<bool> Function(PlayingItem item, bool liked)? writeLiked;
 
-  const AgentLikeButton({
+  const AssistantLikeButton({
     super.key,
     required this.item,
     this.fetchLiked,
@@ -613,10 +613,10 @@ class AgentLikeButton extends StatefulWidget {
   });
 
   @override
-  State<AgentLikeButton> createState() => _AgentLikeButtonState();
+  State<AssistantLikeButton> createState() => _AssistantLikeButtonState();
 }
 
-class _AgentLikeButtonState extends State<AgentLikeButton> {
+class _AssistantLikeButtonState extends State<AssistantLikeButton> {
   bool _liked = false;
   int _generation = 0;
 
@@ -627,7 +627,7 @@ class _AgentLikeButtonState extends State<AgentLikeButton> {
   }
 
   @override
-  void didUpdateWidget(covariant AgentLikeButton oldWidget) {
+  void didUpdateWidget(covariant AssistantLikeButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.item != widget.item) {
       _liked = false;
@@ -645,7 +645,7 @@ class _AgentLikeButtonState extends State<AgentLikeButton> {
         setState(() => _liked = liked);
       }
     } on Object catch (error) {
-      warn$('Could not read the like of the agent track: $error');
+      warn$('Could not read the like of the assistant track: $error');
     }
   }
 
@@ -660,7 +660,7 @@ class _AgentLikeButtonState extends State<AgentLikeButton> {
         setState(() => _liked = liked);
       }
     } on Object catch (error) {
-      warn$('Could not set the like of the agent track: $error');
+      warn$('Could not set the like of the assistant track: $error');
     }
   }
 

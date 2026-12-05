@@ -23,8 +23,8 @@ class VisualizerSurface extends StatefulWidget {
   final VisualizerController controller;
 
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
-  /// surface starts and stops it, and the desktop agent's groove starts it only
-  /// while none is mounted (see `AgentGroove`).
+  /// surface starts and stops it, and the desktop assistant's groove starts it only
+  /// while none is mounted (see `AssistantGroove`).
   static int active = 0;
 
   const VisualizerSurface({super.key, required this.controller});

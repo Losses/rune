@@ -6,8 +6,8 @@ import '../../../widgets/settings/settings_box_toggle.dart';
 import '../../../constants/configurations.dart';
 import '../../../constants/settings_manager.dart';
 
-/// The toggle that shows or hides the desktop agent. It persists the choice;
-/// the app opens or closes the agent window as the setting changes.
+/// The toggle that shows or hides the desktop assistant. It persists the choice;
+/// the app opens or closes the assistant window as the setting changes.
 class AssistantEnableSetting extends StatefulWidget {
   const AssistantEnableSetting({super.key});
 
@@ -16,40 +16,40 @@ class AssistantEnableSetting extends StatefulWidget {
 }
 
 class AssistantEnableSettingState extends State<AssistantEnableSetting> {
-  bool agentEnabled = true;
+  bool assistantEnabled = true;
 
   @override
   void initState() {
     super.initState();
-    if (isDesktop) _loadAgentEnabled();
+    if (isDesktop) _loadAssistantEnabled();
   }
 
-  Future<void> _loadAgentEnabled() async {
-    final stored = await $settingsManager.getValue<bool>(kAgentEnabledKey);
+  Future<void> _loadAssistantEnabled() async {
+    final stored = await $settingsManager.getValue<bool>(kAssistantEnabledKey);
     if (!mounted) return;
     setState(() {
-      agentEnabled = stored ?? true;
+      assistantEnabled = stored ?? true;
     });
   }
 
-  Future<void> _updateAgentEnabled(bool value) async {
+  Future<void> _updateAssistantEnabled(bool value) async {
     setState(() {
-      agentEnabled = value;
+      assistantEnabled = value;
     });
-    await $settingsManager.setValue(kAgentEnabledKey, value);
+    await $settingsManager.setValue(kAssistantEnabledKey, value);
   }
 
   @override
   Widget build(BuildContext context) {
-    // The agent only lives on desktops.
+    // The assistant only lives on desktops.
     if (!isDesktop) return const SizedBox.shrink();
 
     final s = S.of(context);
     return SettingsBoxToggle(
       title: s.assistantEnable,
       subtitle: s.assistantEnableSubtitle,
-      value: agentEnabled,
-      onChanged: _updateAgentEnabled,
+      value: assistantEnabled,
+      onChanged: _updateAssistantEnabled,
     );
   }
 }
