@@ -2064,5 +2064,18 @@
         "type": "String"
       }
     }
-  }
+  },
+  "appleMusicSyncWaitingFolders": "{count, plural, other{Rune 已請求 Apple Music 建立以下資料夾，但 Apple Music 尚未顯示，因此其中的播放列表暫未在 Apple Music 上建立：{names}。Apple Music 顯示後即會建立。如不想再等，可在 Rune 中把這些播放列表移到其他分組。}}",
+  "@appleMusicSyncWaitingFolders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingMixesPlaylist": "Rune 已請求 Apple Music 建立 Rune Mixes 播放列表，但 Apple Music 尚未顯示，因此 Mix 中的歌曲暫未同步。Apple Music 顯示後即會同步。如不想再等，可關閉「同步 Mix 到 Apple Music」。",
+  "@appleMusicSyncWaitingMixesPlaylist": {}
 }

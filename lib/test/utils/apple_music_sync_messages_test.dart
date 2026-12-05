@@ -23,6 +23,8 @@ AppleMusicSyncSummary _summary({
   bool accountChanged = false,
   int unconfirmedTracks = 0,
   List<String> waitingPlaylists = const [],
+  List<String> waitingFolders = const [],
+  bool waitingMixesPlaylist = false,
 }) => AppleMusicSyncSummary(
   likesPushed: changed,
   unlikesPushed: changed,
@@ -49,6 +51,8 @@ AppleMusicSyncSummary _summary({
   accountChanged: accountChanged,
   unconfirmedTracks: unconfirmedTracks,
   waitingPlaylists: waitingPlaylists,
+  waitingFolders: waitingFolders,
+  waitingMixesPlaylist: waitingMixesPlaylist,
 );
 
 void main() {
@@ -164,13 +168,57 @@ void main() {
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
       );
       expect(
-        appleMusicSyncReport(
-          zhHans,
-          _summary(waitingPlaylists: ['公路', '健身']),
-        ),
+        appleMusicSyncReport(zhHans, _summary(waitingPlaylists: ['公路', '健身'])),
         'Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此'
         '暂未同步：公路、健身。Apple Music 显示后即会同步。如不想再等，可在 Rune '
         '中删除对应的播放列表。',
+      );
+    });
+
+    test('names the folders asked of Apple that it does not show yet', () {
+      expect(
+        appleMusicSyncReport(_en, _summary(waitingFolders: ['Work'])),
+        'Rune asked Apple Music to make this folder, but Apple Music has not '
+        'shown it yet, so the playlists in it are not made on Apple Music: '
+        'Work. They are made once Apple Music shows it. To stop waiting, move '
+        'them to another group in Rune.',
+      );
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(waitingFolders: ['Work', 'Work / Focus']),
+        ),
+        'Rune asked Apple Music to make these folders, but Apple Music has not '
+        'shown them yet, so the playlists in them are not made on Apple '
+        'Music: Work, Work / Focus. They are made once Apple Music shows '
+        'them. To stop waiting, move them to another group in Rune.',
+      );
+      final zhHans = lookupAppLocalizations(
+        const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
+      );
+      expect(
+        appleMusicSyncReport(zhHans, _summary(waitingFolders: ['工作', '学习'])),
+        'Rune 已请求 Apple Music 创建以下文件夹，但 Apple Music 尚未显示，因此'
+        '其中的播放列表暂未在 Apple Music 上创建：工作、学习。Apple Music 显示后'
+        '即会创建。如不想再等，可在 Rune 中把这些播放列表移到其他分组。',
+      );
+    });
+
+    test('tells of the playlist of mixes asked of Apple that it does not '
+        'show yet, and how to stop waiting', () {
+      expect(
+        appleMusicSyncReport(_en, _summary(waitingMixesPlaylist: true)),
+        'Rune asked Apple Music to make the Rune Mixes playlist, but Apple '
+        'Music has not shown it yet, so the songs of your mixes are not '
+        'synced. They sync once Apple Music shows it. To stop waiting, turn '
+        'off Sync Mixes to Apple Music.',
+      );
+      final zh = lookupAppLocalizations(const Locale('zh'));
+      expect(
+        appleMusicSyncReport(zh, _summary(waitingMixesPlaylist: true)),
+        'Rune 已請求 Apple Music 建立 Rune Mixes 播放列表，但 Apple Music 尚未'
+        '顯示，因此 Mix 中的歌曲暫未同步。Apple Music 顯示後即會同步。如不想'
+        '再等，可關閉「同步 Mix 到 Apple Music」。',
       );
     });
 

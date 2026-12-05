@@ -116,6 +116,8 @@ AppleMusicSyncSummary _summary({
   accountChanged: false,
   unconfirmedTracks: 0,
   waitingPlaylists: const [],
+  waitingFolders: const [],
+  waitingMixesPlaylist: false,
 );
 
 SyncAppleMusicLibraryResponse _ended({
