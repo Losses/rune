@@ -116,6 +116,45 @@ async fn rating_writes_are_idempotent_so_server_errors_are_retried() {
     assert_eq!(server.seen_for("PUT", "/v1/me/ratings/songs/300").len(), 2);
 }
 
+/// A write whose earlier attempt may have been made fails as that attempt did, though a retry
+/// was refused since: the refusal of a retry does not tell the first attempt was not made.
+#[tokio::test]
+async fn a_rating_write_refused_after_a_server_error_fails_as_one_that_may_be_made() {
+    let server = FixtureServer::start().await;
+    server
+        .on(
+            "PUT",
+            "/v1/me/ratings/songs/500",
+            Reply::fixture_status(500, "error_server.json"),
+        )
+        .on(
+            "PUT",
+            "/v1/me/ratings/songs/500",
+            Reply::json_status(400, json!({"errors": []})),
+        )
+        .on(
+            "DELETE",
+            "/v1/me/ratings/songs/500",
+            Reply::fixture_status(503, "error_server.json"),
+        )
+        .on(
+            "DELETE",
+            "/v1/me/ratings/songs/500",
+            Reply::status(429).header("Retry-After", "600"),
+        );
+    let c = client(&server, TestTokens::new());
+
+    assert!(matches!(
+        c.set_catalog_song_rating("500", 1).await,
+        Err(Error::Server { status: 500, .. })
+    ));
+    assert!(matches!(
+        c.delete_catalog_song_rating("500").await,
+        Err(Error::Server { status: 503, .. })
+    ));
+    assert_eq!(server.seen_for("PUT", "/v1/me/ratings/songs/500").len(), 2);
+}
+
 #[tokio::test]
 async fn rating_writes_fail_typed() {
     let server = FixtureServer::start().await;

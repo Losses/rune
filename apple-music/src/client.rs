@@ -30,6 +30,9 @@ struct Attempts {
     sent: u32,
     /// Time spent waiting before a retry.
     waited: Duration,
+    /// The first failure of a write that Apple may have made all the same, as a server error or a
+    /// lost answer leaves it, after which the write was sent again.
+    unsure: Option<Error>,
 }
 
 const USER_TOKEN_HEADER: &str = "Music-User-Token";
@@ -338,6 +341,24 @@ impl AppleMusicClient {
         let result = self
             .execute_counted(method.clone(), target, body, auth, &mut attempts)
             .await;
+        // A write that Apple may have made at an earlier attempt fails as that attempt did,
+        // however a later one failed: a refusal of the retry, or no retry at all, does not tell
+        // that the first one was not made. A 404 still tells what is there.
+        let result = match result {
+            Err(error)
+                if !matches!(
+                    error,
+                    Error::Server { .. }
+                        | Error::Http(_)
+                        | Error::Decode(_)
+                        | Error::NotFound(_)
+                        | Error::ClientNotRegistered
+                ) =>
+            {
+                Err(attempts.unsure.take().unwrap_or(error))
+            }
+            result => result,
+        };
         let total = started.elapsed();
         if total > SLOW_REQUEST {
             // Only the sanitized path is logged: queries and ids may be private.
@@ -456,6 +477,9 @@ impl AppleMusicClient {
                     if method == Method::POST || failures >= policy.max_attempts {
                         return Err(Error::Http(e.without_url()));
                     }
+                    if method != Method::GET && attempts.unsure.is_none() {
+                        attempts.unsure = Some(Error::Http(e.without_url()));
+                    }
                     let delay = policy.backoff(failures);
                     attempts.waited += delay;
                     time::sleep(delay).await;
@@ -509,6 +533,12 @@ impl AppleMusicClient {
                                 status: s.as_u16(),
                                 errors: parse_errors(&bytes),
                             }
+                        });
+                    }
+                    if s.is_server_error() && method != Method::GET && attempts.unsure.is_none() {
+                        attempts.unsure = Some(Error::Server {
+                            status: s.as_u16(),
+                            errors: parse_errors(&bytes),
                         });
                     }
                     let delay = match retry_after {

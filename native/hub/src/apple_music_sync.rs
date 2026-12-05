@@ -446,6 +446,12 @@ impl<'a> SyncRun<'a> {
         let rune = binding.rune_playlists.list().await?;
         let mut seen = self.see(songs, own, &rune).await?;
         self.check()?;
+        // The state of another account set aside is kept whole before anything is written: the
+        // notes of the writes this sync sends are laid over the state on disk (see
+        // `note_request`), which would else be the account before's, and tell it to be this one's.
+        if self.summary.account_changed {
+            self.keep_progress().await?;
+        }
         if let Some(next) = &mut self.next {
             next.name_songs_by(&seen.keys);
         }
@@ -1565,8 +1571,9 @@ impl<'a> SyncRun<'a> {
         Ok(before)
     }
 
-    /// Keeps what the sync noted so far, once Apple made a playlist, which may not be made twice,
-    /// so a sync that stops before it ends, as when the sign-in changes, still knows of it.
+    /// Keeps what the sync noted so far, once it set the state of another account aside, or once
+    /// Apple made a playlist, which may not be made twice, so a sync that stops before it ends, as
+    /// when the sign-in changes, still knows of it.
     /// Everything noted so far was seen under the sign-in the sync began under, as it checked the
     /// sign-in before each write, so it is kept whatever the sign-in is now.
     async fn keep_progress(&mut self) -> Result<(), Stop> {
