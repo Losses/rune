@@ -562,15 +562,14 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                         Err(err)
                             if committed.is_none()
                                 && plan.is_none()
-                                && resume.is_some()
                                 && limits.max_rows_scanned > 1024
                                 && matches!(
                                     err.downcast_ref::<p::SyncError>(),
                                     Some(p::SyncError::Invalid(msg)) if msg == "snapshot request changed"
                                 ) =>
                         {
-                            // Preserve resumability for snapshot cursors persisted under
-                            // the previous 1,024-row `source_work` clamp across upgrades.
+                            // Preserve resumability and lost-reply retries for snapshot leases
+                            // persisted under the previous 1,024-row `source_work` clamp.
                             let legacy_limits = p::WorkLimits {
                                 max_rows_scanned: 1024,
                                 ..limits
@@ -587,8 +586,7 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                                 },
                                 resume.clone(),
                             )
-                            .await
-                            .map_err(|_| err)?;
+                            .await?;
                             budget = SourceRequestBudget::new(legacy_limits);
                             budget.reserve(legacy_limits);
                             limits = legacy_limits;

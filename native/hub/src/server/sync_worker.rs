@@ -1171,16 +1171,19 @@ async fn run_loop(
                         Err(anyhow::anyhow!("peer permission revoked"))
                     },
                     result = async {
+                        let outer_deadline =
+                            metadata.then(|| tokio_time::Instant::now() + Duration::from_secs(60));
                         let options = PassOptions {
                             credentials: &credentials,
                             metadata,
+                            outer_deadline,
                             locks: &locks,
                             cancel: &cancel,
                             download_progress: &mut download_progress,
                         };
                         let operation = sync_one(&global, &library, &notify, &endpoint, options);
-                        if metadata {
-                            tokio_time::timeout(Duration::from_secs(60), operation).await.map_err(|_| anyhow::anyhow!("peer operation timed out"))?
+                        if let Some(deadline) = outer_deadline {
+                            tokio_time::timeout_at(deadline, operation).await.map_err(|_| anyhow::anyhow!("peer operation timed out"))?
                         } else {
                             operation.await
                         }
@@ -1497,6 +1500,7 @@ fn classify_peer_pass(result: Result<bool>) -> Result<PeerPass> {
 struct PassOptions<'a> {
     credentials: &'a LocalCredentials,
     metadata: bool,
+    outer_deadline: Option<tokio_time::Instant>,
     locks: &'a ReplicaLocks,
     cancel: &'a tokio_util_sync::CancellationToken,
     download_progress: &'a mut DownloadProgress,
@@ -1512,6 +1516,7 @@ async fn sync_one(
     let PassOptions {
         credentials,
         metadata,
+        outer_deadline,
         locks,
         cancel,
         download_progress,
@@ -1588,6 +1593,8 @@ async fn sync_one(
                 fingerprint: &endpoint.fingerprint,
                 may_receive,
                 may_send,
+                outer_deadline: outer_deadline
+                    .unwrap_or_else(|| tokio_time::Instant::now() + Duration::from_secs(60)),
                 cancel,
             };
             let operation = metadata_pass(target, library, notify, &mut state, &base, &client);
@@ -1690,6 +1697,7 @@ struct MetadataTarget<'a> {
     fingerprint: &'a str,
     may_receive: bool,
     may_send: bool,
+    outer_deadline: tokio_time::Instant,
     cancel: &'a tokio_util_sync::CancellationToken,
 }
 
@@ -1706,6 +1714,7 @@ async fn metadata_pass(
         fingerprint,
         may_receive,
         may_send,
+        outer_deadline,
         cancel,
     } = target;
     let local = library.library_sync.identity().await?;
@@ -1828,7 +1837,12 @@ async fn metadata_pass(
         state.session = Some(session);
         state.library = Some(library.clone());
     }
-    let pass_deadline = tokio_time::Instant::now() + Duration::from_secs(20);
+    const OUTER_MARGIN: Duration = Duration::from_secs(5);
+    const MIN_ARTWORK_WINDOW: Duration = Duration::from_secs(2);
+    let safe_outer = outer_deadline
+        .checked_sub(OUTER_MARGIN)
+        .unwrap_or(outer_deadline);
+    let pass_deadline = (tokio_time::Instant::now() + Duration::from_secs(20)).min(safe_outer);
     let mut complete = false;
     loop {
         let result = state
@@ -1884,7 +1898,13 @@ async fn metadata_pass(
     }
     state.session = None;
     state.library = None;
-    let deadline = tokio_time::Instant::now() + Duration::from_secs(30);
+    let now = tokio_time::Instant::now();
+    if safe_outer.saturating_duration_since(now) < MIN_ARTWORK_WINDOW {
+        // Leave enough margin before the outer sync_one timeout to avoid aborting a
+        // pass mid-chunk; resume artwork fetching on the next pass with a fresh budget.
+        return Ok(false);
+    }
+    let deadline = (now + Duration::from_secs(30)).min(safe_outer);
     let (attached, _) = fetch_missing(
         &library.main_db,
         &library.library_sync.record_store(),

@@ -340,7 +340,7 @@ pub(crate) async fn reserve_child_on(
     parent: Uuid,
     now_ms: i64,
     max_evictions: u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     lock_on(tx, ns).await?;
     let source = ready_on(tx, ns, parent, now_ms).await?;
     if source.parent_lease.is_some() {
@@ -392,7 +392,7 @@ pub(crate) async fn reserve_child_on(
     if count >= 16 {
         return Err(SyncError::StageQuota.into());
     }
-    Ok(())
+    Ok(u64::try_from(rows.len() - count)?)
 }
 
 pub(crate) async fn complete_child_on(

@@ -2870,6 +2870,16 @@ pub async fn summarize_on<M: SyncModel>(
     Ok(outcome)
 }
 
+fn limits_match_or_legacy_clamp(saved: WorkLimits, incoming: WorkLimits) -> bool {
+    saved == incoming
+        || (saved.max_rows_scanned == 1024
+            && incoming.max_rows_scanned > 1024
+            && WorkLimits {
+                max_rows_scanned: incoming.max_rows_scanned,
+                ..saved
+            } == incoming)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn summarize_locked_on<M: SyncModel>(
     tx: &DatabaseTransaction,
@@ -2963,7 +2973,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
                     && cache.version == 1
                     && cache.snapshot == snapshot_id
                     && cache.range == range
-                    && cache.limits == limits
+                    && limits_match_or_legacy_clamp(cache.limits, limits)
                     && cache.summary.snapshot_id == snapshot_id
                     && cache.summary.range == range,
                 "invalid cached summary"
@@ -2982,7 +2992,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
                 && work.version == 1
                 && work.snapshot == snapshot_id
                 && work.range == range
-                && work.limits == limits
+                && limits_match_or_legacy_clamp(work.limits, limits)
                 && work.cursor.operation_id == id,
             "summary request changed"
         );
@@ -3000,7 +3010,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
         let required_bytes = checkpoint_bound
             .checked_add(8192)
             .ok_or(SyncError::LogicalLimit)?;
-        if limits.max_bytes < required_bytes {
+        if work.limits.max_bytes < required_bytes {
             return Err(SyncError::LimitTooSmall {
                 required: required_bytes,
             }
@@ -3010,6 +3020,8 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             return Err(SyncError::WorkLimit.into());
         }
         let mut data_limits = allowance;
+        data_limits.max_rows_scanned =
+            cmp::min(data_limits.max_rows_scanned, work.limits.max_rows_scanned);
         data_limits.max_bytes -= checkpoint_bound;
         data_limits.max_mutations -= 4;
         let mut ready = None;
@@ -3111,7 +3123,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
     if resume.is_some() {
         return Err(SyncError::StaleWork.into());
     }
-    crate::causal_leases::reserve_child_on(
+    let evictions = crate::causal_leases::reserve_child_on(
         tx,
         namespace,
         snapshot_id,
@@ -3185,7 +3197,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             max_requests: 1,
             max_rows_scanned: 0,
             max_bytes: required,
-            max_mutations: 3,
+            max_mutations: 3 + evictions,
             max_depth: 0,
         },
     ))
@@ -3365,7 +3377,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
                     && cache.version == 1
                     && cache.snapshot == snapshot_id
                     && cache.range == range
-                    && cache.limits == limits,
+                    && limits_match_or_legacy_clamp(cache.limits, limits),
                 "invalid cached split"
             );
             if resume
@@ -3382,7 +3394,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
                 && work.version == 1
                 && work.snapshot == snapshot_id
                 && work.range == range
-                && work.limits == limits
+                && limits_match_or_legacy_clamp(work.limits, limits)
                 && work.cursor.operation_id == id,
             "split request changed"
         );
@@ -3400,7 +3412,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
         let required_bytes = checkpoint_bound
             .checked_add(8192)
             .ok_or(SyncError::LogicalLimit)?;
-        if limits.max_bytes < required_bytes {
+        if work.limits.max_bytes < required_bytes {
             return Err(SyncError::LimitTooSmall {
                 required: required_bytes,
             }
@@ -3410,6 +3422,8 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
             return Err(SyncError::WorkLimit.into());
         }
         let mut data_limits = allowance;
+        data_limits.max_rows_scanned =
+            cmp::min(data_limits.max_rows_scanned, work.limits.max_rows_scanned);
         data_limits.max_bytes -= checkpoint_bound;
         data_limits.max_mutations -= 4;
         let mut result = None;
@@ -3532,7 +3546,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
     if resume.is_some() {
         return Err(SyncError::StaleWork.into());
     }
-    crate::causal_leases::reserve_child_on(
+    let evictions = crate::causal_leases::reserve_child_on(
         tx,
         namespace,
         snapshot_id,
@@ -3627,7 +3641,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
             max_requests: 1,
             max_rows_scanned: 0,
             max_bytes: required,
-            max_mutations: 3,
+            max_mutations: 3 + evictions,
             max_depth: 0,
         },
     ))

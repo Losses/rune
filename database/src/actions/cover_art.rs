@@ -1073,16 +1073,16 @@ mod received_body_tests {
     }
 }
 
-async fn filter_missing_artworks(
+async fn load_local_artwork_metadata(
     db: &DatabaseConnection,
     records: &[(Uuid, Artwork)],
-) -> Result<Vec<(Uuid, Artwork)>> {
+) -> Result<HashMap<String, (bool, Option<String>, Option<i64>, i64)>> {
     use sea_orm::{
         ConnectionTrait,
         sea_query::{Alias, Func},
     };
     if records.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HashMap::new());
     }
     let uuids: Vec<String> = records.iter().map(|(id, _)| id.to_string()).collect();
     let query = Query::select()
@@ -1116,54 +1116,35 @@ async fn filter_missing_artworks(
             (local_available, content_hash, content_size, binary_len),
         );
     }
-    let mut missing = Vec::new();
-    let mut to_verify = Vec::new();
-    for (id, artwork) in records {
-        let Ok(body) = artwork.body() else {
-            missing.push((*id, artwork.clone()));
-            continue;
-        };
-        let metadata_matches = local_map.get(&id.to_string()).is_some_and(
-            |(local_available, content_hash, content_size, binary_len)| {
-                *local_available
-                    && content_hash.as_deref() == Some(body.digest.as_str())
-                    && *content_size == Some(body.size as i64)
-                    && *binary_len == body.size as i64
-            },
-        );
-        if metadata_matches {
-            to_verify.push((*id, artwork.clone(), body));
-        } else {
-            missing.push((*id, artwork.clone()));
-        }
-    }
-    // Verify stored bytes one artwork at a time so same-length corruption is still
-    // detected and repaired while keeping peak memory bounded to one blob.
-    for (id, artwork, body) in to_verify {
-        let row = Query::select()
-            .column(Alias::new("binary"))
-            .from(Alias::new("media_cover_art"))
-            .and_where(Expr::col(Alias::new("source_uuid")).eq(id.to_string()))
-            .to_owned();
-        let Some(stored) = db.query_one(&row).await? else {
-            missing.push((id, artwork));
-            continue;
-        };
-        let bytes: Vec<u8> = stored.try_get_by_index(0)?;
-        let valid = if bytes.len() >= 64 * 1024 {
-            let digest = body.digest.clone();
-            let size = body.size;
+    Ok(local_map)
+}
+
+async fn verify_stored_artwork(
+    db: &DatabaseConnection,
+    id: Uuid,
+    digest: &str,
+    size: u64,
+) -> Result<bool> {
+    use sea_orm::{ConnectionTrait, sea_query::Alias};
+    let row = Query::select()
+        .column(Alias::new("binary"))
+        .from(Alias::new("media_cover_art"))
+        .and_where(Expr::col(Alias::new("source_uuid")).eq(id.to_string()))
+        .to_owned();
+    let Some(stored) = db.query_one(&row).await? else {
+        return Ok(false);
+    };
+    let bytes: Vec<u8> = stored.try_get_by_index(0)?;
+    if bytes.len() >= 64 * 1024 {
+        let digest = digest.to_owned();
+        Ok(
             task::spawn_blocking(move || verify_body(id, &digest, size, &bytes).is_ok())
                 .await
-                .unwrap_or(false)
-        } else {
-            verify_body(id, &body.digest, body.size, &bytes).is_ok()
-        };
-        if !valid {
-            missing.push((id, artwork));
-        }
+                .unwrap_or(false),
+        )
+    } else {
+        Ok(verify_body(id, digest, size, &bytes).is_ok())
     }
-    Ok(missing)
 }
 
 async fn attach_verified_batch(
@@ -1262,17 +1243,80 @@ pub async fn fetch_missing(
                 _ => None,
             })
             .collect();
-        let missing = filter_missing_artworks(db, &records).await?;
+        let local_map = load_local_artwork_metadata(db, &records).await?;
+        let mut idx = 0usize;
         let mut stopped_early = false;
 
-        for chunk in missing.chunks(COMMIT_BATCH_ITEMS) {
+        while idx < records.len() {
             if Instant::now() >= deadline {
                 total_pending += 1;
                 stopped_early = true;
                 break;
             }
-            let last_in_chunk = chunk.last().map(|(id, _)| *id);
-            let mut results = stream::iter(chunk.iter().cloned())
+            let mut chunk = Vec::new();
+            let mut last_inspected = None;
+            let mut last_verified_only = None;
+            let scan_start = Instant::now();
+            // Once at least one missing artwork is queued in this chunk, leave at least half
+            // of the remaining budget for fetching so local digest verification cannot consume
+            // the entire deadline before a missing body is fetched.
+            let verify_cutoff = scan_start + deadline.saturating_duration_since(scan_start) / 2;
+            let mut scan_hit_deadline = false;
+
+            while idx < records.len() && chunk.len() < COMMIT_BATCH_ITEMS {
+                let (id, artwork) = &records[idx];
+                let body = artwork.body().ok();
+                let metadata_matches = body.as_ref().is_some_and(|body| {
+                    local_map.get(&id.to_string()).is_some_and(
+                        |(local_available, content_hash, content_size, binary_len)| {
+                            *local_available
+                                && content_hash.as_deref() == Some(body.digest.as_str())
+                                && *content_size == Some(body.size as i64)
+                                && *binary_len == body.size as i64
+                        },
+                    )
+                });
+                if !metadata_matches {
+                    chunk.push((*id, artwork.clone()));
+                    last_inspected = Some(*id);
+                    idx += 1;
+                    continue;
+                }
+                let now = Instant::now();
+                if !chunk.is_empty() && now >= verify_cutoff {
+                    break;
+                }
+                if now >= deadline {
+                    scan_hit_deadline = true;
+                    break;
+                }
+                let body = body.expect("metadata_matches requires valid body");
+                // Verify stored bytes one artwork at a time in UUID order so same-length
+                // corruption is detected without reordering the resume cursor.
+                if verify_stored_artwork(db, *id, &body.digest, body.size).await? {
+                    if chunk.is_empty() {
+                        last_verified_only = Some(*id);
+                    }
+                } else {
+                    chunk.push((*id, artwork.clone()));
+                }
+                last_inspected = Some(*id);
+                idx += 1;
+            }
+
+            if chunk.is_empty() {
+                if let Some(id) = last_verified_only {
+                    cursor.advance(Some(id), false);
+                }
+                if scan_hit_deadline || Instant::now() >= deadline {
+                    total_pending += 1;
+                    stopped_early = true;
+                    break;
+                }
+                continue;
+            }
+
+            let mut results = stream::iter(chunk)
                 .map(|(id, artwork)| {
                     let client = client.clone();
                     let url = format!("{server_base}/sync/artworks/{id}");
@@ -1358,12 +1402,15 @@ pub async fn fetch_missing(
                 total_pending += pending;
             }
             if chunk_hit_deadline || Instant::now() >= deadline {
-                // Keep the cursor before this unfinished chunk so the next pass retries
-                // any unvisited items; already-attached bodies filter out on retry.
+                // Preserve any verified-valid prefix strictly before this chunk, while keeping
+                // the cursor before the unfinished chunk so unvisited items retry next pass.
+                if let Some(id) = last_verified_only {
+                    cursor.advance(Some(id), false);
+                }
                 stopped_early = true;
                 break;
             }
-            if let Some(id) = last_in_chunk {
+            if let Some(id) = last_inspected {
                 cursor.advance(Some(id), false);
             }
         }

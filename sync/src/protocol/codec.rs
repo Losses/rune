@@ -264,6 +264,15 @@ impl SerializeStructVariant for CanonicalStruct<'_> {
     }
 }
 
+struct SingleKeyMap<'a, T: ?Sized>(&'a T);
+impl<T: ?Sized + Serialize> Serialize for SingleKeyMap<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(self.0, &())?;
+        map.end()
+    }
+}
+
 struct CanonicalMap<'a> {
     out: &'a mut Vec<u8>,
     next_key: Option<String>,
@@ -273,12 +282,16 @@ impl SerializeMap for CanonicalMap<'_> {
     type Ok = ();
     type Error = SerError;
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> StdResult<(), SerError> {
-        let key_value = serde_json::to_value(key).map_err(|e| SerError(e.to_string()))?;
-        let key_str = match key_value {
-            Value::String(s) => s,
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            _ => return Err(SerError("map key must be a string".into())),
+        // Delegate map-key formatting to serde_json's map-key serializer so every
+        // key type (including f32/f64 wrappers) produces the exact same key string
+        // as `serde_json::to_value` without widening `f32` map keys to `f64`.
+        let Value::Object(map) =
+            serde_json::to_value(SingleKeyMap(key)).map_err(|e| SerError(e.to_string()))?
+        else {
+            return Err(SerError("map key must be a string".into()));
+        };
+        let Some((key_str, _)) = map.into_iter().next() else {
+            return Err(SerError("map key must be a string".into()));
         };
         self.next_key = Some(key_str);
         Ok(())
@@ -950,19 +963,15 @@ struct RawExactContext {
     writers: Vec<RawWriterContext>,
 }
 #[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum RawEvent<P> {
-    Key {
-        key: RawObjectKey,
-        author: RawRevision,
-        removed: Vec<RawDot>,
-        added: Vec<RawCandidate<P>>,
-    },
-    Merge {
-        collection: String,
-        added: Vec<RawCandidate<P>>,
-        observed: RawExactContext,
-    },
+#[serde(deny_unknown_fields)]
+struct RawEventEnvelope<P> {
+    kind: String,
+    added: Vec<RawCandidate<P>>,
+    key: Option<RawObjectKey>,
+    author: Option<RawRevision>,
+    removed: Option<Vec<RawDot>>,
+    collection: Option<String>,
+    observed: Option<RawExactContext>,
 }
 
 fn parse_uuid_str(s: &str) -> Result<Uuid> {
@@ -1125,34 +1134,42 @@ pub fn decode_event<M: SyncModel>(bytes: &[u8]) -> Result<Event<M>> {
     if bytes.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
-    let raw: RawEvent<M::Payload> = serde_json::from_slice(bytes).map_err(err)?;
-    let event = match raw {
-        RawEvent::Key {
-            key,
-            author,
-            removed,
-            added,
-        } => Event::Key(KeyDelta {
-            key: convert_raw_key(key)?,
-            author: convert_raw_revision(author)?,
-            removed: removed
-                .into_iter()
-                .map(convert_raw_dot)
-                .collect::<Result<Vec<_>>>()?,
-            added: added
-                .into_iter()
-                .map(convert_raw_candidate)
-                .collect::<Result<Vec<_>>>()?,
-        }),
-        RawEvent::Merge {
-            collection,
-            added,
-            observed,
-        } => {
+    let raw: RawEventEnvelope<M::Payload> = serde_json::from_slice(bytes).map_err(err)?;
+    let event = match raw.kind.as_str() {
+        "key" => {
+            if raw.collection.is_some() || raw.observed.is_some() {
+                return Err(SyncError::Invalid("unexpected field in key event".into()));
+            }
+            let (Some(key), Some(author), Some(removed)) = (raw.key, raw.author, raw.removed)
+            else {
+                return Err(SyncError::Invalid("missing field in key event".into()));
+            };
+            Event::Key(KeyDelta {
+                key: convert_raw_key(key)?,
+                author: convert_raw_revision(author)?,
+                removed: removed
+                    .into_iter()
+                    .map(convert_raw_dot)
+                    .collect::<Result<Vec<_>>>()?,
+                added: raw
+                    .added
+                    .into_iter()
+                    .map(convert_raw_candidate)
+                    .collect::<Result<Vec<_>>>()?,
+            })
+        }
+        "merge" => {
+            if raw.key.is_some() || raw.author.is_some() || raw.removed.is_some() {
+                return Err(SyncError::Invalid("unexpected field in merge event".into()));
+            }
+            let (Some(collection), Some(observed)) = (raw.collection, raw.observed) else {
+                return Err(SyncError::Invalid("missing field in merge event".into()));
+            };
             let collection = M::collection_from_tag(&collection)
                 .filter(|c| M::collection_tag(c) == collection)
                 .ok_or(SyncError::Invalid("unknown collection".into()))?;
-            let added = added
+            let added = raw
+                .added
                 .into_iter()
                 .map(convert_raw_candidate)
                 .collect::<Result<Vec<_>>>()?;
@@ -1163,6 +1180,7 @@ pub fn decode_event<M: SyncModel>(bytes: &[u8]) -> Result<Event<M>> {
                 observed,
             }))
         }
+        _ => return Err(SyncError::Invalid("invalid event kind".into())),
     };
     if canonical_event(&event)? != bytes {
         return Err(SyncError::Invalid("noncanonical event encoding".into()));
@@ -1587,6 +1605,127 @@ fn remote_decode_error(error: SyncError) -> SyncError {
 #[cfg(test)]
 mod codec_compat_tests {
     use super::*;
+    use std::cmp::Ordering;
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct TestCollection;
+
+    #[derive(Clone, Copy, Debug)]
+    struct F32Key(f32);
+    impl PartialEq for F32Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.to_bits() == other.0.to_bits()
+        }
+    }
+    impl Eq for F32Key {}
+    impl PartialOrd for F32Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for F32Key {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.total_cmp(&other.0)
+        }
+    }
+    impl Serialize for F32Key {
+        fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+            serializer.serialize_f32(self.0)
+        }
+    }
+    impl<'de> serde::Deserialize<'de> for F32Key {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
+            f32::deserialize(deserializer).map(Self)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+    struct F32MapPayload {
+        scores: BTreeMap<F32Key, String>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct F32MapModel;
+    impl SyncModel for F32MapModel {
+        type Collection = TestCollection;
+        type Payload = F32MapPayload;
+        fn model_id() -> &'static str {
+            "test.f32_map"
+        }
+        fn schema_id() -> &'static str {
+            "v1"
+        }
+        fn collections() -> Vec<Self::Collection> {
+            vec![TestCollection]
+        }
+        fn collection_tag(_: &Self::Collection) -> &'static str {
+            "items"
+        }
+        fn collection_from_tag(tag: &str) -> Option<Self::Collection> {
+            (tag == "items").then_some(TestCollection)
+        }
+        fn validate(_key: &ObjectKey<Self>, _value: &Option<Self::Payload>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+    struct IntMapPayload {
+        labels: BTreeMap<u32, String>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct IntMapModel;
+    impl SyncModel for IntMapModel {
+        type Collection = TestCollection;
+        type Payload = IntMapPayload;
+        fn model_id() -> &'static str {
+            "test.int_map"
+        }
+        fn schema_id() -> &'static str {
+            "v1"
+        }
+        fn collections() -> Vec<Self::Collection> {
+            vec![TestCollection]
+        }
+        fn collection_tag(_: &Self::Collection) -> &'static str {
+            "items"
+        }
+        fn collection_from_tag(tag: &str) -> Option<Self::Collection> {
+            (tag == "items").then_some(TestCollection)
+        }
+        fn validate(_key: &ObjectKey<Self>, _value: &Option<Self::Payload>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn legacy_sorted_json(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Object(m) => {
+                out.push(b'{');
+                let mut keys: Vec<_> = m.keys().collect();
+                keys.sort_unstable();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).unwrap();
+                    out.push(b':');
+                    legacy_sorted_json(&m[*k], out);
+                }
+                out.push(b'}');
+            }
+            Value::Array(a) => {
+                out.push(b'[');
+                for (i, item) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    legacy_sorted_json(item, out);
+                }
+                out.push(b']');
+            }
+            _ => serde_json::to_writer(out, v).unwrap(),
+        }
+    }
 
     #[test]
     fn canonical_f32_matches_serde_json_value_f64_widening() {
@@ -1600,5 +1739,105 @@ mod codec_compat_tests {
         let expected = serde_json::to_vec(&serde_json::to_value(&sample).unwrap()).unwrap();
         assert_eq!(out, expected);
         assert_eq!(out, br#"{"score":0.10000000149011612}"#);
+    }
+
+    #[test]
+    fn canonical_f32_map_key_preserves_unwidened_key_and_decodes_previous_bytes() {
+        let mut scores = BTreeMap::new();
+        scores.insert(F32Key(0.1_f32), "a".to_owned());
+        let payload = F32MapPayload { scores };
+
+        let mut out = Vec::new();
+        write_canonical_value(&payload, &mut out).unwrap();
+        assert_eq!(out, br#"{"scores":{"0.1":"a"}}"#);
+
+        let candidate = Candidate::<F32MapModel> {
+            model: ModelId {
+                model: F32MapModel::model_id().to_owned(),
+                schema: F32MapModel::schema_id().to_owned(),
+            },
+            namespace: Uuid::from_u128(1),
+            key: ObjectKey {
+                collection: TestCollection,
+                id: Uuid::from_u128(2),
+            },
+            dot: Dot {
+                writer_incarnation: Uuid::from_u128(3),
+                counter: 1,
+            },
+            revision: Revision {
+                counter: 1,
+                actor: Uuid::from_u128(4),
+            },
+            payload,
+        };
+        let legacy_value = serde_json::json!({
+            "model": {"model": F32MapModel::model_id(), "schema": F32MapModel::schema_id()},
+            "namespace": candidate.namespace,
+            "key": {"collection": "items", "id": candidate.key.id},
+            "dot": {"writer_incarnation": candidate.dot.writer_incarnation, "counter": candidate.dot.counter},
+            "revision": {"counter": candidate.revision.counter, "actor": candidate.revision.actor},
+            "payload": serde_json::to_value(&candidate.payload).unwrap(),
+        });
+        let mut legacy_bytes = Vec::new();
+        legacy_sorted_json(&legacy_value, &mut legacy_bytes);
+
+        let current_bytes = canonical_candidate(&candidate).unwrap();
+        assert_eq!(current_bytes, legacy_bytes);
+        let decoded = decode_candidate::<F32MapModel>(&legacy_bytes).unwrap();
+        assert_eq!(decoded, candidate);
+    }
+
+    #[test]
+    fn integer_keyed_map_payload_round_trips_candidate_and_events() {
+        let mut labels = BTreeMap::new();
+        labels.insert(7u32, "seven".to_owned());
+        labels.insert(42u32, "answer".to_owned());
+        let candidate = Candidate::<IntMapModel> {
+            model: ModelId {
+                model: IntMapModel::model_id().to_owned(),
+                schema: IntMapModel::schema_id().to_owned(),
+            },
+            namespace: Uuid::from_u128(10),
+            key: ObjectKey {
+                collection: TestCollection,
+                id: Uuid::from_u128(20),
+            },
+            dot: Dot {
+                writer_incarnation: Uuid::from_u128(30),
+                counter: 1,
+            },
+            revision: Revision {
+                counter: 1,
+                actor: Uuid::from_u128(40),
+            },
+            payload: IntMapPayload { labels },
+        };
+
+        let cand_bytes = canonical_candidate(&candidate).unwrap();
+        assert_eq!(
+            decode_candidate::<IntMapModel>(&cand_bytes).unwrap(),
+            candidate
+        );
+
+        let key_event = Event::Key(KeyDelta {
+            key: candidate.key.clone(),
+            author: candidate.revision,
+            removed: vec![],
+            added: vec![candidate.clone()],
+        });
+        let key_bytes = canonical_event(&key_event).unwrap();
+        assert_eq!(decode_event::<IntMapModel>(&key_bytes).unwrap(), key_event);
+
+        let merge_event = Event::Merge(Box::new(MergeDelta {
+            collection: TestCollection,
+            added: vec![candidate],
+            observed: ExactContext { writers: vec![] },
+        }));
+        let merge_bytes = canonical_event(&merge_event).unwrap();
+        assert_eq!(
+            decode_event::<IntMapModel>(&merge_bytes).unwrap(),
+            merge_event
+        );
     }
 }
