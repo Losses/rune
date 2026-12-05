@@ -473,3 +473,38 @@ void rune_layer_shell_set_input(GtkWindow* window,
 void rune_layer_shell_detach(GtkWindow* window) { (void)window; }
 
 #endif  // GDK_WINDOWING_WAYLAND
+
+std::vector<double> rune_display_info() {
+  std::vector<double> out;
+  GdkDisplay* display = gdk_display_get_default();
+  if (display == nullptr) {
+    return out;
+  }
+  GdkMonitor* primary = gdk_display_get_primary_monitor(display);
+  const int count = gdk_display_get_n_monitors(display);
+  for (int i = 0; i < count; i++) {
+    GdkMonitor* monitor = gdk_display_get_monitor(display, i);
+    if (monitor == nullptr) {
+      continue;
+    }
+    GdkRectangle geometry{};
+    GdkRectangle workarea{};
+    gdk_monitor_get_geometry(monitor, &geometry);
+    gdk_monitor_get_workarea(monitor, &workarea);
+    int scale = gdk_monitor_get_scale_factor(monitor);
+    if (scale < 1) {
+      scale = 1;
+    }
+    const bool is_primary = primary != nullptr ? monitor == primary : i == 0;
+    const double row[] = {
+        static_cast<double>(geometry.x),   static_cast<double>(geometry.y),
+        static_cast<double>(geometry.width),
+        static_cast<double>(geometry.height),
+        static_cast<double>(workarea.x),   static_cast<double>(workarea.y),
+        static_cast<double>(workarea.width),
+        static_cast<double>(workarea.height),
+        static_cast<double>(scale),        is_primary ? 1.0 : 0.0};
+    out.insert(out.end(), row, row + 10);
+  }
+  return out;
+}

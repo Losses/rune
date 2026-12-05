@@ -3,6 +3,15 @@
 
 #include <gtk/gtk.h>
 
+#include <vector>
+
+// Reads every monitor's geometry, work area and scale. GDK is main-thread only,
+// so this must run on the GTK main thread (the platform channel handler does);
+// the Dart UI isolate must never touch GDK itself. Returns ten doubles per
+// monitor, all in logical pixels: geometry x, y, width, height, work area x, y,
+// width, height, scale factor, and primary (1 or 0).
+std::vector<double> rune_display_info();
+
 // Gives a GtkWindow the zwlr_layer_shell_v1 overlay role instead of an
 // xdg_toplevel, so a wlroots compositor keeps it above other windows, leaves it
 // undecorated and lets the client place it. Must be called before the window is

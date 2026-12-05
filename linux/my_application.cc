@@ -243,6 +243,19 @@ static void layer_shell_method_call_handler(FlMethodChannel* channel,
     fl_method_call_respond_not_implemented(method_call, nullptr);
     return;
   }
+  // Display geometry is read here on the GTK main thread; the Dart UI isolate
+  // must never call GDK itself, or it races the platform thread's wl_display.
+  if (strcmp(method, "display_info") == 0) {
+    const std::vector<double> info = rune_display_info();
+    g_autoptr(FlValue) result = fl_value_new_list();
+    for (const double value : info) {
+      fl_value_append_take(result, fl_value_new_float(value));
+    }
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+    return;
+  }
   FlValue* handle = fl_value_lookup_string(args, "handle");
   if (handle == nullptr || fl_value_get_type(handle) != FL_VALUE_TYPE_INT) {
     fl_method_call_respond_error(method_call, "bad_handle",

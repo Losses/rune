@@ -17,6 +17,24 @@ class AssistantLayerShell {
     'ci.not.rune/assistant_layer_shell',
   );
 
+  /// Read every monitor's geometry, work area and scale on the GTK main thread,
+  /// returned as ten doubles per monitor (see [rune_display_info]). The UI
+  /// isolate caches this instead of calling GDK itself, which would race the
+  /// platform thread. Empty off Linux, where the caller reads displays another
+  /// way.
+  static Future<List<double>> displayInfo() async {
+    if (!Platform.isLinux) return const [];
+    try {
+      final list = await _channel.invokeMethod<List<dynamic>>(
+        'display_info',
+        const <String, Object?>{},
+      );
+      return list == null ? const [] : list.cast<double>();
+    } on Object {
+      return const [];
+    }
+  }
+
   /// Prepare [handle] (a GtkWindow pointer) for the overlay role. Returns
   /// whether the session can show layer surfaces.
   static Future<bool> attach(int handle) async {
