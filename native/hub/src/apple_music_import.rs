@@ -189,14 +189,16 @@ async fn import_playlists(
         .imported_sources()
         .await
         .context("reading imported playlist sources")?;
-    // The playlists an import made before whose note of being made was lost are noted now.
+    // The playlists an import made before whose note of being made was lost are noted now; the
+    // import is not done until they are.
+    let mut complete = true;
     if !synced.synced
         && let Err(error) = apple_music_sync::confirm_imports(binding, sign_in).await
     {
         log::warn!("Could not note the Apple Music playlists imported before: {error:#}");
+        complete = false;
     }
     let total = playlists.len();
-    let mut complete = true;
     for (idx, playlist) in playlists.iter().enumerate() {
         if imported.contains(&playlist.id)
             || synced.deleted_apple_playlists.contains(&playlist.id)

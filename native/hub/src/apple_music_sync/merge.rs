@@ -256,7 +256,10 @@ pub(crate) fn merge_tracks(
             ..TrackMerge::default()
         };
     }
-    if rune == base_rune && rune == base_apple {
+    // Not when an entry Rune holds is one it did not hold, though of a song it held: that one is
+    // Rune's own, and stays.
+    let all_held = held.is_none_or(|held| held.iter().all(|held| *held));
+    if all_held && rune == base_rune && rune == base_apple {
         // Rune held just what Apple held, so it takes Apple's songs in Apple's order, keeping
         // the entries of the songs it has.
         let mut unused: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -382,20 +385,43 @@ pub(crate) fn merge_tracks(
             .into_iter()
             .collect(),
     };
-    let mut on_apple = apple_counts.clone();
     let mut missing = Vec::new();
-    let mut in_rune: HashMap<&str, usize> = HashMap::new();
-    for (at, key) in rune.iter().enumerate() {
-        *in_rune.entry(key.as_str()).or_default() += 1;
-        if !added.contains(&at) {
-            continue;
+    if held_then.is_some() {
+        // As many copies of each song as Rune keeps beyond what Apple holds, of those it added,
+        // first to last.
+        let mut wanted: HashMap<&str, usize> = HashMap::new();
+        for (at, key) in rune.iter().enumerate() {
+            if !removing.contains(&at) {
+                *wanted.entry(key.as_str()).or_default() += 1;
+            }
         }
-        let apple_has = on_apple.entry(key.as_str()).or_default();
-        if *apple_has >= in_rune[key.as_str()] {
-            continue;
+        for (key, wanted) in &mut wanted {
+            *wanted = wanted.saturating_sub(apple_counts.get(key).copied().unwrap_or_default());
         }
-        *apple_has += 1;
-        missing.push(at);
+        for (at, key) in rune.iter().enumerate() {
+            if let Some(left) = wanted.get_mut(key.as_str())
+                && *left > 0
+                && added.contains(&at)
+            {
+                *left -= 1;
+                missing.push(at);
+            }
+        }
+    } else {
+        let mut on_apple = apple_counts.clone();
+        let mut in_rune: HashMap<&str, usize> = HashMap::new();
+        for (at, key) in rune.iter().enumerate() {
+            *in_rune.entry(key.as_str()).or_default() += 1;
+            if !added.contains(&at) {
+                continue;
+            }
+            let apple_has = on_apple.entry(key.as_str()).or_default();
+            if *apple_has >= in_rune[key.as_str()] {
+                continue;
+            }
+            *apple_has += 1;
+            missing.push(at);
+        }
     }
     let (push, read_only_adds) = if can_edit {
         (missing, 0)
@@ -859,6 +885,41 @@ mod tests {
         assert_eq!(merge.rune, [Merged::Kept(0), Merged::Kept(1)]);
         assert_eq!(merge.removed, 0);
         assert_eq!(merge.push, [1]);
+    }
+
+    /// R24 review: both sides held `a b`; Rune put a new copy of `a` in place of the one it held
+    /// while Apple removed `a`: the new copy stays, and goes to Apple.
+    #[test]
+    fn a_copy_put_in_place_of_one_both_sides_held_stays() {
+        let base = keys("a b");
+        let merge = merge_tracks(
+            Some((&base, &base)),
+            &keys("b"),
+            &keys("a b"),
+            Some(&[false, true]),
+            true,
+        );
+        assert_eq!(merge.rune, [Merged::Kept(0), Merged::Kept(1)]);
+        assert_eq!(merge.removed, 0);
+        assert_eq!(merge.push, [0]);
+    }
+
+    /// R24 review: Rune added a copy of `a` beside the one both sides held, before it or after
+    /// it: the new copy goes to Apple, which holds one.
+    #[test]
+    fn a_copy_added_beside_one_both_sides_held_goes_to_apple() {
+        let base = keys("a");
+        for (held, pushed) in [([false, true], 0), ([true, false], 1)] {
+            let merge = merge_tracks(
+                Some((&base, &base)),
+                &keys("a"),
+                &keys("a a"),
+                Some(&held),
+                true,
+            );
+            assert_eq!(merge.push, [pushed], "{held:?}");
+            assert_eq!(merge.rune, [Merged::Kept(0), Merged::Kept(1)], "{held:?}");
+        }
     }
 
     #[test]

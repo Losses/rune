@@ -140,6 +140,12 @@ impl RunePlaylists {
         }
     }
 
+    /// The store the playlists are kept in, which a test holds to make a write wait.
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &DeviceStore<StoredPlaylist> {
+        &self.store
+    }
+
     /// Reads the file from now on (see `DeviceStore::release`).
     pub(crate) async fn release(&self) {
         self.store.release().await;

@@ -1344,6 +1344,23 @@ impl CoverSource for AppleCovers {
     }
 }
 
+/// The sign-in gate (see `AppleMusicBinding::fence`), held. A write that holds it writes a file
+/// meanwhile, which a slow disk makes slow: a worker of the runtime that waits for it lets the
+/// runtime move its other tasks to other workers first, so they do not wait too.
+fn hold_gate(gate: &Mutex<()>) -> MutexGuard<'_, ()> {
+    if let Ok(guard) = gate.try_lock() {
+        return guard;
+    }
+    let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    });
+    if multi_thread {
+        tokio::task::block_in_place(|| lock(gate))
+    } else {
+        lock(gate)
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1456,7 +1473,7 @@ impl AppleMusicBinding {
     /// tokens replaces. Any sign-in asks Apple again for the songs, albums and playlists it said
     /// it does not have, as an answer without them may have been a passing one.
     pub(crate) fn sign_in(&self, tokens: Tokens) {
-        let gate = lock(&self.sign_in_gate);
+        let gate = hold_gate(&self.sign_in_gate);
         let changed = self.tokens.replace(Some(tokens));
         // Counted before the songs Apple did not have are forgotten, so a read under the tokens
         // before that ends now keeps none of its own (see `read_unknown_tracks`).
@@ -1562,7 +1579,7 @@ impl AppleMusicBinding {
     /// Forgets the tokens and everything read with them, on disk too. The ids stay, so ids the
     /// UI holds keep their meaning for this binding.
     pub(crate) fn sign_out(&self) {
-        let gate = lock(&self.sign_in_gate);
+        let gate = hold_gate(&self.sign_in_gate);
         if self.tokens.replace(None) {
             self.token_changes.fetch_add(1, Ordering::SeqCst);
             self.client.forget_storefront();

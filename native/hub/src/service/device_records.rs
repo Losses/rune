@@ -109,7 +109,8 @@ impl WriteFence {
         }
     }
 
-    /// The gate, held, while the moment is still the one; None once it is not.
+    /// The gate, held, while the moment is still the one; None once it is not. Asked on a thread
+    /// of its own, as the gate is held while a file is written.
     fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         let held = self
             .gate
@@ -291,23 +292,25 @@ impl<T: StoredRecord> DeviceStore<T> {
                 return Err(closed(T::WHAT));
             }
             let mut records = (*inner.loaded(&mut state).await?).clone();
+            let answer = change(&mut records)?;
+            let bytes = serde_json::to_vec_pretty(&StoreFileRef { records: &records })?;
             let path = inner.path.clone();
-            let made = task::spawn_blocking(move || -> Result<Option<(A, Vec<T>)>> {
+            // The fence is held for the write of the file alone.
+            let written = task::spawn_blocking(move || -> Result<bool> {
                 let Some(_held) = fence.hold() else {
-                    return Ok(None);
+                    return Ok(false);
                 };
-                let answer = change(&mut records)?;
-                let bytes = serde_json::to_vec_pretty(&StoreFileRef { records: &records })?;
                 write_atomically(&path, &bytes).with_context(|| {
                     format!("Could not save the {} to {}", T::WHAT, path.display())
                 })?;
-                Ok(Some((answer, records)))
+                Ok(true)
             })
             .await??;
-            Ok(made.map(|(answer, records)| {
-                *state = State::Read(Arc::new(records));
-                answer
-            }))
+            if !written {
+                return Ok(None);
+            }
+            *state = State::Read(Arc::new(records));
+            Ok(Some(answer))
         })
         .await?
     }

@@ -237,7 +237,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     // A sync the sign-in changed under is told as interrupted, however far it went: one that
     // ended before the change was seen, or one whose write was refused as the sign-in changed,
     // did not sync the account signed in now.
-    let result = match sync.run().await.and_then(|()| sync.check()) {
+    let mut result = match sync.run().await.and_then(|()| sync.check()) {
         Err(Stop::Apple(AppleError::SignedOut)) if sync.check().is_err() => Err(Stop::Interrupted),
         result => result,
     };
@@ -252,14 +252,19 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         && let Some(next) = &mut sync.next
     {
         next.synced |= result.is_ok();
-        if let Err(error) = state::write_under(binding, next, sync.changes).await {
-            log::warn!("Could not keep what the Apple Music sync did: {error:#}");
-            if result.is_ok() {
-                sync.finish();
-                return (
-                    Some(AppleMusicSyncFailure::LocalRecordsUnavailable),
-                    sync.summary,
-                );
+        match state::write_under(binding, next, sync.changes).await {
+            Ok(true) => {}
+            // Another signed in as it waited to be kept: it is not, and the sync did not end.
+            Ok(false) => result = Err(Stop::Interrupted),
+            Err(error) => {
+                log::warn!("Could not keep what the Apple Music sync did: {error:#}");
+                if result.is_ok() {
+                    sync.finish();
+                    return (
+                        Some(AppleMusicSyncFailure::LocalRecordsUnavailable),
+                        sync.summary,
+                    );
+                }
             }
         }
     }
@@ -1607,10 +1612,10 @@ impl<'a> SyncRun<'a> {
     }
 
     /// Keeps what the sync noted so far, once it set the state of another account aside, or once
-    /// Apple made a playlist, which may not be made twice, so a sync that stops before it ends, as
-    /// when the sign-in changes, still knows of it.
-    /// Everything noted so far was seen under the sign-in the sync began under, as it checked the
-    /// sign-in before each write, so it is kept whatever the sign-in is now.
+    /// Apple made a playlist, which may not be made twice, so a sync that stops before it ends
+    /// still knows of it. It is kept under the sign-in the sync began under alone (see
+    /// `AppleMusicBinding::fence`): once another signed in, nothing is kept, and the sync stops
+    /// as interrupted.
     async fn keep_progress(&mut self) -> Result<(), Stop> {
         if let Some(next) = &self.next
             && !state::write_under(self.binding, next, self.changes).await?

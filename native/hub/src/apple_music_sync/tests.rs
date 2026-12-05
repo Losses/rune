@@ -2,13 +2,14 @@
 //! stands for the user's Apple Music account: what each sync writes to Apple, what it changes
 //! in Rune, what it counts, and what it keeps for the next one.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use apple_music::test_fixtures::{FixtureServer, Reply};
 use apple_music::{AppleMusicClient, RetryPolicy};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::*;
@@ -6425,4 +6426,98 @@ async fn an_import_confirms_a_playlist_made_before_whose_confirmation_was_lost()
     let summary = synced(&binding).await;
     assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
     assert_eq!(summary.local_only_deleted_playlists, 1, "{summary:?}");
+}
+
+/// R24 review: a sync whose state, once it ended, cannot be kept as another account signed in
+/// while it waited to be written is told as interrupted, not as done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_whose_end_is_not_kept_as_another_signs_in_is_told_as_interrupted() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    synced(&binding).await;
+    let ratings = "/v1/me/ratings/songs";
+    let before = apple.server.seen_for("GET", ratings).len();
+    let answer = apple.server.hold("GET", ratings);
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked_again(&apple, "GET", ratings, before).await;
+    // Another write holds the store the state is kept beside.
+    let (go, wait) = mpsc::channel::<()>();
+    let (held, holding) = oneshot::channel::<()>();
+    let holder = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move {
+            binding
+                .rune_playlists
+                .store()
+                .change(move |_| {
+                    let _ = held.send(());
+                    let _ = wait.recv();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    holding.await.unwrap();
+    for _ in 0..5 {
+        answer.one();
+    }
+    // The sync ends, and waits to keep its state; another account signs in meanwhile.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    go.send(()).unwrap();
+    holder.await.unwrap().unwrap();
+    let (failure, _) = syncing.await.unwrap();
+    assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
+}
+
+/// R24 review: an import whose confirmation of the playlists made before fails does not note
+/// the playlists as imported.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_import_whose_confirmation_fails_does_not_note_the_playlists_imported() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.ratings(&[], &[]);
+    let (dir, binding) = signed_in(&apple);
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    // The state can be read, and not written.
+    let state = find_file(dir.path(), "sync_state.json").unwrap();
+    let flag = |flag: &str| {
+        assert!(
+            std::process::Command::new("chflags")
+                .arg(flag)
+                .arg(&state)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    flag("uchg");
+    apple_music_import::import(&binding).await;
+    flag("nouchg");
+    assert!(!binding.rune_playlists.imported().await);
 }
