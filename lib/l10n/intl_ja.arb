@@ -1935,6 +1935,7 @@
   "assistantOptionDance": "音楽に合わせて踊る",
   "assistantOptionNap": "昼寝する",
   "assistantOptionAnnounce": "曲の切り替えを知らせる",
+  "assistantOptionSkin": "毛色：{skin}",
   "assistantAnnounceTrack": "再生中：{artist} の {title}",
   "assistantAnnounceTrackNoArtist": "再生中：{title}",
   "assistant": "アシスタント",

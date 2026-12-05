@@ -1876,6 +1876,7 @@
   "assistantOptionDance": "Danser au rythme de la musique",
   "assistantOptionNap": "Faire une sieste",
   "assistantOptionAnnounce": "Annoncer les changements de piste",
+  "assistantOptionSkin": "Pelage : {skin}",
   "assistantAnnounceTrack": "Lecture en cours : {title} par {artist}",
   "assistantAnnounceTrackNoArtist": "Lecture en cours : {title}",
   "assistant": "Assistant",

@@ -1,13 +1,18 @@
 import 'dart:async';
 
+import 'package:fluent_ui/fluent_ui.dart' show FluentTheme;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 
+import '../../config/theme.dart';
 import '../../l10n/app_localizations.dart';
 import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/l10n.dart';
 import '../../utils/rune_log.dart';
+import '../ax_reveal/widgets/reveal_effect_context.dart';
+import 'assistant_bellamy.dart';
 import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
 import 'assistant_renderer.dart';
@@ -37,6 +42,10 @@ class AssistantApp extends StatelessWidget {
   final bool Function() announceEnabled;
   final void Function(bool value) onAnnounceChanged;
 
+  /// The outfit the sheep wears, and the write-back for the skin option.
+  final ValueListenable<BellamySkin> skin;
+  final void Function(String name) onSkinChanged;
+
   const AssistantApp({
     super.key,
     required this.character,
@@ -47,6 +56,8 @@ class AssistantApp extends StatelessWidget {
     required this.onDrag,
     required this.announceEnabled,
     required this.onAnnounceChanged,
+    required this.skin,
+    required this.onSkinChanged,
   });
 
   @override
@@ -59,31 +70,53 @@ class AssistantApp extends StatelessWidget {
         child: Directionality(
           textDirection: TextDirection.ltr,
           child: ListenableBuilder(
-            listenable: bubble,
+            listenable: appTheme,
             builder: (context, _) {
-              final content = bubble.content;
-              final layout = assistantWindowLayout(
-                characterSize: characterSize,
-                bubbleSize: content?.boxSize,
-              );
-              return Stack(
-                children: [
-                  Positioned.fromRect(
-                    rect: layout.characterBox,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => bubble.toggle(const AssistantMediaBubble()),
-                      onDoubleTap: () => _showOptions(context),
-                      onPanUpdate: (details) => onDrag(details.delta),
-                      child: AssistantCharacterView(character: character),
-                    ),
+              // The side view sits outside the main app's FluentApp and reveal
+              // coordinator, so it carries its own theme and reveal context.
+              return FluentTheme(
+                data: appTheme.themeData(
+                  WidgetsBinding.instance.platformDispatcher.platformBrightness,
+                ),
+                child: RevealEffectContext(
+                  child: ListenableBuilder(
+                    listenable: bubble,
+                    builder: (context, _) {
+                      final content = bubble.content;
+                      final layout = assistantWindowLayout(
+                        characterSize: characterSize,
+                        bubbleSize: content?.boxSize,
+                      );
+                      return Stack(
+                        children: [
+                          Positioned.fromRect(
+                            rect: layout.characterBox,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () =>
+                                  bubble.toggle(const AssistantMediaBubble()),
+                              onDoubleTap: () => _showOptions(context),
+                              onPanUpdate: (details) => onDrag(details.delta),
+                              child: AssistantCharacterView(
+                                character: character,
+                                skin: skin,
+                              ),
+                            ),
+                          ),
+                          if (content != null && layout.bubbleBox != null)
+                            Positioned.fromRect(
+                              rect: layout.bubbleBox!,
+                              child: AssistantBubble(
+                                content: content,
+                                tailX:
+                                    layout.tailTipX - layout.bubbleBox!.left,
+                              ),
+                            ),
+                        ],
+                      );
+                    },
                   ),
-                  if (content != null && layout.bubbleBox != null)
-                    Positioned.fromRect(
-                      rect: layout.bubbleBox!,
-                      child: AssistantBubble(content: content),
-                    ),
-                ],
+                ),
               );
             },
           ),
@@ -110,6 +143,17 @@ class AssistantApp extends StatelessWidget {
             onChanged: (value) {
               onAnnounceChanged(value);
               // Re-open so the checkbox shows the new state at once.
+              _showOptions(context);
+            },
+          ),
+          AssistantOption(
+            label: s.assistantOptionSkin(skin.value.name),
+            onChanged: (_) {
+              final skins = kBellamySkins;
+              final at = skins.indexWhere((entry) => entry.name == skin.value.name);
+              final next = skins[(at + 1) % skins.length];
+              onSkinChanged(next.name);
+              // Re-open so the label shows the new skin at once.
               _showOptions(context);
             },
           ),

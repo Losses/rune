@@ -156,4 +156,31 @@ void main() {
       expect(end.spin, 5);
     });
   });
+
+  group('skins', () {
+    test('the classic skin keeps the original wool and ink', () {
+      final blocks = bellamySheepBlocks(_pose());
+      expect(_at(blocks, 1, 1), kBellamyClassicSkin.wool.toDouble());
+      expect(_at(blocks, 3, 2), kBellamyClassicSkin.ink.toDouble());
+    });
+
+    test('another skin recolours the wool and the ink', () {
+      const cocoa = BellamySkin(
+        name: 'Cocoa',
+        wool: 0xc99a76,
+        ink: 0x4a3228,
+        fleece: 0xfff6ec,
+      );
+      final blocks = bellamySheepBlocks(_pose(), skin: cocoa);
+      expect(_at(blocks, 1, 1), cocoa.wool.toDouble());
+      expect(_at(blocks, 3, 2), cocoa.ink.toDouble());
+      expect(_at(blocks, 1, 1), isNot(kBellamyClassicSkin.wool.toDouble()));
+    });
+
+    test('an unknown name falls back to the classic skin', () {
+      expect(bellamySkinNamed('Retired').name, kBellamyClassicSkin.name);
+      expect(bellamySkinNamed(null).name, kBellamyClassicSkin.name);
+      expect(bellamySkinNamed('Cocoa').wool, kBellamySkins[1].wool);
+    });
+  });
 }

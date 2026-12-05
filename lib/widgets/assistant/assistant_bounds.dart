@@ -1,50 +1,62 @@
-import 'dart:math' as math;
 import 'dart:ui';
 
-/// The gap between the bubble's tail and the character's box, in logical
-/// pixels.
-const double kAssistantBubbleGap = 14;
+import 'assistant_bellamy.dart';
 
-/// Where the character and its bubble sit inside the assistant window, in logical
-/// pixels. The character keeps the bottom of the window; the bubble opens above
-/// it, and the window grows to hold both.
+/// How far the comic tail reaches below the speech box, in logical pixels.
+const double kAssistantTailLength = 12;
+
+/// The gap between the tail's tip and the top of the character's head.
+const double kAssistantBubbleTipGap = 4;
+
+/// The fixed size of the assistant overlay, in logical pixels. The window never
+/// resizes: it is born large enough for the character plus the tallest bubble,
+/// and stays transparent (and click-through) wherever nothing is drawn. Keeping
+/// the surface size constant avoids the compositor rescaling the sheep while a
+/// bubble opens or the window appears.
+const Size kAssistantOverlaySize = Size(340, 360);
+
+/// Where the character and its bubble sit inside the fixed assistant window, in
+/// logical pixels. The character keeps the bottom; the bubble's tail tip rests
+/// just above the head, and [tailTipX] carries the head's x so the tail aims at
+/// it.
 class AssistantWindowLayout {
   final Size size;
   final Rect characterBox;
   final Rect? bubbleBox;
+  final double tailTipX;
 
   const AssistantWindowLayout({
     required this.size,
     required this.characterBox,
+    required this.tailTipX,
     this.bubbleBox,
   });
 }
 
-/// Lay out the assistant window for the character alone, or with a bubble of
-/// [bubbleSize] above it. Both boxes center horizontally; the character keeps
-/// the bottom so it stands where it stood before the bubble opened.
+/// Lay out the fixed assistant window for the character alone, or with a bubble
+/// of [bubbleSize] whose tail points at the head.
 AssistantWindowLayout assistantWindowLayout({
   required Size characterSize,
   Size? bubbleSize,
-  double gap = kAssistantBubbleGap,
 }) {
-  final width = math.max(characterSize.width, bubbleSize?.width ?? 0);
-  final height =
-      characterSize.height +
-      (bubbleSize == null ? 0 : bubbleSize.height + gap);
+  const size = kAssistantOverlaySize;
+  final characterBox = Rect.fromLTWH(
+    (size.width - characterSize.width) / 2,
+    size.height - characterSize.height,
+    characterSize.width,
+    characterSize.height,
+  );
+  final head = bellamyHeadInBox(characterBox);
+  final bubbleBottom = head.dy - kAssistantBubbleTipGap - kAssistantTailLength;
   return AssistantWindowLayout(
-    size: Size(width, height),
-    characterBox: Rect.fromLTWH(
-      (width - characterSize.width) / 2,
-      height - characterSize.height,
-      characterSize.width,
-      characterSize.height,
-    ),
+    size: size,
+    characterBox: characterBox,
+    tailTipX: head.dx,
     bubbleBox: bubbleSize == null
         ? null
         : Rect.fromLTWH(
-            (width - bubbleSize.width) / 2,
-            0,
+            (size.width - bubbleSize.width) / 2,
+            bubbleBottom - bubbleSize.height,
             bubbleSize.width,
             bubbleSize.height,
           ),
@@ -52,8 +64,8 @@ AssistantWindowLayout assistantWindowLayout({
 }
 
 /// Shift [rect] to lie inside [area], keeping its size. A rect wider or taller
-/// than the area keeps the area's left or top edge. The drag, the bubble's
-/// growth and the character's own travels (MoveTo) all clamp through here.
+/// than the area keeps the area's left or top edge. The drag and the character's
+/// own travels (MoveTo) all clamp through here.
 Rect clampRectToArea(Rect rect, Rect area) {
   double axis(double lo, double hi, double aLo, double aHi) {
     if (hi - lo >= aHi - aLo) return aLo - lo;
@@ -68,18 +80,6 @@ Rect clampRectToArea(Rect rect, Rect area) {
       axis(rect.top, rect.bottom, area.top, area.bottom),
     ),
   );
-}
-
-/// The window origin, in native pixels, that keeps the character's center on
-/// the screen where [oldLayout] put it while the window takes [newLayout].
-Offset originForLayoutChange({
-  required Offset oldOrigin,
-  required AssistantWindowLayout oldLayout,
-  required AssistantWindowLayout newLayout,
-  required double scaleFactor,
-}) {
-  final center = oldOrigin + oldLayout.characterBox.center * scaleFactor;
-  return center - newLayout.characterBox.center * scaleFactor;
 }
 
 /// The window origin, in native pixels, that puts the character's center at

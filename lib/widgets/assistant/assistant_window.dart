@@ -2,8 +2,8 @@
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/src/widgets/_window.dart';
 import 'package:flutter/src/widgets/_window_linux.dart';
 import 'package:flutter/widgets.dart' hide Characters;
@@ -25,7 +25,9 @@ import 'assistant_app.dart';
 import 'assistant_bellamy.dart';
 import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
+import 'assistant_display.dart';
 import 'assistant_groove.dart';
+import 'assistant_renderer.dart';
 
 /// The desktop assistant window the app opened, if any. The app keeps it here so a
 /// later package can dismiss it or attach its pointer and focus listeners.
@@ -105,15 +107,21 @@ class AssistantWindow {
   bool _disposed = false;
 
   final AssistantBubbleController _bubble = AssistantBubbleController();
+  final ValueNotifier<BellamySkin> _skin = ValueNotifier(kBellamyClassicSkin);
   AssistantGroove? _groove;
   AssistantAnnouncer? _announcer;
   StreamSubscription? _announceSetting;
+  StreamSubscription? _skinSetting;
   StreamSubscription<CharacterFrameSignal>? _commandFrames;
   native.ListenerId? _nativeListener;
   AssistantWindowLayout _layout = assistantWindowLayout(
     characterSize: kAssistantWindowSize,
   );
   bool _announceEnabled = false;
+
+  /// The monitors, cached from a platform-thread read so placement never calls
+  /// GDK on the UI isolate. Refreshed on open and when the scale factor changes.
+  List<AssistantDisplay> _displays = const [];
 
   /// Whether the window lives on a compositor overlay layer, and the GtkWindow
   /// pointer the runner places there. Without layer-shell the window falls back
@@ -146,6 +154,9 @@ class AssistantWindow {
 
   /// Whether the assistant announces track changes right now.
   bool get announceEnabled => _announceEnabled;
+
+  /// The outfit the sheep wears; the skin option changes it live.
+  ValueListenable<BellamySkin> get skin => _skin;
 
   /// Whether the window is open.
   bool get isOpen => _controller != null && !_disposed;
@@ -187,6 +198,14 @@ class AssistantWindow {
       (value) => _announceEnabled = value ?? false,
     );
 
+    _skin.value = bellamySkinNamed(
+      await $settingsManager.getValue<String>(kAssistantSheepSkinKey),
+    );
+    _skinSetting = $settingsManager.listenValue<String>(
+      kAssistantSheepSkinKey,
+      (value) => _skin.value = bellamySkinNamed(value),
+    );
+
     _layout = assistantWindowLayout(characterSize: kAssistantWindowSize);
     final delegate = _AssistantWindowDelegate(
       onClose: () => unawaited(dispose()),
@@ -218,6 +237,7 @@ class AssistantWindow {
 
     final nativeWindow = nativeWindowOf(controller);
     _nativeWindow = nativeWindow;
+    await _refreshDisplays();
     if (nativeWindow != null) {
       _configure(nativeWindow);
       _nativeListener = nativeWindow.addListener(_onNativeEvent);
@@ -244,6 +264,8 @@ class AssistantWindow {
           onDrag: _dragBy,
           announceEnabled: () => _announceEnabled,
           onAnnounceChanged: _setAnnounce,
+          skin: _skin,
+          onSkinChanged: _setSkin,
         ),
       ),
     );
@@ -276,14 +298,14 @@ class AssistantWindow {
     window.isVisibleInTaskbar = false;
     // The assistant watches the music; it must not take focus from the main window.
     window.isNonActivating = true;
-    _restAtBottomRight(window);
+    _restAtBottomRight();
   }
 
-  void _restAtBottomRight(native.Window window) {
-    final display = _displayFor(window);
+  void _restAtBottomRight() {
+    final display = _primaryDisplay();
     if (display == null) return;
-    final area = _nativeWorkArea(display);
-    final scale = display.scaleFactor;
+    final area = display.nativeWorkArea;
+    final scale = display.scale;
     const margin = 24.0;
     final size = _layout.size * scale;
     final origin = Offset(
@@ -293,22 +315,53 @@ class AssistantWindow {
     final clamped = clampRectToArea(origin & size, area);
     _placeWindow(clamped.topLeft, scale);
     _rememberRest(clamped.topLeft, scale);
-    display.dispose();
   }
 
-  /// The display work area in native pixels. GDK reports monitor geometry in
-  /// logical pixels on Linux, while the placement math below works in native
-  /// pixels; other platforms already report native.
-  Rect _nativeWorkArea(native.Display display) {
-    final area = display.workArea.toRect();
-    if (!Platform.isLinux) return area;
-    final scale = display.scaleFactor;
-    return Rect.fromLTWH(
-      area.left * scale,
-      area.top * scale,
-      area.width * scale,
-      area.height * scale,
-    );
+  /// Read the monitors on the platform thread (Linux) or through nativeapi
+  /// (elsewhere) and cache them. The UI isolate never touches GDK directly.
+  Future<void> _refreshDisplays() async {
+    if (Platform.isLinux) {
+      _displays = AssistantDisplay.fromFlat(
+        await AssistantLayerShell.displayInfo(),
+      );
+      return;
+    }
+    final manager = native.DisplayManager.instance;
+    final displays = <AssistantDisplay>[];
+    for (final display in manager.getAll()) {
+      final geometry = Rect.fromLTWH(
+        display.position.x,
+        display.position.y,
+        display.size.width,
+        display.size.height,
+      );
+      displays.add(
+        AssistantDisplay(
+          nativeBounds: geometry,
+          nativeWorkArea: display.workArea.toRect(),
+          scale: display.scaleFactor,
+          primary: display.isPrimary,
+        ),
+      );
+      display.dispose();
+    }
+    _displays = displays;
+  }
+
+  AssistantDisplay? _primaryDisplay() {
+    for (final display in _displays) {
+      if (display.primary) return display;
+    }
+    return _displays.isEmpty ? null : _displays.first;
+  }
+
+  /// The cached monitor containing [point] (a native-pixel window origin), or
+  /// the primary when none contains it.
+  AssistantDisplay? _displayFor(Offset point) {
+    for (final display in _displays) {
+      if (display.nativeBounds.contains(point)) return display;
+    }
+    return _primaryDisplay();
   }
 
   void _onNativeEvent(native.WindowEvent event) {
@@ -316,41 +369,21 @@ class AssistantWindow {
     if (event is native.WindowBlurredEvent) {
       _bubble.hide();
     } else if (event is native.WindowScaleFactorChangedEvent) {
-      _reclamp();
+      unawaited(_refreshDisplays().then((_) => _reclamp()));
     }
   }
 
-  /// Grow or shrink the window for the bubble, keeping the character where it
-  /// stood and the whole window inside the display work area.
+  /// Refresh the layout and the input region for the bubble. The window itself
+  /// never resizes: it is born at the fixed overlay size, so opening a bubble
+  /// cannot rescale the sheep or race the compositor's configure.
   void _onBubbleChanged() {
     if (_disposed) return;
-    final controller = _controller;
-    if (controller == null) return;
-    final oldLayout = _layout;
-    final newLayout = assistantWindowLayout(
+    if (_controller == null) return;
+    _layout = assistantWindowLayout(
       characterSize: kAssistantWindowSize,
       bubbleSize: _bubble.content?.boxSize,
     );
-    _layout = newLayout;
-    controller.setSize(newLayout.size);
     _syncInput();
-
-    final window = _nativeWindow;
-    if (window == null) return;
-    final display = _displayFor(window);
-    if (display == null) return;
-    final scale = display.scaleFactor;
-    final area = _nativeWorkArea(display);
-    final origin = originForLayoutChange(
-      oldOrigin: _origin ?? window.position.toOffset(),
-      oldLayout: oldLayout,
-      newLayout: newLayout,
-      scaleFactor: scale,
-    );
-    final clamped = clampRectToArea(origin & (newLayout.size * scale), area);
-    _placeWindow(clamped.topLeft, scale);
-    _rememberRest(clamped.topLeft, scale);
-    display.dispose();
   }
 
   /// Follow a command-driven travel: the runtime's place is measured from where
@@ -360,21 +393,20 @@ class AssistantWindow {
     if (_disposed || !frame.visible) return;
     final place = (frame.left, frame.top);
     if (place == _lastPlace) return;
-    final window = _nativeWindow;
     final restCenter = _restCenter;
-    if (window == null || restCenter == null) return;
-    final display = _displayFor(window);
+    final start = _origin;
+    if (restCenter == null || start == null) return;
+    final display = _displayFor(start);
     if (display == null) return;
     final origin = originForCommandPlace(
       restCenter: restCenter,
       place: Offset(place.$1, place.$2),
       layout: _layout,
-      scaleFactor: display.scaleFactor,
-      area: _nativeWorkArea(display),
+      scaleFactor: display.scale,
+      area: display.nativeWorkArea,
     );
     _lastPlace = place;
-    _placeWindow(origin, display.scaleFactor);
-    display.dispose();
+    _placeWindow(origin, display.scale);
   }
 
   /// Anchor the runtime's (0, 0) to where the character now stands, after a
@@ -390,18 +422,9 @@ class AssistantWindow {
   /// interaction). Everything else stays transparent and clicks through.
   void _syncInput() {
     if (!_layerShell) return;
-    final box = _layout.characterBox;
-    // The sheep shader letterboxes its canvas into the character box; only the
-    // canvas carries the sheep, so the bars around it stay click-through.
-    final scale = math.min(
-      box.width / kBellamyCanvasWidth,
-      box.height / kBellamyCanvasHeight,
-    );
-    final canvas = Rect.fromCenter(
-      center: box.center,
-      width: kBellamyCanvasWidth * scale,
-      height: kBellamyCanvasHeight * scale,
-    );
+    // Only the letterboxed canvas carries the sheep; the bars around it stay
+    // click-through, as does the rest of the fixed overlay.
+    final canvas = bellamyCanvasInBox(_layout.characterBox);
     final bubble = _layout.bubbleBox;
     unawaited(
       AssistantLayerShell.setInput(_layerHandle, [
@@ -439,11 +462,11 @@ class AssistantWindow {
   /// the character nor the bubble leaves the display work area.
   void _dragBy(Offset delta) {
     if (_disposed) return;
-    final window = _nativeWindow;
-    if (window == null) return;
-    final display = _displayFor(window);
-    final scale = display?.scaleFactor ?? 1.0;
-    final origin = (_origin ?? window.position.toOffset()) + delta * scale;
+    final start = _origin;
+    if (start == null) return;
+    final display = _displayFor(start);
+    final scale = display?.scale ?? 1.0;
+    final origin = start + delta * scale;
     if (display == null) {
       _placeWindow(origin, scale);
       _rememberRest(origin, scale);
@@ -451,32 +474,28 @@ class AssistantWindow {
     }
     final clamped = clampRectToArea(
       origin & (_layout.size * scale),
-      _nativeWorkArea(display),
+      display.nativeWorkArea,
     );
     _placeWindow(clamped.topLeft, scale);
     _rememberRest(clamped.topLeft, scale);
-    display.dispose();
   }
 
   /// Keep the window inside the work area after a scale change, holding the
   /// character's center.
   void _reclamp() {
-    final window = _nativeWindow;
-    if (window == null) return;
-    final display = _displayFor(window);
+    final start = _origin;
+    if (start == null) return;
+    final display = _displayFor(start);
     if (display == null) return;
-    final scale = display.scaleFactor;
+    final scale = display.scale;
     final origin = originForCharacterTarget(
-      target:
-          (_origin ?? window.position.toOffset()) +
-          _layout.characterBox.center * scale,
+      target: start + _layout.characterBox.center * scale,
       layout: _layout,
       scaleFactor: scale,
-      area: _nativeWorkArea(display),
+      area: display.nativeWorkArea,
     );
     _placeWindow(origin, scale);
     _rememberRest(origin, scale);
-    display.dispose();
   }
 
   void _setAnnounce(bool value) {
@@ -484,28 +503,9 @@ class AssistantWindow {
     unawaited($settingsManager.setValue(kAssistantAnnounceTrackKey, value));
   }
 
-  /// The display the window sits on, or the primary when none contains it.
-  /// The caller owns the returned handle and must dispose it.
-  native.Display? _displayFor(native.Window window) {
-    final manager = native.DisplayManager.instance;
-    final origin = window.position;
-    final point = Offset(origin.x, origin.y);
-    native.Display? match;
-    for (final display in manager.getAll()) {
-      final scale = Platform.isLinux ? display.scaleFactor : 1.0;
-      final bounds = Rect.fromLTWH(
-        display.position.x * scale,
-        display.position.y * scale,
-        display.size.width * scale,
-        display.size.height * scale,
-      );
-      if (match == null && bounds.contains(point)) {
-        match = display;
-      } else {
-        display.dispose();
-      }
-    }
-    return match ?? manager.getPrimary();
+  void _setSkin(String name) {
+    _skin.value = bellamySkinNamed(name);
+    unawaited($settingsManager.setValue(kAssistantSheepSkinKey, name));
   }
 
   Locale _assistantLocale() {
@@ -521,25 +521,25 @@ class AssistantWindow {
   }
 
   /// Close the window and unload the character. Safe to call more than once.
+  /// The character plays its exit envelope before the view unmounts, so the
+  /// window stays up until the sheep has faded out.
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
     if ($assistantWindow == this) $assistantWindow = null;
-    // Drop the side view first; the awaits below let the tree unmount it before
-    // the controller destroys the native window at the end.
-    $assistantWindowHost.detach();
 
+    _bubble.hide();
     _bubble.removeListener(_onBubbleChanged);
     _groove?.dispose();
     _announcer?.dispose();
     _announceSetting?.cancel();
+    _skinSetting?.cancel();
     _commandFrames?.cancel();
     final nativeWindow = _nativeWindow;
     final listener = _nativeListener;
     if (nativeWindow != null && listener != null) {
       nativeWindow.removeListener(listener);
     }
-    _bubble.dispose();
 
     final character = _character;
     _character = null;
@@ -548,10 +548,21 @@ class AssistantWindow {
     _nativeWindow = null;
     try {
       await character?.hide();
+      // Let the exit envelope land (the Hide event travels back over the
+      // signal stream) before the view unmounts and the window goes away.
+      await Future<void>.delayed(
+        kAssistantPresenceDuration + const Duration(milliseconds: 40),
+      );
       await Characters().unload(_characterName);
     } on Object catch (error) {
       warn$('Could not unload the desktop assistant: $error');
     }
+    // Drop the side view and let the tree unmount it before the controller
+    // destroys the native window at the end.
+    $assistantWindowHost.detach();
+    await WidgetsBinding.instance.endOfFrame;
+    _bubble.dispose();
+    _skin.dispose();
     // Destroy the overlay role before the window: GDK destroys the surface on
     // destroy without an unmap first, and a surface destroyed before its role
     // object is a protocol error that kills the whole Wayland connection.
@@ -577,8 +588,4 @@ class _AssistantWindowDelegate extends WindowControllerDelegate {
 
 extension on native.Rectangle {
   Rect toRect() => Rect.fromLTWH(x, y, width, height);
-}
-
-extension on native.Point {
-  Offset toOffset() => Offset(x, y);
 }

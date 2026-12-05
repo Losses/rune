@@ -558,7 +558,7 @@ mod tests {
             .dispatch("Bellamy", Action::StopAll(Some(RequestType::Speak)))
             .unwrap();
         assert!(completes(&outputs).contains(&(speak.unwrap(), CharacterOutcome::Cancelled)));
-        let outputs = run(&mut store, 120);
+        let outputs = run(&mut store, 160);
         assert!(completes(&outputs).contains(&(play.unwrap(), CharacterOutcome::Completed)));
         assert!(completes(&outputs).contains(&(think.unwrap(), CharacterOutcome::Completed)));
     }

@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
@@ -15,6 +15,12 @@ import 'assistant_bellamy.dart';
 /// The asset of the shader that draws the assistant's sheep alone, on transparency.
 const String kAssistantSheepShaderAsset = 'lib/shaders/assistant/bellamy_assistant.frag';
 
+/// How long the character's enter and exit envelopes play, and how far the
+/// character slides while they do, as a fraction of its box. The window waits
+/// out the exit before it unmounts the view.
+const Duration kAssistantPresenceDuration = Duration(milliseconds: 220);
+const double kAssistantPresenceSlide = 0.08;
+
 /// Draws the character the assistant window hosts, from the poses its clock
 /// produces ([Character.frames]).
 ///
@@ -24,16 +30,25 @@ const String kAssistantSheepShaderAsset = 'lib/shaders/assistant/bellamy_assista
 /// picks for [targetFps]. The sheep's fills carry their coverage as alpha, so
 /// the window stays transparent around it.
 ///
+/// The character enters and leaves through a presence envelope: it fades and
+/// slides a little way up on the way in, and back down on the way out, keeping
+/// its last pose drawn until the exit finishes. Its size never changes.
+///
 /// The art faces left; when a frame says the character faces right the view
 /// mirrors it horizontally, so it faces the way it walks. Only the character
 /// flips — the bubble is a sibling of this view and never mirrors.
 class AssistantCharacterView extends StatefulWidget {
   final Character character;
+
+  /// The outfit the sheep wears; the window owns it and the skin option
+  /// changes it live.
+  final ValueListenable<BellamySkin> skin;
   final double targetFps;
 
   const AssistantCharacterView({
     super.key,
     required this.character,
+    required this.skin,
     this.targetFps = 30,
   });
 
@@ -42,12 +57,17 @@ class AssistantCharacterView extends StatefulWidget {
 }
 
 class _AssistantCharacterViewState extends State<AssistantCharacterView>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   final Stopwatch _clock = Stopwatch()..start();
   final ValueNotifier<Float32List> _blocks = ValueNotifier(Float32List(0));
   final ValueNotifier<int> _facing = ValueNotifier(-1);
+  late final AnimationController _presence = AnimationController(
+    vsync: this,
+    duration: kAssistantPresenceDuration,
+  );
 
   StreamSubscription<CharacterFrameSignal>? _frames;
+  StreamSubscription<CharacterEvent>? _events;
   Ticker? _ticker;
   ui.FragmentShader? _shader;
   CharacterFrameSignal? _previous;
@@ -66,8 +86,37 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
       _currentAt = _clock.elapsedMicroseconds;
       if (_facing.value != pose.facing) _facing.value = pose.facing;
     });
+    _events = widget.character.events.listen((event) {
+      if (_disposed) return;
+      if (event is CharacterEventShow) {
+        _presence.animateTo(1, curve: Curves.easeOut);
+      } else if (event is CharacterEventHide) {
+        _presence.animateTo(0, curve: Curves.easeIn);
+      }
+    });
+    _presence.addStatusListener((status) {
+      if (_disposed) return;
+      if (status == AnimationStatus.dismissed && _blocks.value.isNotEmpty) {
+        _blocks.value = Float32List(0);
+      }
+    });
+    widget.skin.addListener(_onSkinChanged);
     _ticker = createTicker(_onTick)..start();
     unawaited(_loadShader());
+    // The window shows the character as it opens; the enter plays from the
+    // first mount even if the Show event lands before this subscription.
+    _presence.animateTo(1, curve: Curves.easeOut);
+  }
+
+  void _onSkinChanged() {
+    if (_disposed) return;
+    final current = _current;
+    if (current == null || !current.visible) return;
+    _blocks.value = bellamySheepBlocks(
+      current,
+      tick: _ticks,
+      skin: widget.skin.value,
+    );
   }
 
   Future<void> _loadShader() async {
@@ -92,7 +141,8 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
     }
     final current = _current;
     if (current == null || !current.visible) {
-      if (_blocks.value.isNotEmpty) _blocks.value = Float32List(0);
+      // The exit keeps the last pose drawn while the envelope fades it out;
+      // the status listener clears the blocks once it lands at zero.
       return;
     }
     final previous = _previous ?? current;
@@ -104,14 +154,21 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
         ? current
         : lerpCharacterFrame(previous, current, alpha);
     _ticks += 1;
-    _blocks.value = bellamySheepBlocks(pose, tick: _ticks);
+    _blocks.value = bellamySheepBlocks(
+      pose,
+      tick: _ticks,
+      skin: widget.skin.value,
+    );
   }
 
   @override
   void dispose() {
     _disposed = true;
     _frames?.cancel();
+    _events?.cancel();
+    widget.skin.removeListener(_onSkinChanged);
     _ticker?.dispose();
+    _presence.dispose();
     _shader?.dispose();
     _blocks.dispose();
     _facing.dispose();
@@ -120,16 +177,29 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<int>(
-      valueListenable: _facing,
-      builder: (context, facing, child) => Transform(
-        alignment: Alignment.center,
-        transform: Matrix4.diagonal3Values(facing > 0 ? -1.0 : 1.0, 1.0, 1.0),
-        child: child,
-      ),
-      child: CustomPaint(
-        painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
-        size: Size.infinite,
+    return AnimatedBuilder(
+      animation: _presence,
+      builder: (context, child) {
+        final presence = _presence.value;
+        return Opacity(
+          opacity: presence,
+          child: FractionalTranslation(
+            translation: Offset(0, (1 - presence) * kAssistantPresenceSlide),
+            child: child,
+          ),
+        );
+      },
+      child: ValueListenableBuilder<int>(
+        valueListenable: _facing,
+        builder: (context, facing, child) => Transform(
+          alignment: Alignment.center,
+          transform: Matrix4.diagonal3Values(facing > 0 ? -1.0 : 1.0, 1.0, 1.0),
+          child: child,
+        ),
+        child: CustomPaint(
+          painter: _AssistantSheepPainter(shader: _shader, blocks: _blocks),
+          size: Size.infinite,
+        ),
       ),
     );
   }

@@ -1874,6 +1874,7 @@
   "assistantOptionDance": "Танцювати під музику",
   "assistantOptionNap": "Здрімати",
   "assistantOptionAnnounce": "Оголошувати зміну треку",
+  "assistantOptionSkin": "Шерсть: {skin}",
   "assistantAnnounceTrack": "Зараз грає: {title} — {artist}",
   "assistantAnnounceTrackNoArtist": "Зараз грає: {title}",
   "assistant": "Асистент",

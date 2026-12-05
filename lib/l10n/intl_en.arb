@@ -2322,6 +2322,15 @@
     "description": "Agent option: play the sleep animation."
   },
   "assistantOptionAnnounce": "Announce track changes",
+  "assistantOptionSkin": "Skin: {skin}",
+  "@assistantOptionSkin": {
+    "description": "Agent option: cycle the sheep's skin.",
+    "placeholders": {
+      "skin": {
+        "type": "String"
+      }
+    }
+  },
   "@assistantOptionAnnounce": {
     "description": "Agent option checkbox: announce track changes."
   },

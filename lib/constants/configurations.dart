@@ -235,9 +235,9 @@ const kInterfaceScaleKey = 'interface_scale';
 
 const kOfflineCleanupDefaultKey = "offline_cleanup_default";
 
-/// Whether the desktop assistant opens beside the main window. On by default so
-/// existing installs keep the assistant; the Assistant settings page writes it and
-/// the app opens or closes the assistant window as it changes.
+/// Whether the desktop assistant opens beside the main window. Off by default;
+/// the Assistant settings page writes it and the app opens or closes the
+/// assistant window as it changes.
 const kAssistantEnabledKey = 'assistant_enabled';
 
 /// The character the desktop assistant draws. The Assistant settings page writes
@@ -246,6 +246,10 @@ const kAssistantSkinKey = 'assistant_skin';
 
 /// The assistant character used when no skin is stored.
 const kAssistantDefaultSkin = 'Bellamy';
+
+/// The outfit the assistant's sheep wears. The assistant's options bubble
+/// cycles it live; the assistant reads it when it opens.
+const kAssistantSheepSkinKey = 'assistant_sheep_skin';
 
 /// Whether the desktop assistant announces each new track's title and artist in its
 /// bubble. Off by default; the Assistant settings page and the assistant's options

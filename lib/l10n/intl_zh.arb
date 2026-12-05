@@ -1962,6 +1962,7 @@
   "assistantOptionDance": "隨著音樂跳舞",
   "assistantOptionNap": "睡個午覺",
   "assistantOptionAnnounce": "播報曲目變更",
+  "assistantOptionSkin": "皮膚：{skin}",
   "assistantAnnounceTrack": "正在播放：{artist} 的 {title}",
   "assistantAnnounceTrackNoArtist": "正在播放：{title}",
   "assistant": "助理",

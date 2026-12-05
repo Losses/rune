@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui';
 
 import '../../bindings/bindings.dart';
 
@@ -12,6 +13,70 @@ const int kBellamySheepBlockFloats = 256;
 const double kBellamyCanvasWidth = 124;
 const double kBellamyCanvasHeight = 140;
 
+/// The top of the sheep's head in canvas coordinates, relative to the canvas
+/// centre (x left, y down). The bubble's tail aims here so it points at the
+/// head rather than the middle of the body.
+const Offset kBellamyHeadAnchor = Offset(-36, -20);
+
+/// The letterboxed canvas the sheep shader draws into [box], matching the
+/// uniform scale the painter feeds the shader.
+Rect bellamyCanvasInBox(Rect box) {
+  final scale = math.min(
+    box.width / kBellamyCanvasWidth,
+    box.height / kBellamyCanvasHeight,
+  );
+  return Rect.fromCenter(
+    center: box.center,
+    width: kBellamyCanvasWidth * scale,
+    height: kBellamyCanvasHeight * scale,
+  );
+}
+
+/// The head anchor mapped into [box]'s coordinates.
+Offset bellamyHeadInBox(Rect box) {
+  final canvas = bellamyCanvasInBox(box);
+  final scale = canvas.width / kBellamyCanvasWidth;
+  return canvas.center + kBellamyHeadAnchor * scale;
+}
+
+/// One outfit of the sheep: the wool's colour, the ink of its outlines and
+/// face, and the white of its eyes. The blocks carry these to the shader, so
+/// switching a skin redraws the same poses in new colours.
+class BellamySkin {
+  final String name;
+  final int wool;
+  final int ink;
+  final int fleece;
+
+  const BellamySkin({
+    required this.name,
+    required this.wool,
+    required this.ink,
+    required this.fleece,
+  });
+}
+
+/// The sheep's classic outfit: cream wool and dark plum ink.
+const BellamySkin kBellamyClassicSkin = BellamySkin(
+  name: 'Classic',
+  wool: 0xfffaeb,
+  ink: 0x3b3047,
+  fleece: 0xffffff,
+);
+
+/// The outfits the assistant can wear, in the order the skin option cycles.
+const List<BellamySkin> kBellamySkins = [
+  kBellamyClassicSkin,
+  BellamySkin(name: 'Cocoa', wool: 0xc99a76, ink: 0x4a3228, fleece: 0xfff6ec),
+  BellamySkin(name: 'Midnight', wool: 0x6b6280, ink: 0x241f31, fleece: 0xf0eef7),
+];
+
+/// The skin stored under [name], or the classic one when the name is unknown.
+BellamySkin bellamySkinNamed(String? name) => kBellamySkins.firstWhere(
+  (skin) => skin.name == name,
+  orElse: () => kBellamyClassicSkin,
+);
+
 const int _blkClock = 1;
 const int _blkSheep = 2;
 const int _blkFace = 3;
@@ -23,9 +88,6 @@ const int _blkMarksBox = 31;
 const int _blkMarks = 32;
 
 const int _marks = 16;
-const int _ink = 0x3b3047;
-const int _white = 0xffffff;
-const int _wool = 0xfffaeb;
 
 const List<int> _woolAngle = [
   268, 293, 317, 341, 366, 414, 439, 463, 488, 0, 24, 49, 73, 98, 121, 171, //
@@ -77,7 +139,7 @@ class _Mark {
     required this.r,
     this.join = 0,
     this.paint = 1,
-    this.colour = _white,
+    this.colour = 0xffffff,
   });
 
   _Mark.circle(double x, double y, this.r)
@@ -88,13 +150,13 @@ class _Mark {
       by = y,
       join = 0,
       paint = 1,
-      colour = _white;
+      colour = 0xffffff;
 
   _Mark.segment(this.ax, this.ay, this.bx, this.by, this.r)
     : kind = 2,
       join = 0,
       paint = 1,
-      colour = _white;
+      colour = 0xffffff;
 
   _Mark coloured(int colour) => _Mark(
     kind: kind,
@@ -135,13 +197,17 @@ class _Mark {
 }
 
 /// Lay out the sheep's blocks for one pose of the character runtime, in the
-/// classic outfit: the body, the face's expressions, the ears, the legs, the
-/// wool and the eyes, as the Bellamy scene's state does for the visualizer
+/// outfit [skin] names: the body, the face's expressions, the ears, the legs,
+/// the wool and the eyes, as the Bellamy scene's state does for the visualizer
 /// (`sheep` and `marks` in `visualizer/src/scene/builtin_states/bellamy.rs`).
 ///
 /// [tick] is the renderer's own count of the poses it has seen; the scene reads
 /// its clock for the same purpose.
-Float32List bellamySheepBlocks(CharacterFrameSignal pose, {int tick = 0}) {
+Float32List bellamySheepBlocks(
+  CharacterFrameSignal pose, {
+  int tick = 0,
+  BellamySkin skin = kBellamyClassicSkin,
+}) {
   final blocks = Float32List(kBellamySheepBlockFloats);
   void set(int block, double a, double b, double c, double d) {
     final at = block * 4;
@@ -158,9 +224,9 @@ Float32List bellamySheepBlocks(CharacterFrameSignal pose, {int tick = 0}) {
   final flags = pose.flags;
   double flag(int bit) => flags & bit != 0 ? 1 : 0;
 
-  set(_blkClock, tick.toDouble(), _wool.toDouble(), 0, 0);
+  set(_blkClock, tick.toDouble(), skin.wool.toDouble(), 0, 0);
   set(_blkSheep, x, y, hx, hy);
-  set(_blkFace, flag(16), flag(256), _ink.toDouble(), 0);
+  set(_blkFace, flag(16), flag(256), skin.ink.toDouble(), 0);
   final ears = pose.ears;
   set(
     _blkEars,
@@ -218,15 +284,19 @@ Float32List bellamySheepBlocks(CharacterFrameSignal pose, {int tick = 0}) {
   ];
   for (final (shut, wide, half, open, lidFrom, lidTo) in eyes) {
     final ex = flags & wide != 0 ? open : half;
-    final white = _Mark.circle(atX(ex), headY - 4, flags & wide != 0 ? 8.5 : 5.6);
+    final white = _Mark.circle(
+      atX(ex),
+      headY - 4,
+      flags & wide != 0 ? 8.5 : 5.6,
+    ).coloured(skin.fleece);
     final lid = _Mark.segment(
       atX(lidFrom),
       headY - 6.5,
       atX(lidTo),
       headY - 6.5,
       0.65,
-    ).coloured(_ink);
-    final pupil = _Mark.circle(atX(ex + 0.3), headY - 3.6, 1.1).coloured(_ink);
+    ).coloured(skin.ink);
+    final pupil = _Mark.circle(atX(ex + 0.3), headY - 3.6, 1.1).coloured(skin.ink);
     if (flags & shut != 0) {
       marks.addAll([white.off(), lid.off(), pupil.off()]);
     } else {

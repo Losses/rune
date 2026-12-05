@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:fluent_ui/fluent_ui.dart' show FluentTheme;
 import 'package:flutter/widgets.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
@@ -18,7 +19,9 @@ import '../../utils/l10n.dart';
 import '../../utils/playing_item.dart';
 import '../../utils/process_cover_art_path.dart';
 import '../../utils/rune_log.dart';
+import '../ax_reveal/ax_reveal.dart';
 import '../playback_controller/playback_mode_button.dart';
+import 'assistant_bounds.dart';
 
 /// What the assistant's bubble shows. One mechanism opens, sizes and dismisses all
 /// of them: the media card, the dialogue and the options.
@@ -30,7 +33,7 @@ sealed class AssistantBubbleContent {
 }
 
 /// The now-playing card: the cover, the title and artist, the position and the
-/// transport controls, as the reference card lays them out.
+/// transport controls, inside the same speech shell as the other bubbles.
 class AssistantMediaBubble extends AssistantBubbleContent {
   const AssistantMediaBubble();
 
@@ -75,8 +78,8 @@ class AssistantOptionsBubble extends AssistantBubbleContent {
   Size get boxSize => const Size(280, 190);
 }
 
-/// Holds the bubble the assistant shows, if any. The window watches it to grow and
-/// clamp itself; a click toggles it and a lost focus hides it.
+/// Holds the bubble the assistant shows, if any. The window watches it to sync
+/// its input region; a click toggles it and a lost focus hides it.
 class AssistantBubbleController extends ChangeNotifier {
   AssistantBubbleContent? _content;
 
@@ -104,77 +107,67 @@ class AssistantBubbleController extends ChangeNotifier {
   }
 }
 
-/// The bubble itself: a pale speech box with a tail for dialogue and options,
-/// a plain cream card for the media. It fills the box the layout gave it.
+/// The bubble itself: one pale speech shell with a black outline and a comic
+/// tail for every kind, media included. [tailX] is the head's x in the bubble's
+/// own coordinates, so the tail points at the character's head.
 class AssistantBubble extends StatelessWidget {
   final AssistantBubbleContent content;
+  final double tailX;
 
-  const AssistantBubble({super.key, required this.content});
+  const AssistantBubble({super.key, required this.content, required this.tailX});
 
   @override
   Widget build(BuildContext context) {
     final content = this.content;
-    return switch (content) {
+    final child = switch (content) {
       AssistantMediaBubble() => const _MediaCard(),
-      AssistantDialogueBubble() => _SpeechBox(child: _Dialogue(text: content.text)),
-      AssistantOptionsBubble() => _SpeechBox(
-        child: _Options(prompt: content.prompt, options: content.options),
+      AssistantDialogueBubble() => _Dialogue(text: content.text),
+      AssistantOptionsBubble() => _Options(
+        prompt: content.prompt,
+        options: content.options,
       ),
     };
+    return _SpeechBox(tailX: tailX, child: child);
   }
 }
 
 const Color _paper = Color(0xFFFFF9C9);
 const Color _ink = Color(0xFF1A1A1A);
-const Color _card = Color(0xFFF5F1E8);
 
 /// The pale-yellow speech box with the black border and the tail that points
-/// down at the character, as the reference letter draws it.
+/// down at the character's head, as the reference letter draws it. The left edge
+/// stays vertical and the outline is one continuous path, so the tail and the
+/// box share a single stroke with no seam between them.
 class _SpeechBox extends StatelessWidget {
   final Widget child;
+  final double tailX;
 
-  const _SpeechBox({required this.child});
+  const _SpeechBox({required this.child, required this.tailX});
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: -12,
-          height: 13,
-          child: CustomPaint(painter: _TailPainter()),
-        ),
-        Container(
-          decoration: BoxDecoration(
-            color: _paper,
-            border: Border.all(color: _ink, width: 1.6),
-            borderRadius: BorderRadius.circular(10),
-          ),
+    return AxReveal0(
+      child: CustomPaint(
+        painter: _BubblePainter(tailX: tailX),
+        child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
           child: child,
         ),
-      ],
+      ),
     );
   }
 }
 
-class _TailPainter extends CustomPainter {
+class _BubblePainter extends CustomPainter {
+  final double tailX;
+
+  _BubblePainter({required this.tailX});
+
   @override
   void paint(Canvas canvas, Size size) {
-    final mid = size.width / 2;
-    final path = Path()
-      ..moveTo(mid - 9, 0)
-      ..lineTo(mid - 1, size.height)
-      ..lineTo(mid + 8, 0);
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = _paper
-        ..style = PaintingStyle.fill,
-    );
+    final boxHeight = size.height - kAssistantTailLength;
+    final path = _bubblePath(size.width, boxHeight, tailX);
+    canvas.drawPath(path, Paint()..color = _paper);
     canvas.drawPath(
       path,
       Paint()
@@ -183,15 +176,33 @@ class _TailPainter extends CustomPainter {
         ..strokeWidth = 1.6
         ..strokeJoin = StrokeJoin.round,
     );
-    // The box's own border covers the tail's mouth.
-    canvas.drawRect(
-      Rect.fromLTWH(mid - 9, -1, 17, 2),
-      Paint()..color = _paper,
-    );
   }
 
   @override
-  bool shouldRepaint(covariant _TailPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _BubblePainter oldDelegate) =>
+      oldDelegate.tailX != tailX;
+}
+
+/// One closed outline: a box with a vertical left edge, rounded right corners
+/// and the comic tail merged into its bottom edge.
+Path _bubblePath(double width, double height, double tailX) {
+  const radius = 10.0;
+  final mouthLeft = tailX - 9;
+  final mouthRight = tailX + 8;
+  return Path()
+    ..moveTo(0, 0)
+    ..lineTo(width - radius, 0)
+    ..arcToPoint(Offset(width, radius), radius: const Radius.circular(radius))
+    ..lineTo(width, height - radius)
+    ..arcToPoint(
+      Offset(width - radius, height),
+      radius: const Radius.circular(radius),
+    )
+    ..lineTo(mouthRight, height)
+    ..lineTo(tailX - 1, height + kAssistantTailLength)
+    ..lineTo(mouthLeft, height)
+    ..lineTo(0, height)
+    ..close();
 }
 
 class _Dialogue extends StatelessWidget {
@@ -365,77 +376,68 @@ class _SquareMarker extends StatelessWidget {
   }
 }
 
-/// The now-playing card of the reference: cover at the left, the title and
-/// artist, the position bar and the transport row at the right.
+/// The now-playing content inside the shared speech shell: cover at the left,
+/// the title and artist, the position bar and the transport row at the right.
+/// Text and accents read the Fluent theme so the card matches the app.
 class _MediaCard extends StatelessWidget {
   const _MediaCard();
 
   @override
   Widget build(BuildContext context) {
+    final theme = FluentTheme.of(context);
     final status = context.watch<PlaybackStatusProvider>().playbackStatus;
     final title = status.title;
-    return Container(
-      decoration: BoxDecoration(
-        color: _card,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SizedBox(width: 132, child: _Cover(path: status.coverArtPath)),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(width: 108, child: _Cover(path: status.coverArtPath)),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title ?? S.of(context).assistantNothingPlaying,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: _ink,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                status.artist ?? '',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: theme.resources.textFillColorSecondary,
+                  fontSize: 12,
+                ),
+              ),
+              const Spacer(),
+              Row(
                 children: [
+                  Expanded(
+                    child: _PositionBar(fraction: status.progressPercentage),
+                  ),
+                  const SizedBox(width: 8),
                   Text(
-                    title ?? S.of(context).assistantNothingPlaying,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: _ink,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
+                    _clock(status.progressSeconds),
+                    style: TextStyle(
+                      color: theme.resources.textFillColorSecondary,
+                      fontSize: 10,
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    status.artist ?? '',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xFF6B6B6B),
-                      fontSize: 12,
-                    ),
-                  ),
-                  const Spacer(),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _PositionBar(
-                          fraction: status.progressPercentage,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        _clock(status.progressSeconds),
-                        style: const TextStyle(
-                          color: Color(0xFF6B6B6B),
-                          fontSize: 10,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  _TransportRow(status: status),
                 ],
               ),
-            ),
+              const SizedBox(height: 6),
+              _TransportRow(status: status),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
@@ -513,14 +515,15 @@ class _PositionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = FluentTheme.of(context);
     return SizedBox(
       height: 3,
       child: Stack(
         children: [
-          Container(color: const Color(0xFFD8D2C4)),
+          Container(color: theme.resources.controlStrokeColorSecondary),
           FractionallySizedBox(
             widthFactor: fraction.clamp(0.0, 1.0),
-            child: Container(color: const Color(0xFFC0392B)),
+            child: Container(color: theme.accentColor),
           ),
         ],
       ),
@@ -542,9 +545,7 @@ class _TransportRow extends StatelessWidget {
       children: [
         _CardButton(
           icon: mode == null ? Symbols.repeat : modeToIcon(mode),
-          onPressed: mode == null
-              ? null
-              : () => playMode(nextMode(mode)),
+          onPressed: mode == null ? null : () => playMode(nextMode(mode)),
         ),
         _CardButton(icon: Symbols.skip_previous, onPressed: playPrevious),
         _CardButton(
@@ -560,6 +561,8 @@ class _TransportRow extends StatelessWidget {
   }
 }
 
+/// A transport control wearing the app's reveal highlight, so the media bubble
+/// answers the pointer the way the main window's controls do.
 class _CardButton extends StatefulWidget {
   final IconData icon;
   final void Function()? onPressed;
@@ -584,12 +587,14 @@ class _CardButtonState extends State<_CardButton> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onPressed,
-        child: Padding(
-          padding: const EdgeInsets.all(3),
-          child: Icon(
-            widget.icon,
-            size: 16,
-            color: _hover ? _ink : const Color(0xFF333333),
+        child: AxReveal0(
+          child: Padding(
+            padding: const EdgeInsets.all(3),
+            child: Icon(
+              widget.icon,
+              size: 16,
+              color: _hover ? _ink : const Color(0xFF333333),
+            ),
           ),
         ),
       ),

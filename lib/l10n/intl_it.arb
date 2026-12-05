@@ -1876,6 +1876,7 @@
   "assistantOptionDance": "Ballare a ritmo di musica",
   "assistantOptionNap": "Fare un pisolino",
   "assistantOptionAnnounce": "Annunciare i cambi di brano",
+  "assistantOptionSkin": "Mantello: {skin}",
   "assistantAnnounceTrack": "In riproduzione: {title} di {artist}",
   "assistantAnnounceTrackNoArtist": "In riproduzione: {title}",
   "assistant": "Assistente",

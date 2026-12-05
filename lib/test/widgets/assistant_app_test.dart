@@ -6,6 +6,7 @@ import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/status.dart';
 import 'package:rune/utils/character.dart';
 import 'package:rune/widgets/assistant/assistant_app.dart';
+import 'package:rune/widgets/assistant/assistant_bellamy.dart';
 import 'package:rune/widgets/assistant/assistant_bubble.dart';
 import 'package:rune/widgets/assistant/assistant_renderer.dart';
 
@@ -24,16 +25,19 @@ void main() {
   late AssistantBubbleController bubble;
   late PlaybackStatusProvider status;
   late Character character;
+  late ValueNotifier<BellamySkin> skin;
 
   setUp(() {
     bubble = AssistantBubbleController();
     status = PlaybackStatusProvider(statusStream: const Stream.empty());
     character = _character();
+    skin = ValueNotifier(kBellamyClassicSkin);
   });
 
   tearDown(() {
     bubble.dispose();
     status.dispose();
+    skin.dispose();
   });
 
   Future<void> pumpApp(
@@ -41,6 +45,7 @@ void main() {
     void Function(Offset delta)? onDrag,
     bool Function()? announceEnabled,
     void Function(bool value)? onAnnounceChanged,
+    void Function(String name)? onSkinChanged,
   }) async {
     await tester.pumpWidget(
       MediaQuery(
@@ -57,6 +62,8 @@ void main() {
             onDrag: onDrag ?? (_) {},
             announceEnabled: announceEnabled ?? () => false,
             onAnnounceChanged: onAnnounceChanged ?? (_) {},
+            skin: skin,
+            onSkinChanged: onSkinChanged ?? (_) {},
           ),
         ),
       ),
@@ -113,6 +120,27 @@ void main() {
     await tester.pump();
     expect(written, isTrue);
     expect(enabled, isTrue);
+  });
+
+  testWidgets('the options skin choice cycles to the next skin', (tester) async {
+    String? written;
+    await pumpApp(
+      tester,
+      onSkinChanged: (name) {
+        written = name;
+        skin.value = bellamySkinNamed(name);
+      },
+    );
+    await tester.tap(characterDetector());
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.tap(characterDetector());
+    await tester.pump(const Duration(milliseconds: 350));
+
+    await tester.tap(find.text('Skin: Classic'));
+    await tester.pump();
+    expect(written, kBellamySkins[1].name);
+    // Re-opened so the label shows the new skin at once.
+    expect(find.text('Skin: ${kBellamySkins[1].name}'), findsOneWidget);
   });
 
   testWidgets('a drag moves the window', (tester) async {
