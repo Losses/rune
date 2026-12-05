@@ -586,6 +586,12 @@ impl PlaylistBase {
     /// The songs of the Apple playlist as the last sync left it with those it appended that
     /// `apple` shows, as `confirm_appended` answers them, and where in `appended` those it does
     /// not show are.
+    ///
+    /// Apple lists songs, not copies, so a copy is told by the count of its song alone. When
+    /// Apple changes a song, removing or adding a copy, in the same interval between two syncs as
+    /// it shows a copy appended of it that it did not show before, its list reads alike either
+    /// way: a copy of that song may then stay one more on either side. None is lost, and none is
+    /// appended again and again.
     pub(crate) fn confirm_appended_at(&self, apple: &[String]) -> (Vec<String>, Vec<usize>) {
         let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for key in apple {

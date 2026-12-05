@@ -1580,13 +1580,31 @@ mod tests {
     /// reference merge does, copy by copy; and that keeps a copy Rune added (I1), removes no more
     /// of a song than Apple removed (I2), sends only copies Rune added and kept (I4), never beyond
     /// what Rune keeps over what Apple holds or may show (I5), and as many as that (I6).
+    ///
+    /// The test run by default takes the Rune bases and the Apple lists of up to two songs; the
+    /// whole range, which takes a minute or more, runs with
+    /// `cargo test -p hub --lib merges_with_occurrences_match_the_reference_merge_whole --
+    /// --ignored`.
     #[test]
     fn merges_with_occurrences_match_the_reference_merge() {
+        assert!(check_against_reference(2, 2) > 0);
+    }
+
+    #[test]
+    #[ignore = "the whole range takes a minute or more; run it with --ignored"]
+    fn merges_with_occurrences_match_the_reference_merge_whole() {
+        assert!(check_against_reference(3, 3) > 0);
+    }
+
+    /// Checks every merge of the test above whose Rune base holds up to `base_rune_songs` songs,
+    /// and whose Apple list up to `apple_songs`, against the reference merge; answers how many
+    /// cases it checked.
+    fn check_against_reference(base_rune_songs: usize, apple_songs: usize) -> usize {
         let lists = lists();
         let mut failures: Vec<String> = Vec::new();
         let mut cases = 0usize;
         for base_apple in &lists {
-            for base_rune in &lists {
+            for base_rune in lists.iter().filter(|list| list.len() <= base_rune_songs) {
                 // Rune now: entries, each Some(index into base_rune) for one held then, or None
                 // with a key for a new copy.
                 let mut runes: Vec<Vec<(Option<usize>, String)>> = vec![Vec::new()];
@@ -1652,7 +1670,7 @@ mod tests {
                                     was => *was,
                                 })
                                 .collect();
-                            for apple in &lists {
+                            for apple in lists.iter().filter(|list| list.len() <= apple_songs) {
                                 cases += 1;
                                 let merge = merge_tracks_with(
                                     Some((base_apple, base_rune)),
@@ -1667,12 +1685,14 @@ mod tests {
                                     &[],
                                     true,
                                 );
-                                let label = format!(
-                                    "base_apple={base_apple:?} base_rune={base_rune:?} \
-                                     rune={rune_entries:?} was={told:?} sent_known={sent_known} \
-                                     apple={apple:?} -> {:?} push={:?}",
-                                    merge.rune, merge.push
-                                );
+                                let label = || {
+                                    format!(
+                                        "base_apple={base_apple:?} base_rune={base_rune:?} \
+                                         rune={rune_entries:?} was={told:?} \
+                                         sent_known={sent_known} apple={apple:?} -> {:?} push={:?}",
+                                        merge.rune, merge.push
+                                    )
+                                };
                                 let (merged, pushed, held_off) = reference_merge(
                                     (base_apple, base_rune),
                                     apple,
@@ -1688,7 +1708,8 @@ mod tests {
                                 {
                                     failures.push(format!(
                                         "reference {merged:?} push={pushed:?} \
-                                         deferred={held_off:?}: {label} deferred={:?}",
+                                         deferred={held_off:?}: {} deferred={:?}",
+                                        label(),
                                         merge.deferred
                                     ));
                                     continue;
@@ -1721,11 +1742,11 @@ mod tests {
                                     let apple_gone =
                                         count(base_apple, key).saturating_sub(count(apple, key));
                                     if removed > apple_gone {
-                                        failures.push(format!("I2 of {key}: {label}"));
+                                        failures.push(format!("I2 of {key}: {}", label()));
                                     }
                                     let on_apple = count(apple, key) + count(&awaiting, key);
                                     if on_apple + pushed > final_rune.max(on_apple) {
-                                        failures.push(format!("I5 of {key}: {label}"));
+                                        failures.push(format!("I5 of {key}: {}", label()));
                                     }
                                     let added_kept = (0..rune.len())
                                         .filter(|at| {
@@ -1739,19 +1760,19 @@ mod tests {
                                         .count();
                                     if pushed != kept_count.saturating_sub(on_apple).min(added_kept)
                                     {
-                                        failures.push(format!("I6 of {key}: {label}"));
+                                        failures.push(format!("I6 of {key}: {}", label()));
                                     }
                                 }
                                 for (at, was) in was.iter().enumerate() {
                                     // I1: a copy Rune added, or one Apple does not show yet, is
                                     // never removed.
                                     if *was != Was::Held && !kept.contains(&at) {
-                                        failures.push(format!("I1 at {at}: {label}"));
+                                        failures.push(format!("I1 at {at}: {}", label()));
                                     }
                                 }
                                 for at in &merge.push {
                                     if was[*at] != Was::Added || !kept.contains(at) {
-                                        failures.push(format!("I4 at {at}: {label}"));
+                                        failures.push(format!("I4 at {at}: {}", label()));
                                     }
                                 }
                             }
@@ -1760,13 +1781,13 @@ mod tests {
                 }
             }
         }
-        assert!(cases > 0);
         assert!(
             failures.is_empty(),
             "{} of {cases} cases fail, as {:#?}",
             failures.len(),
             &failures[..failures.len().min(12)]
         );
+        cases
     }
 
     /// An entry of the Rune playlist, or a copy of the Apple playlist, of the simulation below.
@@ -1876,9 +1897,24 @@ mod tests {
     /// Left out are the cases no list of Apple's can tell apart: Apple adds a copy of a song a
     /// copy of which it does not show yet, appended before, or changes such a song in the
     /// interval it shows that copy in. Apple lists songs, not copies, so either reads as the
-    /// other.
+    /// other. In such a case a copy may stay one more on either side; none is lost, and none is
+    /// appended again and again.
+    ///
+    /// The test run by default plays 60,000 histories; 300,000 run with
+    /// `cargo test -p hub --lib syncs_over_many_rounds_settle -- --ignored`.
     #[test]
     fn syncs_over_several_rounds_settle_as_both_sides_were_changed() {
+        play_rounds(60_000);
+    }
+
+    #[test]
+    #[ignore = "300,000 histories take a while; run them with --ignored"]
+    fn syncs_over_many_rounds_settle_as_both_sides_were_changed() {
+        play_rounds(300_000);
+    }
+
+    /// Plays `histories` histories of the test above, and checks how each settles.
+    fn play_rounds(histories: usize) {
         let mut seed: u64 = 0x5eed_1234_abcd_0001;
         let mut next = |bound: u64| {
             seed ^= seed << 13;
@@ -1889,7 +1925,7 @@ mod tests {
         let key = |pick: u64| if pick == 0 { "a" } else { "b" };
         let mut failures = Vec::new();
         let (mut checked, mut told_apart_by_none) = (0, 0);
-        for case in 0..60_000 {
+        for case in 0..histories {
             // The round after whose sync the occurrences are forgotten, as a state kept before
             // they were noted is read, if any.
             let legacy = next(2) == 0;
@@ -2033,7 +2069,7 @@ mod tests {
             }
         }
         assert!(
-            checked > 45_000,
+            checked > histories * 3 / 4,
             "{checked} checked, {told_apart_by_none} left out"
         );
         assert!(
