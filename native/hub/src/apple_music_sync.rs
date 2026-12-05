@@ -214,6 +214,10 @@ impl From<anyhow::Error> for Stop {
     }
 }
 
+/// A take-back of the note of a write Apple refused, applied to a sync state (see
+/// `SyncRun::take_back`).
+type TakeBack = Box<dyn Fn(&mut SyncState) + Send + Sync>;
+
 /// Runs one sync, with no other sync or import of the library under way.
 async fn run(binding: &AppleMusicBinding) -> Outcome {
     let _alone = binding.sync.lock.lock().await;
@@ -229,7 +233,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         summary: AppleMusicSyncSummary::default(),
         changed_rune: false,
         wrote: false,
-        took_back: false,
+        take_backs_failed: Vec::new(),
         next: None,
         unsure: false,
         songs_unread: false,
@@ -249,7 +253,22 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
     // when it stopped, with the base of what it did not reach as it was. Nothing is kept when the
     // sign-in changed, as what was seen may be of two accounts, nor when the account could not be
     // told, nor when nothing was changed.
-    if (result.is_ok() || sync.wrote || sync.took_back)
+    let kept =
+        (result.is_ok() || sync.wrote) && !sync.unsure && !matches!(result, Err(Stop::Interrupted));
+    if !kept && !sync.take_backs_failed.is_empty() {
+        let taken_back = async {
+            let mut on_disk = state::read(binding).await?.unwrap_or_default();
+            for take_back in &sync.take_backs_failed {
+                take_back(&mut on_disk);
+            }
+            state::write(binding, &on_disk).await
+        }
+        .await;
+        if let Err(error) = taken_back {
+            log::warn!("Could not take back the note of a write Apple refused: {error:#}");
+        }
+    }
+    if (result.is_ok() || sync.wrote)
         && !sync.unsure
         && !matches!(result, Err(Stop::Interrupted))
         && let Some(next) = &mut sync.next
@@ -347,10 +366,11 @@ struct SyncRun<'a> {
     changed_rune: bool,
     /// Whether anything was written to Apple or to Rune, which the state must then note.
     wrote: bool,
-    /// Whether the note of a write Apple refused could not be taken back on disk: what the sync
-    /// keeps takes it back, and must be kept however the sync ends, else the write stays noted as
-    /// sent, never to be sent again.
-    took_back: bool,
+    /// The take-backs of notes of writes Apple refused that could not be made on disk, made
+    /// again as the sync ends, however it ends: else such a write stays noted as sent, never to
+    /// be sent again. Only they are, not what else the sync noted, which a sync that stopped does
+    /// not keep (see `run`).
+    take_backs_failed: Vec<TakeBack>,
     /// What the next sync compares with, once the last one's was read: what was done is noted
     /// as it is done, and what was not reached stays as it was.
     next: Option<SyncState>,
@@ -1248,8 +1268,10 @@ impl<'a> SyncRun<'a> {
             };
             self.note_request(|state| state.folders_asked.push(ask.clone()))
                 .await?;
-            let forget =
-                |state: &mut SyncState| state.folders_asked.retain(|ask| ask.group != group);
+            let forget = {
+                let group = group.clone();
+                move |state: &mut SyncState| state.folders_asked.retain(|ask| ask.group != group)
+            };
             let inside = folders.parent_of_made(parent.as_deref());
             match self.writer()?.create_folder(name, inside).await {
                 Ok(made) => {
@@ -1287,13 +1309,15 @@ impl<'a> SyncRun<'a> {
         rune_id: &str,
         create: Option<PendingCreate>,
     ) -> Result<(), Stop> {
-        let change = |state: &mut SyncState| {
+        let rune_id = rune_id.to_owned();
+        let asking = create.is_some();
+        let change = move |state: &mut SyncState| {
             state
                 .pending_creates
                 .retain(|pending| pending.rune_id != rune_id);
             state.pending_creates.extend(create.clone());
         };
-        if create.is_some() {
+        if asking {
             self.note_request(change).await
         } else {
             self.take_back(change).await
@@ -1322,7 +1346,10 @@ impl<'a> SyncRun<'a> {
     /// Takes back on disk, beside what the state there holds, and in what this sync keeps, the
     /// note of a write Apple refused, or that was not sent (see `note_request`), whatever the
     /// sign-in is now: it forgets nothing but what this sync noted.
-    async fn take_back(&mut self, change: impl Fn(&mut SyncState)) -> Result<(), Stop> {
+    async fn take_back(
+        &mut self,
+        change: impl Fn(&mut SyncState) + Send + Sync + 'static,
+    ) -> Result<(), Stop> {
         // Taken back in what this sync keeps first, which its end keeps, should the disk fail.
         change(self.next());
         let taken_back = async {
@@ -1332,7 +1359,7 @@ impl<'a> SyncRun<'a> {
         }
         .await;
         if taken_back.is_err() {
-            self.took_back = true;
+            self.take_backs_failed.push(Box::new(change));
         }
         Ok(taken_back?)
     }
@@ -1660,7 +1687,8 @@ impl<'a> SyncRun<'a> {
                     } else {
                         noted(self, before + appended);
                         if let Err(error) = state::write(self.binding, &before_on_disk).await {
-                            self.took_back = true;
+                            self.take_backs_failed
+                                .push(Box::new(move |state| *state = before_on_disk.clone()));
                             return Err(error.into());
                         }
                     }
@@ -2493,7 +2521,8 @@ impl<'a> SyncRun<'a> {
                     Ok(made) => made,
                     Err((error, may_be_made)) => {
                         if !may_be_made {
-                            self.take_back(|state| {
+                            let asked_songs = asked_songs.to_vec();
+                            self.take_back(move |state| {
                                 state.holding_asked = None;
                                 state.holding_sent.retain(|key| !asked_songs.contains(key));
                             })
@@ -2534,14 +2563,16 @@ fn create_verdict(
     )
 }
 
-/// Whether an Apple playlist holding `held`, by song key, answers a request to make one with
-/// `asked`: one asked empty holds none; else it holds some, and the songs of one are those of the
-/// other, in order, some left out, as when the user added songs on Apple since, or removed some.
+/// Whether an Apple playlist holding `held`, by song key, may answer a request to make one with
+/// `asked`: one asked empty holds none; else it holds some, and just songs asked, in order, some
+/// left out, as when Apple shows them a few at a time, or the user removed some on Apple since.
+/// One that holds a song not asked is another playlist, which the user may have made: its
+/// removals are never taken for Rune's.
 fn answers_create(held: &[String], asked: &[String]) -> bool {
     if asked.is_empty() {
         return held.is_empty();
     }
-    !held.is_empty() && (is_subsequence(held, asked) || is_subsequence(asked, held))
+    !held.is_empty() && is_subsequence(held, asked)
 }
 
 /// Whether `part` is `whole` with some songs left out, in order.

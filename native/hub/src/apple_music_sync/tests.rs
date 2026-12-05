@@ -2535,15 +2535,12 @@ async fn lost_create() -> (Apple, TempDir, Arc<AppleMusicBinding>) {
     (apple, dir, binding)
 }
 
+/// A lost request is bound to the playlist Apple lists since of its name that holds songs it
+/// asked, in order, some not shown yet, or removed on Apple since. Those Apple does not show stay
+/// in Rune, waiting for Apple to show them (R42 review).
 #[tokio::test]
-async fn a_lost_create_is_bound_to_what_apple_made_though_the_user_changed_it_since() {
-    for held in [
-        // The user added a song at its end, or in the middle.
-        vec![("i.1", "101"), ("i.6", "106"), ("i.5", "105")],
-        vec![("i.1", "101"), ("i.5", "105"), ("i.6", "106")],
-        // Or removed its first song.
-        vec![("i.6", "106")],
-    ] {
+async fn a_lost_create_is_bound_to_what_apple_made_though_it_shows_some_songs_alone() {
+    for held in [vec![("i.6", "106")], vec![("i.1", "101")]] {
         let (apple, _dir, binding) = lost_create().await;
         apple.playlists(vec![playlist("p.mine", "Mine", true)]);
         apple.tracks(
@@ -2555,11 +2552,55 @@ async fn a_lost_create_is_bound_to_what_apple_made_though_the_user_changed_it_si
         apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
         apple.makes_playlist("p.mine2");
         apple.accept("POST", "/v1/me/library/playlists/p.mine/tracks");
+        let mut since = apple.server.seen().len();
+        for _ in 0..2 {
+            let summary = synced(&binding).await;
+            assert_eq!(summary.playlists_created, 0, "{held:?}");
+            assert_eq!(summary.unconfirmed_tracks, 1, "{held:?} {summary:?}");
+            let playlists = binding.rune_playlists.list().await.unwrap();
+            assert_eq!(playlists.len(), 1, "{held:?}");
+            assert_eq!(playlists[0].imported_from.as_deref(), Some("p.mine"));
+            assert_eq!(tracks_of(&playlists[0]), ["i.1", "i.6"], "{held:?}");
+        }
+        assert_eq!(apple.writes(&mut since), Vec::new(), "{held:?}");
+    }
+}
+
+/// R42 review: a playlist of the name a lost request asked for, in its folder, that holds a song
+/// the request did not ask, before, between or after those it asked, is another playlist, which
+/// the user may have made: it is not bound, so its removals never take Rune's songs, and the
+/// request waits.
+#[tokio::test]
+async fn a_lost_create_is_not_bound_to_a_playlist_of_songs_it_did_not_ask() {
+    for held in [
+        vec![("i.1", "101"), ("i.5", "105"), ("i.6", "106")],
+        vec![("i.1", "101"), ("i.6", "106"), ("i.5", "105")],
+        vec![("i.5", "105"), ("i.1", "101"), ("i.6", "106")],
+    ] {
+        let (apple, _dir, binding) = lost_create().await;
+        apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+        apple.tracks(
+            "p.mine",
+            held.iter()
+                .map(|(id, catalog)| song(id, Some(catalog)))
+                .collect(),
+        );
+        apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+        let mut since = apple.server.seen().len();
         let summary = synced(&binding).await;
-        assert_eq!(summary.playlists_created, 0, "{held:?}");
-        let playlists = binding.rune_playlists.list().await.unwrap();
-        assert_eq!(playlists.len(), 1, "{held:?}");
-        assert_eq!(playlists[0].imported_from.as_deref(), Some("p.mine"));
+        assert_eq!(summary.waiting_playlists, ["Mine"], "{held:?} {summary:?}");
+        let mine: Vec<StoredPlaylist> = binding
+            .rune_playlists
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|playlist| playlist.imported_from.is_none())
+            .cloned()
+            .collect();
+        assert_eq!(mine.len(), 1, "{held:?}");
+        assert_eq!(tracks_of(&mine[0]), ["i.1", "i.6"], "{held:?}");
+        assert_eq!(apple.writes(&mut since), Vec::new(), "{held:?}");
     }
 }
 
@@ -3106,14 +3147,21 @@ async fn of_several_answers_to_a_lost_create_the_one_holding_just_its_songs_is_i
     );
     let summary = synced(&binding).await;
     assert_eq!(summary.playlists_created, 0);
-    // The other is not brought in while it may have been the answer.
-    assert_eq!(summary.playlists_pulled, 0);
-    let playlists = binding.rune_playlists.list().await.unwrap();
-    assert_eq!(playlists.len(), 1);
-    assert_eq!(playlists[0].imported_from.as_deref(), Some("p.mine"));
-    // The next sync, with nothing waiting, brings the user's own in.
-    let summary = synced(&binding).await;
+    // The user's own holds a song not asked: it is no answer, and comes in as a playlist of its
+    // own at once (R42 review).
     assert_eq!(summary.playlists_pulled, 1);
+    let mut bound: Vec<Option<String>> = binding
+        .rune_playlists
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .map(|playlist| playlist.imported_from.clone())
+        .collect();
+    bound.sort();
+    assert_eq!(bound, [Some("p.mine".to_owned()), Some("p.own".to_owned())]);
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_pulled, 0);
     assert_eq!(binding.rune_playlists.list().await.unwrap().len(), 2);
 }
 
@@ -7183,6 +7231,51 @@ async fn of_two_playlists_that_may_answer_a_lost_request_the_first_is_taken() {
         bound,
         [Some("p.mine.a".to_owned()), Some("p.mine.b".to_owned())]
     );
+}
+
+/// R42 review: a sync that stops, as Apple refuses an append and the take-back of its note
+/// fails, takes the note back as it ends, and keeps nothing else it noted: the rename the user
+/// made in Rune is told again at the next sync, which appends the song.
+#[tokio::test]
+async fn a_failed_take_back_keeps_no_more_than_the_take_back() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    let road = rune_playlist(&binding, "Road").await;
+    binding
+        .rune_playlists
+        .update(&road.id, "Road Trip", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    binding
+        .rune_playlists
+        .add(&road.id, "i.5", about(Some("105")), None)
+        .await
+        .unwrap();
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.server.set(
+        "POST",
+        path,
+        Reply::fixture_status(403, "error_forbidden.json"),
+    );
+    fail_once_after(&binding, |state| {
+        state.playlists.iter().any(|base| !base.appended.is_empty())
+    });
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert_eq!(summary.local_only_renames, 1);
+    assert!(
+        on_disk(&binding)
+            .await
+            .playlists
+            .iter()
+            .all(|base| base.appended.is_empty())
+    );
+    apple.accept("POST", path);
+    let summary = synced(&binding).await;
+    assert_eq!(summary.local_only_renames, 1, "{summary:?}");
+    assert_eq!(summary.tracks_pushed, 1, "{summary:?}");
 }
 
 /// Invariant A: songs Apple refused to append are no longer noted as sent, and go at the next
