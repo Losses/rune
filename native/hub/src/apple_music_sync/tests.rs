@@ -879,6 +879,47 @@ async fn what_the_import_brought_in_is_the_base_of_the_first_sync() {
     );
 }
 
+/// R31 review: the base an import notes holds the occurrences the entries are made with, so the
+/// first sync tells each entry by it. The user put a new copy of the first song before it, and
+/// Apple removed its copy: the copy imported goes, and the new one stays.
+#[tokio::test]
+async fn the_first_sync_after_an_import_tells_the_entries_by_their_occurrences() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101")), song("i.2", Some("102"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks(
+        "p.road",
+        vec![song("i.1", Some("101")), song("i.2", Some("102"))],
+    );
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (_dir, binding) = signed_in(&apple);
+    apple_music_import::import(&binding).await;
+    let road = rune_playlist(&binding, "Road").await;
+    let state = state::read(&binding).await.unwrap().unwrap();
+    let imported: Vec<String> = road
+        .entries
+        .iter()
+        .map(|entry| entry.occurrence.clone())
+        .collect();
+    assert_eq!(state.playlists[0].rune_occurrences, imported);
+    let new = binding
+        .rune_playlists
+        .add(&road.id, "i.1", about(Some("101")), Some(0))
+        .await
+        .unwrap();
+    apple.tracks("p.road", vec![song("i.2", Some("102"))]);
+    apple.accept("POST", "/v1/me/library/playlists/p.road/tracks");
+    synced(&binding).await;
+    let road = rune_playlist(&binding, "Road").await;
+    let occurrences: Vec<&str> = road
+        .entries
+        .iter()
+        .map(|entry| entry.occurrence.as_str())
+        .collect();
+    assert_eq!(occurrences, [new.as_str(), imported[1].as_str()]);
+}
+
 #[tokio::test]
 async fn the_import_skips_the_holding_playlist() {
     let apple = Apple::start().await;
@@ -2337,6 +2378,37 @@ async fn a_lost_create_is_bound_to_what_apple_made_though_the_user_changed_it_si
     }
 }
 
+/// R31 review: the base of a playlist bound to what a lost create made holds the occurrences
+/// of the entries asked, so its first sync tells each entry by it. The user put a new copy of
+/// the first song before it, and Apple holds the playlist without that song: the copy asked
+/// goes, and the new one stays where the user put it.
+#[tokio::test]
+async fn a_lost_create_bound_later_tells_its_entries_by_their_occurrences() {
+    let (apple, _dir, binding) = lost_create().await;
+    let mine = rune_playlist(&binding, "Mine").await;
+    let new = binding
+        .rune_playlists
+        .add(&mine.id, "i.1", about(Some("101")), Some(0))
+        .await
+        .unwrap();
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    apple.accept("POST", "/v1/me/library/playlists/p.mine/tracks");
+    synced(&binding).await;
+    let mine = rune_playlist(&binding, "Mine").await;
+    let occurrences: Vec<&str> = mine
+        .entries
+        .iter()
+        .map(|entry| entry.occurrence.as_str())
+        .collect();
+    assert_eq!(
+        occurrences,
+        [new.as_str(), mine.entries[1].occurrence.as_str()]
+    );
+    assert_eq!(tracks_of(&mine), ["i.1", "i.6"]);
+}
+
 #[tokio::test]
 async fn a_lost_create_is_not_bound_to_what_cannot_be_its_answer() {
     // The user made an empty "Mine" on the iPhone, or one of other songs: it comes in as a
@@ -2886,6 +2958,7 @@ async fn a_create_waiting_for_its_answer_outlives_a_reset_on_the_account_it_was_
             name: "Gym".into(),
             group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
             tracks: vec!["catalog:999".into()],
+            occurrences: Vec::new(),
             before: Vec::new(),
             token_hash: None,
             account: if asked_of_this_one {
@@ -3635,6 +3708,7 @@ async fn nothing_is_written_to_apple_while_the_whole_library_reads_empty() {
         name: "Lost".into(),
         group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
         tracks: Vec::new(),
+        occurrences: Vec::new(),
         before: Vec::new(),
         token_hash: None,
         account: state.account.clone(),
@@ -3744,6 +3818,7 @@ async fn a_lost_create_of_another_account_is_not_bound_by_the_holding_playlist_o
             name: "Mine".into(),
             group: APPLE_MUSIC_PLAYLIST_GROUP.into(),
             tracks: vec!["catalog:700".into()],
+            occurrences: Vec::new(),
             before: Vec::new(),
             token_hash: None,
             account: Some(state::AccountMark::of(["i.a1"], ["p.a1"])),
@@ -4427,6 +4502,7 @@ async fn an_import_notes_no_base_over_one_of_a_playlist_rune_holds() {
         "r.again",
         "Road",
         &[("i.1".to_owned(), about(Some("101")))],
+        &["e.1".to_owned()],
     )
     .await
     .unwrap();
@@ -4609,9 +4685,19 @@ async fn an_import_notes_nothing_once_another_signed_in() {
     assert_eq!(state::read(&binding).await.unwrap(), None);
     let road: LibraryPlaylist = serde_json::from_value(playlist("p.road", "Road", true)).unwrap();
     assert!(
-        journal_import(&binding, &sign_in, &[], None, &road, "r.road", "Road", &[])
-            .await
-            .is_err()
+        journal_import(
+            &binding,
+            &sign_in,
+            &[],
+            None,
+            &road,
+            "r.road",
+            "Road",
+            &[],
+            &[]
+        )
+        .await
+        .is_err()
     );
     assert_eq!(state::read(&binding).await.unwrap(), None);
 }

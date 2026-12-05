@@ -15,7 +15,7 @@ use crate::apple_music_binding::{
 };
 use crate::apple_music_sync::{self, ImportSignIn, state::SyncState};
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
-use crate::service::rune_playlists::TrackAbout;
+use crate::service::rune_playlists::{StoredEntry, TrackAbout};
 
 /// How many songs of the library have their ratings read in one step.
 const RATING_BATCH: usize = 400;
@@ -287,16 +287,36 @@ async fn import_playlist(
         .and_then(|attributes| attributes.name.as_deref())
         .unwrap_or_default();
     let id = Uuid::new_v4().to_string();
+    // The entries are made with occurrences known before, which the base notes, so the first
+    // sync tells each entry by its occurrence.
+    let occurrences: Vec<String> = tracks.iter().map(|_| Uuid::new_v4().to_string()).collect();
     if let Some((listed, songs)) = as_base {
         apple_music_sync::journal_import(
-            binding, sign_in, listed, songs, playlist, &id, name, &tracks,
+            binding,
+            sign_in,
+            listed,
+            songs,
+            playlist,
+            &id,
+            name,
+            &tracks,
+            &occurrences,
         )
         .await
         .context("noting the imported playlist as the base of the first sync")?;
     }
+    let entries = tracks
+        .into_iter()
+        .zip(occurrences)
+        .map(|((track, about), occurrence)| StoredEntry {
+            occurrence,
+            track,
+            about,
+        })
+        .collect();
     let made = binding
         .rune_playlists
-        .bring_in_as(&id, name, APPLE_MUSIC_PLAYLIST_GROUP, &playlist.id, tracks)
+        .bring_in_entries(&id, name, APPLE_MUSIC_PLAYLIST_GROUP, &playlist.id, entries)
         .await
         .context("saving imported playlist")?
         .is_some();

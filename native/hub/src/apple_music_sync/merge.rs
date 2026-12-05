@@ -339,7 +339,7 @@ pub(crate) fn merge_tracks_with(
             apple,
             rune,
             &counts(awaiting),
-            !owed.is_empty(),
+            &counts(owed),
             can_edit,
         ),
         Some(occurrences) => merge_by_occurrence(
@@ -422,7 +422,8 @@ fn merge_unchanged(
 }
 
 /// What both ways of merging share once they know which entries Rune keeps: the songs Apple added
-/// since, pulled into Rune while Rune keeps fewer of the song than Apple holds; the counts of
+/// since, beyond what it held at the last sync but those it removed before that Rune owes
+/// (`owed`), pulled into Rune while Rune keeps fewer of the song than Apple holds; the counts of
 /// drift; and the merge.
 #[allow(clippy::too_many_arguments)]
 fn merge_rest(
@@ -431,11 +432,19 @@ fn merge_rest(
     rune: &[String],
     removing: &HashSet<usize>,
     rune_removed: &HashMap<&str, usize>,
+    owed: &HashMap<&str, usize>,
     push: Vec<usize>,
     deferred: Vec<String>,
     can_edit: bool,
 ) -> TrackMerge {
     let apple_counts = counts(apple);
+    // Apple removed those owed before: none stands for a copy it holds now.
+    let mut held_before = counts(base_apple);
+    for (key, owe) in owed {
+        if let Some(held) = held_before.get_mut(key) {
+            *held = held.saturating_sub(*owe);
+        }
+    }
     let mut merged: Vec<Merged> = (0..rune.len())
         .filter(|at| !removing.contains(at))
         .map(Merged::Kept)
@@ -447,7 +456,7 @@ fn merge_rest(
     // A copy Rune removed of a song is no reason to refuse one Apple added: each side changed
     // what it did.
     let mut pulled = 0;
-    for at in added_positions(apple, &counts(base_apple)) {
+    for at in added_positions(apple, &held_before) {
         let key = apple[at].as_str();
         let held = holds.entry(key).or_default();
         if *held >= apple_counts[key] {
@@ -488,21 +497,23 @@ fn merge_rest(
 }
 
 /// Merges a playlist as `merge_tracks_with` does, the entries told apart by the counts of each
-/// song alone: what Apple removed since is removed in Rune, its first entries of the song first,
+/// song alone, as a state kept before the occurrences were noted is: what Apple removed since,
 /// but for as many of the song as Rune removed itself, before the last sync (which Apple still
 /// held then) or since, never below what Apple holds of it, and never more than Rune still holds
-/// of what it held: both removing one of two leaves one, whether at one sync or at two. The later
-/// copies of a song count as those Rune added. No entry of a song is removed while one appended
-/// of it, `deferred`, waits for Apple to show it, as which entry Apple holds cannot be told.
+/// of what it held, is owed (see `TrackMerge::deferred`), as which entries it is of cannot be
+/// told, and no entry is removed on a guess. The later copies of a song count as those Rune
+/// added, to append; which entries those are is not noted (see `SongsPlan::noted`).
 fn merge_by_count(
     base: (&[String], &[String]),
     apple: &[String],
     rune: &[String],
     deferred: &HashMap<&str, usize>,
-    owing: bool,
+    owed: &HashMap<&str, usize>,
     can_edit: bool,
 ) -> TrackMerge {
-    if let Some(merge) = merge_unchanged(base, apple, rune, deferred, owing) {
+    // Only while nothing changed: whether Rune holds the entries it held, rather than others of
+    // the same songs, cannot be told by their counts.
+    if let Some(merge) = merge_unchanged(base, apple, rune, deferred, true) {
         return merge;
     }
     let (base_apple, base_rune) = base;
@@ -533,22 +544,15 @@ fn merge_by_count(
             .min(above_apple)
             .min(based_left);
     }
-    let held_off = defer(&mut apple_removed, |key| deferred.contains_key(key));
-    let mut removing = HashSet::new();
-    for (at, key) in rune.iter().enumerate() {
-        if let Some(left) = apple_removed.get_mut(key.as_str())
-            && *left > 0
-        {
-            *left -= 1;
-            removing.insert(at);
-        }
-    }
+    // Every removal is owed, of any entry of its song.
+    let held_off = defer(&mut apple_removed, |_| true);
+    let removing = HashSet::new();
+    let deferred_from: Vec<usize> = (0..rune.len())
+        .filter(|at| held_off.contains(&rune[*at]))
+        .collect();
     // What Rune added since the last sync, unless Apple holds as many of the song already.
     let added: HashSet<usize> = added_positions(rune, &base_rune_counts)
         .into_iter()
-        .collect();
-    let deferred_from: Vec<usize> = (0..rune.len())
-        .filter(|at| !added.contains(at) && held_off.contains(&rune[*at]))
         .collect();
     let mut on_apple = apple_counts.clone();
     let mut in_rune: HashMap<&str, usize> = HashMap::new();
@@ -573,6 +577,7 @@ fn merge_by_count(
             rune,
             &removing,
             &rune_removed,
+            owed,
             push,
             held_off,
             can_edit,
@@ -675,46 +680,25 @@ fn merge_by_occurrence(
             .saturating_sub(apple_counts.get(key).copied().unwrap_or_default());
         *left = left.saturating_sub(rune_gone).min(above_apple);
     }
-    let fresh: HashSet<&str> = apple_removed
-        .iter()
-        .filter(|(key, left)| **left > owed.get(**key).copied().unwrap_or_default())
-        .map(|(key, _)| *key)
-        .collect();
-    // What Rune owed is removed from the entries it may be of first, then what Apple removed
-    // since from any entry Rune held: never one that may be appended and not shown yet.
-    let mut removing = HashSet::new();
-    let mut owing_now: HashMap<&str, usize> = owed
-        .iter()
-        .map(|(key, owed)| {
-            let left = apple_removed.get(key).copied().unwrap_or_default();
-            (*key, (*owed).min(left))
+    // What Rune owes of Apple's removals stays owed: which of the entries it may be of Apple
+    // removed cannot be told, even once Apple shows the songs appended, and no entry is removed
+    // on a guess. Rune removing such entries itself answers it.
+    let owe_now: HashMap<&str, usize> = apple_removed
+        .iter_mut()
+        .map(|(key, left)| {
+            let owe = owed.get(key).copied().unwrap_or_default().min(*left);
+            *left -= owe;
+            (*key, owe)
         })
         .collect();
+    // What Apple removed since is removed from the entries Rune held, first to last: never one
+    // that may be appended and not shown yet, nor one a removal owed may be of, as which of
+    // those Apple holds cannot be told.
+    let owing_of = |key: &str| owe_now.get(key).is_some_and(|owe| *owe > 0);
+    let mut removing = HashSet::new();
     for (at, key) in rune.iter().enumerate() {
         if was(at) == Was::Held
-            && owed_from(at)
-            && let Some(owe) = owing_now.get_mut(key.as_str())
-            && *owe > 0
-            && let Some(left) = apple_removed.get_mut(key.as_str())
-            && *left > 0
-        {
-            *owe -= 1;
-            *left -= 1;
-            removing.insert(at);
-        }
-    }
-    // What is owed of entries Rune no longer holds was answered by Rune removing them; not what
-    // waits on entries that may be appended.
-    for (key, owe) in &owing_now {
-        if let Some(left) = apple_removed.get_mut(key)
-            && !unknown.contains_key(key)
-        {
-            *left = left.saturating_sub(*owe);
-        }
-    }
-    for (at, key) in rune.iter().enumerate() {
-        if was(at) == Was::Held
-            && !removing.contains(&at)
+            && !(owing_of(key) && owed_from(at))
             && let Some(left) = apple_removed.get_mut(key.as_str())
             && *left > 0
         {
@@ -722,21 +706,28 @@ fn merge_by_occurrence(
             removing.insert(at);
         }
     }
-    // Put off, what is left of a song whose entries may be appended: a removal Rune owed before
-    // may be of the entries it was before, and one Apple made since of any entry Rune held.
-    for (key, left) in &mut apple_removed {
-        if !unknown.contains_key(key) {
-            *left = 0;
-        }
+    // Put off, what is owed, and what is left of a song whose entries may be appended: the
+    // former may be of the entries it was before, the latter of those that may be appended.
+    let mut held_off: Vec<String> = Vec::new();
+    for (key, owe) in &owe_now {
+        let left = if unknown.contains_key(key) || *owe > 0 {
+            apple_removed.get(key).copied().unwrap_or_default()
+        } else {
+            0
+        };
+        held_off.extend(std::iter::repeat_n((*key).to_owned(), owe + left));
     }
-    let held_off = defer(&mut apple_removed, |key| unknown.contains_key(key));
+    held_off.sort_unstable();
+    let fresh = |key: &str| {
+        (unknown.contains_key(key) || owing_of(key))
+            && apple_removed.get(key).is_some_and(|left| *left > 0)
+    };
     let deferred_from: Vec<usize> = (0..rune.len())
         .filter(|at| {
             let key = rune[*at].as_str();
-            held_off.iter().any(|owed| owed == key)
-                && !removing.contains(at)
-                && was(*at) != Was::Added
-                && (owed_from(*at) && owed.contains_key(key) || fresh.contains(key))
+            !removing.contains(at)
+                && (owing_of(key) && owed_from(*at) && matches!(was(*at), Was::Held | Was::Maybe)
+                    || fresh(key) && matches!(was(*at), Was::Held | Was::Maybe))
         })
         .collect();
     let mut wanted: HashMap<&str, usize> = HashMap::new();
@@ -766,6 +757,7 @@ fn merge_by_occurrence(
             rune,
             &removing,
             &rune_removed,
+            owed,
             push,
             held_off,
             can_edit,
@@ -1098,15 +1090,23 @@ mod tests {
         }
     }
 
+    /// Merges as a sync does, each Rune entry beyond as many of its song as Rune held at the last
+    /// sync, its later ones, told as one Rune added.
     fn merge(base: Option<(&str, &str)>, apple: &str, rune: &str, can_edit: bool) -> Case {
         let (apple, rune) = (keys(apple), keys(rune));
         let base = base.map(|(apple, rune)| (keys(apple), keys(rune)));
+        let held: Option<Vec<bool>> = base.as_ref().map(|(_, base_rune)| {
+            let added: HashSet<usize> = added_positions(&rune, &counts(base_rune))
+                .into_iter()
+                .collect();
+            (0..rune.len()).map(|at| !added.contains(&at)).collect()
+        });
         let merge = merge_tracks(
             base.as_ref()
                 .map(|(apple, rune)| (apple.as_slice(), rune.as_slice())),
             &apple,
             &rune,
-            None,
+            held.as_deref(),
             can_edit,
         );
         Case {
@@ -1315,11 +1315,28 @@ mod tests {
         assert_eq!(case.pushed, "");
         // Kept entries are those Rune had, the first of a song first.
         let rune = keys("a b a");
-        let merge = merge_tracks(Some((&rune, &rune)), &keys("a a b"), &rune, None, true);
+        let held = [true; 3];
+        let merge = merge_tracks(
+            Some((&rune, &rune)),
+            &keys("a a b"),
+            &rune,
+            Some(&held),
+            true,
+        );
         assert_eq!(
             merge.rune,
             [Merged::Kept(0), Merged::Kept(2), Merged::Kept(1)]
         );
+        // R31 review: by the counts of each song alone, whether Rune holds the entries it held
+        // cannot be told, and Rune keeps its own.
+        let merge = merge_tracks(Some((&rune, &rune)), &keys("a a b"), &rune, None, true);
+        assert_eq!(
+            merge.rune,
+            [Merged::Kept(0), Merged::Kept(1), Merged::Kept(2)]
+        );
+        let merge = merge_tracks(Some((&rune, &rune)), &keys("a b"), &rune, None, true);
+        assert_eq!(merge.removed, 0);
+        assert_eq!(merge.deferred, ["a"]);
     }
 
     #[test]
@@ -1639,6 +1656,16 @@ mod tests {
             let mut remove = apple_gone
                 .saturating_sub(rune_gone + drift)
                 .min(count(rune, key).saturating_sub(count(apple, key)));
+            // What Rune owes stays owed: which entry Apple removed is not known.
+            let owe = count(owed, key).min(remove);
+            held_off.extend(std::iter::repeat_n(key.to_owned(), owe));
+            remove -= owe;
+            // Nor what an entry a removal owed may be of would answer: of the entries Rune held,
+            // any may be.
+            if owe > 0 {
+                held_off.extend(std::iter::repeat_n(key.to_owned(), remove));
+                remove = 0;
+            }
             // What the entries that cannot be appended ones do not answer waits.
             if deferred(key) {
                 let held = of(key, &[Was::Held]);
@@ -1685,7 +1712,7 @@ mod tests {
         for (at, key) in apple.iter().enumerate() {
             let seen = seen.entry(key).or_default();
             *seen += 1;
-            if *seen <= count(base_apple, key) {
+            if *seen <= count(base_apple, key) - count(owed, key) {
                 continue;
             }
             let held = holds.entry(key).or_default();
@@ -1972,10 +1999,13 @@ mod tests {
         pushes: HashMap<String, usize>,
         /// The copies Apple showed at the last sync.
         synced: HashSet<String>,
-        /// The copies the last sync was to append, appended or not.
+        /// The copies the last sync was to append, and how many of the first it appended.
         pushing: Vec<String>,
-        /// Every entry Rune held after a sync, first held first.
+        appended_now: usize,
+        /// Every entry Rune held at a sync, first held first.
         ever: Vec<Song>,
+        /// Whether Apple lets the user append to the playlist no longer.
+        read_only: bool,
     }
 
     impl World {
@@ -1990,7 +2020,9 @@ mod tests {
                 pushes: HashMap::new(),
                 synced: HashSet::new(),
                 pushing: Vec::new(),
+                appended_now: 0,
                 ever: Vec::new(),
+                read_only: false,
             }
         }
 
@@ -2014,7 +2046,19 @@ mod tests {
             let apple: Vec<String> = self.apple.iter().map(|song| song.key.clone()).collect();
             let rune: Vec<String> = self.rune.iter().map(|song| song.key.clone()).collect();
             let occurrences: Vec<String> = self.rune.iter().map(|song| song.id.clone()).collect();
-            let plan = plan_songs(self.base.as_ref(), &apple, &rune, &occurrences, true);
+            // Every entry Rune holds, before the merge may remove it.
+            for song in &self.rune {
+                if !self.ever.iter().any(|ever| ever.id == song.id) {
+                    self.ever.push(song.clone());
+                }
+            }
+            let plan = plan_songs(
+                self.base.as_ref(),
+                &apple,
+                &rune,
+                &occurrences,
+                !self.read_only,
+            );
             let mut merged: Vec<Song> = Vec::new();
             for entry in &plan.merge.rune {
                 let song = match entry {
@@ -2049,6 +2093,7 @@ mod tests {
             let pushing = plan.merge.push.clone();
             self.pushing = pushing.iter().map(|at| self.rune[*at].id.clone()).collect();
             let pushed = cut.map_or(pushing.len(), |cut| cut.min(pushing.len()));
+            self.appended_now = pushed;
             for at in &pushing[..pushed] {
                 let song = self.rune[*at].clone();
                 *self.pushes.entry(song.id.clone()).or_default() += 1;
@@ -2081,7 +2126,7 @@ mod tests {
                 group: "G".into(),
                 rune_name: "N".into(),
                 rune_group: "G".into(),
-                can_edit: true,
+                can_edit: !self.read_only,
                 apple_tracks: noted.apple_tracks,
                 apple_removed: noted.apple_removed,
                 apple_removed_from: noted.apple_removed_from,
@@ -2170,15 +2215,25 @@ mod tests {
             }
         }
 
+        /// The songs of the copies the last sync was to append.
+        fn pushing_keys(&self) -> Vec<String> {
+            self.pushing
+                .iter()
+                .filter_map(|id| self.ever.iter().find(|song| song.id == *id))
+                .map(|song| song.key.clone())
+                .collect()
+        }
+
         fn count(songs: &[Song], key: &str) -> usize {
             songs.iter().filter(|song| song.key == key).count()
         }
     }
 
-    /// R27 to R30 reviews: playlists of up to three songs of `a` and `b`, synced over three
+    /// R27 to R31 reviews: playlists of up to three songs of `a` and `b`, synced over three
     /// rounds in each of which Rune and Apple each make up to two changes (add a copy anywhere,
     /// remove one, or move one), Apple shows the first of what was appended, as many as it does,
-    /// and an append may fail after some of its copies; with the occurrences noted, or a state
+    /// and an append may fail after some of its copies, or Apple may let the user append no
+    /// longer from some round on (what Rune adds then stays in Rune alone, which M1 allows); with the occurrences noted, or a state
     /// kept before they were, kept as the state file keeps it. Once Apple shows everything and
     /// the syncs change nothing more:
     ///
@@ -2190,12 +2245,13 @@ mod tests {
     ///   while it showed this one too, as its list cannot tell which, or while this one stood for
     ///   a copy appended that Rune removed before Apple showed it. A sync takes the copy each side
     ///   added of a song as one (see `World::twins`), and so does this check. Without the
-    ///   occurrences, which entries Rune added is told by their order alone: from such a sync
-    ///   on, the entries Rune held then are told as Apple's.
+    ///   occurrences, a sync appends the later entries of a song as those Rune added, which may
+    ///   be others of it: once Apple removes a copy of such a song, the entries Rune held then
+    ///   are not told apart.
     /// - M4: the syncs settle.
     /// - M5: no more copies of a song are appended than Rune added, and no copy twice, but once
-    ///   more for each time a sync without the occurrences took it to append, as such a sync
-    ///   tells which entries Rune added by their order alone.
+    ///   more for each time a sync without the occurrences appended it, or took it to append and
+    ///   Apple refused it, as such a sync tells which entries Rune added by their order alone.
     ///
     /// No list of Apple's can tell apart some changes: Apple adds a copy of a song a copy of
     /// which it does not show yet, appended before, or changes such a song in the interval it
@@ -2222,6 +2278,21 @@ mod tests {
         play_rounds(300_000);
     }
 
+    /// Notes the copies a sync without the occurrences appended, by how many times each, and
+    /// those it took to append that Apple refused: the next sync leaves them out of what Rune
+    /// held (see `SongsPlan::noted`), and appends each once more.
+    fn note_blind(
+        world: &World,
+        pushes: &mut HashMap<String, usize>,
+        refused: &mut HashSet<String>,
+    ) {
+        let (appended, not) = world.pushing.split_at(world.appended_now);
+        for id in appended {
+            *pushes.entry(id.clone()).or_default() += 1;
+        }
+        refused.extend(not.iter().cloned());
+    }
+
     /// Plays `histories` histories of the test above, and checks how each settles.
     fn play_rounds(histories: usize) {
         let mut seed: u64 = 0x5eed_1234_abcd_0001;
@@ -2239,6 +2310,9 @@ mod tests {
             // they were noted is read, if any.
             let legacy = next(2) == 0;
             let forget_at = next(4);
+            // The round from which Apple lets the user append to the playlist no longer, if any.
+            let read_only_from = (next(8) == 0).then(|| next(3) as usize);
+
             let mut world = World::new();
             let mut log = Vec::new();
             // How many copies of each song Apple changed so that no list of Apple's can tell it,
@@ -2248,6 +2322,7 @@ mod tests {
             let mut confusable: Vec<(String, Vec<String>)> = Vec::new();
             // The copies a sync without the occurrences was to append, appended or not.
             let mut blind_pushes: HashMap<String, usize> = HashMap::new();
+            let mut blind_refused: HashSet<String> = HashSet::new();
             for _ in 0..next(4) {
                 let song = world.song(key(next(2)));
                 world.rune.push(song.clone());
@@ -2255,12 +2330,9 @@ mod tests {
             }
             world.sync();
             let mut blind = legacy && forget_at == 3;
-            // The first round whose sync went without the occurrences.
-            let lost_from = if forget_at == 3 {
-                0
-            } else {
-                forget_at as usize + 1
-            };
+            // How many removals Apple made of each song while a copy of it appended, not shown
+            // yet, was not known by its entry.
+            let mut waiting: HashMap<String, usize> = HashMap::new();
             if blind {
                 log.push("the occurrences are forgotten".to_owned());
                 world.forget_occurrences();
@@ -2273,7 +2345,13 @@ mod tests {
             let mut apple_removed: Vec<(usize, String, Vec<String>)> = Vec::new();
             let mut added: Vec<Song> = Vec::new();
             let mut told_by_order: Vec<(usize, Vec<String>, Vec<String>)> = Vec::new();
+            let blind_round =
+                |world: &World| world.rune.iter().map(|song| song.id.clone()).collect();
             for round in 0..3 {
+                if read_only_from == Some(round) {
+                    log.push(format!("{round}: Apple lets the user append no longer"));
+                    world.read_only = true;
+                }
                 for _ in 0..next(3) {
                     match next(4) {
                         0 if !world.rune.is_empty() => {
@@ -2378,20 +2456,34 @@ mod tests {
                         confusable.push((key.to_owned(), ids));
                     }
                 }
-                if blind {
-                    let owed = world
-                        .base
-                        .as_ref()
-                        .map(|base| base.apple_removed.clone())
-                        .unwrap_or_default();
-                    let held = world.rune.iter().map(|song| song.id.clone()).collect();
-                    told_by_order.push((round, held, owed));
+                let held_now: Vec<String> = blind_round(&world);
+                if let Some(base) = &world.base {
+                    // Without the occurrences of Rune's entries, every removal of any song.
+                    let by_count = base.rune_occurrences.len() != base.rune_tracks.len();
+                    let known = base.appended_occurrences.len() == base.appended.len();
+                    let unknown: HashSet<&String> = base
+                        .appended
+                        .iter()
+                        .enumerate()
+                        .filter(|(at, _)| !known || base.appended_occurrences[*at].is_empty())
+                        .map(|(_, key)| key)
+                        .chain(by_count.then_some(removed_now.keys()).into_iter().flatten())
+                        // Nor of a song a removal is owed of, which entry is not known either.
+                        .chain(&base.apple_removed)
+                        .collect();
+                    for key in unknown {
+                        *waiting.entry(key.clone()).or_default() +=
+                            removed_now.get(key).copied().unwrap_or_default();
+                    }
                 }
                 let cut = (next(4) == 0).then(|| next(2) as usize);
                 if let Some(cut) = cut {
                     log.push(format!("{round}: appending fails after {cut}"));
                 }
                 world.sync_cut(cut);
+                if blind {
+                    told_by_order.push((round, held_now, world.pushing_keys()));
+                }
                 // And the entries of such a song Rune added that the sync took as the copy Apple
                 // may hold, and did not append: those it holds that are not on Apple, nor
                 // appended to it.
@@ -2407,9 +2499,7 @@ mod tests {
                     ids.extend(lone.map(|song| song.id.clone()));
                 }
                 if blind {
-                    for id in &world.pushing {
-                        *blind_pushes.entry(id.clone()).or_default() += 1;
-                    }
+                    note_blind(&world, &mut blind_pushes, &mut blind_refused);
                 }
                 blind = legacy && forget_at == round as u64;
                 if blind {
@@ -2417,24 +2507,15 @@ mod tests {
                     world.forget_occurrences();
                 }
             }
-            if blind {
-                let owed = world
-                    .base
-                    .as_ref()
-                    .map(|base| base.apple_removed.clone())
-                    .unwrap_or_default();
-                let held = world.rune.iter().map(|song| song.id.clone()).collect();
-                told_by_order.push((3, held, owed));
-            }
+            let held_now: Vec<String> = blind_round(&world);
             // Apple shows everything; the syncs settle.
             let mut settled = false;
             for _ in 0..6 {
                 world.show(world.hidden.len());
                 let changed = world.sync();
                 if blind {
-                    for id in &world.pushing {
-                        *blind_pushes.entry(id.clone()).or_default() += 1;
-                    }
+                    note_blind(&world, &mut blind_pushes, &mut blind_refused);
+                    told_by_order.push((3, held_now.clone(), world.pushing_keys()));
                     blind = false;
                 }
                 if !changed && world.hidden.is_empty() {
@@ -2454,25 +2535,25 @@ mod tests {
                 failures.push(format!("M4 {label}"));
                 continue;
             }
+            // Once Apple lets the user append no longer, the copies Rune added that it did not
+            // append stay in Rune alone.
+            let local_copies: Vec<&Song> = added
+                .iter()
+                .filter(|song| read_only_from.is_some() && !world.pushes.contains_key(&song.id))
+                .collect();
+            let local = |key: &str| local_copies.iter().filter(|song| song.key == key).count();
             for key in ["a", "b"] {
                 let (rune, apple) = (
                     World::count(&world.rune, key),
                     World::count(&world.apple, key),
                 );
                 let slack = ambiguous.get(key).copied().unwrap_or_default();
-                // Without the occurrences, no entry that may be one appended is removed until
-                // Apple shows the copies appended (see `Was::Maybe`), and one Apple showed so
-                // that its list could not tell waits on: each removal Apple made of such a song
-                // from then on may wait.
-                let waiting = if legacy && slack > 0 {
-                    apple_removed
-                        .iter()
-                        .filter(|(round, removed, _)| *round >= lost_from && removed == key)
-                        .count()
-                } else {
-                    0
-                };
-                if rune > apple + slack + waiting {
+                // Which entry a removal Apple made is of cannot be told without the occurrences,
+                // while a copy of its song appended is not known by its entry, or while one is
+                // owed of the song: it stays owed (see `merge_by_occurrence`), and the copy in
+                // Rune.
+                let waiting = waiting.get(key).copied().unwrap_or_default();
+                if rune > apple + slack + waiting + local(key) {
                     failures.push(format!("M1 {key} {label}"));
                 }
                 // The copies Rune removed that Apple still holds, which its API cannot remove.
@@ -2495,18 +2576,23 @@ mod tests {
                 let removed_on_apple = apple_removed
                     .iter()
                     .any(|(_, _, shown)| shown.iter().any(|id| alike.contains(id)));
-                let told_by_order = told_by_order.iter().any(|(at, held, owed)| {
+                let told_by_order = told_by_order.iter().any(|(at, held, pushed)| {
                     held.iter().any(|id| alike.contains(id))
-                        && (owed.contains(&song.key)
-                            || apple_removed
-                                .iter()
-                                .any(|(round, key, _)| round >= at && *key == song.key))
+                        && pushed.contains(&song.key)
+                        && apple_removed
+                            .iter()
+                            .any(|(round, key, _)| round >= at && *key == song.key)
                 });
                 // A copy of a song Apple changed so at a round that a sync could not tell from
                 // the copy Apple changed.
                 let confused = confusable
                     .iter()
                     .any(|(key, ids)| *key == song.key && ids.iter().any(|id| alike.contains(id)));
+                // A copy that stays in Rune alone is held as one Apple holds of its song, which
+                // Apple's removal of a copy of the song may take.
+                let confused = confused
+                    || local_copies.iter().any(|local| local.id == song.id)
+                        && apple_removed.iter().any(|(_, key, _)| *key == song.key);
                 if confused {
                     copies_confused += 1;
                 } else {
@@ -2526,7 +2612,9 @@ mod tests {
             // does. No other copy is appended twice, and no more copies of a song are appended
             // than Rune added.
             for (id, times) in &world.pushes {
-                if *times > 1 + blind_pushes.get(id).copied().unwrap_or_default() {
+                let blind = blind_pushes.get(id).copied().unwrap_or_default()
+                    + usize::from(blind_refused.contains(id));
+                if *times > 1 + blind {
                     failures.push(format!("M5 {id} {label}"));
                 }
             }
@@ -2556,11 +2644,12 @@ mod tests {
         );
     }
 
-    /// R27 review: a state kept before occurrences were noted, with a copy of `a` appended that
-    /// Apple does not show yet; Apple removes the copy of `a` it held, and shows the other at a
-    /// later sync: the removal, put off until then, is made then, and both sides hold one `a`.
+    /// R27 and R31 reviews: a state kept before occurrences were noted, with a copy of `a`
+    /// appended that Apple does not show yet; Apple removes the copy of `a` it held, and shows the
+    /// other at a later sync. Which entry Apple removed cannot be told even then: the removal
+    /// stays owed, kept from sync to sync, and Rune removing a copy itself answers it.
     #[test]
-    fn a_removal_put_off_while_a_copy_waits_is_made_once_apple_shows_it() {
+    fn a_removal_put_off_while_a_copy_waits_stays_owed_until_rune_answers_it() {
         let mut world = World::new();
         for key in ["b", "a"] {
             let song = world.song(key);
@@ -2580,14 +2669,21 @@ mod tests {
         world.apple.extend(shown);
         world.sync();
         world.sync();
-        assert_eq!(World::count(&world.rune, "a"), 1);
+        assert_eq!(World::count(&world.rune, "a"), 2);
         assert_eq!(World::count(&world.apple, "a"), 1);
+        assert_eq!(world.base.as_ref().unwrap().apple_removed, ["a"]);
+        let at = world.rune.iter().position(|song| song.key == "a").unwrap();
+        world.rune.remove(at);
+        world.sync();
+        assert_eq!(World::count(&world.rune, "a"), 1);
+        assert!(world.base.as_ref().unwrap().apple_removed.is_empty());
     }
 
     /// R28 review: the removal Rune owes Apple is named as the state names its songs, so one owed
-    /// of a song first known by its library track, then by its catalog track, is still made.
+    /// of a song first known by its library track, then by its catalog track, is still owed under
+    /// its new name, and Rune removing a copy of it answers it.
     #[test]
-    fn a_removal_owed_of_a_song_named_anew_is_still_made() {
+    fn a_removal_owed_of_a_song_named_anew_is_still_owed() {
         let mut world = World::new();
         for key in ["b", "i.1"] {
             let song = world.song(key);
@@ -2626,37 +2722,85 @@ mod tests {
         world.apple.extend(shown);
         world.sync();
         world.sync();
+        assert_eq!(world.base.as_ref().unwrap().apple_removed, ["catalog:1"]);
+        let at = world
+            .rune
+            .iter()
+            .position(|song| song.key == "catalog:1")
+            .unwrap();
+        world.rune.remove(at);
+        world.sync();
         assert_eq!(World::count(&world.rune, "catalog:1"), 1);
         assert_eq!(World::count(&world.apple, "catalog:1"), 1);
+        assert!(world.base.as_ref().unwrap().apple_removed.is_empty());
     }
 
     /// R30 review: Apple held `a`; Rune put a copy of `a` before it, appended and not shown yet,
     /// and the state lost which entry that was. Apple removes its `a`: the entry Rune added may
     /// be the one appended, so it is not removed while Apple does not show it, however many syncs
-    /// run. Once Apple shows it, the removal is made, and both sides hold one `a`: which entry is
-    /// which, Apple's list cannot tell.
+    /// run. Nor once Apple shows it: which entry Apple removed its list cannot tell, so the
+    /// removal stays owed, and both entries stay where the user put them. A copy Rune adds
+    /// meanwhile is none the removal may be of, and stays too (R31 review).
     #[test]
     fn an_entry_that_may_be_one_appended_is_not_removed_for_a_guess() {
         let mut world = World::new();
-        let old = world.song("a");
-        world.rune.push(old.clone());
-        world.apple.push(old.clone());
+        let (b, old) = (world.song("b"), world.song("a"));
+        world.rune.extend([b.clone(), old.clone()]);
+        world.apple.extend([b.clone(), old.clone()]);
         world.sync();
         let new = world.song("a");
         world.rune.insert(0, new.clone());
         world.sync();
         assert_eq!(world.hidden.len(), 1);
         world.forget_occurrences();
-        world.apple.clear();
+        world.apple.retain(|song| song.id != old.id);
+        let ids = |songs: &[Song]| songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        let entries = [new.id.clone(), b.id.clone(), old.id.clone()];
         for _ in 0..3 {
             world.sync();
-            assert!(world.rune.iter().any(|song| song.id == new.id));
+            assert_eq!(ids(&world.rune), entries);
         }
         world.show(1);
         world.sync();
         world.sync();
-        assert_eq!(World::count(&world.apple, "a"), 1);
-        assert_eq!(World::count(&world.rune, "a"), 1);
+        assert_eq!(ids(&world.rune), entries);
+        assert_eq!(ids(&world.apple), [b.id, new.id]);
+        assert_eq!(world.base.as_ref().unwrap().apple_removed, ["a"]);
+    }
+
+    /// R31 review: as above, while Apple does not show the copy appended yet; then Apple lets
+    /// the user append no longer, and Rune adds another copy of `a`, which stays in Rune alone.
+    /// The removal owed is of the entries Rune held as Apple made it: never of that copy.
+    #[test]
+    fn a_removal_owed_takes_no_entry_added_after_it() {
+        let mut world = World::new();
+        let (b, old) = (world.song("b"), world.song("a"));
+        world.rune.extend([b.clone(), old.clone()]);
+        world.apple.extend([b.clone(), old.clone()]);
+        world.sync();
+        let new = world.song("a");
+        world.rune.insert(0, new.clone());
+        world.sync();
+        world.forget_occurrences();
+        world.apple.retain(|song| song.id != old.id);
+        world.sync();
+        world.read_only = true;
+        let later = world.song("a");
+        world.rune.push(later.clone());
+        let ids = |songs: &[Song]| songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        for _ in 0..3 {
+            world.sync();
+            assert_eq!(
+                ids(&world.rune),
+                [
+                    new.id.clone(),
+                    b.id.clone(),
+                    old.id.clone(),
+                    later.id.clone()
+                ]
+            );
+        }
+        assert_eq!(world.base.as_ref().unwrap().apple_removed, ["a"]);
     }
 
     /// R30 review (Opus): both sides held `a1 a2`; Rune put `a3` between them, appended and not

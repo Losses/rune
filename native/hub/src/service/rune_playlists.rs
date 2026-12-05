@@ -357,18 +357,32 @@ impl RunePlaylists {
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
     ) -> Result<Option<StoredPlaylist>> {
+        let entries = tracks
+            .into_iter()
+            .map(|(track, about)| StoredEntry {
+                occurrence: Uuid::new_v4().to_string(),
+                track,
+                about,
+            })
+            .collect();
+        self.bring_in_entries(id, name, group, from, entries).await
+    }
+
+    /// Keeps a playlist imported from the service's playlist `from` as `bring_in_as` does, of
+    /// the entries `entries`, whose occurrences a caller may have noted before it was made.
+    pub(crate) async fn bring_in_entries(
+        &self,
+        id: &str,
+        name: &str,
+        group: &str,
+        from: &str,
+        entries: Vec<StoredEntry>,
+    ) -> Result<Option<StoredPlaylist>> {
         let playlist = StoredPlaylist {
             id: id.to_owned(),
             name: name.to_owned(),
             group: group.to_owned(),
-            entries: tracks
-                .into_iter()
-                .map(|(track, about)| StoredEntry {
-                    occurrence: Uuid::new_v4().to_string(),
-                    track,
-                    about,
-                })
-                .collect(),
+            entries,
             imported_from: Some(from.to_owned()),
         };
         let mut noted = self.noted_imports().await;

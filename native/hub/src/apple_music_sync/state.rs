@@ -209,6 +209,11 @@ pub(crate) struct PendingCreate {
     pub(crate) group: String,
     /// The songs it was made with, by song key, in order.
     pub(crate) tracks: Vec<String>,
+    /// The occurrence of the Rune entry of each song of `tracks`, in order, which the base of
+    /// the playlist bound once Apple answers holds (see `PlaylistBase::rune_occurrences`); empty
+    /// for a request noted before they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) occurrences: Vec<String>,
     /// The Apple playlists of its name there were when it was asked for, none of which is the
     /// answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -923,6 +928,7 @@ mod tests {
                 name: "M".into(),
                 group: String::new(),
                 tracks: old(),
+                occurrences: vec!["e2".into()],
                 before: Vec::new(),
                 account: Some(AccountMark::of(["i.1"], [])),
                 token_hash: None,

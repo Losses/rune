@@ -1132,7 +1132,12 @@ impl<'a> SyncRun<'a> {
                 apple_removed: Vec::new(),
                 apple_removed_from: Vec::new(),
                 rune_tracks: create.tracks.clone(),
-                rune_occurrences: Vec::new(),
+                // The entries asked, unless the request was noted before they were.
+                rune_occurrences: if create.occurrences.len() == create.tracks.len() {
+                    create.occurrences.clone()
+                } else {
+                    Vec::new()
+                },
                 appended: Vec::new(),
                 appended_occurrences: Vec::new(),
                 appended_maybe: Vec::new(),
@@ -1777,6 +1782,10 @@ impl<'a> SyncRun<'a> {
             tracks: songs[..first]
                 .iter()
                 .map(|(at, _)| rune_keys[*at].clone())
+                .collect(),
+            occurrences: songs[..first]
+                .iter()
+                .map(|(at, _)| playlist.entries[*at].occurrence.clone())
                 .collect(),
             before: seen
                 .playlists
@@ -2479,7 +2488,8 @@ fn rune_likes(likes: &[StoredLike], keys: &SongKeys) -> HashMap<String, RuneLike
 }
 
 /// Notes, as what the first sync compares with, the Apple playlist `apple` an import is about to
-/// bring in as the Rune playlist `rune_id`, named `name` and holding `tracks`, in the group of
+/// bring in as the Rune playlist `rune_id`, named `name` and holding `tracks` as entries of the
+/// `occurrences` it makes them with, in the group of
 /// Apple Music's playlists, which the first sync moves to its folder's group: the base is noted
 /// before the Rune playlist is made, so no playlist an import made is left without one, and one
 /// the import failed to make is forgotten by the first sync (see `PlaylistBase::pending_import`).
@@ -2497,6 +2507,7 @@ pub(crate) async fn journal_import(
     rune_id: &str,
     name: &str,
     tracks: &[(String, TrackAbout)],
+    occurrences: &[String],
 ) -> anyhow::Result<()> {
     let mut state = state::read(binding).await?.unwrap_or_default();
     if state.synced {
@@ -2544,7 +2555,7 @@ pub(crate) async fn journal_import(
         apple_removed: Vec::new(),
         apple_removed_from: Vec::new(),
         rune_tracks: tracks,
-        rune_occurrences: Vec::new(),
+        rune_occurrences: occurrences.to_vec(),
         appended: Vec::new(),
         appended_occurrences: Vec::new(),
         appended_maybe: Vec::new(),
