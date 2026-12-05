@@ -569,6 +569,11 @@ pub(crate) struct PlaylistBase {
     /// no removal Apple makes takes until Apple shows those songs (see `Was::Maybe`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended_maybe: Vec<String>,
+    /// The occurrences of the Rune entries that stay in Rune alone, as Apple did not let the
+    /// sync append them (see `Was::Local`): left out of `rune_tracks`, which no removal Apple
+    /// makes is taken for, and no copy Apple adds stands for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rune_local: Vec<String>,
     /// Whether an import noted it before it made the Rune playlist, which may not have been
     /// made: a Rune playlist missing for it was never there, rather than deleted in Rune.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -646,13 +651,16 @@ impl PlaylistBase {
 
     /// What each entry of a Rune playlist, by its occurrence in `occurrences`, was when this was
     /// noted (see `Was`): one whose occurrence `sent` names was appended, and Apple does not show
-    /// it yet; one `maybe` names may be; None when the occurrences are not known.
+    /// it yet; one `maybe` names may be; one `rune_local` names stays in Rune alone; None when the
+    /// occurrences are not known.
     pub(crate) fn entries_were(
         &self,
         occurrences: &[String],
         sent: &[String],
         maybe: &[String],
     ) -> Option<Vec<Was>> {
+        let local: std::collections::HashSet<&str> =
+            self.rune_local.iter().map(String::as_str).collect();
         if self.rune_occurrences.len() != self.rune_tracks.len() {
             return None;
         }
@@ -662,7 +670,9 @@ impl PlaylistBase {
             occurrences
                 .iter()
                 .map(|occurrence| {
-                    if sent.contains(occurrence) {
+                    if local.contains(occurrence.as_str()) {
+                        Was::Local
+                    } else if sent.contains(occurrence) {
                         Was::Sent
                     } else if maybe.contains(occurrence) {
                         Was::Maybe
@@ -921,6 +931,7 @@ mod tests {
                 appended: old(),
                 appended_occurrences: vec!["e1".into()],
                 appended_maybe: vec!["e1".into()],
+                rune_local: Vec::new(),
                 pending_import: false,
             }],
             pending_creates: vec![PendingCreate {
@@ -1039,6 +1050,7 @@ mod tests {
             appended: vec!["c".into(), "a".into(), "d".into()],
             appended_occurrences: Vec::new(),
             appended_maybe: Vec::new(),
+            rune_local: Vec::new(),
             pending_import: false,
         };
         let keys = |list: &str| {

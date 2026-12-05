@@ -242,6 +242,15 @@ async fn liked(binding: &AppleMusicBinding, keys: &[&str]) -> bool {
     binding.rune_likes.is_liked(keys).await.unwrap()
 }
 
+/// What a sync of the account of `records` tells when it has nothing else to tell: the song of
+/// Mine Apple Music has no id for, which stays in Rune alone, is told each time.
+fn told_each_time() -> AppleMusicSyncSummary {
+    AppleMusicSyncSummary {
+        unsynced_tracks: 1,
+        ..AppleMusicSyncSummary::default()
+    }
+}
+
 async fn synced(binding: &Arc<AppleMusicBinding>) -> AppleMusicSyncSummary {
     let (failure, summary) = sync(binding).await;
     assert_eq!(failure, None, "{summary:?}");
@@ -517,13 +526,14 @@ async fn the_first_sync_joins_both_sides_and_keeps_a_base() {
         road_base.rune_tracks,
         ["catalog:101", "catalog:103", "catalog:102"]
     );
-    // The song Apple has no id for is kept as Rune's alone, and not tried again.
+    // The song Apple has no id for stays in Rune alone, left out of the base, so a later sync
+    // appends it once Apple has an id for it (R33 review).
     let mine_base = state
         .playlists
         .iter()
         .find(|base| base.apple_id == "p.mine")
         .unwrap();
-    assert_eq!(mine_base.rune_tracks, ["i.3", "catalog:106", "i.gone"]);
+    assert_eq!(mine_base.rune_tracks, ["i.3", "catalog:106"]);
     assert!(mine_base.apple_tracks.is_empty());
     assert_eq!(mine_base.appended, ["i.3", "catalog:106"]);
     assert_eq!(
@@ -545,7 +555,7 @@ async fn later_syncs_merge_three_ways_and_count_what_stays_in_rune() {
     let mut since = apple.server.seen().len();
 
     // Nothing changed: nothing is written, nothing counted.
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert_eq!(apple.writes(&mut since), Vec::new());
 
     // Apple adds i.5 to Road and no longer likes i.5; Rune removes i.1 from Road, renames it,
@@ -600,6 +610,7 @@ async fn later_syncs_merge_three_ways_and_count_what_stays_in_rune() {
     assert_eq!(
         summary,
         AppleMusicSyncSummary {
+            unsynced_tracks: 1,
             unlikes_pushed: 1,
             unlikes_pulled: 1,
             tracks_pulled: 1,
@@ -612,7 +623,7 @@ async fn later_syncs_merge_three_ways_and_count_what_stays_in_rune() {
 
     // What stays in Rune is neither taken back nor counted again.
     apple.ratings(&[("i.2", -1), ("i.3", 1)], &[]);
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert_eq!(apple.writes(&mut since), Vec::new());
     assert_eq!(
         tracks_of(&rune_playlist(&binding, "Road Trip").await),
@@ -661,6 +672,7 @@ async fn playlists_deleted_on_one_side_follow_unless_rune_changed_them() {
     assert_eq!(
         summary,
         AppleMusicSyncSummary {
+            unsynced_tracks: 1,
             local_only_deleted_playlists: 1,
             ..AppleMusicSyncSummary::default()
         }
@@ -691,6 +703,7 @@ async fn playlists_deleted_on_one_side_follow_unless_rune_changed_them() {
     assert_eq!(
         summary,
         AppleMusicSyncSummary {
+            unsynced_tracks: 1,
             playlists_removed: 1,
             local_only_kept_playlists: 1,
             ..AppleMusicSyncSummary::default()
@@ -699,7 +712,7 @@ async fn playlists_deleted_on_one_side_follow_unless_rune_changed_them() {
 
     // Road is not brought back, the Favorite Songs is not made again on Apple, and neither is
     // counted again.
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert_eq!(apple.writes(&mut since), Vec::new());
     assert_eq!(binding.rune_playlists.list().await.unwrap().len(), 2);
     assert!(
@@ -1079,7 +1092,8 @@ async fn after_two_syncs() -> (Apple, TempDir, Arc<AppleMusicBinding>) {
     accept_first_sync(&apple);
     synced(&binding).await;
     after_first_sync(&apple);
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    // But the song Apple Music has no id for, which stays in Rune and is told each time.
+    assert_eq!(synced(&binding).await, told_each_time());
     (apple, dir, binding)
 }
 
@@ -1214,7 +1228,7 @@ async fn a_rune_like_never_overwrites_an_apple_dislike() {
     // The like stays in Rune, told of once.
     assert!(liked(&binding, &["i.2", "catalog:102"]).await);
     assert_eq!(summary.local_only_likes, 1);
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert!(liked(&binding, &["i.2", "catalog:102"]).await);
     assert_eq!(apple.writes(&mut since), Vec::new());
 }
@@ -1243,7 +1257,7 @@ async fn a_playlist_read_empty_is_emptied_in_rune_only_when_read_empty_twice() {
         );
 
         // Read empty once: nothing changes, and nothing failed.
-        assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+        assert_eq!(synced(&binding).await, told_each_time());
         let after: Vec<String> = tracks_of(&rune_playlist(&binding, "Road").await)
             .iter()
             .map(|track| track.to_string())
@@ -1262,7 +1276,7 @@ async fn a_playlist_read_empty_is_emptied_in_rune_only_when_read_empty_twice() {
         let summary = synced(&binding).await;
         assert_eq!(summary.tracks_removed, 3);
         assert!(rune_playlist(&binding, "Road").await.entries.is_empty());
-        assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+        assert_eq!(synced(&binding).await, told_each_time());
     }
 }
 
@@ -1330,7 +1344,7 @@ async fn a_playlist_apple_does_not_list_is_deleted_only_once_apple_answers_404()
             .set("GET", "/v1/me/library/playlists/p.focus", reply);
         if !pending().await {
             // Missing once, it waits, and Apple is not asked about it yet.
-            assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+            assert_eq!(synced(&binding).await, told_each_time());
             assert!(pending().await);
         }
         let (failure, summary) = sync(&binding).await;
@@ -1407,12 +1421,14 @@ async fn playlists_missing_at_once_are_deleted_only_when_missing_again() {
             .pending_deletes;
         assert_eq!(pending.len(), missing.len());
 
-        // Missing again, and 404 again: the unchanged ones go.
+        // Missing again, and 404 again: the unchanged ones go. Not Mine, which holds a song
+        // Apple Music has no id for, in Rune alone.
         let summary = synced(&binding).await;
-        assert_eq!(summary.playlists_removed, missing.len() as u32);
+        assert!(missing.contains(&"p.mine"));
+        assert_eq!(summary.playlists_removed, missing.len() as u32 - 1);
         assert_eq!(
             binding.rune_playlists.list().await.unwrap().len(),
-            4 - missing.len()
+            4 - (missing.len() - 1)
         );
     }
 
@@ -2158,7 +2174,8 @@ async fn a_song_appended_that_apple_does_not_show_stays_in_rune_and_is_told_each
     // Apple never shows it.
     let summary = synced(&binding).await;
     assert_eq!(summary.unconfirmed_tracks, 1);
-    assert_eq!(summary.unsynced_tracks, 0);
+    // Only the song of Mine Apple has no id for, told each time.
+    assert_eq!(summary.unsynced_tracks, 1);
     assert_eq!(summary.tracks_pushed, 0);
     assert_eq!(summary.tracks_removed, 0);
     assert!(tracks_of(&rune_playlist(&binding, "Road").await).contains(&"i.5"));
@@ -2166,6 +2183,7 @@ async fn a_song_appended_that_apple_does_not_show_stays_in_rune_and_is_told_each
     assert_eq!(
         synced(&binding).await,
         AppleMusicSyncSummary {
+            unsynced_tracks: 1,
             unconfirmed_tracks: 1,
             ..AppleMusicSyncSummary::default()
         }
@@ -2473,9 +2491,10 @@ async fn a_lost_create_is_bound_to_what_apple_made_though_the_user_changed_it_si
 }
 
 /// R31 review: the base of a playlist bound to what a lost create made holds the occurrences
-/// of the entries asked, so its first sync tells each entry by it. The user put a new copy of
-/// the first song before it, and Apple holds the playlist without that song: the copy asked
-/// goes, and the new one stays where the user put it.
+/// of the entries asked, so its syncs tell each entry by it. The user put a new copy of the
+/// first song before it, and once Apple shows what was asked, the user removes that song on
+/// Apple before Apple shows the new copy: the copy asked goes, and the new one stays where the
+/// user put it.
 #[tokio::test]
 async fn a_lost_create_bound_later_tells_its_entries_by_their_occurrences() {
     let (apple, _dir, binding) = lost_create().await;
@@ -2486,9 +2505,15 @@ async fn a_lost_create_bound_later_tells_its_entries_by_their_occurrences() {
         .await
         .unwrap();
     apple.playlists(vec![playlist("p.mine", "Mine", true)]);
-    apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
+    apple.tracks(
+        "p.mine",
+        vec![song("i.1", Some("101")), song("i.6", Some("106"))],
+    );
     apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
     apple.accept("POST", "/v1/me/library/playlists/p.mine/tracks");
+    synced(&binding).await;
+    // The new copy, appended, is not shown yet as the user removes the copy asked on Apple.
+    apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
     synced(&binding).await;
     let mine = rune_playlist(&binding, "Mine").await;
     let occurrences: Vec<&str> = mine
@@ -2537,8 +2562,115 @@ async fn a_lost_create_linked_before_its_base_was_kept_is_merged_from_the_reques
     assert_eq!(state.playlists[0].apple_id, "p.mine");
 }
 
+/// R33 review: bound as the crash above left it, while Apple shows only the first of the songs
+/// asked: the other may not be shown yet, and stays in Rune.
+#[tokio::test]
+async fn a_lost_create_linked_before_its_base_was_kept_waits_for_apple_to_show_what_was_asked() {
+    let (apple, _dir, binding) = lost_create().await;
+    let mine = rune_playlist(&binding, "Mine").await;
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.tracks("p.mine", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    assert!(
+        binding
+            .rune_playlists
+            .link(&mine.id, "p.mine")
+            .await
+            .unwrap()
+    );
+    let summary = synced(&binding).await;
+    assert_eq!(summary.unconfirmed_tracks, 1);
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "Mine").await),
+        ["i.1", "i.6"]
+    );
+}
+
+/// R33 review: bound as the crash above left it, while Apple reads the playlist empty at first:
+/// the merge is put off, and the request kept, so the song the user removed since is not brought
+/// back once Apple shows the songs.
+#[tokio::test]
+async fn a_lost_create_linked_before_its_base_was_kept_and_read_empty_keeps_the_request() {
+    let (apple, _dir, binding) = lost_create().await;
+    let mine = rune_playlist(&binding, "Mine").await;
+    binding
+        .rune_playlists
+        .remove_entry(&mine.id, &mine.entries[0].occurrence)
+        .await
+        .unwrap();
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.mine/tracks",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.mine",
+        data(vec![playlist("p.mine", "Mine", true)]),
+    );
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    assert!(
+        binding
+            .rune_playlists
+            .link(&mine.id, "p.mine")
+            .await
+            .unwrap()
+    );
+    synced(&binding).await;
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert_eq!(state.pending_creates.len(), 1);
+    apple.tracks(
+        "p.mine",
+        vec![song("i.1", Some("101")), song("i.6", Some("106"))],
+    );
+    synced(&binding).await;
+    assert_eq!(tracks_of(&rune_playlist(&binding, "Mine").await), ["i.6"]);
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert!(state.pending_creates.is_empty());
+}
+
+/// R33 review: a song Apple has no id for as a sync makes its playlist on Apple is left out of
+/// the base, so a later sync appends it once Apple has an id for it.
+#[tokio::test]
+async fn a_song_a_new_playlist_could_not_take_to_apple_goes_once_apple_knows_it() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    let new = binding
+        .rune_playlists
+        .create("New", APPLE_MUSIC_PLAYLIST_GROUP)
+        .await
+        .unwrap();
+    for (track, catalog) in [("i.9", None), ("i.1", Some("101"))] {
+        binding
+            .rune_playlists
+            .add(&new.id, track, about(catalog), None)
+            .await
+            .unwrap();
+    }
+    apple.makes_playlist("p.new");
+    let summary = synced(&binding).await;
+    assert_eq!(summary.unsynced_tracks, 1);
+    apple.songs(vec![song("i.1", Some("101")), song("i.9", Some("109"))]);
+    apple.playlists(vec![playlist("p.new", "New", true)]);
+    apple.tracks("p.new", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.new", "New", true)]);
+    apple.accept("POST", "/v1/me/library/playlists/p.new/tracks");
+    let mut since = apple.server.seen().len();
+    let summary = synced(&binding).await;
+    assert_eq!(summary.tracks_pushed, 1);
+    assert_eq!(summary.unsynced_tracks, 0);
+    let writes: Vec<String> = apple
+        .writes(&mut since)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(writes, ["POST /v1/me/library/playlists/p.new/tracks"]);
+}
+
 /// R32 review: a request noted before the occurrences of its entries were is bound all the same,
-/// and, its entries not told apart, nothing is removed on a guess: what Apple removed is owed.
+/// and, its entries not told apart, nothing is removed on a guess.
 #[tokio::test]
 async fn a_lost_create_noted_without_occurrences_is_bound_and_removes_nothing() {
     let (apple, _dir, binding) = lost_create().await;
@@ -2557,11 +2689,10 @@ async fn a_lost_create_noted_without_occurrences_is_bound_and_removes_nothing() 
     apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
     apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
     apple.accept("POST", "/v1/me/library/playlists/p.mine/tracks");
-    let summary = synced(&binding).await;
+    synced(&binding).await;
     let mine = rune_playlist(&binding, "Mine").await;
     assert_eq!(mine.imported_from.as_deref(), Some("p.mine"));
     assert_eq!(tracks_of(&mine), ["i.1", "i.1", "i.6"]);
-    assert_eq!(summary.owed_removals.len(), 1);
 }
 
 #[tokio::test]
@@ -3220,6 +3351,7 @@ async fn a_like_kept_on_both_sides_stays_in_rune_once_apple_dislikes_it() {
     assert_eq!(
         summary,
         AppleMusicSyncSummary {
+            unsynced_tracks: 1,
             local_only_likes: 1,
             ..AppleMusicSyncSummary::default()
         }
@@ -3227,7 +3359,7 @@ async fn a_like_kept_on_both_sides_stays_in_rune_once_apple_dislikes_it() {
     assert!(liked(&binding, &["i.1", "catalog:101"]).await);
     assert_eq!(apple.writes(&mut since), Vec::new());
     // Told of once, and left alone after.
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert!(liked(&binding, &["i.1", "catalog:101"]).await);
 }
 
@@ -3268,7 +3400,7 @@ async fn a_playlist_read_empty_twice_is_emptied_only_while_apple_answers_it_is_t
         "/v1/me/library/playlists/p.road",
         data(vec![playlist("p.road", "Road", true)]),
     );
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     // Read empty again, while Apple lists it and answers 404 for it: nothing is emptied.
     apple.server.set(
         "GET",
@@ -3747,7 +3879,7 @@ async fn the_holding_playlist_read_empty_is_appended_to_only_when_read_empty_aga
     apple.tracks("p.hold", Vec::new());
     apple.accept("POST", "/v1/me/library/playlists/p.hold/tracks");
     let mut since = apple.server.seen().len();
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert_eq!(apple.writes(&mut since), Vec::new());
     // Read empty again: the user emptied it, and the songs of the mixes go to it again.
     let summary = synced(&binding).await;
@@ -4190,16 +4322,31 @@ async fn a_lost_create_waits_while_the_folders_cannot_be_read() {
 #[tokio::test]
 async fn a_lost_create_bound_at_last_merges_from_what_was_asked() {
     let (apple, _dir, binding) = lost_create().await;
-    // Apple made it with i.1 and i.6; the user removed i.1 on the iPhone since.
+    // Apple made it with i.1 and i.6, and shows i.6 alone: whether it does not show i.1 yet,
+    // or the user removed it on the iPhone since, cannot be told (R33 review). It stays in
+    // Rune, told as waiting, and is not sent again.
     apple.playlists(vec![playlist("p.mine", "Mine", true)]);
     apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
     apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
     let mut since = apple.server.seen().len();
-    synced(&binding).await;
+    let summary = synced(&binding).await;
+    assert_eq!(summary.unconfirmed_tracks, 1);
     assert_eq!(apple.writes(&mut since), Vec::new());
     let mine = rune_playlist(&binding, "Mine").await;
     assert_eq!(mine.imported_from.as_deref(), Some("p.mine"));
-    assert_eq!(tracks_of(&mine), ["i.6"]);
+    assert_eq!(tracks_of(&mine), ["i.1", "i.6"]);
+    // Apple shows it: it is Apple's, and nothing changes.
+    apple.tracks(
+        "p.mine",
+        vec![song("i.1", Some("101")), song("i.6", Some("106"))],
+    );
+    let summary = synced(&binding).await;
+    assert_eq!(summary.unconfirmed_tracks, 0);
+    assert_eq!(apple.writes(&mut since), Vec::new());
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "Mine").await),
+        ["i.1", "i.6"]
+    );
 }
 
 #[tokio::test]
@@ -5410,6 +5557,7 @@ async fn a_song_apple_shows_only_after_two_syncs_is_neither_sent_again_nor_broug
     synced(&binding).await;
     // Two reads that do not show i.5 yet, each telling it unconfirmed, then one that does.
     let unconfirmed = AppleMusicSyncSummary {
+        unsynced_tracks: 1,
         unconfirmed_tracks: 1,
         ..AppleMusicSyncSummary::default()
     };
@@ -5424,7 +5572,7 @@ async fn a_song_apple_shows_only_after_two_syncs_is_neither_sent_again_nor_broug
             song("i.5", Some("105")),
         ],
     );
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert_eq!(apple.server.seen_for("POST", path).len(), before + 1);
     let tracks = tracks_of(&rune_playlist(&binding, "Road").await)
         .iter()
@@ -5460,7 +5608,7 @@ async fn a_song_apple_shows_late_that_rune_removed_meanwhile_stays_removed() {
         .await
         .unwrap();
     assert_eq!(synced(&binding).await.local_only_removals, 1);
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     // Apple shows it at last: it does not come back into Rune.
     apple.tracks(
         "p.road",
@@ -5471,7 +5619,7 @@ async fn a_song_apple_shows_late_that_rune_removed_meanwhile_stays_removed() {
             song("i.5", Some("105")),
         ],
     );
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     assert!(
         !tracks_of(&rune_playlist(&binding, "Road").await).contains(&"i.5"),
         "i.5 came back"
@@ -5619,7 +5767,7 @@ async fn the_holding_playlist_missing_from_the_list_is_read_empty_twice_anew() {
     apple.accept("POST", "/v1/me/library/playlists/p.hold/tracks");
     let mut since = apple.server.seen().len();
     // Read empty once.
-    assert_eq!(synced(&binding).await, AppleMusicSyncSummary::default());
+    assert_eq!(synced(&binding).await, told_each_time());
     // Apple leaves it out of the list once, though it is there.
     let listed = || {
         vec![
