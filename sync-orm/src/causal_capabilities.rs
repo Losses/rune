@@ -280,22 +280,55 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
                 } else {
                     1
                 };
+                let mut remaining = limits;
                 let mut cursor = resume;
                 let mut value = None;
                 for step in 0..max_steps {
-                    if step > 0 && transaction_started.elapsed() >= Duration::from_millis(200) {
+                    if step > 0
+                        && (transaction_started.elapsed() >= Duration::from_millis(200)
+                            || remaining.max_requests == 0
+                            || remaining.max_rows_scanned == 0
+                            || remaining.max_mutations < 4
+                            || remaining.max_bytes == 0)
+                    {
                         break;
                     }
-                    let outcome = summarize_locked_on(
+                    let outcome = match summarize_locked_on(
                         &tx,
                         ns,
                         snapshot,
                         range.clone(),
                         now() as i64,
                         limits,
+                        remaining,
                         cursor.take(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(err)
+                            if step > 0
+                                && matches!(
+                                    err.downcast_ref::<p::SyncError>(),
+                                    Some(
+                                        p::SyncError::WorkLimit
+                                            | p::SyncError::LimitTooSmall { .. }
+                                    )
+                                ) =>
+                        {
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let (outcome, used) = outcome;
+                    remaining.max_requests =
+                        remaining.max_requests.saturating_sub(used.max_requests);
+                    remaining.max_rows_scanned = remaining
+                        .max_rows_scanned
+                        .saturating_sub(used.max_rows_scanned);
+                    remaining.max_bytes = remaining.max_bytes.saturating_sub(used.max_bytes);
+                    remaining.max_mutations =
+                        remaining.max_mutations.saturating_sub(used.max_mutations);
                     match outcome {
                         p::WorkOutcome::Ready(summary) => {
                             value = Some(p::WorkOutcome::Ready(summary));
@@ -338,22 +371,55 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
                 } else {
                     1
                 };
+                let mut remaining = limits;
                 let mut cursor = resume;
                 let mut value = None;
                 for step in 0..max_steps {
-                    if step > 0 && transaction_started.elapsed() >= Duration::from_millis(200) {
+                    if step > 0
+                        && (transaction_started.elapsed() >= Duration::from_millis(200)
+                            || remaining.max_requests == 0
+                            || remaining.max_rows_scanned == 0
+                            || remaining.max_mutations < 4
+                            || remaining.max_bytes == 0)
+                    {
                         break;
                     }
-                    let outcome = split_locked_on(
+                    let outcome = match split_locked_on(
                         &tx,
                         ns,
                         snapshot,
                         range.clone(),
                         now() as i64,
                         limits,
+                        remaining,
                         cursor.take(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(err)
+                            if step > 0
+                                && matches!(
+                                    err.downcast_ref::<p::SyncError>(),
+                                    Some(
+                                        p::SyncError::WorkLimit
+                                            | p::SyncError::LimitTooSmall { .. }
+                                    )
+                                ) =>
+                        {
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let (outcome, used) = outcome;
+                    remaining.max_requests =
+                        remaining.max_requests.saturating_sub(used.max_requests);
+                    remaining.max_rows_scanned = remaining
+                        .max_rows_scanned
+                        .saturating_sub(used.max_rows_scanned);
+                    remaining.max_bytes = remaining.max_bytes.saturating_sub(used.max_bytes);
+                    remaining.max_mutations =
+                        remaining.max_mutations.saturating_sub(used.max_mutations);
                     match outcome {
                         p::WorkOutcome::Ready(ranges) => {
                             value = Some(p::WorkOutcome::Ready(ranges));
@@ -449,7 +515,7 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                     "invalid snapshot lease duration".into(),
                 ));
             }
-            let limits = source_work(limits)?;
+            let mut limits = source_work(limits)?;
             let result: Result<p::WorkOutcome<p::SnapshotDescriptor<M>>> = async {
                 let mut budget = SourceRequestBudget::new(limits);
                 let started = Instant::now();
@@ -464,7 +530,7 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                             cursor: cursor.clone(),
                         });
                     }
-                    let reserved = plan.as_ref().map_or(limits, |step| step.admitted);
+                    let mut reserved = plan.as_ref().map_or(limits, |step| step.admitted);
                     if !budget.reserve(reserved) {
                         return committed
                             .map(|cursor| p::WorkOutcome::Incomplete { cursor })
@@ -473,19 +539,64 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                     let tx = self.inner.store.connection().begin().await?;
                     lock_on(&tx, self.inner.store.namespace()).await?;
                     let transaction_started = Instant::now();
-                    let step = open_batch_step_locked_on(
+                    let identity = self.inner.store.identity_on(&tx).await?;
+                    let timing = SnapshotTiming {
+                        now_ms: now() as i64,
+                        ttl_ms: ttl_ms as i64,
+                    };
+                    let step = match open_batch_step_locked_on(
                         &tx,
-                        self.inner.store.identity_on(&tx).await?,
+                        identity.clone(),
                         request_id,
                         scope.clone(),
-                        SnapshotTiming {
-                            now_ms: now() as i64,
-                            ttl_ms: ttl_ms as i64,
+                        timing,
+                        SnapshotBatchLimits {
+                            full: limits,
+                            plan: plan.clone(),
                         },
-                        SnapshotBatchLimits { full: limits, plan },
-                        resume,
+                        resume.clone(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(step) => step,
+                        Err(err)
+                            if committed.is_none()
+                                && plan.is_none()
+                                && resume.is_some()
+                                && limits.max_rows_scanned > 1024
+                                && matches!(
+                                    err.downcast_ref::<p::SyncError>(),
+                                    Some(p::SyncError::Invalid(msg)) if msg == "snapshot request changed"
+                                ) =>
+                        {
+                            // Preserve resumability for snapshot cursors persisted under
+                            // the previous 1,024-row `source_work` clamp across upgrades.
+                            let legacy_limits = p::WorkLimits {
+                                max_rows_scanned: 1024,
+                                ..limits
+                            };
+                            let step = open_batch_step_locked_on(
+                                &tx,
+                                identity,
+                                request_id,
+                                scope.clone(),
+                                timing,
+                                SnapshotBatchLimits {
+                                    full: legacy_limits,
+                                    plan: None,
+                                },
+                                resume.clone(),
+                            )
+                            .await
+                            .map_err(|_| err)?;
+                            budget = SourceRequestBudget::new(legacy_limits);
+                            budget.reserve(legacy_limits);
+                            limits = legacy_limits;
+                            reserved = legacy_limits;
+                            step
+                        }
+                        Err(err) => return Err(err),
+                    };
                     SourceRequestBudget::validate_charge(reserved, step.charged)?;
                     tx.commit().await?;
                     if let Some(observer) = &self.lock_holder_observer {

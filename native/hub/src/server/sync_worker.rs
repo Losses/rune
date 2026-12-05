@@ -454,7 +454,6 @@ struct PeerSession {
     client: Option<(String, reqwest::Client)>,
     identity: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>,
     artwork_cursor: http_request_sync::PageCursor,
-    artwork_in_progress: bool,
     last_used: std_time::Instant,
     advertised_level: Option<SyncLevel>,
     push_forbidden: bool,
@@ -475,7 +474,6 @@ impl Default for PeerSession {
             client: None,
             identity: None,
             artwork_cursor: PageCursor::default(),
-            artwork_in_progress: false,
             last_used: std_time::Instant::now(),
             advertised_level: None,
             push_forbidden: false,
@@ -1595,7 +1593,7 @@ async fn sync_one(
             let operation = metadata_pass(target, library, notify, &mut state, &base, &client);
             let result = tokio::select! {
                 biased;
-                _ = grant_changes.changed() => { state.session = None; state.library = None; state.artwork_in_progress = false; return Ok(false); },
+                _ = grant_changes.changed() => { state.session = None; state.library = None; return Ok(false); },
                 result = operation => result,
             };
             if result.as_ref().err().is_some_and(metadata_unauthorized) {
@@ -1773,7 +1771,6 @@ async fn metadata_pass(
     if level == SyncLevel::None {
         state.session = None;
         state.library = None;
-        state.artwork_in_progress = false;
         return Err(SyncError::NamespaceNotServed.into());
     }
     let read_only = level == SyncLevel::Pull || state.push_forbidden || !may_send;
@@ -1807,7 +1804,6 @@ async fn metadata_pass(
     };
     if direction != state.direction {
         state.session = None;
-        state.artwork_in_progress = false;
         state.direction = direction;
     }
 
@@ -1824,75 +1820,70 @@ async fn metadata_pass(
     if state.identity != Some(identity) {
         state.session = None;
         state.artwork_cursor = PageCursor::default();
-        state.artwork_in_progress = false;
         state.identity = Some(identity);
     }
-    if !state.artwork_in_progress {
-        if state.session.is_none() {
-            let mut session = LibrarySession::new(library.library_sync.clone())?;
-            session.set_direction(direction);
-            state.session = Some(session);
-            state.library = Some(library.clone());
-        }
-        let pass_deadline = tokio_time::Instant::now() + Duration::from_secs(20);
-        let mut complete = false;
-        loop {
-            let result = state
-                .session
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("missing metadata session"))?
-                .advance_cancellable(&peer, notify.clone(), cancel)
-                .await;
-            match result {
-                Ok(true) => {
-                    complete = true;
+    if state.session.is_none() {
+        let mut session = LibrarySession::new(library.library_sync.clone())?;
+        session.set_direction(direction);
+        state.session = Some(session);
+        state.library = Some(library.clone());
+    }
+    let pass_deadline = tokio_time::Instant::now() + Duration::from_secs(20);
+    let mut complete = false;
+    loop {
+        let result = state
+            .session
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing metadata session"))?
+            .advance_cancellable(&peer, notify.clone(), cancel)
+            .await;
+        match result {
+            Ok(true) => {
+                complete = true;
+                break;
+            }
+            Ok(false) => {
+                if cancel.is_cancelled() || tokio_time::Instant::now() >= pass_deadline {
                     break;
                 }
-                Ok(false) => {
-                    if cancel.is_cancelled() || tokio_time::Instant::now() >= pass_deadline {
-                        break;
-                    }
-                    task::yield_now().await;
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<SyncError>()
-                        .is_some_and(|error| matches!(error, SyncError::Forbidden))
-                        && direction != SessionDirection::Pull =>
-                {
-                    state.push_forbidden = true;
-                    if LibraryRegistry::set_access_level(
-                        Path::new(&*global.config_path),
-                        local.namespace,
-                        fingerprint,
-                        LibraryAccess::Read,
-                    )
-                    .await?
-                    {
-                        notify();
-                    }
-                    state.session = None;
-                    state.library = None;
-                    state.artwork_in_progress = false;
-                    if !state.read_only_logged {
-                        log::info!(
-                            "Library {} refused push; synchronization is pull-only",
-                            local.namespace
-                        );
-                        state.read_only_logged = true;
-                    }
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
+                task::yield_now().await;
             }
+            Err(error)
+                if error
+                    .downcast_ref::<SyncError>()
+                    .is_some_and(|error| matches!(error, SyncError::Forbidden))
+                    && direction != SessionDirection::Pull =>
+            {
+                state.push_forbidden = true;
+                if LibraryRegistry::set_access_level(
+                    Path::new(&*global.config_path),
+                    local.namespace,
+                    fingerprint,
+                    LibraryAccess::Read,
+                )
+                .await?
+                {
+                    notify();
+                }
+                state.session = None;
+                state.library = None;
+                if !state.read_only_logged {
+                    log::info!(
+                        "Library {} refused push; synchronization is pull-only",
+                        local.namespace
+                    );
+                    state.read_only_logged = true;
+                }
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
-        if !complete {
-            return Ok(false);
-        }
-        state.session = None;
-        state.library = None;
-        state.artwork_in_progress = true;
     }
+    if !complete {
+        return Ok(false);
+    }
+    state.session = None;
+    state.library = None;
     let deadline = tokio_time::Instant::now() + Duration::from_secs(30);
     let (attached, _) = fetch_missing(
         &library.main_db,
@@ -1908,7 +1899,6 @@ async fn metadata_pass(
     }
     if state.artwork_cursor.is_complete() {
         state.artwork_cursor = PageCursor::default();
-        state.artwork_in_progress = false;
         return Ok(true);
     }
     Ok(false)
@@ -1955,6 +1945,7 @@ pub(super) async fn authenticated_client(
     let validator = global.cert_validator.read().await.clone();
     let client = Client::builder()
         .use_preconfigured_tls(tls_config(validator, fingerprint))
+        .tcp_nodelay(true)
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))

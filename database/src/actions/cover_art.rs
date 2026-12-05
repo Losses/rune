@@ -1117,12 +1117,13 @@ async fn filter_missing_artworks(
         );
     }
     let mut missing = Vec::new();
+    let mut to_verify = Vec::new();
     for (id, artwork) in records {
         let Ok(body) = artwork.body() else {
             missing.push((*id, artwork.clone()));
             continue;
         };
-        let satisfied = local_map.get(&id.to_string()).is_some_and(
+        let metadata_matches = local_map.get(&id.to_string()).is_some_and(
             |(local_available, content_hash, content_size, binary_len)| {
                 *local_available
                     && content_hash.as_deref() == Some(body.digest.as_str())
@@ -1130,8 +1131,36 @@ async fn filter_missing_artworks(
                     && *binary_len == body.size as i64
             },
         );
-        if !satisfied {
+        if metadata_matches {
+            to_verify.push((*id, artwork.clone(), body));
+        } else {
             missing.push((*id, artwork.clone()));
+        }
+    }
+    // Verify stored bytes one artwork at a time so same-length corruption is still
+    // detected and repaired while keeping peak memory bounded to one blob.
+    for (id, artwork, body) in to_verify {
+        let row = Query::select()
+            .column(Alias::new("binary"))
+            .from(Alias::new("media_cover_art"))
+            .and_where(Expr::col(Alias::new("source_uuid")).eq(id.to_string()))
+            .to_owned();
+        let Some(stored) = db.query_one(&row).await? else {
+            missing.push((id, artwork));
+            continue;
+        };
+        let bytes: Vec<u8> = stored.try_get_by_index(0)?;
+        let valid = if bytes.len() >= 64 * 1024 {
+            let digest = body.digest.clone();
+            let size = body.size;
+            task::spawn_blocking(move || verify_body(id, &digest, size, &bytes).is_ok())
+                .await
+                .unwrap_or(false)
+        } else {
+            verify_body(id, &body.digest, body.size, &bytes).is_ok()
+        };
+        if !valid {
+            missing.push((id, artwork));
         }
     }
     Ok(missing)
@@ -1253,6 +1282,7 @@ pub async fn fetch_missing(
                             return (
                                 id,
                                 artwork,
+                                true,
                                 Err(anyhow::anyhow!("artwork deadline reached")),
                             );
                         }
@@ -1281,14 +1311,19 @@ pub async fn fetch_missing(
                         })
                         .await
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("artwork request timed out")));
-                        (id, artwork, outcome)
+                        let hit_deadline = outcome.is_err() && Instant::now() >= deadline;
+                        (id, artwork, hit_deadline, outcome)
                     }
                 })
                 .buffer_unordered(CONCURRENCY);
 
             let mut ready = Vec::new();
             let mut ready_bytes = 0usize;
-            while let Some((id, artwork, outcome)) = results.next().await {
+            let mut chunk_hit_deadline = false;
+            while let Some((id, artwork, hit_deadline, outcome)) = results.next().await {
+                if hit_deadline {
+                    chunk_hit_deadline = true;
+                }
                 match outcome {
                     Ok(bytes) => {
                         ready_bytes += bytes.len();
@@ -1322,9 +1357,13 @@ pub async fn fetch_missing(
                 total_attached += attached;
                 total_pending += pending;
             }
-            if Instant::now() < deadline
-                && let Some(id) = last_in_chunk
-            {
+            if chunk_hit_deadline || Instant::now() >= deadline {
+                // Keep the cursor before this unfinished chunk so the next pass retries
+                // any unvisited items; already-attached bodies filter out on retry.
+                stopped_early = true;
+                break;
+            }
+            if let Some(id) = last_in_chunk {
                 cursor.advance(Some(id), false);
             }
         }

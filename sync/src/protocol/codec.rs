@@ -359,7 +359,9 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
         serde_json::to_writer(&mut *self.out, &v).map_err(|e| SerError(e.to_string()))
     }
     fn serialize_f32(self, v: f32) -> StdResult<(), SerError> {
-        serde_json::to_writer(&mut *self.out, &v).map_err(|e| SerError(e.to_string()))
+        // Preserve the canonical JSON bytes previously produced through `serde_json::Value`
+        // (which widens `f32` to `f64`) so mixed-version peers agree on candidate digests.
+        serde_json::to_writer(&mut *self.out, &(v as f64)).map_err(|e| SerError(e.to_string()))
     }
     fn serialize_f64(self, v: f64) -> StdResult<(), SerError> {
         serde_json::to_writer(&mut *self.out, &v).map_err(|e| SerError(e.to_string()))
@@ -618,62 +620,6 @@ pub fn candidate_bytes_digest(canonical_bytes: &[u8]) -> Result<Digest> {
 }
 pub fn candidate_digest<M: SyncModel>(c: &Candidate<M>) -> Result<Digest> {
     tagged("sync.candidate", &canonical_candidate(c)?)
-}
-/// Fast structural and cryptographic check for a stored canonical candidate row.
-/// Returns `Ok(true)` only when the digest and exact canonical envelope prefix/suffix
-/// match every supplied metadata field; callers fall back to full decoding on `Ok(false)`.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_stored_candidate_envelope<M: SyncModel>(
-    bytes: &[u8],
-    namespace: Uuid,
-    collection: &M::Collection,
-    object: Uuid,
-    writer: Uuid,
-    counter: u64,
-    author: Uuid,
-    revision: u64,
-    expected_digest: &[u8],
-) -> Result<bool> {
-    if expected_digest.len() != 32 || bytes.is_empty() || bytes.len() as u64 > MAX_CANDIDATE_BYTES {
-        return Ok(false);
-    }
-    if tagged("sync.candidate", bytes)?.as_slice() != expected_digest {
-        return Ok(false);
-    }
-    let mut prefix = Vec::with_capacity(256);
-    prefix.extend_from_slice(b"{\"dot\":");
-    write_dot(
-        &mut prefix,
-        Dot {
-            writer_incarnation: writer,
-            counter,
-        },
-    );
-    prefix.extend_from_slice(b",\"key\":{\"collection\":");
-    write_json_str(&mut prefix, M::collection_tag(collection))?;
-    prefix.extend_from_slice(b",\"id\":");
-    write_uuid_json(&mut prefix, object);
-    prefix.extend_from_slice(b"},\"model\":{\"model\":");
-    write_json_str(&mut prefix, M::model_id())?;
-    prefix.extend_from_slice(b",\"schema\":");
-    write_json_str(&mut prefix, M::schema_id())?;
-    prefix.extend_from_slice(b"},\"namespace\":");
-    write_uuid_json(&mut prefix, namespace);
-    prefix.extend_from_slice(b",\"payload\":");
-    if !bytes.starts_with(&prefix) {
-        return Ok(false);
-    }
-    let mut suffix = Vec::with_capacity(96);
-    suffix.extend_from_slice(b",\"revision\":");
-    write_revision(
-        &mut suffix,
-        Revision {
-            counter: revision,
-            actor: author,
-        },
-    );
-    suffix.push(b'}');
-    Ok(bytes.len() > prefix.len() + suffix.len() && bytes.ends_with(&suffix))
 }
 /// Deterministic displayed-value ordering. All surviving candidates remain stored.
 pub fn candidate_rank<M: SyncModel>(c: &Candidate<M>) -> Result<(Revision, Digest, Dot)> {
@@ -1635,5 +1581,24 @@ fn remote_decode_error(error: SyncError) -> SyncError {
     match error {
         SyncError::Storage(message) => SyncError::Invalid(message),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod codec_compat_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_f32_matches_serde_json_value_f64_widening() {
+        #[derive(Serialize)]
+        struct Payload {
+            score: f32,
+        }
+        let sample = Payload { score: 0.1_f32 };
+        let mut out = Vec::new();
+        write_canonical_value(&sample, &mut out).unwrap();
+        let expected = serde_json::to_vec(&serde_json::to_value(&sample).unwrap()).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(out, br#"{"score":0.10000000149011612}"#);
     }
 }

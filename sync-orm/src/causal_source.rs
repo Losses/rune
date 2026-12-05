@@ -223,9 +223,9 @@ pub(crate) async fn count_candidate_step_on<M: SyncModel>(
 }
 
 #[derive(Debug, Default)]
-struct CandidateReadUsage {
-    rows: u64,
-    bytes: u64,
+pub(crate) struct CandidateReadUsage {
+    pub(crate) rows: u64,
+    pub(crate) bytes: u64,
 }
 
 fn pending_batch_header(row: &crate::causal_candidates::BatchHeader) -> Result<PendingHeader> {
@@ -257,8 +257,7 @@ fn pending_batch_header(row: &crate::causal_candidates::BatchHeader) -> Result<P
 }
 
 /// The enclosing operation reserves its checkpoint before supplying this budget.
-/// Verifies stored canonical envelopes and digests without full JSON deserialization
-/// on valid rows, falling back to full decoding on any mismatch for exact diagnostics.
+/// Decodes and validates each stored candidate and its digest before emitting it.
 async fn scan_candidate_digests_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
@@ -316,6 +315,7 @@ async fn scan_candidate_digests_on<M: SyncModel>(
             crate::causal_candidates::MAX_ROW_BATCH as u64,
         );
         let body_cap = cmp::min(64 * 1024, remaining_bytes) as i64;
+        let max_rows_usize = usize::try_from(max_rows)?;
         let batch = crate::causal_candidates::row_batch_on(
             tx,
             crate::causal_candidates::CandidatePageRequest {
@@ -332,10 +332,11 @@ async fn scan_candidate_digests_on<M: SyncModel>(
                         writer: p.writer,
                         counter: p.counter,
                     }),
-                max_items: usize::try_from(max_rows)?,
+                max_items: max_rows_usize,
                 max_bytes: usize::try_from(remaining_bytes)?,
             },
             body_cap,
+            max_rows_usize,
         )
         .await?;
         if batch.is_empty() {
@@ -350,7 +351,10 @@ async fn scan_candidate_digests_on<M: SyncModel>(
         for (consumed, row) in batch.into_iter().enumerate() {
             let body_len = match u64::try_from(row.body_len) {
                 Ok(size) if size > 0 && size <= 64 * 1024 => size,
-                _ if consumed > 0 => break,
+                _ if consumed > 0 => {
+                    stopped = true;
+                    break;
+                }
                 _ => anyhow::bail!("invalid stored candidate length"),
             };
             let row_cost = body_len + 96;
@@ -396,33 +400,18 @@ async fn scan_candidate_digests_on<M: SyncModel>(
                 body.len() as u64 == body_len,
                 "pinned candidate size changed"
             );
-            let counter_u64 = u64::try_from(row.counter)?;
-            let revision_u64 = u64::try_from(row.revision)?;
-            let fast_ok = protocol::verify_stored_candidate_envelope::<M>(
-                &body,
-                namespace,
-                &range.collection,
-                object,
-                writer,
-                counter_u64,
-                author,
-                revision_u64,
-                &row.digest,
-            )?;
-            if !fast_ok {
-                let candidate = protocol::decode_candidate::<M>(&body)?;
-                ensure!(
-                    candidate.namespace == namespace
-                        && candidate.key.collection == range.collection
-                        && candidate.key.id == object
-                        && candidate.dot.writer_incarnation == writer
-                        && i64::try_from(candidate.dot.counter)? == row.counter
-                        && candidate.revision.actor == author
-                        && i64::try_from(candidate.revision.counter)? == row.revision
-                        && protocol::candidate_bytes_digest(&body)?.as_slice() == row.digest,
-                    "candidate identity mismatch"
-                );
-            }
+            let candidate = protocol::decode_candidate::<M>(&body)?;
+            ensure!(
+                candidate.namespace == namespace
+                    && candidate.key.collection == range.collection
+                    && candidate.key.id == object
+                    && candidate.dot.writer_incarnation == writer
+                    && i64::try_from(candidate.dot.counter)? == row.counter
+                    && candidate.revision.actor == author
+                    && i64::try_from(candidate.revision.counter)? == row.revision
+                    && protocol::candidate_bytes_digest(&body)?.as_slice() == row.digest,
+                "candidate identity mismatch"
+            );
             let digest: protocol::Digest = row
                 .digest
                 .try_into()
@@ -442,14 +431,8 @@ async fn scan_candidate_digests_on<M: SyncModel>(
                 counter: row.counter,
             });
             let cursor = protocol::CandidateCursor {
-                key: protocol::ObjectKey {
-                    collection: range.collection.clone(),
-                    id: object,
-                },
-                dot: protocol::Dot {
-                    writer_incarnation: writer,
-                    counter: counter_u64,
-                },
+                key: candidate.key,
+                dot: candidate.dot,
             };
             if !consume(cursor, body_len, digest)? {
                 stopped = true;
@@ -703,13 +686,13 @@ pub(crate) async fn hash_candidate_step_on<M: SyncModel>(
     state_seq: i64,
     state: &mut CandidateHash,
     limits: WorkLimits,
-) -> Result<bool> {
+) -> Result<CandidateReadUsage> {
     if state.scan.done {
-        return Ok(false);
+        return Ok(CandidateReadUsage::default());
     }
     let mut hasher =
         protocol::RangeHasher::<M>::from_checkpoint(scope, range, &state.hasher_checkpoint)?;
-    scan_candidate_digests_on(
+    let used = scan_candidate_digests_on(
         tx,
         namespace,
         range,
@@ -723,7 +706,7 @@ pub(crate) async fn hash_candidate_step_on<M: SyncModel>(
     )
     .await?;
     state.hasher_checkpoint = hasher.checkpoint()?;
-    Ok(true)
+    Ok(used)
 }
 
 /// A previously revoked request is already released; no permanent receipt is
@@ -2873,9 +2856,21 @@ pub async fn summarize_on<M: SyncModel>(
     resume: Option<protocol::WorkCursor>,
 ) -> Result<protocol::WorkOutcome<protocol::RangeSummary<M>>> {
     lock_on(tx, namespace).await?;
-    summarize_locked_on(tx, namespace, snapshot_id, range, now_ms, limits, resume).await
+    let (outcome, _) = summarize_locked_on(
+        tx,
+        namespace,
+        snapshot_id,
+        range,
+        now_ms,
+        limits,
+        limits,
+        resume,
+    )
+    .await?;
+    Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn summarize_locked_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
@@ -2883,17 +2878,29 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
     range: KeyRange<M>,
     now_ms: i64,
     limits: WorkLimits,
+    allowance: WorkLimits,
     resume: Option<protocol::WorkCursor>,
-) -> Result<protocol::WorkOutcome<protocol::RangeSummary<M>>> {
+) -> Result<(protocol::WorkOutcome<protocol::RangeSummary<M>>, WorkLimits)> {
     use protocol::SyncError;
     ensure!(
         limits.max_requests > 0
             && limits.max_rows_scanned > 0
             && limits.max_mutations > 0
             && limits.max_bytes > 0
-            && limits.max_depth > 0,
+            && limits.max_depth > 0
+            && allowance.max_requests > 0
+            && allowance.max_rows_scanned > 0
+            && allowance.max_mutations > 0
+            && allowance.max_bytes > 0,
         "invalid summary limits"
     );
+    let zero_usage = WorkLimits {
+        max_requests: 1,
+        max_rows_scanned: 0,
+        max_bytes: 0,
+        max_mutations: 0,
+        max_depth: 0,
+    };
     let parent = crate::causal_leases::load_on(tx, namespace, snapshot_id)
         .await?
         .ok_or(SyncError::SnapshotExpired)?;
@@ -2922,7 +2929,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
         if resume.is_some() {
             return Err(SyncError::StaleWork.into());
         }
-        return Ok(protocol::WorkOutcome::Ready(summary.clone()));
+        return Ok((protocol::WorkOutcome::Ready(summary.clone()), zero_usage));
     }
     let id = summary_work_id(snapshot_id, &range)?;
     let existing = crate::causal_leases::load_on(tx, namespace, id).await?;
@@ -2933,13 +2940,9 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
         }
         .into());
     }
-    let parent = crate::causal_leases::load_on(tx, namespace, snapshot_id)
-        .await?
-        .ok_or(SyncError::SnapshotExpired)?;
-    if parent.status != 1 || parent.expires_at_ms <= now_ms {
-        return Err(SyncError::SnapshotExpired.into());
+    if allowance.max_mutations < required_mutations {
+        return Err(SyncError::WorkLimit.into());
     }
-    let existing = crate::causal_leases::load_on(tx, namespace, id).await?;
     if let Some(child) = existing {
         if child.status == 2 || child.expires_at_ms <= now_ms {
             return Err(SyncError::StaleWork.into());
@@ -2971,7 +2974,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             {
                 return Err(SyncError::StaleWork.into());
             }
-            return Ok(protocol::WorkOutcome::Ready(cache.summary));
+            return Ok((protocol::WorkOutcome::Ready(cache.summary), zero_usage));
         }
         let mut work: RangeWork<M> = serde_json::from_slice(saved)?;
         ensure!(
@@ -3003,13 +3006,16 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
             }
             .into());
         }
-        let mut data_limits = limits;
+        if allowance.max_bytes < required_bytes {
+            return Err(SyncError::WorkLimit.into());
+        }
+        let mut data_limits = allowance;
         data_limits.max_bytes -= checkpoint_bound;
         data_limits.max_mutations -= 4;
         let mut ready = None;
-        match work.phase {
+        let read_used = match work.phase {
             RangeWorkPhase::CountCandidates => {
-                scan_candidate_headers_on(
+                let used = scan_candidate_headers_on(
                     tx,
                     namespace,
                     &range,
@@ -3029,10 +3035,11 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
                     work.candidate_hash = Some(CandidateHash::new(&hash)?);
                     work.phase = RangeWorkPhase::HashCandidates;
                 }
+                used
             }
             RangeWorkPhase::HashCandidates => {
                 let hash = work.candidate_hash.as_mut().ok_or(SyncError::StaleWork)?;
-                hash_candidate_step_on(
+                let used = hash_candidate_step_on(
                     tx,
                     namespace,
                     &descriptor.scope,
@@ -3052,8 +3059,9 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
                         aggregate,
                     });
                 }
+                used
             }
-        }
+        };
         work.cursor.position = work
             .cursor
             .position
@@ -3083,11 +3091,21 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
         if ready.is_some() {
             crate::causal_leases::complete_child_on(tx, namespace, id).await?;
         }
+        let charged = WorkLimits {
+            max_requests: 1,
+            max_rows_scanned: read_used.rows,
+            max_bytes: checkpoint_bound.saturating_add(read_used.bytes),
+            max_mutations: 4,
+            max_depth: 0,
+        };
         return match ready {
-            Some(summary) => Ok(protocol::WorkOutcome::Ready(summary)),
-            None => Ok(protocol::WorkOutcome::Incomplete {
-                cursor: work.cursor,
-            }),
+            Some(summary) => Ok((protocol::WorkOutcome::Ready(summary), charged)),
+            None => Ok((
+                protocol::WorkOutcome::Incomplete {
+                    cursor: work.cursor,
+                },
+                charged,
+            )),
         };
     }
     if resume.is_some() {
@@ -3098,7 +3116,7 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
         namespace,
         snapshot_id,
         now_ms,
-        limits.max_mutations - 3,
+        allowance.max_mutations - 3,
     )
     .await?;
     let work = RangeWork {
@@ -3120,6 +3138,9 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
     let required = u64::try_from(encoded.len())?;
     if limits.max_bytes < required {
         return Err(SyncError::LimitTooSmall { required }.into());
+    }
+    if allowance.max_bytes < required {
+        return Err(SyncError::WorkLimit.into());
     }
     let q = Query::insert()
         .into_table(Alias::new("sync_leases"))
@@ -3156,9 +3177,18 @@ pub(crate) async fn summarize_locked_on<M: SyncModel>(
         ])
         .to_owned();
     tx.execute(&q).await?;
-    Ok(protocol::WorkOutcome::Incomplete {
-        cursor: work.cursor,
-    })
+    Ok((
+        protocol::WorkOutcome::Incomplete {
+            cursor: work.cursor,
+        },
+        WorkLimits {
+            max_requests: 1,
+            max_rows_scanned: 0,
+            max_bytes: required,
+            max_mutations: 3,
+            max_depth: 0,
+        },
+    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3238,9 +3268,21 @@ pub async fn split_on<M: SyncModel>(
     resume: Option<protocol::WorkCursor>,
 ) -> Result<protocol::WorkOutcome<Vec<KeyRange<M>>>> {
     lock_on(tx, namespace).await?;
-    split_locked_on(tx, namespace, snapshot_id, range, now_ms, limits, resume).await
+    let (outcome, _) = split_locked_on(
+        tx,
+        namespace,
+        snapshot_id,
+        range,
+        now_ms,
+        limits,
+        limits,
+        resume,
+    )
+    .await?;
+    Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn split_locked_on<M: SyncModel>(
     tx: &DatabaseTransaction,
     namespace: Uuid,
@@ -3248,17 +3290,29 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
     range: KeyRange<M>,
     now_ms: i64,
     limits: WorkLimits,
+    allowance: WorkLimits,
     resume: Option<protocol::WorkCursor>,
-) -> Result<protocol::WorkOutcome<Vec<KeyRange<M>>>> {
+) -> Result<(protocol::WorkOutcome<Vec<KeyRange<M>>>, WorkLimits)> {
     use protocol::SyncError;
     ensure!(
         limits.max_requests > 0
             && limits.max_rows_scanned > 0
             && limits.max_mutations > 0
             && limits.max_bytes > 0
-            && limits.max_depth > 0,
+            && limits.max_depth > 0
+            && allowance.max_requests > 0
+            && allowance.max_rows_scanned > 0
+            && allowance.max_mutations > 0
+            && allowance.max_bytes > 0,
         "invalid split limits"
     );
+    let zero_usage = WorkLimits {
+        max_requests: 1,
+        max_rows_scanned: 0,
+        max_bytes: 0,
+        max_mutations: 0,
+        max_depth: 0,
+    };
     let parent = crate::causal_leases::load_on(tx, namespace, snapshot_id)
         .await?
         .ok_or(SyncError::SnapshotExpired)?;
@@ -3288,13 +3342,10 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
         }
         .into());
     }
-    let parent = crate::causal_leases::load_on(tx, namespace, snapshot_id)
-        .await?
-        .ok_or(SyncError::SnapshotExpired)?;
-    if parent.status != 1 || parent.expires_at_ms <= now_ms {
-        return Err(SyncError::SnapshotExpired.into());
+    if allowance.max_mutations < required_mutations {
+        return Err(SyncError::WorkLimit.into());
     }
-    if let Some(child) = crate::causal_leases::load_on(tx, namespace, id).await? {
+    if let Some(child) = existing {
         if child.status == 2 || child.expires_at_ms <= now_ms {
             return Err(SyncError::StaleWork.into());
         }
@@ -3323,7 +3374,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
             {
                 return Err(SyncError::StaleWork.into());
             }
-            return Ok(protocol::WorkOutcome::Ready(cache.result));
+            return Ok((protocol::WorkOutcome::Ready(cache.result), zero_usage));
         }
         let mut work: SplitWork<M> = serde_json::from_slice(saved)?;
         ensure!(
@@ -3355,13 +3406,16 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
             }
             .into());
         }
-        let mut data_limits = limits;
+        if allowance.max_bytes < required_bytes {
+            return Err(SyncError::WorkLimit.into());
+        }
+        let mut data_limits = allowance;
         data_limits.max_bytes -= checkpoint_bound;
         data_limits.max_mutations -= 4;
         let mut result = None;
-        match work.phase {
+        let read_used = match work.phase {
             SplitPhase::CountCandidates => {
-                scan_candidate_headers_on(
+                let used = scan_candidate_headers_on(
                     tx,
                     namespace,
                     &range,
@@ -3393,9 +3447,10 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
                     work.scan = CandidateCount::default();
                     work.last_key = None;
                 }
+                used
             }
             SplitPhase::FindCandidate => {
-                scan_candidate_headers_on(
+                let used = scan_candidate_headers_on(
                     tx,
                     namespace,
                     &range,
@@ -3427,8 +3482,9 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
                     });
                     result = Some(split_ranges(&range, fallback));
                 }
+                used
             }
-        }
+        };
         work.cursor.position = work
             .cursor
             .position
@@ -3456,11 +3512,21 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
         if result.is_some() {
             crate::causal_leases::complete_child_on(tx, namespace, id).await?;
         }
+        let charged = WorkLimits {
+            max_requests: 1,
+            max_rows_scanned: read_used.rows,
+            max_bytes: checkpoint_bound.saturating_add(read_used.bytes),
+            max_mutations: 4,
+            max_depth: 0,
+        };
         return match result {
-            Some(result) => Ok(protocol::WorkOutcome::Ready(result)),
-            None => Ok(protocol::WorkOutcome::Incomplete {
-                cursor: work.cursor,
-            }),
+            Some(result) => Ok((protocol::WorkOutcome::Ready(result), charged)),
+            None => Ok((
+                protocol::WorkOutcome::Incomplete {
+                    cursor: work.cursor,
+                },
+                charged,
+            )),
         };
     }
     if resume.is_some() {
@@ -3471,7 +3537,7 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
         namespace,
         snapshot_id,
         now_ms,
-        limits.max_mutations - 3,
+        allowance.max_mutations - 3,
     )
     .await?;
     let summary = match summary_ready_on(tx, namespace, snapshot_id, &range, now_ms).await {
@@ -3515,6 +3581,9 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
     if limits.max_bytes < required {
         return Err(SyncError::LimitTooSmall { required }.into());
     }
+    if allowance.max_bytes < required {
+        return Err(SyncError::WorkLimit.into());
+    }
     let q = Query::insert()
         .into_table(Alias::new("sync_leases"))
         .columns(
@@ -3550,9 +3619,18 @@ pub(crate) async fn split_locked_on<M: SyncModel>(
         ])
         .to_owned();
     tx.execute(&q).await?;
-    Ok(protocol::WorkOutcome::Incomplete {
-        cursor: work.cursor,
-    })
+    Ok((
+        protocol::WorkOutcome::Incomplete {
+            cursor: work.cursor,
+        },
+        WorkLimits {
+            max_requests: 1,
+            max_rows_scanned: 0,
+            max_bytes: required,
+            max_mutations: 3,
+            max_depth: 0,
+        },
+    ))
 }
 
 async fn advance_snapshot_step_on<M: SyncModel>(

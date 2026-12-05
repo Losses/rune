@@ -1198,7 +1198,6 @@ impl<M: SyncModel> Coordinator<M> {
                     Err(error) => return Err(error),
                 };
                 self.restarts = 0;
-                self.page_scan_limit = self.limits.pages.max_scanned;
                 self.progress = Some(result.progress);
                 self.journal = None;
                 self.graph_stage = None;
@@ -1761,6 +1760,11 @@ mod tests {
         limits.apply.max_mutations = 8;
         let mut fallback = Coordinator::new(test_scope(), limits).unwrap();
         run_session(&mut fallback, &source, &target).await.unwrap();
+        assert!(
+            fallback.page_scan_limit <= 2,
+            "expected reduced page_scan_limit to persist after fallback, got {}",
+            fallback.page_scan_limit
+        );
         for index in 22..=31u128 {
             assert_eq!(
                 target

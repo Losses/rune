@@ -1,7 +1,7 @@
 //! Indexed temporal candidate reads for a pinned internal state position.
 //! Callers must validate candidate encodings before admitting them to storage.
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, DbErr, ExprTrait, FromQueryResult,
+    ConnectionTrait, DatabaseTransaction, DbErr, ExprTrait, FromQueryResult, Statement, Value,
     sea_query::{Alias, Condition, Expr, Func, Order, Query},
 };
 use std::cmp;
@@ -122,10 +122,9 @@ pub async fn page_on(
     let body_cap = cmp::min(64 * 1024, max_bytes) as i64;
     loop {
         // One extra row probes for more while keeping memory bounded.
-        let fetch = cmp::min(
-            max_items.saturating_sub(rows.len()).saturating_add(1),
-            MAX_ROW_BATCH,
-        );
+        let remaining_items = max_items.saturating_sub(rows.len());
+        let remaining_bytes = max_bytes.saturating_sub(bytes);
+        let fetch = cmp::min(remaining_items.saturating_add(1), MAX_ROW_BATCH);
         let batch = row_batch_on(
             tx,
             CandidatePageRequest {
@@ -136,9 +135,10 @@ pub async fn page_on(
                 upper,
                 after: next.clone(),
                 max_items: fetch,
-                max_bytes,
+                max_bytes: remaining_bytes,
             },
             body_cap,
+            remaining_items,
         )
         .await?;
         if batch.is_empty() {
@@ -226,12 +226,15 @@ pub(crate) struct BatchRow {
     pub live_until: Option<i64>,
 }
 
-/// Fetch ordered candidate headers and bounded bodies in one indexed query.
-/// Bodies exceeding `max_body_bytes` are returned as `None` by SQLite without allocation.
+/// Fetch bounded candidate rows in a single indexed range query, loading `body`
+/// only for the fitting prefix (`row_num <= max_body_rows`, `body_len <= body_cap`,
+/// and cumulative `body_len + 96 <= max_bytes`). Header-only lookahead rows return
+/// `body = None` without reading overflow BLOB pages.
 pub(crate) async fn row_batch_on(
     tx: &DatabaseTransaction,
     request: CandidatePageRequest<'_>,
     max_body_bytes: i64,
+    max_body_rows: usize,
 ) -> Result<Vec<BatchRow>, DbErr> {
     let CandidatePageRequest {
         namespace,
@@ -241,7 +244,7 @@ pub(crate) async fn row_batch_on(
         upper,
         after,
         max_items,
-        ..
+        max_bytes,
     } = request;
     if namespace.is_nil()
         || collection.is_empty()
@@ -264,77 +267,71 @@ pub(crate) async fn row_batch_on(
         return Err(invalid("invalid candidate row cursor"));
     }
     let body_cap = cmp::min(max_body_bytes, 64 * 1024);
-    let mut query = Query::select();
-    query
-        .columns(
-            [
-                "object",
-                "writer",
-                "counter",
-                "author",
-                "revision",
-                "digest",
-                "live_from",
-                "live_until",
-            ]
-            .map(Alias::new),
-        )
-        .expr_as(
-            Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))),
-            Alias::new("body_len"),
-        )
-        .expr_as(
-            Expr::case(
-                Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))))
-                    .lte(body_cap),
-                Expr::col(Alias::new("body")),
-            )
-            .finally(Expr::val(Option::<Vec<u8>>::None)),
-            Alias::new("body"),
-        )
-        .from(Alias::new("sync_candidates"))
-        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
-        .and_where(Expr::col(Alias::new("collection")).eq(collection.to_vec()))
-        .and_where(Expr::col(Alias::new("live_from")).is_not_null())
-        .and_where(Expr::col(Alias::new("live_from")).lte(state_seq))
-        .cond_where(
-            Condition::any()
-                .add(Expr::col(Alias::new("live_until")).is_null())
-                .add(Expr::col(Alias::new("live_until")).gt(state_seq)),
-        );
+    let total_cap = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+    let body_row_cap = i64::try_from(max_body_rows).unwrap_or(i64::MAX);
+
+    let mut sql = String::from(
+        "SELECT b.object, b.writer, b.counter, b.author, b.revision, b.digest, \
+                b.live_from, b.live_until, b.body_len, s.body AS body \
+         FROM ( \
+           SELECT rid, object, writer, counter, author, revision, digest, \
+                  live_from, live_until, body_len, \
+                  ROW_NUMBER() OVER (ORDER BY object ASC, writer ASC, counter ASC) AS row_num, \
+                  SUM(body_len + 96) OVER (ORDER BY object ASC, writer ASC, counter ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes \
+           FROM ( \
+             SELECT rowid AS rid, object, writer, counter, author, revision, digest, \
+                    live_from, live_until, length(body) AS body_len \
+             FROM \"sync_candidates\" \
+             WHERE namespace = ? AND collection = ? \
+               AND live_from IS NOT NULL AND live_from <= ? \
+               AND (live_until IS NULL OR live_until > ?)",
+    );
+    let mut values: Vec<Value> = vec![
+        namespace.as_bytes().to_vec().into(),
+        collection.to_vec().into(),
+        state_seq.into(),
+        state_seq.into(),
+    ];
     if let Some(lower) = lower {
-        query.and_where(Expr::col(Alias::new("object")).gte(lower.as_bytes().to_vec()));
+        sql.push_str(" AND object >= ?");
+        values.push(lower.as_bytes().to_vec().into());
     }
     if let Some(upper) = upper {
-        query.and_where(Expr::col(Alias::new("object")).lt(upper.as_bytes().to_vec()));
+        sql.push_str(" AND object < ?");
+        values.push(upper.as_bytes().to_vec().into());
     }
     if let Some(c) = after {
         let object = c.object.as_bytes().to_vec();
         let writer = c.writer.as_bytes().to_vec();
-        query.cond_where(
-            Condition::any()
-                .add(Expr::col(Alias::new("object")).gt(object.clone()))
-                .add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("object")).eq(object.clone()))
-                        .add(Expr::col(Alias::new("writer")).gt(writer.clone())),
-                )
-                .add(
-                    Condition::all()
-                        .add(Expr::col(Alias::new("object")).eq(object))
-                        .add(Expr::col(Alias::new("writer")).eq(writer))
-                        .add(Expr::col(Alias::new("counter")).gt(c.counter)),
-                ),
+        sql.push_str(
+            " AND (object > ? OR (object = ? AND writer > ?) OR (object = ? AND writer = ? AND counter > ?))",
         );
+        values.push(object.clone().into());
+        values.push(object.clone().into());
+        values.push(writer.clone().into());
+        values.push(object.into());
+        values.push(writer.into());
+        values.push(c.counter.into());
     }
-    query
-        .order_by(Alias::new("object"), Order::Asc)
-        .order_by(Alias::new("writer"), Order::Asc)
-        .order_by(Alias::new("counter"), Order::Asc)
-        .limit(max_items as u64);
-    BatchRow::find_by_statement(tx.get_database_backend().build(&query))
-        .all(tx)
-        .await
+    sql.push_str(
+        " ORDER BY object ASC, writer ASC, counter ASC LIMIT ? \
+           ) AS candidate_window \
+         ) AS b \
+         LEFT JOIN \"sync_candidates\" s \
+           ON s.rowid = b.rid \
+          AND b.row_num <= ? \
+          AND b.body_len >= 0 \
+          AND b.body_len <= ? \
+          AND b.cum_bytes <= ? \
+         ORDER BY b.object ASC, b.writer ASC, b.counter ASC",
+    );
+    values.push((max_items as i64).into());
+    values.push(body_row_cap.into());
+    values.push(body_cap.into());
+    values.push(total_cap.into());
+
+    let stmt = Statement::from_sql_and_values(tx.get_database_backend(), sql, values);
+    BatchRow::find_by_statement(stmt).all(tx).await
 }
 
 /// Header returned without loading the retained body; callers validate fields.

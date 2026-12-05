@@ -10,10 +10,11 @@ use sea_orm::sea_query::Order;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, ExprTrait,
     FromQueryResult, Statement, TransactionTrait,
-    sea_query::{Alias, Condition, Expr, Query},
+    sea_query::{Alias, Condition, Expr, Func, Query},
 };
 use std::cmp;
 use std::collections;
+use std::mem;
 use std::result;
 use std::str;
 use std::{cmp::max, marker::PhantomData, sync::Arc};
@@ -1967,12 +1968,87 @@ impl<M: SyncModel> CausalReplica<M> {
                 open.push((*candidate, *counter_i64, encoded.as_slice(), *digest));
             }
         }
-        // Batch-load live candidates for all affected keys at meta.state_seq.
-        let mut live_by_key: BTreeMap<Uuid, Vec<protocol::Candidate<M>>> = BTreeMap::new();
+        // Measure per-key live candidate counts and bytes before loading any bodies
+        // so memory stays bounded (<= 4 MiB per body batch) and pre-existing limits hold.
+        const MAX_KEY_LIVE_ITEMS: usize = 1024;
+        const MAX_KEY_LIVE_BYTES: usize = 4 * 1024 * 1024;
         let key_list: Vec<Uuid> = keys.iter().copied().collect();
+        let mut existing_key_bytes: BTreeMap<Uuid, usize> = BTreeMap::new();
         for chunk in key_list.chunks(256) {
             let object_bytes: Vec<Vec<u8>> =
                 chunk.iter().map(|id| id.as_bytes().to_vec()).collect();
+            let q = Query::select()
+                .column(Alias::new("object"))
+                .expr(Func::count(Expr::val(1)))
+                .expr(Func::sum(
+                    Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))))
+                        .add(96),
+                ))
+                .from(Alias::new("sync_candidates"))
+                .and_where(
+                    Expr::col(Alias::new("namespace")).eq(self.namespace.as_bytes().to_vec()),
+                )
+                .and_where(Expr::col(Alias::new("collection")).eq(tag.to_vec()))
+                .and_where(Expr::col(Alias::new("live_from")).is_not_null())
+                .and_where(Expr::col(Alias::new("live_from")).lte(meta.state_seq))
+                .cond_where(
+                    Condition::any()
+                        .add(Expr::col(Alias::new("live_until")).is_null())
+                        .add(Expr::col(Alias::new("live_until")).gt(meta.state_seq)),
+                )
+                .and_where(Expr::col(Alias::new("object")).is_in(object_bytes))
+                .group_by_col(Alias::new("object"))
+                .to_owned();
+            for row in tx.query_all(&q).await? {
+                let object_raw: Vec<u8> = row.try_get_by_index(0)?;
+                let count = usize::try_from(row.try_get_by_index::<i64>(1)?)
+                    .map_err(|_| protocol::SyncError::WorkLimit)?;
+                let total_bytes = usize::try_from(row.try_get_by_index::<i64>(2)?)
+                    .map_err(|_| protocol::SyncError::WorkLimit)?;
+                ensure!(
+                    count <= MAX_KEY_LIVE_ITEMS && total_bytes <= MAX_KEY_LIVE_BYTES,
+                    protocol::SyncError::WorkLimit
+                );
+                let object = Uuid::from_slice(&object_raw)?;
+                existing_key_bytes.insert(object, total_bytes);
+            }
+        }
+        // Group newly opened candidates by key so we can compute transitions and
+        // enforce post-merge per-key candidate/byte limits while releasing each batch.
+        let mut opened_by_key: BTreeMap<Uuid, Vec<(protocol::Candidate<M>, usize)>> =
+            BTreeMap::new();
+        for &(c, _, encoded, _) in &open {
+            opened_by_key
+                .entry(c.key.id)
+                .or_default()
+                .push((c.clone(), encoded.len()));
+        }
+        struct KeyTransition<M: SyncModel> {
+            before: Option<(protocol::Candidate<M>, u64)>,
+            after: Option<(protocol::Candidate<M>, u64)>,
+        }
+        let mut transitions: BTreeMap<Uuid, KeyTransition<M>> = BTreeMap::new();
+        // Process pre-existing keys in byte-bounded batches (<= 4 MiB of candidate bodies).
+        let mut byte_batches: Vec<Vec<Uuid>> = Vec::new();
+        let mut current_batch: Vec<Uuid> = Vec::new();
+        let mut current_batch_bytes = 0usize;
+        for (&id, &key_bytes) in &existing_key_bytes {
+            if !current_batch.is_empty()
+                && (current_batch.len() >= 256
+                    || current_batch_bytes.saturating_add(key_bytes) > MAX_KEY_LIVE_BYTES)
+            {
+                byte_batches.push(mem::take(&mut current_batch));
+                current_batch_bytes = 0;
+            }
+            current_batch.push(id);
+            current_batch_bytes = current_batch_bytes.saturating_add(key_bytes);
+        }
+        if !current_batch.is_empty() {
+            byte_batches.push(current_batch);
+        }
+        for batch_keys in byte_batches {
+            let object_bytes: Vec<Vec<u8>> =
+                batch_keys.iter().map(|id| id.as_bytes().to_vec()).collect();
             let q = Query::select()
                 .columns(
                     [
@@ -1997,6 +2073,8 @@ impl<M: SyncModel> CausalReplica<M> {
                 .order_by(Alias::new("writer"), Order::Asc)
                 .order_by(Alias::new("counter"), Order::Asc)
                 .to_owned();
+            let mut live_by_key: BTreeMap<Uuid, Vec<(protocol::Candidate<M>, usize)>> =
+                BTreeMap::new();
             for row in tx.query_all(&q).await? {
                 let object_raw: Vec<u8> = row.try_get_by_index(0)?;
                 let writer_raw: Vec<u8> = row.try_get_by_index(1)?;
@@ -2006,6 +2084,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 let body: Vec<u8> = row.try_get_by_index(5)?;
                 let digest_raw: Vec<u8> = row.try_get_by_index(6)?;
                 let object = Uuid::from_slice(&object_raw)?;
+                let body_len = body.len();
                 let c = protocol::decode_candidate::<M>(&body)?;
                 ensure!(
                     c.namespace == self.namespace
@@ -2020,13 +2099,101 @@ impl<M: SyncModel> CausalReplica<M> {
                     "stored candidate identity mismatch"
                 );
                 let bucket = live_by_key.entry(object).or_default();
-                ensure!(bucket.len() < 1024, protocol::SyncError::WorkLimit);
-                bucket.push(c);
+                ensure!(
+                    bucket.len() < MAX_KEY_LIVE_ITEMS,
+                    protocol::SyncError::WorkLimit
+                );
+                bucket.push((c, body_len));
+            }
+            for id in batch_keys {
+                let mut current = live_by_key.remove(&id).unwrap_or_default();
+                let before_candidates: Vec<_> = current.iter().map(|(c, _)| c.clone()).collect();
+                let before_winner = winner(&before_candidates)?.map(|w| {
+                    let len = current
+                        .iter()
+                        .find(|(c, _)| c.dot == w.dot)
+                        .map_or(0, |(_, l)| *l as u64);
+                    (w, len)
+                });
+                if !close.is_empty() {
+                    current.retain(|(c, _)| {
+                        i64::try_from(c.dot.counter).is_ok_and(|counter| {
+                            !close
+                                .contains(&(c.dot.writer_incarnation.as_bytes().to_vec(), counter))
+                        })
+                    });
+                }
+                if let Some(added_for_key) = opened_by_key.remove(&id) {
+                    current.extend(added_for_key);
+                }
+                ensure!(
+                    current.len() <= MAX_KEY_LIVE_ITEMS,
+                    protocol::SyncError::WorkLimit
+                );
+                let after_total_bytes = current
+                    .iter()
+                    .try_fold(0usize, |acc, (_, len)| {
+                        len.checked_add(96)
+                            .and_then(|row_bytes| acc.checked_add(row_bytes))
+                    })
+                    .ok_or(protocol::SyncError::WorkLimit)?;
+                ensure!(
+                    after_total_bytes <= MAX_KEY_LIVE_BYTES,
+                    protocol::SyncError::WorkLimit
+                );
+                let after_candidates: Vec<_> = current.iter().map(|(c, _)| c.clone()).collect();
+                let after_winner = winner(&after_candidates)?.map(|w| {
+                    let len = current
+                        .iter()
+                        .find(|(c, _)| c.dot == w.dot)
+                        .map_or(0, |(_, l)| *l as u64);
+                    (w, len)
+                });
+                transitions.insert(
+                    id,
+                    KeyTransition {
+                        before: before_winner,
+                        after: after_winner,
+                    },
+                );
             }
         }
-        let mut before = BTreeMap::new();
-        for (&id, candidates) in &live_by_key {
-            before.insert(id, winner(candidates)?);
+        // Handle keys with no pre-existing live candidates directly from `opened_by_key`.
+        for id in &keys {
+            if transitions.contains_key(id) {
+                continue;
+            }
+            let current = opened_by_key.remove(id).unwrap_or_default();
+            ensure!(
+                current.len() <= MAX_KEY_LIVE_ITEMS,
+                protocol::SyncError::WorkLimit
+            );
+            let after_total_bytes = current
+                .iter()
+                .try_fold(0usize, |acc, (_, len)| {
+                    len.checked_add(96)
+                        .and_then(|row_bytes| acc.checked_add(row_bytes))
+                })
+                .ok_or(protocol::SyncError::WorkLimit)?;
+            ensure!(
+                after_total_bytes <= MAX_KEY_LIVE_BYTES,
+                protocol::SyncError::WorkLimit
+            );
+            let after_candidates: Vec<_> = current.iter().map(|(c, _)| c.clone()).collect();
+            let after_winner = winner(&after_candidates)?.map(|w| {
+                let len = current
+                    .iter()
+                    .find(|(c, _)| c.dot == w.dot)
+                    .map_or(0, |(_, l)| *l as u64);
+                (w, len)
+            });
+            transitions.insert(
+                *id,
+                KeyTransition {
+                    before: None,
+                    after: after_winner,
+                },
+            );
         }
         let state = meta
             .state_seq
@@ -2092,11 +2259,6 @@ impl<M: SyncModel> CausalReplica<M> {
             }
             tx.execute(&insert).await?;
         }
-        // Apply close/open mutations to our in-memory live set to compute winners without re-reading SQLite.
-        let mut opened_by_key: BTreeMap<Uuid, Vec<protocol::Candidate<M>>> = BTreeMap::new();
-        for &(c, _, _, _) in &open {
-            opened_by_key.entry(c.key.id).or_default().push(c.clone());
-        }
         let mut batch = protocol::ProjectionBatch {
             changes: vec![],
             causal_changes: u64::from(changed),
@@ -2108,27 +2270,29 @@ impl<M: SyncModel> CausalReplica<M> {
                 collection: delta.collection.clone(),
                 id,
             };
-            let mut current = live_by_key.remove(&id).unwrap_or_default();
-            if !close.is_empty() {
-                current.retain(|c| {
-                    i64::try_from(c.dot.counter).is_ok_and(|counter| {
-                        !close.contains(&(c.dot.writer_incarnation.as_bytes().to_vec(), counter))
-                    })
-                });
-            }
-            if let Some(added_for_key) = opened_by_key.remove(&id) {
-                current.extend(added_for_key);
-            }
-            let after = winner(&current)?;
+            let transition = transitions.remove(&id);
+            let (previous, previous_len) = match transition.as_ref().and_then(|t| t.before.as_ref())
+            {
+                Some((c, len)) => (Some(c.clone()), *len),
+                None => (None, 0),
+            };
+            let (after, after_len) = match transition.and_then(|t| t.after) {
+                Some((c, len)) => (Some(c), len),
+                None => (None, 0),
+            };
             if after.is_none() {
                 M::validate(&key, &None)?;
             }
-            let previous = before.remove(&id).flatten();
             if previous != after {
-                for c in [&previous, &after].into_iter().flatten() {
-                    let len = match open_len_by_dot.get(&c.dot) {
+                if previous.is_some() {
+                    projection_bytes = projection_bytes
+                        .checked_add(previous_len)
+                        .ok_or(protocol::SyncError::WorkLimit)?;
+                }
+                if after.is_some() {
+                    let len = match after.as_ref().and_then(|c| open_len_by_dot.get(&c.dot)) {
                         Some(&len) => len,
-                        None => protocol::canonical_candidate(c)?.len() as u64,
+                        None => after_len,
                     };
                     projection_bytes = projection_bytes
                         .checked_add(len)
@@ -2167,7 +2331,10 @@ impl<M: SyncModel> CausalReplica<M> {
                 &manifest,
                 &fragments,
                 protocol::MAX_LOGICAL_BYTES,
-                |_| Ok(vec![]),
+                |body| {
+                    protocol::decode_event::<M>(body)?;
+                    Ok(vec![])
+                },
             )
             .await?;
             let sequence = meta
