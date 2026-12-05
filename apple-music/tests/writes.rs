@@ -155,6 +155,49 @@ async fn a_rating_write_refused_after_a_server_error_fails_as_one_that_may_be_ma
     assert_eq!(server.seen_for("PUT", "/v1/me/ratings/songs/500").len(), 2);
 }
 
+/// A 404 that tells the developer client is not registered tells nothing of the rating, so it
+/// does not tell an earlier attempt that may have been made was not.
+#[tokio::test]
+async fn a_rating_write_answered_client_not_found_after_a_server_error_may_be_made() {
+    let server = FixtureServer::start().await;
+    server
+        .on(
+            "PUT",
+            "/v1/me/ratings/songs/600",
+            Reply::fixture_status(500, "error_server.json"),
+        )
+        .on(
+            "PUT",
+            "/v1/me/ratings/songs/600",
+            Reply::fixture_status(404, "error_client_not_found.json"),
+        )
+        .on(
+            "DELETE",
+            "/v1/me/ratings/songs/600",
+            Reply::fixture_status(503, "error_server.json"),
+        )
+        .on(
+            "DELETE",
+            "/v1/me/ratings/songs/600",
+            Reply::fixture_status(404, "error_client_not_found.json"),
+        );
+    let c = client(&server, TestTokens::new());
+
+    assert!(matches!(
+        c.set_catalog_song_rating("600", 1).await,
+        Err(Error::Server { status: 500, .. })
+    ));
+    assert!(matches!(
+        c.delete_catalog_song_rating("600").await,
+        Err(Error::Server { status: 503, .. })
+    ));
+    assert_eq!(server.seen_for("PUT", "/v1/me/ratings/songs/600").len(), 2);
+    assert_eq!(
+        server.seen_for("DELETE", "/v1/me/ratings/songs/600").len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn rating_writes_fail_typed() {
     let server = FixtureServer::start().await;

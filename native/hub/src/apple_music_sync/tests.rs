@@ -6345,3 +6345,34 @@ async fn an_append_noted_while_another_account_is_set_aside_tells_no_account() {
         "A's playlists were deleted in Rune under B: {names:?}"
     );
 }
+
+/// R22 review P1: a like whose first attempt Apple answered 500, and whose retry Apple answered
+/// with the 404 of a developer client not registered, may have been made: it stays noted.
+#[tokio::test]
+async fn a_like_answered_client_not_found_after_a_server_error_stays_noted_as_sent() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:102"], true)
+        .await
+        .unwrap();
+    let path = "/v1/me/ratings/songs/102";
+    apple
+        .server
+        .on("PUT", path, Reply::fixture_status(500, "error_server.json"))
+        .on(
+            "PUT",
+            path,
+            Reply::fixture_status(404, "error_client_not_found.json"),
+        );
+    let _ = sync(&binding).await;
+    assert_eq!(apple.server.seen_for("PUT", path).len(), 2);
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .likes_pending
+            .contains("catalog:102")
+    );
+}
