@@ -1,8 +1,10 @@
 // ignore_for_file: implementation_imports, invalid_use_of_internal_member
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/src/widgets/_window.dart';
+import 'package:flutter/src/widgets/_window_linux.dart';
 import 'package:flutter/widgets.dart' hide Characters;
 import 'package:nativeapi/nativeapi.dart' as native;
 import 'package:window_manager/windowing.dart';
@@ -13,6 +15,7 @@ import '../../constants/configurations.dart';
 import '../../constants/settings_manager.dart';
 import '../../l10n/app_localizations.dart';
 import '../../providers/status.dart';
+import '../../utils/assistant_layer_shell.dart';
 import '../../utils/character.dart';
 import '../../utils/locale.dart';
 import '../../utils/rune_log.dart';
@@ -110,6 +113,17 @@ class AssistantWindow {
   );
   bool _announceEnabled = false;
 
+  /// Whether the window lives on a compositor overlay layer, and the GtkWindow
+  /// pointer the runner places there. Without layer-shell the window falls back
+  /// to ordinary toplevel positioning.
+  bool _layerShell = false;
+  int _layerHandle = 0;
+
+  /// The window top left this class last placed, in native pixels. A layer
+  /// surface does not report its position back through the windowing API, so
+  /// the moves below read this instead of the window handle.
+  Offset? _origin;
+
   /// The screen point, in logical pixels, where the character rested when the
   /// window opened. The runtime's place starts at (0, 0) and is measured from
   /// here; moves the runtime did not drive (drag, clamping) re-anchor it.
@@ -172,18 +186,43 @@ class AssistantWindow {
     );
 
     _layout = assistantWindowLayout(characterSize: kAssistantWindowSize);
-    final controller = WindowController(
-      size: _layout.size,
-      title: characterName,
-      delegate: _AssistantWindowDelegate(onClose: () => unawaited(dispose())),
+    final delegate = _AssistantWindowDelegate(
+      onClose: () => unawaited(dispose()),
     );
+    // Wayland honours the decoration flag only while the surface is created, so
+    // the Linux window has to be born frameless; asking later leaves the
+    // compositor's titlebar and border around the overlay.
+    final controller = Platform.isLinux
+        ? WindowControllerLinux(
+            owner:
+                WidgetsBinding.instance.windowingOwner as WindowingOwnerLinux,
+            delegate: delegate,
+            size: _layout.size,
+            title: characterName,
+            decorated: false,
+          )
+        : WindowController(
+            size: _layout.size,
+            title: characterName,
+            delegate: delegate,
+          );
     _controller = controller;
+    if (controller is WindowControllerLinux) {
+      // GTK fills an ordinary window with the theme background; only an app
+      // paintable window leaves what Flutter does not draw transparent.
+      controller.setAppPaintable(true);
+      controller.setBackgroundColor(const Color(0x00000000));
+    }
 
     final nativeWindow = nativeWindowOf(controller);
     _nativeWindow = nativeWindow;
     if (nativeWindow != null) {
       _configure(nativeWindow);
       _nativeListener = nativeWindow.addListener(_onNativeEvent);
+    }
+    if (controller is WindowControllerLinux) {
+      _layerHandle = controller.windowHandle.address;
+      _layerShell = await AssistantLayerShell.attach(_layerHandle);
     }
 
     _bubble.addListener(_onBubbleChanged);
@@ -234,18 +273,33 @@ class AssistantWindow {
   void _restAtBottomRight(native.Window window) {
     final display = _displayFor(window);
     if (display == null) return;
-    final area = display.workArea;
+    final area = _nativeWorkArea(display);
     final scale = display.scaleFactor;
     const margin = 24.0;
     final size = _layout.size * scale;
     final origin = Offset(
-      area.x + area.width - size.width - margin * scale,
-      area.y + area.height - size.height - margin * scale,
+      area.left + area.width - size.width - margin * scale,
+      area.top + area.height - size.height - margin * scale,
     );
-    final clamped = clampRectToArea(origin & size, area.toRect());
-    window.position = native.Point(x: clamped.left, y: clamped.top);
-    _rememberRest(window, scale);
+    final clamped = clampRectToArea(origin & size, area);
+    _placeWindow(clamped.topLeft, scale);
+    _rememberRest(clamped.topLeft, scale);
     display.dispose();
+  }
+
+  /// The display work area in native pixels. GDK reports monitor geometry in
+  /// logical pixels on Linux, while the placement math below works in native
+  /// pixels; other platforms already report native.
+  Rect _nativeWorkArea(native.Display display) {
+    final area = display.workArea.toRect();
+    if (!Platform.isLinux) return area;
+    final scale = display.scaleFactor;
+    return Rect.fromLTWH(
+      area.left * scale,
+      area.top * scale,
+      area.width * scale,
+      area.height * scale,
+    );
   }
 
   void _onNativeEvent(native.WindowEvent event) {
@@ -276,16 +330,16 @@ class AssistantWindow {
     final display = _displayFor(window);
     if (display == null) return;
     final scale = display.scaleFactor;
-    final area = display.workArea.toRect();
+    final area = _nativeWorkArea(display);
     final origin = originForLayoutChange(
-      oldOrigin: window.position.toOffset(),
+      oldOrigin: _origin ?? window.position.toOffset(),
       oldLayout: oldLayout,
       newLayout: newLayout,
       scaleFactor: scale,
     );
     final clamped = clampRectToArea(origin & (newLayout.size * scale), area);
-    window.position = native.Point(x: clamped.left, y: clamped.top);
-    _rememberRest(window, scale);
+    _placeWindow(clamped.topLeft, scale);
+    _rememberRest(clamped.topLeft, scale);
     display.dispose();
   }
 
@@ -306,19 +360,43 @@ class AssistantWindow {
       place: Offset(place.$1, place.$2),
       layout: _layout,
       scaleFactor: display.scaleFactor,
-      area: display.workArea.toRect(),
+      area: _nativeWorkArea(display),
     );
     _lastPlace = place;
-    window.position = native.Point(x: origin.dx, y: origin.dy);
+    _placeWindow(origin, display.scaleFactor);
     display.dispose();
   }
 
   /// Anchor the runtime's (0, 0) to where the character now stands, after a
-  /// move the runtime did not drive.
-  void _rememberRest(native.Window window, double scale) {
+  /// move the runtime did not drive. [origin] is the window's top left in
+  /// native pixels.
+  void _rememberRest(Offset origin, double scale) {
     _restCenter =
-        (window.position.toOffset() + _layout.characterBox.center * scale) /
-        scale;
+        (origin + _layout.characterBox.center * scale) / scale;
+  }
+
+  /// Put the window's top left at [origin], in native pixels. On a compositor
+  /// overlay the runner places the surface by margins in logical pixels; a
+  /// plain toplevel takes the position the windowing API accepts.
+  void _placeWindow(Offset origin, double scale) {
+    _origin = origin;
+    if (_layerShell) {
+      unawaited(
+        AssistantLayerShell.setRect(
+          _layerHandle,
+          Rect.fromLTWH(
+            origin.dx / scale,
+            origin.dy / scale,
+            _layout.size.width,
+            _layout.size.height,
+          ),
+        ),
+      );
+      return;
+    }
+    final window = _nativeWindow;
+    if (window == null) return;
+    window.position = native.Point(x: origin.dx, y: origin.dy);
   }
 
   /// Move the window by a pointer drag, in logical pixels, clamped so neither
@@ -329,18 +407,18 @@ class AssistantWindow {
     if (window == null) return;
     final display = _displayFor(window);
     final scale = display?.scaleFactor ?? 1.0;
-    final origin = window.position.toOffset() + delta * scale;
+    final origin = (_origin ?? window.position.toOffset()) + delta * scale;
     if (display == null) {
-      window.position = native.Point(x: origin.dx, y: origin.dy);
-      _rememberRest(window, scale);
+      _placeWindow(origin, scale);
+      _rememberRest(origin, scale);
       return;
     }
     final clamped = clampRectToArea(
       origin & (_layout.size * scale),
-      display.workArea.toRect(),
+      _nativeWorkArea(display),
     );
-    window.position = native.Point(x: clamped.left, y: clamped.top);
-    _rememberRest(window, scale);
+    _placeWindow(clamped.topLeft, scale);
+    _rememberRest(clamped.topLeft, scale);
     display.dispose();
   }
 
@@ -353,13 +431,15 @@ class AssistantWindow {
     if (display == null) return;
     final scale = display.scaleFactor;
     final origin = originForCharacterTarget(
-      target: window.position.toOffset() + _layout.characterBox.center * scale,
+      target:
+          (_origin ?? window.position.toOffset()) +
+          _layout.characterBox.center * scale,
       layout: _layout,
       scaleFactor: scale,
-      area: display.workArea.toRect(),
+      area: _nativeWorkArea(display),
     );
-    window.position = native.Point(x: origin.dx, y: origin.dy);
-    _rememberRest(window, scale);
+    _placeWindow(origin, scale);
+    _rememberRest(origin, scale);
     display.dispose();
   }
 
@@ -376,11 +456,12 @@ class AssistantWindow {
     final point = Offset(origin.x, origin.y);
     native.Display? match;
     for (final display in manager.getAll()) {
+      final scale = Platform.isLinux ? display.scaleFactor : 1.0;
       final bounds = Rect.fromLTWH(
-        display.position.x,
-        display.position.y,
-        display.size.width,
-        display.size.height,
+        display.position.x * scale,
+        display.position.y * scale,
+        display.size.width * scale,
+        display.size.height * scale,
       );
       if (match == null && bounds.contains(point)) {
         match = display;
