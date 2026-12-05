@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  callPackage,
   flutter,
   rustPlatform,
   fetchFromGitHub,
@@ -8,12 +9,15 @@
   replaceVars,
   pkg-config,
   cmake,
+  clang,
   openssl,
   dbus,
   gsettings-desktop-schemas,
   dconf,
   libnotify,
   libayatana-appindicator,
+  gtk3,
+  xorg,
   vulkan-loader,
   rinf-cli,
   targetFlutterPlatform ? "linux",
@@ -21,6 +25,8 @@
 
 let
   version = "2.0.1020";
+
+  pkgConfigShim = callPackage ./pkg-config-shim.nix { };
 
   metaCommon = {
     description = "Experience timeless melodies with a music player that blends classic design with modern technology";
@@ -144,14 +150,26 @@ flutter.buildFlutterApplication {
   # `libhub` (see `customSourceBuilders`), so `cargoSetupHook` would only try
   # to unpack cargo dependencies that do not exist.
   nativeBuildInputs = [
+    pkgConfigShim
     pkg-config
+    # cnativeapi's native-assets hook compiles its C++ core with clang.
+    clang
   ];
+
+  preBuild = ''
+    export NIX_RUNE_PKG_CONFIG_PATH="$PKG_CONFIG_PATH"
+  '';
 
   buildInputs = [
     libnotify
     libayatana-appindicator
     gsettings-desktop-schemas
     dconf
+    # nativeapi (window_manager, flutter_fullscreen) compiles its C++ core
+    # against these during the native-assets build hook.
+    gtk3
+    xorg.libX11
+    xorg.libXi
   ];
 
   # Flutter's graphics backend loads the Vulkan loader at run time, so it is not

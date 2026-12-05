@@ -13,6 +13,8 @@ let
   # rinf code generator, pinned to the rinf version in native/hub/Cargo.toml.
   rinfCli = import ../packages/rinf-cli.nix { inherit pkgs; };
 
+  pkgConfigShim = pkgs.callPackage ../packages/pkg-config-shim.nix { };
+
   rustToolchain = rust-bin.stable.${rustVersion}.default.override {
     extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
     targets = [ "armv7-linux-androideabi" "aarch64-linux-android" "i686-linux-android" "x86_64-linux-android" ];
@@ -91,6 +93,7 @@ pkgs.mkShell {
     rinfCli
     yq
     openssl
+    pkgConfigShim
     pkg-config
     flutterPkg
     android-studio
@@ -151,6 +154,11 @@ pkgs.mkShell {
     # but AFTER the Nix toolchain so they can never shadow it (the Nix rinf
     # intentionally shadows the broken prebuilt one in ~/.cargo/bin).
     export PATH="$PATH:$HOME/.cargo/bin:$HOME/.pub-cache/bin"
+
+    # Native-assets build hooks only see NIX_-prefixed variables; the
+    # pkg-config shim reads the search path back from this one. The devshell
+    # serves the target role, so the populated list is _FOR_TARGET.
+    export NIX_RUNE_PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_TARGET''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
     # mkShell accumulates -isystem flags from every (transitive) input with
     # heavy duplication; past a certain size gcc fails to spawn cc1/collect2

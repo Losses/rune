@@ -218,7 +218,9 @@ void main(List<String> arguments) async {
     'Cached license: isStoreMode: ${licenseProvider.isStoreMode}, isPro: ${licenseProvider.isPro}',
   );
 
-  await FullScreen.ensureInitialized();
+  if (!isHeadlessLinux) {
+    await FullScreen.ensureInitialized();
+  }
 
   // Product names can still report Windows 10 on Windows 11.
   if (Platform.isWindows) {
@@ -404,7 +406,7 @@ void main(List<String> arguments) async {
       appWindow.alignment = Alignment.center;
       appWindow.show();
 
-      if (storedFullScreen != null) {
+      if (storedFullScreen != null && !isHeadlessLinux) {
         FullScreen.setFullScreen(storedFullScreen);
       }
 

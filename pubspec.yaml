@@ -66,7 +66,7 @@ dependencies:
   tuple: ^2.0.2
   meta: ^1.15.0
   very_good_infinite_list: ^0.9.0
-  flutter_fullscreen: ^1.0.1
+  flutter_fullscreen: ^2.0.1
   device_info_plus: ^11.1.1
   macos_secure_bookmarks:
     git:
@@ -76,7 +76,7 @@ dependencies:
   intl: ^0.20.2
   bitsdojo_window: ^0.1.6
   flutter_window_close: ^1.2.0
-  window_manager: ^0.5.2
+  window_manager: ^0.7.2
   flutter_staggered_grid_view: ^0.7.0
   local_notifier: ^0.1.6
   system_tray:

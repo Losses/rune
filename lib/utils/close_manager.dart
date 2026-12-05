@@ -7,13 +7,13 @@ import 'package:flutter_window_close/flutter_window_close.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../constants/configurations.dart';
+import 'platform.dart';
 import 'settings_manager.dart';
 
 final settingsManager = SettingsManager();
 
-class CloseManager with WindowListener {
+class CloseManager {
   bool forceClose = false;
-  bool _handlingClose = false;
 
   String? notificationTitle;
   String? notificationSubtitle;
@@ -22,28 +22,18 @@ class CloseManager with WindowListener {
   Future<void> initialize() async {
     if (kIsWeb) return;
     if (Platform.isLinux) {
+      if (isHeadlessLinux) return;
       // flutter_window_close destroys the GTK window from a worker thread.
-      await windowManager.ensureInitialized();
-      windowManager.addListener(this);
-      await windowManager.setPreventClose(true);
+      WindowManager.instance.getCurrent()?.addListener(_onWindowEvent);
     } else if (Platform.isWindows || Platform.isMacOS) {
       FlutterWindowClose.setWindowShouldCloseHandler(_shouldExit);
     }
   }
 
-  @override
-  Future<void> onWindowClose() async {
-    if (_handlingClose) return;
-    _handlingClose = true;
-    try {
-      if (await _shouldExit() || forceClose) {
-        // This disables close interception and asks GTK to close on its main
-        // thread. Ignore the close event it emits in response.
-        windowManager.removeListener(this);
-        await windowManager.destroy();
-      }
-    } finally {
-      _handlingClose = false;
+  Future<void> _onWindowEvent(WindowEvent event) async {
+    if (event is! WindowCloseRequestedEvent) return;
+    if (!await _shouldExit()) {
+      event.request.cancel();
     }
   }
 
