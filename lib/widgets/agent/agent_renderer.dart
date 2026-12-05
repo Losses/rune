@@ -10,10 +10,10 @@ import '../../bindings/bindings.dart';
 import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
 import '../visualizer/engine/tier_frame_pace.dart';
-import 'pet_bellamy.dart';
+import 'agent_bellamy.dart';
 
 /// The asset of the shader that draws the agent's sheep alone, on transparency.
-const String kPetSheepShaderAsset = 'lib/shaders/agent/bellamy_agent.frag';
+const String kAgentSheepShaderAsset = 'lib/shaders/agent/bellamy_agent.frag';
 
 /// Draws the character the agent window hosts, from the poses its clock
 /// produces ([Character.frames]).
@@ -23,21 +23,21 @@ const String kPetSheepShaderAsset = 'lib/shaders/agent/bellamy_agent.frag';
 /// scene slides its blocks, and draws on the frames [TierFramePace.shared]
 /// picks for [targetFps]. The sheep's fills carry their coverage as alpha, so
 /// the window stays transparent around it.
-class PetCharacterView extends StatefulWidget {
+class AgentCharacterView extends StatefulWidget {
   final Character character;
   final double targetFps;
 
-  const PetCharacterView({
+  const AgentCharacterView({
     super.key,
     required this.character,
     this.targetFps = 30,
   });
 
   @override
-  State<PetCharacterView> createState() => _PetCharacterViewState();
+  State<AgentCharacterView> createState() => _AgentCharacterViewState();
 }
 
-class _PetCharacterViewState extends State<PetCharacterView>
+class _AgentCharacterViewState extends State<AgentCharacterView>
     with SingleTickerProviderStateMixin {
   final Stopwatch _clock = Stopwatch()..start();
   final ValueNotifier<Float32List> _blocks = ValueNotifier(Float32List(0));
@@ -66,7 +66,7 @@ class _PetCharacterViewState extends State<PetCharacterView>
 
   Future<void> _loadShader() async {
     try {
-      final program = await ui.FragmentProgram.fromAsset(kPetSheepShaderAsset);
+      final program = await ui.FragmentProgram.fromAsset(kAgentSheepShaderAsset);
       if (_disposed) return;
       setState(() {
         _shader = program.fragmentShader();
@@ -115,7 +115,7 @@ class _PetCharacterViewState extends State<PetCharacterView>
   Widget build(BuildContext context) {
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     return CustomPaint(
-      painter: _PetSheepPainter(
+      painter: _AgentSheepPainter(
         shader: _shader,
         blocks: _blocks,
         pixelRatio: pixelRatio,
@@ -125,12 +125,12 @@ class _PetCharacterViewState extends State<PetCharacterView>
   }
 }
 
-class _PetSheepPainter extends CustomPainter {
+class _AgentSheepPainter extends CustomPainter {
   final ui.FragmentShader? shader;
   final ValueNotifier<Float32List> blocks;
   final double pixelRatio;
 
-  _PetSheepPainter({
+  _AgentSheepPainter({
     required this.shader,
     required this.blocks,
     required this.pixelRatio,
@@ -158,6 +158,6 @@ class _PetSheepPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _PetSheepPainter oldDelegate) =>
+  bool shouldRepaint(covariant _AgentSheepPainter oldDelegate) =>
       oldDelegate.shader != shader || oldDelegate.pixelRatio != pixelRatio;
 }

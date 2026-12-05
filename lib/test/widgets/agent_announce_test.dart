@@ -9,8 +9,8 @@ import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/status.dart';
 import 'package:rune/utils/character.dart';
 import 'package:rune/utils/settings_manager.dart';
-import 'package:rune/widgets/pet/pet_announce.dart';
-import 'package:rune/widgets/pet/pet_bubble.dart';
+import 'package:rune/widgets/agent/agent_announce.dart';
+import 'package:rune/widgets/agent/agent_bubble.dart';
 
 PlaybackStatus _track({
   required String item,
@@ -39,7 +39,7 @@ void main() {
   late PlaybackStatusProvider status;
   late List<CharacterCommand> sent;
   late Character character;
-  late PetBubbleController bubble;
+  late AgentBubbleController bubble;
   late bool enabled;
   late AgentAnnouncer announcer;
 
@@ -63,7 +63,7 @@ void main() {
       events: events.stream,
       frames: const Stream.empty(),
     );
-    bubble = PetBubbleController();
+    bubble = AgentBubbleController();
     enabled = true;
     announcer = AgentAnnouncer(
       character: character,
@@ -98,9 +98,9 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(bubble.content, isA<PetDialogueBubble>());
+    expect(bubble.content, isA<AgentDialogueBubble>());
     expect(
-      (bubble.content! as PetDialogueBubble).text,
+      (bubble.content! as AgentDialogueBubble).text,
       'Now playing: Song by Artist',
     );
     expect(spoken(), ['Now playing: Song by Artist']);

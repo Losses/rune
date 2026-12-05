@@ -5,7 +5,7 @@ import '../../l10n/app_localizations.dart';
 import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
-import 'pet_bubble.dart';
+import 'agent_bubble.dart';
 
 /// Announces each new track in the agent's bubble, the way the Microsoft Agent
 /// character speaks a balloon.
@@ -18,7 +18,7 @@ import 'pet_bubble.dart';
 class AgentAnnouncer {
   final Character _character;
   final PlaybackStatusProvider _status;
-  final PetBubbleController _bubble;
+  final AgentBubbleController _bubble;
   final bool Function() _enabled;
   final AppLocalizations Function() _l10n;
 
@@ -31,7 +31,7 @@ class AgentAnnouncer {
   AgentAnnouncer({
     required Character character,
     required PlaybackStatusProvider status,
-    required PetBubbleController bubble,
+    required AgentBubbleController bubble,
     required bool Function() enabled,
     required AppLocalizations Function() l10n,
     Stream<CharacterEvent>? events,
@@ -67,7 +67,7 @@ class AgentAnnouncer {
     final text = artist == null || artist.isEmpty
         ? s.agentAnnounceTrackNoArtist(title)
         : s.agentAnnounceTrack(title, artist);
-    _bubble.show(PetDialogueBubble(text));
+    _bubble.show(AgentDialogueBubble(text));
     unawaited(_speak(text));
   }
 
@@ -86,7 +86,7 @@ class AgentAnnouncer {
     if (event is CharacterEventRequestComplete &&
         event.id.toInt() == _pendingSpeak) {
       _pendingSpeak = null;
-      if (_bubble.content is PetDialogueBubble) _bubble.hide();
+      if (_bubble.content is AgentDialogueBubble) _bubble.hide();
     }
   }
 }

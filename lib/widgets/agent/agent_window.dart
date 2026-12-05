@@ -15,25 +15,25 @@ import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/locale.dart';
 import '../../utils/rune_log.dart';
-import 'pet_announce.dart';
-import 'pet_app.dart';
-import 'pet_bounds.dart';
-import 'pet_bubble.dart';
-import 'pet_groove.dart';
+import 'agent_announce.dart';
+import 'agent_app.dart';
+import 'agent_bounds.dart';
+import 'agent_bubble.dart';
+import 'agent_groove.dart';
 
 /// The desktop agent window the app opened, if any. The app keeps it here so a
 /// later package can dismiss it or attach its pointer and focus listeners.
-PetWindow? $petWindow;
+AgentWindow? $agentWindow;
 
 /// Open the desktop agent window on a desktop that can show a second window.
 /// Does nothing on the kiosk's headless Linux or off desktop. [status] is the
 /// main window's playback provider, shared so the agent reads the same track.
-Future<void> openPetWindow({
+Future<void> openAgentWindow({
   required PlaybackStatusProvider status,
   String characterName = 'Bellamy',
 }) async {
-  if ($petWindow != null) return;
-  $petWindow = await PetWindow.open(
+  if ($agentWindow != null) return;
+  $agentWindow = await AgentWindow.open(
     status: status,
     characterName: characterName,
   );
@@ -42,7 +42,7 @@ Future<void> openPetWindow({
 /// The content size of the agent window, in logical pixels. The sheep's canvas
 /// (see kBellamyCanvasWidth) is drawn into this box; the window itself is transparent
 /// around it.
-const Size kPetWindowSize = Size(240, 220);
+const Size kAgentWindowSize = Size(240, 220);
 
 /// The transparent, frameless, always-on-top window the desktop agent lives in.
 ///
@@ -58,19 +58,19 @@ const Size kPetWindowSize = Size(240, 220);
 /// options, a drag moves the window (clamped to the display work area), and a
 /// lost focus hides the bubble. The groove dances to the visualizer's music and
 /// the announcer speaks each new track while the announce setting is on.
-class PetWindow {
+class AgentWindow {
   WindowController? _controller;
   native.Window? _nativeWindow;
   Character? _character;
   String _characterName = 'Bellamy';
   bool _disposed = false;
 
-  final PetBubbleController _bubble = PetBubbleController();
-  PetGroove? _groove;
+  final AgentBubbleController _bubble = AgentBubbleController();
+  AgentGroove? _groove;
   AgentAnnouncer? _announcer;
   StreamSubscription? _announceSetting;
   native.ListenerId? _nativeListener;
-  AgentWindowLayout _layout = agentWindowLayout(characterSize: kPetWindowSize);
+  AgentWindowLayout _layout = agentWindowLayout(characterSize: kAgentWindowSize);
   bool _announceEnabled = false;
 
   /// The Flutter window controller backing the agent window, once opened.
@@ -83,7 +83,7 @@ class PetWindow {
   Character? get character => _character;
 
   /// The bubble the agent shows, if any.
-  PetBubbleController get bubble => _bubble;
+  AgentBubbleController get bubble => _bubble;
 
   /// Whether the agent announces track changes right now.
   bool get announceEnabled => _announceEnabled;
@@ -96,11 +96,11 @@ class PetWindow {
   /// Returns the opened window, or null when the platform cannot create a
   /// second window (the kiosk's headless Linux, or a platform without the
   /// windowing API). A failure here is logged and leaves the app running.
-  static Future<PetWindow?> open({
+  static Future<AgentWindow?> open({
     required PlaybackStatusProvider status,
     String characterName = 'Bellamy',
   }) async {
-    final window = PetWindow._();
+    final window = AgentWindow._();
     try {
       await window._open(status, characterName);
       return window;
@@ -111,7 +111,7 @@ class PetWindow {
     }
   }
 
-  PetWindow._();
+  AgentWindow._();
 
   Future<void> _open(PlaybackStatusProvider status, String characterName) async {
     _characterName = characterName;
@@ -125,11 +125,11 @@ class PetWindow {
       (value) => _announceEnabled = value ?? false,
     );
 
-    _layout = agentWindowLayout(characterSize: kPetWindowSize);
+    _layout = agentWindowLayout(characterSize: kAgentWindowSize);
     final controller = WindowController(
       size: _layout.size,
       title: characterName,
-      delegate: _PetWindowDelegate(onClose: () => unawaited(dispose())),
+      delegate: _AgentWindowDelegate(onClose: () => unawaited(dispose())),
     );
     _controller = controller;
 
@@ -146,11 +146,11 @@ class PetWindow {
     runWidget(
       Window(
         controller: controller,
-        child: PetApp(
+        child: AgentApp(
           character: character,
           bubble: _bubble,
           status: status,
-          characterSize: kPetWindowSize,
+          characterSize: kAgentWindowSize,
           locale: locale,
           onDrag: _dragBy,
           announceEnabled: () => _announceEnabled,
@@ -159,7 +159,7 @@ class PetWindow {
       ),
     );
 
-    _groove = PetGroove(character: character);
+    _groove = AgentGroove(character: character);
     _announcer = AgentAnnouncer(
       character: character,
       status: status,
@@ -217,7 +217,7 @@ class PetWindow {
     if (controller == null) return;
     final oldLayout = _layout;
     final newLayout = agentWindowLayout(
-      characterSize: kPetWindowSize,
+      characterSize: kAgentWindowSize,
       bubbleSize: _bubble.content?.boxSize,
     );
     _layout = newLayout;
@@ -324,7 +324,7 @@ class PetWindow {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    if ($petWindow == this) $petWindow = null;
+    if ($agentWindow == this) $agentWindow = null;
 
     _bubble.removeListener(_onBubbleChanged);
     _groove?.dispose();
@@ -354,10 +354,10 @@ class PetWindow {
 
 /// The agent window's lifecycle delegate. Closing the agent window dismisses the
 /// agent and releases its groove, announcer and bubble.
-class _PetWindowDelegate extends WindowControllerDelegate {
+class _AgentWindowDelegate extends WindowControllerDelegate {
   final void Function() onClose;
 
-  _PetWindowDelegate({required this.onClose});
+  _AgentWindowDelegate({required this.onClose});
 
   @override
   void onWindowCloseRequested(WindowController controller) {

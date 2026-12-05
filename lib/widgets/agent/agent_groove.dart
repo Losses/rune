@@ -72,7 +72,7 @@ class GroovePicker {
 /// it starts and stops the engine, and the groove starts it at the character
 /// clock's own 20 ticks a second only when no surface is around, stopping it
 /// again on dispose only if it still owns it.
-class PetGroove {
+class AgentGroove {
   final Character _character;
   final Future<VisualizerStatusResponse> Function() _readStatus;
   final void Function(int fps) _startEngine;
@@ -91,7 +91,7 @@ class PetGroove {
 
   /// Start watching the music for [character]. The injected readers and
   /// streams stand in for rinf's in tests.
-  PetGroove({
+  AgentGroove({
     required Character character,
     Stream<VisualizerFrameSignal>? frames,
     Stream<CharacterEvent>? events,

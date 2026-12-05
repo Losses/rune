@@ -5,9 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/status.dart';
 import 'package:rune/utils/character.dart';
-import 'package:rune/widgets/pet/pet_app.dart';
-import 'package:rune/widgets/pet/pet_bubble.dart';
-import 'package:rune/widgets/pet/pet_renderer.dart';
+import 'package:rune/widgets/agent/agent_app.dart';
+import 'package:rune/widgets/agent/agent_bubble.dart';
+import 'package:rune/widgets/agent/agent_renderer.dart';
 
 Character _character() => Character.withStreams(
   'Bellamy',
@@ -21,12 +21,12 @@ Character _character() => Character.withStreams(
 );
 
 void main() {
-  late PetBubbleController bubble;
+  late AgentBubbleController bubble;
   late PlaybackStatusProvider status;
   late Character character;
 
   setUp(() {
-    bubble = PetBubbleController();
+    bubble = AgentBubbleController();
     status = PlaybackStatusProvider(statusStream: const Stream.empty());
     character = _character();
   });
@@ -48,7 +48,7 @@ void main() {
         child: SizedBox(
           width: 400,
           height: 400,
-          child: PetApp(
+          child: AgentApp(
             character: character,
             bubble: bubble,
             status: status,
@@ -65,7 +65,7 @@ void main() {
   }
 
   Finder characterDetector() => find.ancestor(
-    of: find.byType(PetCharacterView),
+    of: find.byType(AgentCharacterView),
     matching: find.byType(GestureDetector),
   );
 
@@ -75,7 +75,7 @@ void main() {
 
     await tester.tap(characterDetector());
     await tester.pump(const Duration(milliseconds: 350));
-    expect(bubble.content, isA<PetMediaBubble>());
+    expect(bubble.content, isA<AgentMediaBubble>());
 
     await tester.tap(characterDetector());
     await tester.pump(const Duration(milliseconds: 350));
@@ -88,7 +88,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 40));
     await tester.tap(characterDetector());
     await tester.pump(const Duration(milliseconds: 350));
-    expect(bubble.content, isA<PetOptionsBubble>());
+    expect(bubble.content, isA<AgentOptionsBubble>());
   });
 
   testWidgets('the options announce checkbox writes the setting', (

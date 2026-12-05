@@ -22,8 +22,8 @@ import '../playback_controller/playback_mode_button.dart';
 
 /// What the agent's bubble shows. One mechanism opens, sizes and dismisses all
 /// of them: the media card, the dialogue and the options.
-sealed class PetBubbleContent {
-  const PetBubbleContent();
+sealed class AgentBubbleContent {
+  const AgentBubbleContent();
 
   /// The box the bubble occupies above the character, in logical pixels.
   Size get boxSize;
@@ -31,18 +31,18 @@ sealed class PetBubbleContent {
 
 /// The now-playing card: the cover, the title and artist, the position and the
 /// transport controls, as the reference card lays them out.
-class PetMediaBubble extends PetBubbleContent {
-  const PetMediaBubble();
+class AgentMediaBubble extends AgentBubbleContent {
+  const AgentMediaBubble();
 
   @override
   Size get boxSize => const Size(340, 132);
 }
 
 /// A line of speech, as an announcement or a greeting.
-class PetDialogueBubble extends PetBubbleContent {
+class AgentDialogueBubble extends AgentBubbleContent {
   final String text;
 
-  const PetDialogueBubble(this.text);
+  const AgentDialogueBubble(this.text);
 
   @override
   Size get boxSize => const Size(260, 110);
@@ -50,13 +50,13 @@ class PetDialogueBubble extends PetBubbleContent {
 
 /// One choice in the options bubble. A checkbox carries a square marker and
 /// toggles; a radio carries the crystal ball and selects one of its group.
-class PetOption {
+class AgentOption {
   final String label;
   final bool checkbox;
   final bool selected;
   final void Function(bool selected)? onChanged;
 
-  const PetOption({
+  const AgentOption({
     required this.label,
     this.checkbox = false,
     this.selected = false,
@@ -65,11 +65,11 @@ class PetOption {
 }
 
 /// A prompt with choices, as the reference letter lays them out.
-class PetOptionsBubble extends PetBubbleContent {
+class AgentOptionsBubble extends AgentBubbleContent {
   final String prompt;
-  final List<PetOption> options;
+  final List<AgentOption> options;
 
-  const PetOptionsBubble({required this.prompt, required this.options});
+  const AgentOptionsBubble({required this.prompt, required this.options});
 
   @override
   Size get boxSize => const Size(280, 190);
@@ -77,13 +77,13 @@ class PetOptionsBubble extends PetBubbleContent {
 
 /// Holds the bubble the agent shows, if any. The window watches it to grow and
 /// clamp itself; a click toggles it and a lost focus hides it.
-class PetBubbleController extends ChangeNotifier {
-  PetBubbleContent? _content;
+class AgentBubbleController extends ChangeNotifier {
+  AgentBubbleContent? _content;
 
-  PetBubbleContent? get content => _content;
+  AgentBubbleContent? get content => _content;
   bool get isOpen => _content != null;
 
-  void show(PetBubbleContent content) {
+  void show(AgentBubbleContent content) {
     _content = content;
     notifyListeners();
   }
@@ -95,7 +95,7 @@ class PetBubbleController extends ChangeNotifier {
   }
 
   /// Open [content], or close the bubble when one of its kind is already open.
-  void toggle(PetBubbleContent content) {
+  void toggle(AgentBubbleContent content) {
     if (_content != null && _content.runtimeType == content.runtimeType) {
       hide();
     } else {
@@ -106,18 +106,18 @@ class PetBubbleController extends ChangeNotifier {
 
 /// The bubble itself: a pale speech box with a tail for dialogue and options,
 /// a plain cream card for the media. It fills the box the layout gave it.
-class PetBubble extends StatelessWidget {
-  final PetBubbleContent content;
+class AgentBubble extends StatelessWidget {
+  final AgentBubbleContent content;
 
-  const PetBubble({super.key, required this.content});
+  const AgentBubble({super.key, required this.content});
 
   @override
   Widget build(BuildContext context) {
     final content = this.content;
     return switch (content) {
-      PetMediaBubble() => const _MediaCard(),
-      PetDialogueBubble() => _SpeechBox(child: _Dialogue(text: content.text)),
-      PetOptionsBubble() => _SpeechBox(
+      AgentMediaBubble() => const _MediaCard(),
+      AgentDialogueBubble() => _SpeechBox(child: _Dialogue(text: content.text)),
+      AgentOptionsBubble() => _SpeechBox(
         child: _Options(prompt: content.prompt, options: content.options),
       ),
     };
@@ -215,7 +215,7 @@ class _Dialogue extends StatelessWidget {
 
 class _Options extends StatelessWidget {
   final String prompt;
-  final List<PetOption> options;
+  final List<AgentOption> options;
 
   const _Options({required this.prompt, required this.options});
 
@@ -242,7 +242,7 @@ class _Options extends StatelessWidget {
 }
 
 class _OptionRow extends StatelessWidget {
-  final PetOption option;
+  final AgentOption option;
 
   const _OptionRow({required this.option});
 
@@ -552,7 +552,7 @@ class _TransportRow extends StatelessWidget {
           onPressed: playing ? playPause : playPlay,
         ),
         _CardButton(icon: Symbols.skip_next, onPressed: playNext),
-        PetLikeButton(
+        AgentLikeButton(
           item: context.watch<PlaybackStatusProvider>().playingItem,
         ),
       ],
@@ -600,12 +600,12 @@ class _CardButtonState extends State<_CardButton> {
 /// The card's heart: it reads the item's like and writes its toggle, without
 /// the main window's capability providers. The injected readers stand in for
 /// rinf's in tests.
-class PetLikeButton extends StatefulWidget {
+class AgentLikeButton extends StatefulWidget {
   final PlayingItem? item;
   final Future<bool> Function(PlayingItem item)? fetchLiked;
   final Future<bool> Function(PlayingItem item, bool liked)? writeLiked;
 
-  const PetLikeButton({
+  const AgentLikeButton({
     super.key,
     required this.item,
     this.fetchLiked,
@@ -613,10 +613,10 @@ class PetLikeButton extends StatefulWidget {
   });
 
   @override
-  State<PetLikeButton> createState() => _PetLikeButtonState();
+  State<AgentLikeButton> createState() => _AgentLikeButtonState();
 }
 
-class _PetLikeButtonState extends State<PetLikeButton> {
+class _AgentLikeButtonState extends State<AgentLikeButton> {
   bool _liked = false;
   int _generation = 0;
 
@@ -627,7 +627,7 @@ class _PetLikeButtonState extends State<PetLikeButton> {
   }
 
   @override
-  void didUpdateWidget(covariant PetLikeButton oldWidget) {
+  void didUpdateWidget(covariant AgentLikeButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.item != widget.item) {
       _liked = false;

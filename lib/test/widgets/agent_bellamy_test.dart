@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
-import 'package:rune/widgets/pet/pet_bellamy.dart';
+import 'package:rune/widgets/agent/agent_bellamy.dart';
 
 CharacterFrameSignal _pose({
   double x = 0,

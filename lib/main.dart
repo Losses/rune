@@ -70,7 +70,7 @@ import 'config/shortcuts.dart';
 
 import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
-import 'widgets/pet/pet_window.dart';
+import 'widgets/agent/agent_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
 import 'widgets/visualizer/engine/shader_warmup.dart';
@@ -424,7 +424,7 @@ void main(List<String> arguments) async {
       final skin =
           await settingsManager.getValue<String>(kAgentSkinKey) ??
           kAgentDefaultSkin;
-      await openPetWindow(status: playbackStatus, characterName: skin);
+      await openAgentWindow(status: playbackStatus, characterName: skin);
     }
 
     if (await settingsManager.getValue<bool>(kAgentEnabledKey) ?? true) {
@@ -434,7 +434,7 @@ void main(List<String> arguments) async {
       if (enabled ?? true) {
         unawaited(openAgent());
       } else {
-        unawaited($petWindow?.dispose());
+        unawaited($agentWindow?.dispose());
       }
     });
   }

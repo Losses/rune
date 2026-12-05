@@ -1,7 +1,7 @@
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rune/widgets/pet/pet_bounds.dart';
+import 'package:rune/widgets/agent/agent_bounds.dart';
 
 void main() {
   group('agent window layout', () {

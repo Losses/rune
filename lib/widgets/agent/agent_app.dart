@@ -8,9 +8,9 @@ import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/l10n.dart';
 import '../../utils/rune_log.dart';
-import 'pet_bounds.dart';
-import 'pet_bubble.dart';
-import 'pet_renderer.dart';
+import 'agent_bounds.dart';
+import 'agent_bubble.dart';
+import 'agent_renderer.dart';
 
 /// The widget tree rendered into the agent window: the character drawn from the
 /// poses its clock produces, with its bubble opening above it, on a window that
@@ -20,9 +20,9 @@ import 'pet_renderer.dart';
 /// double click opens the options, and a drag moves the window (through
 /// [onDrag]). The bubble's media card reads the shared [status] provider, so the
 /// agent shows the same track as the main window.
-class PetApp extends StatelessWidget {
+class AgentApp extends StatelessWidget {
   final Character character;
-  final PetBubbleController bubble;
+  final AgentBubbleController bubble;
   final PlaybackStatusProvider status;
 
   /// The character's box, in logical pixels; the window grows above it for the
@@ -37,7 +37,7 @@ class PetApp extends StatelessWidget {
   final bool Function() announceEnabled;
   final void Function(bool value) onAnnounceChanged;
 
-  const PetApp({
+  const AgentApp({
     super.key,
     required this.character,
     required this.bubble,
@@ -72,16 +72,16 @@ class PetApp extends StatelessWidget {
                     rect: layout.characterBox,
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: () => bubble.toggle(const PetMediaBubble()),
+                      onTap: () => bubble.toggle(const AgentMediaBubble()),
                       onDoubleTap: () => _showOptions(context),
                       onPanUpdate: (details) => onDrag(details.delta),
-                      child: PetCharacterView(character: character),
+                      child: AgentCharacterView(character: character),
                     ),
                   ),
                   if (content != null && layout.bubbleBox != null)
                     Positioned.fromRect(
                       rect: layout.bubbleBox!,
-                      child: PetBubble(content: content),
+                      child: AgentBubble(content: content),
                     ),
                 ],
               );
@@ -95,15 +95,15 @@ class PetApp extends StatelessWidget {
   void _showOptions(BuildContext context) {
     final s = S.of(context);
     bubble.show(
-      PetOptionsBubble(
+      AgentOptionsBubble(
         prompt: s.agentOptionsPrompt,
         options: [
-          PetOption(
+          AgentOption(
             label: s.agentOptionDance,
             onChanged: (_) => _play('Bounce'),
           ),
-          PetOption(label: s.agentOptionNap, onChanged: (_) => _play('Sleep')),
-          PetOption(
+          AgentOption(label: s.agentOptionNap, onChanged: (_) => _play('Sleep')),
+          AgentOption(
             label: s.agentOptionAnnounce,
             checkbox: true,
             selected: announceEnabled(),
