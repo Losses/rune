@@ -933,13 +933,18 @@ async fn the_first_sync_after_an_import_tells_the_entries_by_their_occurrences()
     assert_eq!(occurrences, [new.as_str(), imported[1].as_str()]);
 }
 
-/// R31 review: a removal Apple made that a state kept before occurrences were noted cannot
-/// tell the entry of is owed, and told each time, by playlist and song, until the user removes a
-/// copy of the song in Rune.
+/// R35 review: a state kept before the occurrences of the entries were noted tells no entry from
+/// another of its song. Its first sync joins the sides as a first sync does: Rune removes no
+/// entry, though Apple removed its song, and Apple gets what it lacks, but for the song a sync
+/// appended that Apple does not show yet, which is not appended again.
 #[tokio::test]
-async fn a_removal_owed_is_told_until_rune_removes_a_copy() {
+async fn a_state_kept_before_occurrences_were_noted_is_joined_and_removes_nothing() {
     let apple = Apple::start().await;
-    apple.songs(vec![song("i.1", Some("101")), song("i.2", Some("102"))]);
+    apple.songs(vec![
+        song("i.1", Some("101")),
+        song("i.2", Some("102")),
+        song("i.3", Some("103")),
+    ]);
     apple.playlists(vec![playlist("p.road", "Road", true)]);
     apple.tracks(
         "p.road",
@@ -950,36 +955,55 @@ async fn a_removal_owed_is_told_until_rune_removes_a_copy() {
     let (_dir, binding) = signed_in(&apple);
     apple_music_import::import(&binding).await;
     synced(&binding).await;
+    let road = rune_playlist(&binding, "Road").await;
+    binding
+        .rune_playlists
+        .add(&road.id, "i.3", about(Some("103")), None)
+        .await
+        .unwrap();
+    apple.accept("POST", "/v1/me/library/playlists/p.road/tracks");
+    assert_eq!(synced(&binding).await.tracks_pushed, 1);
     // A state kept before the occurrences were noted.
     let mut state = state::read(&binding).await.unwrap().unwrap();
     for base in &mut state.playlists {
+        assert_eq!(base.appended, ["catalog:103"]);
         base.rune_occurrences.clear();
         base.appended_occurrences.clear();
     }
     state::write(&binding, &state).await.unwrap();
     apple.tracks("p.road", vec![song("i.2", Some("102"))]);
-    let owed = vec![AppleMusicOwedRemoval {
-        playlist: "Road".to_owned(),
-        song: "Song i.1".to_owned(),
-        count: 1,
-    }];
+    let mut since = apple.server.seen().len();
+    synced(&binding).await;
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "Road").await),
+        ["i.1", "i.2", "i.3"]
+    );
+    assert_eq!(
+        apple.writes(&mut since),
+        [write(
+            "POST /v1/me/library/playlists/p.road/tracks",
+            json!({"data": [{"id": "i.1", "type": "library-songs"}]})
+        )]
+    );
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert!(state.playlists[0].knows_occurrences());
+    // Apple shows them all later: nothing changes on either side.
+    apple.tracks(
+        "p.road",
+        vec![
+            song("i.2", Some("102")),
+            song("i.3", Some("103")),
+            song("i.1", Some("101")),
+        ],
+    );
     for _ in 0..2 {
-        let summary = synced(&binding).await;
-        assert_eq!(summary.owed_removals, owed);
+        synced(&binding).await;
         assert_eq!(
             tracks_of(&rune_playlist(&binding, "Road").await),
-            ["i.1", "i.2"]
+            ["i.1", "i.2", "i.3"]
         );
     }
-    let road = rune_playlist(&binding, "Road").await;
-    binding
-        .rune_playlists
-        .remove_entry(&road.id, &road.entries[0].occurrence)
-        .await
-        .unwrap();
-    let summary = synced(&binding).await;
-    assert!(summary.owed_removals.is_empty());
-    assert_eq!(tracks_of(&rune_playlist(&binding, "Road").await), ["i.2"]);
+    assert_eq!(apple.writes(&mut since), Vec::new());
 }
 
 /// R32 review: an import that noted the base of a playlist and stopped before it made the Rune
@@ -1378,6 +1402,55 @@ async fn a_playlist_apple_does_not_list_is_deleted_only_once_apple_answers_404()
     let summary = synced(&binding).await;
     assert_eq!(summary.playlists_removed, 1);
     assert_eq!(binding.rune_playlists.list().await.unwrap().len(), 3);
+}
+
+/// R35 review: a base that does not note the occurrences of its entries cannot tell whether
+/// Rune holds the entries it held, as the user may have put a new copy of a song in place of the
+/// old one: once Apple deletes the playlist, Rune keeps its own.
+#[tokio::test]
+async fn a_playlist_whose_base_does_not_tell_its_entries_apart_stays_as_apple_deletes_it() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    let mut state = state::read(&binding).await.unwrap().unwrap();
+    for base in &mut state.playlists {
+        if base.apple_id == "p.road" {
+            base.rune_occurrences.clear();
+        }
+    }
+    state::write(&binding, &state).await.unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    let songs: Vec<String> = tracks_of(&road).into_iter().map(str::to_owned).collect();
+    assert_eq!(songs[0], "i.1");
+    binding
+        .rune_playlists
+        .remove_entry(&road.id, &road.entries[0].occurrence)
+        .await
+        .unwrap();
+    let new = binding
+        .rune_playlists
+        .add(&road.id, "i.1", about(Some("101")), Some(0))
+        .await
+        .unwrap();
+    apple.playlists(vec![
+        json!({"id": "p.fav", "type": "library-playlists",
+            "attributes": {"name": "Favorite Songs", "canEdit": false, "hasCatalog": false}}),
+        playlist("p.focus", "Focus", true),
+        playlist("p.mine", "Mine", true),
+        json!({"id": "p.hold", "type": "library-playlists", "attributes": {
+            "name": HOLDING_PLAYLIST_NAME, "canEdit": true, "hasCatalog": false,
+            "description": {"standard": HOLDING_PLAYLIST_DESCRIPTION}}}),
+    ]);
+    apple.server.set(
+        "GET",
+        "/v1/me/library/playlists/p.road",
+        Reply::fixture_status(404, "error_not_found.json"),
+    );
+    for _ in 0..3 {
+        let (failure, _) = sync(&binding).await;
+        assert_eq!(failure, None);
+    }
+    let road = rune_playlist(&binding, "Road").await;
+    assert_eq!(tracks_of(&road), songs);
+    assert_eq!(road.entries[0].occurrence, new);
 }
 
 #[tokio::test]
@@ -2669,8 +2742,10 @@ async fn a_song_a_new_playlist_could_not_take_to_apple_goes_once_apple_knows_it(
     assert_eq!(writes, ["POST /v1/me/library/playlists/p.new/tracks"]);
 }
 
-/// R32 review: a request noted before the occurrences of its entries were is bound all the same,
-/// and, its entries not told apart, nothing is removed on a guess.
+/// R32 review, R35 review: a request noted before the occurrences of its entries were is bound
+/// all the same. Its base tells no entry from another of its song, so the sides are joined:
+/// nothing is removed, and the song asked that Apple does not show yet is not appended again;
+/// the copy the user added since is.
 #[tokio::test]
 async fn a_lost_create_noted_without_occurrences_is_bound_and_removes_nothing() {
     let (apple, _dir, binding) = lost_create().await;
@@ -2689,10 +2764,38 @@ async fn a_lost_create_noted_without_occurrences_is_bound_and_removes_nothing() 
     apple.tracks("p.mine", vec![song("i.6", Some("106"))]);
     apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
     apple.accept("POST", "/v1/me/library/playlists/p.mine/tracks");
+    let mut since = apple.server.seen().len();
     synced(&binding).await;
     let mine = rune_playlist(&binding, "Mine").await;
     assert_eq!(mine.imported_from.as_deref(), Some("p.mine"));
     assert_eq!(tracks_of(&mine), ["i.1", "i.1", "i.6"]);
+    assert_eq!(
+        apple.writes(&mut since),
+        [write(
+            "POST /v1/me/library/playlists/p.mine/tracks",
+            json!({"data": [{"id": "i.1", "type": "library-songs"}]})
+        )]
+    );
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert!(state.pending_creates.is_empty());
+    assert!(state.playlists[0].knows_occurrences());
+    // Apple shows the copy asked and the one appended: nothing changes on either side.
+    apple.tracks(
+        "p.mine",
+        vec![
+            song("i.1", Some("101")),
+            song("i.6", Some("106")),
+            song("i.1", Some("101")),
+        ],
+    );
+    for _ in 0..2 {
+        synced(&binding).await;
+        assert_eq!(
+            tracks_of(&rune_playlist(&binding, "Mine").await),
+            ["i.1", "i.1", "i.6"]
+        );
+    }
+    assert_eq!(apple.writes(&mut since), Vec::new());
 }
 
 #[tokio::test]
@@ -4507,7 +4610,8 @@ async fn a_base_kept_under_a_song_s_library_track_is_named_by_its_catalog_track_
                 "apple_id": "p.road", "rune_id": road.id, "name": "Road",
                 "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
                 "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
-                "apple_tracks": ["i.a", "i.b"], "rune_tracks": ["i.a", "i.b"]}]}),
+                "apple_tracks": ["i.a", "i.b"], "rune_tracks": ["i.a", "i.b"],
+                "rune_occurrences": ["e.a", road.entries[0].occurrence]}]}),
     )
     .await;
     let summary = synced(&binding).await;

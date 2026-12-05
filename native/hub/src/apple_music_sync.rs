@@ -64,7 +64,7 @@ use crate::apple_music_binding::{
 };
 use crate::apple_music_held;
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
-use crate::messages::{AppleMusicOwedRemoval, AppleMusicSyncFailure, AppleMusicSyncSummary};
+use crate::messages::{AppleMusicSyncFailure, AppleMusicSyncSummary};
 use crate::service::rune_likes::StoredLike;
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout};
 
@@ -416,6 +416,10 @@ impl<'a> SyncRun<'a> {
     /// Notes `base` as what both sides hold of its playlists, in place of what was noted of
     /// either.
     fn put_base(&mut self, base: PlaylistBase) {
+        debug_assert!(
+            base.knows_occurrences(),
+            "a base notes the occurrence of each of its entries: {base:?}"
+        );
         let bases = &mut self.next().playlists;
         bases.retain(|kept| kept.apple_id != base.apple_id && kept.rune_id != base.rune_id);
         bases.push(base);
@@ -1402,28 +1406,6 @@ impl<'a> SyncRun<'a> {
             bump(&mut self.summary.local_only_removals, removed);
         }
         let merged = &plan.merge;
-        // The removals Rune owes Apple, by song, told each time.
-        let mut owed: Vec<(&str, u32)> = Vec::new();
-        for key in &merged.deferred {
-            match owed.iter_mut().find(|(owed, _)| *owed == key.as_str()) {
-                Some((_, count)) => *count += 1,
-                None => owed.push((key.as_str(), 1)),
-            }
-        }
-        for (key, count) in owed {
-            let song = playlist
-                .entries
-                .iter()
-                .zip(&rune_keys)
-                .find(|(_, entry_key)| entry_key.as_str() == key)
-                .and_then(|(entry, _)| entry.about.title.clone())
-                .unwrap_or_else(|| key.to_owned());
-            self.summary.owed_removals.push(AppleMusicOwedRemoval {
-                playlist: playlist.name.clone(),
-                song,
-                count,
-            });
-        }
         let apple_name = playlist_name(apple).to_owned();
         let known_group = base
             .as_ref()
@@ -1563,13 +1545,10 @@ impl<'a> SyncRun<'a> {
                 rune_group: merged_playlist.group.clone(),
                 can_edit,
                 apple_tracks: noted.apple_tracks,
-                apple_removed: noted.apple_removed,
-                apple_removed_from: noted.apple_removed_from,
                 rune_tracks: noted.rune_tracks,
                 rune_occurrences: noted.rune_occurrences,
                 appended: noted.appended,
                 appended_occurrences: noted.appended_occurrences,
-                appended_maybe: noted.appended_maybe,
                 rune_local: noted.rune_local,
                 rune_local_tracks: noted.rune_local_tracks,
                 pending_import: false,
@@ -1670,43 +1649,36 @@ impl<'a> SyncRun<'a> {
             .playlists
             .iter_mut()
             .find(|base| base.apple_id == id)
+            .filter(|base| base.knows_occurrences())
+            && let Some(occurrences) =
+                occurrences.filter(|occurrences| occurrences.len() == sent.len())
         {
-            // With their occurrences while the base knows those of its entries, else none.
-            let known = base.rune_occurrences.len() == base.rune_tracks.len()
-                && base.appended_occurrences.len() == base.appended.len();
-            match occurrences.filter(|occurrences| known && occurrences.len() == sent.len()) {
-                Some(occurrences) => {
-                    base.rune_occurrences.extend(occurrences.iter().cloned());
-                    base.appended_occurrences
-                        .extend(occurrences.iter().cloned());
-                    // Appended, they are no longer Rune's alone.
-                    let (mut local, mut local_tracks) = (Vec::new(), Vec::new());
-                    for (occurrence, key) in base.rune_local.iter().zip(&base.rune_local_tracks) {
-                        if !occurrences.contains(occurrence) {
-                            local.push(occurrence.clone());
-                            local_tracks.push(key.clone());
-                        }
-                    }
-                    base.rune_local = local;
-                    base.rune_local_tracks = local_tracks;
-                }
-                None => {
-                    base.rune_occurrences.clear();
-                    base.appended_occurrences.clear();
-                    base.appended_maybe.clear();
-                    base.rune_local.clear();
-                    base.rune_local_tracks.clear();
-                }
-            }
             base.appended.extend(sent.iter().cloned());
             base.rune_tracks.extend(sent.iter().cloned());
+            base.rune_occurrences.extend(occurrences.iter().cloned());
+            base.appended_occurrences
+                .extend(occurrences.iter().cloned());
+            // Appended, they are no longer Rune's alone.
+            let (mut local, mut local_tracks) = (Vec::new(), Vec::new());
+            for (occurrence, key) in base.rune_local.iter().zip(&base.rune_local_tracks) {
+                if !occurrences.contains(occurrence) {
+                    local.push(occurrence.clone());
+                    local_tracks.push(key.clone());
+                }
+            }
+            base.rune_local = local;
+            base.rune_local_tracks = local_tracks;
         } else if let Some(base) = self
             .next()
             .playlists
             .iter()
             .find(|base| base.apple_id == id)
+            .cloned()
         {
-            on_disk.playlists.push(base.clone());
+            // A base on disk that does not know the occurrences of its entries is no base to add
+            // to: the one this sync notes, which counts the songs as sent, takes its place.
+            on_disk.playlists.retain(|kept| kept.apple_id != id);
+            on_disk.playlists.push(base);
         }
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
             return Err(Stop::Interrupted);
@@ -1770,13 +1742,10 @@ impl<'a> SyncRun<'a> {
             rune_group: group,
             can_edit: apple.can_append(),
             apple_tracks: tracks.clone(),
-            apple_removed: Vec::new(),
-            apple_removed_from: Vec::new(),
             rune_tracks: tracks,
             rune_occurrences,
             appended: Vec::new(),
             appended_occurrences: Vec::new(),
-            appended_maybe: Vec::new(),
             rune_local: Vec::new(),
             rune_local_tracks: Vec::new(),
             pending_import: false,
@@ -1854,6 +1823,7 @@ impl<'a> SyncRun<'a> {
             token_hash: asked.token_hash,
             account: asked.account,
         };
+        debug_assert_eq!(create.tracks.len(), create.occurrences.len());
         self.note_pending_create(&playlist.id, Some(create)).await?;
         let made = match self
             .writer()?
@@ -1905,8 +1875,6 @@ impl<'a> SyncRun<'a> {
                 rune_group: playlist.group.clone(),
                 can_edit: true,
                 apple_tracks: Vec::new(),
-                apple_removed: Vec::new(),
-                apple_removed_from: Vec::new(),
                 rune_tracks: rune_keys
                     .iter()
                     .enumerate()
@@ -1928,7 +1896,6 @@ impl<'a> SyncRun<'a> {
                     .iter()
                     .map(|(at, _)| playlist.entries[*at].occurrence.clone())
                     .collect(),
-                appended_maybe: Vec::new(),
                 rune_local: Vec::new(),
                 rune_local_tracks: Vec::new(),
                 pending_import: false,
@@ -2554,8 +2521,9 @@ fn rune_likes(likes: &[StoredLike], keys: &SongKeys) -> HashMap<String, RuneLike
 /// `create`: Rune held the songs asked, as the request was made, and they were appended to
 /// Apple, which holds each once a read shows it (see `PlaylistBase::confirm_appended_at`), as
 /// one a sync makes holds its first songs. What either side did since is merged as a change of
-/// its own, and what Rune holds that was not asked is appended. The entries are those asked,
-/// unless the request was noted before they were.
+/// its own, and what Rune holds that was not asked is appended. The entries are those asked; of
+/// a request noted before they were, the base does not tell them apart, and the sides are joined
+/// (see `merge::plan_songs`).
 fn created_base(
     create: &PendingCreate,
     answer: &LibraryPlaylist,
@@ -2575,13 +2543,10 @@ fn created_base(
         rune_group: playlist.group.clone(),
         can_edit: answer.can_append(),
         apple_tracks: Vec::new(),
-        apple_removed: Vec::new(),
-        apple_removed_from: Vec::new(),
         rune_tracks: create.tracks.clone(),
         rune_occurrences: occurrences.clone(),
         appended: create.tracks.clone(),
         appended_occurrences: occurrences,
-        appended_maybe: Vec::new(),
         rune_local: Vec::new(),
         rune_local_tracks: Vec::new(),
         pending_import: false,
@@ -2653,17 +2618,20 @@ pub(crate) async fn journal_import(
         rune_group: APPLE_MUSIC_PLAYLIST_GROUP.to_owned(),
         can_edit: apple.can_append(),
         apple_tracks: tracks.clone(),
-        apple_removed: Vec::new(),
-        apple_removed_from: Vec::new(),
         rune_tracks: tracks,
         rune_occurrences: occurrences.to_vec(),
         appended: Vec::new(),
         appended_occurrences: Vec::new(),
-        appended_maybe: Vec::new(),
         rune_local: Vec::new(),
         rune_local_tracks: Vec::new(),
         pending_import: true,
     });
+    debug_assert!(
+        state
+            .playlists
+            .last()
+            .is_some_and(PlaylistBase::knows_occurrences)
+    );
     if !state::write_under(binding, &state, sign_in.changes).await? {
         anyhow::bail!("the sign-in changed");
     }

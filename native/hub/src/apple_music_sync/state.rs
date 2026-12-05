@@ -275,7 +275,6 @@ impl SyncState {
             rename(&mut base.apple_tracks);
             rename(&mut base.rune_tracks);
             rename(&mut base.appended);
-            rename(&mut base.apple_removed);
             rename(&mut base.rune_local_tracks);
         }
         for create in &mut self.pending_creates {
@@ -540,19 +539,11 @@ pub(crate) struct PlaylistBase {
     pub(crate) can_edit: bool,
     /// The songs of the Apple playlist, by song key, in order.
     pub(crate) apple_tracks: Vec<String>,
-    /// The songs Apple removed that Rune did not remove yet, one key for each copy (see
-    /// `TrackMerge::deferred`), which the next sync counts as removed on Apple since.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) apple_removed: Vec<String>,
-    /// The occurrences of the Rune entries those removals may be of: those Rune held as Apple
-    /// removed the songs; empty when not known.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) apple_removed_from: Vec<String>,
     /// The songs of the Rune playlist, by song key, in order.
     pub(crate) rune_tracks: Vec<String>,
     /// The occurrence of each entry of the Rune playlist that `rune_tracks` holds, in order,
-    /// which tells the entries Rune held then from copies of the same song added since; empty
-    /// when not known.
+    /// which tells the entries Rune held then from copies of the same song added since (see
+    /// `knows_occurrences`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) rune_occurrences: Vec<String>,
     /// The songs appended to the Apple playlist that no read showed yet, by song key, in order,
@@ -561,15 +552,9 @@ pub(crate) struct PlaylistBase {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended: Vec<String>,
     /// The occurrence of the Rune entry of each song of `appended`, in order, which tells the
-    /// entry Apple does not show yet from the others of its song; an empty one where it is not
-    /// known, and none at all when none is.
+    /// entry Apple does not show yet from the others of its song.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) appended_occurrences: Vec<String>,
-    /// The occurrences of the Rune entries that may be those of the songs of `appended` whose
-    /// own are not known: those Rune held of such a song as their occurrences were lost, which
-    /// no removal Apple makes takes until Apple shows those songs (see `Was::Maybe`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) appended_maybe: Vec<String>,
     /// The occurrences of the Rune entries that stay in Rune alone, as Apple did not let the
     /// sync append them (see `Was::Local`): left out of `rune_tracks`, which no removal Apple
     /// makes is taken for, and no copy Apple adds stands for.
@@ -638,81 +623,78 @@ impl PlaylistBase {
         (confirmed, missing)
     }
 
-    /// The occurrences of the entries of the songs appended at `at` in `appended`: an empty one
-    /// where it is not known.
-    pub(crate) fn appended_occurrences_at(&self, at: &[usize]) -> Vec<String> {
-        let known = self.appended_occurrences.len() == self.appended.len();
-        at.iter()
-            .map(|at| {
-                if known {
-                    self.appended_occurrences[*at].clone()
+    /// Whether it notes the occurrence of each entry it holds, as a sync since they were noted
+    /// does: one kept by a version before notes none, or not of each, and tells no entry from
+    /// another of its song (see `merge::plan_songs`).
+    pub(crate) fn knows_occurrences(&self) -> bool {
+        knows_occurrences([
+            (&self.rune_tracks[..], &self.rune_occurrences[..]),
+            (&self.appended[..], &self.appended_occurrences[..]),
+            (&self.rune_local_tracks[..], &self.rune_local[..]),
+        ])
+    }
+
+    /// The occurrences of the entries that stay in Rune alone (see `rune_local`): not one
+    /// appended since, though a sync stopped before it noted so.
+    pub(crate) fn local_entries(&self) -> impl Iterator<Item = &str> {
+        self.rune_local
+            .iter()
+            .filter(|occurrence| !self.appended_occurrences.contains(occurrence))
+            .map(String::as_str)
+    }
+
+    /// What each entry of a Rune playlist, by its occurrence in `occurrences`, was when this was
+    /// noted (see `Was`): one whose occurrence `sent` names was appended, and Apple does not show
+    /// it yet; one `rune_local` names stays in Rune alone. Only of a base that knows the
+    /// occurrences of its entries.
+    pub(crate) fn entries_were(&self, occurrences: &[String], sent: &[String]) -> Vec<Was> {
+        let local: std::collections::HashSet<&str> = self.local_entries().collect();
+        let held: std::collections::HashSet<&str> =
+            self.rune_occurrences.iter().map(String::as_str).collect();
+        occurrences
+            .iter()
+            .map(|occurrence| {
+                if sent.contains(occurrence) {
+                    Was::Sent
+                } else if local.contains(occurrence.as_str()) {
+                    Was::Local
+                } else if held.contains(occurrence.as_str()) {
+                    Was::Held
                 } else {
-                    String::new()
+                    Was::Added
                 }
             })
             .collect()
     }
 
-    /// What each entry of a Rune playlist, by its occurrence in `occurrences`, was when this was
-    /// noted (see `Was`): one whose occurrence `sent` names was appended, and Apple does not show
-    /// it yet; one `maybe` names may be; one `rune_local` names stays in Rune alone; None when the
-    /// occurrences are not known.
-    pub(crate) fn entries_were(
-        &self,
-        occurrences: &[String],
-        sent: &[String],
-        maybe: &[String],
-    ) -> Option<Vec<Was>> {
-        // Not one appended since, though a sync stopped before it noted so.
-        let local: std::collections::HashSet<&str> = self
-            .rune_local
-            .iter()
-            .filter(|occurrence| !self.appended_occurrences.contains(occurrence))
-            .map(String::as_str)
-            .collect();
-        if self.rune_occurrences.len() != self.rune_tracks.len() {
-            return None;
-        }
-        let held: std::collections::HashSet<&str> =
-            self.rune_occurrences.iter().map(String::as_str).collect();
-        Some(
-            occurrences
-                .iter()
-                .map(|occurrence| {
-                    if sent.contains(occurrence) {
-                        Was::Sent
-                    } else if local.contains(occurrence.as_str()) {
-                        Was::Local
-                    } else if maybe.contains(occurrence) {
-                        Was::Maybe
-                    } else if held.contains(occurrence.as_str()) {
-                        Was::Held
-                    } else {
-                        Was::Added
-                    }
-                })
-                .collect(),
-        )
-    }
-
     /// Whether `playlist` is as this left it: what the user did since may not be lost.
-    /// Its entries are those the base holds, by their occurrences when it knows them, and none
-    /// stays in Rune alone (see `rune_local`).
+    /// Its entries are those the base holds, by their occurrences, and none stays in Rune alone
+    /// (see `rune_local`). A base that does not know the occurrences of its entries cannot tell.
     pub(crate) fn unchanged(&self, playlist: &StoredPlaylist, keys: &SongKeys) -> bool {
         let occurrences: Vec<&str> = playlist
             .entries
             .iter()
             .map(|entry| entry.occurrence.as_str())
             .collect();
-        let known = self.rune_occurrences.len() == self.rune_tracks.len();
-        playlist.name == self.rune_name
+        self.knows_occurrences()
+            && playlist.name == self.rune_name
             && playlist.group == self.rune_group
             && keys.of_entries(&playlist.entries) == self.rune_tracks
-            && (!known || occurrences == self.rune_occurrences)
+            && occurrences == self.rune_occurrences
             && !occurrences
                 .iter()
                 .any(|occurrence| self.rune_local.iter().any(|local| local == occurrence))
     }
+}
+
+/// Whether each list of songs, by song key, has beside it the occurrence of each of its entries,
+/// in order, none of them empty: a base of a version before the occurrences were noted holds
+/// none, or, once a sync of such a version appended songs, an empty one for each of those.
+pub(crate) fn knows_occurrences(lists: [(&[String], &[String]); 3]) -> bool {
+    lists.iter().all(|(tracks, occurrences)| {
+        tracks.len() == occurrences.len()
+            && occurrences.iter().all(|occurrence| !occurrence.is_empty())
+    })
 }
 
 /// The state the last sync kept; None when there is none. A file that cannot be read, or holds
@@ -945,13 +927,10 @@ mod tests {
                 rune_group: String::new(),
                 can_edit: true,
                 apple_tracks: old(),
-                apple_removed: old(),
-                apple_removed_from: vec!["e1".into()],
                 rune_tracks: old(),
                 rune_occurrences: vec!["e1".into()],
                 appended: old(),
                 appended_occurrences: vec!["e1".into()],
-                appended_maybe: vec!["e1".into()],
                 rune_local: vec!["e3".into()],
                 rune_local_tracks: old(),
                 pending_import: false,
@@ -979,12 +958,10 @@ mod tests {
         assert_eq!(state.likes_pending, new_set);
         assert_eq!(state.holding_sent, new_set);
         let base = &state.playlists[0];
-        assert_eq!((&base.apple_tracks, &base.apple_removed), (&new, &new));
-        assert_eq!((&base.rune_tracks, &base.appended), (&new, &new));
-        assert_eq!(base.apple_removed_from, ["e1"]);
+        assert_eq!((&base.apple_tracks, &base.rune_tracks), (&new, &new));
+        assert_eq!(base.appended, new);
         assert_eq!(base.rune_occurrences, ["e1"]);
         assert_eq!(base.appended_occurrences, ["e1"]);
-        assert_eq!(base.appended_maybe, ["e1"]);
         assert_eq!(base.rune_local, ["e3"]);
         assert_eq!(base.rune_local_tracks, new);
         assert_eq!(state.pending_creates[0].tracks, new);
@@ -1013,13 +990,10 @@ mod tests {
             rune_group: "G".into(),
             can_edit: false,
             apple_tracks: vec!["b".into(), "a".into()],
-            apple_removed: Vec::new(),
-            apple_removed_from: Vec::new(),
             rune_tracks: vec!["b".into(), "a".into()],
             rune_occurrences: vec!["eb".into(), "eold".into()],
             appended: Vec::new(),
             appended_occurrences: Vec::new(),
-            appended_maybe: Vec::new(),
             rune_local: vec!["el".into()],
             rune_local_tracks: vec!["a".into()],
             pending_import: false,
@@ -1035,6 +1009,15 @@ mod tests {
         assert!(base.unchanged(&playlist(vec![entry("eb", "b"), entry("eold", "a")]), &keys));
         assert!(!base.unchanged(&playlist(vec![entry("eb", "b"), entry("el", "a")]), &keys));
         assert!(!base.unchanged(&playlist(vec![entry("eb", "b"), entry("enew", "a")]), &keys));
+        // R35 review: a base that does not know the occurrences of its entries cannot tell
+        // whether the playlist holds the entries it held.
+        let unknown = PlaylistBase {
+            rune_occurrences: Vec::new(),
+            rune_local: Vec::new(),
+            rune_local_tracks: Vec::new(),
+            ..base
+        };
+        assert!(!unknown.unchanged(&playlist(vec![entry("eb", "b"), entry("eold", "a")]), &keys));
     }
 
     #[test]
@@ -1109,13 +1092,10 @@ mod tests {
             rune_group: "G".into(),
             can_edit: true,
             apple_tracks: vec!["a".into(), "b".into()],
-            apple_removed: Vec::new(),
-            apple_removed_from: Vec::new(),
             rune_tracks: Vec::new(),
             rune_occurrences: Vec::new(),
             appended: vec!["c".into(), "a".into(), "d".into()],
             appended_occurrences: Vec::new(),
-            appended_maybe: Vec::new(),
             rune_local: Vec::new(),
             rune_local_tracks: Vec::new(),
             pending_import: false,
