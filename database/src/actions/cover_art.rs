@@ -1543,6 +1543,12 @@ async fn attach_verified_batch(
     Ok((attached, pending))
 }
 
+fn fetch_item_budget(size: i64, now: tokio_time::Instant) -> tokio_time::Instant {
+    let bytes = Ord::max(size, 0) as u64;
+    let secs = Ord::max(bytes.div_ceil(1024 * 1024), 1);
+    now + std::time::Duration::from_secs(secs)
+}
+
 /// Per-artwork fetch budget, capped by the outer pass deadline.
 /// Assumes at least 1 MiB/s from a LAN or Tailscale peer; small bodies keep a 1 s floor.
 fn fetch_limit(
@@ -1550,9 +1556,7 @@ fn fetch_limit(
     now: tokio_time::Instant,
     deadline: tokio_time::Instant,
 ) -> tokio_time::Instant {
-    let bytes = Ord::max(size, 0) as u64;
-    let secs = Ord::max(bytes.div_ceil(1024 * 1024), 1);
-    deadline.min(now + std::time::Duration::from_secs(secs))
+    deadline.min(fetch_item_budget(size, now))
 }
 
 /// Fetch missing verified artwork bodies concurrently with batched commits and per-item isolation.
@@ -1615,23 +1619,24 @@ pub async fn fetch_missing(
                 stopped_early = true;
                 break;
             }
-            let last_in_chunk = chunk.last().map(|(id, _)| *id);
-            let mut results = stream::iter(chunk.iter().cloned())
-                .map(|(id, artwork)| {
+            let mut results = stream::iter(chunk.iter().cloned().enumerate())
+                .map(|(pos, (id, artwork))| {
                     let client = client.clone();
                     let url = format!("{server_base}/sync/artworks/{id}");
                     async move {
                         let now = Instant::now();
                         if now >= deadline {
                             return (
+                                pos,
                                 id,
                                 artwork,
-                                true,
+                                false,
                                 Err(anyhow::anyhow!("artwork deadline reached")),
                             );
                         }
+                        let own_budget = fetch_item_budget(artwork.size, now);
                         let limit = fetch_limit(artwork.size, now, deadline);
-                        let outcome = tokio_time::timeout_at(limit, async {
+                        let timed = tokio_time::timeout_at(limit, async {
                             let body = artwork.body()?;
                             let bytes =
                                 http_request_sync::fetch_bounded(&client, &url, body.size, limit)
@@ -1653,20 +1658,39 @@ pub async fn fetch_missing(
                                 Ok::<_, anyhow::Error>(bytes)
                             }
                         })
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("artwork request timed out")));
-                        let hit_deadline = outcome.is_err() && Instant::now() >= deadline;
-                        (id, artwork, hit_deadline, outcome)
+                        .await;
+                        let (attempt_completed, outcome) = match timed {
+                            Ok(Ok(bytes)) => (true, Ok(bytes)),
+                            Ok(Err(error)) => {
+                                let cut_by_deadline =
+                                    own_budget > deadline && Instant::now() >= deadline;
+                                (!cut_by_deadline, Err(error))
+                            }
+                            Err(_) => {
+                                // Items that exhausted their own per-item budget before the outer
+                                // deadline are handled failures; items cut short by the outer
+                                // deadline remain retryable on the next pass.
+                                let cut_by_deadline = own_budget > deadline;
+                                (
+                                    !cut_by_deadline,
+                                    Err(anyhow::anyhow!("artwork request timed out")),
+                                )
+                            }
+                        };
+                        (pos, id, artwork, attempt_completed, outcome)
                     }
                 })
                 .buffer_unordered(CONCURRENCY);
 
             let mut ready = Vec::new();
             let mut ready_bytes = 0usize;
-            let mut chunk_hit_deadline = false;
-            while let Some((id, artwork, hit_deadline, outcome)) = results.next().await {
-                if hit_deadline {
-                    chunk_hit_deadline = true;
+            let mut completed = vec![false; chunk.len()];
+            let mut any_incomplete = false;
+            while let Some((pos, id, artwork, attempt_completed, outcome)) = results.next().await {
+                if attempt_completed {
+                    completed[pos] = true;
+                } else {
+                    any_incomplete = true;
                 }
                 match outcome {
                     Ok(bytes) => {
@@ -1701,12 +1725,17 @@ pub async fn fetch_missing(
                 total_attached += attached;
                 total_pending += pending;
             }
-            if chunk_hit_deadline || Instant::now() >= deadline {
+            // Checkpoint the contiguous prefix of completed attempts (including handled
+            // per-item failures even when no body attached) so consistently failing early
+            // items cannot stall later artwork, while keeping unstarted or deadline-cutoff
+            // items retryable.
+            let contiguous_done = completed.iter().take_while(|&&done| done).count();
+            if contiguous_done > 0 {
+                cursor.advance(Some(chunk[contiguous_done - 1].0), false);
+            }
+            if any_incomplete || contiguous_done < chunk.len() || Instant::now() >= deadline {
                 stopped_early = true;
                 break;
-            }
-            if let Some(id) = last_in_chunk {
-                cursor.advance(Some(id), false);
             }
         }
 
