@@ -384,7 +384,7 @@ fn kept_album(mut album: LibraryAlbum) -> LibraryAlbum {
 /// were added in, then the songs of the user's own playlists and Favorites that the library does
 /// not hold, each once. A catalog song the library holds a copy of is listed as that copy. The
 /// songs Rune holds in the library come last (see `apple_music_held`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AppleSongs {
     songs: Vec<LibrarySong>,
     /// The library song that is the library's copy of each catalog song it holds one of, by
@@ -397,11 +397,33 @@ pub(crate) struct AppleSongs {
     /// How many of the last songs are those Rune holds in the library. The list kept on disk is
     /// Apple's alone, and holds none.
     held: usize,
+    /// How many songs the library's own list gave at the read that made this list, apart from
+    /// the songs of the playlists, which a sync tells an empty answer of the library by. It goes
+    /// with the list, so it is of the sign-in the list was read under alone (see
+    /// `ServiceLists::leave_reads`); None for a list read back from disk.
+    library_read: Option<usize>,
+}
+
+/// Two lists are equal when they list the same songs, however many songs their reads counted.
+impl PartialEq for AppleSongs {
+    fn eq(&self, other: &Self) -> bool {
+        self.songs == other.songs
+            && self.twins == other.twins
+            && self.tracks == other.tracks
+            && self.index == other.index
+            && self.held == other.held
+    }
 }
 
 impl AppleSongs {
     pub(crate) fn songs(&self) -> &[LibrarySong] {
         &self.songs
+    }
+
+    /// How many songs the library's own list gave at the read that made this list (see
+    /// `library_read`); None when it was read back from disk.
+    pub(crate) fn library_read(&self) -> Option<usize> {
+        self.library_read
     }
 
     /// The songs with their tracks, in order.
@@ -472,6 +494,7 @@ impl AppleSongs {
                 }
             }
             songs.held = self.held;
+            songs.library_read = self.library_read;
             songs
         };
         let before = songs.len();
@@ -2502,7 +2525,7 @@ impl AppleMusicBinding {
         for song in catalog_named.into_iter().chain(extra) {
             list.push(song);
         }
-        self.sync.note_library_songs_read(own);
+        list.library_read = Some(own);
         Ok(list)
     }
 

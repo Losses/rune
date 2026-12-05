@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use apple_music::models::PlaylistFolderChild;
 
-use crate::apple_music_binding::{AppleError, AppleMusicBinding, AppleWriter};
+use crate::apple_music_binding::{AppleError, AppleMusicBinding};
 use crate::apple_music_translate::APPLE_MUSIC_PLAYLIST_GROUP;
 
 /// What joins the names of nested folders in a group's name.
@@ -117,37 +117,20 @@ impl Folders {
         Ok(folders)
     }
 
-    /// The folder a playlist of `group` is made in: None for the root, else the folder that
-    /// stands for the group, made with the folders around it that are missing.
-    pub(crate) async fn folder_for(
-        &mut self,
-        writer: &AppleWriter<'_>,
-        group: &str,
-    ) -> Result<Option<String>, AppleError> {
-        let path = folder_path(group);
-        if path.is_empty() {
-            return Ok(None);
-        }
-        let mut parent: Option<String> = None;
-        let mut names: Vec<String> = Vec::with_capacity(path.len());
-        for name in path {
-            names.push(name.to_owned());
-            let group = group_of(&names);
-            let id = match self.by_group.get(&group) {
-                Some(id) => id.clone(),
-                None => {
-                    let parent = parent.as_deref().filter(|parent| *parent != self.root);
-                    let made = writer
-                        .create_folder(name, parent)
-                        .await
-                        .map_err(|(error, _)| error)?;
-                    self.by_group.insert(group, made.id.clone());
-                    made.id
-                }
-            };
-            parent = Some(id);
-        }
-        Ok(parent)
+    /// The id of the folder that stands for `group`, if Apple listed it or a sync made it.
+    pub(crate) fn folder_of(&self, group: &str) -> Option<&str> {
+        self.by_group.get(group).map(String::as_str)
+    }
+
+    /// Notes that the folder `id`, just made, stands for `group`.
+    pub(crate) fn note_folder(&mut self, group: String, id: String) {
+        self.by_group.insert(group, id);
+    }
+
+    /// The folder a folder made in `parent` is asked to be made in: None for the root folder,
+    /// which Apple makes it in when it is asked for none.
+    pub(crate) fn parent_of_made<'a>(&self, parent: Option<&'a str>) -> Option<&'a str> {
+        parent.filter(|parent| *parent != self.root)
     }
 }
 
