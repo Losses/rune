@@ -12,6 +12,15 @@
 // width, height, scale factor, and primary (1 or 0).
 std::vector<double> rune_display_info();
 
+// Maps the assistant window without taking focus, kept above other windows and
+// out of the taskbar. GTK is main-thread only, so this runs on the GTK main
+// thread (the platform channel handler); the Dart UI isolate must not call GDK.
+void rune_window_show(GtkWindow* window);
+
+// Moves a plain (non layer-shell) assistant window to a logical-pixel point.
+// Main thread only, for the same reason as rune_window_show.
+void rune_window_move(GtkWindow* window, double x, double y);
+
 // Gives a GtkWindow the zwlr_layer_shell_v1 overlay role instead of an
 // xdg_toplevel, so a wlroots compositor keeps it above other windows, leaves it
 // undecorated and lets the client place it. Must be called before the window is

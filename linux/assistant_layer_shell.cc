@@ -508,3 +508,20 @@ std::vector<double> rune_display_info() {
   }
   return out;
 }
+
+void rune_window_show(GtkWindow* window) {
+  if (window == nullptr) {
+    return;
+  }
+  gtk_window_set_accept_focus(window, FALSE);
+  gtk_window_set_skip_taskbar_hint(window, TRUE);
+  gtk_window_set_keep_above(window, TRUE);
+  gtk_widget_show(GTK_WIDGET(window));
+}
+
+void rune_window_move(GtkWindow* window, double x, double y) {
+  if (window == nullptr) {
+    return;
+  }
+  gtk_window_move(window, static_cast<gint>(x), static_cast<gint>(y));
+}

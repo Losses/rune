@@ -263,7 +263,20 @@ static void layer_shell_method_call_handler(FlMethodChannel* channel,
     return;
   }
   auto* window = GTK_WINDOW(fl_value_get_int(handle));
-  if (strcmp(method, "attach") == 0) {
+  if (strcmp(method, "window_show") == 0) {
+    rune_window_show(window);
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "window_move") == 0) {
+    rune_window_move(window, fl_value_get_float(fl_value_lookup_string(args, "x")),
+                     fl_value_get_float(fl_value_lookup_string(args, "y")));
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "attach") == 0) {
     g_autoptr(FlValue) result =
         fl_value_new_bool(rune_layer_shell_attach(window));
     fl_method_call_respond(

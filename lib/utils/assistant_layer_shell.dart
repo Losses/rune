@@ -35,6 +35,34 @@ class AssistantLayerShell {
     }
   }
 
+  /// Map [handle] without taking focus, above other windows and out of the
+  /// taskbar, on the GTK main thread. Replaces nativeapi's window setters and
+  /// show, which would touch GDK from the UI isolate and deadlock the platform
+  /// thread.
+  static Future<void> showWindow(int handle) async {
+    if (!Platform.isLinux) return;
+    try {
+      await _channel.invokeMethod<void>('window_show', {'handle': handle});
+    } on Object {
+      // A lost window only costs the assistant; the app keeps running.
+    }
+  }
+
+  /// Move a plain (non layer-shell) [handle] to a logical-pixel point on the GTK
+  /// main thread, for the same reason as [showWindow].
+  static Future<void> moveWindow(int handle, Offset point) async {
+    if (!Platform.isLinux) return;
+    try {
+      await _channel.invokeMethod<void>('window_move', {
+        'handle': handle,
+        'x': point.dx,
+        'y': point.dy,
+      });
+    } on Object {
+      // A lost window only costs the assistant; the app keeps running.
+    }
+  }
+
   /// Prepare [handle] (a GtkWindow pointer) for the overlay role. Returns
   /// whether the session can show layer surfaces.
   static Future<bool> attach(int handle) async {

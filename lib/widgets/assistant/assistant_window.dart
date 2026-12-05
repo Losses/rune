@@ -235,17 +235,22 @@ class AssistantWindow {
       controller.setBackgroundColor(const Color(0x00000000));
     }
 
-    final nativeWindow = nativeWindowOf(controller);
-    _nativeWindow = nativeWindow;
     await _refreshDisplays();
-    if (nativeWindow != null) {
-      _configure(nativeWindow);
-      _nativeListener = nativeWindow.addListener(_onNativeEvent);
-    }
     if (controller is WindowControllerLinux) {
+      // GTK is main-thread only: place and show the window through the runner,
+      // never through nativeapi from this isolate, which would deadlock the
+      // platform thread against the raster thread's Wayland commits.
       _layerHandle = controller.windowHandle.address;
       _layerShell = await AssistantLayerShell.attach(_layerHandle);
+      _restAtBottomRight();
       _syncInput();
+    } else {
+      final nativeWindow = nativeWindowOf(controller);
+      _nativeWindow = nativeWindow;
+      if (nativeWindow != null) {
+        _configure(nativeWindow);
+        _nativeListener = nativeWindow.addListener(_onNativeEvent);
+      }
     }
 
     _bubble.addListener(_onBubbleChanged);
@@ -279,7 +284,11 @@ class AssistantWindow {
       l10n: () => lookupAppLocalizations(locale),
     );
 
-    nativeWindow?.showInactive();
+    if (controller is WindowControllerLinux) {
+      await AssistantLayerShell.showWindow(_layerHandle);
+    } else {
+      _nativeWindow?.showInactive();
+    }
     await character.show();
   }
 
@@ -449,6 +458,15 @@ class AssistantWindow {
             _layout.size.width,
             _layout.size.height,
           ),
+        ),
+      );
+      return;
+    }
+    if (Platform.isLinux) {
+      unawaited(
+        AssistantLayerShell.moveWindow(
+          _layerHandle,
+          Offset(origin.dx / scale, origin.dy / scale),
         ),
       );
       return;
