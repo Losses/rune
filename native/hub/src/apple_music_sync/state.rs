@@ -623,15 +623,33 @@ impl PlaylistBase {
         (confirmed, missing)
     }
 
-    /// Whether it notes the occurrence of each entry it holds, as a sync since they were noted
-    /// does: one kept by a version before notes none, or not of each, and tells no entry from
-    /// another of its song (see `merge::plan_songs`).
+    /// Whether it notes the occurrence of each entry it holds, and of each song it appended,
+    /// where known, as a sync since they were noted does: one kept by a version before notes
+    /// none, or not of each, and tells no entry from another of its song (see
+    /// `merge::plan_songs`).
     pub(crate) fn knows_occurrences(&self) -> bool {
-        knows_occurrences([
-            (&self.rune_tracks[..], &self.rune_occurrences[..]),
+        knows_occurrences(
+            [
+                (&self.rune_tracks[..], &self.rune_occurrences[..]),
+                (&self.rune_local_tracks[..], &self.rune_local[..]),
+            ],
             (&self.appended[..], &self.appended_occurrences[..]),
-            (&self.rune_local_tracks[..], &self.rune_local[..]),
-        ])
+        )
+    }
+
+    /// The occurrences of the entries of the songs appended at `at` in `appended`: an empty one
+    /// where it is not known, as a version before the occurrences were noted appended them.
+    pub(crate) fn appended_occurrences_at(&self, at: &[usize]) -> Vec<String> {
+        let known = self.appended_occurrences.len() == self.appended.len();
+        at.iter()
+            .map(|at| {
+                if known {
+                    self.appended_occurrences[*at].clone()
+                } else {
+                    String::new()
+                }
+            })
+            .collect()
     }
 
     /// The occurrences of the entries that stay in Rune alone (see `rune_local`): not one
@@ -687,14 +705,19 @@ impl PlaylistBase {
     }
 }
 
-/// Whether each list of songs, by song key, has beside it the occurrence of each of its entries,
-/// in order, none of them empty: a base of a version before the occurrences were noted holds
-/// none, or, once a sync of such a version appended songs, an empty one for each of those.
-pub(crate) fn knows_occurrences(lists: [(&[String], &[String]); 3]) -> bool {
-    lists.iter().all(|(tracks, occurrences)| {
-        tracks.len() == occurrences.len()
-            && occurrences.iter().all(|occurrence| !occurrence.is_empty())
-    })
+/// Whether each list of entries, by song key, has beside it the occurrence of each, in order,
+/// none of them empty, and the songs `appended` the occurrence of the entry of each, in order:
+/// an empty one where it is not known. A base of a version before the occurrences were noted
+/// holds none, or, once a sync of such a version appended songs, an empty one for each of those.
+pub(crate) fn knows_occurrences(
+    entries: [(&[String], &[String]); 2],
+    (appended, appended_occurrences): (&[String], &[String]),
+) -> bool {
+    appended.len() == appended_occurrences.len()
+        && entries.iter().all(|(tracks, occurrences)| {
+            tracks.len() == occurrences.len()
+                && occurrences.iter().all(|occurrence| !occurrence.is_empty())
+        })
 }
 
 /// The state the last sync kept; None when there is none. A file that cannot be read, or holds

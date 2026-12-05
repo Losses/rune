@@ -1564,14 +1564,10 @@ impl<'a> SyncRun<'a> {
             .iter()
             .map(|(at, _)| rune_keys[*at].clone())
             .collect();
-        let sent_occurrences: Vec<String> = pushing
-            .iter()
-            .map(|(at, _)| occurrences[*at].clone())
-            .collect();
         let pushed = self
             .append(
                 &apple.id,
-                (&refs, &sent, &sent_occurrences),
+                (&refs, &sent),
                 0,
                 |summary| &mut summary.tracks_pushed,
                 |sync, pushed| sync.put_base(based(pushed)),
@@ -1593,7 +1589,7 @@ impl<'a> SyncRun<'a> {
     async fn append(
         &mut self,
         id: &str,
-        (songs, keys, occurrences): (&[TrackRef], &[String], &[String]),
+        (songs, keys): (&[TrackRef], &[String]),
         before: usize,
         counted: fn(&mut AppleMusicSyncSummary) -> &mut u32,
         mut noted: impl FnMut(&mut Self, usize),
@@ -1604,8 +1600,7 @@ impl<'a> SyncRun<'a> {
             self.writer()?;
             noted(self, before + appended + batch.len());
             let sent = &keys[appended..appended + batch.len()];
-            let sent_occurrences = occurrences.get(appended..appended + batch.len());
-            let before_on_disk = self.note_appending(id, sent, sent_occurrences).await?;
+            let before_on_disk = self.note_appending(id, sent).await?;
             match self.writer()?.append(id, batch).await {
                 Ok(()) => {
                     self.wrote = true;
@@ -1628,46 +1623,20 @@ impl<'a> SyncRun<'a> {
         Ok(appended)
     }
 
-    /// Notes on disk the songs `sent`, by song key, with the `occurrences` of their entries when
-    /// known, as about to be appended to the Apple playlist `id`, beside what the state there
-    /// holds: as songs appended to the playlist, on both sides, when the state there notes it,
-    /// else with what this sync notes of it; as songs sent to the playlist that holds the songs of
-    /// mixes, when it is that one. Answers the state on disk as it was, which a refusal puts back.
-    async fn note_appending(
-        &mut self,
-        id: &str,
-        sent: &[String],
-        occurrences: Option<&[String]>,
-    ) -> Result<SyncState, Stop> {
+    /// Notes on disk the songs `sent`, by song key, as about to be appended to the Apple playlist
+    /// `id`: as songs sent to the playlist that holds the songs of mixes, when it is that one, else
+    /// with the base this sync notes of the playlist, which counts them as appended (see
+    /// `append`). That base, in place of the one on disk, holds what this sync read of Apple's
+    /// side and took into Rune's: what the last sync left lacks the copies Apple added since, of
+    /// which Rune took some, which a later sync would take for the songs appended, and append
+    /// again. Answers the state on disk as it was, which a refusal puts back.
+    async fn note_appending(&mut self, id: &str, sent: &[String]) -> Result<SyncState, Stop> {
         let before = state::read(self.binding).await?.unwrap_or_default();
         let mut on_disk = before.clone();
         if self.next().holding_playlist_id.as_deref() == Some(id)
             && !self.next().playlists.iter().any(|base| base.apple_id == id)
         {
             on_disk.holding_sent.extend(sent.iter().cloned());
-        } else if let Some(base) = on_disk
-            .playlists
-            .iter_mut()
-            .find(|base| base.apple_id == id)
-            .filter(|base| base.knows_occurrences())
-            && let Some(occurrences) =
-                occurrences.filter(|occurrences| occurrences.len() == sent.len())
-        {
-            base.appended.extend(sent.iter().cloned());
-            base.rune_tracks.extend(sent.iter().cloned());
-            base.rune_occurrences.extend(occurrences.iter().cloned());
-            base.appended_occurrences
-                .extend(occurrences.iter().cloned());
-            // Appended, they are no longer Rune's alone.
-            let (mut local, mut local_tracks) = (Vec::new(), Vec::new());
-            for (occurrence, key) in base.rune_local.iter().zip(&base.rune_local_tracks) {
-                if !occurrences.contains(occurrence) {
-                    local.push(occurrence.clone());
-                    local_tracks.push(key.clone());
-                }
-            }
-            base.rune_local = local;
-            base.rune_local_tracks = local_tracks;
         } else if let Some(base) = self
             .next()
             .playlists
@@ -1675,9 +1644,9 @@ impl<'a> SyncRun<'a> {
             .find(|base| base.apple_id == id)
             .cloned()
         {
-            // A base on disk that does not know the occurrences of its entries is no base to add
-            // to: the one this sync notes, which counts the songs as sent, takes its place.
-            on_disk.playlists.retain(|kept| kept.apple_id != id);
+            on_disk
+                .playlists
+                .retain(|kept| kept.apple_id != base.apple_id && kept.rune_id != base.rune_id);
             on_disk.playlists.push(base);
         }
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
@@ -1904,15 +1873,11 @@ impl<'a> SyncRun<'a> {
         self.put_base(based(first));
         self.keep_progress().await?;
         let sent: Vec<String> = songs.iter().map(|(at, _)| rune_keys[*at].clone()).collect();
-        let sent_occurrences: Vec<String> = songs
-            .iter()
-            .map(|(at, _)| playlist.entries[*at].occurrence.clone())
-            .collect();
         let pushed = first
             + self
                 .append(
                     &made.id,
-                    (&refs[first..], &sent[first..], &sent_occurrences[first..]),
+                    (&refs[first..], &sent[first..]),
                     first,
                     |summary| &mut summary.tracks_pushed,
                     |sync, pushed| sync.put_base(based(pushed)),
@@ -2389,7 +2354,7 @@ impl<'a> SyncRun<'a> {
         };
         match holding {
             Some(holding) => {
-                self.append(&holding.id, (&wanted, &wanted_keys, &[]), 0, counted, noted)
+                self.append(&holding.id, (&wanted, &wanted_keys), 0, counted, noted)
                     .await?;
             }
             None => {
@@ -2435,7 +2400,7 @@ impl<'a> SyncRun<'a> {
                 bump(&mut self.summary.holding_tracks_pushed, first);
                 self.append(
                     &made.id,
-                    (&wanted[first..], &wanted_keys[first..], &[]),
+                    (&wanted[first..], &wanted_keys[first..]),
                     first,
                     counted,
                     noted,

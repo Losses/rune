@@ -6215,6 +6215,60 @@ async fn songs_are_noted_as_appended_before_they_are_sent() {
     assert_eq!(summary.tracks_pushed, 1, "{summary:?}");
 }
 
+/// R36 review: Apple lets the user append no longer, and Rune adds a copy of `b`, which stays in
+/// Rune alone; then Apple lets the user append again, and adds a copy of `b` of its own. The sync
+/// takes Apple's copy into Rune and appends Rune's. Rune stops before Apple answers the append:
+/// what is on disk then holds the copy Rune took from Apple as Apple's, so the next sync takes
+/// neither copy for the other, and appends nothing again.
+#[tokio::test]
+async fn a_copy_taken_from_apple_as_rune_appends_one_of_its_song_is_not_appended_back() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    apple.songs(vec![song("i.1", Some("101")), song("i.2", Some("102"))]);
+    let listed = |can_edit: bool| {
+        apple.playlists(vec![playlist("p.road", "Road", can_edit)]);
+        apple.children("p.root", vec![playlist("p.road", "Road", can_edit)]);
+    };
+    listed(false);
+    add_to_road(&binding, &["catalog:102"]).await;
+    let summary = synced(&binding).await;
+    assert_eq!(summary.read_only_playlist_edits, 1, "{summary:?}");
+    listed(true);
+    apple.tracks(
+        "p.road",
+        vec![song("i.1", Some("101")), song("i.2", Some("102"))],
+    );
+    let path = "/v1/me/library/playlists/p.road/tracks";
+    apple.accept("POST", path);
+    let answer = apple.server.hold("POST", path);
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "POST", path).await;
+    // Rune quits here, once Apple took the append and before it answers.
+    let on_disk = state::read(&binding).await.unwrap().unwrap();
+    answer.one();
+    let _ = syncing.await;
+    state::write(&binding, &on_disk).await.unwrap();
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "Road").await),
+        ["i.1", "catalog:102", "i.2"]
+    );
+    let mut since = apple.server.seen().len();
+    let mut failed = 0;
+    for _ in 0..2 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        failed += summary.failed_items;
+    }
+    assert_eq!(apple.writes(&mut since), Vec::new());
+    assert_eq!(failed, 0);
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "Road").await),
+        ["i.1", "catalog:102", "i.2"]
+    );
+}
+
 /// Invariant A: songs Apple refused to append are no longer noted as sent, and go at the next
 /// sync.
 #[tokio::test]
