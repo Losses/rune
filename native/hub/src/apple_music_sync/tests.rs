@@ -6180,3 +6180,168 @@ async fn an_import_leaves_the_likes_open_while_a_like_noted_before_is_not_in_run
     assert!(liked(&binding, &["i.1", "catalog:101"]).await);
     assert!(!binding.rune_likes.imported().await);
 }
+
+/// R21 review P1-1: a like whose first attempt Apple answered 500, and whose retry Apple refused,
+/// may have been made: it stays noted as sent.
+#[tokio::test]
+async fn a_like_refused_after_a_server_error_stays_noted_as_sent() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    binding
+        .rune_likes
+        .set_liked(&["catalog:102"], true)
+        .await
+        .unwrap();
+    let path = "/v1/me/ratings/songs/102";
+    apple
+        .server
+        .on("PUT", path, Reply::fixture_status(500, "error_server.json"))
+        .on("PUT", path, Reply::json_status(400, json!({"errors": []})));
+    let (failure, summary) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(summary.failed_items, 1, "{summary:?}");
+    assert_eq!(apple.server.seen_for("PUT", path).len(), 2);
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .likes_pending
+            .contains("catalog:102")
+    );
+}
+
+/// R21 review P1-1: a like whose first attempt Apple answered 503, and whose retry is not sent as
+/// another account signed in meanwhile, may have been made: it stays noted as sent.
+#[tokio::test]
+async fn a_like_not_retried_as_the_sign_in_changed_stays_noted_as_sent() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    binding.rune_likes.set_liked(&["i.1"], true).await.unwrap();
+    let path = "/v1/me/ratings/library-songs/i.1";
+    apple.server.on("PUT", path, Reply::status(503));
+    apple.server.on("PUT", path, Reply::status(204));
+    let answer = apple.server.hold("PUT", path);
+    let running = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "PUT", path).await;
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    answer.one();
+    answer.one();
+    let _ = running.await.unwrap();
+    assert_eq!(apple.server.seen_for("PUT", path).len(), 1);
+    assert!(
+        kept_state(&binding).await["likes_pending"]
+            .as_array()
+            .is_some_and(|pending| pending.contains(&json!("catalog:101"))),
+        "{}",
+        kept_state(&binding).await
+    );
+}
+
+/// R21 review P1-2: a read of the songs begun under the sign-in before, ending after the read of
+/// the account signed in now, does not replace the songs the binding knows.
+#[tokio::test]
+async fn songs_read_under_the_sign_in_before_do_not_replace_the_songs_known_now() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.a1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.a1", Some("101"))]);
+    let (_dir, binding) = signed_in(&apple);
+    let road_tracks = "/v1/me/library/playlists/p.road/tracks";
+    let road = apple.server.hold("GET", road_tracks);
+    let reading = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { binding.read_current_songs().await.map(|songs| songs.len()) }
+    });
+    asked(&apple, "GET", road_tracks).await;
+    // B signs in, and its songs are read and known.
+    apple.songs(vec![song("i.b1", Some("101"))]);
+    apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
+    apple.tracks("p.b1", vec![song("i.b1", Some("101"))]);
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    binding.read_current_songs().await.unwrap();
+    // A's read ends now.
+    for _ in 0..5 {
+        road.one();
+    }
+    let _ = reading.await;
+    let known = binding.known_songs().unwrap();
+    assert_eq!(known.library_twin("catalog:101"), Some("i.b1"));
+    assert!(known.get("i.a1").is_none());
+}
+
+/// R21 review (Opus) P1: an append reservation laid over the state on disk, in the sync that sets
+/// the state of another account aside, carries a base of the new account into the old account's
+/// state; once that sync stops before it ends, the next sync takes the old state for the new
+/// account's and deletes the old account's playlists in Rune.
+#[tokio::test]
+async fn an_append_noted_while_another_account_is_set_aside_tells_no_account() {
+    let (apple, _dir, binding) = after_two_syncs().await;
+    // A Rune playlist imported from B's playlist at an earlier time B was signed in, holding a
+    // song B's playlist does not: the first sync under B appends it.
+    binding
+        .rune_playlists
+        .import(
+            "Theirs",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.b1",
+            vec![
+                ("i.b1".into(), about(Some("801"))),
+                ("i.b2".into(), about(Some("802"))),
+            ],
+        )
+        .await
+        .unwrap();
+    // B signs in.
+    binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-of-b").unwrap());
+    apple.songs(vec![song("i.b1", Some("801")), song("i.b2", Some("802"))]);
+    apple.playlists(vec![playlist("p.b1", "Theirs", true)]);
+    apple.tracks("p.b1", vec![song("i.b1", Some("801"))]);
+    apple.children("p.root", vec![playlist("p.b1", "Theirs", true)]);
+    apple.ratings(&[], &[]);
+    for id in ["p.road", "p.focus", "p.fav", "p.mine"] {
+        apple.server.set(
+            "GET",
+            &format!("/v1/me/library/playlists/{id}"),
+            Reply::fixture_status(404, "error_not_found.json"),
+        );
+    }
+    let append = "/v1/me/library/playlists/p.b1/tracks";
+    apple.accept("POST", append);
+    let release = apple.server.hold("POST", append);
+    // The first sync under B sets A's state aside, and stops (Rune quits) while the append waits.
+    let syncing = tokio::spawn({
+        let binding = Arc::clone(&binding);
+        async move { sync(&binding).await }
+    });
+    asked(&apple, "POST", append).await;
+    // What is on disk while the append waits is what Rune finds after it quits there.
+    let on_disk = state::read(&binding).await.unwrap().unwrap();
+    for _ in 0..20 {
+        release.one();
+    }
+    let _ = syncing.await;
+    // Rune quit there: the state on disk is as it was then.
+    state::write(&binding, &on_disk).await.unwrap();
+    let mut removed = 0;
+    for _ in 0..3 {
+        let (_, summary) = sync(&binding).await;
+        removed += summary.playlists_removed;
+        assert_eq!(summary.unlikes_pulled, 0, "{summary:?}");
+    }
+    let names: Vec<String> = binding
+        .rune_playlists
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .map(|playlist| playlist.name.clone())
+        .collect();
+    assert_eq!(
+        removed, 0,
+        "A's playlists were deleted in Rune under B: {names:?}"
+    );
+}

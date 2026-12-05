@@ -1116,7 +1116,8 @@ pub(crate) struct AppleCatalog {
     top_songs_logged: HashSet<String>,
     /// The language tags each storefront has its catalog's texts in, by storefront.
     storefront_languages: HashMap<String, Arc<Vec<String>>>,
-    /// Counts the sign-outs that dropped what was read. A read that began under an earlier
+    /// Counts the sign-outs that dropped what was read, and the sign-ins of other tokens, which
+    /// keep what was read but leave the reads under way. A read that began under an earlier
     /// count is not kept.
     generation: u64,
 }
@@ -1284,8 +1285,9 @@ pub(crate) struct AppleMusicBinding {
     /// ends, for that sign-in.
     import_again: AtomicBool,
     /// Counts the changes of the tokens: each sign-in whose tokens differ from those held, and
-    /// each sign-out. `AppleCatalog::generation` counts sign-outs only, as what was read stays
-    /// for new tokens; what runs for one sign-in, as the import, stops when this moves on.
+    /// each sign-out. `AppleCatalog::generation` counts them too, but a sign-in drops nothing of
+    /// what was read, which stays for new tokens; what runs for one sign-in, as the import, stops
+    /// when this moves on.
     token_changes: AtomicU64,
     catalog: Mutex<AppleCatalog>,
     pub(crate) covers: Arc<ServiceCoverCache>,
@@ -1458,6 +1460,9 @@ impl AppleMusicBinding {
             // a sync or an import that takes the changes counted below reads the lists anew, and
             // one that took them before tells the change (see `token_changes`).
             let epoch = self.lists.kept.leave_reads();
+            // So are the reads whose results the catalog keeps, as the songs the binding knows:
+            // what they read is not kept, while what was kept stays (see `AppleCatalog::generation`).
+            self.catalog().generation += 1;
             self.token_changes.fetch_add(1, Ordering::SeqCst);
             Some(epoch)
         } else {
@@ -1836,7 +1841,7 @@ impl AppleMusicBinding {
     /// `own`, the library's songs as Apple lists them, with the songs Rune holds in the library
     /// after them (see `apple_music_held`), each on the library's album of its catalog album as
     /// the albums are kept. This is the song list the binding knows from then on, unless the
-    /// account signed out since `generation`, taken before `own` was.
+    /// account signed out, or other tokens signed in, since `generation`, taken before `own` was.
     async fn with_held_songs(&self, own: Arc<AppleSongs>, generation: u64) -> Arc<AppleSongs> {
         let held = apple_music_held::held(self).await;
         // A look at the kept albums reads them again in the background once they are old, so they
