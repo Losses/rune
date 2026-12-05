@@ -289,6 +289,16 @@ pub struct AppleMusicSyncSummary {
     /// Apple Music playlist was not found yet: they are not synced, nor asked for again, until
     /// Apple Music lists what it made.
     pub waiting_playlists: Vec<String>,
+    /// The groups of the playlist folders Apple Music was asked to make without an answer,
+    /// whose folder was not found yet: the Rune playlists of each are not made on Apple Music,
+    /// nor the folder asked for again, until Apple Music lists it. A playlist moved to another
+    /// group in Rune no longer waits for it.
+    pub waiting_folders: Vec<String>,
+    /// Whether the playlist that holds the catalog songs of Rune's mixes was asked of Apple Music
+    /// without an answer, and was not found yet: those songs are not synced, nor the playlist
+    /// asked for again, until Apple Music lists it. Turning off the sync of mixes forgets the
+    /// request.
+    pub waiting_mixes_playlist: bool,
 }
 
 /// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of

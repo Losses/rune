@@ -1148,7 +1148,9 @@ impl<'a> SyncRun<'a> {
                     "An Apple Music playlist folder asked for is not listed as made yet; its \
                      playlists are made later"
                 );
-                bump(&mut self.summary.failed_items, 1);
+                if !self.summary.waiting_folders.contains(&group) {
+                    self.summary.waiting_folders.push(group);
+                }
                 return Ok(None);
             }
             self.check()?;
@@ -2110,6 +2112,13 @@ impl<'a> SyncRun<'a> {
     async fn hold_catalog_songs(&mut self, seen: &Seen) -> Result<(), Stop> {
         let binding = self.binding;
         if !settings::sync_mixes(binding).await {
+            // The user gave up waiting for the playlist asked for: it is asked for again once
+            // mixes sync again, unless Apple lists it by then, as one Rune made (see
+            // `is_holding_playlist`). The songs sent to it alone are sent again then.
+            let next = self.next();
+            if next.holding_asked.take().is_some() && next.holding_playlist_id.is_none() {
+                next.holding_sent.clear();
+            }
             return Ok(());
         }
         let keys = &seen.keys;
@@ -2195,6 +2204,17 @@ impl<'a> SyncRun<'a> {
                 }
             }
         }
+        // One asked for without an answer may be there: none is asked for again until Apple
+        // lists it, and the songs of mixes wait for it, which the user is told of, the songs
+        // sent with the request too.
+        if holding.is_none() && self.next().holding_asked.is_some() {
+            log::info!(
+                "The Apple Music playlist of Rune's mixes asked for is not listed yet; it is \
+                 appended to once it is"
+            );
+            self.summary.waiting_mixes_playlist = true;
+            return Ok(());
+        }
         let sent_before = self.next().holding_sent.clone();
         let (wanted_keys, wanted): (Vec<String>, Vec<TrackRef>) = candidates
             .into_iter()
@@ -2228,16 +2248,6 @@ impl<'a> SyncRun<'a> {
                     .await?;
             }
             None => {
-                // One asked for without an answer may be there: none is asked for again until
-                // Apple lists it.
-                if self.next().holding_asked.is_some() {
-                    log::info!(
-                        "The Apple Music playlist of Rune's mixes asked for is not listed yet; it \
-                         is appended to once it is"
-                    );
-                    bump(&mut self.summary.failed_items, 1);
-                    return Ok(());
-                }
                 self.check()?;
                 self.writer()?;
                 // Noted on disk as asked for, with the songs it is asked with, before it is

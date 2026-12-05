@@ -5768,9 +5768,10 @@ async fn a_folder_asked_for_without_an_answer_is_not_asked_for_again() {
     let (failure, _) = sync(&binding).await;
     assert_eq!(failure, None);
     assert_eq!(asked_folders(), 1);
-    // Apple does not list it yet.
-    let (failure, _) = sync(&binding).await;
+    // Apple does not list it yet: the user is told the folder is waited for.
+    let (failure, summary) = sync(&binding).await;
     assert_eq!(failure, None);
+    assert_eq!(summary.waiting_folders, ["Work"], "{summary:?}");
     assert_eq!(asked_folders(), 1);
     assert!(
         apple
@@ -5788,6 +5789,7 @@ async fn a_folder_asked_for_without_an_answer_is_not_asked_for_again() {
     apple.makes_playlist("p.calm");
     let summary = synced(&binding).await;
     assert_eq!(summary.playlists_created, 2, "{summary:?}");
+    assert!(summary.waiting_folders.is_empty(), "{summary:?}");
     assert_eq!(asked_folders(), 1);
     let made = apple.server.seen_for("POST", "/v1/me/library/playlists");
     assert!(
@@ -5931,9 +5933,61 @@ async fn the_playlist_of_mixes_asked_on_an_empty_library_is_not_asked_again_unde
     assert_eq!(failure, None);
     assert_eq!(apple.server.seen_for("POST", made).len(), 1);
     binding.sign_in(Tokens::new(DEVELOPER_TOKEN, "user-token-again").unwrap());
-    let (failure, _) = sync(&binding).await;
+    let (failure, summary) = sync(&binding).await;
     assert_eq!(failure, None);
+    assert!(summary.waiting_mixes_playlist, "{summary:?}");
     assert_eq!(apple.server.seen_for("POST", made).len(), 1);
+}
+
+/// The user is told of the playlist of mixes waited for, and stops waiting for it by turning
+/// off the sync of mixes: once they turn it on again, it is asked for again.
+#[tokio::test]
+async fn turning_off_the_sync_of_mixes_stops_waiting_for_the_playlist_of_mixes_asked_for() {
+    let apple = Apple::start().await;
+    let (_dir, binding) = signed_in(&apple);
+    binding
+        .rune_mixes
+        .create(
+            "Mix",
+            "Favorite",
+            None,
+            vec![StoredQuery {
+                operator: "lib::track".into(),
+                parameter: "catalog:900".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    settings::set_sync_mixes(&binding, true).await.unwrap();
+    let made = "/v1/me/library/playlists";
+    apple.server.set(
+        "POST",
+        made,
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let _ = sync(&binding).await;
+    let (_, summary) = sync(&binding).await;
+    assert!(summary.waiting_mixes_playlist, "{summary:?}");
+    assert_eq!(apple.server.seen_for("POST", made).len(), 1);
+    settings::set_sync_mixes(&binding, false).await.unwrap();
+    let summary = synced(&binding).await;
+    assert!(!summary.waiting_mixes_playlist, "{summary:?}");
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert_eq!(state.holding_asked, None);
+    assert!(state.holding_sent.is_empty());
+    settings::set_sync_mixes(&binding, true).await.unwrap();
+    apple.server.set(
+        "POST",
+        made,
+        Reply::json_status(
+            201,
+            json!({"data": [{"id": "p.hold", "type": "library-playlists",
+                "attributes": {"canEdit": true}}]}),
+        ),
+    );
+    let summary = synced(&binding).await;
+    assert_eq!(summary.holding_tracks_pushed, 1, "{summary:?}");
+    assert_eq!(apple.server.seen_for("POST", made).len(), 2);
 }
 
 /// Owner R4 #4, CodeRabbit 4798947567: an import resumed under a new token, after the user

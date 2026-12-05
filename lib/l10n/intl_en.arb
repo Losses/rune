@@ -2440,6 +2440,19 @@
       }
     }
   },
+  "appleMusicSyncWaitingFolders": "{count, plural, one{Rune asked Apple Music to make this folder, but Apple Music has not shown it yet, so the playlists in it are not made on Apple Music: {names}. They are made once Apple Music shows it. To stop waiting, move them to another group in Rune.} other{Rune asked Apple Music to make these folders, but Apple Music has not shown them yet, so the playlists in them are not made on Apple Music: {names}. They are made once Apple Music shows them. To stop waiting, move them to another group in Rune.}}",
+  "@appleMusicSyncWaitingFolders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingMixesPlaylist": "Rune asked Apple Music to make the Rune Mixes playlist, but Apple Music has not shown it yet, so the songs of your mixes are not synced. They sync once Apple Music shows it. To stop waiting, turn off Sync Mixes to Apple Music.",
+  "@appleMusicSyncWaitingMixesPlaylist": {},
   "assistantNothingPlaying": "Nothing is playing right now.",
   "@assistantNothingPlaying": {
     "description": "The assistant media card when no track is playing."

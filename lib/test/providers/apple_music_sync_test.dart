@@ -30,6 +30,8 @@ const _summary = AppleMusicSyncSummary(
   accountChanged: false,
   unconfirmedTracks: 0,
   waitingPlaylists: [],
+  waitingFolders: [],
+  waitingMixesPlaylist: false,
 );
 
 SyncAppleMusicLibraryResponse _response([AppleMusicSyncFailure? failure]) =>
@@ -185,11 +187,7 @@ void main() {
     // Saved here, it is shown before the record catches up.
     expect(manager.appleMusicSyncMixes('a', false), isTrue);
 
-    final failed = manager.setAppleMusicSyncMixes(
-      'a',
-      false,
-      recorded: false,
-    );
+    final failed = manager.setAppleMusicSyncMixes('a', false, recorded: false);
     saving.removeAt(0).completeError(TimeoutException('no answer'));
     await expectLater(failed, throwsA(isA<TimeoutException>()));
     expect(manager.isSavingAppleMusicSyncMixes('a'), isFalse);
