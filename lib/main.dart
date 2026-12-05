@@ -134,10 +134,8 @@ void main(List<String> arguments) async {
   // The desktop agent lives in a second Flutter window. The windowing API is
   // experimental and off by default; turn it on before the binding starts so
   // the agent window can be created. The kiosk's headless Linux has no display
-  // server and no second window. Linux is excluded entirely: the 3.50.1 GTK
-  // embedder's multi-window subsurface path never delivers a frame (it times
-  // out at 0x0) and enabling it blanks the main window too.
-  if (isDesktop && !isHeadlessLinux && !Platform.isLinux) {
+  // server and no second window.
+  if (isDesktop && !isHeadlessLinux) {
     isWindowingEnabled = true;
   }
   WidgetsFlutterBinding.ensureInitialized();
@@ -420,9 +418,8 @@ void main(List<String> arguments) async {
   // The desktop agent watches the music from its own transparent window beside
   // the main one. It opens after the main window so it never takes the focus.
   // The Assistant settings page drives the enable setting live from here,
-  // where the main window's playback provider is in scope. Linux is excluded
-  // because the experimental multi-window API blanks the renderer there.
-  if (isDesktop && !isHeadlessLinux && !Platform.isLinux) {
+  // where the main window's playback provider is in scope.
+  if (isDesktop && !isHeadlessLinux) {
     Future<void> openAgent() async {
       final skin =
           await settingsManager.getValue<String>(kAgentSkinKey) ??
@@ -493,103 +490,109 @@ void mainLoop(
   required PlaybackStatusProvider playbackStatus,
   required PlayingItemCapabilitiesProvider playingItemCapabilities,
 }) {
+  final mainApp = MultiProvider(
+    providers: [
+      ChangeNotifierProvider.value(value: appScale),
+      Provider(
+        lazy: false,
+        create: (_) => peerSyncNotification,
+        dispose: (_, notification) => notification.dispose(),
+      ),
+      ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
+      ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
+      ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => RendererAttachmentProvider(),
+      ),
+      // After the renderer attachment: the system volume stands in only without a renderer.
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (context) => VolumeProvider(
+          renderers: context.read<RendererAttachmentProvider>(),
+        ),
+      ),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => RequestCapabilitiesProvider(),
+      ),
+      ChangeNotifierProvider.value(value: playingItemCapabilities),
+      ChangeNotifierProvider(lazy: false, create: (_) => ControllersProvider()),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (context) =>
+            ScreenSizeProvider(context.read<AppScaleProvider>()),
+      ),
+      ChangeNotifierProvider.value(value: playbackStatus),
+      ChangeNotifierProvider.value(value: libraryRegistry),
+      Provider(create: (_) => LocalFolderPickerProvider()),
+      // The hub keeps the sign-ins made on this device in memory only, so
+      // they are made again at every start, before the library open last is
+      // opened again.
+      Provider(
+        lazy: false,
+        create: (context) => DeviceSignIns(
+          context.read<LibraryRegistryProvider>(),
+          methods: platformSignInMethods,
+        )..signInAtStartup(),
+      ),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (context) => LibraryOpenStateProvider(
+          initialPath,
+          context.read<LibraryRegistryProvider>(),
+          beforeOpen: context.read<DeviceSignIns>().readyForStartup,
+        ),
+      ),
+      ChangeNotifierProxyProvider<ScreenSizeProvider, ResponsiveProvider>(
+        create: (context) =>
+            ResponsiveProvider(context.read<ScreenSizeProvider>()),
+        update: (context, screenSizeProvider, previous) =>
+            previous ?? ResponsiveProvider(screenSizeProvider),
+      ),
+      ChangeNotifierProvider(create: (_) => $router),
+      ChangeNotifierProvider(create: (_) => licenseProvider),
+      ChangeNotifierProvider(create: (_) => BroadcastProvider()),
+      ChangeNotifierProvider(create: (_) => FullScreenProvider()),
+      ChangeNotifierProvider(create: (_) => VisualizerScenesProvider()),
+      ChangeNotifierProvider(create: (_) => VisualizerTierProvider()),
+      ChangeNotifierProxyProvider2<
+        PlaybackStatusProvider,
+        VisualizerScenesProvider,
+        VisualizerLabProvider
+      >(
+        lazy: false,
+        create: (_) => VisualizerLabProvider(),
+        update: (_, status, scenes, previous) => previous!
+          ..attachStatus(status)
+          ..attachGpu(scenes.gpu),
+      ),
+      ChangeNotifierProvider(create: (_) => LibraryHomeProvider()),
+      // Eager, so the peer metadata sync statuses are tracked from startup
+      // and not only once a page reads the provider.
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => LibraryManagerProvider(),
+      ),
+      ChangeNotifierProvider(create: (_) => PlaybackControllerProvider()),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => LinuxCustomWindowControlsProvider()
+          ..initializeWithValue(linuxCustomWindowControls)
+          ..initialize(),
+      ),
+    ],
+    child: const Rune(),
+  );
+  // The agent window renders as a side view of this same root tree. A second
+  // runApp/runWidget would replace the root and detach the main window's view,
+  // blanking both windows, so the agent joins through a ViewAnchor instead. The
+  // main app widget is held constant so toggling the agent never rebuilds it.
   runApp(
-    MultiProvider(
-      providers: [
-        ChangeNotifierProvider.value(value: appScale),
-        Provider(
-          lazy: false,
-          create: (_) => peerSyncNotification,
-          dispose: (_, notification) => notification.dispose(),
-        ),
-        ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
-        ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
-        ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => RendererAttachmentProvider(),
-        ),
-        // After the renderer attachment: the system volume stands in only without a renderer.
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (context) => VolumeProvider(
-            renderers: context.read<RendererAttachmentProvider>(),
-          ),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => RequestCapabilitiesProvider(),
-        ),
-        ChangeNotifierProvider.value(value: playingItemCapabilities),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => ControllersProvider(),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (context) =>
-              ScreenSizeProvider(context.read<AppScaleProvider>()),
-        ),
-        ChangeNotifierProvider.value(value: playbackStatus),
-        ChangeNotifierProvider.value(value: libraryRegistry),
-        Provider(create: (_) => LocalFolderPickerProvider()),
-        // The hub keeps the sign-ins made on this device in memory only, so
-        // they are made again at every start, before the library open last is
-        // opened again.
-        Provider(
-          lazy: false,
-          create: (context) => DeviceSignIns(
-            context.read<LibraryRegistryProvider>(),
-            methods: platformSignInMethods,
-          )..signInAtStartup(),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (context) => LibraryOpenStateProvider(
-            initialPath,
-            context.read<LibraryRegistryProvider>(),
-            beforeOpen: context.read<DeviceSignIns>().readyForStartup,
-          ),
-        ),
-        ChangeNotifierProxyProvider<ScreenSizeProvider, ResponsiveProvider>(
-          create: (context) =>
-              ResponsiveProvider(context.read<ScreenSizeProvider>()),
-          update: (context, screenSizeProvider, previous) =>
-              previous ?? ResponsiveProvider(screenSizeProvider),
-        ),
-        ChangeNotifierProvider(create: (_) => $router),
-        ChangeNotifierProvider(create: (_) => licenseProvider),
-        ChangeNotifierProvider(create: (_) => BroadcastProvider()),
-        ChangeNotifierProvider(create: (_) => FullScreenProvider()),
-        ChangeNotifierProvider(create: (_) => VisualizerScenesProvider()),
-        ChangeNotifierProvider(create: (_) => VisualizerTierProvider()),
-        ChangeNotifierProxyProvider2<
-          PlaybackStatusProvider,
-          VisualizerScenesProvider,
-          VisualizerLabProvider
-        >(
-          lazy: false,
-          create: (_) => VisualizerLabProvider(),
-          update: (_, status, scenes, previous) => previous!
-            ..attachStatus(status)
-            ..attachGpu(scenes.gpu),
-        ),
-        ChangeNotifierProvider(create: (_) => LibraryHomeProvider()),
-        // Eager, so the peer metadata sync statuses are tracked from startup
-        // and not only once a page reads the provider.
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => LibraryManagerProvider(),
-        ),
-        ChangeNotifierProvider(create: (_) => PlaybackControllerProvider()),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => LinuxCustomWindowControlsProvider()
-            ..initializeWithValue(linuxCustomWindowControls)
-            ..initialize(),
-        ),
-      ],
-      child: const Rune(),
+    ListenableBuilder(
+      listenable: $agentWindowHost,
+      builder: (_, __) =>
+          ViewAnchor(view: $agentWindowHost.window, child: mainApp),
     ),
   );
 }
@@ -1020,7 +1023,8 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     );
     await VisualizerShaderWarmup.instance.start(
       tier: tierProvider.effectiveTier,
-      disabledScenePaths: scenesProvider?.disabledScenePaths ?? const <String>{},
+      disabledScenePaths:
+          scenesProvider?.disabledScenePaths ?? const <String>{},
       buildSignature: executableBuildSignature(),
     );
   }

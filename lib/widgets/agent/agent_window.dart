@@ -26,6 +26,37 @@ import 'agent_groove.dart';
 /// later package can dismiss it or attach its pointer and focus listeners.
 AgentWindow? $agentWindow;
 
+/// Holds the agent window's [Window] widget so the main app can render it as a
+/// side view of its own root tree.
+///
+/// Flutter's binding has a single root element: a second `runWidget`/`runApp`
+/// call replaces the first tree and detaches its view, so the agent window must
+/// join the main window's tree through a [ViewAnchor] instead of booting its own
+/// root. The main app listens to this host and mounts [window] in the anchor's
+/// view slot; the agent window sets it on open and clears it on dispose.
+class AgentWindowHost extends ChangeNotifier {
+  Widget? _window;
+
+  /// The agent window's widget to render beside the main window, or null.
+  Widget? get window => _window;
+
+  /// Mount [window] as the agent's side view.
+  void attach(Widget window) {
+    _window = window;
+    notifyListeners();
+  }
+
+  /// Drop the agent's side view from the tree.
+  void detach() {
+    if (_window == null) return;
+    _window = null;
+    notifyListeners();
+  }
+}
+
+/// The host the main app's root [ViewAnchor] reads to show the agent window.
+final AgentWindowHost $agentWindowHost = AgentWindowHost();
+
 /// Open the desktop agent window on a desktop that can show a second window.
 /// Does nothing on the kiosk's headless Linux or off desktop. [status] is the
 /// main window's playback provider, shared so the agent reads the same track.
@@ -74,7 +105,9 @@ class AgentWindow {
   StreamSubscription? _announceSetting;
   StreamSubscription<CharacterFrameSignal>? _commandFrames;
   native.ListenerId? _nativeListener;
-  AgentWindowLayout _layout = agentWindowLayout(characterSize: kAgentWindowSize);
+  AgentWindowLayout _layout = agentWindowLayout(
+    characterSize: kAgentWindowSize,
+  );
   bool _announceEnabled = false;
 
   /// The screen point, in logical pixels, where the character rested when the
@@ -123,7 +156,10 @@ class AgentWindow {
 
   AgentWindow._();
 
-  Future<void> _open(PlaybackStatusProvider status, String characterName) async {
+  Future<void> _open(
+    PlaybackStatusProvider status,
+    String characterName,
+  ) async {
     _characterName = characterName;
     final character = await Characters().load(characterName);
     _character = character;
@@ -154,7 +190,7 @@ class AgentWindow {
     _commandFrames = character.frames.listen(_onCommandFrame);
 
     final locale = _agentLocale();
-    runWidget(
+    $agentWindowHost.attach(
       Window(
         controller: controller,
         child: AgentApp(
@@ -317,8 +353,7 @@ class AgentWindow {
     if (display == null) return;
     final scale = display.scaleFactor;
     final origin = originForCharacterTarget(
-      target: window.position.toOffset() +
-          _layout.characterBox.center * scale,
+      target: window.position.toOffset() + _layout.characterBox.center * scale,
       layout: _layout,
       scaleFactor: scale,
       area: display.workArea.toRect(),
@@ -373,6 +408,9 @@ class AgentWindow {
     if (_disposed) return;
     _disposed = true;
     if ($agentWindow == this) $agentWindow = null;
+    // Drop the side view first; the awaits below let the tree unmount it before
+    // the controller destroys the native window at the end.
+    $agentWindowHost.detach();
 
     _bubble.removeListener(_onBubbleChanged);
     _groove?.dispose();
