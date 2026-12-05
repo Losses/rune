@@ -1929,5 +1929,20 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM はスキップされたため、未使用領域が残っている可能性があります。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "VACUUM が実行されなかった場合にメンテナンス結果へ追加される行。"
-  }
+  },
+  "assistantNothingPlaying": "現在再生中の曲はありません。",
+  "assistantOptionsPrompt": "何をしましょうか？",
+  "assistantOptionDance": "音楽に合わせて踊る",
+  "assistantOptionNap": "昼寝する",
+  "assistantOptionAnnounce": "曲の切り替えを知らせる",
+  "assistantAnnounceTrack": "再生中：{artist} の {title}",
+  "assistantAnnounceTrackNoArtist": "再生中：{title}",
+  "assistant": "アシスタント",
+  "assistantSubtitle": "プレイヤーの傍らにいるデスクトップエージェント。",
+  "assistantEnable": "デスクトップエージェントを表示",
+  "assistantEnableSubtitle": "キャラクターが音楽を見守る透明なウィンドウ。",
+  "assistantCharacter": "キャラクター",
+  "assistantCharacterSubtitle": "エージェントのウィンドウが描くキャラクター。",
+  "assistantAnnounce": "曲の切り替えを知らせる",
+  "assistantAnnounceSubtitle": "新しい曲のタイトルとアーティストを吹き出しで知らせます。"
 }

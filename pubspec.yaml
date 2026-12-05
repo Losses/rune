@@ -77,6 +77,7 @@ dependencies:
   bitsdojo_window: ^0.1.6
   flutter_window_close: ^1.2.0
   window_manager: ^0.7.2
+  nativeapi: ^0.6.3
   flutter_staggered_grid_view: ^0.7.0
   local_notifier: ^0.1.6
   system_tray:
@@ -147,6 +148,7 @@ flutter:
     - lib/shaders/visualizer/armillary.frag
     - lib/shaders/visualizer/armillary_lite.frag
     - lib/shaders/visualizer/bellamy.frag
+    - lib/shaders/assistant/bellamy_assistant.frag
     - lib/shaders/visualizer/crt_wall_scope.frag
     - lib/shaders/visualizer/crt_wall_view.frag
     - lib/shaders/visualizer/crt_wall_view_lite.frag

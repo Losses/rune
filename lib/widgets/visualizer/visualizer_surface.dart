@@ -22,6 +22,11 @@ const int _engineTickFps = 60;
 class VisualizerSurface extends StatefulWidget {
   final VisualizerController controller;
 
+  /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
+  /// surface starts and stops it, and the desktop assistant's groove starts it only
+  /// while none is mounted (see `AssistantGroove`).
+  static int active = 0;
+
   const VisualizerSurface({super.key, required this.controller});
 
   @override
@@ -61,6 +66,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   @override
   void initState() {
     super.initState();
+    VisualizerSurface.active += 1;
     _scenes = context.read<VisualizerScenesProvider>();
     _tierProvider = context.read<VisualizerTierProvider>();
     _controller.attach(resumesScene: _scenes.resumesScene);
@@ -218,6 +224,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   @override
   void dispose() {
     _disposed = true;
+    VisualizerSurface.active -= 1;
     WidgetsBinding.instance.removeObserver(this);
     _sleep.cancel();
     _ticker.stop();

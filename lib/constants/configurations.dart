@@ -234,3 +234,20 @@ const kVisualizerShadersWarmedKey = 'visualizer_shaders_warmed';
 const kInterfaceScaleKey = 'interface_scale';
 
 const kOfflineCleanupDefaultKey = "offline_cleanup_default";
+
+/// Whether the desktop assistant opens beside the main window. On by default so
+/// existing installs keep the assistant; the Assistant settings page writes it and
+/// the app opens or closes the assistant window as it changes.
+const kAssistantEnabledKey = 'assistant_enabled';
+
+/// The character the desktop assistant draws. The Assistant settings page writes
+/// it; the assistant reads it when it opens.
+const kAssistantSkinKey = 'assistant_skin';
+
+/// The assistant character used when no skin is stored.
+const kAssistantDefaultSkin = 'Bellamy';
+
+/// Whether the desktop assistant announces each new track's title and artist in its
+/// bubble. Off by default; the Assistant settings page and the assistant's options
+/// bubble both write it.
+const kAssistantAnnounceTrackKey = 'assistant_announce_track';

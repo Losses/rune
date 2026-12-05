@@ -1870,5 +1870,20 @@
   "databaseMaintenanceVacuumSkipped": "VACUUM을 건너뛰었으므로 미사용 공간이 남아 있을 수 있습니다.",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "VACUUM이 실행되지 않았을 때 유지 관리 결과에 추가되는 줄."
-  }
+  },
+  "assistantNothingPlaying": "지금 재생 중인 곡이 없습니다.",
+  "assistantOptionsPrompt": "무엇을 할까요?",
+  "assistantOptionDance": "음악에 맞춰 춤추기",
+  "assistantOptionNap": "낮잠 자기",
+  "assistantOptionAnnounce": "곡 변경 알리기",
+  "assistantAnnounceTrack": "재생 중: {artist}의 {title}",
+  "assistantAnnounceTrackNoArtist": "재생 중: {title}",
+  "assistant": "어시스턴트",
+  "assistantSubtitle": "플레이어 옆의 데스크톱 에이전트.",
+  "assistantEnable": "데스크톱 에이전트 표시",
+  "assistantEnableSubtitle": "캐릭터가 음악을 지켜보는 투명 창.",
+  "assistantCharacter": "캐릭터",
+  "assistantCharacterSubtitle": "에이전트 창이 그리는 캐릭터.",
+  "assistantAnnounce": "곡 변경 알리기",
+  "assistantAnnounceSubtitle": "새 곡의 제목과 아티스트를 말풍선으로 알립니다."
 }

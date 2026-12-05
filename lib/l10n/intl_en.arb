@@ -2304,5 +2304,78 @@
   "syncInterruptedTimeout": "Android ended background sync at its daily time limit for data sync. Bring Rune to the foreground and the limit resets.",
   "@syncInterruptedTimeout": {
     "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
+  },
+  "assistantNothingPlaying": "Nothing is playing right now.",
+  "@assistantNothingPlaying": {
+    "description": "The assistant media card when no track is playing."
+  },
+  "assistantOptionsPrompt": "What would you like me to do?",
+  "@assistantOptionsPrompt": {
+    "description": "The prompt at the top of the assistant options bubble."
+  },
+  "assistantOptionDance": "Dance along to the music",
+  "@assistantOptionDance": {
+    "description": "Agent option: keep dancing to the music."
+  },
+  "assistantOptionNap": "Take a nap",
+  "@assistantOptionNap": {
+    "description": "Agent option: play the sleep animation."
+  },
+  "assistantOptionAnnounce": "Announce track changes",
+  "@assistantOptionAnnounce": {
+    "description": "Agent option checkbox: announce track changes."
+  },
+  "assistantAnnounceTrack": "Now playing: {title} by {artist}",
+  "@assistantAnnounceTrack": {
+    "description": "The assistant announcement of a new track with its artist.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "assistantAnnounceTrackNoArtist": "Now playing: {title}",
+  "@assistantAnnounceTrackNoArtist": {
+    "description": "The assistant announcement of a new track without an artist.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "assistant": "Assistant",
+  "@assistant": {
+    "description": "Settings page and navigation title of the desktop assistant."
+  },
+  "assistantSubtitle": "The desktop assistant beside the player.",
+  "@assistantSubtitle": {
+    "description": "Settings navigation subtitle of the desktop assistant page."
+  },
+  "assistantEnable": "Show the desktop assistant",
+  "@assistantEnable": {
+    "description": "Settings toggle: open the desktop assistant window."
+  },
+  "assistantEnableSubtitle": "A transparent window with the character watching the music.",
+  "@assistantEnableSubtitle": {
+    "description": "Settings toggle subtitle: open the desktop assistant window."
+  },
+  "assistantCharacter": "Character",
+  "@assistantCharacter": {
+    "description": "Settings picker: the assistant character."
+  },
+  "assistantCharacterSubtitle": "The character the assistant window draws.",
+  "@assistantCharacterSubtitle": {
+    "description": "Settings picker subtitle: the assistant character."
+  },
+  "assistantAnnounce": "Announce track changes",
+  "@assistantAnnounce": {
+    "description": "Settings toggle: announce track changes."
+  },
+  "assistantAnnounceSubtitle": "The assistant says each new track’s title and artist in its bubble.",
+  "@assistantAnnounceSubtitle": {
+    "description": "Settings toggle subtitle: announce track changes."
   }
 }

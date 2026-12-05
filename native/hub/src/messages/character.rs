@@ -1,8 +1,8 @@
-//! The desktop pet's bridge to Dart, in the shape of the Microsoft Agent character object.
+//! The desktop assistant's bridge to Dart, in the shape of the Microsoft Agent character object.
 //!
 //! A command tells a character to do something now. The runtime queues it and answers with its
 //! handle. The character's own clock drives events and frames out through signals. That clock runs
-//! regardless of the visualizer worker's playing and visible gates. The pet window draws the pose a
+//! regardless of the visualizer worker's playing and visible gates. The assistant window draws the pose a
 //! frame carries, and the window package maps a `MoveTo` or `GestureAt` point onto the screen.
 
 use rinf::{DartSignal, RustSignal, SignalPiece};
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum CharacterRequestType {
     Play,
     MoveTo,
+    GestureAt,
     Speak,
     Think,
     Wait,
@@ -24,6 +25,7 @@ impl From<::visualizer::RequestType> for CharacterRequestType {
         match value {
             ::visualizer::RequestType::Play => Self::Play,
             ::visualizer::RequestType::MoveTo => Self::MoveTo,
+            ::visualizer::RequestType::GestureAt => Self::GestureAt,
             ::visualizer::RequestType::Speak => Self::Speak,
             ::visualizer::RequestType::Think => Self::Think,
             ::visualizer::RequestType::Wait => Self::Wait,
@@ -83,8 +85,8 @@ pub enum CharacterCommand {
     Think { text: String },
     /// Travel to a point. The window package turns the point into a place on the screen.
     MoveTo { x: f32, y: f32 },
-    /// Gesture toward a point. Until the window package maps screen coordinates and adds the
-    /// gesture itself, this travels toward the point as a `MoveTo` does.
+    /// Gesture toward a point: the character turns to face the point and reaches toward it
+    /// without travelling.
     GestureAt { x: f32, y: f32 },
     /// Hold the queue until the request `target` reaches a terminal state.
     Wait { target: u64 },
@@ -154,7 +156,7 @@ pub struct CharacterCommandResponse {
     pub call_id: Option<u64>,
 }
 
-/// Read a character's properties and the animation names its catalog declares. The pet's width and
+/// Read a character's properties and the animation names its catalog declares. The assistant's width and
 /// height belong to the window that draws it, and its speed and popup commands come in a later
 /// package, so none of those are read here.
 #[derive(Serialize, Deserialize, DartSignal)]
@@ -189,7 +191,9 @@ pub struct CharacterEventSignal {
 
 /// One tick's pose for the renderer: the body's and the head's offsets in the original's pixels,
 /// the expression flags, the ears' turns and the wool's spin, with the character's place, state and
-/// visibility beside them. The window package draws this and maps the place onto the screen.
+/// visibility beside them. `facing` is -1 left (the art's natural facing) or 1 right; the renderer
+/// mirrors the art when it faces right. The window package draws this and maps the place onto the
+/// screen.
 #[derive(Serialize, Deserialize, RustSignal, Clone, Debug, PartialEq)]
 pub struct CharacterFrameSignal {
     pub character: String,
@@ -202,6 +206,7 @@ pub struct CharacterFrameSignal {
     pub spin: i32,
     pub left: f32,
     pub top: f32,
+    pub facing: i32,
     pub state: CharacterState,
     pub visible: bool,
     pub idle_on: bool,
