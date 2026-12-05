@@ -10,6 +10,7 @@
 #include <gdk/gdkwayland.h>
 #endif
 #include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "assistant_layer_shell.h"
@@ -260,6 +261,27 @@ static void layer_shell_method_call_handler(FlMethodChannel* channel,
                               fl_value_get_float(fl_value_lookup_string(args, "y")),
                               fl_value_get_float(fl_value_lookup_string(args, "width")),
                               fl_value_get_float(fl_value_lookup_string(args, "height")));
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "set_input") == 0) {
+    FlValue* rects = fl_value_lookup_string(args, "rects");
+    std::vector<double> flat;
+    if (rects != nullptr && fl_value_get_type(rects) == FL_VALUE_TYPE_LIST) {
+      const size_t n = fl_value_get_length(rects);
+      flat.reserve(n);
+      for (size_t i = 0; i < n; i++) {
+        flat.push_back(fl_value_get_float(fl_value_get_list_value(rects, i)));
+      }
+    }
+    rune_layer_shell_set_input(window, flat.data(), flat.size() / 4);
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "detach") == 0) {
+    rune_layer_shell_detach(window);
     g_autoptr(FlValue) result = fl_value_new_bool(true);
     fl_method_call_respond(
         method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),

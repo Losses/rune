@@ -17,4 +17,16 @@ void rune_layer_shell_set_rect(GtkWindow* window,
                                double width,
                                double height);
 
+// Restricts pointer input to the given surface-local logical rects (x, y, width,
+// height quadruplets). The transparent remainder of the overlay clicks through.
+void rune_layer_shell_set_input(GtkWindow* window,
+                                const double* rects,
+                                size_t count);
+
+// Destroys the overlay role while the window's surface is still alive. Call this
+// before destroying a mapped window: GDK destroys the surface on destroy without
+// an unmap first, and a surface destroyed before its role object is a protocol
+// error. A no-op when the window was never attached.
+void rune_layer_shell_detach(GtkWindow* window);
+
 #endif  // RUNE_ASSISTANT_LAYER_SHELL_H_

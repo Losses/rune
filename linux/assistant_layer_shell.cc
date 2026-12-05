@@ -5,7 +5,9 @@
 #include <gdk/gdkwayland.h>
 #include <wayland-client.h>
 
+#include <array>
 #include <cstring>
+#include <vector>
 
 // The layer-shell protocol is not in wayland-client's generated headers, so the
 // two interfaces it needs are described here the way wayland-scanner would.
@@ -57,22 +59,32 @@ struct LayerState {
   struct zwlr_layer_surface_v1* surface;
   struct wl_callback* frame_cb;
   double x, y, width, height;
+  // wlr-layer-shell rejects any commit before the first ack_configure, so the
+  // surface stays uncommitted until a configure has been acked.
+  bool configured;
+  // Surface-local logical rects that accept pointer input; everything else on
+  // the transparent overlay clicks through to the windows below.
+  std::vector<std::array<double, 4>> input;
 };
 
 struct wl_proxy* layer_shell_global = nullptr;
+struct wl_compositor* compositor_global = nullptr;
 
 void registry_global(void* data,
                      struct wl_registry* registry,
                      uint32_t name,
                      const char* interface,
                      uint32_t version) {
-  if (strcmp(interface, "zwlr_layer_shell_v1") != 0) {
+  (void)version;
+  if (strcmp(interface, "zwlr_layer_shell_v1") == 0) {
+    auto* found = static_cast<int*>(data);
+    *found = static_cast<int>(name);
     return;
   }
-  auto* found = static_cast<int*>(data);
-  *found = static_cast<int>(name);
-  (void)registry;
-  (void)version;
+  if (strcmp(interface, "wl_compositor") == 0 && compositor_global == nullptr) {
+    compositor_global = static_cast<struct wl_compositor*>(
+        wl_registry_bind(registry, name, &wl_compositor_interface, 4));
+  }
 }
 
 void registry_global_remove(void* data,
@@ -108,6 +120,9 @@ struct wl_proxy* bind_layer_shell() {
   return layer_shell_global;
 }
 
+void arm_frame(LayerState* state);
+void apply_input(LayerState* state);
+
 void surface_configure(void* data,
                        struct zwlr_layer_surface_v1* surface,
                        uint32_t serial,
@@ -119,21 +134,34 @@ void surface_configure(void* data,
                          wl_proxy_get_version(
                              reinterpret_cast<struct wl_proxy*>(surface)),
                          0, serial);
-  (void)state;
   (void)width;
   (void)height;
+  if (state->wl_surface == nullptr) {
+    return;
+  }
+  const bool first = !state->configured;
+  state->configured = true;
+  if (first) {
+    apply_input(state);
+    arm_frame(state);
+  }
+  // The acked state only takes effect on the next commit, but committing here
+  // behind GDK's back corrupts its cairo staging bookkeeping (gtk-layer-shell
+  // issue #51). A redraw makes GDK itself attach and commit the window.
+  gtk_widget_queue_draw(GTK_WIDGET(state->window));
 }
 
 void surface_closed(void* data,
                     struct zwlr_layer_surface_v1* surface) {
   auto* state = static_cast<LayerState*>(data);
   state->surface = nullptr;
+  state->configured = false;
   if (state->frame_cb != nullptr) {
     wl_callback_destroy(state->frame_cb);
     state->frame_cb = nullptr;
   }
+  wl_proxy_destroy(reinterpret_cast<struct wl_proxy*>(surface));
   g_warning("Compositor closed the assistant layer surface");
-  (void)surface;
 }
 
 struct zwlr_layer_surface_v1_listener {
@@ -145,8 +173,6 @@ struct zwlr_layer_surface_v1_listener {
 struct zwlr_layer_surface_v1_listener surface_listener = {
     surface_configure, surface_closed};
 
-void arm_frame(LayerState* state);
-
 void frame_done(void* data, struct wl_callback* callback, uint32_t time) {
   auto* state = static_cast<LayerState*>(data);
   wl_callback_destroy(callback);
@@ -156,10 +182,11 @@ void frame_done(void* data, struct wl_callback* callback, uint32_t time) {
     return;
   }
   // The engine renders into a sync-mode wl_subsurface of this surface, whose
-  // pending state only takes effect when the parent commits. GTK never draws
-  // on the parent itself, so drive the commits from a frame callback loop.
-  wl_surface_commit(state->wl_surface);
+  // pending state only takes effect when the parent commits. GTK never redraws
+  // a static window on its own, so each frame callback queues a redraw: GDK
+  // then commits the parent itself, keeping its buffer bookkeeping intact.
   arm_frame(state);
+  gtk_widget_queue_draw(GTK_WIDGET(state->window));
 }
 
 const struct wl_callback_listener frame_listener = {frame_done};
@@ -184,7 +211,25 @@ void send_rect(LayerState* state) {
   wl_proxy_marshal_flags(proxy, 0, nullptr, version, 0,
                          static_cast<uint32_t>(state->width),
                          static_cast<uint32_t>(state->height));
-  wl_surface_commit(state->wl_surface);
+  // No commit here: wlr-layer-shell only accepts a commit after the configure
+  // these requests provoke has been acked, which surface_configure does.
+}
+
+// Restrict pointer input to the character and bubble boxes; the transparent
+// remainder of the overlay must click through. An empty list means no input at
+// all, a null region would mean the whole surface.
+void apply_input(LayerState* state) {
+  if (state->wl_surface == nullptr || compositor_global == nullptr) {
+    return;
+  }
+  struct wl_region* region = wl_compositor_create_region(compositor_global);
+  for (const auto& rect : state->input) {
+    wl_region_add(region, static_cast<int32_t>(rect[0]),
+                  static_cast<int32_t>(rect[1]), static_cast<int32_t>(rect[2]),
+                  static_cast<int32_t>(rect[3]));
+  }
+  wl_surface_set_input_region(state->wl_surface, region);
+  wl_region_destroy(region);
 }
 
 void on_realize(GtkWidget* widget, gpointer data) {
@@ -192,11 +237,13 @@ void on_realize(GtkWidget* widget, gpointer data) {
   gdk_wayland_window_set_use_custom_surface(gtk_widget_get_window(widget));
 }
 
-void on_map(GtkWidget* widget, gpointer data) {
-  auto* state = static_cast<LayerState*>(data);
-  struct wl_surface* surface =
-      gdk_wayland_window_get_wl_surface(gtk_widget_get_window(widget));
-  state->wl_surface = surface;
+// Gives the surface its overlay role and waits for the first configure. GDK
+// attaches a buffer and commits as soon as the window maps, and wlr-layer-shell
+// rejects any commit before the first ack_configure, so the role and its ack
+// must both exist before the map: the roundtrip here dispatches the configure
+// and acks it while the window is still unmapped.
+void create_role(LayerState* state) {
+  struct wl_surface* surface = state->wl_surface;
   // GDK may have attached a buffer while showing the window; a role cannot be
   // given to a surface that carries one.
   wl_surface_attach(surface, nullptr, 0, 0);
@@ -218,41 +265,86 @@ void on_map(GtkWidget* widget, gpointer data) {
   wl_proxy_marshal_flags(proxy, 1, nullptr, version, 0,
                          kAnchorTopLeft);
   send_rect(state);
+  // The compositor answers the first configure only after a commit, and a
+  // commit carrying a buffer before that configure is a protocol error. This
+  // commit carries the null buffer attached above, so it is the legal one.
   wl_surface_commit(surface);
-  // The configure is acked asynchronously in surface_configure; blocking on a
-  // roundtrip here would fight GDK's own read preparation on this display.
-  arm_frame(state);
+  wl_display_roundtrip(
+      gdk_wayland_display_get_wl_display(gdk_display_get_default()));
 }
 
-void on_unmap(GtkWidget* widget, gpointer data) {
+// GDK installs its own whole-surface input region while mapping, which would
+// undo the click-through region; re-apply ours once the map has settled.
+gboolean apply_input_idle(gpointer data) {
   auto* state = static_cast<LayerState*>(data);
+  if (state->surface != nullptr && state->wl_surface != nullptr &&
+      state->configured) {
+    apply_input(state);
+    gtk_widget_queue_draw(GTK_WIDGET(state->window));
+  }
+  return G_SOURCE_REMOVE;
+}
+
+// GDK recomputes the input region from its own (offset) view of the child
+// allocation when the window is sized, after the size-allocate handlers run;
+// that region lands partly outside the surface and steals the click-through.
+// An idle scheduled here re-applies our rects once GDK has had its last word.
+void on_size_allocate(GtkWidget* widget, GdkRectangle* allocation,
+                      gpointer data) {
   (void)widget;
-  // GDK's hide path has already destroyed the wl_surface, which takes the
-  // layer surface and the frame callback with it; only free the client proxies.
+  (void)allocation;
+  auto* state = static_cast<LayerState*>(data);
+  if (state->surface != nullptr && state->wl_surface != nullptr &&
+      state->configured) {
+    g_idle_add(apply_input_idle, state);
+  }
+}
+
+void on_map(GtkWidget* widget, gpointer data) {
+  auto* state = static_cast<LayerState*>(data);
+  state->wl_surface =
+      gdk_wayland_window_get_wl_surface(gtk_widget_get_window(widget));
+  // A re-map after an unmap finds the role destroyed; build it again before
+  // GDK's map-time commit.
+  if (state->surface == nullptr && state->wl_surface != nullptr) {
+    create_role(state);
+  }
+  g_idle_add(apply_input_idle, state);
+}
+
+// Destroys the frame callback and the layer role while the wl_surface is still
+// alive. wlr-layer-shell requires the role object to die before its surface, so
+// this must run before GDK destroys the surface (on unmap, or on an explicit
+// detach ahead of window destruction).
+void teardown_role(LayerState* state) {
   if (state->frame_cb != nullptr) {
     wl_callback_destroy(state->frame_cb);
     state->frame_cb = nullptr;
   }
   if (state->surface != nullptr) {
-    wl_proxy_destroy(reinterpret_cast<struct wl_proxy*>(state->surface));
+    auto* proxy = reinterpret_cast<struct wl_proxy*>(state->surface);
+    if (state->wl_surface != nullptr) {
+      wl_proxy_marshal_flags(proxy, 7, nullptr, wl_proxy_get_version(proxy), 0);
+    }
+    wl_proxy_destroy(proxy);
     state->surface = nullptr;
   }
+  state->configured = false;
+}
+
+void on_unmap(GtkWidget* widget, gpointer data) {
+  auto* state = static_cast<LayerState*>(data);
+  (void)widget;
+  // The unmap signal precedes GDK's wl_surface destroy, so the role object must
+  // be destroyed here first: destroying a surface that still carries a role is
+  // a protocol error that kills the whole connection.
+  teardown_role(state);
   state->wl_surface = nullptr;
 }
 
 void state_destroy(gpointer data) {
   auto* state = static_cast<LayerState*>(data);
-  if (state->frame_cb != nullptr) {
-    wl_callback_destroy(state->frame_cb);
-  }
-  if (state->surface != nullptr) {
-    auto* proxy = reinterpret_cast<struct wl_proxy*>(state->surface);
-    if (state->wl_surface != nullptr) {
-      wl_proxy_marshal_flags(proxy, 7, nullptr,
-                             wl_proxy_get_version(proxy), 0);
-    }
-    wl_proxy_destroy(proxy);
-  }
+  teardown_role(state);
   g_free(state);
 }
 
@@ -275,19 +367,31 @@ gboolean rune_layer_shell_attach(GtkWindow* window) {
   }
   auto* state = g_new0(LayerState, 1);
   state->window = window;
-  state->width = 240;
-  state->height = 220;
+  gint width = 0;
+  gint height = 0;
+  gtk_window_get_size(window, &width, &height);
+  state->width = width > 0 ? width : 240;
+  state->height = height > 0 ? height : 220;
   g_object_set_data_full(G_OBJECT(window), kStateKey, state, state_destroy);
   g_signal_connect(window, "realize", G_CALLBACK(on_realize), state);
   g_signal_connect(window, "map", G_CALLBACK(on_map), state);
   g_signal_connect(window, "unmap", G_CALLBACK(on_unmap), state);
-  // The engine realizes the window before Dart can call attach, so the realize
-  // signal alone would miss it; the flag must be set before GDK maps the
-  // window or GDK gives the surface an xdg_toplevel role we cannot replace.
-  if (gtk_widget_get_realized(GTK_WIDGET(window))) {
-    on_realize(GTK_WIDGET(window), state);
+  g_signal_connect(window, "size-allocate", G_CALLBACK(on_size_allocate),
+                   state);
+  // The role must exist before GDK maps the window: its map-time commit is
+  // only legal once a configure has been acked, and a mapped surface already
+  // carries an xdg_toplevel role we cannot replace.
+  if (!gtk_widget_get_realized(GTK_WIDGET(window))) {
+    gtk_widget_realize(GTK_WIDGET(window));
   }
-  return TRUE;
+  on_realize(GTK_WIDGET(window), state);
+  state->wl_surface = gdk_wayland_window_get_wl_surface(
+      gtk_widget_get_window(GTK_WIDGET(window)));
+  if (state->wl_surface == nullptr) {
+    return FALSE;
+  }
+  create_role(state);
+  return state->surface != nullptr;
 }
 
 void rune_layer_shell_set_rect(GtkWindow* window,
@@ -304,6 +408,39 @@ void rune_layer_shell_set_rect(GtkWindow* window,
   state->width = width;
   state->height = height;
   send_rect(state);
+  // The new double-buffered state needs a commit; let GDK perform it via a
+  // redraw rather than committing its surface ourselves.
+  gtk_widget_queue_draw(GTK_WIDGET(window));
+}
+
+void rune_layer_shell_set_input(GtkWindow* window,
+                                const double* rects,
+                                size_t count) {
+  LayerState* state = state_of(window);
+  if (state == nullptr) {
+    return;
+  }
+  state->input.clear();
+  state->input.reserve(count);
+  for (size_t i = 0; i < count; i++) {
+    state->input.push_back({rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2],
+                            rects[i * 4 + 3]});
+  }
+  apply_input(state);
+  if (state->configured && state->wl_surface != nullptr) {
+    gtk_widget_queue_draw(GTK_WIDGET(window));
+  }
+}
+
+void rune_layer_shell_detach(GtkWindow* window) {
+  LayerState* state = state_of(window);
+  if (state == nullptr) {
+    return;
+  }
+  // A window destroyed while still mapped never gets an unmap ahead of GDK's
+  // surface destroy, so the role must be torn down here, before the caller
+  // destroys the window. GDK owns the surface itself; only the role dies now.
+  teardown_role(state);
 }
 
 #else  // GDK_WINDOWING_WAYLAND
@@ -324,5 +461,15 @@ void rune_layer_shell_set_rect(GtkWindow* window,
   (void)width;
   (void)height;
 }
+
+void rune_layer_shell_set_input(GtkWindow* window,
+                                const double* rects,
+                                size_t count) {
+  (void)window;
+  (void)rects;
+  (void)count;
+}
+
+void rune_layer_shell_detach(GtkWindow* window) { (void)window; }
 
 #endif  // GDK_WINDOWING_WAYLAND

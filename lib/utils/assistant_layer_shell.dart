@@ -44,4 +44,38 @@ class AssistantLayerShell {
       // A lost surface only costs the overlay; the window keeps rendering.
     }
   }
+
+  /// Restrict pointer input to [rects], in surface-local logical pixels. The
+  /// transparent remainder of the overlay clicks through to the windows below.
+  static Future<void> setInput(int handle, List<Rect> rects) async {
+    if (!Platform.isLinux) return;
+    try {
+      await _channel.invokeMethod<void>('set_input', {
+        'handle': handle,
+        'rects': [
+          for (final rect in rects) ...[
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+          ],
+        ],
+      });
+    } on Object {
+      // A lost surface only costs the overlay; the window keeps rendering.
+    }
+  }
+
+  /// Destroy the overlay role while the window's surface is still alive. Await
+  /// this before destroying a mapped window: GDK destroys the surface without an
+  /// unmap first, and a surface destroyed before its role object kills the
+  /// Wayland connection.
+  static Future<void> detach(int handle) async {
+    if (!Platform.isLinux) return;
+    try {
+      await _channel.invokeMethod<void>('detach', {'handle': handle});
+    } on Object {
+      // A lost surface only costs the overlay; the window keeps rendering.
+    }
+  }
 }

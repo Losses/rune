@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/src/widgets/_window.dart';
 import 'package:flutter/src/widgets/_window_linux.dart';
@@ -21,6 +22,7 @@ import '../../utils/locale.dart';
 import '../../utils/rune_log.dart';
 import 'assistant_announce.dart';
 import 'assistant_app.dart';
+import 'assistant_bellamy.dart';
 import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
 import 'assistant_groove.dart';
@@ -223,6 +225,7 @@ class AssistantWindow {
     if (controller is WindowControllerLinux) {
       _layerHandle = controller.windowHandle.address;
       _layerShell = await AssistantLayerShell.attach(_layerHandle);
+      _syncInput();
     }
 
     _bubble.addListener(_onBubbleChanged);
@@ -324,6 +327,7 @@ class AssistantWindow {
     );
     _layout = newLayout;
     controller.setSize(newLayout.size);
+    _syncInput();
 
     final window = _nativeWindow;
     if (window == null) return;
@@ -373,6 +377,32 @@ class AssistantWindow {
   void _rememberRest(Offset origin, double scale) {
     _restCenter =
         (origin + _layout.characterBox.center * scale) / scale;
+  }
+
+  /// Tell the compositor which parts of the overlay accept pointer input: the
+  /// character body (click and drag) and, while open, the bubble (pure
+  /// interaction). Everything else stays transparent and clicks through.
+  void _syncInput() {
+    if (!_layerShell) return;
+    final box = _layout.characterBox;
+    // The sheep shader letterboxes its canvas into the character box; only the
+    // canvas carries the sheep, so the bars around it stay click-through.
+    final scale = math.min(
+      box.width / kBellamyCanvasWidth,
+      box.height / kBellamyCanvasHeight,
+    );
+    final canvas = Rect.fromCenter(
+      center: box.center,
+      width: kBellamyCanvasWidth * scale,
+      height: kBellamyCanvasHeight * scale,
+    );
+    final bubble = _layout.bubbleBox;
+    unawaited(
+      AssistantLayerShell.setInput(_layerHandle, [
+        canvas,
+        if (bubble != null) bubble,
+      ]),
+    );
   }
 
   /// Put the window's top left at [origin], in native pixels. On a compositor
@@ -515,6 +545,12 @@ class AssistantWindow {
       await Characters().unload(_characterName);
     } on Object catch (error) {
       warn$('Could not unload the desktop assistant: $error');
+    }
+    // Destroy the overlay role before the window: GDK destroys the surface on
+    // destroy without an unmap first, and a surface destroyed before its role
+    // object is a protocol error that kills the whole Wayland connection.
+    if (_layerShell) {
+      await AssistantLayerShell.detach(_layerHandle);
     }
     controller?.destroy();
   }
