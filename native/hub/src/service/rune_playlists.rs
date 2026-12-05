@@ -80,6 +80,11 @@ pub(crate) struct StoredPlaylist {
     /// short never imports that playlist twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) imported_from: Option<String>,
+    /// The merge of a sync that wrote it last, which the playlist keeps however the user changes
+    /// it since: the sync tells by it that the write was made (see
+    /// `apple_music_sync::state::Merging`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) merged_by: Option<String>,
 }
 
 impl StoredRecord for StoredPlaylist {
@@ -111,6 +116,9 @@ pub(crate) struct RunePlaylists {
     /// Tells, in a test, whether a write of the sync state fails, by what it writes.
     #[cfg(test)]
     sync_state_fault: std::sync::Mutex<Option<SyncStateFault>>,
+    /// Runs, in a test, before a sync replaces a playlist.
+    #[cfg(test)]
+    before_replace: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Tells whether a write of the sync state fails, by what it writes (see
@@ -150,6 +158,33 @@ impl RunePlaylists {
             store: store(path),
             #[cfg(test)]
             sync_state_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_replace: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Runs `before` before each later replacement of a playlist (see `replace_if_unchanged`).
+    #[cfg(test)]
+    pub(crate) fn before_replace(&self, before: Option<Box<dyn FnMut() + Send>>) {
+        *self.before_replace.lock().unwrap() = before;
+    }
+
+    /// Applies `change` to the playlists as the store does, while the moment `fence` stands for
+    /// is still the one, when told: once it is not, nothing is changed, and it fails.
+    async fn change_under<A: Send + 'static>(
+        &self,
+        fence: Option<WriteFence>,
+        change: impl FnOnce(&mut Vec<StoredPlaylist>) -> Result<A> + Send + 'static,
+    ) -> Result<A> {
+        match fence {
+            None => self.store.change(change).await,
+            Some(fence) => self
+                .store
+                .change_fenced(fence, change)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("The Rune playlists were not written, as another signed in")
+                }),
         }
     }
 
@@ -213,6 +248,7 @@ impl RunePlaylists {
             group: group.to_owned(),
             entries: Vec::new(),
             imported_from: None,
+            merged_by: None,
         };
         let made = playlist.clone();
         self.store
@@ -359,20 +395,31 @@ impl RunePlaylists {
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
     ) -> Result<bool> {
-        Ok(self.bring_in(name, group, from, tracks).await?.is_some())
+        Ok(self
+            .bring_in(name, group, from, tracks, None)
+            .await?
+            .is_some())
     }
 
     /// Keeps a playlist imported from the service's playlist `from` as `import` does, and
-    /// answers it, or None when it was not made.
+    /// answers it, or None when it was not made; under `fence`, when told (see `change_under`).
     pub(crate) async fn bring_in(
         &self,
         name: &str,
         group: &str,
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
+        fence: Option<WriteFence>,
     ) -> Result<Option<StoredPlaylist>> {
-        self.bring_in_as(&Uuid::new_v4().to_string(), name, group, from, tracks)
-            .await
+        self.bring_in_as(
+            &Uuid::new_v4().to_string(),
+            name,
+            group,
+            from,
+            tracks,
+            fence,
+        )
+        .await
     }
 
     /// Keeps a playlist imported from the service's playlist `from` as `bring_in` does, with
@@ -384,6 +431,7 @@ impl RunePlaylists {
         group: &str,
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
+        fence: Option<WriteFence>,
     ) -> Result<Option<StoredPlaylist>> {
         let entries = tracks
             .into_iter()
@@ -393,7 +441,8 @@ impl RunePlaylists {
                 about,
             })
             .collect();
-        self.bring_in_entries(id, name, group, from, entries).await
+        self.bring_in_entries(id, name, group, from, entries, fence)
+            .await
     }
 
     /// Keeps a playlist imported from the service's playlist `from` as `bring_in_as` does, of
@@ -405,6 +454,7 @@ impl RunePlaylists {
         group: &str,
         from: &str,
         entries: Vec<StoredEntry>,
+        fence: Option<WriteFence>,
     ) -> Result<Option<StoredPlaylist>> {
         let playlist = StoredPlaylist {
             id: id.to_owned(),
@@ -412,14 +462,14 @@ impl RunePlaylists {
             group: group.to_owned(),
             entries,
             imported_from: Some(from.to_owned()),
+            merged_by: None,
         };
         let mut noted = self.noted_imports().await;
         if noted.contains(from) {
             return Ok(None);
         }
         let made = self
-            .store
-            .change(move |playlists| {
+            .change_under(fence, move |playlists| {
                 if playlists
                     .iter()
                     .any(|kept| kept.imported_from == playlist.imported_from)
@@ -461,11 +511,15 @@ impl RunePlaylists {
 
     /// Notes that the playlist `id` is the service's playlist `from` from now on, unless it
     /// names one already. Answers whether it was noted; a playlist no longer kept is not.
-    pub(crate) async fn link(&self, id: &str, from: &str) -> Result<bool> {
+    pub(crate) async fn link(
+        &self,
+        id: &str,
+        from: &str,
+        fence: Option<WriteFence>,
+    ) -> Result<bool> {
         let (id, linked) = (id.to_owned(), from.to_owned());
         let linked = self
-            .store
-            .change(move |playlists| {
+            .change_under(fence, move |playlists| {
                 match playlists
                     .iter_mut()
                     .find(|playlist| playlist.id == id && playlist.imported_from.is_none())
@@ -564,25 +618,30 @@ impl RunePlaylists {
     /// Replaces the playlist `expected` names with `replacement`, or removes it when that is
     /// None, unless it changed since `expected` was read: a change the user made meanwhile is
     /// never overwritten. Answers whether it was replaced; a playlist no longer kept is not.
+    /// Under `fence`, when told (see `change_under`).
     pub(crate) async fn replace_if_unchanged(
         &self,
         expected: StoredPlaylist,
         replacement: Option<StoredPlaylist>,
+        fence: Option<WriteFence>,
     ) -> Result<bool> {
-        self.store
-            .change(move |playlists| {
-                let Some(index) = playlists.iter().position(|kept| *kept == expected) else {
-                    return Ok(false);
-                };
-                match replacement {
-                    Some(replacement) => playlists[index] = replacement,
-                    None => {
-                        playlists.remove(index);
-                    }
+        #[cfg(test)]
+        if let Some(before) = self.before_replace.lock().unwrap().as_mut() {
+            before();
+        }
+        self.change_under(fence, move |playlists| {
+            let Some(index) = playlists.iter().position(|kept| *kept == expected) else {
+                return Ok(false);
+            };
+            match replacement {
+                Some(replacement) => playlists[index] = replacement,
+                None => {
+                    playlists.remove(index);
                 }
-                Ok(true)
-            })
-            .await
+            }
+            Ok(true)
+        })
+        .await
     }
 
     /// What `SYNC_STATE_FILE` holds; None when there is no such file. A file that cannot be read
@@ -914,13 +973,17 @@ mod tests {
         };
         assert!(
             playlists
-                .replace_if_unchanged(made.clone(), Some(renamed.clone()))
+                .replace_if_unchanged(made.clone(), Some(renamed.clone()), None)
                 .await?
         );
         // `made` is no longer what is kept, so nothing is replaced or removed.
-        assert!(!playlists.replace_if_unchanged(made.clone(), None).await?);
+        assert!(
+            !playlists
+                .replace_if_unchanged(made.clone(), None, None)
+                .await?
+        );
         assert_eq!(playlists.playlist(&made.id).await?, renamed);
-        assert!(playlists.replace_if_unchanged(renamed, None).await?);
+        assert!(playlists.replace_if_unchanged(renamed, None, None).await?);
         assert!(playlists.list().await?.is_empty());
         Ok(())
     }

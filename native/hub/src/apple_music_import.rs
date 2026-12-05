@@ -316,7 +316,14 @@ async fn import_playlist(
         .collect();
     let made = binding
         .rune_playlists
-        .bring_in_entries(&id, name, APPLE_MUSIC_PLAYLIST_GROUP, &playlist.id, entries)
+        .bring_in_entries(
+            &id,
+            name,
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            &playlist.id,
+            entries,
+            Some(binding.fence(sign_in.changes)),
+        )
         .await
         .context("saving imported playlist")?
         .is_some();

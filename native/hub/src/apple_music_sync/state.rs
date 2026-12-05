@@ -62,8 +62,8 @@ pub(crate) struct SyncState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_creates: Vec<PendingCreate>,
     /// The merges of Rune playlists a sync was writing, noted before it wrote each, until it noted
-    /// the base: the next sync takes the base of each that Rune holds as written (see
-    /// `Merging`).
+    /// the base: the next sync takes the base of each that a Rune playlist is marked as written
+    /// by (see `Merging`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) merging: Vec<Merging>,
     /// Whether the library was signed in to another account than the one this state was of,
@@ -205,13 +205,14 @@ impl std::fmt::Debug for TokenHash {
     }
 }
 
-/// The merge of a Rune playlist a sync was writing: the base it notes once it wrote the Rune
-/// playlist, before it sent Apple anything, and the occurrences of the entries it wrote, by which
-/// the next sync tells whether Rune holds what was written.
+/// The merge of a Rune playlist a sync was writing: its id, which the Rune playlist is marked
+/// with in the same write (see `StoredPlaylist::merged_by`), by which the next sync tells that
+/// the write was made, and the base the sync notes once it wrote the Rune playlist, before it
+/// sent Apple anything.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Merging {
+    pub(crate) id: String,
     pub(crate) base: PlaylistBase,
-    pub(crate) entries: Vec<String>,
 }
 
 /// A Rune playlist a sync asked Apple to make, as it was asked.
@@ -1042,6 +1043,7 @@ mod tests {
             group: "G".into(),
             entries,
             imported_from: Some("p".into()),
+            merged_by: None,
         };
         let keys = SongKeys::default();
         assert!(base.unchanged(&playlist(vec![entry("eb", "b"), entry("eold", "a")]), &keys));

@@ -969,7 +969,11 @@ impl<'a> SyncRun<'a> {
             && self
                 .binding
                 .rune_playlists
-                .replace_if_unchanged(playlist.clone(), None)
+                .replace_if_unchanged(
+                    playlist.clone(),
+                    None,
+                    Some(self.binding.fence(self.changes)),
+                )
                 .await?
         {
             self.changed_rune = true;
@@ -1148,7 +1152,11 @@ impl<'a> SyncRun<'a> {
             if !self
                 .binding
                 .rune_playlists
-                .link(&playlist.id, &answer.id)
+                .link(
+                    &playlist.id,
+                    &answer.id,
+                    Some(self.binding.fence(self.changes)),
+                )
                 .await?
             {
                 continue;
@@ -1524,15 +1532,25 @@ impl<'a> SyncRun<'a> {
         // each: what Apple added that Rune took is never sent back to Apple as Rune's.
         if wrote_rune {
             self.check()?;
+            let merge = Uuid::new_v4().to_string();
             self.note_merging(Merging {
+                id: merge.clone(),
                 base: based(0),
-                entries: merged_occurrences.clone(),
             })
             .await?;
+            // Marked by its merge in the same write, which tells the next sync it was made.
+            let written = StoredPlaylist {
+                merged_by: Some(merge),
+                ..merged_playlist.clone()
+            };
             if !self
                 .binding
                 .rune_playlists
-                .replace_if_unchanged(playlist.clone(), Some(merged_playlist.clone()))
+                .replace_if_unchanged(
+                    playlist.clone(),
+                    Some(written),
+                    Some(self.binding.fence(self.changes)),
+                )
                 .await?
             {
                 // The user changed it meanwhile: the next sync merges that.
@@ -1666,14 +1684,12 @@ impl<'a> SyncRun<'a> {
     }
 
     /// Notes on disk, beside what the state there holds, the merge `merging` of a Rune playlist
-    /// about to be written, which the next sync takes as the base of the playlist if Rune holds
-    /// what was written, as when Rune quits before this one notes the base (see
-    /// `take_merges_made`).
+    /// about to be written, which the next sync takes as the base of the playlist if the Rune
+    /// playlist is marked as written by it, as when Rune quits before this one notes the base
+    /// (see `take_merges_made`). Merges noted before of the playlist are kept: one of them may be
+    /// the one the Rune playlist was written by, until this one notes the base.
     async fn note_merging(&mut self, merging: Merging) -> Result<(), Stop> {
         let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
-        on_disk
-            .merging
-            .retain(|kept| kept.base.rune_id != merging.base.rune_id);
         on_disk.merging.push(merging);
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
             return Err(Stop::Interrupted);
@@ -1682,18 +1698,16 @@ impl<'a> SyncRun<'a> {
     }
 
     /// Takes as the base of each playlist whose merge a sync noted as under way (see
-    /// `note_merging`) what that sync noted, when the Rune playlist, among `rune`, holds the
-    /// entries the merge wrote: the sync stopped after it wrote them, before it noted the base.
-    /// Else the merge was not written, and the base is as it was.
+    /// `note_merging`) what that sync noted, when the Rune playlist, among `rune`, is marked as
+    /// written by that merge: the sync stopped after it wrote it, before it noted the base, and
+    /// whatever the user changed since is a change since that base. Else the merge was not
+    /// written, and the base is as it was. The merges stay noted on disk until this sync keeps
+    /// what it notes in their place.
     fn take_merges_made(&mut self, rune: &[StoredPlaylist]) {
         for merging in std::mem::take(&mut self.next().merging) {
             let made = rune.iter().any(|playlist| {
                 playlist.id == merging.base.rune_id
-                    && playlist
-                        .entries
-                        .iter()
-                        .map(|entry| &entry.occurrence)
-                        .eq(&merging.entries)
+                    && playlist.merged_by.as_deref() == Some(merging.id.as_str())
             });
             if made {
                 self.put_base(merging.base);
@@ -1731,7 +1745,13 @@ impl<'a> SyncRun<'a> {
         let Some(made) = self
             .binding
             .rune_playlists
-            .bring_in(&name, &group, &apple.id, tracks)
+            .bring_in(
+                &name,
+                &group,
+                &apple.id,
+                tracks,
+                Some(self.binding.fence(self.changes)),
+            )
             .await?
         else {
             // Brought in before and deleted in Rune since.
@@ -1863,7 +1883,10 @@ impl<'a> SyncRun<'a> {
         bump(&mut self.summary.playlists_created, 1);
         bump(&mut self.summary.tracks_pushed, first);
         // Bound at once, so a sync that stops now never makes it twice.
-        let linked = binding.rune_playlists.link(&playlist.id, &made.id).await?;
+        let linked = binding
+            .rune_playlists
+            .link(&playlist.id, &made.id, Some(binding.fence(self.changes)))
+            .await?;
         self.next()
             .pending_creates
             .retain(|pending| pending.rune_id != playlist.id);

@@ -1531,6 +1531,7 @@ mod tests {
     fn playlist(tracks: &[&str]) -> StoredPlaylist {
         StoredPlaylist {
             id: "p".into(),
+            merged_by: None,
             name: "Playlist".into(),
             group: "Favorite".into(),
             entries: tracks
