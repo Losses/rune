@@ -13,9 +13,10 @@ class AppViewport extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (factor, following) = context
-        .select<AppScaleProvider, (double, bool)>(
-          (scale) => (scale.scaleFactor, scale.followingTextSize),
+    final (factor, base, automatic) = context
+        .select<AppScaleProvider, (double, double, bool)>(
+          (scale) =>
+              (scale.scaleFactor, scale.automaticBase, scale.isAutomatic),
         );
     final media = MediaQuery.of(context);
     return LayoutBuilder(
@@ -24,11 +25,14 @@ class AppViewport extends StatelessWidget {
         final scaledMedia = media
             .copyWith(
               size: size,
-              // A zoom that follows the text size stands in for it, and the
-              // text gets what the zoom leaves. Where the zoom is 1, the text
-              // is scaled as usual.
-              textScaler: following && factor > 1
-                  ? _BeyondZoomTextScaler(media.textScaler, factor)
+              // Automatic sets the size of the text itself, and the text gets
+              // what the zoom leaves.
+              textScaler: automatic
+                  ? AutomaticTextScaler(
+                      system: media.textScaler,
+                      base: base,
+                      zoom: factor,
+                    )
                   : media.textScaler,
               devicePixelRatio: media.devicePixelRatio * factor,
               padding: media.padding / factor,
@@ -67,36 +71,48 @@ class AppViewport extends StatelessWidget {
   }
 }
 
-/// What is left of the [system] text size once the interface is zoomed by
-/// [zoom]: text ends up as large as the system makes it, or as large as the
-/// zoom makes it if that is larger. A zoom held at the layout floor leaves
-/// the rest of a large text size to this; one rounded up to whole pixels
-/// does not make the text smaller than the layout around it.
+/// What is left of the text size Automatic gives once the interface is zoomed
+/// by [zoom]. Text ends up `max(base * min(f, s(f)), s(f))` for a font size
+/// `f` and the [system] text size `s`: at or below the default size it is
+/// [base] times the system's, so a smaller system size still makes it
+/// smaller, and above that it is the system's. A zoom held at the layout
+/// floor leaves the rest to this scaler, so that the text still reaches its
+/// size.
 @immutable
-class _BeyondZoomTextScaler extends TextScaler {
-  const _BeyondZoomTextScaler(this.system, this.zoom);
+class AutomaticTextScaler extends TextScaler {
+  const AutomaticTextScaler({
+    required this.system,
+    required this.base,
+    required this.zoom,
+  });
 
   final TextScaler system;
+  final double base;
   final double zoom;
 
+  double _target(double fontSize) {
+    final scaled = system.scale(fontSize);
+    return math.max(base * math.min(fontSize, scaled), scaled);
+  }
+
   @override
-  double scale(double fontSize) =>
-      math.max(fontSize, system.scale(fontSize) / zoom);
+  double scale(double fontSize) => _target(fontSize) / zoom;
 
   @override
   // Required by TextScaler, which deprecates it.
   // ignore: deprecated_member_use
-  double get textScaleFactor => math.max(1.0, system.textScaleFactor / zoom);
+  double get textScaleFactor => _target(1.0) / zoom;
 
   @override
   bool operator ==(Object other) =>
-      other is _BeyondZoomTextScaler &&
+      other is AutomaticTextScaler &&
       other.system == system &&
+      other.base == base &&
       other.zoom == zoom;
 
   @override
-  int get hashCode => Object.hash(system, zoom);
+  int get hashCode => Object.hash(system, base, zoom);
 
   @override
-  String toString() => 'beyond a zoom of ${zoom}x: $system';
+  String toString() => 'automatic text, base ${base}x, zoom ${zoom}x: $system';
 }

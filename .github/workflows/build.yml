@@ -831,7 +831,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     permissions:
       contents: write
@@ -979,7 +979,7 @@ jobs:
     needs: check-shaders
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     # A workflow_dispatch run from a branch is a rehearsal: built and signed as for a release, validated, not uploaded.
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'mac-app-store'
@@ -1087,7 +1087,7 @@ jobs:
     needs: check-shaders
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     # A workflow_dispatch run from a branch is a rehearsal: built and signed as for a release, validated, not uploaded.
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-app-store'
@@ -1182,7 +1182,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-unsigned'
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     permissions:
       contents: write

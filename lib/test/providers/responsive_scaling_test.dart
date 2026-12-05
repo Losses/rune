@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -66,32 +67,35 @@ void main() {
     },
   );
 
-  testWidgets('following the text size moves an iPhone from phone to zune', (
+  testWidgets('Automatic puts an iPhone in zune and keeps it there', (
     tester,
   ) async {
     tester.view.devicePixelRatio = 3;
     tester.view.physicalSize = const Size(1206, 2622);
     tester.platformDispatcher.textScaleFactorTestValue = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.reset);
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     final scale = AppScaleProvider(
       read: () async => null,
       write: (_) async {},
-      supportsFollowTextSize: true,
+      supportsAutomatic: true,
     );
     await scale.initialize();
     final sizes = ScreenSizeProvider.withWriter(scale, (_) async {});
     final responsive = ResponsiveProvider(sizes, () async => null);
+    // The 402 pt wide window is zoomed to 340 pt, just inside zune.
+    expect(sizes.screenSize.width, closeTo(340, 1e-9));
+    expect(responsive.equalTo(DeviceType.zune), isTrue);
+    for (final textScale in [14 / 17, 19 / 17, 21 / 17, 53 / 17]) {
+      tester.platformDispatcher.textScaleFactorTestValue = textScale;
+      await tester.pump();
+      expect(responsive.equalTo(DeviceType.zune), isTrue, reason: '$textScale');
+      expect(sizes.screenSize.width, lessThan(341), reason: '$textScale');
+    }
+    // A percentage is the user's own choice, and leaves the layout alone.
+    await scale.setPercentage(100);
     expect(sizes.screenSize, const Size(402, 874));
     expect(responsive.equalTo(DeviceType.phone), isTrue);
-    // One size larger is nearest to 100%, so the layout stays.
-    tester.platformDispatcher.textScaleFactorTestValue = 19 / 17;
-    await tester.pump();
-    expect(responsive.equalTo(DeviceType.phone), isTrue);
-    tester.platformDispatcher.textScaleFactorTestValue = 21 / 17;
-    await tester.pump();
-    expect(responsive.equalTo(DeviceType.zune), isTrue);
     await tester.pump(const Duration(seconds: 2));
     responsive.dispose();
     sizes.dispose();
@@ -123,7 +127,7 @@ void main() {
       final scale = AppScaleProvider(
         read: () async => null,
         write: (_) async {},
-        supportsFollowTextSize: true,
+        supportsAutomatic: true,
       );
       await scale.initialize();
       final sizes = ScreenSizeProvider.withWriter(scale, (_) async {});
@@ -162,7 +166,11 @@ void main() {
       DeviceType.desktop,
     ];
 
-    for (final (name, textScale) in [('xxL', 21 / 17), ('AX4', 47 / 17)]) {
+    for (final (name, textScale) in [
+      ('xS', 14 / 17),
+      ('xxL', 21 / 17),
+      ('AX4', 47 / 17),
+    ]) {
       testWidgets('keeps a phone on its side in its layout at $name', (
         tester,
       ) async {
@@ -174,7 +182,13 @@ void main() {
           textScale: textScale,
         );
         expect(layout, isIn(phoneLayouts));
-        expect(font, closeTo(17 * textScale, 1e-9));
+        // Automatic's text size, though the floor holds the zoom back.
+        final base = 393 / 340;
+        final system = 17 * textScale;
+        expect(
+          font,
+          closeTo(math.max(base * math.min(17, system), system), 1e-9),
+        );
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
     }
 
@@ -202,11 +216,13 @@ void main() {
       final scale = AppScaleProvider(
         read: () async => null,
         write: (_) async {},
-        supportsFollowTextSize: true,
+        supportsAutomatic: true,
       );
       addTearDown(scale.dispose);
       await scale.initialize();
-      expect(scale.scaleFactor, closeTo(8 / 3, 1e-9));
+      expect(scale.scaleFactor, closeTo(47 / 17, 1e-9));
+      final base = scale.automaticBase;
+      expect(base, closeTo(393 / 340, 1e-9));
 
       tester.view.physicalSize = const Size(2556, 1179);
       tester.view.viewPadding = const FakeViewPadding(
@@ -215,12 +231,16 @@ void main() {
         bottom: 63,
       );
       await tester.pump();
-      expect(scale.scaleFactor, 1.0);
+      // Just out of the strip, within 0.01 of the zoom upright, and the
+      // base is the screen's, not the turn's.
+      expect(scale.scaleFactor, closeTo(393 / 341, 0.01));
+      expect(scale.scaleFactor, lessThanOrEqualTo(393 / 341));
+      expect(scale.automaticBase, base);
 
       tester.view.physicalSize = const Size(1179, 2556);
       tester.view.viewPadding = const FakeViewPadding(top: 177, bottom: 102);
       await tester.pump();
-      expect(scale.scaleFactor, closeTo(8 / 3, 1e-9));
+      expect(scale.scaleFactor, closeTo(47 / 17, 1e-9));
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
   });
 }

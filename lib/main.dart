@@ -217,7 +217,8 @@ void main(List<String> arguments) async {
   StorageKeyManager.initialize(profileAtLaunch(arguments));
   await detectIosDevice();
   final appScale = AppScaleProvider(
-    supportsFollowTextSize: iosDevice == IosDevice.iPhone,
+    supportsAutomatic: supportsAutomaticScale(iosDevice),
+    isIPad: iosDevice == IosDevice.iPad,
   );
   await appScale.initialize();
   await MacSecureManager().completed;
