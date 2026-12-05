@@ -7,7 +7,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::Result;
 use database::actions::collection::CollectionQueryType;
 use database::actions::cover_art::scan_cover_arts;
-use database::actions::metadata::{MissingHostFilePolicy, ScanOptions, scan_audio_library};
+use database::actions::metadata::{
+    MissingHostFilePolicy, ScanOptions, scan_audio_library,
+    scan_audio_library_with_reconcile_callback,
+};
 use database::actions::search::search_for;
 use database::entities::{
     audio_artists, media_cover_art, media_files, portable_albums, portable_artists,
@@ -146,7 +149,7 @@ async fn run_scan(
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         store,
     )
     .await?;
@@ -399,5 +402,80 @@ async fn scan_lifecycle_preserves_integrity_across_initial_append_update_move_de
     assert!(b2_after.cover_art_uuid.is_some());
     assert_eq!(media_cover_art::Entity::find().count(&db).await?, 2);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn scan_reports_reconciliation_once_after_the_audio_loop() -> Result<()> {
+    enum ScanEvent {
+        Progress(usize, usize),
+        Reconcile(usize),
+    }
+
+    let root = tempfile::tempdir()?;
+    let fs = Arc::new(FsIo::new());
+    let node = Uuid::new_v4();
+    let node_str = node.to_string();
+    let db = fixtures::memory_database(node).await?;
+    let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
+
+    let album = root.path().join("Artist/Album");
+    fs::create_dir_all(&album)?;
+    for idx in 1..=3u8 {
+        write_wav(
+            &album.join(format!("t{idx}.wav")),
+            &[
+                (b"INAM", &format!("Track{idx}")),
+                (b"IART", "Artist"),
+                (b"IPRD", "Album"),
+            ],
+            idx,
+            1_600_000_000,
+        )?;
+    }
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress_events = Arc::clone(&events);
+    let reconcile_events = Arc::clone(&events);
+    let scanned = scan_audio_library_with_reconcile_callback(
+        &fs,
+        &db,
+        &node_str,
+        root.path(),
+        ScanOptions {
+            cleanup: true,
+            force: false,
+            missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
+            cancel_token: None,
+        },
+        move |progress, total| {
+            progress_events
+                .lock()
+                .unwrap()
+                .push(ScanEvent::Progress(progress, total));
+        },
+        move |indexed| {
+            reconcile_events
+                .lock()
+                .unwrap()
+                .push(ScanEvent::Reconcile(indexed));
+        },
+        &store,
+    )
+    .await?;
+    assert_eq!(scanned, 3);
+
+    let events = events.lock().unwrap();
+    let reconciles = events
+        .iter()
+        .filter(|event| matches!(event, ScanEvent::Reconcile(_)))
+        .count();
+    assert_eq!(reconciles, 1);
+    assert!(matches!(events.last(), Some(ScanEvent::Reconcile(3))));
+    let last_progress = events
+        .iter()
+        .rposition(|event| matches!(event, ScanEvent::Progress(..)))
+        .expect("the audio loop reports progress");
+    assert!(matches!(events[last_progress], ScanEvent::Progress(3, 3)));
     Ok(())
 }

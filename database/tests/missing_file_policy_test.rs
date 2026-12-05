@@ -578,7 +578,7 @@ impl DocumentScan {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &self.store,
         )
         .await
@@ -687,8 +687,8 @@ async fn losing_tree_access_after_a_committed_batch_resumes_without_duplicating_
     }
     let ordinary = FsIo::new();
     // Follow the walk order on the current filesystem without assuming lexical order.
-    let files =
-        metadata::scanner::AudioScanner::new(&ordinary, &library.root.path())?.read_files(count);
+    let files = metadata::scanner::AudioScanner::new(&ordinary, &library.root.path(), None)?
+        .read_files(count);
     let last = &files[count - 1];
     let lost = document_failure_after(&last.path, DocumentOperation::Open, 0, || {
         FileIoError::DocumentRootUnavailable("tree revoked".into())

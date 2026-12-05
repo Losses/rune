@@ -1723,7 +1723,7 @@ async fn clean_up_database(
     Ok(())
 }
 
-pub fn empty_progress_callback(_processed: usize) {}
+pub fn empty_progress_callback(_processed: usize, _total: usize) {}
 
 /// Index one verified audio file without walking unrelated library directories.
 pub async fn scan_audio_file(
@@ -1811,7 +1811,35 @@ pub async fn scan_audio_library<F>(
     store: &crate::sync::SeaOrmSyncStore,
 ) -> Result<usize>
 where
-    F: Fn(usize) + Send + Sync,
+    F: Fn(usize, usize) + Send + Sync,
+{
+    scan_audio_library_with_reconcile_callback(
+        fsio,
+        main_db,
+        node_id,
+        lib_path,
+        options,
+        progress_callback,
+        |_| {},
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_audio_library_with_reconcile_callback<F, R>(
+    fsio: &FsIo,
+    main_db: &DatabaseConnection,
+    node_id: &str,
+    lib_path: &Path,
+    options: ScanOptions,
+    progress_callback: F,
+    reconcile_callback: R,
+    store: &crate::sync::SeaOrmSyncStore,
+) -> Result<usize>
+where
+    F: Fn(usize, usize) + Send + Sync,
+    R: Fn(usize) + Send + Sync,
 {
     let ScanOptions {
         cleanup,
@@ -1821,10 +1849,28 @@ where
     } = options;
     let fsio_for_scan = fsio.clone();
     let root_for_scan = lib_path.to_path_buf();
+    let walk_token = cancel_token.clone();
     // A failed walk reports none of the paths it skipped, so cleanup waits for a
     // later scan, as it does when the walk skips paths.
-    let mut scanner =
-        task::spawn_blocking(move || AudioScanner::new(&fsio_for_scan, &root_for_scan)).await??;
+    let mut scanner = match task::spawn_blocking(move || {
+        AudioScanner::new(&fsio_for_scan, &root_for_scan, walk_token.as_ref())
+    })
+    .await?
+    {
+        Ok(scanner) => scanner,
+        Err(fsio::FileIoError::Cancelled) => {
+            info!("Scan cancelled.");
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if cancel_token
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        info!("Scan cancelled.");
+        return Ok(0);
+    }
 
     for path in scanner.skipped() {
         let detail = format!("Skipped {path:?}: its path is not valid Unicode");
@@ -1861,6 +1907,9 @@ where
     let mut total_files_scanned = 0;
     let mut skipped_files = 0;
     let mut scanned_directories = HashSet::new();
+    // The walk enumerated every audio file, so the total is known up front.
+    let total_files = scanner.total();
+    progress_callback(0, total_files);
 
     // Read audio files in bounded batches: 64 locally for throughput, 4 on remote
     // storage so progress updates promptly over slow links like WebDAV.
@@ -1953,7 +2002,7 @@ where
         // Process only the files that need updating
         if !descriptions.iter().any(|d| d.is_some()) {
             debug!("All files in batch were unchanged, skipping");
-            progress_callback(total_files_scanned);
+            progress_callback(total_files_scanned, total_files);
             continue;
         }
 
@@ -1982,12 +2031,14 @@ where
         processed_files += outcome.saved;
 
         // Call the progress callback with total files scanned
-        progress_callback(total_files_scanned);
+        progress_callback(total_files_scanned, total_files);
     }
 
     if skipped_files > 0 {
         info!("Pre-filtering skipped {} unchanged files", skipped_files);
     }
+
+    reconcile_callback(total_files_scanned);
 
     if cleanup
         && walk_complete
@@ -2040,6 +2091,7 @@ where
             scanned_directories,
             scanner.take_external_cover_directories(),
             cancel_token.as_ref(),
+            super::cover_art::EXTERNAL_REFRESH_BYTE_BUDGET,
         )
         .await?;
     }

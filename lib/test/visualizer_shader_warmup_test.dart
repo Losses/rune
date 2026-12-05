@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:rune/constants/configurations.dart';
+import 'package:rune/providers/visualizer_scenes.dart';
 import 'package:rune/providers/visualizer_tier.dart';
 import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
@@ -401,6 +402,88 @@ void main() {
         const {},
       );
       expect(compiled, all);
+    });
+  });
+
+  group('the last used scene', () {
+    // The Windows record of a real short scan: five shaders compiled, then
+    // the scan ended and cancelled the run. With the slow scenes last, the
+    // CRT Wall the user resumes was never warmed and its first full-size
+    // frame paid the whole FXC compile on the UI thread.
+    test('a scan cancelled after a few shaders still warms the scene the '
+        'user resumes', () async {
+      final settings = _InMemorySettings();
+      await settings.setValue<String>(
+        kVisualizerLastSceneKey,
+        'builtin:CRT Wall',
+      );
+      final compiled = <String>[];
+      final warmup = VisualizerShaderWarmup.forTesting(settings);
+      warmup.pauseBetweenShaders = Duration.zero;
+      warmup.compileAssetOverride = (asset, samplerCount, fallback) async {
+        compiled.add(asset);
+        if (compiled.length == 5) warmup.cancel();
+      };
+      await warmup.start(
+        tier: VisualizerTier.t2,
+        disabledScenePaths: const {},
+        buildSignature: 'build-a',
+      );
+      final crtAssets = [
+        for (final pass in SceneRegistry.crtWall.passes)
+          pass.shaderAssetForTier(VisualizerTier.t2),
+      ];
+      expect(compiled, containsAll(crtAssets));
+    });
+
+    test('the last scene compiles before the other scenes, slow ones still '
+        'last without one', () {
+      const crtWallView = 'lib/shaders/visualizer/crt_wall_view.frag';
+      const paperclipView = 'lib/shaders/visualizer/paperclip_view.frag';
+      final prioritized = VisualizerShaderWarmup.shaderAssetsForTier(
+        VisualizerTier.t3,
+        const {},
+        lastScenePath: 'builtin:Paperclip',
+      );
+      final plain = VisualizerShaderWarmup.shaderAssetsForTier(
+        VisualizerTier.t3,
+        const {},
+      );
+      expect(prioritized.toSet(), plain.toSet());
+      expect(
+        prioritized.indexOf(paperclipView),
+        lessThan(prioritized.indexOf('lib/shaders/visualizer/armillary.frag')),
+      );
+      expect(
+        prioritized.indexOf(crtWallView),
+        greaterThan(
+          prioritized.indexOf('lib/shaders/visualizer/torii_sea.frag'),
+        ),
+      );
+    });
+
+    test('a cover wall, custom or disabled last scene leaves the order '
+        'alone', () {
+      for (final path in [
+        kCoverWallScenePath,
+        '/music/scenes/custom.rns',
+        'builtin:CRT Wall',
+      ]) {
+        final disabled = path == 'builtin:CRT Wall'
+            ? const {'builtin:CRT Wall'}
+            : const <String>{};
+        expect(
+          VisualizerShaderWarmup.shaderAssetsForTier(
+            VisualizerTier.t3,
+            disabled,
+            lastScenePath: path,
+          ),
+          VisualizerShaderWarmup.shaderAssetsForTier(
+            VisualizerTier.t3,
+            disabled,
+          ),
+        );
+      }
     });
   });
 }

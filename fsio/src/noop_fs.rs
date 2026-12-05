@@ -4,6 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use crate::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use std::io;
@@ -126,7 +127,12 @@ impl FileIo for NoOpFsIo {
         Ok(())
     }
 
-    fn walk_dir(&self, _path: &Path, _follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        _path: &Path,
+        _follow_links: bool,
+        _cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         Ok(DirWalk::default())
     }
 

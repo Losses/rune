@@ -362,4 +362,48 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 100));
   });
+
+  testWidgets('scanning screen shows the reported reconcile phase', (
+    tester,
+  ) async {
+    final states = StreamController<LibraryTaskStateChanged>.broadcast(
+      sync: true,
+    );
+    final manager = LibraryManagerProvider(libraryTaskStates: states.stream);
+    addTearDown(states.close);
+    addTearDown(manager.dispose);
+    states.add(
+      const LibraryTaskStateChanged(
+        state: LibraryTaskStateScanRunning(
+          recordId: 'test-record',
+          runId: 'node-run',
+          progress: 8,
+          total: 0,
+          phase: ScanTaskPhase.reconcileLibrary,
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<LibraryOpenStateProvider>(
+            create: (_) => FakeLibraryPath(),
+          ),
+          ChangeNotifierProvider<LibraryManagerProvider>.value(value: manager),
+        ],
+        child: const FluentApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: ScanningPage(),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.textContaining('reconciling library'), findsOneWidget);
+    expect(find.textContaining('tracks found'), findsNothing);
+    expect(find.textContaining('album covers collected'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 100));
+  });
 }

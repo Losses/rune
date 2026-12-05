@@ -1,5 +1,11 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
+/// Reveals [child] by scaling and fading it in once [delay] has passed.
+///
+/// Until then [child] is invisible but would still be hit-testable, so it
+/// ignores pointers: taps must not reach controls the user cannot see. This
+/// follows the reveal's own timer rather than any animation shown meanwhile, so
+/// it lifts even if that animation never completes.
 class ScaleFadeContainer extends StatefulWidget {
   final Widget child;
   final Duration delay;
@@ -21,6 +27,7 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
   late AnimationController _controller;
   late Animation<double> _scaleAnimation;
   late Animation<double> _fadeAnimation;
+  late bool _revealing;
 
   @override
   void initState() {
@@ -45,11 +52,19 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
       ),
     );
 
-    Future.delayed(widget.delay, () {
-      if (mounted) {
-        _controller.forward();
-      }
-    });
+    // A zero delay starts revealed so the first frame is already interactive.
+    _revealing = widget.delay > Duration.zero;
+    if (_revealing) {
+      Future.delayed(widget.delay, _reveal);
+    } else {
+      _controller.forward();
+    }
+  }
+
+  void _reveal() {
+    if (!mounted) return;
+    setState(() => _revealing = false);
+    _controller.forward();
   }
 
   @override
@@ -67,7 +82,7 @@ class ScaleFadeContainerState extends State<ScaleFadeContainer>
           scale: _scaleAnimation.value,
           child: Opacity(
             opacity: _fadeAnimation.value,
-            child: widget.child,
+            child: IgnorePointer(ignoring: _revealing, child: widget.child),
           ),
         );
       },

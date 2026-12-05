@@ -3,7 +3,7 @@
 function Assert-RuneFlutterFramework {
     param([Parameter(Mandatory)][string]$Checkout)
     $configPath = Join-Path $Checkout '.dart_tool\package_config.json'
-    $helpText = 'Use a supported private Flutter SDK with both Rune patches. For Flutter 3.47.4 run: powershell -File scripts\windows_prepare_flutter_ax_sdk.ps1 -SourceSdk C:\path\flutter -DestinationSdk C:\path\flutter-rune; put flutter-rune\bin on PATH, then run flutter pub get. Nix Windows Flutter 3.47.6 provides its own patched private facade.'
+    $helpText = 'Use a supported private Flutter SDK with both Rune patches. For Flutter 3.50.1 run: powershell -File scripts\windows_prepare_flutter_ax_sdk.ps1 -SourceSdk C:\path\flutter -DestinationSdk C:\path\flutter-rune; put flutter-rune\bin on PATH, then run flutter pub get. Nix Windows Flutter 3.50.1 provides its own patched private facade.'
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "Flutter package configuration missing. $helpText" }
     $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
     $flutter = @($config.packages | Where-Object { $_.name -eq 'flutter' })

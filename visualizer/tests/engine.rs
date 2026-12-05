@@ -175,6 +175,7 @@ fn every_builtin_scene_steps_cleanly() {
     wait_for_frames(&mut feeder, &snapshots, 2);
     let names = [
         "Armillary",
+        "Bellamy",
         "CRT Wall",
         "Emoji Tunnel",
         "Growth",

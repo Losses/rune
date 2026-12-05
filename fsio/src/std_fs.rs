@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use tokio::fs;
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use super::{
@@ -254,10 +255,18 @@ impl FileIo for StdFsIo {
         fs::remove_dir_all(path).await.map_err(FileIoError::Io)
     }
 
-    fn walk_dir(&self, path: &Path, follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        path: &Path,
+        follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         let mut walk = DirWalk::default();
         let mut entries = WalkDir::new(path).follow_links(follow_links).into_iter();
         while let Some(entry) = entries.next() {
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err(FileIoError::Cancelled);
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 // A root that is missing or cannot be read would otherwise

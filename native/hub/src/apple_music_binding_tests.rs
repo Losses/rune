@@ -1371,14 +1371,13 @@ async fn an_old_list_is_given_at_once_and_only_one_that_changed_is_told() {
 async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once() {
     let fixtures = FixtureServer::start().await;
     serve_albums(&fixtures);
-    let (
-        _dir,
-        Bound {
-            binding,
-            told,
-            clock,
-        },
-    ) = signed_in(&fixtures);
+    let _dir = tempfile::tempdir().unwrap();
+    let Bound {
+        binding,
+        told,
+        clock,
+    } = bound_in(&fixtures, _dir.path(), Uuid::new_v4());
+    binding.tokens.replace(Some(tokens()));
     let reads = || fixtures.seen_for("GET", "/v1/me/library/albums").len();
     assert_eq!(binding.albums().await.unwrap().len(), 3);
 
@@ -1388,10 +1387,19 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
         ALBUMS_PAGE,
         Reply::fixture_status(503, "error_server.json"),
     );
+    // Each attempt is slow, so the failed read takes more than a second in all, as on a loaded
+    // runner.
+    fixtures.delay("GET", "/v1/me/library/albums", Duration::from_millis(300));
+    // In real time, before the failed read starts.
+    let began = Instant::now();
     assert_eq!(binding.albums().await.unwrap().len(), 3);
-    // The failed read runs its whole retry policy (five attempts) before it ends. Wait for
-    // all of them, so a slow runner samples the finished read rather than one still mid-retry.
-    until(|| reads() == 6).await;
+    // The failed read runs its whole retry policy (five attempts) before it ends. Wait until
+    // that failure is in the list's cooldown, not merely until its last request reached Apple.
+    until(|| binding.lists.albums.is_cooling_down()).await;
+    // The minute counts from when the read failed: the test's clock when it began, which stands
+    // still, plus the real time the read took, which a loaded runner makes long.
+    let took = began.elapsed();
+    assert_eq!(reads(), 6);
     // Once the failed read has ended, asking again starts no other for a minute.
     tokio_time::sleep(Duration::from_millis(300)).await;
     let failed = reads();
@@ -1402,7 +1410,7 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
     assert_eq!(reads(), failed);
 
     // After that minute the next call reads again.
-    clock.advance(Duration::from_secs(61));
+    clock.advance(Duration::from_secs(61) + took);
     assert_eq!(binding.albums().await.unwrap().len(), 3);
     until(|| reads() > failed).await;
     assert_eq!(told.told(), 0);

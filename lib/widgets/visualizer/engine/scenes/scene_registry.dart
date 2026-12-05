@@ -1,7 +1,7 @@
 import '../../../../providers/visualizer_tier.dart';
 import '../scene_spec.dart';
 
-/// Declarative catalogue of all 7 built-in GLSL scenes matching the Rust
+/// Declarative catalogue of all 8 built-in GLSL scenes matching the Rust
 /// `visualizer` crate preset names and `assets/visualizer/` textures.
 class SceneRegistry {
   static const SceneSpec armillary = SceneSpec(
@@ -14,6 +14,21 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/armillary.frag',
         liteShaderAsset: 'lib/shaders/visualizer/armillary_lite.frag',
         scale: 0.75,
+        inputs: [PassInput.state()],
+      ),
+    ],
+  );
+
+  static const SceneSpec bellamy = SceneSpec(
+    id: 'bellamy',
+    displayName: 'Bellamy',
+    bloomScale: 0.0,
+    // Flat colours in final sRGB: no tone mapping, bloom or composite pass.
+    bypassToneMap: true,
+    passes: [
+      PassSpec(
+        id: 'out',
+        shaderAsset: 'lib/shaders/visualizer/bellamy.frag',
         inputs: [PassInput.state()],
       ),
     ],
@@ -224,6 +239,7 @@ class SceneRegistry {
 
   static const List<SceneSpec> all = [
     armillary,
+    bellamy,
     crtWall,
     emojiTunnel,
     growth,

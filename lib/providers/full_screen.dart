@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_fullscreen/flutter_fullscreen.dart';
 
+import '../utils/platform.dart';
 import '../utils/settings_manager.dart';
 
 final SettingsManager settingsManager = SettingsManager();
@@ -9,15 +10,19 @@ final SettingsManager settingsManager = SettingsManager();
 class FullScreenProvider with ChangeNotifier, FullScreenListener {
   static const String storageKey = 'fullscreen_state';
 
-  bool _isFullScreen = FullScreen.isFullScreen;
+  bool _isFullScreen = !isHeadlessLinux && FullScreen.isFullScreen;
   bool get isFullScreen => _isFullScreen;
 
   FullScreenProvider() {
-    FullScreen.addListener(this);
+    if (!isHeadlessLinux) {
+      FullScreen.addListener(this);
+    }
   }
 
   Future<void> setFullScreen(bool enabled, {bool notify = true}) async {
-    FullScreen.setFullScreen(enabled);
+    if (!isHeadlessLinux) {
+      FullScreen.setFullScreen(enabled);
+    }
     _isFullScreen = enabled;
     _saveFullScreenState();
     if (notify) notifyListeners();
@@ -36,7 +41,9 @@ class FullScreenProvider with ChangeNotifier, FullScreenListener {
 
   @override
   void dispose() {
-    FullScreen.removeListener(this);
+    if (!isHeadlessLinux) {
+      FullScreen.removeListener(this);
+    }
     super.dispose();
   }
 }

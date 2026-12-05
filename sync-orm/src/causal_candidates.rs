@@ -289,7 +289,7 @@ pub(crate) async fn header_batch_on(
             .map(Alias::new),
         )
         .expr_as(
-            Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))),
+            crate::body_codec::uncompressed_len_expr(),
             Alias::new("body_len"),
         )
         .from(Alias::new("sync_candidates"))
@@ -341,7 +341,10 @@ pub(crate) struct BatchBody {
     pub body: Vec<u8>,
 }
 
-/// The length predicate is checked by the database before body allocation.
+/// The uncompressed-length predicate is checked by the database before body
+/// allocation; it stays stable even if maintenance compresses a row between
+/// the header and body reads. Returned bodies are always decoded canonical
+/// bytes, never the storage framing.
 pub(crate) async fn body_batch_on(
     tx: &DatabaseTransaction,
     namespace: Uuid,
@@ -370,7 +373,7 @@ pub(crate) async fn body_batch_on(
             Expr::tuple([
                 Expr::col(Alias::new("writer")),
                 Expr::col(Alias::new("counter")),
-                Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body")))),
+                Expr::expr(crate::body_codec::uncompressed_len_expr()),
             ])
             .in_tuples(
                 headers
@@ -379,9 +382,13 @@ pub(crate) async fn body_batch_on(
             ),
         )
         .to_owned();
-    BatchBody::find_by_statement(tx.get_database_backend().build(&query))
+    let mut bodies = BatchBody::find_by_statement(tx.get_database_backend().build(&query))
         .all(tx)
-        .await
+        .await?;
+    for body in &mut bodies {
+        body.body = crate::body_codec::decode(&body.body).map_err(|e| invalid(&e.to_string()))?;
+    }
+    Ok(bodies)
 }
 
 /// Bulk-load all live candidate rows for a set of object UUIDs within one
@@ -439,10 +446,104 @@ pub(crate) async fn live_for_objects_on(
         let rows = CandidateRow::find_by_statement(tx.get_database_backend().build(&query))
             .all(tx)
             .await?;
-        for row in rows {
+        for mut row in rows {
+            row.body = crate::body_codec::decode(&row.body).map_err(|e| invalid(&e.to_string()))?;
             let cur = cursor(&row)?;
             grouped.entry(cur.object).or_default().push(row);
         }
     }
     Ok(grouped)
+}
+
+/// Outcome of one bounded legacy-body compression scan.
+#[derive(Debug)]
+pub struct CompressStep {
+    /// Rows whose stored body was rewritten to the compressed framing.
+    pub compressed: u64,
+    /// Keyset cursor after the last scanned row; feed it to the next call.
+    pub next: Option<(Vec<u8>, Vec<u8>, i64)>,
+    /// True when the scan exhausted the legacy rows.
+    pub done: bool,
+}
+
+/// Compress legacy uncompressed candidate bodies in place, one bounded batch.
+///
+/// Only `body` is rewritten: digests, liveness, retention, and journal history
+/// are untouched, and the uncompressed bytes (and therefore every protocol
+/// hash and byte count) are preserved exactly. Rows that do not shrink stay
+/// raw. The update is guarded by the observed raw length, so a row compressed
+/// or replaced concurrently is skipped rather than clobbered; no write lock
+/// is needed because candidate bodies are otherwise immutable.
+pub async fn compress_legacy_step_on<C: ConnectionTrait>(
+    db: &C,
+    namespace: Uuid,
+    after: Option<(Vec<u8>, Vec<u8>, i64)>,
+    limit: u64,
+) -> Result<CompressStep, DbErr> {
+    if namespace.is_nil() || limit == 0 || limit > MAX_HEADER_BATCH as u64 {
+        return Err(invalid("invalid candidate compression step"));
+    }
+    if let Some((collection, writer, counter)) = &after
+        && (collection.is_empty() || writer.len() != 16 || *counter <= 0)
+    {
+        return Err(invalid("invalid candidate compression cursor"));
+    }
+    let mut query = Query::select();
+    query
+        .columns(["collection", "writer", "counter", "body"].map(Alias::new))
+        .from(Alias::new("sync_candidates"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+        .and_where(crate::body_codec::legacy_scan_expr());
+    if let Some((collection, writer, counter)) = after {
+        query.and_where(
+            Expr::tuple([
+                Expr::col(Alias::new("collection")),
+                Expr::col(Alias::new("writer")),
+                Expr::col(Alias::new("counter")),
+            ])
+            .gt(Expr::tuple([
+                Expr::val(collection),
+                Expr::val(writer),
+                Expr::val(counter),
+            ])),
+        );
+    }
+    query
+        .order_by(Alias::new("collection"), Order::Asc)
+        .order_by(Alias::new("writer"), Order::Asc)
+        .order_by(Alias::new("counter"), Order::Asc)
+        .limit(limit);
+    let rows = db.query_all(&query.to_owned()).await?;
+    let scanned = rows.len() as u64;
+    let mut compressed = 0u64;
+    let mut next = None;
+    for row in rows {
+        let collection: Vec<u8> = row.try_get_by_index(0)?;
+        let writer: Vec<u8> = row.try_get_by_index(1)?;
+        let counter: i64 = row.try_get_by_index(2)?;
+        let body: Vec<u8> = row.try_get_by_index(3)?;
+        next = Some((collection.clone(), writer.clone(), counter));
+        let encoded = crate::body_codec::encode(&body);
+        if encoded.len() >= body.len() {
+            continue;
+        }
+        let update = Query::update()
+            .table(Alias::new("sync_candidates"))
+            .value(Alias::new("body"), encoded)
+            .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+            .and_where(Expr::col(Alias::new("collection")).eq(collection))
+            .and_where(Expr::col(Alias::new("writer")).eq(writer))
+            .and_where(Expr::col(Alias::new("counter")).eq(counter))
+            .and_where(
+                Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))))
+                    .eq(body.len() as i64),
+            )
+            .to_owned();
+        compressed += db.execute(&update).await?.rows_affected();
+    }
+    Ok(CompressStep {
+        compressed,
+        next,
+        done: scanned < limit,
+    })
 }

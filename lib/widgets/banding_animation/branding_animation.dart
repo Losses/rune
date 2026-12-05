@@ -7,6 +7,7 @@ import '../../utils/asset_helper.dart';
 import '../../utils/settings_manager.dart';
 import '../../utils/api/sfx_play.dart';
 import '../../constants/configurations.dart';
+import '../../utils/rune_log.dart';
 
 import 'branding_animation_implementation.dart';
 
@@ -78,16 +79,24 @@ class _BrandingAnimationState extends State<BrandingAnimation>
     super.dispose();
   }
 
+  /// A sound that cannot be loaded must not keep the animation, and
+  /// with it [BrandingAnimation.onCompleted], from running.
+  Future<void> _playStartUpSfx() async {
+    try {
+      final sfxPath = await getStartUpSfxPath();
+      if (sfxPath == null) return;
+      sfxPlay(
+        (await AssetHelper.instance.getAudioFileFromAssets(sfxPath)).path,
+      );
+    } catch (error) {
+      warn$('Could not play the startup sound: $error');
+    }
+  }
+
   Future<void> _playAnimation() async {
     try {
       _controller.reset();
-      final sfxPath = await getStartUpSfxPath();
-
-      if (sfxPath != null) {
-        sfxPlay(
-          (await AssetHelper.instance.getAudioFileFromAssets(sfxPath)).path,
-        );
-      }
+      await _playStartUpSfx();
       if (!mounted) {
         return;
       }

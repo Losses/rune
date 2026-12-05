@@ -90,7 +90,7 @@ async fn scan_real_library() -> Result<()> {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |count| {
+            |count, _total| {
                 eprintln!(
                     "DIAG metadata pass={pass} count={count} elapsed={:.3}s",
                     stage.elapsed().as_secs_f64()
@@ -408,9 +408,13 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
         .map(|track| Ok((fs::metadata(track)?.modified()?, fs::read(track)?)))
         .collect::<Result<Vec<_>>>()?;
     let cover = root.join("cover.png");
-    let initial = include_bytes!("../../assets/available_app_store.png").as_slice();
-    let replacement = include_bytes!("../../assets/available_ms_store.png").as_slice();
-    fs::write(&cover, initial)?;
+    let initial = metadata::cover_art::normalize_cover_art_bytes(
+        include_bytes!("../../assets/available_app_store.png").to_vec(),
+    )?;
+    let replacement = metadata::cover_art::normalize_cover_art_bytes(
+        include_bytes!("../../assets/available_ms_store.png").to_vec(),
+    )?;
+    fs::write(&cover, &initial)?;
 
     let fs = Arc::new(FsIo::new());
     let node = Uuid::new_v4();
@@ -435,7 +439,7 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
                     missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                     cancel_token: None,
                 },
-                |_| {},
+                |_, _| {},
                 store,
             )
             .await?;
@@ -446,7 +450,7 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
             Ok::<_, anyhow::Error>(scanned)
         }
     };
-    let inspect = |stage, expected: Option<&'static [u8]>| {
+    let inspect = |stage, expected: Option<Vec<u8>>| {
         let fs = &fs;
         let db = &db;
         async move {
@@ -467,24 +471,23 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
                     "{stage}: {} {:?} {digest:?}",
                     file.file_name, file.cover_art_uuid
                 );
-                matches &= file.cover_art_uuid.is_some() == expected.is_some()
-                    && bytes.as_deref() == expected;
+                matches &= file.cover_art_uuid.is_some() == expected.is_some() && bytes == expected;
             }
             Ok::<_, anyhow::Error>(matches)
         }
     };
 
     assert_eq!(scan(false).await?, 2);
-    assert!(inspect("initial", Some(initial)).await?);
+    assert!(inspect("initial", Some(initial.clone())).await?);
     let mut stale = Vec::new();
 
-    fs::write(&cover, replacement)?;
+    fs::write(&cover, &replacement)?;
     assert_eq!(scan(false).await?, 0);
-    if !inspect("normal replacement", Some(replacement)).await? {
+    if !inspect("normal replacement", Some(replacement.clone())).await? {
         stale.push("replacement");
     }
     assert_eq!(scan(true).await?, 2);
-    assert!(inspect("forced replacement", Some(replacement)).await?);
+    assert!(inspect("forced replacement", Some(replacement.clone())).await?);
 
     fs::remove_file(&cover)?;
     assert_eq!(scan(false).await?, 0);
@@ -494,13 +497,24 @@ async fn normal_local_scan_refreshes_external_album_artwork() -> Result<()> {
     assert_eq!(scan(true).await?, 2);
     assert!(inspect("forced removal", None).await?);
 
-    fs::write(&cover, initial)?;
+    fs::write(&cover, &initial)?;
     assert_eq!(scan(false).await?, 0);
-    if !inspect("normal addition after checked absence", Some(initial)).await? {
+    if !inspect(
+        "normal addition after checked absence",
+        Some(initial.clone()),
+    )
+    .await?
+    {
         stale.push("addition after checked absence");
     }
     assert_eq!(scan(true).await?, 2);
-    assert!(inspect("forced addition after checked absence", Some(initial)).await?);
+    assert!(
+        inspect(
+            "forced addition after checked absence",
+            Some(initial.clone())
+        )
+        .await?
+    );
 
     for (track, (modified, bytes)) in tracks.iter().zip(original_audio) {
         assert_eq!(fs::metadata(track)?.modified()?, modified);
@@ -613,9 +627,11 @@ async fn rejected_artwork_assignment_does_not_stop_other_files_and_retries() -> 
         )?;
         write_tagged_wav(&root.join(directory).join("track.wav"), directory)?;
     }
-    let rejected_hash = blake3::hash(&fs::read(root.join("rejected/cover.png"))?)
-        .to_hex()
-        .to_string();
+    let rejected_hash = blake3::hash(&metadata::cover_art::normalize_cover_art_bytes(fs::read(
+        root.join("rejected/cover.png"),
+    )?)?)
+    .to_hex()
+    .to_string();
     let fs = Arc::new(FsIo::new());
     let node = Uuid::new_v4();
     let db = connect_main_db(&fs, root.to_str().unwrap(), None, &node.to_string()).await?;
@@ -633,7 +649,7 @@ async fn rejected_artwork_assignment_does_not_stop_other_files_and_retries() -> 
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None
             },
-            |_| {},
+            |_, _| {},
             &store,
         )
         .await?,
@@ -710,6 +726,7 @@ async fn oversized_tag_stays_in_catalog_without_exceeding_sync_limit() -> Result
     let db = connect_main_db(&fs, root.to_str().unwrap(), None, &node.to_string()).await?;
     let library = fixtures::open_library(db.clone(), node, None).await?;
     let progress = AtomicUsize::new(0);
+    let reported_total = AtomicUsize::new(0);
     let result = scan_audio_library(
         &fs,
         &db,
@@ -721,14 +738,16 @@ async fn oversized_tag_stays_in_catalog_without_exceeding_sync_limit() -> Result
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |n| {
+        |n, total| {
             progress.store(n, Ordering::Relaxed);
+            reported_total.store(total, Ordering::Relaxed);
         },
         &library.record_store(),
     )
     .await?;
     assert_eq!(result, 3);
     assert_eq!(progress.load(Ordering::Relaxed), 3);
+    assert_eq!(reported_total.load(Ordering::Relaxed), 3);
 
     // Keep the complete title in the catalog while bounding the portable payload.
     let files = media_files::Entity::find().all(&db).await?;
@@ -790,7 +809,16 @@ async fn paths_that_are_not_unicode_are_skipped_and_reported() -> Result<()> {
     };
     let kept = [(String::new(), "track.wav".to_owned())];
 
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(indexed(&db).await?, kept);
     let mut reported: Vec<_> = list_log(&db, 0, 100)
         .await?
@@ -805,7 +833,16 @@ async fn paths_that_are_not_unicode_are_skipped_and_reported() -> Result<()> {
     assert_eq!(reported, expected);
 
     // A retry keeps the track and leaves the skipped paths out again.
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(indexed(&db).await?, kept);
     db.close().await?;
     Ok(())
@@ -844,7 +881,16 @@ async fn folder_renamed_to_a_non_unicode_name_keeps_its_tracks() -> Result<()> {
         cancel_token: None,
     };
 
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     let track = media_files::Entity::find()
         .one(&db)
         .await?
@@ -853,7 +899,16 @@ async fn folder_renamed_to_a_non_unicode_name_keeps_its_tracks() -> Result<()> {
 
     let renamed = root.join(non_unicode_name("album-", ""));
     fs::rename(&album, &renamed)?;
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(
         rows(&db).await?,
         [(track.id, true)],
@@ -864,7 +919,16 @@ async fn folder_renamed_to_a_non_unicode_name_keeps_its_tracks() -> Result<()> {
     // path now missing. The skipped subtree makes a move impossible to prove.
     let copy = root.join("copy.wav");
     fs::copy(renamed.join("track.wav"), &copy)?;
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(
         media_files::Entity::find_by_id(track.id).one(&db).await?,
         Some(track.clone())
@@ -878,7 +942,16 @@ async fn folder_renamed_to_a_non_unicode_name_keeps_its_tracks() -> Result<()> {
     fs::remove_file(copy)?;
 
     fs::rename(&renamed, &album)?;
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(rows(&db).await?, [(track.id, true)]);
     db.close().await?;
     Ok(())
@@ -918,17 +991,44 @@ async fn removal_waits_for_a_walk_that_skips_nothing() -> Result<()> {
         cancel_token: None,
     };
 
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(names(&db).await?, ["deleted.wav", "kept.wav"]);
 
     fs::remove_file(root.join("deleted.wav"))?;
     let stray = root.join(non_unicode_name("stray-", ".txt"));
     fs::write(&stray, b"")?;
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(names(&db).await?, ["deleted.wav", "kept.wav"]);
 
     fs::remove_file(&stray)?;
-    scan_audio_library(&fs, &db, &node.to_string(), root, options(), |_| {}, &store).await?;
+    scan_audio_library(
+        &fs,
+        &db,
+        &node.to_string(),
+        root,
+        options(),
+        |_, _| {},
+        &store,
+    )
+    .await?;
     assert_eq!(
         names(&db).await?,
         ["kept.wav"],

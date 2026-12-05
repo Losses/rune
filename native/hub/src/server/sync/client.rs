@@ -101,6 +101,10 @@ impl LibrarySession {
             artwork_complete: false,
         })
     }
+    /// Measured candidates reconciled so far, readable between bounded passes.
+    pub fn receive_work(&self) -> sync::ReconcileWork {
+        self.session.receive_work()
+    }
 }
 
 async fn retry_storage_busy<T, State, F>(

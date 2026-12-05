@@ -262,6 +262,10 @@
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
+  "tracksIndexedReconciling": " tracks indexed, reconciling library",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "Edit Playlist",
   "@editPlaylist": {
     "description": "An entry in the context menu that allows users to edit the metadata of a playlist."
@@ -1305,6 +1309,18 @@
   "@removeTrustSubtitle": {
     "description": "Explains that deletion removes all historical statuses and requires fresh registration. Use terms like 'erase' or 'clear history' if more natural, but maintain consistency with 'removeTrust' action."
   },
+  "storagePermissionTitle": "Permission Needed",
+  "@storagePermissionTitle": {
+    "description": "Title of the dialog shown when Android will not prompt for a storage permission and the user must grant it in the app settings."
+  },
+  "storagePermissionMedia": "Rune needs permission to read the audio files on this device to build and play a local library. Allow it in Settings, then try again.",
+  "@storagePermissionMedia": {
+    "description": "Explains why the audio media read permission is required and that it must be granted in the app settings."
+  },
+  "storagePermissionAllFiles": "Rune needs the All files access permission to read library folders on this device. Allow it in Settings, then try again.",
+  "@storagePermissionAllFiles": {
+    "description": "Explains why the all-files access permission is required and that it must be granted in the app settings."
+  },
   "pairingTitle": "Pairing",
   "@pairingTitle": {
     "description": "Title for secure device pairing dialog. Should emphasize mutual authentication process."
@@ -1643,6 +1659,27 @@
   "requestPublicKeyMismatch": "The device key does not match its fingerprint.",
   "requestRegistrationConflict": "A device with this fingerprint is already registered.",
   "peerMetadataSyncRetrying": "Library sync interrupted. Retrying…",
+  "peerMetadataSyncProgress": "Syncing {applied} / {total} items",
+  "@peerMetadataSyncProgress": {
+    "description": "Scanning wait screen text showing the measured metadata sync progress of a replica library.",
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "Syncing {applied} items",
+  "@peerMetadataSyncApplied": {
+    "description": "Scanning wait screen text showing the measured metadata sync count of a replica library when the total is not known yet.",
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "Reconnecting to {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1719,6 +1756,10 @@
   "syncing": "Syncing",
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
+  },
+  "syncingRemoteLibrary": "Syncing remote Rune library",
+  "@syncingRemoteLibrary": {
+    "description": "System notification while a paired Rune library syncs in the background."
   },
   "shareLibraryModeSubtitle": "Where should Rune store your index?",
   "@shareLibraryModeSubtitle": {
@@ -2197,5 +2238,71 @@
   "broadcastStartFailed": "This device could not broadcast on the local network. Check your network connection, then try again.",
   "@broadcastStartFailed": {
     "description": "Shown in an error dialog when LAN broadcast fails to start for a reason other than a port conflict."
+  },
+  "databaseMaintenance": "Database Maintenance",
+  "@databaseMaintenance": {
+    "description": "Title of the Laboratory settings card that compacts and cleans the library database."
+  },
+  "databaseMaintenanceDescription": "Shrink oversized cover art, slim legacy metadata provenance, and reclaim unused database space. Safe to run again at any time; future cleanup passes will run here too.",
+  "@databaseMaintenanceDescription": {
+    "description": "Description of the Database Maintenance card in the Laboratory settings."
+  },
+  "databaseMaintenanceRun": "Run maintenance",
+  "@databaseMaintenanceRun": {
+    "description": "Button that starts the database maintenance pass."
+  },
+  "databaseMaintenanceRunning": "Running maintenance...",
+  "@databaseMaintenanceRunning": {
+    "description": "Progress text shown while database maintenance is running."
+  },
+  "databaseMaintenanceResult": "Covers optimized: {covers}\nMetadata rows slimmed: {provenance}\nDatabase size: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Summary shown after database maintenance finishes: cover count, slimmed metadata row count, and database size before and after.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Unused space was reclaimed with VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Line appended to the maintenance result when VACUUM ran."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM was skipped, so some unused space may remain.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Line appended to the maintenance result when VACUUM did not run."
+  },
+  "syncBatteryOptimizationTitle": "Keep Sync Running in the Background",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Title of the dialog offering the battery optimization exemption on Android while a library scan or replica sync runs."
+  },
+  "syncBatteryOptimizationMessage": "Android may stop library scans and replica sync once Rune leaves the foreground. Exempt Rune from battery optimizations so they keep running with the screen off.",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Explanation in the dialog offering the battery optimization exemption on Android."
+  },
+  "syncBatteryOptimizationAllow": "Allow",
+  "@syncBatteryOptimizationAllow": {
+    "description": "Button that opens the system screen asking to exempt Rune from battery optimizations."
+  },
+  "syncInterruptedTitle": "Background Sync Stopped",
+  "@syncInterruptedTitle": {
+    "description": "Title of the dialog shown when Android refused or ended the background sync service."
+  },
+  "syncInterruptedRefused": "Android did not let Rune keep syncing in the background. Bring Rune to the foreground to resume, or exempt Rune from battery optimizations.",
+  "@syncInterruptedRefused": {
+    "description": "Explanation shown when Android refused to run the sync service in the foreground."
+  },
+  "syncInterruptedTimeout": "Android ended background sync at its daily time limit for data sync. Bring Rune to the foreground and the limit resets.",
+  "@syncInterruptedTimeout": {
+    "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
   }
 }

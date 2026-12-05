@@ -5,6 +5,7 @@ mod columns;
 mod credits;
 pub(super) mod cue;
 mod details;
+pub(crate) use details::encode_provenance;
 pub(crate) mod lifecycle;
 pub(super) mod portable;
 pub(crate) mod queries;

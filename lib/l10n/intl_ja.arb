@@ -262,6 +262,10 @@
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
+  "tracksIndexedReconciling": "曲の索引が完了し、ライブラリを整合しています",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "再生一覧表を編集",
   "@editPlaylist": {
     "description": "An entry in the context menu that allows users to edit the metadata of a playlist."
@@ -1631,6 +1635,25 @@
   "requestPublicKeyMismatch": "装置の鍵が識別情報と一致しません",
   "requestRegistrationConflict": "この識別情報の装置は既に登録されています",
   "peerMetadataSyncRetrying": "資料集の同期が中断されました。再試行中…",
+  "peerMetadataSyncProgress": "{applied} / {total} 件を同期中",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "{applied} 件を同期中",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "{alias} に再接続しています…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1702,6 +1725,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "別の装置にある Rune 資料集を同期中",
   "shareLibraryModeSubtitle": "Rune はあなたの資料索引をどこに保存しますか？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1863,5 +1887,47 @@
   "mediaServerPortInUse": "通信口 {port} は別の応用程式または Rune の窓で使用されています。閉じてから媒体通信管理機を再度有効にしてください。",
   "mediaServerStartFailed": "媒体通信管理機を開始できませんでした。通信網の設定を確認して、再度お試しください。",
   "broadcastPortInUse": "通信口 {port} は別の応用程式で使用されているため、本機を局地通信網に広報できません。他の装置は接続識別番号で接続できます。その応用程式を閉じてから、広報を再度有効にしてください。",
-  "broadcastStartFailed": "本機を局地通信網に広報できませんでした。通信網の接続を確認して、再度お試しください。"
+  "broadcastStartFailed": "本機を局地通信網に広報できませんでした。通信網の接続を確認して、再度お試しください。",
+  "databaseMaintenance": "データベースメンテナンス",
+  "@databaseMaintenance": {
+    "description": "ライブラリデータベースを圧縮・清掃するラボ設定カードのタイトル。"
+  },
+  "databaseMaintenanceDescription": "大きすぎるカバーアートを縮小し、古いメタデータ来歴情報を簡略化して、データベースの未使用領域を回収します。いつでも再実行でき、今後のクリーンアップ処理もここで実行されます。",
+  "@databaseMaintenanceDescription": {
+    "description": "ラボ設定のデータベースメンテナンスカードの説明。"
+  },
+  "databaseMaintenanceRun": "メンテナンスを実行",
+  "@databaseMaintenanceRun": {
+    "description": "データベースメンテナンス処理を開始するボタン。"
+  },
+  "databaseMaintenanceRunning": "メンテナンスを実行中...",
+  "@databaseMaintenanceRunning": {
+    "description": "データベースメンテナンス実行中に表示される進行テキスト。"
+  },
+  "databaseMaintenanceResult": "最適化したカバー: {covers}\n簡略化したメタデータ行: {provenance}\nデータベースサイズ: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "メンテナンス完了後に表示される概要: カバー数、簡略化したメタデータ行数、前後のデータベースサイズ。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "VACUUM で未使用領域を回収しました。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "VACUUM が実行された場合にメンテナンス結果へ追加される行。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM はスキップされたため、未使用領域が残っている可能性があります。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "VACUUM が実行されなかった場合にメンテナンス結果へ追加される行。"
+  }
 }

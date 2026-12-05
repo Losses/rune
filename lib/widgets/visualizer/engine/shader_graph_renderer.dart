@@ -154,6 +154,14 @@ class ShaderGraphRenderer {
 
   final Map<String, ui.FragmentProgram> _programs = {};
   final Set<String> _loadingPrograms = {};
+
+  /// Programs whose GPU pipeline has been compiled by a 1x1 warm draw
+  /// ([_warmProgram]). A loaded program is not compiled yet: the first
+  /// full-size `toImageSync` of an uncompiled program blocks the UI thread
+  /// for the whole driver compile (minutes on ANGLE/FXC).
+  final Set<String> _gpuReadyPrograms = {};
+  final Set<String> _gpuWarmingPrograms = {};
+  final Map<String, int> _programSamplerCounts = {};
   final Map<String, ui.Image> _assets = {};
   final Set<String> _loadingAssets = {};
   final Set<String> _failedAssets = {};
@@ -189,6 +197,16 @@ class ShaderGraphRenderer {
   /// For tests: called with each image a pass draws.
   @visibleForTesting
   void Function(ui.Image image)? debugOnPassImage;
+
+  /// For tests: called right before a pass's synchronous `toImageSync`
+  /// readback, on the thread producing the frame.
+  @visibleForTesting
+  void Function()? debugOnSyncReadback;
+
+  /// For tests: awaited before a program's GPU warm draw, so a test can hold
+  /// a program uncompiled after it loaded, like a slow ANGLE/FXC compile.
+  @visibleForTesting
+  Future<void> Function(String asset)? debugGpuCompileDelay;
   final List<ui.Image> _retiredImages = [];
 
   ui.Image? _activeBloomImage;
@@ -224,7 +242,10 @@ class ShaderGraphRenderer {
     return c.sceneWidth / c.sceneHeight;
   }
 
-  /// Preload common post/bloom shaders and a scene's pass programs + assets.
+  /// Preload common post/bloom shaders and a scene's pass programs + assets,
+  /// then compile each program's GPU pipeline with a 1x1 warm draw
+  /// ([_warmProgram]) so the first full-size frame does not pay the driver
+  /// compile on the UI thread.
   ///
   /// The loads are independent, so they run together: awaiting them one by one
   /// made a scene switch wait for each program and texture in series.
@@ -237,13 +258,21 @@ class ShaderGraphRenderer {
       _coverAtlas.ensureFallbackPixel(),
       _ensureProgram(kCompositeShaderAsset),
     ];
+    final programAssets = <String>[kCompositeShaderAsset];
+    _programSamplerCounts[kCompositeShaderAsset] = 4;
     if (profile.enableHdrPipeline && profile.bloomLevels > 0) {
       loads.add(_ensureProgram(kBloomShaderAsset));
       loads.add(_ensureProgram(kBloomUpShaderAsset));
+      programAssets.addAll([kBloomShaderAsset, kBloomUpShaderAsset]);
+      _programSamplerCounts[kBloomShaderAsset] = 1;
+      _programSamplerCounts[kBloomUpShaderAsset] = 2;
     }
     for (final pass in spec.passes) {
       if (pass.minTier.number > tier.number) continue;
-      loads.add(_ensureProgram(pass.shaderAssetForTier(tier)));
+      final asset = pass.shaderAssetForTier(tier);
+      loads.add(_ensureProgram(asset));
+      programAssets.add(asset);
+      _programSamplerCounts[asset] = pass.inputs.length;
     }
     for (final asset in spec.assets) {
       loads.add(_ensureAsset(asset));
@@ -252,6 +281,56 @@ class ShaderGraphRenderer {
       loads.add(_ensureAsset(kNoiseTextureAsset));
     }
     await Future.wait(loads);
+    for (final asset in programAssets) {
+      unawaited(_warmProgram(asset));
+    }
+  }
+
+  /// Draws [asset]'s program once at 1x1 through [ui.Picture.toImage], which
+  /// makes the GPU compile its pipeline without blocking the UI thread, and
+  /// marks it ready for the synchronous full-size draws of [renderFrame].
+  Future<void> _warmProgram(String asset) async {
+    if (_disposed ||
+        _gpuReadyPrograms.contains(asset) ||
+        !_gpuWarmingPrograms.add(asset)) {
+      return;
+    }
+    try {
+      final program = _programs[asset];
+      final fallback = _coverAtlas.fallbackPixel;
+      if (program == null || fallback == null) return;
+      final delay = debugGpuCompileDelay;
+      if (delay != null) await delay(asset);
+      if (_disposed) return;
+      final shader = program.fragmentShader();
+      final samplerCount = _programSamplerCounts[asset] ?? 1;
+      for (var s = 0; s < samplerCount; s++) {
+        shader.setImageSampler(s, fallback);
+      }
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawRect(
+        const ui.Rect.fromLTWH(0, 0, 1, 1),
+        ui.Paint()
+          ..shader = shader
+          ..blendMode = ui.BlendMode.src,
+      );
+      final picture = recorder.endRecording();
+      try {
+        final img = await picture.toImage(1, 1);
+        img.dispose();
+      } finally {
+        picture.dispose();
+        shader.dispose();
+      }
+      if (!_disposed) _gpuReadyPrograms.add(asset);
+    } catch (e) {
+      // A failed warm draw must not block the scene forever: the full-size
+      // draw then reports whatever it would have without the warm draw.
+      warn$('Could not warm the GPU pipeline of $asset: $e');
+      if (!_disposed) _gpuReadyPrograms.add(asset);
+    } finally {
+      _gpuWarmingPrograms.remove(asset);
+    }
   }
 
   /// Update album covers asynchronously from Rust `VisualizerCoversSignal`.
@@ -441,6 +520,27 @@ class ShaderGraphRenderer {
       }
     }
     if (assetsPending) {
+      return;
+    }
+
+    // A loaded program is not a compiled one: the first full-size
+    // toImageSync of an uncompiled pipeline blocks the UI thread for the
+    // whole driver compile. Until every program this frame draws has been
+    // warm-drawn on the GPU, keep the picture already on screen and let the
+    // ticker tick again.
+    final gpuPending =
+        !_gpuReadyPrograms.contains(kCompositeShaderAsset) ||
+        (profile.enableHdrPipeline &&
+            profile.bloomLevels > 0 &&
+            (!_gpuReadyPrograms.contains(kBloomShaderAsset) ||
+                !_gpuReadyPrograms.contains(kBloomUpShaderAsset))) ||
+        spec.passes.any(
+          (pass) =>
+              pass.minTier.number <= profile.tier.number &&
+              !_gpuReadyPrograms.contains(pass.shaderAssetForTier(profile.tier)),
+        );
+    if (gpuPending) {
+      unawaited(prepareScene(spec, tier: profile.tier));
       return;
     }
 
@@ -999,6 +1099,7 @@ class ShaderGraphRenderer {
     );
     final picture = recorder.endRecording();
     try {
+      debugOnSyncReadback?.call();
       return picture.toImageSync(width, height);
     } finally {
       picture.dispose();
@@ -1102,6 +1203,9 @@ class ShaderGraphRenderer {
     }
     _assets.clear();
     _programs.clear();
+    _gpuReadyPrograms.clear();
+    _gpuWarmingPrograms.clear();
+    _programSamplerCounts.clear();
     _statePacker.dispose();
     _coverAtlas.dispose();
   }

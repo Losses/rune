@@ -1,0 +1,246 @@
+format = 1
+name = "Bellamy"
+inputs_required = "spectrum_and_chart"
+license = "MPL-2.0"
+description = "A sheep dances on a hill under a sky that follows the time of day while a stage of friends and props comes and goes"
+
+# Bellamy draws the choreography of an old sheep visualizer in a flat motion-graphics style. The
+# choreography is the original's pose state machine and its props with their timings. The style
+# has no outlines, and its colour fields dissolve into grain at their rims. `builtin_states/bellamy.rs` runs that logic on a clock of 20 ticks a second
+# and hands the shader positions; `lib/shaders/visualizer/bellamy*.frag` draws.
+#
+# The original took the music from its 1536-byte spectrum buffer. The scene takes it from the
+# runtime's signals (see "Bindings" in the runtime's docs/music.md), and each input below says
+# which signal stands for what: the original's band sums choose how big the sheep dances, its
+# "voice" bytes bring props and clouds, and its spectrum bins make the background sheep hop. The
+# airship's equaliser shows the spectrum itself. The original's day ran on its own clock (twenty
+# minutes a day); here the sky follows the time of day on the device's clock (`local_time`), so
+# the sheep's night is the listener's night.
+
+[state]
+file = "state.wgsl"
+update = "update.wgsl"
+
+# One flat pass draws the final colours. Nothing goes on top: no tone mapping, no bloom and no grain
+# (the scene draws its own grain).
+[[pass]]
+shader = "view.wgsl"
+target = "out"
+
+[post]
+exposure = 0.0
+bloom = { intensity = 0.0, threshold = 1.0, radius = 0.5 }
+tonemap = "none"
+grain = 0.0
+chromatic = 0.0
+vignette = 0.0
+contrast = 1.0
+saturation = 1.0
+
+# ---- What the music drives ----
+
+# A hit (the beat when it is followed, else an onset that the analysis hears): a new dance move
+# starts on one.
+# The original chose its next move as soon as the last one ended; on a hit the moves keep the
+# music's time.
+[[input]]
+id = "hit"
+label = "A hit: the next dance move starts on it"
+
+# The energy of the moment. The bind spreads its usual span over the whole range. Above `busy_at`
+# the sheep bounces (the original's bright, busy spectrum). Above `groove_at` it nods and grooves
+# (some highs). Below that it steps on the kick, and after a long quiet it lies down to sleep.
+[[input]]
+id = "energy"
+label = "The energy of the moment over its usual span"
+rest = 0.5
+
+# The kick: in a quiet passage the sheep steps from side to side on it (the original's bass sum).
+[[input]]
+id = "kick"
+label = "The kick (steps in a quiet passage)"
+
+# A big moment: the original's props came when its voice byte hit given values inside given
+# times of its clock; here they come on a cue inside the same times.
+[[input]]
+id = "moment"
+label = "A cue: a prop may come on"
+
+# A melody note: a cloud may float by (the original's commonest voice value).
+[[input]]
+id = "note"
+label = "A melody note: a cloud may float by"
+
+# A hard hit: the sheep sticks its tongue out (the original's voice value 176).
+[[input]]
+id = "impact"
+label = "An impact: the tongue comes out"
+
+# The hat and the snare: the two background sheep hop on them while they wait by the microphone,
+# the satellite's light blinks with the hat and the mole's mouth moves with the snare (the
+# original's spectrum bins of those bands).
+[[input]]
+id = "treble"
+label = "The hat (a background sheep hops, the satellite blinks)"
+
+[[input]]
+id = "snare"
+label = "The snare (a background sheep hops, the mole sings)"
+
+# The hours since local midnight on the device's clock decide the sky's day, dusk, night and dawn.
+# The scene reads them raw. They are -1 until the app tells them, and the sky stays in daylight
+# until then.
+[[input]]
+id = "local_time"
+label = "The time of day on the device's clock (hours)"
+range = [-1.0, 24.0]
+
+[[bind]]
+target = "hit"
+source = "hits"
+how = "trigger"
+when = { scale = false, release = 0.0 }
+
+[[bind]]
+target = "energy"
+source = "intensity"
+how = "follow"
+when = { from = [0.2, 0.85], smooth = 0.5 }
+
+[[bind]]
+target = "kick"
+source = "low"
+how = "follow"
+
+[[bind]]
+target = "moment"
+source = "cues"
+how = "trigger"
+when = { strength = { param = "cue_min" }, scale = false, release = 0.0 }
+
+[[bind]]
+target = "note"
+source = "notes"
+how = "trigger"
+when = { scale = false, release = 0.0 }
+
+[[bind]]
+target = "impact"
+source = "impacts"
+how = "trigger"
+when = { scale = false, release = 0.0 }
+
+[[bind]]
+target = "treble"
+source = "high"
+how = "follow"
+
+[[bind]]
+target = "snare"
+source = "mid"
+how = "follow"
+
+[[bind]]
+target = "local_time"
+source = "local_time"
+how = "follow"
+when = { clamp = false, to = [0.0, 1.0] }
+
+# ---- Dance ----
+
+[[param]]
+id = "busy_at"
+group = "Dance"
+label = "Energy above which the sheep bounces"
+default = 0.65
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[param]]
+id = "groove_at"
+group = "Dance"
+label = "Energy above which the sheep nods (below it, it steps on the kick)"
+default = 0.3
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[param]]
+id = "kick_at"
+group = "Dance"
+label = "How strong a kick must be for a step in a quiet passage"
+default = 0.5
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[param]]
+id = "hop_at"
+group = "Dance"
+label = "How strong a hat or snare must be for a background sheep's hop"
+default = 0.5
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[param]]
+id = "cue_min"
+group = "Stage"
+label = "Cue strength that may bring a prop (0.5 is a section start)"
+default = 0.2
+min = 0.0
+max = 1.0
+step = 0.05
+
+# ---- Look ----
+
+[[param]]
+id = "skin"
+type = "choice"
+group = "Look"
+label = "The sheep's outfit"
+default = 0
+options = ["Classic", "Pink bow", "Top hat", "Pink with sunglasses", "Red cap", "Peace badge", "Punk", "Cowboy"]
+
+# ---- Sky ----
+
+[[param]]
+id = "hour"
+group = "Sky"
+label = "Hold the time of day (-1: the device's clock)"
+unit = "h"
+default = -1.0
+min = -1.0
+max = 24.0
+step = 0.25
+
+[[param]]
+id = "sunrise"
+group = "Sky"
+label = "Sunrise"
+unit = "h"
+default = 6.0
+min = 0.0
+max = 12.0
+step = 0.25
+
+[[param]]
+id = "sunset"
+group = "Sky"
+label = "Sunset"
+unit = "h"
+default = 18.0
+min = 12.0
+max = 24.0
+step = 0.25
+
+[[param]]
+id = "twilight"
+group = "Sky"
+label = "How long dusk and dawn last"
+unit = "h"
+default = 0.5
+min = 0.1
+max = 2.0
+step = 0.05

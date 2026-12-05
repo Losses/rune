@@ -4,7 +4,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{Mutex as StdMutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -1434,6 +1434,77 @@ pub(crate) async fn registry_write_guard() -> MutexGuard<'static, ()> {
     REGISTRY_WRITE.lock().await
 }
 
+/// The namespace a portable catalog already records, read without opening it as a
+/// library. `None` when the file holds no catalog yet, so a new folder still gets a
+/// fresh identity. Recovery only runs SELECT queries and never migrates the catalog.
+async fn recorded_portable_namespace(fsio: &FsIo, db_file: &Path) -> Result<Option<Uuid>> {
+    use sea_orm::sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
+    // A document-provider catalog has no local path of its own; SQLite needs the
+    // one the provider exposes for it.
+    let path = fsio
+        .ensure_sqlite_path(db_file)
+        .await
+        .context("Failed to reach catalog to recover its identity")?;
+    let readonly_result: Result<Option<Uuid>> = async {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let namespace = query_portable_namespace(&mut connection).await;
+        let _ = connection.close().await;
+        namespace
+    }
+    .await;
+    match readonly_result {
+        Ok(namespace) => Ok(namespace),
+        Err(readonly_err) => {
+            // An unclean shutdown in WAL mode leaves frames a read-only handle
+            // cannot replay, the same limitation recorded_migrations works around.
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if !PathBuf::from(wal_os).exists() {
+                return Err(readonly_err).context("Failed to open catalog to recover its identity");
+            }
+            warn!(
+                "Read-only identity check failed on WAL database ({readonly_err:#}); retrying with WAL recovery"
+            );
+            let mut connection = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5))
+                .connect()
+                .await
+                .context("Failed to open catalog to recover its identity")?;
+            let namespace = query_portable_namespace(&mut connection).await;
+            let _ = connection.close().await;
+            namespace
+        }
+    }
+}
+
+async fn query_portable_namespace(
+    connection: &mut sea_orm::sqlx::SqliteConnection,
+) -> Result<Option<Uuid>> {
+    let has_meta: Option<String> = sea_orm::sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_meta'",
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    if has_meta.is_none() {
+        return Ok(None);
+    }
+    let row: Option<(Vec<u8>,)> =
+        sea_orm::sqlx::query_as("SELECT namespace FROM sync_meta ORDER BY namespace ASC LIMIT 1")
+            .fetch_optional(&mut *connection)
+            .await?;
+    match row {
+        Some((bytes,)) => Ok(Some(Uuid::from_slice(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
 /// Resolve a local library when redirected catalogs use the registry directory as their root.
 pub async fn resolve_library(
     fsio: &FsIo,
@@ -1479,9 +1550,17 @@ pub async fn resolve_library_with_db_root(
                 serde_json::from_slice::<PortableFile>(&data)
                     .context("Invalid library descriptor")?
             } else {
+                // A catalog that outlived its descriptor still records its namespace;
+                // recover that identity instead of minting a new one and stranding replicas.
+                let db_file = rune_dir.join(MAIN_DATABASE_FILE);
+                let recovered = if fsio.exists(&db_file)? {
+                    recorded_portable_namespace(fsio, &db_file).await?
+                } else {
+                    None
+                };
                 PortableFile {
                     version: 1,
-                    library_id: Uuid::new_v4(),
+                    library_id: recovered.unwrap_or_else(Uuid::new_v4),
                     alias: String::new(),
                     authority: None,
                 }
@@ -1556,9 +1635,26 @@ pub async fn resolve_library_with_db_root(
         file.alias.clone_from(&alias);
         fsio.create_dir_all(&rune_dir)
             .context("Failed to create library directory")?;
-        fsio.write(&descriptor_path, &serde_json::to_vec_pretty(&file)?)
+        let data = serde_json::to_vec_pretty(&file)?;
+        // Install through a sibling temp file so a crash cannot leave a catalog
+        // whose descriptor is half-written or missing.
+        let temp = rune_dir.join(format!(".library-{}.tmp", Uuid::new_v4()));
+        fsio.write(&temp, &data)
             .await
             .context("Failed to write library descriptor")?;
+        match fsio.rename_file(&temp, &descriptor_path).await {
+            Ok(()) => {}
+            Err(fsio::FileIoError::NotSupported(_)) => {
+                let _ = fsio.remove_file(&temp).await;
+                fsio.write(&descriptor_path, &data)
+                    .await
+                    .context("Failed to write library descriptor")?;
+            }
+            Err(error) => {
+                let _ = fsio.remove_file(&temp).await;
+                return Err(Error::new(error).context("Failed to install library descriptor"));
+            }
+        }
     }
     let existing = registry
         .libraries
@@ -1652,6 +1748,10 @@ pub async fn resolve_library_with_db_root(
 }
 
 /// Register a remote library in a single Portable folder in this node's config directory.
+///
+/// A folder whose hosted descriptor names another identity or authority is a copy this node
+/// can no longer sync, left by a removed replica; it is reset so the library can be added.
+/// A folder a record still roots at, or one holding a local library's catalog, is never reset.
 pub async fn create_replica(
     config_dir: &Path,
     registry: &mut LibraryRegistry,
@@ -1688,28 +1788,47 @@ pub async fn create_replica(
     let authority = LegacyAuthority::Hosted {
         fingerprint: authority_fingerprint.to_owned(),
     };
+    let fresh_descriptor = || -> Result<PortableFile> {
+        fs::create_dir_all(&rune_dir).context("Failed to create replica directory")?;
+        let file = PortableFile {
+            version: 1,
+            library_id,
+            alias: alias.to_owned(),
+            authority: Some(authority.clone()),
+        };
+        fs::write(&path, serde_json::to_vec_pretty(&file)?)
+            .context("Failed to write replica descriptor")?;
+        Ok(file)
+    };
     let file = match fs::read(&path) {
         Ok(data) => {
             check_version(&data)?;
             let file: PortableFile =
                 serde_json::from_slice(&data).context("Invalid replica descriptor")?;
-            if file.library_id != library_id || file.authority.as_ref() != Some(&authority) {
-                bail!("Replica folder has a different identity or authority");
+            if file.library_id == library_id && file.authority.as_ref() == Some(&authority) {
+                file
+            } else {
+                let hosted = matches!(file.authority, Some(LegacyAuthority::Hosted { .. }));
+                let in_use = registry
+                    .libraries
+                    .iter()
+                    .chain(registry.invalid_records.iter())
+                    .any(|entry| {
+                        entry
+                            .root(config_dir)
+                            .is_some_and(|entry_root| entry_root == root)
+                    });
+                if !hosted || in_use {
+                    bail!("Replica folder has a different identity or authority");
+                }
+                warn!(
+                    "Resetting the replica folder of library {library_id}: its descriptor names a different identity or authority"
+                );
+                fs::remove_dir_all(&root).context("Failed to reset the stale replica folder")?;
+                fresh_descriptor()?
             }
-            file
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(&rune_dir).context("Failed to create replica directory")?;
-            let file = PortableFile {
-                version: 1,
-                library_id,
-                alias: alias.to_owned(),
-                authority: Some(authority.clone()),
-            };
-            fs::write(&path, serde_json::to_vec_pretty(&file)?)
-                .context("Failed to write replica descriptor")?;
-            file
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => fresh_descriptor()?,
         Err(error) => return Err(error).context("Failed to read replica descriptor"),
     };
     let record = LibraryRecord {
@@ -2379,6 +2498,39 @@ mod tests {
         assert_eq!(loaded.libraries.len(), 2);
         assert!(loaded.libraries.contains(&third));
     }
+
+    #[tokio::test]
+    async fn portable_readd_recovers_identity_from_its_catalog() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let root = fixture.root("media");
+        let original = fixture
+            .resolve(&root, "Original", StorageMode::Portable)
+            .await;
+        let node = Uuid::new_v4();
+        let db = crate::connection::connect_main_db(&fixture.fsio, &root, None, &node.to_string())
+            .await?;
+        crate::sync::LibrarySyncStore::open(db.clone(), node, original.catalog_library_id())
+            .await?;
+        db.close().await?;
+
+        // The descriptor is lost while the catalog keeps its recorded namespace.
+        let descriptor = Path::new(&root).join(".rune/library.json");
+        fs::remove_file(&descriptor)?;
+
+        let restored = fixture
+            .resolve(&root, "Restored", StorageMode::Portable)
+            .await;
+        assert_eq!(
+            restored.catalog_library_id(),
+            original.catalog_library_id(),
+            "a catalog that outlived its descriptor must keep its identity"
+        );
+        assert!(descriptor.is_file(), "the descriptor must be written back");
+        let again = fixture.resolve(&root, "", StorageMode::Portable).await;
+        assert_eq!(again.catalog_library_id(), original.catalog_library_id());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn redirected_reopen() {
         let mut f = Fixture::new();
@@ -2488,6 +2640,158 @@ mod tests {
         assert_eq!(resolved.catalog, CatalogPlacement::ConfigReplica);
         // Replicas do not collide with each other the way path entries do.
         assert_eq!(f.registry.libraries.len(), 2);
+    }
+
+    /// Writes a replica descriptor naming `library_id` and `fingerprint`, with a catalog copy
+    /// beside it, as a removed replica leaves them.
+    fn write_replica_folder(dir: &Path, library_id: Uuid, descriptor_id: Uuid, fingerprint: &str) {
+        let rune_dir = dir
+            .join("replicas")
+            .join(library_id.to_string())
+            .join(".rune");
+        fs::create_dir_all(&rune_dir).unwrap();
+        let file = PortableFile {
+            version: 1,
+            library_id: descriptor_id,
+            alias: "Stale".into(),
+            authority: Some(LegacyAuthority::Hosted {
+                fingerprint: fingerprint.into(),
+            }),
+        };
+        fs::write(
+            rune_dir.join("library.json"),
+            serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+        fs::write(rune_dir.join(MAIN_DATABASE_FILE), b"stale catalog").unwrap();
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_resets_a_folder_left_by_another_authority() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        write_replica_folder(f.dir.path(), id, id, "old-owner");
+        let replica = create_replica(f.dir.path(), &mut f.registry, id, "Remote", "new-owner")
+            .await
+            .unwrap();
+        assert_eq!(replica.alias, "Remote");
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        let file: PortableFile =
+            serde_json::from_slice(&fs::read(rune_dir.join("library.json")).unwrap()).unwrap();
+        assert_eq!(file.library_id, id);
+        assert_eq!(
+            file.authority,
+            Some(LegacyAuthority::Hosted {
+                fingerprint: "new-owner".into()
+            })
+        );
+        assert!(!rune_dir.join(MAIN_DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_resets_a_folder_whose_descriptor_names_another_library() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        write_replica_folder(f.dir.path(), id, Uuid::new_v4(), "owner");
+        let replica = create_replica(f.dir.path(), &mut f.registry, id, "Remote", "owner")
+            .await
+            .unwrap();
+        assert_eq!(replica.alias, "Remote");
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        let file: PortableFile =
+            serde_json::from_slice(&fs::read(rune_dir.join("library.json")).unwrap()).unwrap();
+        assert_eq!(file.library_id, id);
+        assert!(!rune_dir.join(MAIN_DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_never_resets_a_local_library_folder() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        fs::create_dir_all(&rune_dir).unwrap();
+        let file = PortableFile {
+            version: 1,
+            library_id: Uuid::new_v4(),
+            alias: "Local".into(),
+            authority: Some(LegacyAuthority::Owned),
+        };
+        let descriptor = serde_json::to_vec_pretty(&file).unwrap();
+        fs::write(rune_dir.join("library.json"), &descriptor).unwrap();
+        fs::write(rune_dir.join(MAIN_DATABASE_FILE), b"local catalog").unwrap();
+        assert!(
+            create_replica(f.dir.path(), &mut f.registry, id, "Remote", "owner")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(rune_dir.join("library.json")).unwrap(), descriptor);
+        assert_eq!(
+            fs::read(rune_dir.join(MAIN_DATABASE_FILE)).unwrap(),
+            b"local catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_never_resets_a_folder_a_record_still_roots_at() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        write_replica_folder(f.dir.path(), id, id, "old-owner");
+        let root = f.dir.path().join("replicas").join(id.to_string());
+        let owned = native_record(Uuid::new_v4(), root.to_str().unwrap());
+        LibraryRegistry::update(f.dir.path(), |registry| {
+            registry.libraries.push(owned.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            create_replica(f.dir.path(), &mut f.registry, id, "Remote", "new-owner")
+                .await
+                .is_err()
+        );
+        assert!(root.join(".rune").join(MAIN_DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_leaves_a_newer_descriptor_untouched() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        fs::create_dir_all(&rune_dir).unwrap();
+        let descriptor = format!(
+            r#"{{"version":2,"library_id":"{}","alias":"Newer"}}"#,
+            Uuid::new_v4()
+        );
+        fs::write(rune_dir.join("library.json"), &descriptor).unwrap();
+        assert!(
+            create_replica(f.dir.path(), &mut f.registry, id, "Remote", "owner")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(rune_dir.join("library.json")).unwrap(),
+            descriptor
+        );
     }
 
     #[tokio::test]

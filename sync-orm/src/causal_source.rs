@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use blake3::Hasher;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, ExprTrait, FromQueryResult,
-    sea_query::{Alias, Condition, Expr, Func, Order, Query},
+    sea_query::{Alias, Condition, Expr, Order, Query},
 };
 use serde::{Deserialize, Serialize};
 use std::cmp;
@@ -103,6 +103,7 @@ pub(crate) async fn count_candidate_step_on<M: SyncModel>(
             .await?
             .ok_or_else(|| anyhow::anyhow!("pinned candidate disappeared"))?;
         let body: Vec<u8> = row.try_get_by_index(0)?;
+        let body = crate::body_codec::decode(&body)?;
         ensure!(
             body.len() as u64 == header.body_len,
             "pinned candidate size changed"
@@ -146,7 +147,7 @@ pub(crate) async fn count_candidate_step_on<M: SyncModel>(
         .map(Alias::new),
     )
     .expr_as(
-        Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))),
+        crate::body_codec::uncompressed_len_expr(),
         Alias::new("body_len"),
     )
     .from(Alias::new("sync_candidates"))

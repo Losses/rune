@@ -11,6 +11,7 @@ use opendal::{ErrorKind, HttpTransporter, OperationContext, Operator, Reader};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use reqwest::Client;
@@ -221,6 +222,7 @@ impl OpenDalFsIo {
         key: &str,
         visited: &mut HashSet<String>,
         nodes: &mut Vec<FsNode>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<(), FileIoError> {
         const LIST_CONCURRENCY: usize = 4;
         let root_key = directory_key(key);
@@ -232,6 +234,9 @@ impl OpenDalFsIo {
         self.handle.block_on(async {
             let mut in_flight = task::JoinSet::new();
             loop {
+                if cancel.is_some_and(|token| token.is_cancelled()) {
+                    return Err(FileIoError::Cancelled);
+                }
                 while in_flight.len() < LIST_CONCURRENCY {
                     let Some(dir_key) = pending.pop_front() else {
                         break;
@@ -327,8 +332,31 @@ fn path_string(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::path_to_key;
+    use super::{classify_open_error, path_to_key, OpenDalErrorKind};
+    use opendal::{Error, ErrorKind};
     use std::path::Path;
+
+    #[test]
+    fn an_error_url_does_not_change_its_kind() {
+        let missing = Error::new(ErrorKind::NotFound, "object missing")
+            .with_context("uri", "http://127.0.0.1:44011/bucket/missing");
+        assert_eq!(classify_open_error(&missing), OpenDalErrorKind::NotFound);
+
+        let rejected = Error::new(ErrorKind::Unexpected, "request rejected").with_context(
+            "response",
+            "Parts { status: 401, version: HTTP/1.1, headers: {} }",
+        );
+        assert_eq!(
+            classify_open_error(&rejected),
+            OpenDalErrorKind::Authentication
+        );
+
+        let unrelated = Error::new(ErrorKind::Unexpected, "status: 401, in an error message");
+        assert_eq!(
+            classify_open_error(&unrelated),
+            OpenDalErrorKind::Unreachable
+        );
+    }
 
     #[test]
     fn windows_shaped_paths_become_relative_slash_separated_keys() {
@@ -348,12 +376,13 @@ fn remote_error(operation: &str) -> FileIoError {
 }
 
 pub fn classify_open_error(error: &opendal::Error) -> OpenDalErrorKind {
-    if error.kind() == ErrorKind::PermissionDenied || error.to_string().contains("401") {
-        OpenDalErrorKind::Authentication
-    } else if matches!(error.kind(), ErrorKind::NotFound) {
-        OpenDalErrorKind::NotFound
-    } else {
-        OpenDalErrorKind::Unreachable
+    match error.kind() {
+        ErrorKind::PermissionDenied => OpenDalErrorKind::Authentication,
+        ErrorKind::NotFound => OpenDalErrorKind::NotFound,
+        _ if error.to_string().contains("response: Parts { status: 401,") => {
+            OpenDalErrorKind::Authentication
+        }
+        _ => OpenDalErrorKind::Unreachable,
     }
 }
 
@@ -524,10 +553,15 @@ impl FileIo for OpenDalFsIo {
         Err(FileIoError::NotSupported("remote delete".into()))
     }
 
-    fn walk_dir(&self, path: &Path, _follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        path: &Path,
+        _follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         let key = self.key(path)?;
         let mut nodes = Vec::new();
-        self.list_recursive(&key, &mut HashSet::new(), &mut nodes)?;
+        self.list_recursive(&key, &mut HashSet::new(), &mut nodes, cancel)?;
         // OpenDAL keys are text, so every entry has a node.
         Ok(DirWalk {
             nodes,

@@ -8,7 +8,10 @@ use super::sync::downloads::{
 use super::sync::{library_base, library_notification};
 use super::sync_auth::{Authorization, Challenge, TOKEN_TTL, Token, message};
 use crate::access_policy::{Action, ConnectionLevel, SyncLevel};
-use crate::messages::{LibrarySyncStatusUpdated, PeerMetadataSyncStatusUpdated, ShareSyncFailure};
+use crate::messages::{
+    LibrarySyncStatusUpdated, PeerMetadataSyncActivityChanged, PeerMetadataSyncProgressUpdated,
+    PeerMetadataSyncStatusUpdated, ShareSyncFailure,
+};
 use crate::request_error::ExpectedRequestError;
 use crate::service::playback_source_without_binding;
 #[cfg(test)]
@@ -18,6 +21,7 @@ use crate::{library_pool::LibraryHandle, node::NodeContext};
 use anyhow::Error;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use database::actions::cover_art::BodyIntegritySweep;
 use database::actions::file::{ManagedAudioVerifier, file_ids_by_uuid, materialized_path};
 use database::actions::library::clean_local_orphans;
 use database::actions::logging::{LogLevel, insert_log};
@@ -937,10 +941,19 @@ async fn device_sync_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
 
 async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::CancellationToken) {
     let mut maintenance = HashMap::<Uuid, Maintenance>::new();
+    let mut integrity = HashMap::<Uuid, BodyIntegritySweep>::new();
     let mut interval = tokio_time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Full-body verification is a backstop behind the cheap identity check, so it
+    // rotates slowly instead of reading every library's artwork on every tick.
+    let mut ticks_until_sweep = 12u32;
     loop {
         tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => () }
+        ticks_until_sweep = ticks_until_sweep.saturating_sub(1);
+        let sweep_due = ticks_until_sweep == 0;
+        if sweep_due {
+            ticks_until_sweep = 12;
+        }
         let Some(global) = global.upgrade() else {
             return;
         };
@@ -949,6 +962,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
         };
         // Kept for every served library, so that a library closing does not reset its pass.
         maintenance.retain(|id, _| ids.contains(id));
+        integrity.retain(|id, _| ids.contains(id));
         for id in ids {
             // Maintenance alone is no reason to open a library, or to keep one open.
             let library = tokio::select! {
@@ -959,20 +973,44 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
                 continue;
             };
             let state = maintenance.entry(id).or_default();
+            let mut worked = true;
             for _ in 0..32 {
+                if !worked {
+                    break;
+                }
                 let result = tokio::select! {
                     _ = cancel.cancelled() => return,
                     result = library.library_sync.maintain(state) => result,
                 };
-                if let Err(error) = result {
-                    log::warn!("Metadata maintenance failed: {error:#}");
-                    break;
+                match result {
+                    Ok(pending) => worked = pending,
+                    Err(error) => {
+                        log::warn!("Metadata maintenance failed: {error:#}");
+                        break;
+                    }
                 }
                 if let Err(error) = clean_local_orphans(&library.main_db).await {
                     log::warn!("Local metadata cleanup failed: {error:#}");
                     break;
                 }
                 task::yield_now().await;
+            }
+            if sweep_due {
+                let sweep = integrity.entry(id).or_default();
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    result = sweep.step(&library.main_db, 16 * 1024 * 1024) => result,
+                };
+                match result {
+                    Ok(step) => {
+                        for failed in step.failed {
+                            log::warn!(
+                                "Artwork {failed} failed integrity verification; queued for refetch"
+                            );
+                        }
+                    }
+                    Err(error) => log::warn!("Artwork integrity sweep failed: {error:#}"),
+                }
             }
         }
     }
@@ -1061,6 +1099,55 @@ fn publish_peer_metadata_status(global: &NodeContext, key: &PeerLibraryKey, retr
             library_id: key.1.to_string(),
             owner_fingerprint: key.0.clone(),
             retrying,
+        });
+}
+
+/// Publishes the worker's lifetime even when the scheduler aborts the pass.
+struct PeerMetadataActivity<'a> {
+    global: &'a NodeContext,
+    library_id: Uuid,
+}
+
+impl<'a> PeerMetadataActivity<'a> {
+    fn start(global: &'a NodeContext, library_id: Uuid) -> Self {
+        let activity = Self { global, library_id };
+        activity.publish(true);
+        activity
+    }
+
+    fn publish(&self, active: bool) {
+        self.global
+            .gui_broadcaster
+            .broadcast(&PeerMetadataSyncActivityChanged {
+                library_id: self.library_id.to_string(),
+                active,
+            });
+    }
+}
+
+impl Drop for PeerMetadataActivity<'_> {
+    fn drop(&mut self) {
+        self.publish(false);
+    }
+}
+
+fn publish_peer_metadata_progress(
+    global: &NodeContext,
+    key: &PeerLibraryKey,
+    work: protocol::ReconcileWork,
+) {
+    // Nothing has been measured yet: an idle or journal-only pass must not
+    // report a fabricated 0/0.
+    if work.total.is_none() && work.applied == 0 {
+        return;
+    }
+    global
+        .gui_broadcaster
+        .broadcast(&PeerMetadataSyncProgressUpdated {
+            library_id: key.1.to_string(),
+            owner_fingerprint: key.0.clone(),
+            applied: work.applied,
+            total: work.total,
         });
 }
 
@@ -1154,6 +1241,9 @@ async fn run_loop(
                         mode: RuneForwardMode::Replica { .. },
                     } if owner_fingerprint == &key.0
                 );
+            // Only the owner pass imports a remote Rune catalog. Keep its
+            // notification lifecycle independent of the retry state.
+            let _activity = replica_metadata.then(|| PeerMetadataActivity::start(&global, id));
             let mut failed = false;
             for endpoint in hosts {
                 let mut revoked = false;
@@ -1174,6 +1264,7 @@ async fn run_loop(
                         let options = PassOptions {
                             credentials: &credentials,
                             metadata,
+                            replica: replica_metadata,
                             locks: &locks,
                             cancel: &cancel,
                             download_progress: &mut download_progress,
@@ -1196,10 +1287,8 @@ async fn run_loop(
                             downloads.lock().await.remove(&key);
                         }
                         if replica_metadata && complete == PeerPass::Complete {
-                            let mut retrying = retrying.lock().unwrap();
-                            if retrying.remove(&key) {
-                                publish_peer_metadata_status(&global, &key, false);
-                            }
+                            retrying.lock().unwrap().remove(&key);
+                            publish_peer_metadata_status(&global, &key, false);
                         }
                         return (key, complete.retry_delay(), false);
                     }
@@ -1516,6 +1605,7 @@ async fn metadata_pass_bounded(
 struct PassOptions<'a> {
     credentials: &'a LocalCredentials,
     metadata: bool,
+    replica: bool,
     locks: &'a ReplicaLocks,
     cancel: &'a tokio_util_sync::CancellationToken,
     download_progress: &'a mut DownloadProgress,
@@ -1531,6 +1621,7 @@ async fn sync_one(
     let PassOptions {
         credentials,
         metadata,
+        replica,
         locks,
         cancel,
         download_progress,
@@ -1615,6 +1706,13 @@ async fn sync_one(
                 _ = grant_changes.changed() => { state.session = None; state.library = None; return Ok(false); },
                 result = operation => result,
             };
+            if replica && let Some(session) = state.session.as_ref() {
+                publish_peer_metadata_progress(
+                    global,
+                    &(endpoint.fingerprint.clone(), library.library_id),
+                    session.receive_work(),
+                );
+            }
             if result.as_ref().err().is_some_and(metadata_unauthorized) {
                 invalidate_sync_token(
                     global,

@@ -19,6 +19,7 @@ import 'package:system_tray/system_tray.dart';
 
 import 'l10n/app_localizations.dart';
 import 'utils/blink_cursor_option.dart';
+import 'utils/android_sync_foreground.dart';
 import 'utils/profile_option.dart';
 import 'utils/display_blank_option.dart';
 import 'utils/l10n.dart';
@@ -34,6 +35,7 @@ import 'utils/dialogs/remote_reconnecting_dialog.dart';
 import 'utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import 'utils/remote_connection_messages.dart';
 import 'utils/share_sync_messages.dart';
+import 'utils/peer_sync_notification.dart';
 import 'utils/router/navigation.dart';
 import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
@@ -157,6 +159,9 @@ void main(List<String> arguments) async {
       warn$('Acrylic shader warm-up failed: $error');
     }
   }
+  // Subscribe before initializing the node, which can start a replica pass
+  // before the Flutter UI is mounted.
+  final peerSyncNotification = PeerSyncNotification();
   await initializeRust(assignRustSignal);
   MediaServerStatusUpdated.rustSignalStream.listen((signal) {
     final failure = signal.message.startupFailure;
@@ -213,7 +218,9 @@ void main(List<String> arguments) async {
     'Cached license: isStoreMode: ${licenseProvider.isStoreMode}, isPro: ${licenseProvider.isPro}',
   );
 
-  await FullScreen.ensureInitialized();
+  if (!isHeadlessLinux) {
+    await FullScreen.ensureInitialized();
+  }
 
   // Product names can still report Windows 10 on Windows 11.
   if (Platform.isWindows) {
@@ -309,13 +316,16 @@ void main(List<String> arguments) async {
   await registerPlatformHosts();
   try {
     await libraryRegistry.ready;
+    if (isDesktop && initialPath == null) {
+      await libraryRegistry.migrateLegacyLocalHistory();
+    }
   } on Object catch (error) {
-    error$('Could not list the libraries: $error');
+    error$('Could not prepare the library registry: $error');
   }
   hasStartupLibrary = shouldOpenLibraryAtStartup(initialPath, libraryRegistry);
   await findSystemLocale();
 
-  $closeManager;
+  await $closeManager.initialize();
   await localNotifier.setup(
     appName: 'Rune',
     shortcutPolicy: ShortcutPolicy.requireCreate,
@@ -372,7 +382,12 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
 
-  mainLoop(licenseProvider, linuxCustomWindowControls, appScale);
+  mainLoop(
+    licenseProvider,
+    linuxCustomWindowControls,
+    appScale,
+    peerSyncNotification: peerSyncNotification,
+  );
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
   }
@@ -391,7 +406,7 @@ void main(List<String> arguments) async {
       appWindow.alignment = Alignment.center;
       appWindow.show();
 
-      if (storedFullScreen != null) {
+      if (storedFullScreen != null && !isHeadlessLinux) {
         FullScreen.setFullScreen(storedFullScreen);
       }
 
@@ -423,12 +438,18 @@ Future<void> _warmupShadersAndExit(List<String> arguments) async {
 void mainLoop(
   LicenseProvider licenseProvider,
   bool linuxCustomWindowControls,
-  AppScaleProvider appScale,
-) {
+  AppScaleProvider appScale, {
+  required PeerSyncNotification peerSyncNotification,
+}) {
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: appScale),
+        Provider(
+          lazy: false,
+          create: (_) => peerSyncNotification,
+          dispose: (_, notification) => notification.dispose(),
+        ),
         ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
         ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
@@ -623,6 +644,29 @@ class _RuneState extends State<Rune> {
   /// Hands the menus shown on the app's own navigator their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
 
+  // Resolve system locales separately since Flutter also calls the locale
+  // callback for an explicit app locale.
+  final _systemLocaleResolver = LocalizationsResolver(
+    supportedLocales: AppLocalizations.supportedLocales,
+    localeListResolutionCallback: resolveAppLocale,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _systemLocaleResolver.addListener(_onSystemLocaleChanged);
+  }
+
+  void _onSystemLocaleChanged() {
+    if (appTheme.locale == null) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _systemLocaleResolver.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider.value(
@@ -672,10 +716,14 @@ class _RuneState extends State<Rune> {
             Brightness.dark,
             fontFamily: getWindowsFont(appTheme),
           ),
-          locale: appTheme.locale,
+          locale:
+              resolveAppLocaleOverride(
+                appTheme.locale,
+                AppLocalizations.supportedLocales,
+              ) ??
+              _systemLocaleResolver.locale,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          localeListResolutionCallback: resolveAppLocale,
           builder: (context, child) {
             final theme = FluentTheme.of(context);
 
@@ -998,6 +1046,9 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   void didChangeDependencies() {
     super.didChangeDependencies();
 
+    context.read<PeerSyncNotification?>()?.start(
+      title: () => S.of(context).syncingRemoteLibrary,
+    );
     final libraryPath = context.read<LibraryOpenStateProvider>();
     if (!_startupOpenChecked) {
       _startupOpenChecked = true;
@@ -1018,9 +1069,12 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     );
     if (_libraryManager != libraryManager) {
       _libraryManager?.removeListener(_updateShaderWarmup);
+      _libraryManager?.removeListener(_updateSyncForeground);
       _libraryManager = libraryManager;
       libraryManager?.addListener(_updateShaderWarmup);
+      libraryManager?.addListener(_updateSyncForeground);
       _updateShaderWarmup();
+      _updateSyncForeground();
     }
 
     status = Provider.of<PlaybackStatusProvider>(context, listen: false);
@@ -1050,6 +1104,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     }
     _libraryState?.removeListener(_libraryChanged);
     _libraryManager?.removeListener(_updateShaderWarmup);
+    _libraryManager?.removeListener(_updateSyncForeground);
     if (_warmupActive) {
       VisualizerShaderWarmup.instance.cancel();
       _warmupActive = false;
@@ -1096,6 +1151,12 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     } else {
       VisualizerShaderWarmup.instance.cancel();
     }
+  }
+
+  void _updateSyncForeground() {
+    if (!mounted) return;
+    final active = _libraryManager?.hasActiveInitializationWork ?? false;
+    unawaited(updateAndroidSyncForeground(active));
   }
 
   void _reconnectChanged() {

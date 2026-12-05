@@ -262,6 +262,10 @@
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
+  "tracksIndexedReconciling": "曲索引完了、媒体庫整合中",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
+  },
   "editPlaylist": "再生一覧表編集",
   "@editPlaylist": {
     "description": "An entry in the context menu that allows users to edit the metadata of a playlist."
@@ -1631,6 +1635,25 @@
   "requestPublicKeyMismatch": "装置鍵識別情報不一致",
   "requestRegistrationConflict": "此識別情報装置既登録済",
   "peerMetadataSyncRetrying": "資料集同期中断。再試行中…",
+  "peerMetadataSyncProgress": "{applied} / {total} 件を同期中",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "{applied} 件を同期中",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "{alias} 再接続中…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1702,6 +1725,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "遠隔 Rune 資料集同期中",
   "shareLibraryModeSubtitle": "貴方資料索引、Rune 何処保存了承？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1863,5 +1887,49 @@
   "mediaServerPortInUse": "通信口 {port} 他応用程式又 Rune 窓使用中。閉後、媒体通信管理機再度有効化下。",
   "mediaServerStartFailed": "媒体通信管理機起動不可。通信網設定確認後、再試行下。",
   "broadcastPortInUse": "通信口 {port} 他応用程式使用中為、本機局地通信網広報不可。他装置接続識別番号経由接続可能。其応用程式閉後、広報再度有効化下。",
-  "broadcastStartFailed": "本機局地通信網広報不可。通信網接続確認後、再試行下。"
+  "broadcastStartFailed": "本機局地通信網広報不可。通信網接続確認後、再試行下。",
+  "allowAccess": "接続許可",
+  "allowAccessSubtitle": "此装置再生制御共楽曲保存接続許可。",
+  "databaseMaintenance": "資料庫整備",
+  "@databaseMaintenance": {
+    "description": "音楽庫資料庫ヲ圧縮清掃スル実験室設定カードノ題名。"
+  },
+  "databaseMaintenanceDescription": "過大ノ表紙画像縮小、旧式メタデータ来歴簡略化、資料庫未使用領域回収。再実行何時デモ可、今後ノ清掃モ此処デ実行。",
+  "@databaseMaintenanceDescription": {
+    "description": "実験室設定ノ資料庫整備カードノ説明。"
+  },
+  "databaseMaintenanceRun": "整備実行",
+  "@databaseMaintenanceRun": {
+    "description": "資料庫整備処理ヲ開始スルボタン。"
+  },
+  "databaseMaintenanceRunning": "整備中",
+  "@databaseMaintenanceRunning": {
+    "description": "資料庫整備実行中ノ表示文。"
+  },
+  "databaseMaintenanceResult": "表紙最適化: {covers}\nメタデータ行簡略化: {provenance}\n資料庫容量: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "整備完了後ノ概要: 表紙数、簡略化メタデータ行数、前後ノ資料庫容量。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "VACUUMニテ未使用領域回収済。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "VACUUM実行時ニ整備結果ヘ追加スル行。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM省略、未使用領域残存ノ可能性。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "VACUUM未実行時ニ整備結果ヘ追加スル行。"
+  }
 }

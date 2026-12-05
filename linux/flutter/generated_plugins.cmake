@@ -9,11 +9,9 @@ list(APPEND FLUTTER_PLUGIN_LIST
   flutter_acrylic
   flutter_window_close
   local_notifier
-  screen_retriever_linux
   system_theme
   system_tray
   url_launcher_linux
-  window_manager
 )
 
 list(APPEND FLUTTER_FFI_PLUGIN_LIST

@@ -4,8 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:local_notifier/local_notifier.dart';
 import 'package:bitsdojo_window/bitsdojo_window.dart';
 import 'package:flutter_window_close/flutter_window_close.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../constants/configurations.dart';
+import 'platform.dart';
 import 'settings_manager.dart';
 
 final settingsManager = SettingsManager();
@@ -16,41 +18,46 @@ class CloseManager {
   String? notificationTitle;
   String? notificationSubtitle;
 
-  CloseManager() {
-    if (!kIsWeb &&
-        (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
-      FlutterWindowClose.setWindowShouldCloseHandler(() async {
-        if (forceClose) return true;
-
-        final closingWindowBehavior = await settingsManager.getValue<String>(
-          kClosingWindowBehaviorKey,
-        );
-        if (closingWindowBehavior == "exit") {
-          return true;
-        }
-
-        appWindow.hide();
-
-        final closeNotificationShown = await settingsManager.getValue<bool>(
-          kCloseNotificationShownKey,
-        );
-
-        if (closeNotificationShown != true) {
-          if (Platform.isWindows || Platform.isLinux) {
-            final LocalNotification notification = LocalNotification(
-              title: notificationTitle ?? "",
-              body: notificationSubtitle ?? "",
-            );
-
-            notification.show();
-
-            SettingsManager().setValue<bool>(kCloseNotificationShownKey, true);
-          }
-        }
-
-        return false;
-      });
+  /// Installs the desktop close handler before showing the window.
+  Future<void> initialize() async {
+    if (kIsWeb) return;
+    if (Platform.isLinux) {
+      if (isHeadlessLinux) return;
+      // flutter_window_close destroys the GTK window from a worker thread.
+      WindowManager.instance.getCurrent()?.addListener(_onWindowEvent);
+    } else if (Platform.isWindows || Platform.isMacOS) {
+      FlutterWindowClose.setWindowShouldCloseHandler(_shouldExit);
     }
+  }
+
+  Future<void> _onWindowEvent(WindowEvent event) async {
+    if (event is! WindowCloseRequestedEvent) return;
+    if (!await _shouldExit()) {
+      event.request.cancel();
+    }
+  }
+
+  Future<bool> _shouldExit() async {
+    if (forceClose) return true;
+
+    final behavior = await settingsManager.getValue<String>(
+      kClosingWindowBehaviorKey,
+    );
+    if (behavior == 'exit') return true;
+
+    appWindow.hide();
+
+    final notificationShown = await settingsManager.getValue<bool>(
+      kCloseNotificationShownKey,
+    );
+    if (notificationShown != true && (Platform.isWindows || Platform.isLinux)) {
+      LocalNotification(
+        title: notificationTitle ?? '',
+        body: notificationSubtitle ?? '',
+      ).show();
+      settingsManager.setValue<bool>(kCloseNotificationShownKey, true);
+    }
+    return false;
   }
 
   close() {

@@ -16,7 +16,7 @@ mod portable_hash;
 pub use merge::plan_leaf_merge;
 mod receiver;
 pub use codec::*;
-pub use coordinator::{Coordinator, PassUsage, SessionAdvance, SessionLimits};
+pub use coordinator::{Coordinator, PassUsage, ReconcileWork, SessionAdvance, SessionLimits};
 pub use memory::MemorySyncStore;
 pub use portable_hash::PortableHasher;
 pub use receiver::{

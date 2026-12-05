@@ -13,6 +13,7 @@ mod apple_music_classes;
 mod apple_music_held;
 mod apple_music_import;
 mod apple_music_translate;
+mod character;
 #[macro_use]
 mod macros;
 mod handlers;
@@ -115,7 +116,10 @@ async fn main() {
     let scrobbler = Arc::new(Mutex::new(scrobbler));
 
     let _guard = if enable_log {
-        let file_filter = EnvFilter::new("debug");
+        // Every SQL statement is traced twice, once by sea_orm and once by
+        // sqlx, so a blanket debug level fills the diagnostic log faster than
+        // the app can be used. Driver chatter stays at warn.
+        let file_filter = EnvFilter::new("sqlx=warn,sea_orm=warn,debug");
         let now = Local::now();
         let file_name = format!("{}.rune.log", now.format("%Y-%m-%d_%H-%M-%S"));
         let file_appender = rolling::never(".", file_name);

@@ -57,6 +57,61 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.20" date="2026-12-04">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Index artist, album, ISRC, catalog number, subtitle, label, and genre metadata in the FTS5 search index.</li>
+          <li>Analyze visualizer charts for streamed tracks from the player&apos;s download by @XMLHexagram in https://github.com/Losses/rune/pull/1049.</li>
+          <li>Show notifications during background library sync, migrate Android permissions to xxpermissions, and improve system locale matching by @Losses in https://github.com/Losses/rune/pull/1055.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Restore local library history on upgrade and resume unfinished migrations across restarts by @FFDVDGD in https://github.com/Losses/rune/pull/1046.</li>
+          <li>Persist the restored queue after handoff rollback by @FFDVDGD in https://github.com/Losses/rune/pull/1045.</li>
+          <li>Stop taps from replaying the startup animation by @ChestnutLUO in https://github.com/Losses/rune/pull/1052.</li>
+          <li>Close the GTK window on the main thread on Linux by @FFDVDGD in https://github.com/Losses/rune/pull/1044.</li>
+          <li>Classify HTTP 401 errors without matching URLs by @Losses in https://github.com/Losses/rune/pull/1050.</li>
+          <li>Request required runtime permissions for local libraries on Android and keep library work running while backgrounded.</li>
+          <li>Report enumerated file totals and post-indexing phases during scans, interrupt library walks promptly on cancel, read stale tracks once, and bound external artwork refreshes.</li>
+          <li>Avoid re-hashing stored artwork during sync, report measured replica metadata progress, recover stale replica folders, and probe share writability when descriptor reads are forbidden.</li>
+          <li>Keep idle database maintenance read-only, open local catalogs in WAL mode, probe database redirects first, and keep SQL driver chatter out of diagnostic logs.</li>
+          <li>Open Android cache databases via native paths, resolve SAF listing paths without per-row URI construction, preserve portable catalog identities, and report real local folder and hub failure reasons.</li>
+          <li>Keep first-frame visualizer shader compilation off the UI thread and run scene shaders at highp precision on mobile targets.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="2.0.0-alpha.19" date="2026-12-03">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add Database Maintenance in Laboratory settings to shrink oversized cover art, slim legacy metadata provenance, compact retired sync history, compress sync candidate payloads, and reclaim space with VACUUM.</li>
+          <li>Support Rune Device 3.3 remote streaming service libraries over interconnect by @XMLHexagram in https://github.com/Losses/rune/pull/1028.</li>
+          <li>Export Apple Music collections as extended M3U8 playlists by @FFDVDGD in https://github.com/Losses/rune/pull/1038.</li>
+          <li>Warm up visualizer shaders during library scans and peer sync initialization, persisting per-shader progress and prioritizing fast scenes.</li>
+          <li>Add silent --warmup-shaders mode on Windows for EXE installers and MSIX builds.</li>
+          <li>Optimize CRT Wall and Paperclip visualizer shaders and improve visualizer frame pacing.</li>
+          <li>Accelerate library sync reconciliation with tuple keyset cursors, digest-only tree hashing, larger Merkle tree leaves, and compressed sync candidate payloads.</li>
+          <li>Accelerate artist, album, and browse queries with new database indexes, a multi-threaded hub runtime, cached library records, and WAL checkpoints on shutdown.</li>
+          <li>Normalize oversized cover art, bound cover decode sizes, offload cover baking during scans, and limit Cover Wall concurrency.</li>
+          <li>Reduce release binary size with thin LTO and stripped symbols.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Queue albums in the same track order as the album page by @FFDVDGD in https://github.com/Losses/rune/pull/1036.</li>
+          <li>Reject superseded renderer attachments and resume the source when cast rollback fails by @FFDVDGD (#1037), @Losses (#1040).</li>
+          <li>Fix Japanese translations by @NovaDNG in https://github.com/Losses/rune/pull/1042.</li>
+          <li>Replace GetStorage with crash-safe atomic JSON storage for application settings.</li>
+          <li>Replace the peer sync retry modal with an inline progress button and scanning screen.</li>
+          <li>Renew snapshot leases during long sync builds, coalesce completed ledger ranges, and yield passes on deadline.</li>
+          <li>Migrate Linux ARM64 and Android CI builds from CircleCI to GitHub Actions and unify the Flutter version via .flutter-version.</li>
+        </ul>
+        <p>Security</p>
+        <ul>
+          <li>Bump cross-spawn from 7.0.6 to 7.1.2 in the web panel by @dependabot[bot] in https://github.com/Losses/rune/pull/1035.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.18" date="2026-12-02">
       <description>
         <p>Features</p>

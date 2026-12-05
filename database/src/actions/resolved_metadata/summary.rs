@@ -11,13 +11,16 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::entities::music_metadata::{
-    album_evidence, album_summaries, albums, audio, dirty_summaries, discs, release_identity,
-    release_tracks, track_release_keys,
+    album_evidence, album_summaries, albums, audio, browse_handles, dirty_summaries, discs,
+    release_identity, release_tracks, track_release_keys,
 };
 
 use crate::entities::portable_albums;
 
+use super::lifecycle::{BrowseKind, allocate_handle};
 use super::{column, queries::subquery, query_models};
+use crate::actions::collection::CollectionQueryType;
+use crate::actions::search::replace_catalog_terms;
 
 const EDITION_NAMESPACE: Uuid = Uuid::from_u128(0xbe54f834_1696_5fb8_b4f5_4df4a58d1821);
 
@@ -108,11 +111,12 @@ async fn refresh(db: &impl ConnectionTrait, album: &str) -> Result<()> {
             .try_get("", "track_count")?;
 
         // Count logical positions once, even when a track has several encodings.
+        let catalog_number = evidence.iter().find_map(|row| row.catalog_number.clone());
         album_summaries::Entity::insert(album_summaries::ActiveModel {
             album_id: Set(album.to_owned()),
             title: Set(title.title.clone()),
-            version: Set(version),
-            catalog_number: Set(evidence.iter().find_map(|row| row.catalog_number.clone())),
+            version: Set(version.clone()),
+            catalog_number: Set(catalog_number.clone()),
             release_date: Set(evidence.iter().find_map(|row| row.release_date.clone())),
             release_type: Set(evidence.iter().find_map(|row| row.release_type.clone())),
             track_count: Set(track_count),
@@ -131,10 +135,21 @@ async fn refresh(db: &impl ConnectionTrait, album: &str) -> Result<()> {
         )
         .exec_without_returning(db)
         .await?;
+        index_album_catalog(
+            db,
+            album,
+            &[
+                title.title.clone(),
+                version.unwrap_or_default(),
+                catalog_number.unwrap_or_default(),
+            ],
+        )
+        .await?;
     } else {
         album_summaries::Entity::delete_by_id(album.to_owned())
             .exec(db)
             .await?;
+        index_album_catalog(db, album, &[]).await?;
     }
 
     // Refresh the stable edition key and clear the work marker in the same transaction.
@@ -142,6 +157,23 @@ async fn refresh(db: &impl ConnectionTrait, album: &str) -> Result<()> {
     dirty_summaries::Entity::delete_by_id(album.to_owned())
         .exec(db)
         .await?;
+    Ok(())
+}
+
+async fn index_album_catalog(
+    db: &impl ConnectionTrait,
+    album: &str,
+    texts: &[String],
+) -> Result<()> {
+    allocate_handle(db, BrowseKind::Album, album).await?;
+    let handle = browse_handles::Entity::find()
+        .filter(browse_handles::Column::Kind.eq("album"))
+        .filter(browse_handles::Column::SourceUuid.eq(album))
+        .one(db)
+        .await?;
+    if let Some(handle) = handle {
+        replace_catalog_terms(db, CollectionQueryType::Album, -handle.id, texts).await?;
+    }
     Ok(())
 }
 

@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::declared;
 use super::level::Level;
-use super::sources::{self, Reading, Source};
+use super::sources::{self, Frame, Reading, Source};
 use crate::course;
 use crate::scene::{Bind, FallbackDecl, InputDecl, MusicValues, Param, ParamKind};
 use crate::switching::pick_by_label;
@@ -158,15 +158,16 @@ enum Mul {
 }
 
 /// What a frame offers a binding besides the music: the numeric parameters in the manifest's
-/// order, the frame's seed, whether the scene cut in it, and the inputs already worked out in
-/// this frame.
+/// order, the frame's seed, what the frame says that is not music (whether the scene cut in it,
+/// the time of day), and the inputs already worked out in this frame.
 #[derive(Clone, Copy, Default)]
 pub struct Env<'a> {
     pub params: &'a [f32],
     pub seed: u32,
-    /// Whether the scene's own director cut to another shot in this frame (what the event
-    /// source `cut` counts; the runtime's own bindings have no scene and never see one).
-    pub cut: bool,
+    /// What the frame says besides the music: whether the scene's own director cut to another
+    /// shot in it (what the event source `cut` counts; the runtime's own bindings have no scene
+    /// and never see one), and the time of day (`local_time`).
+    pub frame: Frame,
     inputs: &'a [f32],
 }
 
@@ -198,7 +199,7 @@ enum Src {
 impl Src {
     fn read(self, music: &MusicValues, env: &Env) -> Reading {
         match self {
-            Self::Source(source) => source.read_in(music, env.cut),
+            Self::Source(source) => source.read_in(music, &env.frame),
             Self::Input(slot) => Reading {
                 value: env.inputs.get(slot).copied().unwrap_or(0.0),
                 count: 0,
@@ -933,7 +934,7 @@ impl Evaluator {
             _ if self.source.meaningful_at(level) => Means::Source(self.source.event(), own),
             Fallback::Source(other) => Means::Fallback(
                 other,
-                self.modulated(other.read_in(music, env.cut), music, env),
+                self.modulated(other.read_in(music, &env.frame), music, env),
             ),
             Fallback::Value(value) => Means::Value(value),
             Fallback::Hold => Means::Hold,
@@ -1180,7 +1181,7 @@ impl Evaluator {
                 // A reset comes after this frame is added: on its event the sum is 0, so what
                 // starts over (a camera's drift at a cut) starts where it should, as a scene that
                 // summed and then zeroed on the event saw it.
-                if reset.is_some_and(|source| source.read_in(music, env.cut).count > 0) {
+                if reset.is_some_and(|source| source.read_in(music, &env.frame).count > 0) {
                     self.state.total = 0.0;
                 }
                 self.state.total
@@ -1360,18 +1361,19 @@ impl Bindings {
     /// As [`Bindings::tick`], in a frame with the current values of the scene's parameters and
     /// the frame's `seed`.
     pub fn tick_in(&mut self, dt: f32, music: &MusicValues, params: &[f32], seed: u32) -> &[f32] {
-        self.tick_cut(dt, music, params, seed, false)
+        self.tick_frame(dt, music, params, seed, Frame::default())
     }
 
-    /// As [`Bindings::tick_in`], in a frame where the scene's director did (`cut`) or did not
-    /// cut to another shot, which the event source `cut` counts.
-    pub fn tick_cut(
+    /// Like [`Bindings::tick_in`]. `frame` holds what the frame says besides the music: whether
+    /// the scene's director cut to another shot (which the event source `cut` counts) and the
+    /// time of day (`local_time`).
+    pub fn tick_frame(
         &mut self,
         dt: f32,
         music: &MusicValues,
         params: &[f32],
         seed: u32,
-        cut: bool,
+        frame: Frame,
     ) -> &[f32] {
         let level = Level::of(music);
         for &i in &self.order {
@@ -1379,7 +1381,7 @@ impl Bindings {
             let env = Env {
                 params,
                 seed,
-                cut,
+                frame,
                 inputs: &self.values,
             };
             let output = evaluator.tick_in(dt, music, level, &env).output;
@@ -1974,7 +1976,7 @@ mod tests {
         Env {
             params,
             seed,
-            cut: false,
+            frame: Frame::default(),
             inputs: &[],
         }
     }
@@ -2468,7 +2470,10 @@ mod tests {
             "source = \"drive\"\nhow = \"accumulate\"\nwhen = { per = \"second\", reset = \"cut\" }",
         );
         let cut = Env {
-            cut: true,
+            frame: Frame {
+                cut: true,
+                ..Frame::default()
+            },
             ..env(&[], 0)
         };
         let mut tick = |env: &Env| e.tick_in(0.1, &music, Level::A, env).output;
@@ -2498,15 +2503,22 @@ mod tests {
         let source = sources::find("cut").unwrap();
         assert!(source.event && source.levels == [true; 3]);
         assert_eq!(source.read(&music).count, 0);
-        assert_eq!(source.read_in(&music, true).count, 1);
+        let cut = Frame {
+            cut: true,
+            ..Frame::default()
+        };
+        assert_eq!(source.read_in(&music, &cut).count, 1);
         // A bind of it, and a whole scene's bindings told of the cut.
         let inputs = two_inputs();
         let binds = binds(&[
             "target = \"first\"\nsource = \"cut\"\nhow = \"accumulate\"\nwhen = { per = \"event\" }",
         ]);
         let mut bindings = Bindings::new(&inputs, &binds).unwrap();
-        assert_eq!(bindings.tick_cut(0.1, &music, &[], 0, false)[0], 0.0);
-        assert_eq!(bindings.tick_cut(0.1, &music, &[], 0, true)[0], 1.0);
+        assert_eq!(
+            bindings.tick_frame(0.1, &music, &[], 0, Frame::default())[0],
+            0.0
+        );
+        assert_eq!(bindings.tick_frame(0.1, &music, &[], 0, cut)[0], 1.0);
         assert_eq!(bindings.tick(0.1, &music)[0], 1.0);
         // Only an event source resets.
         let wrong = error("source = \"drive\"\nhow = \"accumulate\"\nwhen = { reset = \"drive\" }");

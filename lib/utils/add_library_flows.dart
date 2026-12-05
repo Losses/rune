@@ -1,13 +1,11 @@
-import 'dart:io';
-
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 
 import '../bindings/bindings.dart';
 import '../providers/library_manager.dart';
 import '../providers/library_registry.dart';
 import '../providers/local_folder_picker.dart';
+import 'android_media_permission.dart';
 import 'api/add_trusted_server.dart';
 import 'api/register_device_on_server.dart';
 import 'api/request_failure.dart';
@@ -111,12 +109,6 @@ Future<void> pairRuneDevice(
   }
 }
 
-Future<bool> requestAndroidPermission() async {
-  if (Platform.isAndroid) {
-    final status = await Permission.manageExternalStorage.status;
-    if (status.isDenied) {
-      return await Permission.manageExternalStorage.request().isGranted;
-    }
-  }
-  return true;
-}
+/// Whether Rune may read a local folder library on this device, asking for
+/// the Android permissions it needs when it does not.
+Future<bool> requestAndroidPermission() => requestAndroidLibraryPermissions();

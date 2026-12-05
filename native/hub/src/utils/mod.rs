@@ -53,7 +53,8 @@ use ::database::{
     },
     connection::{
         LibraryState, MainDbConnection, RecommendationDbConnection, check_library_state,
-        check_storage_mode, connect_main_db, connect_main_db_redirected, connect_recommendation_db,
+        check_storage_mode, connect_main_db, connect_main_db_local_catalog,
+        connect_main_db_redirected, connect_recommendation_db,
         connect_recommendation_db_redirected, create_redirect,
     },
     credentials::{Credential, CredentialRef, CredentialStore, Secret},
@@ -110,12 +111,16 @@ pub async fn initialize_databases(
     path: &str,
     db_path: Option<&str>,
     node_id: &str,
+    local_catalog: bool,
 ) -> Result<DatabaseConnections> {
     info!("Initializing databases");
 
-    let main_db = connect_main_db(fsio, path, db_path, node_id)
-        .await
-        .with_context(|| "Failed to connect to main DB")?;
+    let main_db = if local_catalog {
+        connect_main_db_local_catalog(fsio, path, db_path, node_id).await
+    } else {
+        connect_main_db(fsio, path, db_path, node_id).await
+    }
+    .with_context(|| "Failed to connect to main DB")?;
 
     let recommend_db = connect_recommendation_db(fsio, path, db_path, &main_db)
         .await
@@ -1002,7 +1007,13 @@ pub(crate) async fn detect_opendal_share_data(
     let store = OpenDalObjectStore::new(config)
         .map_err(|_| RegisterLibraryFailureKind::OpenDalUnreachable)?;
     let library = ObjectStore::get(&store, &library_key()).await;
-    let probe = if matches!(library, Err(StoreError::NotFound)) {
+    // Some providers answer the descriptor GET with 403 instead of 404 for a missing file, so a
+    // forbidden read still needs the write probe to tell an empty writable share from a
+    // read-only one.
+    let probe = if matches!(
+        library,
+        Err(StoreError::NotFound | StoreError::PermissionDenied)
+    ) {
         let prefix = format!("devices/{}.1", Uuid::new_v4());
         store.probe(&prefix).await
     } else {
@@ -1028,7 +1039,12 @@ fn classify_opendal_share_data(
             }
             _ => Err(RegisterLibraryFailureKind::OpenDalShareInvalid),
         },
-        Err(StoreError::PermissionDenied) => Ok(OpenDalShareDataDetection::ReadOnly),
+        Err(StoreError::PermissionDenied) => match probe {
+            Ok(capabilities) if capabilities.write_probe => {
+                Ok(OpenDalShareDataDetection::WritableEmpty)
+            }
+            _ => Ok(OpenDalShareDataDetection::ReadOnly),
+        },
         Err(StoreError::Unauthorized) => {
             Err(RegisterLibraryFailureKind::OpenDalAuthenticationRejected)
         }
@@ -1115,7 +1131,7 @@ pub(crate) async fn register_opendal_library_on_node(
     let probe = task::spawn_blocking(move || {
         catch_unwind(AssertUnwindSafe(|| -> Result<usize, FileIoError> {
             let fsio = FsIo::new_opendal(fs_config, handle)?;
-            let nodes = fsio.walk_dir(Path::new(""), false)?.nodes;
+            let nodes = fsio.walk_dir(Path::new(""), false, None)?.nodes;
             match fsio.canonicalize(Path::new("")) {
                 Ok(root) if root.is_dir => {}
                 Ok(_) => {
@@ -3547,6 +3563,31 @@ mod opendal_share_data_detection_tests {
             ),
             Ok(OpenDalShareDataDetection::ReadOnly),
         );
+    }
+
+    #[test]
+    fn a_forbidden_descriptor_read_with_a_successful_write_probe_is_writable_empty() {
+        let capabilities = ObjectStoreCapabilities {
+            write_probe: true,
+            ..ObjectStoreCapabilities::default()
+        };
+        assert_eq!(
+            classify_opendal_share_data(Err(StoreError::PermissionDenied), Ok(capabilities)),
+            Ok(OpenDalShareDataDetection::WritableEmpty),
+        );
+    }
+
+    #[test]
+    fn a_forbidden_descriptor_read_without_a_successful_write_probe_stays_read_only() {
+        for probe in [
+            Ok(ObjectStoreCapabilities::default()),
+            Err(StoreError::PermissionDenied),
+        ] {
+            assert_eq!(
+                classify_opendal_share_data(Err(StoreError::PermissionDenied), probe),
+                Ok(OpenDalShareDataDetection::ReadOnly),
+            );
+        }
     }
 
     #[test]

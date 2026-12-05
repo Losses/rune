@@ -814,6 +814,27 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::Library,
             routing: RequestRouting::OpenLibrary,
         },
+        // Character (the desktop pet runtime lives in this process)
+        RequestResponse {
+            request: "CharacterCommandRequest".to_string(),
+            response: Some("CharacterCommandResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "CharacterStatusRequest".to_string(),
+            response: Some("CharacterStatusResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
         // SFX
         RequestResponse {
             request: "SfxPlayRequest".to_string(),
@@ -841,6 +862,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             response: Some("GetAnalyzeCountResponse".to_string()),
             scope: RequestScope::Library,
             access: RequestAccess::ConnectionView,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        // Database maintenance
+        RequestResponse {
+            request: "CompactLibraryDatabaseRequest".to_string(),
+            response: Some("CompactLibraryDatabaseResponse".to_string()),
+            scope: RequestScope::Library,
+            access: RequestAccess::ConnectionEdit,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,

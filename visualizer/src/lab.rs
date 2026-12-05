@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::bind::{Bindings, Level, SOURCES, find};
+use crate::bind::{Bindings, Frame, Level, SOURCES, find};
 use crate::inspect::Inspect;
 use crate::scene::{Bind, FallbackDecl, InputDecl, LabRow, MusicValues, Param, STEP, mix_seed};
 use std::iter;
@@ -155,7 +155,7 @@ const PACES: [&str; 4] = ["sections", "calm", "normal", "busy"];
 const LEVELS: [&str; 3] = ["A", "B", "C"];
 
 /// The sources that only the live audio says: a plan has nothing to read them from.
-const LIVE_ONLY: [&str; 4] = ["band_low", "band_mid", "band_high", "flow"];
+const LIVE_ONLY: [&str; 5] = ["band_low", "band_mid", "band_high", "flow", "local_time"];
 
 fn plannable(source: &str) -> bool {
     !LIVE_ONLY.contains(&source)
@@ -201,6 +201,7 @@ fn signal_kind(name: &str, event: bool) -> (ColumnKind, (f32, f32), &'static str
         "meter" => (ColumnKind::Number, (2.0, 7.0), ""),
         "cue_in" => (ColumnKind::Number, (0.0, 16.0), "s"),
         "section" | "section_label" => (ColumnKind::Number, (0.0, 16.0), ""),
+        "local_time" => (ColumnKind::Number, (0.0, 24.0), "h"),
         _ => (ColumnKind::Number, (0.0, 1.0), ""),
     }
 }
@@ -644,6 +645,11 @@ impl SeriesRecorder {
     /// Take step `step` of the song, in which the music was `music`, the decider was in `row`
     /// and the director did (`cut`) or did not cut.
     pub fn step(&mut self, step: u32, music: &MusicValues, row: &LabRow, cut: bool) {
+        // A plan is of the song: the time of day is not in it (`local_time` is live only).
+        let not_music = Frame {
+            cut,
+            local_time: None,
+        };
         let at = &mut self.row;
         at.fill(f32::NAN);
         let number = |value: Option<u32>| value.map_or(f32::NAN, |value| value as f32);
@@ -661,13 +667,13 @@ impl SeriesRecorder {
         at[LEVEL] = Level::of(music).index() as f32;
         for (source, slot) in SOURCES.iter().zip(&mut at[SIGNALS..]) {
             if plannable(source.name) {
-                let reading = source.read_in(music, cut);
+                let reading = source.read_in(music, &not_music);
                 *slot = signal_value(source.name, source.event, reading.value, reading.count);
             }
         }
         if let Some(bindings) = &mut self.bindings {
             let seed = mix_seed(self.seed, step);
-            let values = bindings.tick_cut(STEP as f32, music, &self.params, seed, cut);
+            let values = bindings.tick_frame(STEP as f32, music, &self.params, seed, not_music);
             for (slot, value) in at[LabColumns::inputs_at()..].iter_mut().zip(values) {
                 *slot = *value;
             }
@@ -809,7 +815,10 @@ mod tests {
             .filter(|c| c.plan == ColumnPlan::No)
             .map(|c| c.id.as_str())
             .collect();
-        assert_eq!(live, ["flow", "band_low", "band_mid", "band_high"]);
+        assert_eq!(
+            live,
+            ["flow", "band_low", "band_mid", "band_high", "local_time"]
+        );
         let range = |name: &str| {
             let c = signals.iter().find(|c| c.id == name).unwrap();
             (c.lo, c.hi, c.unit.as_str())

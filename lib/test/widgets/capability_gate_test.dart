@@ -197,6 +197,9 @@ RequestCapabilities snapshot({
     cancelHandoffRequest: capability,
     emptyLibraryCleanupRequest: capability,
     getOnlineLyricsRequest: capability,
+    compactLibraryDatabaseRequest: capability,
+    characterCommandRequest: capability,
+    characterStatusRequest: capability,
   ).copyWith(
     playRequest: play,
     pauseRequest: pause,

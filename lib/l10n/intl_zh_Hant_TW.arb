@@ -1419,6 +1419,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "正在同步遠端 Rune 媒體庫",
   "shareLibraryModeSubtitle": "Rune 會將您的媒體索引儲存在哪裡？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1558,5 +1559,47 @@
   "mediaServerPortInUse": "連接埠 {port} 已被其他應用程式或 Rune 視窗使用。關閉該程式後，再重新開啟媒體伺服器。",
   "mediaServerStartFailed": "媒體伺服器無法啟動。請檢查網路設定，然後再試一次。",
   "broadcastPortInUse": "連接埠 {port} 已被其他應用程式使用，無法在區域網路廣播此裝置。其他裝置仍可透過位址連線。關閉該應用程式後，再重新開啟廣播。",
-  "broadcastStartFailed": "無法在區域網路廣播此裝置。請檢查網路連線，然後再試一次。"
+  "broadcastStartFailed": "無法在區域網路廣播此裝置。請檢查網路連線，然後再試一次。",
+  "databaseMaintenance": "資料庫維護",
+  "@databaseMaintenance": {
+    "description": "壓縮並清理音樂庫資料庫的實驗室設定卡片標題。"
+  },
+  "databaseMaintenanceDescription": "縮小過大的封面圖片、精簡舊式中繼資料來源紀錄，並回收資料庫未使用的空間。可隨時重複執行；未來的清理程序也會在此執行。",
+  "@databaseMaintenanceDescription": {
+    "description": "實驗室設定中資料庫維護卡片的說明。"
+  },
+  "databaseMaintenanceRun": "執行維護",
+  "@databaseMaintenanceRun": {
+    "description": "啟動資料庫維護程序的按鈕。"
+  },
+  "databaseMaintenanceRunning": "正在執行維護...",
+  "@databaseMaintenanceRunning": {
+    "description": "資料庫維護執行期間顯示的進度文字。"
+  },
+  "databaseMaintenanceResult": "已最佳化封面：{covers}\n已精簡中繼資料列：{provenance}\n資料庫大小：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "維護完成後顯示的摘要：封面數、精簡的中繼資料列數，以及前後的資料庫大小。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "已使用 VACUUM 回收未使用空間。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "執行 VACUUM 時附加至維護結果的文字。"
+  },
+  "databaseMaintenanceVacuumSkipped": "已略過 VACUUM，部分未使用空間可能仍保留。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "未執行 VACUUM 時附加至維護結果的文字。"
+  }
 }

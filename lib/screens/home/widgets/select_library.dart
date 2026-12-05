@@ -24,6 +24,13 @@ class SelectLibraryPage extends StatefulWidget {
 }
 
 class _SelectLibraryPageState extends State<SelectLibraryPage> {
+  /// Whether a library is being opened. Every open that finishes replaces the
+  /// root route, which restarts the startup animation, so a tap on a library
+  /// while one is opening must not start another. The tiles are disabled to
+  /// show it; the flag is also checked first in the handler because a second
+  /// tap can arrive before the rebuild that disables them.
+  bool _opening = false;
+
   @override
   Widget build(BuildContext context) {
     final theme = FluentTheme.of(context);
@@ -94,9 +101,12 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                       itemCount: records.length + 1,
                       itemBuilder: (context, index) {
                         if (index == 0) {
-                          return const AddLibrarySettingButton(
+                          // Adding a library while one opens would race the
+                          // pending route replacement.
+                          return AddLibrarySettingButton(
                             tryClose: false,
                             navigateIfFailed: false,
+                            enabled: !_opening,
                           );
                         }
 
@@ -138,26 +148,37 @@ class _SelectLibraryPageState extends State<SelectLibraryPage> {
                               ownerAlias ?? S.of(context).runeDevice,
                             _ => describeLibraryPath(S.of(context), itemPath),
                           },
-                          onPressed: () async {
-                            try {
-                              // A sign-in the user was told about and closed
-                              // leaves them here.
-                              if (!await openLibraryWithSignIn(
-                                context,
-                                registry,
-                                record.recordId,
-                              )) {
-                                return;
-                              }
-                              $$replace('/library');
-                            } catch (error) {
-                              if (!context.mounted) return;
-                              await showFailedToInitializeLibrary(
-                                context,
-                                libraryFailureMessage(S.of(context), error),
-                              );
-                            }
-                          },
+                          onPressed: _opening
+                              ? null
+                              : () async {
+                                  if (_opening) return;
+                                  setState(() => _opening = true);
+                                  try {
+                                    // A sign-in the user was told about and
+                                    // closed leaves them here.
+                                    if (!await openLibraryWithSignIn(
+                                      context,
+                                      registry,
+                                      record.recordId,
+                                    )) {
+                                      return;
+                                    }
+                                    $$replace('/library');
+                                  } catch (error) {
+                                    if (!context.mounted) return;
+                                    await showFailedToInitializeLibrary(
+                                      context,
+                                      libraryFailureMessage(
+                                        S.of(context),
+                                        error,
+                                      ),
+                                    );
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _opening = false);
+                                    }
+                                  }
+                                },
                         );
                       },
                     ),

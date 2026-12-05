@@ -137,6 +137,10 @@ echo ">> 4. Building the Flutter assets and the AOT snapshot..."
 # Assets and the kernel are the same for every CPU. Flutter has no 32-bit ARM
 # Linux target, so the kernel is built for linux-arm64 either way; assemble
 # also generates the registrant of the Dart plugins (path_provider and others).
+# Native assets are off: the kiosk never calls nativeapi's symbols (the app
+# guards on the missing display server), and the host cannot cross-compile
+# cnativeapi's C++ build hook for the device.
+export FLUTTER_NATIVE_ASSETS=false
 flutter build bundle --release --target-platform linux-arm64 --asset-dir "$BUNDLE_DIR/data"
 rm -f "$BUNDLE_DIR/data/kernel_blob.bin"
 flutter assemble \

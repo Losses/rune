@@ -4,6 +4,7 @@
 
 pub mod bind;
 mod builtin;
+pub mod character;
 mod chart;
 mod course;
 mod engine;
@@ -33,13 +34,18 @@ use log::{debug, error, info, warn};
 use rtrb::Consumer;
 
 pub use bind::{Level, RuntimeBindings, Used};
+pub use character::{
+    CharacterError, CharacterRuntime, CharacterState, Event, Frame, Outcome, Request, RequestId,
+    RequestKind, RequestType,
+};
 
 /// The runtime's decisions as the visualizer is built with them (`runtime.toml`), the text a lab
 /// edits and sends with [`LabCommand::RuntimeBindings`].
 pub const RUNTIME_TOML: &str = bind::RUNTIME_TOML;
 pub use builtin::{Credit, credits as builtin_credits};
-pub use chart::{Chart, ChartItem, ChartSource, ChartState};
+pub use chart::{Chart, ChartItem, ChartSource, ChartState, Whole, WholeAudio};
 use chart::{ChartFollower, Playback};
+pub use chart_analyzer::MediaSource;
 pub use engine::{DEFAULT_PRESET_NAME, FrameSnapshot, Transport, probe_gpu};
 use engine::{Engine, SceneBuild};
 pub use inspect::{
@@ -70,6 +76,21 @@ pub fn analyze_chart_file(fsio: &FsIo, path: &Path) -> anyhow::Result<Vec<u8>> {
     Chart::from_analysis(chart_analyzer::analyze_file(fsio, path, &cancelled)?).encode()
 }
 
+/// [`analyze_chart_file`] of audio that is no file here, such as the whole of a streamed track
+/// (see [`chart_analyzer::analyze_source`]); `name` names it. It stops, with an error, once
+/// `cancel` is set.
+pub fn analyze_chart_source(
+    reader: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    name: &str,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Vec<u8>> {
+    Chart::from_analysis(chart_analyzer::analyze_source(
+        reader, extension, name, cancel,
+    )?)
+    .encode()
+}
+
 /// Raw encoded cover bytes pushed to Flutter for cut-in bands and `CRT Wall`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoverPayload {
@@ -88,6 +109,15 @@ pub type TransportListener = Arc<dyn Fn(Transport) + Send + Sync>;
 
 /// Told every error (see [`Visualizer::set_error_listener`]): what was being done and the error.
 pub type ErrorListener = Arc<dyn Fn(&'static str, &str) + Send + Sync>;
+
+/// Reads the hours since local midnight on the device's clock (0 to 24). It gives `None` when it
+/// cannot read them.
+pub type LocalTimeReader = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
+
+/// How long the render thread keeps a time of day it read before it reads it again: the sky of a
+/// scene that follows the clock moves in minutes, and reading the zone's offset costs a system
+/// call.
+const LOCAL_TIME_EVERY: Duration = Duration::from_secs(1);
 
 /// Sample rate assumed until the first track tells the real one.
 const FALLBACK_SAMPLE_RATE: u32 = 44_100;
@@ -214,6 +244,8 @@ struct Shared {
     /// Asked to provide covers (by calling [`Visualizer::set_covers`]) when a scene that reads
     /// them is loaded.
     covers_requester: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// How to read the time of day on the device's clock (see [`Visualizer::set_local_time`]).
+    local_time: Mutex<Option<LocalTimeReader>>,
     /// Receives each evaluated frame snapshot.
     frame_listener: Mutex<Option<FrameListener>>,
     /// Receives updated cover byte payloads.
@@ -439,6 +471,7 @@ impl Visualizer {
                 feed_covers: Mutex::new(None),
                 playing_cover_job: AtomicU64::new(0),
                 covers_requester: Mutex::new(None),
+                local_time: Mutex::new(None),
                 frame_listener: Mutex::new(None),
                 covers_listener: Mutex::new(None),
                 transport_listener: Mutex::new(None),
@@ -480,10 +513,7 @@ impl Visualizer {
         let plan = lock(&self.shared.plan).plan.clone()?;
         // The plan of a song that no longer plays (it changed while the visualizer was stopped or
         // showed the cover wall, and planned nothing) is not this song's.
-        let playing = match &lock(&self.shared.playback).source {
-            ChartSource::LocalFile { path, .. } => Some(path.display().to_string()),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        };
+        let playing = lock(&self.shared.playback).source.song_name();
         (playing.as_deref() == Some(plan.path.as_str())).then_some(plan)
     }
 
@@ -555,6 +585,13 @@ impl Visualizer {
     /// reads covers is loaded; it should end in [`Self::set_covers`].
     pub fn set_covers_requester(&self, request: impl Fn() + Send + Sync + 'static) {
         *lock(&self.shared.covers_requester) = Some(Arc::new(request));
+    }
+
+    /// How to read the time of day on the device's clock. Scenes take it from the bind source
+    /// `local_time` (a sky that follows the time of day). The render thread calls `read` about
+    /// once a second, so it must not block. Without it `local_time` is -1.
+    pub fn set_local_time(&self, read: impl Fn() -> Option<f32> + Send + Sync + 'static) {
+        *lock(&self.shared.local_time) = Some(Arc::new(read));
     }
 
     /// The album covers for scenes that read them: raw compressed image bytes read on a
@@ -638,7 +675,37 @@ impl Visualizer {
         if playback.source.is_remote() {
             return;
         }
-        self.take_local_playback(playback, path, position, playing, fsio);
+        let source = match path {
+            Some(path) => ChartSource::LocalFile {
+                path: path.to_path_buf(),
+                fsio,
+            },
+            None => ChartSource::None,
+        };
+        self.take_local_playback(playback, source, position, playing);
+    }
+
+    /// [`Self::set_playback`] for a track this device's player streams, which has no file here:
+    /// `id` names the track, the same for every download of it, and `audio` is the player's
+    /// download of it, once it has one. Its chart is analysed from the download once all of it is
+    /// there.
+    pub fn set_stream_playback(
+        &self,
+        id: String,
+        audio: Option<Arc<dyn WholeAudio>>,
+        position: Duration,
+        playing: bool,
+    ) {
+        let playback = lock(&self.shared.playback);
+        if playback.source.is_remote() {
+            return;
+        }
+        self.take_local_playback(
+            playback,
+            ChartSource::Stream { id, audio },
+            position,
+            playing,
+        );
     }
 
     /// End the remote feed's ownership of the playback, as when this device's player becomes
@@ -649,7 +716,7 @@ impl Visualizer {
         if !playback.source.is_remote() {
             return;
         }
-        self.take_local_playback(playback, None, Duration::ZERO, false, None);
+        self.take_local_playback(playback, ChartSource::None, Duration::ZERO, false);
     }
 
     /// The local write behind [`Self::set_playback`], where the caller has decided that this
@@ -657,28 +724,17 @@ impl Visualizer {
     fn take_local_playback(
         &self,
         mut playback: MutexGuard<'_, Playback>,
-        path: Option<&Path>,
+        source: ChartSource,
         position: Duration,
         playing: bool,
-        fsio: Option<Arc<FsIo>>,
     ) {
         let leaving_feed = playback.source.is_remote();
-        let previous_path = match &playback.source {
-            ChartSource::LocalFile { path, .. } => Some(path.as_path()),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        };
-        let track_changed = previous_path != path;
+        let track_changed = local_track(&playback.source) != local_track(&source);
         if track_changed {
             playback.generation += 1;
             *lock(&self.shared.feed_spectrum) = None;
         }
-        playback.source = match path {
-            Some(path) => ChartSource::LocalFile {
-                path: path.to_path_buf(),
-                fsio,
-            },
-            None => ChartSource::None,
-        };
+        playback.source = source;
         playback.position = position;
         playback.playing = playing;
         playback.at = Some(Instant::now());
@@ -736,9 +792,10 @@ impl Visualizer {
         self.shared.playing.store(playing, Ordering::Relaxed);
         let current_item = match &playback.source {
             ChartSource::Remote { item, .. } => Some(item.clone()),
-            ChartSource::None | ChartSource::LocalFile { .. } | ChartSource::RemoteWithoutItem => {
-                None
-            }
+            ChartSource::None
+            | ChartSource::LocalFile { .. }
+            | ChartSource::Stream { .. }
+            | ChartSource::RemoteWithoutItem => None,
         };
         drop(playback);
         if track_changed {
@@ -1070,6 +1127,24 @@ fn update_inputs(
     None
 }
 
+/// The track of this device's player that `source` follows, to tell one track from the next: a
+/// file's path (whatever filesystem it is read through) or a stream's id. None for no track or a
+/// remote feed's.
+fn local_track(source: &ChartSource) -> Option<LocalTrack<'_>> {
+    match source {
+        ChartSource::LocalFile { path, .. } => Some(LocalTrack::File(path)),
+        ChartSource::Stream { id, .. } => Some(LocalTrack::Stream(id)),
+        ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
+    }
+}
+
+/// See [`local_track`].
+#[derive(PartialEq)]
+enum LocalTrack<'a> {
+    File(&'a Path),
+    Stream(&'a str),
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1128,6 +1203,8 @@ fn run(
     let mut still_drawn = false;
     let mut drawn_position: Option<Duration> = None;
     let mut tracker = BeatTracker::new(sample_rate);
+    // When the render thread last read the time of day, and what it read (see LOCAL_TIME_EVERY).
+    let mut local_time: Option<(Instant, Option<f32>)> = None;
     let mut feed_spectrum_active = false;
     let mut charts = ChartFollower::new(Arc::clone(&shared.kept_chart));
     let mut planner = Planner::default();
@@ -1304,10 +1381,7 @@ fn run(
         engine.set_rhythm(&rhythm);
         engine.set_chart(chart.as_ref());
 
-        let song_seed = charts
-            .path()
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(|path| scene::song_seed(&path.display().to_string()));
+        let song_seed = charts.song_name().map(|name| scene::song_seed(&name));
         let song_chart = charts
             .chart()
             .filter(|_| engine.lab().level.is_none())
@@ -1317,6 +1391,12 @@ fn run(
         engine.set_song_seed(song_seed);
         engine.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
         engine.set_accent(shared.accent.load(Ordering::Relaxed));
+        let now = Instant::now();
+        if local_time.is_none_or(|(read_at, _)| now.duration_since(read_at) >= LOCAL_TIME_EVERY) {
+            let reader = lock(&shared.local_time).clone();
+            local_time = Some((now, reader.and_then(|read| read())));
+        }
+        engine.set_local_time(local_time.and_then(|(_, hours)| hours));
         engine.set_viewport(
             shared.viewport_width.load(Ordering::Relaxed),
             shared.viewport_height.load(Ordering::Relaxed),
@@ -1620,7 +1700,6 @@ impl Planner {
         self.key = Some(key);
         let job = shared.plan_job.fetch_add(1, Ordering::Relaxed) + 1;
         let decider = engine.plan_decider();
-        let path = path.display().to_string();
         let scene = engine.preset_name().to_string();
         let shared = Arc::clone(shared);
         let spawned = thread::Builder::new()
@@ -1658,7 +1737,7 @@ fn inspection(shared: &Shared, engine: &Engine, charts: &ChartFollower, time: f6
         fps: shared.status().measured_fps,
         gpu_ms: None,
         music: InspectMusic::of(engine.music()),
-        signals: InspectSignal::all(engine.music(), engine.bound_cut()),
+        signals: InspectSignal::all(engine.music(), &engine.bound_frame()),
         sections: charts.sections(),
         director: engine.director_view().map(InspectDirector::of),
         looks: engine.looks_view().map(InspectLooks::of),
@@ -2129,6 +2208,78 @@ mod tests {
         };
         assert_eq!((last.bucket, last.columns_version), (4800, old));
         assert_eq!((first.bucket, first.columns_version), (0, new));
+    }
+
+    /// Audio that is never whole, for the playback of a streamed track.
+    #[derive(Debug)]
+    struct PendingAudio(u64);
+
+    impl WholeAudio for PendingAudio {
+        fn id(&self) -> u64 {
+            self.0
+        }
+
+        fn whole(&self) -> Whole {
+            Whole::Pending
+        }
+
+        fn extension(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_streamed_track_is_a_new_song_by_its_id_not_by_its_download() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        let stream = |id: &str, download: Option<u64>| {
+            visualizer.set_stream_playback(
+                id.into(),
+                download.map(|id| Arc::new(PendingAudio(id)) as Arc<dyn WholeAudio>),
+                Duration::ZERO,
+                true,
+            );
+        };
+        stream("library/a", None);
+        let a = song();
+        // The player's download comes, and another download of the same track: the same song.
+        stream("library/a", Some(1));
+        stream("library/a", Some(2));
+        assert_eq!(song(), a);
+        // Another track is another song, and so is a file after it and a stream after a file.
+        stream("library/b", Some(3));
+        let b = song();
+        assert_ne!(b, a);
+        visualizer.set_playback(Some(Path::new("/music/a.flac")), Duration::ZERO, true, None);
+        let file = song();
+        assert_ne!(file, b);
+        stream("library/b", Some(3));
+        assert_ne!(song(), file);
+    }
+
+    #[test]
+    fn a_streamed_track_does_not_take_the_playback_from_a_remote_feed() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        visualizer.set_feed_playback(Some(feed_item("remote")), Duration::ZERO, true);
+        let remote = song();
+        visualizer.set_stream_playback(
+            "library/a".into(),
+            Some(Arc::new(PendingAudio(1))),
+            Duration::ZERO,
+            true,
+        );
+        assert_eq!(song(), remote);
+        assert!(visualizer.is_feed_playback());
+        // Once the feed lets go, this device's stream is a new song.
+        visualizer.release_feed();
+        let released = song();
+        visualizer.set_stream_playback("library/a".into(), None, Duration::ZERO, true);
+        assert_ne!(song(), released);
+        assert!(matches!(
+            lock(&visualizer.shared.playback).source,
+            ChartSource::Stream { .. }
+        ));
     }
 
     #[test]

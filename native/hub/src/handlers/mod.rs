@@ -1,5 +1,6 @@
 mod analyze;
 pub(crate) mod artist;
+mod character;
 mod collection;
 mod connection;
 mod controllers;
@@ -13,6 +14,7 @@ mod license;
 pub(crate) mod local_libraries;
 mod logging;
 mod lyric;
+mod maintenance;
 mod media_file;
 mod mix;
 pub(crate) mod neighbors;

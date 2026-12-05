@@ -18,8 +18,20 @@ pluginManagement {
 
 plugins {
     id "dev.flutter.flutter-plugin-loader" version "1.0.0"
-    id "com.android.application" version "8.13.0" apply false
-    id "org.jetbrains.kotlin.android" version "2.2.21" apply false
+    id "com.android.application" version "9.3.3" apply false
+    id "org.jetbrains.kotlin.android" version "2.4.20" apply false
+}
+
+// Gradle 9 refuses to configure a project whose directory is read-only. The
+// Nix Flutter SDK lives in the read-only store; the devshell's
+// setup_android_env copies integration_test's Android project to a writable
+// place and names it in RUNE_NIX_INTEGRATION_TEST_DIR.
+def nixIntegrationTestCopy = System.getenv("RUNE_NIX_INTEGRATION_TEST_DIR")
+if (nixIntegrationTestCopy != null) {
+    def integrationTest = settings.findProject(":integration_test")
+    if (integrationTest != null) {
+        integrationTest.projectDir = new File(nixIntegrationTestCopy)
+    }
 }
 
 include ":app"

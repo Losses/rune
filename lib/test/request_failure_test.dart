@@ -232,7 +232,36 @@ void main() {
       message(RequestErrorKind.peerNeedsUpdate),
       'Update Rune on both devices to connect.',
     );
-    expect(message(RequestErrorKind.internal), s.unknownError);
+    expect(message(RequestErrorKind.internal), '${s.unknownError}: detail');
+  });
+
+  test('an internal failure keeps its real reason readable', () {
+    final s = AppLocalizationsEn();
+    const failure = RequestFailure(
+      'AddRemoteLibraryRequest',
+      RequestErrorKind.internal,
+      'Replica folder has a different identity or authority',
+    );
+    expect(
+      requestFailureMessage(s, failure),
+      contains('Replica folder has a different identity or authority'),
+    );
+  });
+
+  test('a registration failure without a typed message keeps its detail', () {
+    final s = AppLocalizationsEn();
+    const failure = RequestFailure(
+      'AddRemoteLibraryRequest',
+      RequestErrorKind.internal,
+      'Replica folder has a different identity or authority',
+      RequestFailureCauseLibraryRegistrationFailed(
+        kind: RegisterLibraryFailureKind.invalidRecord,
+      ),
+    );
+    expect(
+      requestFailureMessage(s, failure),
+      contains('Replica folder has a different identity or authority'),
+    );
   });
 
   test('running library task failure names the task in localized text', () {

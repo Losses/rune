@@ -153,12 +153,22 @@ Future<_LibraryManager> _pumpTaskButtons(
   bool analysisRunning = false,
   (int, int) analysisCounts = (25, 100),
   (int, int)? deduplicationCounts,
+  (int, int)? scanCounts,
+  ScanTaskPhase scanPhase = ScanTaskPhase.indexFiles,
 }) async {
   final (openState, registry) = await _openState(record);
   final manager = _LibraryManager()
     ..analysisRunning = analysisRunning
     ..analysisCounts = analysisCounts
     ..deduplicationCounts = deduplicationCounts;
+  if (scanCounts != null) {
+    manager.scanProgress = ScanTaskProgress(
+      recordId: record.recordId,
+      progress: scanCounts.$1,
+      total: scanCounts.$2,
+      phase: scanPhase,
+    );
+  }
   addTearDown(openState.dispose);
   addTearDown(registry.dispose);
   addTearDown(manager.dispose);
@@ -392,6 +402,34 @@ void main() {
     await _pumpTaskButtons(tester, analysisRunning: true);
 
     expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, 25);
+  });
+
+  testWidgets('a running scan shows the share it has done', (tester) async {
+    await _pumpTaskButtons(tester, scanCounts: (25, 100));
+
+    expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, 25);
+  });
+
+  testWidgets('Scan shows an indeterminate ring before its total is known', (
+    tester,
+  ) async {
+    await _pumpTaskButtons(tester, scanCounts: (0, 0));
+
+    expect(tester.takeException(), isNull);
+    expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, isNull);
+  });
+
+  testWidgets('Scan shows an indeterminate ring while the library is reconciled', (
+    tester,
+  ) async {
+    await _pumpTaskButtons(
+      tester,
+      scanCounts: (25, 0),
+      scanPhase: ScanTaskPhase.reconcileLibrary,
+    );
+
+    expect(tester.takeException(), isNull);
+    expect(tester.widget<ProgressRing>(find.byType(ProgressRing)).value, isNull);
   });
 
   for (final task in ['Analyze', 'Deduplicate']) {

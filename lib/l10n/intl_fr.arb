@@ -1688,6 +1688,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Synchronisation de la bibliothèque Rune distante",
   "shareLibraryModeSubtitle": "Où Rune doit-il stocker votre index multimédia ?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1827,5 +1828,47 @@
   "mediaServerPortInUse": "Le port {port} est déjà utilisé par une autre application ou fenêtre Rune. Fermez-la, puis réactivez le serveur multimédia.",
   "mediaServerStartFailed": "Le serveur multimédia n’a pas pu démarrer. Vérifiez vos paramètres réseau, puis réessayez.",
   "broadcastPortInUse": "Le port {port} est déjà utilisé par une autre application ; cet appareil ne peut pas être diffusé sur le réseau local. Les autres appareils peuvent toujours se connecter par adresse. Fermez cette application, puis réactivez la diffusion.",
-  "broadcastStartFailed": "Impossible de diffuser cet appareil sur le réseau local. Vérifiez votre connexion réseau, puis réessayez."
+  "broadcastStartFailed": "Impossible de diffuser cet appareil sur le réseau local. Vérifiez votre connexion réseau, puis réessayez.",
+  "databaseMaintenance": "Maintenance de la base de données",
+  "@databaseMaintenance": {
+    "description": "Titre de la carte des paramètres du laboratoire qui compacte et nettoie la base de données de la bibliothèque."
+  },
+  "databaseMaintenanceDescription": "Réduit les pochettes trop volumineuses, allège les anciennes provenances de métadonnées et récupère l'espace inutilisé de la base. Peut être relancé à tout moment ; les futurs nettoyages s'exécuteront aussi ici.",
+  "@databaseMaintenanceDescription": {
+    "description": "Description de la carte de maintenance de la base de données dans les paramètres du laboratoire."
+  },
+  "databaseMaintenanceRun": "Lancer la maintenance",
+  "@databaseMaintenanceRun": {
+    "description": "Bouton qui lance la passe de maintenance de la base de données."
+  },
+  "databaseMaintenanceRunning": "Maintenance en cours...",
+  "@databaseMaintenanceRunning": {
+    "description": "Texte de progression affiché pendant l'exécution de la maintenance."
+  },
+  "databaseMaintenanceResult": "Pochettes optimisées : {covers}\nLignes de métadonnées allégées : {provenance}\nTaille de la base : {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Résumé affiché à la fin de la maintenance : nombre de pochettes, lignes de métadonnées allégées et taille de la base avant et après.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "L'espace inutilisé a été récupéré avec VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Ligne ajoutée au résultat de la maintenance quand VACUUM a été exécuté."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM a été ignoré ; de l'espace inutilisé peut subsister.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Ligne ajoutée au résultat de la maintenance quand VACUUM n'a pas été exécuté."
+  }
 }

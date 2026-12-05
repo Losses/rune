@@ -1,6 +1,7 @@
 @preconcurrency import Flutter
 import Metal
 import UIKit
+import UserNotifications
 
 @objc(SceneDelegate)
 class SceneDelegate: FlutterSceneDelegate {}
@@ -28,6 +29,7 @@ class SceneDelegate: FlutterSceneDelegate {}
     // Rune's volume control moves the system volume while a platform host plays.
     SystemVolume.shared.attach(messenger: engineBridge.applicationRegistrar.messenger())
     SystemVolume.shared.registerView(with: engineBridge.applicationRegistrar)
+    registerPeerSyncNotifications(messenger: engineBridge.applicationRegistrar.messenger())
 
     let gpuInfoChannel = FlutterMethodChannel(
       name: "ci.not.rune/gpu_info",
@@ -37,6 +39,58 @@ class SceneDelegate: FlutterSceneDelegate {}
         result(MTLCreateSystemDefaultDevice()?.name)
       } else {
         result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  /// Routes background replica sync notices to Notification Center.
+  @MainActor
+  private func registerPeerSyncNotifications(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "ci.not.rune/peer_sync_notification", binaryMessenger: messenger)
+    let center = UNUserNotificationCenter.current()
+    let identifier = "rune.peer_library_sync"
+
+    // A previous process may have ended before removing its notice.
+    center.removePendingNotificationRequests(withIdentifiers: [identifier])
+    center.removeDeliveredNotifications(withIdentifiers: [identifier])
+
+    // A fixed identifier lets Flutter replace and remove this notice.
+    channel.setMethodCallHandler { call, result in
+      Task { @MainActor in
+        do {
+          switch call.method {
+          case "requestPermission":
+            _ = try await center.requestAuthorization(options: [.alert, .provisional])
+
+          // Notification Center delivers the status quietly on provisional authorization.
+          case "show":
+            guard let title = call.arguments as? String else {
+              result(FlutterError(code: "sync_notification_title", message: "Missing notification title", details: nil))
+              return
+            }
+            let status = await center.notificationSettings().authorizationStatus
+            guard status == .authorized || status == .provisional else {
+              result(false)
+              return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            result(true)
+            return
+
+          // Clear both queued and delivered notices when sync is no longer visible.
+          case "hide":
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            center.removeDeliveredNotifications(withIdentifiers: [identifier])
+          default:
+            result(FlutterMethodNotImplemented)
+            return
+          }
+          result(nil)
+        } catch {
+          result(FlutterError(code: "sync_notification", message: error.localizedDescription, details: nil))
+        }
       }
     }
   }
