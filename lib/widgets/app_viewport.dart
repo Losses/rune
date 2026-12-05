@@ -86,8 +86,16 @@ class AutomaticTextScaler extends TextScaler {
     required this.zoom,
   });
 
+  /// The text scaler of the system, which gives `s(f)` in the formula above.
   final TextScaler system;
+
+  /// The base scale of Automatic ([AppScaleProvider.automaticBase]): the
+  /// factor text at or below the default size is scaled by.
   final double base;
+
+  /// The zoom the interface is scaled by ([AppScaleProvider.scaleFactor]).
+  /// This scaler divides the text size by it, as the zoom scales the text
+  /// again.
   final double zoom;
 
   double _target(double fontSize) {

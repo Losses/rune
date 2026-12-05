@@ -509,10 +509,12 @@ void main() {
     testWidgets('an iPad\'s base is its display in every Split View window', (
       tester,
     ) async {
-      // An iPad Pro 13 (1032 x 1376 pt at 2).
+      // An iPad Air 11-inch: 1640 x 2360 px at 2, which is 820 x 1180 pt. Its
+      // base is below the clamp, so a display size that is not converted from
+      // pixels to points (1640 / 680 is clamped to 1.35) would show.
       tester.view.devicePixelRatio = 2;
-      tester.view.display.size = const Size(2064, 2752);
-      tester.view.physicalSize = const Size(2064, 2752);
+      tester.view.display.size = const Size(1640, 2360);
+      tester.view.physicalSize = const Size(1640, 2360);
       addTearDown(tester.view.reset);
       final scale = AppScaleProvider(
         read: () async => null,
@@ -523,12 +525,13 @@ void main() {
       addTearDown(scale.dispose);
       var notified = 0;
       scale.addListener(() => notified++);
-      expect(scale.automaticBase, 1.35);
-      for (final width in [320.0, 507.0, 694.0, 1032.0]) {
-        tester.view.physicalSize = Size(width * 2, 2752);
+      const base = 820 / 680;
+      expect(scale.automaticBase, closeTo(base, 1e-12));
+      for (final width in [320.0, 507.0, 678.0, 820.0]) {
+        tester.view.physicalSize = Size(width * 2, 2360);
         await tester.pump();
-        expect(scale.automaticBase, 1.35, reason: '$width');
-        expect(scale.scaleFactor, 1.35, reason: '$width');
+        expect(scale.automaticBase, closeTo(base, 1e-12), reason: '$width');
+        expect(scale.scaleFactor, closeTo(base, 1e-12), reason: '$width');
       }
       expect(notified, 0);
     });
