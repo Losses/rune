@@ -2078,45 +2078,6 @@
   },
   "appleMusicSyncWaitingMixesPlaylist": "Rune 已請求 Apple Music 建立 Rune Mixes 播放列表，但 Apple Music 尚未顯示，因此 Mix 中的歌曲暫未同步。Apple Music 顯示後即會同步。如不想再等，可關閉「同步 Mix 到 Apple Music」。",
   "@appleMusicSyncWaitingMixesPlaylist": {},
-  "appleMusicSyncOwedRemovals": "{count, plural, other{Apple Music 刪除了以下歌曲的副本，但 Rune 無法分辨刪除的是哪一份，因此沒有刪除：{items}。在 Rune 中刪除對應的副本即可結清。}}",
-  "@appleMusicSyncOwedRemovals": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      },
-      "items": {
-        "type": "String"
-      }
-    }
-  },
-  "appleMusicSyncOwedRemovalsOfOneSong": "{count, plural, =1{Apple Music 刪除了「{song}」（{playlist}）的一份副本，但 Rune 無法分辨刪除的是哪一份，因此沒有刪除。在 Rune 中刪除這首歌的一份副本即可結清。} other{Apple Music 刪除了「{song}」（{playlist}）的 {count} 份副本，但 Rune 無法分辨刪除的是哪幾份，因此沒有刪除。在 Rune 中刪除這首歌的 {count} 份副本即可結清。}}",
-  "@appleMusicSyncOwedRemovalsOfOneSong": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      },
-      "song": {
-        "type": "String"
-      },
-      "playlist": {
-        "type": "String"
-      }
-    }
-  },
-  "appleMusicSyncOwedRemoval": "{count, plural, =1{「{song}」（{playlist}）} other{「{song}」{count} 份（{playlist}）}}",
-  "@appleMusicSyncOwedRemoval": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      },
-      "song": {
-        "type": "String"
-      },
-      "playlist": {
-        "type": "String"
-      }
-    }
-  },
   "assistantNothingPlaying": "現在沒有播放任何曲目。",
   "assistantOptionsPrompt": "你想讓我做什麼？",
   "assistantOptionDance": "隨著音樂跳舞",

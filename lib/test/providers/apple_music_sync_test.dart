@@ -32,7 +32,6 @@ const _summary = AppleMusicSyncSummary(
   waitingPlaylists: [],
   waitingFolders: [],
   waitingMixesPlaylist: false,
-  owedRemovals: [],
 );
 
 SyncAppleMusicLibraryResponse _response([AppleMusicSyncFailure? failure]) =>

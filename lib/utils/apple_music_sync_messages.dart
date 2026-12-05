@@ -62,25 +62,6 @@ String? appleMusicSyncReport(
         summary.waitingFolders.join(s.localeName.startsWith('zh') ? '、' : ', '),
       ),
     if (summary.waitingMixesPlaylist) s.appleMusicSyncWaitingMixesPlaylist,
-    if (summary.owedRemovals.length == 1)
-      s.appleMusicSyncOwedRemovalsOfOneSong(
-        summary.owedRemovals.single.count,
-        summary.owedRemovals.single.song,
-        summary.owedRemovals.single.playlist,
-      )
-    else if (summary.owedRemovals.isNotEmpty)
-      s.appleMusicSyncOwedRemovals(
-        summary.owedRemovals.length,
-        summary.owedRemovals
-            .map(
-              (owed) => s.appleMusicSyncOwedRemoval(
-                owed.count,
-                owed.song,
-                owed.playlist,
-              ),
-            )
-            .join(s.localeName.startsWith('zh') ? '、' : ', '),
-      ),
     if (summary.unsyncedTracks > 0)
       s.appleMusicSyncUnsyncedTracks(summary.unsyncedTracks),
     if (summary.failedItems > 0)
