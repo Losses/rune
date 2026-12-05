@@ -17,7 +17,7 @@ Automatic makes the zoom from three parts. Each part is in `lib/providers/app_sc
    - On an iPad, or in a window with a short side of 600 pt or more, it divides the short side by 680. It keeps the result between 1.15 and 1.35.
    - An iPad reads the size of the display, so Split View and Slide Over do not change the base. An iPhone reads the window, which is the whole screen.
 2. A larger system text size raises the zoom. The zoom starts at the larger of the base and the system text scale.
-3. `automaticZoom` applies the layout floor. It lowers the zoom in steps of 0.01 until the layout is still one a phone is made for. This keeps a phone out of the band, belt, fish, car and dock layouts. If no zoom above 1 keeps such a layout, the zoom is 1.
+3. `automaticZoom` applies the layout floor. No zoom above `area.width / 121` keeps a layout a phone is made for, so it first lowers the zoom to that value if it is higher. Then it lowers the zoom in steps of 0.01 until the layout is one a phone is made for. This keeps a phone out of the band, belt, fish, car and dock layouts. If no zoom above 1 keeps such a layout, the zoom is 1.
 
 `AutomaticTextScaler` in `lib/widgets/app_viewport.dart` sets the text size. For a font size `f` and the system text size `s(f)`, the text size is `max(base * min(f, s(f)), s(f))`. The scaler divides it by the zoom. The text reaches this size even when the floor holds the zoom back.
 
@@ -145,8 +145,8 @@ Focus a field and enter text. Select 125%, then use Ctrl+0 on Windows or Linux, 
 
 On iPhone and iPad, select Automatic and check these cases:
 
-- Rotate the device. In portrait, an iPhone is in the zune layout. In landscape, it keeps a phone layout and does not show a strip layout.
-- Change Dynamic Type from the smallest size to the largest accessibility size while the app runs. The interface grows without whole-pixel steps. Text at the default size is larger than the system text size, and text at larger sizes follows the system.
+- Rotate the device. In portrait, an iPhone (iPhone Duo folded included) is in the zune layout. An unfolded iPhone Duo takes the iPad base and is not in zune. In landscape, every device keeps a phone layout and does not show a strip layout.
+- Change Dynamic Type from the smallest size to the largest accessibility size while the app runs. The interface grows without whole-pixel steps. The text size is the larger of `base * f` and the system text size. If the base is above 1, text at the default size is larger than the system text size. Text follows the system only when the system text size is larger than `base * f`.
 - On an iPad, open Split View and change the divider. The base does not change and the layout does not fall into a strip layout.
 - Select a percentage and select Automatic again. The choice persists after a restart.
 
