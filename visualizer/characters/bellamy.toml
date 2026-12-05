@@ -87,6 +87,14 @@ kind = "pose"
 pose = 11
 ticks = 21
 
+# The reach a GestureAt plays toward its point; the renderer mirrors it when the character faces
+# right.
+[[animation]]
+name = "Point"
+kind = "pose"
+pose = 12
+ticks = 21
+
 # ---- Expressions ----
 
 [[animation]]

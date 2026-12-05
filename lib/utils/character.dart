@@ -21,14 +21,13 @@ class CharacterRequest {
   int get hashCode => id.hashCode;
 }
 
-/// One desktop pet, in the shape of the Microsoft Agent character object. Its methods queue
+/// One desktop agent, in the shape of the Microsoft Agent character object. Its methods queue
 /// requests on the character's own clock; [events] and [frames] stream what the runtime produces,
 /// and [status] reads its properties and the animation names its catalog declares.
 ///
-/// The pet's width and height belong to the window that draws it, and its speed, popup commands and
-/// pointer events (click, double click, drag) come in the window package, so none of those are here.
-/// [gestureAt] travels toward the point until that package maps screen coordinates and adds the
-/// gesture itself. [speak] and [think] carry text only; the bubble and any voice come later.
+/// The agent's width and height belong to the window that draws it, and its speed, popup commands
+/// and pointer events (click, double click, drag) come in the window package, so none of those are
+/// here. [speak] and [think] carry text only; any voice comes later.
 class Character {
   final String name;
 
@@ -79,12 +78,15 @@ class Character {
   Future<CharacterRequest> think(String text) =>
       _queue(CharacterCommandThink(text: text));
 
-  /// Travel to a point. The window package turns the point into a place on the screen.
+  /// Travel to a point, stepping and facing the way it goes. The agent window
+  /// measures the point from where the character rested when it opened and
+  /// clamps the travel so neither the agent nor its bubble leaves the screen.
   Future<CharacterRequest> moveTo(double x, double y) =>
       _queue(CharacterCommandMoveTo(x: x, y: y));
 
-  /// Gesture toward a point. Until the window package maps screen coordinates and adds the gesture
-  /// itself, this travels toward the point as [moveTo] does.
+  /// Gesture toward a point without travelling: the character turns to face the
+  /// point and reaches toward it. The point is measured the same way as
+  /// [moveTo]'s.
   Future<CharacterRequest> gestureAt(double x, double y) =>
       _queue(CharacterCommandGestureAt(x: x, y: y));
 
@@ -124,7 +126,7 @@ class Character {
   }
 }
 
-/// The collection of desktop pets, in the shape of the Microsoft Agent Characters collection.
+/// The collection of desktop agents, in the shape of the Microsoft Agent Characters collection.
 class Characters {
   final Future<CharacterCommandResponse> Function(
     String character,

@@ -84,7 +84,7 @@ impl Driver for BellamyDriver {
         match spec.kind {
             AnimationKind::Pose => {
                 let pose = spec.pose.unwrap_or(-1);
-                ensure!((0..=11).contains(&pose), "unknown pose {pose}");
+                ensure!((0..=12).contains(&pose), "unknown pose {pose}");
             }
             AnimationKind::Expression => {
                 let name = spec.expression.as_deref().unwrap_or_default();
@@ -151,6 +151,19 @@ impl Driver for BellamyDriver {
                 ticks: 7,
             });
         }
+    }
+
+    fn gesture(&mut self, up: bool) {
+        // The reach poses toward the art's own left, the same as the step; the renderer's mirror
+        // turns it toward the point.
+        self.ps.point = (-14, if up { -12 } else { 8 });
+        self.start(&AnimationSpec {
+            name: "Point".to_string(),
+            kind: AnimationKind::Pose,
+            pose: Some(12),
+            expression: None,
+            ticks: 21,
+        });
     }
 
     fn finish(&mut self) {
@@ -263,6 +276,24 @@ mod tests {
         }
         driver.finish();
         assert_eq!(driver.tick().x, 0.0);
+    }
+
+    #[test]
+    fn a_gesture_reaches_out_holds_and_comes_back() {
+        let mut driver = driver();
+        driver.gesture(true);
+        let mut frame = Frame::default();
+        for _ in 0..8 {
+            frame = driver.tick();
+        }
+        assert_eq!(frame.hx, -14.0);
+        assert_eq!(frame.hy, -12.0);
+        for _ in 0..13 {
+            frame = driver.tick();
+        }
+        assert_eq!(frame.hx, -2.0);
+        driver.finish();
+        assert_eq!(driver.tick().hx, 0.0);
     }
 
     #[test]

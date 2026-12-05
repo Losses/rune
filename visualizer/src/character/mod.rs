@@ -29,6 +29,8 @@ const MAX_SPEAK_SECONDS: f32 = 30.0;
 /// Pixels a second of a `MoveTo` travels. The window package follows the place the frames carry.
 const MOVE_SPEED: f32 = 200.0;
 const MIN_MOVE_TICKS: i32 = 5;
+/// Ticks of a `GestureAt`'s reach: out, hold a beat, and back.
+const GESTURE_TICKS: i32 = 21;
 /// The direction the character faces: left is the art's natural facing, right is mirrored by the
 /// renderer. A travel or a gesture turns the character toward its point.
 const FACING_LEFT: i32 = -1;
@@ -65,6 +67,7 @@ impl fmt::Display for RequestId {
 pub enum RequestType {
     Play,
     MoveTo,
+    GestureAt,
     Speak,
     Think,
     Wait,
@@ -77,6 +80,8 @@ pub enum RequestKind {
     Play { animation: String },
     /// Travel to a point, stepping while the window package follows the place.
     MoveTo { x: f32, y: f32 },
+    /// Gesture toward a point without travelling.
+    GestureAt { x: f32, y: f32 },
     /// Say text (the bubble comes in a later package).
     Speak { text: String },
     /// Think text (the bubble comes in a later package).
@@ -90,6 +95,7 @@ impl RequestKind {
         match self {
             Self::Play { .. } => RequestType::Play,
             Self::MoveTo { .. } => RequestType::MoveTo,
+            Self::GestureAt { .. } => RequestType::GestureAt,
             Self::Speak { .. } => RequestType::Speak,
             Self::Think { .. } => RequestType::Think,
             Self::Wait { .. } => RequestType::Wait,
@@ -179,6 +185,10 @@ pub trait Driver {
     /// character faces right, so the step poses toward the art's own left and the mirror turns it
     /// into the direction of travel.
     fn walk(&mut self);
+    /// Gesture toward a point: reach toward it and come back. `up` says the point lies above the
+    /// character. The reach poses toward the art's own left, the same as the step; the renderer's
+    /// mirror turns it toward the point.
+    fn gesture(&mut self, up: bool);
     /// Let the running animation end on its own.
     fn finish(&mut self);
     /// Cut the running animation short.
@@ -289,6 +299,12 @@ impl CharacterRuntime {
     /// steps while it travels and turns to face the way it goes.
     pub fn move_to(&mut self, x: f32, y: f32) -> RequestId {
         self.enqueue(RequestKind::MoveTo { x, y })
+    }
+
+    /// Queue a gesture toward a point. The character turns to face the point and reaches toward
+    /// it without travelling.
+    pub fn gesture_at(&mut self, x: f32, y: f32) -> RequestId {
+        self.enqueue(RequestKind::GestureAt { x, y })
     }
 
     /// Queue speech. It holds the queue for a time estimated from the text.
@@ -581,6 +597,10 @@ impl CharacterRuntime {
                     ticks: remaining,
                 });
             }
+            RequestKind::GestureAt { x, y } => {
+                self.turn_toward(*x);
+                self.driver.gesture(*y < self.position.1);
+            }
             _ => {}
         }
         self.emit(Event::RequestStart {
@@ -628,6 +648,7 @@ impl CharacterRuntime {
                 let distance = (x - self.position.0).hypot(y - self.position.1);
                 ((distance / MOVE_SPEED / TICK).ceil() as i32).max(MIN_MOVE_TICKS)
             }
+            RequestKind::GestureAt { .. } => GESTURE_TICKS,
             RequestKind::Wait { .. } => 0,
         }
     }
@@ -1008,6 +1029,31 @@ mod tests {
         assert_eq!(rt.position(), (50.0, 0.0));
         run(&mut rt, 1);
         assert_eq!(rt.frame().x, 0.0);
+    }
+
+    #[test]
+    fn gesture_at_reaches_toward_the_point_without_travelling() {
+        let (mut rt, _events) = runtime();
+        let a = rt.gesture_at(100.0, -50.0);
+        run(&mut rt, 1);
+        assert_eq!(rt.facing(), 1);
+        run(&mut rt, 7);
+        let frame = rt.frame();
+        assert!(frame.hx < 0.0, "{}", frame.hx);
+        assert!(frame.hy < 0.0, "{}", frame.hy);
+        assert_eq!(rt.position(), (0.0, 0.0));
+        assert_eq!(rt.outcome(a), None);
+        run(&mut rt, 14);
+        assert_eq!(rt.outcome(a), Some(Outcome::Completed));
+        assert_eq!(rt.position(), (0.0, 0.0));
+        run(&mut rt, 1);
+        assert_eq!(rt.frame().hx, 0.0);
+        // A point below and to the left turns the character back and reaches down.
+        let b = rt.gesture_at(-100.0, 50.0);
+        run(&mut rt, 8);
+        assert_eq!(rt.facing(), -1);
+        assert!(rt.frame().hy > 0.0);
+        rt.stop(b);
     }
 
     #[test]

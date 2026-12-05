@@ -129,6 +129,7 @@ mod tests {
             "SwayLeft",
             "SwayRight",
             "BigHop",
+            "Point",
             "Blink",
             "TongueOut",
             "Grin",

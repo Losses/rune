@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum CharacterRequestType {
     Play,
     MoveTo,
+    GestureAt,
     Speak,
     Think,
     Wait,
@@ -24,6 +25,7 @@ impl From<::visualizer::RequestType> for CharacterRequestType {
         match value {
             ::visualizer::RequestType::Play => Self::Play,
             ::visualizer::RequestType::MoveTo => Self::MoveTo,
+            ::visualizer::RequestType::GestureAt => Self::GestureAt,
             ::visualizer::RequestType::Speak => Self::Speak,
             ::visualizer::RequestType::Think => Self::Think,
             ::visualizer::RequestType::Wait => Self::Wait,
@@ -83,8 +85,8 @@ pub enum CharacterCommand {
     Think { text: String },
     /// Travel to a point. The window package turns the point into a place on the screen.
     MoveTo { x: f32, y: f32 },
-    /// Gesture toward a point. Until the window package maps screen coordinates and adds the
-    /// gesture itself, this travels toward the point as a `MoveTo` does.
+    /// Gesture toward a point: the character turns to face the point and reaches toward it
+    /// without travelling.
     GestureAt { x: f32, y: f32 },
     /// Hold the queue until the request `target` reaches a terminal state.
     Wait { target: u64 },

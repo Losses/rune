@@ -67,6 +67,7 @@ fn request_type(value: CharacterRequestType) -> RequestType {
     match value {
         CharacterRequestType::Play => RequestType::Play,
         CharacterRequestType::MoveTo => RequestType::MoveTo,
+        CharacterRequestType::GestureAt => RequestType::GestureAt,
         CharacterRequestType::Speak => RequestType::Speak,
         CharacterRequestType::Think => RequestType::Think,
         CharacterRequestType::Wait => RequestType::Wait,
@@ -121,9 +122,8 @@ impl CharacterStore {
                     Action::Play(animation) => Some(loaded.runtime.play(&animation)?.as_u64()),
                     Action::Speak(text) => Some(loaded.runtime.speak(&text).as_u64()),
                     Action::Think(text) => Some(loaded.runtime.think(&text).as_u64()),
-                    Action::MoveTo { x, y } | Action::GestureAt { x, y } => {
-                        Some(loaded.runtime.move_to(x, y).as_u64())
-                    }
+                    Action::MoveTo { x, y } => Some(loaded.runtime.move_to(x, y).as_u64()),
+                    Action::GestureAt { x, y } => Some(loaded.runtime.gesture_at(x, y).as_u64()),
                     Action::Wait(target) => {
                         Some(loaded.runtime.wait(RequestId::from_u64(target)).as_u64())
                     }
@@ -605,15 +605,24 @@ mod tests {
     }
 
     #[test]
-    fn gesture_at_travels_toward_the_point_as_move_to_does() {
+    fn gesture_at_gestures_toward_the_point_without_travelling() {
         let mut store = loaded_store();
         let (id, _) = store
             .dispatch("Bellamy", Action::GestureAt { x: 200.0, y: 0.0 })
             .unwrap();
-        assert!(id.is_some());
-        run(&mut store, 25);
+        let id = id.expect("GestureAt queues a request");
+        let outputs = run(&mut store, 8);
+        assert!(events(&outputs).contains(&CharacterEvent::RequestStart {
+            id,
+            kind: CharacterRequestType::GestureAt,
+        }));
+        let all_frames = frames(&outputs);
+        assert!(all_frames.iter().any(|frame| frame.hx < 0.0));
+        assert!(all_frames.iter().all(|frame| frame.facing == 1));
         let status = store.status("Bellamy").unwrap();
-        assert_eq!((status.left, status.top), (200.0, 0.0));
+        assert_eq!((status.left, status.top), (0.0, 0.0));
+        let outputs = run(&mut store, 20);
+        assert!(completes(&outputs).contains(&(id, CharacterOutcome::Completed)));
     }
 
     #[test]
@@ -674,6 +683,10 @@ mod tests {
         assert_eq!(
             Action::from(CharacterCommand::MoveTo { x: 1.0, y: 2.0 }),
             Action::MoveTo { x: 1.0, y: 2.0 }
+        );
+        assert_eq!(
+            Action::from(CharacterCommand::GestureAt { x: 3.0, y: 4.0 }),
+            Action::GestureAt { x: 3.0, y: 4.0 }
         );
         assert_eq!(Action::from(CharacterCommand::Show), Action::Show);
         assert_eq!(

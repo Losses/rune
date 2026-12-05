@@ -408,6 +408,8 @@ pub(crate) struct PoseState {
     pub(crate) spin: i32,
     pub(crate) c4: i32,
     pub(crate) c8: i32,
+    /// Where the gesture pose (12) reaches: the head's offset at the far end of the reach.
+    pub(crate) point: (i32, i32),
 }
 
 impl Default for PoseState {
@@ -427,6 +429,7 @@ impl Default for PoseState {
             spin: 0,
             c4: 0,
             c8: 0,
+            point: (0, 0),
         }
     }
 }
@@ -659,6 +662,18 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
             e4[36..57].copy_from_slice(&SWAY);
             y += e4[i(36 - t)];
             x += e4[i(57 - t)];
+        }
+        12 => {
+            // The gesture: the head reaches toward the point, holds a beat, and comes back.
+            let k = if t > 14 {
+                21 - t
+            } else if t > 6 {
+                7
+            } else {
+                t
+            };
+            hx = ps.point.0 * k / 7;
+            hy = ps.point.1 * k / 7;
         }
         _ => {}
     }
