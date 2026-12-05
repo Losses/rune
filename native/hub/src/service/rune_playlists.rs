@@ -119,7 +119,7 @@ pub(crate) struct RunePlaylists {
     /// Tells, in a test, whether a read of the sync state fails.
     #[cfg(test)]
     sync_state_read_fault: std::sync::Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
-    /// Runs, in a test, before a sync replaces a playlist or brings one in.
+    /// Runs, in a test, before a sync replaces a playlist, brings one in or links one.
     #[cfg(test)]
     before_sync_write: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
@@ -168,8 +168,8 @@ impl RunePlaylists {
         }
     }
 
-    /// Runs `before` before each later replacement of a playlist, or playlist brought in (see
-    /// `replace_if_unchanged`, `bring_in`).
+    /// Runs `before` before each later replacement of a playlist, playlist brought in, or link
+    /// (see `replace_if_unchanged`, `bring_in`, `link`).
     #[cfg(test)]
     pub(crate) fn before_sync_write(&self, before: Option<Box<dyn FnMut() + Send>>) {
         *self.before_sync_write.lock().unwrap() = before;
@@ -494,7 +494,8 @@ impl RunePlaylists {
     }
 
     /// Notes that the playlist `id` is the service's playlist `from` from now on, unless it
-    /// names one already, marked by the merge `merged_by` of a sync, when told (see
+    /// names one already, or `still` tells it is not the playlist meant any more, as it is when
+    /// written; marked by the merge `merged_by` of a sync, when told (see
     /// `StoredPlaylist::merged_by`). Answers whether it was noted; a playlist no longer kept is
     /// not.
     pub(crate) async fn link(
@@ -503,7 +504,9 @@ impl RunePlaylists {
         from: &str,
         merged_by: Option<String>,
         fence: Option<WriteFence>,
+        still: impl FnOnce(&StoredPlaylist) -> bool + Send + 'static,
     ) -> Result<bool> {
+        self.sync_write_begins();
         let (id, linked) = (id.to_owned(), from.to_owned());
         let linked = self
             .change_under(fence, move |playlists| {
@@ -511,14 +514,14 @@ impl RunePlaylists {
                     .iter_mut()
                     .find(|playlist| playlist.id == id && playlist.imported_from.is_none())
                 {
-                    Some(playlist) => {
+                    Some(playlist) if still(playlist) => {
                         playlist.imported_from = Some(linked);
                         if merged_by.is_some() {
                             playlist.merged_by = merged_by;
                         }
                         Ok(true)
                     }
-                    None => Ok(false),
+                    _ => Ok(false),
                 }
             })
             .await?;

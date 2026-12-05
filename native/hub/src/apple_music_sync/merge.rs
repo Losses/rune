@@ -234,6 +234,67 @@ fn shared_order<'a>(keys: &'a [String], other: &HashMap<&str, usize>) -> Vec<&'a
         .collect()
 }
 
+/// The most cells of the table `align` fills; past it, lists are aligned greedily.
+const ALIGN_CELLS: usize = 2_000_000;
+
+/// The positions of `a` and of `b` that stand for the same copies, in order: a longest common
+/// subsequence of the two lists, the earlier copy of `a` taken first where several are as long,
+/// so the same lists always align alike. Lists too long for that beyond their common start and
+/// end are aligned greedily, each copy of `a` with the next of its song in `b`.
+pub(crate) fn align(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
+    let start = a
+        .iter()
+        .zip(b)
+        .take_while(|(one, other)| one == other)
+        .count();
+    let end = a[start..]
+        .iter()
+        .rev()
+        .zip(b[start..].iter().rev())
+        .take_while(|(one, other)| one == other)
+        .count();
+    let (middle_a, middle_b) = (&a[start..a.len() - end], &b[start..b.len() - end]);
+    let mut pairs: Vec<(usize, usize)> = (0..start).map(|at| (at, at)).collect();
+    let (n, m) = (middle_a.len(), middle_b.len());
+    if n.saturating_mul(m) <= ALIGN_CELLS {
+        // The longest common subsequence of the rest of each list, from each pair of positions.
+        let mut longest = vec![0_u32; (n + 1) * (m + 1)];
+        let cell = |i: usize, j: usize| i * (m + 1) + j;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                longest[cell(i, j)] = if middle_a[i] == middle_b[j] {
+                    longest[cell(i + 1, j + 1)] + 1
+                } else {
+                    longest[cell(i + 1, j)].max(longest[cell(i, j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if middle_a[i] == middle_b[j] && longest[cell(i, j)] == longest[cell(i + 1, j + 1)] + 1
+            {
+                pairs.push((start + i, start + j));
+                i += 1;
+                j += 1;
+            } else if longest[cell(i + 1, j)] >= longest[cell(i, j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    } else {
+        let mut from = 0;
+        for (i, key) in middle_a.iter().enumerate() {
+            if let Some(found) = middle_b[from..].iter().position(|other| other == key) {
+                pairs.push((start + i, start + from + found));
+                from += found + 1;
+            }
+        }
+    }
+    pairs.extend((0..end).map(|back| (a.len() - end + back, b.len() - end + back)));
+    pairs
+}
+
 /// What an entry of a Rune playlist was at the last sync, as its occurrence tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Was {
@@ -267,7 +328,7 @@ pub(crate) fn merge_tracks(
         .iter()
         .map(|held| if *held { Was::Held } else { Was::Added })
         .collect();
-    merge_tracks_with(base, apple, rune, &was, &[], &[], &[], can_edit)
+    merge_tracks_with(base, apple, rune, &was, &[], &[], &[], &[], can_edit)
 }
 
 /// Merges a playlist bound for the first time, or one whose base does not tell its entries
@@ -320,23 +381,31 @@ fn merge_unchanged(
     if rune != base_rune || rune != base_apple {
         return None;
     }
+    // Each copy Apple still holds in place keeps its entry, as the lists align; one Apple
+    // moved keeps an entry of its song left, first to last.
+    let mut kept: Vec<Option<usize>> = vec![None; apple.len()];
+    let mut used = vec![false; rune.len()];
+    for (entry, at) in align(rune, apple) {
+        kept[at] = Some(entry);
+        used[entry] = true;
+    }
     let mut unused: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (at, key) in rune.iter().enumerate().rev() {
+    for (at, key) in rune.iter().enumerate().rev().filter(|(at, _)| !used[*at]) {
         unused.entry(key.as_str()).or_default().push(at);
     }
     let mut pulled = 0;
     let merged: Vec<Merged> = apple
         .iter()
         .enumerate()
-        .map(
-            |(at, key)| match unused.get_mut(key.as_str()).and_then(Vec::pop) {
+        .map(|(at, key)| {
+            match kept[at].or_else(|| unused.get_mut(key.as_str()).and_then(Vec::pop)) {
                 Some(entry) => Merged::Kept(entry),
                 None => {
                     pulled += 1;
                     Merged::Pulled(at)
                 }
-            },
-        )
+            }
+        })
         .collect();
     let removed = unused.values().map(Vec::len).sum();
     Some(TrackMerge {
@@ -423,7 +492,9 @@ fn merge_rest(
 /// does not show yet (see `PlaylistBase::confirm_appended`), and `sent_held` the songs of those
 /// whose entries Rune held at the last sync, one key for each: not those Rune removed at a sync
 /// before. `unknown` are the songs of those whose entries are not known, one key for each, as a
-/// version before the occurrences were noted appended them (see `plan_songs`).
+/// version before the occurrences were noted appended them (see `plan_songs`). `removed_on_apple`
+/// tells, of each entry, whether the copy it stood for at the last sync is one Apple no longer
+/// holds where it held it, as Apple's list then and now align (see `align`).
 ///
 /// While Rune holds just the entries it held, and the entry of each song appended is known, a
 /// playlist as the last sync left it, or one that held on Rune's side just what Apple held,
@@ -433,7 +504,8 @@ fn merge_rest(
 /// - Rune removed of a song as many of the entries it held as it holds no longer.
 /// - Of what Apple removed since, but for as many of the song as Rune removed itself, before the
 ///   last sync (which Apple still held then) or since, and never below what Apple holds of it,
-///   Rune removes the entries it held that Apple held too, first to last: never one it added,
+///   Rune removes the entries it held that Apple held too, those whose copy Apple removed as the
+///   lists align first, then first to last: never one it added,
 ///   nor one appended that Apple does not show yet, which Apple did not remove. Of a song
 ///   appended whose entry is not known, any entry may be that one: none is removed while Apple
 ///   does not show it, and Rune keeps the copy Apple removed.
@@ -452,6 +524,7 @@ pub(crate) fn merge_tracks_with(
     sent_held: &[String],
     awaiting: &[String],
     unknown: &[String],
+    removed_on_apple: &[bool],
     can_edit: bool,
 ) -> TrackMerge {
     let was = |at: usize| was.get(at).copied().unwrap_or(Was::Added);
@@ -502,14 +575,20 @@ pub(crate) fn merge_tracks_with(
         };
         apple_removed.insert(key, removing);
     }
+    // The entries whose copy Apple no longer holds where it held it, as the lists align, go
+    // first; then the others of the song, first to last.
+    let removed_on_apple = |at: usize| removed_on_apple.get(at).copied().unwrap_or(false);
     let mut removing = HashSet::new();
-    for (at, key) in rune.iter().enumerate() {
-        if was(at) == Was::Held
-            && let Some(left) = apple_removed.get_mut(key.as_str())
-            && *left > 0
-        {
-            *left -= 1;
-            removing.insert(at);
+    for first in [true, false] {
+        for (at, key) in rune.iter().enumerate() {
+            if was(at) == Was::Held
+                && removed_on_apple(at) == first
+                && let Some(left) = apple_removed.get_mut(key.as_str())
+                && *left > 0
+            {
+                *left -= 1;
+                removing.insert(at);
+            }
         }
     }
     let mut wanted: HashMap<&str, usize> = HashMap::new();
@@ -635,6 +714,7 @@ pub(crate) fn plan_songs(
         .map(|(_, key)| key.clone())
         .collect();
     let was = base.entries_were(occurrences, &sent);
+    let removed_on_apple = removed_on_apple(&confirmed, apple, base, occurrences);
     let merge = merge_tracks_with(
         (&confirmed, &base.rune_tracks),
         apple,
@@ -643,6 +723,7 @@ pub(crate) fn plan_songs(
         &sent_held,
         &unconfirmed,
         &unknown,
+        &removed_on_apple,
         can_edit,
     );
     SongsPlan {
@@ -652,6 +733,32 @@ pub(crate) fn plan_songs(
         local_before: base.local_entries().map(str::to_owned).collect(),
         confirmed: Some(confirmed),
     }
+}
+
+/// Of each Rune entry, by its occurrence in `occurrences`, whether the copy it stood for at the
+/// last sync is one Apple no longer holds where it held it: Apple's list as the last sync left it
+/// with the songs appended it shows, `confirmed`, aligned with its list now, `apple`, tells which
+/// copies it removed, and with the songs of the entries Rune held then, which entries those
+/// were.
+fn removed_on_apple(
+    confirmed: &[String],
+    apple: &[String],
+    base: &PlaylistBase,
+    occurrences: &[String],
+) -> Vec<bool> {
+    let mut gone = vec![true; confirmed.len()];
+    for (at, _) in align(confirmed, apple) {
+        gone[at] = false;
+    }
+    let gone_entries: HashSet<&str> = align(confirmed, &base.rune_tracks)
+        .into_iter()
+        .filter(|(at, _)| gone[*at])
+        .map(|(_, entry)| base.rune_occurrences[entry].as_str())
+        .collect();
+    occurrences
+        .iter()
+        .map(|occurrence| gone_entries.contains(occurrence.as_str()))
+        .collect()
 }
 
 impl SongsPlan {
@@ -1269,6 +1376,7 @@ mod tests {
             &keys("a"),
             &keys("a"),
             &[],
+            &[],
             true,
         );
         assert_eq!(merge.rune, [Merged::Kept(0)]);
@@ -1343,6 +1451,7 @@ mod tests {
         was: &[Was],
         (awaiting, sent_held): (&[String], &[String]),
         removed_held: &[String],
+        removed_on_apple: &[bool],
     ) -> (Vec<Merged>, Vec<usize>) {
         let copies: Vec<Copy> = rune
             .iter()
@@ -1360,12 +1469,21 @@ mod tests {
                 return ((0..rune.len()).map(Merged::Kept).collect(), Vec::new());
             }
             if rune == base_rune && rune == base_apple {
+                // Each copy Apple holds in place keeps its entry; one it moved, one of its song left.
                 let mut used = vec![false; rune.len()];
+                let mut kept = vec![None; apple.len()];
+                for (entry, at) in align(rune, apple) {
+                    used[entry] = true;
+                    kept[at] = Some(entry);
+                }
                 let merged = apple
                     .iter()
                     .enumerate()
                     .map(|(at, key)| {
-                        match (0..rune.len()).find(|entry| !used[*entry] && rune[*entry] == *key) {
+                        let entry = kept[at].or_else(|| {
+                            (0..rune.len()).find(|entry| !used[*entry] && rune[*entry] == *key)
+                        });
+                        match entry {
                             Some(entry) => {
                                 used[entry] = true;
                                 Merged::Kept(entry)
@@ -1393,10 +1511,18 @@ mod tests {
             let mut remove = fresh
                 .saturating_sub(rune_gone)
                 .min(count(rune, key).saturating_sub(count(apple, key)));
-            for copy in &copies {
-                if remove > 0 && copy.key == key && copy.was == Was::Held {
-                    removed[copy.at] = true;
-                    remove -= 1;
+            // Those whose copy Apple removed as the lists align first.
+            for first in [true, false] {
+                for copy in &copies {
+                    if remove > 0
+                        && copy.key == key
+                        && copy.was == Was::Held
+                        && removed_on_apple[copy.at] == first
+                        && !removed[copy.at]
+                    {
+                        removed[copy.at] = true;
+                        remove -= 1;
+                    }
                 }
             }
         }
@@ -1546,6 +1672,22 @@ mod tests {
                             let gone = keys(gone);
                             let all_awaiting: Vec<String> =
                                 awaiting.iter().chain(&gone).cloned().collect();
+                            // The entries whose copy Apple removed as the lists align.
+                            let mut shown = vec![false; base_apple.len()];
+                            for (at, _) in align(base_apple, apple) {
+                                shown[at] = true;
+                            }
+                            let removed_entries: HashSet<usize> = align(base_apple, base_rune)
+                                .into_iter()
+                                .filter(|(at, _)| !shown[*at])
+                                .map(|(_, entry)| entry)
+                                .collect();
+                            let removed_on_apple: Vec<bool> = rune_entries
+                                .iter()
+                                .map(|(held, _)| {
+                                    held.is_some_and(|at| removed_entries.contains(&at))
+                                })
+                                .collect();
                             cases += 1;
                             let merge = merge_tracks_with(
                                 (base_apple, base_rune),
@@ -1555,6 +1697,7 @@ mod tests {
                                 &awaiting,
                                 &all_awaiting,
                                 &[],
+                                &removed_on_apple,
                                 true,
                             );
                             let label = || {
@@ -1572,6 +1715,7 @@ mod tests {
                                 &was,
                                 (&all_awaiting, &awaiting),
                                 &removed_held,
+                                &removed_on_apple,
                             );
                             if merge.rune != merged || merge.push != pushed {
                                 failures.push(format!(
@@ -2506,6 +2650,47 @@ mod tests {
         );
     }
 
+    /// R45 review: both sides hold `a` `b` `a`. Apple removes the later `a`, and Rune adds `y`:
+    /// the later `a` goes from Rune too, as the lists align, and the earlier stays in its place.
+    /// Apple removing the earlier `a` instead, with Rune as it was, the earlier goes.
+    #[test]
+    fn the_copy_apple_removed_of_two_goes_as_the_lists_align() {
+        let ids = |songs: &[Song]| songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        for (removed, added) in [(2, true), (0, false), (2, false), (0, true)] {
+            let mut world = World::new();
+            let (left, b, right) = (world.song("a"), world.song("b"), world.song("a"));
+            world.rune.extend([left.clone(), b.clone(), right.clone()]);
+            world.apple.extend([left.clone(), b.clone(), right.clone()]);
+            world.sync();
+            world.apple.remove(removed);
+            let mut expected = vec![left.id.clone(), b.id.clone(), right.id.clone()];
+            expected.remove(removed);
+            if added {
+                let y = world.song("y");
+                world.rune.push(y.clone());
+                expected.push(y.id.clone());
+            }
+            world.sync();
+            assert_eq!(ids(&world.rune), expected, "{removed} {added}");
+            world.show(world.hidden.len());
+            world.sync();
+            assert_eq!(ids(&world.rune), expected, "{removed} {added}");
+        }
+    }
+
+    #[test]
+    fn lists_align_by_the_longest_run_of_the_same_songs_in_order() {
+        let pairs = |a: &str, b: &str| align(&keys(a), &keys(b));
+        assert_eq!(pairs("a b a", "a b"), [(0, 0), (1, 1)]);
+        assert_eq!(pairs("a b a", "b a"), [(1, 0), (2, 1)]);
+        assert_eq!(pairs("a a", "a"), [(0, 0)]);
+        assert_eq!(
+            pairs("x a b a y", "x b a y"),
+            [(0, 0), (2, 1), (3, 2), (4, 3)]
+        );
+        assert_eq!(pairs("", "a"), []);
+    }
+
     /// R35 review: joined as a first sync, of the songs a base appended that Apple does not
     /// show yet none is appended again; what Rune holds beyond them is.
     #[test]
@@ -2683,6 +2868,7 @@ mod tests {
             &[Was::Sent, Was::Held, Was::Held],
             &keys("a"),
             &keys("a"),
+            &[],
             &[],
             true,
         );

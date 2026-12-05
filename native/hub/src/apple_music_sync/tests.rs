@@ -2647,7 +2647,7 @@ async fn a_lost_create_linked_before_its_base_was_kept_is_merged_from_the_reques
     assert!(
         binding
             .rune_playlists
-            .link(&mine.id, "p.mine", None, None)
+            .link(&mine.id, "p.mine", None, None, |_| true)
             .await
             .unwrap()
     );
@@ -2671,7 +2671,7 @@ async fn a_lost_create_linked_before_its_base_was_kept_waits_for_apple_to_show_w
     assert!(
         binding
             .rune_playlists
-            .link(&mine.id, "p.mine", None, None)
+            .link(&mine.id, "p.mine", None, None, |_| true)
             .await
             .unwrap()
     );
@@ -2710,7 +2710,7 @@ async fn a_lost_create_linked_before_its_base_was_kept_and_read_empty_keeps_the_
     assert!(
         binding
             .rune_playlists
-            .link(&mine.id, "p.mine", None, None)
+            .link(&mine.id, "p.mine", None, None, |_| true)
             .await
             .unwrap()
     );
@@ -2840,8 +2840,10 @@ async fn a_lost_create_is_not_bound_to_what_cannot_be_its_answer() {
         for round in 0..3 {
             let (failure, summary) = sync(&binding).await;
             assert_eq!(failure, None);
-            // Told apart from the request as long as Apple lists it of its name.
-            let mismatched = pulled_then == 1 && round == 0;
+            // Told apart from a playlist not listed as long as Apple lists it of its name, and
+            // the request waits for it: read empty, it cannot be told not to be the answer (R45
+            // review).
+            let mismatched = pulled_then == 0 || round == 0;
             let told = if mismatched {
                 &summary.mismatched_playlists
             } else {
@@ -7456,7 +7458,7 @@ async fn a_lost_create_s_answer_read_empty_again_and_again_is_bound_at_last() {
     apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
     apple.tracks("p.mine", Vec::new());
     for _ in 0..3 {
-        let summary = synced_but(&binding, &["Mine"], &[]).await;
+        let summary = synced_but(&binding, &[], &["Mine"]).await;
         assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
         assert_eq!(binding.rune_playlists.list().await.unwrap().len(), 1);
     }
@@ -7517,6 +7519,127 @@ async fn a_lost_create_renamed_in_rune_stops_waiting_and_keeps_its_songs() {
             .unwrap()
             .pending_creates
             .is_empty()
+    );
+}
+
+/// R45 review: two Rune playlists of one name were asked of Apple, `i.1 i.6` and `i.1`, and
+/// neither answer was heard. Apple lists one of the name, holding `i.1`: it answers the second,
+/// though it may be the first's still being made, and the first waits.
+#[tokio::test]
+async fn a_lost_create_s_answer_is_not_held_out_by_another_of_its_name() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101")), song("i.6", Some("106"))]);
+    let (_dir, binding) = signed_in(&apple);
+    let mut made = Vec::new();
+    for tracks in [vec!["i.1", "i.6"], vec!["i.1"]] {
+        let mine = binding
+            .rune_playlists
+            .create("Mine", APPLE_MUSIC_PLAYLIST_GROUP)
+            .await
+            .unwrap();
+        for track in tracks {
+            let catalog = if track == "i.1" { "101" } else { "106" };
+            binding
+                .rune_playlists
+                .add(&mine.id, track, about(Some(catalog)), None)
+                .await
+                .unwrap();
+        }
+        made.push(mine.id);
+    }
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists",
+        Reply::fixture_status(500, "error_server.json"),
+    );
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    assert_eq!(on_disk(&binding).await.pending_creates.len(), 2);
+    apple.playlists(vec![playlist("p.one", "Mine", true)]);
+    apple.children("p.root", vec![playlist("p.one", "Mine", true)]);
+    apple.tracks("p.one", vec![song("i.1", Some("101"))]);
+    for _ in 0..2 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
+        let playlists = binding.rune_playlists.list().await.unwrap();
+        let bound = |id: &str| {
+            playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .unwrap()
+                .imported_from
+                .clone()
+        };
+        assert_eq!(bound(&made[0]), None);
+        assert_eq!(bound(&made[1]).as_deref(), Some("p.one"));
+    }
+}
+
+/// R45 review: the user renames a Rune playlist whose request waits just as the sync is about to
+/// bind it to the answer Apple shows: it is not bound, and it is made anew under its new name at
+/// the next sync, while what Apple made comes in as a playlist of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_create_renamed_as_it_is_bound_is_not_bound() {
+    let (apple, _dir, binding) = lost_create().await;
+    apple.playlists(vec![playlist("p.mine", "Mine", true)]);
+    apple.children("p.root", vec![playlist("p.mine", "Mine", true)]);
+    apple.tracks(
+        "p.mine",
+        vec![song("i.1", Some("101")), song("i.6", Some("106"))],
+    );
+    let mine = rune_playlist(&binding, "Mine").await;
+    let renaming = Arc::downgrade(&binding);
+    let id = mine.id.clone();
+    let mut renamed = false;
+    binding
+        .rune_playlists
+        .before_sync_write(Some(Box::new(move || {
+            if renamed {
+                return;
+            }
+            renamed = true;
+            let (Some(binding), runtime) = (renaming.upgrade(), tokio::runtime::Handle::current())
+            else {
+                return;
+            };
+            let id = id.clone();
+            std::thread::spawn(move || {
+                runtime.block_on(binding.rune_playlists.update(
+                    &id,
+                    "Mine Again",
+                    APPLE_MUSIC_PLAYLIST_GROUP,
+                ))
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+        })));
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, None);
+    binding.rune_playlists.before_sync_write(None);
+    let again = rune_playlist(&binding, "Mine Again").await;
+    assert_eq!(again.imported_from, None);
+    apple.server.set(
+        "POST",
+        "/v1/me/library/playlists",
+        Reply::json_status(
+            201,
+            json!({"data": [{"id": "p.again", "type": "library-playlists",
+                "attributes": {"name": "Mine Again", "canEdit": true}}]}),
+        ),
+    );
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_created, 1, "{summary:?}");
+    let again = rune_playlist(&binding, "Mine Again").await;
+    assert_eq!(again.imported_from.as_deref(), Some("p.again"));
+    assert_eq!(tracks_of(&again), ["i.1", "i.6"]);
+    assert_eq!(
+        rune_playlist(&binding, "Mine")
+            .await
+            .imported_from
+            .as_deref(),
+        Some("p.mine")
     );
 }
 

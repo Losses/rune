@@ -158,17 +158,17 @@ void main() {
         'Rune asked Apple Music to make these playlists, but Apple Music has '
         'not shown them yet, so they are not synced: Road Trip, Gym. They '
         'sync once Apple Music shows them. To stop waiting, rename them in '
-        'Rune: Rune then makes them again under the new names, and if Apple '
-        'Music shows the first ones later, they come into Rune as separate '
-        'playlists.',
+        'Rune or move them to another group: Rune then makes them again, and '
+        'if Apple Music shows the first ones later, they come into Rune as '
+        'separate playlists.',
       );
       expect(
         appleMusicSyncReport(_en, _summary(waitingPlaylists: ['Gym'])),
         'Rune asked Apple Music to make this playlist, but Apple Music has '
         'not shown it yet, so it is not synced: Gym. It syncs once Apple '
-        'Music shows it. To stop waiting, rename it in Rune: Rune then makes '
-        'it again under the new name, and if Apple Music shows the first one '
-        'later, it comes into Rune as a separate playlist.',
+        'Music shows it. To stop waiting, rename it in Rune or move it to '
+        'another group: Rune then makes it again, and if Apple Music shows the '
+        'first one later, it comes into Rune as a separate playlist.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
@@ -177,44 +177,44 @@ void main() {
         appleMusicSyncReport(zhHans, _summary(waitingPlaylists: ['公路', '健身'])),
         'Rune 已请求 Apple Music 创建以下播放列表，但 Apple Music 尚未显示，因此'
         '暂未同步：公路、健身。Apple Music 显示后即会同步。如不想再等，可在 Rune '
-        '中给播放列表改名，Rune 会以新名称重新创建；之后如果 Apple Music 显示出原来'
-        '的播放列表，它会作为单独的播放列表导入。',
+        '中给播放列表改名或移到其他分组，Rune 会重新创建；之后如果 Apple Music 显示'
+        '出原来的播放列表，它会作为单独的播放列表导入。',
       );
     });
 
     test('tells the playlists asked for whose name Apple holds other songs', () {
       expect(
         appleMusicSyncReport(_en, _summary(mismatchedPlaylists: ['Gym'])),
-        'Apple Music has a playlist with the same name as this playlist that '
-        'Rune asked it to make, but its songs are not exactly the ones Rune '
-        'asked for, so this playlist is not synced: Gym. It syncs once Apple '
-        'Music shows a playlist of this name with exactly those songs. To stop '
-        'waiting, rename it in Rune: Rune then makes it again under the new '
-        'name, and the playlist on Apple Music comes into Rune as a separate '
-        'playlist.',
+        'Apple Music lists a playlist with the same name as this playlist that '
+        'Rune asked it to make, but Rune cannot confirm that it holds exactly '
+        'the songs Rune asked for, so this playlist is not synced: Gym. It '
+        'syncs once Apple Music shows a playlist of this name with exactly '
+        'those songs. To stop waiting, rename it in Rune or move it to another '
+        'group: Rune then makes it again, and the playlist on Apple Music '
+        'comes into Rune as a separate playlist.',
       );
       expect(
         appleMusicSyncReport(
           _en,
           _summary(mismatchedPlaylists: ['Road Trip', 'Gym']),
         ),
-        'Apple Music has playlists with the same names as these playlists '
-        'that Rune asked it to make, but their songs are not exactly the ones '
-        'Rune asked for, so these playlists are not synced: Road Trip, Gym. '
-        'They sync once Apple Music shows playlists of these names with '
-        'exactly those songs. To stop waiting, rename them in Rune: Rune then '
-        'makes them again under the new names, and the playlists on Apple '
-        'Music come into Rune as separate playlists.',
+        'Apple Music lists playlists with the same names as these playlists '
+        'that Rune asked it to make, but Rune cannot confirm that they hold '
+        'exactly the songs Rune asked for, so these playlists are not synced: '
+        'Road Trip, Gym. They sync once Apple Music shows playlists of these '
+        'names with exactly those songs. To stop waiting, rename them in Rune '
+        'or move them to another group: Rune then makes them again, and the '
+        'playlists on Apple Music come into Rune as separate playlists.',
       );
       final zhHans = lookupAppLocalizations(
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
       );
       expect(
         appleMusicSyncReport(zhHans, _summary(mismatchedPlaylists: ['健身'])),
-        'Apple Music 上已有与以下播放列表同名的播放列表，但其中的歌曲与 Rune 请求创建'
-        '的不完全一致，因此暂未同步：健身。Apple Music 显示出歌曲完全一致的同名播放'
-        '列表后即会同步。如不想再等，可在 Rune 中给播放列表改名，Rune 会以新名称重新'
-        '创建，Apple Music 上的那张会作为单独的播放列表导入。',
+        'Apple Music 上已有与以下播放列表同名的播放列表，但 Rune 无法确认其中的歌曲与'
+        '请求创建的完全一致，因此暂未同步：健身。Apple Music 显示出歌曲完全一致的同名'
+        '播放列表后即会同步。如不想再等，可在 Rune 中给播放列表改名或移到其他分组，'
+        'Rune 会重新创建，Apple Music 上的那张会作为单独的播放列表导入。',
       );
     });
 

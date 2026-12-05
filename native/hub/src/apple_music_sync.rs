@@ -1078,6 +1078,10 @@ impl<'a> SyncRun<'a> {
             next.pending_creates.clone()
         };
         let deleted = self.next().deleted_apple_playlists.clone();
+        // What may answer a request that waits is not brought in as a playlist of its own; it is
+        // held out once each request took what answers it, so it keeps no other request from
+        // its answer.
+        let mut held_out: Vec<String> = Vec::new();
         for create in creates {
             let Some(playlist) = rune.iter().find(|playlist| playlist.id == create.rune_id) else {
                 continue;
@@ -1109,7 +1113,7 @@ impl<'a> SyncRun<'a> {
                     .filter(|candidate| folders.group(&candidate.id) == create.group)
                     .collect(),
                 _ => {
-                    bound_apple.extend(named.iter().map(|candidate| candidate.id.clone()));
+                    held_out.extend(named.iter().map(|candidate| candidate.id.clone()));
                     self.create_waits(playlist, false);
                     continue;
                 }
@@ -1140,7 +1144,7 @@ impl<'a> SyncRun<'a> {
                 // one that holds some of the songs asked alone, in order, or none, as Apple shows
                 // a playlist it is still making a few songs at a time: none is taken, nor brought
                 // in, until it holds them all, or is told to be another.
-                bound_apple.extend(
+                held_out.extend(
                     candidates
                         .iter()
                         .filter(|candidate| {
@@ -1149,15 +1153,14 @@ impl<'a> SyncRun<'a> {
                         })
                         .map(|candidate| candidate.id.clone()),
                 );
-                // The user is told when Apple lists a playlist of the name that holds other songs
-                // than those asked, which is not taken for it.
-                let mismatched = read.iter().any(|(_, held)| !held.is_empty());
-                self.create_waits(playlist, mismatched);
+                // The user is told when Apple lists a playlist of the name, which may hold other
+                // songs than those asked, or cannot be read: it is not taken for it.
+                self.create_waits(playlist, !candidates.is_empty());
                 continue;
             };
             let answer = (*answer).clone();
             // The others that answer, or may, are not brought in this time either.
-            bound_apple.extend(
+            held_out.extend(
                 candidates
                     .iter()
                     .filter(|candidate| {
@@ -1190,6 +1193,13 @@ impl<'a> SyncRun<'a> {
                     &answer.id,
                     Some(merge.clone()),
                     Some(self.binding.fence(self.changes)),
+                    // Not once the user named or grouped it anew meanwhile, which gives up waiting.
+                    {
+                        let (name, group) = (create.name.clone(), create.group.clone());
+                        move |playlist: &StoredPlaylist| {
+                            playlist.name == name && apple_group_of(&playlist.group) == group
+                        }
+                    },
                 )
                 .await?
             {
@@ -1206,6 +1216,7 @@ impl<'a> SyncRun<'a> {
                 .await?;
             self.forget_create_once_based(&playlist.id);
         }
+        bound_apple.extend(held_out);
         Ok(())
     }
 
@@ -1978,6 +1989,7 @@ impl<'a> SyncRun<'a> {
                 &made.id,
                 None,
                 Some(binding.fence(self.changes)),
+                |_| true,
             )
             .await?;
         self.next()
