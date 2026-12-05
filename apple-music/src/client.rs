@@ -343,16 +343,14 @@ impl AppleMusicClient {
             .await;
         // A write that Apple may have made at an earlier attempt fails as that attempt did,
         // however a later one failed: a refusal of the retry, or no retry at all, does not tell
-        // that the first one was not made. A 404 still tells what is there.
+        // that the first one was not made. A 404 for the resource still tells what is there: a
+        // rating to remove that is gone, or a song to rate that never was. A 404 that tells the
+        // developer client is not registered tells nothing of the resource.
         let result = match result {
             Err(error)
                 if !matches!(
                     error,
-                    Error::Server { .. }
-                        | Error::Http(_)
-                        | Error::Decode(_)
-                        | Error::NotFound(_)
-                        | Error::ClientNotRegistered
+                    Error::Server { .. } | Error::Http(_) | Error::Decode(_) | Error::NotFound(_)
                 ) =>
             {
                 Err(attempts.unsure.take().unwrap_or(error))
