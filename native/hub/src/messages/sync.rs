@@ -299,6 +299,22 @@ pub struct AppleMusicSyncSummary {
     /// asked for again, until Apple Music lists it. Turning off the sync of mixes forgets the
     /// request.
     pub waiting_mixes_playlist: bool,
+    /// The songs Apple Music removed copies of that Rune keeps, as which of its copies Apple
+    /// removed cannot be told: no copy is removed on a guess. Removing a copy of the song in Rune
+    /// settles each.
+    pub owed_removals: Vec<AppleMusicOwedRemoval>,
+}
+
+/// Copies of a song of a Rune playlist that Apple Music removed and Rune keeps (see
+/// `AppleMusicSyncSummary::owed_removals`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub struct AppleMusicOwedRemoval {
+    /// The name of the Rune playlist.
+    pub playlist: String,
+    /// The title of the song, or its id when Rune knows no title.
+    pub song: String,
+    /// How many copies.
+    pub count: u32,
 }
 
 /// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of

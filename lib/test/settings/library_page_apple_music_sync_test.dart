@@ -118,6 +118,7 @@ AppleMusicSyncSummary _summary({
   waitingPlaylists: const [],
   waitingFolders: const [],
   waitingMixesPlaylist: false,
+  owedRemovals: const [],
 );
 
 SyncAppleMusicLibraryResponse _ended({

@@ -25,6 +25,7 @@ AppleMusicSyncSummary _summary({
   List<String> waitingPlaylists = const [],
   List<String> waitingFolders = const [],
   bool waitingMixesPlaylist = false,
+  List<AppleMusicOwedRemoval> owedRemovals = const [],
 }) => AppleMusicSyncSummary(
   likesPushed: changed,
   unlikesPushed: changed,
@@ -53,6 +54,7 @@ AppleMusicSyncSummary _summary({
   waitingPlaylists: waitingPlaylists,
   waitingFolders: waitingFolders,
   waitingMixesPlaylist: waitingMixesPlaylist,
+  owedRemovals: owedRemovals,
 );
 
 void main() {
@@ -219,6 +221,68 @@ void main() {
         'Rune 已請求 Apple Music 建立 Rune Mixes 播放列表，但 Apple Music 尚未'
         '顯示，因此 Mix 中的歌曲暫未同步。Apple Music 顯示後即會同步。如不想'
         '再等，可關閉「同步 Mix 到 Apple Music」。',
+      );
+    });
+
+    test('tells of the copies Apple removed that Rune keeps, and how to settle '
+        'them', () {
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(
+            owedRemovals: [
+              AppleMusicOwedRemoval(playlist: 'Road', song: 'Blue', count: 1),
+            ],
+          ),
+        ),
+        'Apple Music removed a copy of this song, but Rune cannot tell which '
+        'of its copies was removed, so it removed none: Blue in Road. To '
+        'settle it, remove a copy of the song in Rune.',
+      );
+      expect(
+        appleMusicSyncReport(
+          _en,
+          _summary(
+            owedRemovals: [
+              AppleMusicOwedRemoval(playlist: 'Road', song: 'Blue', count: 2),
+              AppleMusicOwedRemoval(playlist: 'Gym', song: 'Red', count: 1),
+            ],
+          ),
+        ),
+        'Apple Music removed copies of these songs, but Rune cannot tell '
+        'which of its copies were removed, so it removed none: Blue in Road '
+        '(2 copies), Red in Gym. To settle them, remove those copies in '
+        'Rune.',
+      );
+      final zhHans = lookupAppLocalizations(
+        const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
+      );
+      expect(
+        appleMusicSyncReport(
+          zhHans,
+          _summary(
+            owedRemovals: [
+              AppleMusicOwedRemoval(playlist: '公路', song: '蓝', count: 2),
+              AppleMusicOwedRemoval(playlist: '健身', song: '红', count: 1),
+            ],
+          ),
+        ),
+        'Apple Music 删除了以下歌曲的副本，但 Rune 无法分辨删除的是哪一份，'
+        '因此没有删除：「蓝」2 份（公路）、「红」（健身）。在 Rune 中删除对应的'
+        '副本即可结清。',
+      );
+      final zh = lookupAppLocalizations(const Locale('zh'));
+      expect(
+        appleMusicSyncReport(
+          zh,
+          _summary(
+            owedRemovals: [
+              AppleMusicOwedRemoval(playlist: '公路', song: '藍', count: 1),
+            ],
+          ),
+        ),
+        'Apple Music 刪除了以下歌曲的副本，但 Rune 無法分辨刪除的是哪一份，'
+        '因此沒有刪除：「藍」（公路）。在 Rune 中刪除對應的副本即可結清。',
       );
     });
 

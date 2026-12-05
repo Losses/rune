@@ -920,6 +920,55 @@ async fn the_first_sync_after_an_import_tells_the_entries_by_their_occurrences()
     assert_eq!(occurrences, [new.as_str(), imported[1].as_str()]);
 }
 
+/// R31 review: a removal Apple made that a state kept before occurrences were noted cannot
+/// tell the entry of is owed, and told each time, by playlist and song, until the user removes a
+/// copy of the song in Rune.
+#[tokio::test]
+async fn a_removal_owed_is_told_until_rune_removes_a_copy() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101")), song("i.2", Some("102"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks(
+        "p.road",
+        vec![song("i.1", Some("101")), song("i.2", Some("102"))],
+    );
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (_dir, binding) = signed_in(&apple);
+    apple_music_import::import(&binding).await;
+    synced(&binding).await;
+    // A state kept before the occurrences were noted.
+    let mut state = state::read(&binding).await.unwrap().unwrap();
+    for base in &mut state.playlists {
+        base.rune_occurrences.clear();
+        base.appended_occurrences.clear();
+    }
+    state::write(&binding, &state).await.unwrap();
+    apple.tracks("p.road", vec![song("i.2", Some("102"))]);
+    let owed = vec![AppleMusicOwedRemoval {
+        playlist: "Road".to_owned(),
+        song: "Song i.1".to_owned(),
+        count: 1,
+    }];
+    for _ in 0..2 {
+        let summary = synced(&binding).await;
+        assert_eq!(summary.owed_removals, owed);
+        assert_eq!(
+            tracks_of(&rune_playlist(&binding, "Road").await),
+            ["i.1", "i.2"]
+        );
+    }
+    let road = rune_playlist(&binding, "Road").await;
+    binding
+        .rune_playlists
+        .remove_entry(&road.id, &road.entries[0].occurrence)
+        .await
+        .unwrap();
+    let summary = synced(&binding).await;
+    assert!(summary.owed_removals.is_empty());
+    assert_eq!(tracks_of(&rune_playlist(&binding, "Road").await), ["i.2"]);
+}
+
 #[tokio::test]
 async fn the_import_skips_the_holding_playlist() {
     let apple = Apple::start().await;

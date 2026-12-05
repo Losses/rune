@@ -2041,5 +2041,30 @@
     }
   },
   "appleMusicSyncWaitingMixesPlaylist": "Rune 已请求 Apple Music 创建 Rune Mixes 播放列表，但 Apple Music 尚未显示，因此 Mix 中的歌曲暂未同步。Apple Music 显示后即会同步。如不想再等，可关闭「同步 Mix 到 Apple Music」。",
-  "@appleMusicSyncWaitingMixesPlaylist": {}
+  "@appleMusicSyncWaitingMixesPlaylist": {},
+  "appleMusicSyncOwedRemovals": "{count, plural, other{Apple Music 删除了以下歌曲的副本，但 Rune 无法分辨删除的是哪一份，因此没有删除：{items}。在 Rune 中删除对应的副本即可结清。}}",
+  "@appleMusicSyncOwedRemovals": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "items": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncOwedRemoval": "{count, plural, =1{「{song}」（{playlist}）} other{「{song}」{count} 份（{playlist}）}}",
+  "@appleMusicSyncOwedRemoval": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "song": {
+        "type": "String"
+      },
+      "playlist": {
+        "type": "String"
+      }
+    }
+  }
 }

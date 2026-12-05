@@ -64,7 +64,7 @@ use crate::apple_music_binding::{
 };
 use crate::apple_music_held;
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
-use crate::messages::{AppleMusicSyncFailure, AppleMusicSyncSummary};
+use crate::messages::{AppleMusicOwedRemoval, AppleMusicSyncFailure, AppleMusicSyncSummary};
 use crate::service::rune_likes::StoredLike;
 use crate::service::rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout};
 
@@ -1390,6 +1390,28 @@ impl<'a> SyncRun<'a> {
             bump(&mut self.summary.local_only_removals, removed);
         }
         let merged = &plan.merge;
+        // The removals Rune owes Apple, by song, told each time.
+        let mut owed: Vec<(&str, u32)> = Vec::new();
+        for key in &merged.deferred {
+            match owed.iter_mut().find(|(owed, _)| *owed == key.as_str()) {
+                Some((_, count)) => *count += 1,
+                None => owed.push((key.as_str(), 1)),
+            }
+        }
+        for (key, count) in owed {
+            let song = playlist
+                .entries
+                .iter()
+                .zip(&rune_keys)
+                .find(|(_, entry_key)| entry_key.as_str() == key)
+                .and_then(|(entry, _)| entry.about.title.clone())
+                .unwrap_or_else(|| key.to_owned());
+            self.summary.owed_removals.push(AppleMusicOwedRemoval {
+                playlist: playlist.name.clone(),
+                song,
+                count,
+            });
+        }
         let apple_name = playlist_name(apple).to_owned();
         let known_group = base
             .as_ref()
