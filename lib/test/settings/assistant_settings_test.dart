@@ -83,13 +83,13 @@ void main() {
   });
 
   group('on desktop', () {
-    testWidgets('the controls default to on, Bellamy and announcements off', (
+    testWidgets('the controls default to off, Bellamy and announcements off', (
       tester,
     ) async {
       await tester.pumpWidget(_app());
       await _settle(tester);
 
-      expect(_toggle(tester, 'Show the desktop assistant').value, isTrue);
+      expect(_toggle(tester, 'Show the desktop assistant').value, isFalse);
       final picker = _characterPicker(tester);
       expect(picker.value, 'Bellamy');
       expect(picker.items.map((item) => item.value), ['Bellamy']);

@@ -16,7 +16,7 @@ class AssistantEnableSetting extends StatefulWidget {
 }
 
 class AssistantEnableSettingState extends State<AssistantEnableSetting> {
-  bool assistantEnabled = true;
+  bool assistantEnabled = false;
 
   @override
   void initState() {
@@ -28,7 +28,7 @@ class AssistantEnableSettingState extends State<AssistantEnableSetting> {
     final stored = await $settingsManager.getValue<bool>(kAssistantEnabledKey);
     if (!mounted) return;
     setState(() {
-      assistantEnabled = stored ?? true;
+      assistantEnabled = stored ?? false;
     });
   }
 
