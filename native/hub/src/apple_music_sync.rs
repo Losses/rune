@@ -1571,6 +1571,7 @@ impl<'a> SyncRun<'a> {
                 appended_occurrences: noted.appended_occurrences,
                 appended_maybe: noted.appended_maybe,
                 rune_local: noted.rune_local,
+                rune_local_tracks: noted.rune_local_tracks,
                 pending_import: false,
             }
         };
@@ -1678,12 +1679,23 @@ impl<'a> SyncRun<'a> {
                     base.rune_occurrences.extend(occurrences.iter().cloned());
                     base.appended_occurrences
                         .extend(occurrences.iter().cloned());
+                    // Appended, they are no longer Rune's alone.
+                    let (mut local, mut local_tracks) = (Vec::new(), Vec::new());
+                    for (occurrence, key) in base.rune_local.iter().zip(&base.rune_local_tracks) {
+                        if !occurrences.contains(occurrence) {
+                            local.push(occurrence.clone());
+                            local_tracks.push(key.clone());
+                        }
+                    }
+                    base.rune_local = local;
+                    base.rune_local_tracks = local_tracks;
                 }
                 None => {
                     base.rune_occurrences.clear();
                     base.appended_occurrences.clear();
                     base.appended_maybe.clear();
                     base.rune_local.clear();
+                    base.rune_local_tracks.clear();
                 }
             }
             base.appended.extend(sent.iter().cloned());
@@ -1766,6 +1778,7 @@ impl<'a> SyncRun<'a> {
             appended_occurrences: Vec::new(),
             appended_maybe: Vec::new(),
             rune_local: Vec::new(),
+            rune_local_tracks: Vec::new(),
             pending_import: false,
         });
         Ok(())
@@ -1917,6 +1930,7 @@ impl<'a> SyncRun<'a> {
                     .collect(),
                 appended_maybe: Vec::new(),
                 rune_local: Vec::new(),
+                rune_local_tracks: Vec::new(),
                 pending_import: false,
             }
         };
@@ -2569,6 +2583,7 @@ fn created_base(
         appended_occurrences: occurrences,
         appended_maybe: Vec::new(),
         rune_local: Vec::new(),
+        rune_local_tracks: Vec::new(),
         pending_import: false,
     }
 }
@@ -2646,6 +2661,7 @@ pub(crate) async fn journal_import(
         appended_occurrences: Vec::new(),
         appended_maybe: Vec::new(),
         rune_local: Vec::new(),
+        rune_local_tracks: Vec::new(),
         pending_import: true,
     });
     if !state::write_under(binding, &state, sign_in.changes).await? {

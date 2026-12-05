@@ -276,6 +276,7 @@ impl SyncState {
             rename(&mut base.rune_tracks);
             rename(&mut base.appended);
             rename(&mut base.apple_removed);
+            rename(&mut base.rune_local_tracks);
         }
         for create in &mut self.pending_creates {
             rename(&mut create.tracks);
@@ -574,6 +575,9 @@ pub(crate) struct PlaylistBase {
     /// makes is taken for, and no copy Apple adds stands for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) rune_local: Vec<String>,
+    /// The songs of those entries, by song key, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rune_local_tracks: Vec<String>,
     /// Whether an import noted it before it made the Rune playlist, which may not have been
     /// made: a Rune playlist missing for it was never there, rather than deleted in Rune.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -659,8 +663,13 @@ impl PlaylistBase {
         sent: &[String],
         maybe: &[String],
     ) -> Option<Vec<Was>> {
-        let local: std::collections::HashSet<&str> =
-            self.rune_local.iter().map(String::as_str).collect();
+        // Not one appended since, though a sync stopped before it noted so.
+        let local: std::collections::HashSet<&str> = self
+            .rune_local
+            .iter()
+            .filter(|occurrence| !self.appended_occurrences.contains(occurrence))
+            .map(String::as_str)
+            .collect();
         if self.rune_occurrences.len() != self.rune_tracks.len() {
             return None;
         }
@@ -670,10 +679,10 @@ impl PlaylistBase {
             occurrences
                 .iter()
                 .map(|occurrence| {
-                    if local.contains(occurrence.as_str()) {
-                        Was::Local
-                    } else if sent.contains(occurrence) {
+                    if sent.contains(occurrence) {
                         Was::Sent
+                    } else if local.contains(occurrence.as_str()) {
+                        Was::Local
                     } else if maybe.contains(occurrence) {
                         Was::Maybe
                     } else if held.contains(occurrence.as_str()) {
@@ -687,10 +696,22 @@ impl PlaylistBase {
     }
 
     /// Whether `playlist` is as this left it: what the user did since may not be lost.
+    /// Its entries are those the base holds, by their occurrences when it knows them, and none
+    /// stays in Rune alone (see `rune_local`).
     pub(crate) fn unchanged(&self, playlist: &StoredPlaylist, keys: &SongKeys) -> bool {
+        let occurrences: Vec<&str> = playlist
+            .entries
+            .iter()
+            .map(|entry| entry.occurrence.as_str())
+            .collect();
+        let known = self.rune_occurrences.len() == self.rune_tracks.len();
         playlist.name == self.rune_name
             && playlist.group == self.rune_group
             && keys.of_entries(&playlist.entries) == self.rune_tracks
+            && (!known || occurrences == self.rune_occurrences)
+            && !occurrences
+                .iter()
+                .any(|occurrence| self.rune_local.iter().any(|local| local == occurrence))
     }
 }
 
@@ -931,7 +952,8 @@ mod tests {
                 appended: old(),
                 appended_occurrences: vec!["e1".into()],
                 appended_maybe: vec!["e1".into()],
-                rune_local: Vec::new(),
+                rune_local: vec!["e3".into()],
+                rune_local_tracks: old(),
                 pending_import: false,
             }],
             pending_creates: vec![PendingCreate {
@@ -963,12 +985,56 @@ mod tests {
         assert_eq!(base.rune_occurrences, ["e1"]);
         assert_eq!(base.appended_occurrences, ["e1"]);
         assert_eq!(base.appended_maybe, ["e1"]);
+        assert_eq!(base.rune_local, ["e3"]);
+        assert_eq!(base.rune_local_tracks, new);
         assert_eq!(state.pending_creates[0].tracks, new);
         assert_eq!(
             state.pending_creates[0].account.as_ref().unwrap().songs,
             ["i.1"]
         );
         assert_eq!(state.account.as_ref().unwrap().songs, ["i.1"]);
+    }
+
+    /// R34 review: a playlist whose songs read as the base's, but by other entries, or with one
+    /// that stays in Rune alone, changed since.
+    #[test]
+    fn a_playlist_of_other_entries_of_the_same_songs_changed() {
+        let entry = |occurrence: &str, track: &str| StoredEntry {
+            occurrence: occurrence.to_owned(),
+            track: track.to_owned(),
+            about: TrackAbout::default(),
+        };
+        let base = PlaylistBase {
+            apple_id: "p".into(),
+            rune_id: "r".into(),
+            name: "N".into(),
+            group: "G".into(),
+            rune_name: "N".into(),
+            rune_group: "G".into(),
+            can_edit: false,
+            apple_tracks: vec!["b".into(), "a".into()],
+            apple_removed: Vec::new(),
+            apple_removed_from: Vec::new(),
+            rune_tracks: vec!["b".into(), "a".into()],
+            rune_occurrences: vec!["eb".into(), "eold".into()],
+            appended: Vec::new(),
+            appended_occurrences: Vec::new(),
+            appended_maybe: Vec::new(),
+            rune_local: vec!["el".into()],
+            rune_local_tracks: vec!["a".into()],
+            pending_import: false,
+        };
+        let playlist = |entries: Vec<StoredEntry>| StoredPlaylist {
+            id: "r".into(),
+            name: "N".into(),
+            group: "G".into(),
+            entries,
+            imported_from: Some("p".into()),
+        };
+        let keys = SongKeys::default();
+        assert!(base.unchanged(&playlist(vec![entry("eb", "b"), entry("eold", "a")]), &keys));
+        assert!(!base.unchanged(&playlist(vec![entry("eb", "b"), entry("el", "a")]), &keys));
+        assert!(!base.unchanged(&playlist(vec![entry("eb", "b"), entry("enew", "a")]), &keys));
     }
 
     #[test]
@@ -1051,6 +1117,7 @@ mod tests {
             appended_occurrences: Vec::new(),
             appended_maybe: Vec::new(),
             rune_local: Vec::new(),
+            rune_local_tracks: Vec::new(),
             pending_import: false,
         };
         let keys = |list: &str| {
