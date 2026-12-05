@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::apple_music_binding::{
-    AppleError, AppleMusicBinding, is_library_song, is_library_song_id,
+    AppleError, AppleMusicBinding, AppleSongs, is_library_song, is_library_song_id,
 };
 use crate::service::device_records::{device_records_folder, read_records};
 use crate::service::folder::{has_device_records, left_device_records, take_over_device_records};
@@ -66,6 +66,12 @@ impl AccountIds {
 
     fn is_empty(&self) -> bool {
         self.songs.is_empty() && self.playlists.is_empty()
+    }
+
+    /// Whether any of these ids is among `songs` and `playlists`.
+    fn shares_any(&self, songs: &HashSet<String>, playlists: &HashSet<String>) -> bool {
+        self.songs.iter().any(|id| songs.contains(id))
+            || self.playlists.iter().any(|id| playlists.contains(id))
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
@@ -268,51 +274,53 @@ async fn release(binding: &AppleMusicBinding, taken: bool) {
     binding.records_held.store(false, Ordering::SeqCst);
     if taken {
         binding.content_changed();
+        // The list of records shows what the records taken over hold, as their sync settings.
+        binding.tell_records_changed();
     }
 }
 
-/// Keeps beside the records the ids of the account the binding signs in to that are known without
-/// asking Apple: those of the song list as last read and of `playlists` when Apple's playlists
-/// were read, or else those kept before, and those the records hold. Nothing is written when none
-/// are known or they did not change.
-pub(crate) async fn note(binding: &AppleMusicBinding, playlists: Option<&[LibraryPlaylist]>) {
-    // Read in place, so the stores are read only once something asks for them.
-    let folder = device_records_folder(&binding.config_dir, binding.library_id);
-    let Ok(held) = tokio::task::spawn_blocking(move || AccountIds::held_in(&folder)).await else {
+/// The ids of the library songs Apple listed in `songs`, which tell the account (see `note`),
+/// not those Rune holds in the library, which its records name.
+pub(crate) fn library_song_ids(songs: &AppleSongs) -> impl Iterator<Item = String> + '_ {
+    songs
+        .own_songs()
+        .iter()
+        .filter(|song| is_library_song(song))
+        .map(|song| song.id.clone())
+}
+
+/// Keeps beside the records the ids of the account that uses them now: `songs` and `playlists`,
+/// the library songs and the playlists the binding read under the sign-in whose changes are
+/// `changes` (see `AppleMusicBinding::token_changes`). Ids read under another sign-in, the song
+/// list kept from before, and the ids the records hold are no evidence, as any of them may be of
+/// an account signed in before. Ids that share any with those kept are of the same account, and
+/// are kept with them; others replace them, as the records are used by another account now.
+/// Nothing is written when nothing was read, the sign-in changed, or the ids did not change.
+pub(crate) async fn note(
+    binding: &AppleMusicBinding,
+    changes: u64,
+    songs: impl IntoIterator<Item = String>,
+    playlists: impl IntoIterator<Item = String>,
+) {
+    let songs: HashSet<String> = songs.into_iter().collect();
+    let playlists: HashSet<String> = playlists.into_iter().collect();
+    let read = AccountIds::new(songs.iter().cloned(), playlists.iter().cloned());
+    if read.is_empty() || binding.token_changes() != changes {
         return;
-    };
+    }
     let kept = binding
         .rune_playlists
         .account()
         .await
         .and_then(|bytes| AccountIds::parse(&bytes));
-    let songs = match binding.known_songs() {
-        Some(list) => list
-            .songs()
-            .iter()
-            .filter(|song| is_library_song(song))
-            .map(|song| song.id.clone())
-            .collect(),
-        None => kept
-            .as_ref()
-            .map(|kept| kept.songs.clone())
-            .unwrap_or_default(),
+    let ids = match &kept {
+        Some(kept) if kept.shares_any(&songs, &playlists) => AccountIds::new(
+            kept.songs.iter().chain(&read.songs).cloned(),
+            kept.playlists.iter().chain(&read.playlists).cloned(),
+        ),
+        _ => read,
     };
-    let playlist_ids = match playlists {
-        Some(playlists) => playlists
-            .iter()
-            .map(|playlist| playlist.id.clone())
-            .collect(),
-        None => kept
-            .as_ref()
-            .map(|kept| kept.playlists.clone())
-            .unwrap_or_default(),
-    };
-    let ids = AccountIds::new(
-        songs.into_iter().chain(held.songs),
-        playlist_ids.into_iter().chain(held.playlists),
-    );
-    if ids.is_empty() || kept.as_ref() == Some(&ids) {
+    if kept.as_ref() == Some(&ids) || binding.token_changes() != changes {
         return;
     }
     let bytes = match serde_json::to_vec_pretty(&ids) {

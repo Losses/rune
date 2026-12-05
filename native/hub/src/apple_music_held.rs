@@ -1,6 +1,8 @@
 //! What Rune's own mixes, playlists and likes add to an Apple Music library. The library holds
 //! what they hold, as a standard Rune server does, for as long as one of them holds it, and
-//! nothing is written to the Apple account:
+//! nothing is written to the Apple account for it, but by a sync the user asks for, which, when
+//! the user lets it, appends the catalog songs of mixes that are nowhere else in the account to a
+//! playlist of Rune's (see `apple_music_sync`):
 //! - a catalog album a Rune mix names, with its songs;
 //! - a catalog artist a Rune mix names, with the songs a mix of it plays: those of every album
 //!   of its own (see `AppleMusicBinding::catalog_collection_songs`), read again once a day so
@@ -47,10 +49,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 
 use crate::apple_music_binding::{
-    AppleIdKind, AppleMusicBinding, AppleSongs, CatalogCollection, catalog_track, release_year,
-    song_of_track,
+    AppleError, AppleIdKind, AppleMusicBinding, AppleSongs, CatalogCollection, catalog_track,
+    release_year, song_of_track,
 };
 use crate::apple_music_translate::{CATALOG_PREFIX, catalog_copy, gone, is_not_found};
+use crate::request_error::ExpectedRequestError;
 use crate::service::rune_likes::StoredLike;
 use crate::service::rune_mixes::StoredMix;
 use crate::service::rune_playlists::StoredPlaylist;
@@ -1036,6 +1039,134 @@ pub(crate) async fn held(binding: &AppleMusicBinding) -> Arc<Held> {
         read_in_background(binding, unread);
     }
     held
+}
+
+/// Reads again, as Apple has them now, the songs of the catalog playlists and artists Rune's
+/// mixes name, and those of the catalog albums they name that were not read yet, as a sync of
+/// the library does, so their new songs and the artists' new releases are held at once, and the
+/// sync knows every song a mix plays; the library takes them in as any read of them is taken in
+/// (see `collection_read`). A playlist or an artist that cannot be read keeps what was read of it
+/// before, and is logged. Fails only when the account is signed out, which stops the sync.
+pub(crate) async fn refresh(binding: &AppleMusicBinding) -> Result<(), AppleError> {
+    held(binding).await;
+    let (albums, playlists, artists) = {
+        let state = binding.held.state();
+        let unread_albums = |built: &Built| {
+            built
+                .named
+                .albums
+                .iter()
+                .filter(|id| {
+                    !state.read.albums.contains_key(*id) && !state.read.missing_albums.contains(*id)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        state
+            .built
+            .as_ref()
+            .map(|built| {
+                (
+                    unread_albums(built),
+                    built.named.playlists.clone(),
+                    built.named.artists.clone(),
+                )
+            })
+            .unwrap_or_default()
+    };
+    let signed_out = |error: &anyhow::Error| {
+        matches!(
+            error.downcast_ref::<ExpectedRequestError>(),
+            Some(ExpectedRequestError::ServiceSignInRequired { .. })
+        )
+    };
+    // An album's songs do not change, so only those not read yet are read, which the sync needs
+    // before it tells which songs the mixes play.
+    for id in albums {
+        let read = async {
+            let album = binding.intern(AppleIdKind::Album, &format!("{CATALOG_PREFIX}{id}"))?;
+            binding
+                .catalog_collection_songs(CatalogCollection::Album(album), &id, true)
+                .await
+        }
+        .await;
+        match read {
+            Ok(_) => {}
+            Err(error) if signed_out(&error) => return Err(AppleError::SignedOut),
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => log::warn!(
+                "Could not read a catalog album a Rune mix names, keeping what was read: {error:#}"
+            ),
+        }
+    }
+    for id in playlists {
+        let read = async {
+            let playlist =
+                binding.intern(AppleIdKind::Playlist, &format!("{CATALOG_PREFIX}{id}"))?;
+            binding
+                .catalog_collection_songs(CatalogCollection::Playlist(playlist), &id, true)
+                .await
+        }
+        .await;
+        match read {
+            Ok(_) => {}
+            Err(error) if signed_out(&error) => return Err(AppleError::SignedOut),
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => log::warn!(
+                "Could not read again a catalog playlist a Rune mix names, keeping what was read: {error:#}"
+            ),
+        }
+    }
+    for id in artists {
+        match artist_songs(binding, &id, true).await {
+            Ok(_) => {}
+            Err(error) if signed_out(&error) => return Err(AppleError::SignedOut),
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => log::warn!(
+                "Could not read again the songs of a catalog artist a Rune mix names, keeping what was read: {error:#}"
+            ),
+        }
+    }
+    held(binding).await;
+    Ok(())
+}
+
+/// The catalog songs Rune's mixes play, by track, each once, in the order they are first named:
+/// the songs a mix names on its own and those of the catalog albums, artists and playlists it
+/// names, as far as they were read. Neither the songs of Rune's playlists nor its liked songs are
+/// among them. A file that cannot be read names nothing.
+pub(crate) async fn mix_tracks(binding: &AppleMusicBinding) -> Vec<String> {
+    held(binding).await;
+    let mixes = binding.rune_mixes.list().await.unwrap_or_default();
+    let named = Named::of(&mixes, &[], &[], binding);
+    let state = binding.held.state();
+    let read = &state.read;
+    let collections = named
+        .albums
+        .iter()
+        .filter_map(|id| read.albums.get(id))
+        .chain(
+            named
+                .artists
+                .iter()
+                .filter_map(|id| read.artist_songs.get(id)),
+        )
+        .chain(
+            named
+                .playlists
+                .iter()
+                .filter_map(|id| read.playlists.get(id)),
+        )
+        .flatten()
+        .map(|song| catalog_track(&song.id));
+    let mut seen = HashSet::new();
+    named
+        .tracks
+        .iter()
+        .cloned()
+        .chain(collections)
+        .filter(|track| seen.insert(track.clone()))
+        .collect()
 }
 
 /// Takes in the songs a read of the catalog album, playlist or artist `catalog_id` that began

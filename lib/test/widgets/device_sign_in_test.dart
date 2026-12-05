@@ -1717,7 +1717,7 @@ void main() {
       ('not signed in', _appleRecord, null),
     ]) {
       testWidgets(
-        'the row of a library that is $state has Switch To and Remove',
+        'the row of a library that is $state has Switch To, Remove and Sync Now',
         (tester) async {
           final hub = await _hub(records: [record], open: open);
           await pumpSettings(tester, hub, _Host([_authorization]));
@@ -1729,6 +1729,7 @@ void main() {
           expect(rowButtons(tester), [
             _strings.switchTo,
             _strings.removeLibrary,
+            _strings.syncNow,
           ]);
           await tester.pump(const Duration(seconds: 1));
         },
@@ -1821,6 +1822,16 @@ class _Broadcast extends ChangeNotifier implements BroadcastProvider {
 class _LibraryManager extends ChangeNotifier implements LibraryManagerProvider {
   @override
   Stream<RequestFailure> get failureFeedback => const Stream.empty();
+
+  @override
+  bool isAppleMusicSyncing(String libraryId) => false;
+
+  @override
+  bool isSavingAppleMusicSyncMixes(String libraryId) => false;
+
+  @override
+  bool appleMusicSyncMixes(String libraryId, bool? recorded) =>
+      recorded ?? false;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => null;

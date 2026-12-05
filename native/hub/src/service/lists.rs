@@ -108,13 +108,31 @@ type Take<T> = Box<dyn Fn(&T) + Send + Sync>;
 trait Forget: Send + Sync {
     /// Forgets the list, which belongs to the store's `generation` from now on.
     fn forget(&self, generation: StoreGeneration);
+
+    /// Leaves the read in flight for `reads`, keeping the list (see [`ServiceLists::leave_reads`]).
+    fn leave_read(&self, reads: u64);
+}
+
+/// The generation and read count returned by [`ServiceLists::leave_reads`], naming the sign-in
+/// whose reads begin after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadEpoch {
+    generation: StoreGeneration,
+    reads: u64,
+}
+
+#[derive(Default)]
+struct DeclaredLists {
+    /// How many times [`ServiceLists::leave_reads`] was called.
+    reads: u64,
+    items: Vec<Weak<dyn Forget>>,
 }
 
 /// The lists one service library keeps, and the folder that keeps them on disk.
 pub(crate) struct ServiceLists {
     store: ListStore,
     changed: Changed,
-    lists: Mutex<Vec<Weak<dyn Forget>>>,
+    lists: Mutex<DeclaredLists>,
 }
 
 impl ServiceLists {
@@ -149,6 +167,7 @@ impl ServiceLists {
         T: Serialize + DeserializeOwned + PartialEq + Send + Sync + 'static,
         E: Clone + fmt::Display + Send + Sync + 'static,
     {
+        let mut lists = lock(&self.lists);
         let list = Arc::new(Inner {
             spec,
             read: Arc::new(read),
@@ -158,13 +177,14 @@ impl ServiceLists {
             restored: OnceCell::new(),
             state: Mutex::new(State {
                 generation: self.store.generation(),
+                reads: lists.reads,
                 kept: None,
                 reading: None,
                 failed: None,
             }),
         });
         let forget = Arc::downgrade(&list);
-        lock(&self.lists).push(forget);
+        lists.items.push(forget);
         KeptList(list)
     }
 
@@ -173,7 +193,11 @@ impl ServiceLists {
     /// account signed in before, so it is not kept, though the callers that wait for such a read
     /// still get its list.
     pub(crate) fn clear(&self, account: Option<&str>) {
-        let lists: Vec<_> = lock(&self.lists).iter().filter_map(Weak::upgrade).collect();
+        let lists: Vec<_> = lock(&self.lists)
+            .items
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
         // The disk first, so a list read from disk after this is never one of the old account. A
         // read that ends before its list is forgotten saves nothing, as the store took the new
         // generation first, and what it keeps goes with the list.
@@ -182,6 +206,23 @@ impl ServiceLists {
             list.forget(generation);
         }
         (self.changed)();
+    }
+
+    /// Leaves the reads in flight, as the sign-in changed to one that may be of another account,
+    /// which a binding that keeps its lists for no account cannot tell: the lists are kept, but
+    /// what a read that began before brings, which may be of the account signed in before or of
+    /// both, is neither kept nor given to a caller that comes after; such a caller starts another
+    /// read. The callers that wait for such a read already still get its list. Returns the epoch
+    /// of the reads that begin from now on, for [`KeptList::read_for_epoch`].
+    pub(crate) fn leave_reads(&self) -> ReadEpoch {
+        let mut lists = lock(&self.lists);
+        lists.reads += 1;
+        let reads = lists.reads;
+        let generation = self.store.generation();
+        for list in lists.items.iter().filter_map(Weak::upgrade) {
+            list.leave_read(reads);
+        }
+        ReadEpoch { generation, reads }
     }
 
     /// Keeps `value` beside the lists as `name`, soon. A clear deletes it with them.
@@ -210,6 +251,9 @@ struct State<T, E> {
     /// what a read that began before brings is neither kept nor saved, and a read takes it with
     /// the list it reads.
     generation: StoreGeneration,
+    /// How many times the reads in flight were left (see [`ServiceLists::leave_reads`]): what a
+    /// read that began before it changed brings is neither kept nor saved.
+    reads: u64,
     kept: Option<Kept<T>>,
     reading: Option<Reading<T, E>>,
     /// When the last read in the background that failed ended.
@@ -221,6 +265,9 @@ struct Kept<T> {
     /// When the read that brought it began, or none for a list read from disk, which is old from
     /// the start.
     read_at: Option<Instant>,
+    /// The list's `reads` count when the read that brought it began, or none for a list read from
+    /// disk.
+    reads: Option<u64>,
 }
 
 impl<T, E> KeptList<T, E>
@@ -260,6 +307,35 @@ where
         reading.await
     }
 
+    /// Reads the list at `now` for `epoch`, the mark [`ServiceLists::leave_reads`] returned.
+    /// Returns `Ok(None)` when the list was cleared or left again since `epoch`, or when
+    /// `only_if_kept` is true and no list is kept on disk or in memory. Returns the kept list
+    /// without another read when a read under `epoch` already brought it. Otherwise joins a read
+    /// in flight or starts one.
+    pub(crate) async fn read_for_epoch(
+        &self,
+        epoch: ReadEpoch,
+        now: Instant,
+        only_if_kept: bool,
+    ) -> Result<Option<Arc<T>>, E> {
+        self.restore().await;
+        let reading = {
+            let mut state = lock(&self.0.state);
+            if state.generation != epoch.generation || state.reads != epoch.reads {
+                return Ok(None);
+            }
+            match &state.kept {
+                Some(kept) if kept.reads == Some(epoch.reads) => {
+                    return Ok(Some(Arc::clone(&kept.value)));
+                }
+                None if only_if_kept => return Ok(None),
+                _ => {}
+            }
+            self.reading_locked(&mut state, now)
+        };
+        reading.await.map(Some)
+    }
+
     /// The kept list, however old. One past its age limit is read again in the background,
     /// unless a read runs or one failed a short while ago.
     fn kept_locked(&self, state: &mut State<T, E>, now: Instant) -> Option<Arc<T>> {
@@ -272,18 +348,19 @@ where
             .failed
             .is_some_and(|failed| now.saturating_duration_since(failed) < RETRY_AFTER);
         if !current && !retrying && state.reading.is_none() {
-            state.reading = Some(self.start(state.generation, now, true));
+            state.reading = Some(self.start(state, now, true));
         }
         Some(list)
     }
 
     /// The read in flight, or a new one.
     fn reading_locked(&self, state: &mut State<T, E>, now: Instant) -> Reading<T, E> {
-        let generation = state.generation;
-        state
-            .reading
-            .get_or_insert_with(|| self.start(generation, now, false))
-            .clone()
+        if let Some(reading) = &state.reading {
+            return reading.clone();
+        }
+        let reading = self.start(state, now, false);
+        state.reading = Some(reading.clone());
+        reading
     }
 
     #[cfg(test)]
@@ -292,10 +369,12 @@ where
         state.reading.is_none() && state.failed.is_some()
     }
 
-    /// Starts a read at `now` for the store's `generation`, which keeps and saves what it brings
-    /// unless the list was forgotten since. `background` says that nobody waits for it, so its
-    /// failure holds the next read in the background back.
-    fn start(&self, generation: StoreGeneration, now: Instant, background: bool) -> Reading<T, E> {
+    /// Starts a read at `now` for the store's generation and the reads of `state`, which keeps
+    /// and saves what it brings unless the list was forgotten or its reads were left since.
+    /// `background` says that nobody waits for it, so its failure holds the next read in the
+    /// background back.
+    fn start(&self, state: &State<T, E>, now: Instant, background: bool) -> Reading<T, E> {
+        let (generation, reads) = (state.generation, state.reads);
         let list = Arc::downgrade(&self.0);
         let read = (self.0.read)();
         let began = Instant::now();
@@ -304,7 +383,7 @@ where
             if let Some(list) = list.upgrade() {
                 // When it ended, on the clock `now` is read from.
                 let ended = now + began.elapsed();
-                list.finish(generation, now, ended, background, &read);
+                list.finish((generation, reads), now, ended, background, &read);
             }
             read
         }
@@ -334,6 +413,7 @@ where
                     state.kept = Some(Kept {
                         value: Arc::new(list),
                         read_at: None,
+                        reads: None,
                     });
                 }
             })
@@ -346,11 +426,12 @@ where
     T: Serialize + PartialEq + Send + Sync + 'static,
     E: fmt::Display,
 {
-    /// Keeps and saves what a read for the store's `generation` that began at `now` and ended at
-    /// `ended` brought, unless the list was forgotten since.
+    /// Keeps and saves what a read for the store's `generation` and the list's `reads` that began
+    /// at `now` and ended at `ended` brought, unless the list was forgotten or its reads were left
+    /// since.
     fn finish(
         &self,
-        generation: StoreGeneration,
+        (generation, reads): (StoreGeneration, u64),
         now: Instant,
         ended: Instant,
         background: bool,
@@ -358,7 +439,7 @@ where
     ) {
         let changed = {
             let mut state = lock(&self.state);
-            if state.generation != generation {
+            if state.generation != generation || state.reads != reads {
                 return;
             }
             state.reading = None;
@@ -372,6 +453,7 @@ where
                     state.kept = Some(Kept {
                         value: Arc::clone(list),
                         read_at: Some(now),
+                        reads: Some(reads),
                     });
                     (self.take)(list);
                     // Saved under the lock, so the saves of the list are queued in the order it
@@ -407,6 +489,12 @@ where
         state.kept = None;
         state.reading = None;
         state.failed = None;
+    }
+
+    fn leave_read(&self, reads: u64) {
+        let mut state = lock(&self.state);
+        state.reads = reads;
+        state.reading = None;
     }
 }
 
@@ -775,6 +863,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_left_is_neither_kept_nor_joined_and_the_list_stays() {
+        let root = TempDir::new().unwrap();
+        let lists = kept_in(&root);
+        let service = Service::gated(1);
+        let list = Arc::new(declare(&lists, &service));
+        let start = Instant::now();
+        service.release(1);
+        assert_eq!(*list.get(start).await.unwrap(), 1);
+
+        // A read under the sign-in before is in flight when the sign-in changes.
+        service.answer(2);
+        let reading = {
+            let list = Arc::clone(&list);
+            tokio::spawn(async move { list.current(start).await })
+        };
+        wait_until("the read", || async {
+            Ok((service.reads() == 2).then_some(()))
+        })
+        .await
+        .unwrap();
+        lists.leave_reads();
+        assert_eq!(list.kept(start).await.as_deref(), Some(&1));
+        // A caller that comes after does not join it, but reads again.
+        let after = {
+            let list = Arc::clone(&list);
+            tokio::spawn(async move { list.current(start).await })
+        };
+        wait_until("the read after", || async {
+            Ok((service.reads() == 3).then_some(()))
+        })
+        .await
+        .unwrap();
+        // The read left ends: its caller gets its list, which is not kept.
+        service.release(1);
+        assert_eq!(*reading.await.unwrap().unwrap(), 2);
+        assert_eq!(list.kept(start).await.as_deref(), Some(&1));
+        // The read after brings the list of the sign-in now, which is kept.
+        service.answer(3);
+        service.release(1);
+        assert_eq!(*after.await.unwrap().unwrap(), 3);
+        kept_becomes(&list, start, 3).await;
+    }
+
+    #[tokio::test]
     async fn a_list_kept_for_another_account_is_never_given() {
         let root = TempDir::new().unwrap();
         let dir = root.path().join("lists");
@@ -826,5 +958,92 @@ mod tests {
         service.answer(2);
         list.current(start).await.unwrap();
         assert_eq!(changes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn read_for_epoch_skips_a_list_already_read_since_the_leave() {
+        let root = TempDir::new().unwrap();
+        let lists = kept_in(&root);
+        let service = Service::new(1);
+        let list = declare(&lists, &service);
+        let start = Instant::now();
+
+        let first = lists.leave_reads();
+        // Nothing is kept yet, so `only_if_kept` does not read.
+        assert_eq!(list.read_for_epoch(first, start, true).await.unwrap(), None);
+        assert_eq!(service.reads(), 0);
+
+        // Once read under this epoch, neither `only_if_kept` nor forced refresh reads again.
+        assert_eq!(*list.get(start).await.unwrap(), 1);
+        assert_eq!(service.reads(), 1);
+        assert_eq!(
+            list.read_for_epoch(first, start, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&1)
+        );
+        assert_eq!(
+            list.read_for_epoch(first, start, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&1)
+        );
+        assert_eq!(service.reads(), 1);
+
+        // Another leave at the same Instant reads the kept list again, and makes the earlier
+        // epoch a no-op.
+        service.answer(2);
+        let second = lists.leave_reads();
+        assert_eq!(
+            list.read_for_epoch(first, start, false).await.unwrap(),
+            None
+        );
+        assert_eq!(service.reads(), 1);
+        assert_eq!(
+            list.read_for_epoch(second, start, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&2)
+        );
+        assert_eq!(service.reads(), 2);
+
+        // A clear makes the epoch a no-op even when `only_if_kept` is false.
+        lists.clear(None);
+        service.answer(3);
+        assert_eq!(
+            list.read_for_epoch(second, start, false).await.unwrap(),
+            None
+        );
+        assert_eq!(service.reads(), 2);
+
+        // A list kept on disk before a leave has no epoch yet, so `only_if_kept` reads it.
+        let dir = root.path().join("disk-lists");
+        {
+            let before = ServiceLists::new(dir.clone(), None, || {});
+            let saved = declare(&before, &Service::new(4));
+            assert_eq!(*saved.get(start).await.unwrap(), 4);
+        }
+        let file = dir.join("numbers.json");
+        wait_until("the kept list on disk", || async {
+            Ok(file.is_file().then_some(()))
+        })
+        .await
+        .unwrap();
+        let reopened = ServiceLists::new(dir, None, || {});
+        let disk_service = Service::new(5);
+        let disk_list = declare(&reopened, &disk_service);
+        let after_restart = reopened.leave_reads();
+        assert_eq!(
+            disk_list
+                .read_for_epoch(after_restart, start, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&5)
+        );
+        assert_eq!(disk_service.reads(), 1);
     }
 }

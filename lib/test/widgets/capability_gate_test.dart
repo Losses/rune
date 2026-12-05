@@ -198,6 +198,8 @@ RequestCapabilities snapshot({
     emptyLibraryCleanupRequest: capability,
     getOnlineLyricsRequest: capability,
     compactLibraryDatabaseRequest: capability,
+    syncAppleMusicLibraryRequest: capability,
+    setAppleMusicSyncMixesRequest: capability,
   ).copyWith(
     playRequest: play,
     pauseRequest: pause,

@@ -13,14 +13,14 @@ use crate::client::{AppleMusicClient, Auth};
 use crate::error::{Error, Result};
 use crate::models::{
     Album, AlbumWithTracks, Artist, ArtistWithViews, CatalogSearchResults, CatalogSearchType,
-    LibraryAlbum, LibraryArtist, LibraryEntry, LibraryPlaylist, LibrarySearchResults,
-    LibrarySearchType, LibrarySong, Page, Playlist, Rating, Recommendation, Song, SongWithArtists,
-    Storefront, View,
+    LibraryAlbum, LibraryArtist, LibraryEntry, LibraryPlaylist, LibraryPlaylistFolder,
+    LibrarySearchResults, LibrarySearchType, LibrarySong, Page, Playlist, PlaylistFolderChild,
+    Rating, Recommendation, Song, SongWithArtists, Storefront, TrackRef, View,
 };
 use crate::{
     CATALOG_ALBUMS_BATCH, CATALOG_ARTIST_ALBUMS_MAX_PAGES, CATALOG_SEARCH_LIMIT,
     CATALOG_SONGS_BATCH, ID_BATCH, LIBRARY_PAGE_SIZE, LIBRARY_SEARCH_LIMIT, LIBRARY_SONGS_BATCH,
-    RECENTLY_ADDED_LIMIT, RECENTLY_ADDED_MAX_PAGES, RECOMMENDATIONS_LIMIT,
+    PLAYLIST_TRACKS_BATCH, RECENTLY_ADDED_LIMIT, RECENTLY_ADDED_MAX_PAGES, RECOMMENDATIONS_LIMIT,
     RECOMMENDATIONS_MAX_PAGES,
 };
 
@@ -368,6 +368,27 @@ impl AppleMusicClient {
     pub async fn library_playlist(&self, id: &str) -> Result<LibraryPlaylist> {
         let path = format!("/v1/me/library/playlists/{}", segment(id));
         self.library_resource(&path, &[], "library playlist").await
+    }
+
+    /// `GET /v1/me/library/playlists/{id}`: whether the library holds the playlist, which is
+    /// None only when Apple answers 404: an answer without the playlist that is not a 404 tells
+    /// nothing, and fails as an unexpected answer.
+    pub async fn find_library_playlist(&self, id: &str) -> Result<Option<LibraryPlaylist>> {
+        let path = format!("/v1/me/library/playlists/{}", segment(id));
+        match self
+            .execute_json::<Page<LibraryPlaylist>>(Method::GET, &path, None, Auth::User)
+            .await
+        {
+            Ok(page) => match page.data.into_iter().next() {
+                Some(playlist) => Ok(Some(playlist)),
+                None => Err(Error::Api {
+                    status: 200,
+                    errors: Vec::new(),
+                }),
+            },
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// `GET /v1/me/library/playlists/{id}/tracks`: the tracks of a playlist,
@@ -831,10 +852,15 @@ impl AppleMusicClient {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(ID_BATCH) {
             let q = [("ids", chunk.join(","))];
-            let page: Page<Rating> = self
+            let page: Result<Page<Rating>> = self
                 .execute_json(Method::GET, &target(path, &q), None, Auth::User)
-                .await?;
-            out.extend(page.data);
+                .await;
+            match page {
+                Ok(page) => out.extend(page.data),
+                // Apple answers 404 for a batch when it holds a rating for none of its ids.
+                Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(out)
     }
@@ -849,4 +875,177 @@ impl AppleMusicClient {
     pub async fn catalog_song_ratings(&self, ids: &[String]) -> Result<Vec<Rating>> {
         self.ratings("/v1/me/ratings/songs", ids).await
     }
+
+    /// `PUT {path}/{id}` with `value`: rates one song. Apple answers 200 with the rating, or
+    /// 204; a PUT is idempotent, so the client retries it after a server error or a lost answer.
+    async fn put_rating(&self, path: &str, id: &str, value: i8) -> Result<()> {
+        let body = serde_json::json!({"type": "ratings", "attributes": {"value": value}});
+        self.execute(
+            Method::PUT,
+            &format!("{path}/{}", segment(id)),
+            Some(&body),
+            Auth::User,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `DELETE {path}/{id}`: removes the rating of one song. Answers whether there was one: Apple
+    /// answers 404 for a song that carries no rating, which leaves the song as asked, so it is
+    /// no failure. A DELETE is idempotent, so the client retries it as it retries a PUT.
+    async fn delete_rating(&self, path: &str, id: &str) -> Result<bool> {
+        match self
+            .execute(
+                Method::DELETE,
+                &format!("{path}/{}", segment(id)),
+                None,
+                Auth::User,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `PUT /v1/me/ratings/library-songs/{id}`: rates a library song, `1` for a like and `-1`
+    /// for a dislike.
+    pub async fn set_library_song_rating(&self, id: &str, value: i8) -> Result<()> {
+        self.put_rating("/v1/me/ratings/library-songs", id, value)
+            .await
+    }
+
+    /// `DELETE /v1/me/ratings/library-songs/{id}`: removes the rating of a library song.
+    /// Answers whether the song carried one (see `delete_rating`).
+    pub async fn delete_library_song_rating(&self, id: &str) -> Result<bool> {
+        self.delete_rating("/v1/me/ratings/library-songs", id).await
+    }
+
+    /// `PUT /v1/me/ratings/songs/{id}`: rates a catalog song, `1` for a like and `-1` for a
+    /// dislike.
+    pub async fn set_catalog_song_rating(&self, id: &str, value: i8) -> Result<()> {
+        self.put_rating("/v1/me/ratings/songs", id, value).await
+    }
+
+    /// `DELETE /v1/me/ratings/songs/{id}`: removes the rating of a catalog song. Answers whether
+    /// the song carried one (see `delete_rating`).
+    pub async fn delete_catalog_song_rating(&self, id: &str) -> Result<bool> {
+        self.delete_rating("/v1/me/ratings/songs", id).await
+    }
+
+    // Playlist folders and playlist writes ---------------------------------
+
+    /// `GET /v1/me/library/playlist-folders?filter[identity]=playlistsroot`: the root folder of
+    /// the library's playlists, which holds those in no other folder.
+    pub async fn library_playlist_root_folder(&self) -> Result<LibraryPlaylistFolder> {
+        let q = [("filter[identity]", "playlistsroot".to_owned())];
+        let page: Page<LibraryPlaylistFolder> = self
+            .execute_json(
+                Method::GET,
+                &target("/v1/me/library/playlist-folders", &q),
+                None,
+                Auth::User,
+            )
+            .await?;
+        first_of(page, "root playlist folder")
+    }
+
+    /// `GET /v1/me/library/playlist-folders/{id}/children`: the folders and playlists in a
+    /// folder, 100 per request, following `next`. None for an empty folder, for which Apple
+    /// answers 404.
+    pub async fn library_playlist_folder_children(
+        &self,
+        id: &str,
+    ) -> Result<Vec<PlaylistFolderChild>> {
+        let path = format!("/v1/me/library/playlist-folders/{}/children", segment(id));
+        match self.library_collection(&path, &[]).try_collect().await {
+            Ok(children) => Ok(children),
+            Err(Error::NotFound(_)) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `POST /v1/me/library/playlist-folders`: makes a folder named `name` in the folder
+    /// `parent`, or in the root folder when it is None, and answers it. Like every POST, it is
+    /// not sent again after a server error or a lost answer, which may have made it.
+    pub async fn create_library_playlist_folder(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<LibraryPlaylistFolder> {
+        let mut body = serde_json::json!({"attributes": {"name": name}});
+        if let Some(parent) = parent {
+            body["relationships"] = serde_json::json!({"parent": parent_relationship(parent)});
+        }
+        let page: Page<LibraryPlaylistFolder> = self
+            .execute_json(
+                Method::POST,
+                "/v1/me/library/playlist-folders",
+                Some(&body),
+                Auth::User,
+            )
+            .await?;
+        first_of(page, "new playlist folder")
+    }
+
+    /// `POST /v1/me/library/playlists`: makes a playlist named `name`, with `description` when
+    /// given, in the folder `parent`, or in the root folder when it is None, holding the first
+    /// [`PLAYLIST_TRACKS_BATCH`] of `tracks`, and answers it. The rest are left to
+    /// [`Self::add_library_playlist_tracks`], which the caller sends once it has kept the new
+    /// playlist's id, so a failed append never leaves a playlist it does not know of. Like every
+    /// POST, it is not sent again after a server error or a lost answer, which may have made it.
+    pub async fn create_library_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        parent: Option<&str>,
+        tracks: &[TrackRef],
+    ) -> Result<LibraryPlaylist> {
+        let mut attributes = serde_json::json!({"name": name});
+        if let Some(description) = description {
+            attributes["description"] = Value::from(description);
+        }
+        let mut relationships = serde_json::Map::new();
+        if let Some(parent) = parent {
+            relationships.insert("parent".to_owned(), parent_relationship(parent));
+        }
+        let first = &tracks[..tracks.len().min(PLAYLIST_TRACKS_BATCH)];
+        if !first.is_empty() {
+            relationships.insert("tracks".to_owned(), serde_json::json!({"data": first}));
+        }
+        let mut body = serde_json::json!({"attributes": attributes});
+        if !relationships.is_empty() {
+            body["relationships"] = Value::Object(relationships);
+        }
+        let page: Page<LibraryPlaylist> = self
+            .execute_json(
+                Method::POST,
+                "/v1/me/library/playlists",
+                Some(&body),
+                Auth::User,
+            )
+            .await?;
+        first_of(page, "new library playlist")
+    }
+
+    /// `POST /v1/me/library/playlists/{id}/tracks`: appends `tracks` to the end of a playlist the
+    /// user can edit, [`PLAYLIST_TRACKS_BATCH`] per request, one after another. A request that
+    /// fails ends it, with the batches before it appended; like every POST, it is not sent again
+    /// after a server error or a lost answer, which may have appended its tracks. Callers that
+    /// must know how far it got send one batch at a time.
+    pub async fn add_library_playlist_tracks(&self, id: &str, tracks: &[TrackRef]) -> Result<()> {
+        let path = format!("/v1/me/library/playlists/{}/tracks", segment(id));
+        for chunk in tracks.chunks(PLAYLIST_TRACKS_BATCH) {
+            let body = serde_json::json!({"data": chunk});
+            self.execute(Method::POST, &path, Some(&body), Auth::User)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The `parent` relationship that puts a new playlist or folder into the folder `id`.
+fn parent_relationship(id: &str) -> Value {
+    serde_json::json!({"data": [{"id": id, "type": "library-playlist-folders"}]})
 }

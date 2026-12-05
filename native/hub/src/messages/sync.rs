@@ -203,3 +203,137 @@ pub struct SyncShareLibraryResponse {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
+
+/// Why a sync of an Apple Music library with the user's Apple Music account failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub enum AppleMusicSyncFailure {
+    /// No library on this device has the record id.
+    NotFound,
+    /// The library is not an Apple Music library.
+    NotAppleMusic,
+    /// The library holds no sign-in, or Apple rejects it: the user has to sign in again.
+    SignInRequired,
+    /// Apple Music or the network cannot answer now; a later sync may work.
+    Unavailable,
+    /// Apple Music refused a request though the sign-in works.
+    Refused,
+    /// Apple Music answered in a way the sync cannot use.
+    UnexpectedResponse,
+    /// The sign-in changed, or the library was removed, while the sync ran, so it stopped
+    /// without noting what it saw.
+    Interrupted,
+    /// What Rune keeps of the library on this device could not be read or written.
+    LocalRecordsUnavailable,
+}
+
+/// What a sync of an Apple Music library changed, and what it could not change. Every count is
+/// of this sync alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub struct AppleMusicSyncSummary {
+    /// Songs liked in Rune that were liked on Apple Music.
+    pub likes_pushed: u32,
+    /// Songs unliked in Rune whose like was removed on Apple Music. A dislike is never removed.
+    pub unlikes_pushed: u32,
+    /// Songs liked on Apple Music that were liked in Rune.
+    pub likes_pulled: u32,
+    /// Songs unliked on Apple Music that were unliked in Rune.
+    pub unlikes_pulled: u32,
+    /// Rune playlists made on Apple Music.
+    pub playlists_created: u32,
+    /// Apple Music playlists brought into Rune.
+    pub playlists_pulled: u32,
+    /// Rune playlists removed because their Apple Music playlist was deleted.
+    pub playlists_removed: u32,
+    /// Rune playlists renamed or moved to another group as their Apple Music playlist was.
+    pub playlists_updated: u32,
+    /// Songs added to Apple Music playlists.
+    pub tracks_pushed: u32,
+    /// Songs added to Rune playlists from Apple Music.
+    pub tracks_pulled: u32,
+    /// Songs removed from Rune playlists, or moved, as on Apple Music.
+    pub tracks_removed: u32,
+    /// Catalog songs Rune's mixes play added to the playlist that holds them on Apple Music.
+    pub holding_tracks_pushed: u32,
+    /// Songs that could not be written to Apple Music, as Apple has no song to name them by.
+    pub unsynced_tracks: u32,
+    /// Items whose read or write failed; the next sync tries them again.
+    pub failed_items: u32,
+    /// Songs removed from Rune playlists that stay on Apple Music: Apple's API cannot remove
+    /// songs from a playlist.
+    pub local_only_removals: u32,
+    /// Rune playlists reordered in Rune only: Apple's API cannot reorder a playlist.
+    pub local_only_reorders: u32,
+    /// Rune playlists renamed in Rune only: Apple's API cannot rename a playlist.
+    pub local_only_renames: u32,
+    /// Rune playlists moved to another group in Rune only: Apple's API cannot move a playlist
+    /// to another folder.
+    pub local_only_regroups: u32,
+    /// Playlists deleted in Rune that stay on Apple Music: Apple's API cannot delete a playlist.
+    pub local_only_deleted_playlists: u32,
+    /// Rune playlists changed in Rune whose Apple Music playlist was deleted, kept in Rune only.
+    pub local_only_kept_playlists: u32,
+    /// Songs added in Rune to playlists Apple Music does not let the user change, as the
+    /// Favorite Songs or a playlist subscribed to, kept in Rune only.
+    pub read_only_playlist_edits: u32,
+    /// Songs liked in Rune that the user dislikes on Apple Music, which no sync writes over:
+    /// they stay liked in Rune only.
+    pub local_only_likes: u32,
+    /// Whether the library is signed in to another Apple Music account than at the last sync:
+    /// what that sync saw was set aside, and both sides were joined as at a first sync, without
+    /// removing anything from Rune.
+    pub account_changed: bool,
+    /// Songs appended to Apple Music playlists that Apple did not show afterwards: they stay in
+    /// Rune, and are not sent again.
+    pub unconfirmed_tracks: u32,
+    /// The names of the Rune playlists Apple Music was asked to make without an answer, whose
+    /// Apple Music playlist was not found yet: they are not synced, nor asked for again, until
+    /// Apple Music lists what it made.
+    pub waiting_playlists: Vec<String>,
+    /// The groups of the playlist folders Apple Music was asked to make without an answer,
+    /// whose folder was not found yet: the Rune playlists of each are not made on Apple Music,
+    /// nor the folder asked for again, until Apple Music lists it. A playlist moved to another
+    /// group in Rune no longer waits for it.
+    pub waiting_folders: Vec<String>,
+    /// Whether the playlist that holds the catalog songs of Rune's mixes was asked of Apple Music
+    /// without an answer, and was not found yet: those songs are not synced, nor the playlist
+    /// asked for again, until Apple Music lists it. Turning off the sync of mixes forgets the
+    /// request.
+    pub waiting_mixes_playlist: bool,
+}
+
+/// Lets a sync of the Apple Music library of the record `record_id` append the catalog songs of
+/// Rune's mixes to the user's Apple Music, or stops it. The choice is kept on this device, with
+/// the library's records; it is off until the user turns it on.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetAppleMusicSyncMixesRequest {
+    pub record_id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+/// Sent once the choice is kept. A failure is a typed request failure.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct SetAppleMusicSyncMixesResponse {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Syncs the Apple Music library of the record `library_id` with the user's Apple Music account
+/// now: likes both ways, playlists both ways as far as Apple's API allows, and, when the user lets
+/// them, the catalog songs Rune's mixes play. The answer comes when the sync has ended.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SyncAppleMusicLibraryRequest {
+    /// The record id of the Apple Music library.
+    pub library_id: String,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+/// Sent once the sync has ended: `failure` says why it failed, and `summary` what it changed.
+/// A sync that failed may have changed something before it stopped, which `summary` counts.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct SyncAppleMusicLibraryResponse {
+    pub failure: Option<AppleMusicSyncFailure>,
+    pub summary: AppleMusicSyncSummary,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}

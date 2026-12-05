@@ -14,8 +14,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::Result;
 use apple_music::models::{
     Album, Artist, ArtistWithViews, Artwork, CatalogSearchType, LibraryAlbum, LibraryArtist,
-    LibraryEntry, LibraryPlaylist, LibrarySearchType, LibrarySong, Playlist, Recommendation,
-    Relationship, Resource, Song, SongWithArtists, View,
+    LibraryEntry, LibraryPlaylist, LibraryPlaylistFolder, LibrarySearchType, LibrarySong, Playlist,
+    PlaylistFolderChild, Recommendation, Relationship, Resource, Song, SongWithArtists, TrackKind,
+    TrackRef, View,
 };
 use apple_music::{
     AppleMusicClient, CATALOG_SEARCH_LIMIT, CATALOG_SONGS_BATCH, Error as AppleApiError,
@@ -43,6 +44,7 @@ use crate::{
     apple_music_classes::ClassStore,
     apple_music_held::{self, HeldStore, catalog_album_of},
     apple_music_import,
+    apple_music_sync::{self, SyncSlot},
     apple_music_translate::artist_page::{ArtistReads, classify_in_background},
     apple_music_translate::search::{CatalogFound, KeptSearches, LibraryFound},
     macros::RequestSlots,
@@ -54,7 +56,7 @@ use crate::{
         device_records::device_records_folder,
         folder::prepare_service_library_folder,
         ids::RemoteIdMap,
-        lists::{KeptList, ListSpec, ServiceLists, kept_value, lists_folder},
+        lists::{KeptList, ListSpec, ReadEpoch, ServiceLists, kept_value, lists_folder},
         lrclib::SongQuery,
         reach::Reach,
         registry::{Clock, SignInFailure},
@@ -242,6 +244,9 @@ pub(crate) struct RecommendedMix {
     pub(crate) cover: Option<String>,
 }
 
+/// Tells the UI the list of library records changed.
+pub(crate) type RecordsChanged = Arc<dyn Fn() + Send + Sync>;
+
 /// The recommendation groups in Apple's order, each a title with the ids of its mixes.
 pub(crate) type MixGroups = Vec<(String, Vec<i32>)>;
 
@@ -379,7 +384,7 @@ fn kept_album(mut album: LibraryAlbum) -> LibraryAlbum {
 /// were added in, then the songs of the user's own playlists and Favorites that the library does
 /// not hold, each once. A catalog song the library holds a copy of is listed as that copy. The
 /// songs Rune holds in the library come last (see `apple_music_held`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AppleSongs {
     songs: Vec<LibrarySong>,
     /// The library song that is the library's copy of each catalog song it holds one of, by
@@ -392,11 +397,33 @@ pub(crate) struct AppleSongs {
     /// How many of the last songs are those Rune holds in the library. The list kept on disk is
     /// Apple's alone, and holds none.
     held: usize,
+    /// How many songs the library's own list gave at the read that made this list, apart from
+    /// the songs of the playlists, which a sync tells an empty answer of the library by. It goes
+    /// with the list, so it is of the sign-in the list was read under alone (see
+    /// `ServiceLists::leave_reads`); None for a list read back from disk.
+    library_read: Option<usize>,
+}
+
+/// Two lists are equal when they list the same songs, however many songs their reads counted.
+impl PartialEq for AppleSongs {
+    fn eq(&self, other: &Self) -> bool {
+        self.songs == other.songs
+            && self.twins == other.twins
+            && self.tracks == other.tracks
+            && self.index == other.index
+            && self.held == other.held
+    }
 }
 
 impl AppleSongs {
     pub(crate) fn songs(&self) -> &[LibrarySong] {
         &self.songs
+    }
+
+    /// How many songs the library's own list gave at the read that made this list (see
+    /// `library_read`); None when it was read back from disk.
+    pub(crate) fn library_read(&self) -> Option<usize> {
+        self.library_read
     }
 
     /// The songs with their tracks, in order.
@@ -417,6 +444,11 @@ impl AppleSongs {
             .enumerate()
             .filter(move |(at, (_, song))| *at >= held_from || is_library_song(song))
             .map(|(_, entry)| entry)
+    }
+
+    /// The songs Apple listed, in order, without those Rune holds in the library.
+    pub(crate) fn own_songs(&self) -> &[LibrarySong] {
+        &self.songs[..self.held_from()]
     }
 
     /// The songs Rune holds in the library, in order.
@@ -462,6 +494,7 @@ impl AppleSongs {
                 }
             }
             songs.held = self.held;
+            songs.library_read = self.library_read;
             songs
         };
         let before = songs.len();
@@ -496,6 +529,13 @@ impl AppleSongs {
             .iter()
             .find(|(_, library_id)| *library_id == track)
             .map(|(catalog_id, _)| catalog_id.as_str())
+    }
+
+    /// The library copies noted of catalog songs: each catalog id with its library song.
+    pub(crate) fn twins(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.twins
+            .iter()
+            .map(|(catalog_id, library_id)| (catalog_id.as_str(), library_id.as_str()))
     }
 
     /// Whether `track`, or the library song a catalog track stands for, is listed.
@@ -788,6 +828,17 @@ impl Tokens {
             user: user.to_owned(),
         })
     }
+
+    /// The SHA-256 of the Music User Token, in hex: the same for one sign-in, and kept on disk
+    /// to tell a library is still of the account it was signed in to, in place of the token
+    /// itself, which is never kept. Like the token, it is never logged.
+    pub(crate) fn user_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.user.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 impl fmt::Debug for Tokens {
@@ -843,6 +894,136 @@ impl TokenSource for SessionTokens {
 
     async fn user_token(&self, _refresh: bool) -> apple_music::Result<Option<String>> {
         Ok(self.read(|tokens| tokens.user.clone()))
+    }
+}
+
+/// The tokens of one sign-in, which a request that must carry them and no later ones is sent
+/// with: they are handed out only while the binding still holds them.
+struct PinnedTokens {
+    session: Arc<SessionTokens>,
+    pinned: Tokens,
+}
+
+impl PinnedTokens {
+    fn held(&self) -> apple_music::Result<&Tokens> {
+        if self.session.read(|tokens| *tokens == self.pinned) == Some(true) {
+            Ok(&self.pinned)
+        } else {
+            Err(AppleApiError::Token(
+                "the Apple Music sign-in changed".into(),
+            ))
+        }
+    }
+}
+
+#[async_trait]
+impl TokenSource for PinnedTokens {
+    async fn developer_token(&self, _refresh: bool) -> apple_music::Result<String> {
+        Ok(self.held()?.developer.clone())
+    }
+
+    async fn user_token(&self, _refresh: bool) -> apple_music::Result<Option<String>> {
+        Ok(Some(self.held()?.user.clone()))
+    }
+}
+
+/// The writes a sync makes to the user's Apple Music, each sent with the tokens of one sign-in
+/// alone (see `PinnedTokens`): once the binding holds others, as another account signed in,
+/// nothing more is sent, a retry included, and the write fails as not made. A failure tells,
+/// beside the error, whether Apple may have made the write all the same: after a server error,
+/// a lost answer or one that could not be read, it may; after a refusal or a rate limit, which
+/// Apple answers before it does anything, or when nothing was sent, it did not.
+pub(crate) struct AppleWriter<'a> {
+    binding: &'a AppleMusicBinding,
+    tokens: Tokens,
+    client: AppleMusicClient,
+}
+
+/// A write of `AppleWriter` that failed, and whether Apple may have made it.
+pub(crate) type WriteFailure = (AppleError, bool);
+
+impl AppleWriter<'_> {
+    /// Sends `write`, made with the writer's client, unless the binding holds other tokens.
+    async fn send<T>(
+        &self,
+        write: impl Future<Output = apple_music::Result<T>>,
+    ) -> Result<T, WriteFailure> {
+        if self.binding.tokens.read(|held| *held == self.tokens) != Some(true) {
+            return Err((AppleError::SignedOut, false));
+        }
+        match write.await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let may_be_made = matches!(
+                    error,
+                    AppleApiError::Server { .. }
+                        | AppleApiError::Http(_)
+                        | AppleApiError::Decode(_)
+                );
+                Err((self.binding.judged(error).await, may_be_made))
+            }
+        }
+    }
+
+    /// Likes the song `song` on Apple: a rating of `1`.
+    pub(crate) async fn like(&self, song: &TrackRef) -> Result<(), WriteFailure> {
+        match song.kind {
+            TrackKind::LibrarySong => {
+                self.send(self.client.set_library_song_rating(&song.id, 1))
+                    .await
+            }
+            TrackKind::CatalogSong => {
+                self.send(self.client.set_catalog_song_rating(&song.id, 1))
+                    .await
+            }
+        }
+    }
+
+    /// Removes the rating of the song `song` on Apple. The caller asks it only of a like.
+    pub(crate) async fn remove_rating(&self, song: &TrackRef) -> Result<(), WriteFailure> {
+        match song.kind {
+            TrackKind::LibrarySong => {
+                self.send(self.client.delete_library_song_rating(&song.id))
+                    .await
+            }
+            TrackKind::CatalogSong => {
+                self.send(self.client.delete_catalog_song_rating(&song.id))
+                    .await
+            }
+        }
+        .map(drop)
+    }
+
+    /// Makes a playlist folder named `name` in the folder `parent`, or in the root folder.
+    pub(crate) async fn create_folder(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<LibraryPlaylistFolder, WriteFailure> {
+        self.send(self.client.create_library_playlist_folder(name, parent))
+            .await
+    }
+
+    /// Makes a library playlist with the first batch of `tracks` (see
+    /// `AppleMusicClient::create_library_playlist`).
+    pub(crate) async fn create_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        parent: Option<&str>,
+        tracks: &[TrackRef],
+    ) -> Result<LibraryPlaylist, WriteFailure> {
+        self.send(
+            self.client
+                .create_library_playlist(name, description, parent, tracks),
+        )
+        .await
+    }
+
+    /// Appends `tracks` to the end of the library playlist `id`.
+    pub(crate) async fn append(&self, id: &str, tracks: &[TrackRef]) -> Result<(), WriteFailure> {
+        self.send(self.client.add_library_playlist_tracks(id, tracks))
+            .await
     }
 }
 
@@ -935,7 +1116,8 @@ pub(crate) struct AppleCatalog {
     top_songs_logged: HashSet<String>,
     /// The language tags each storefront has its catalog's texts in, by storefront.
     storefront_languages: HashMap<String, Arc<Vec<String>>>,
-    /// Counts the sign-outs that dropped what was read. A read that began under an earlier
+    /// Counts the sign-outs that dropped what was read, and the sign-ins of other tokens, which
+    /// keep what was read but leave the reads under way. A read that began under an earlier
     /// count is not kept.
     generation: u64,
 }
@@ -1078,11 +1260,13 @@ pub(crate) struct AppleMusicBinding {
     client: AppleMusicClient,
     tokens: Arc<SessionTokens>,
     lists: AppleLists,
-    /// Rune's own playlists, kept on this device. Apple's own are never written to.
+    /// Rune's own playlists, kept on this device. Apple's own are written to only by a sync the
+    /// user asks for (see `apple_music_sync`).
     pub(crate) rune_playlists: RunePlaylists,
     /// Rune's own mixes, kept on this device beside the mixes Apple recommends.
     pub(crate) rune_mixes: RuneMixes,
-    /// The songs liked in Rune, kept on this device. Nothing is written to Apple.
+    /// The songs liked in Rune, kept on this device. Apple's likes are written only by a sync the
+    /// user asks for (see `apple_music_sync`).
     pub(crate) rune_likes: RuneLikes,
     /// What Rune's playlists, mixes and likes add to the library (see `apple_music_held`).
     pub(crate) held: HeldStore,
@@ -1101,8 +1285,9 @@ pub(crate) struct AppleMusicBinding {
     /// ends, for that sign-in.
     import_again: AtomicBool,
     /// Counts the changes of the tokens: each sign-in whose tokens differ from those held, and
-    /// each sign-out. `AppleCatalog::generation` counts sign-outs only, as what was read stays
-    /// for new tokens; what runs for one sign-in, as the import, stops when this moves on.
+    /// each sign-out. `AppleCatalog::generation` counts them too, but a sign-in drops nothing of
+    /// what was read, which stays for new tokens; what runs for one sign-in, as the import, stops
+    /// when this moves on.
     token_changes: AtomicU64,
     catalog: Mutex<AppleCatalog>,
     pub(crate) covers: Arc<ServiceCoverCache>,
@@ -1116,6 +1301,12 @@ pub(crate) struct AppleMusicBinding {
     reach: Mutex<Reach>,
     /// When the last change the UI is still to be told of came; none when it was told.
     content_change: Mutex<Option<tokio_time::Instant>>,
+    /// The sync with the user's Apple Music account under way, if any, and the lock that keeps
+    /// a sync and an import from running beside each other (see `apple_music_sync`).
+    pub(crate) sync: SyncSlot,
+    /// Tells the UI the list of library records changed, as what the binding's records hold
+    /// shows in it (see `tell_records_changed`); none until the node gives one.
+    records_changed: Mutex<Option<RecordsChanged>>,
     /// The clock the kept lists age by.
     clock: Arc<dyn Clock>,
 }
@@ -1248,6 +1439,8 @@ impl AppleMusicBinding {
                 song_artists_waited: AtomicBool::new(false),
                 reach: Mutex::default(),
                 content_change: Mutex::default(),
+                sync: SyncSlot::default(),
+                records_changed: Mutex::default(),
                 clock,
             }
         })
@@ -1262,19 +1455,29 @@ impl AppleMusicBinding {
         let changed = self.tokens.replace(Some(tokens));
         // Counted before the songs Apple did not have are forgotten, so a read under the tokens
         // before that ends now keeps none of its own (see `read_unknown_tracks`).
-        if changed {
+        let epoch = if changed {
+            // The reads of the lists under way are left first, as they may be of another account:
+            // a sync or an import that takes the changes counted below reads the lists anew, and
+            // one that took them before tells the change (see `token_changes`).
+            let epoch = self.lists.kept.leave_reads();
+            // So are the reads whose results the catalog keeps, as the songs the binding knows:
+            // what they read is not kept, while what was kept stays (see `AppleCatalog::generation`).
+            self.catalog().generation += 1;
             self.token_changes.fetch_add(1, Ordering::SeqCst);
-        }
+            Some(epoch)
+        } else {
+            None
+        };
         let owed = {
             let mut catalog = self.catalog();
             catalog.missing.clear();
             mem::take(&mut catalog.owed)
         };
         apple_music_held::signed_in(self);
-        if changed {
+        if let Some(epoch) = epoch {
             // The storefront belongs to the account, which may be another one.
             self.client.forget_storefront();
-            self.read_again(owed);
+            self.read_again(owed, epoch);
         }
     }
 
@@ -1299,7 +1502,11 @@ impl AppleMusicBinding {
         tokio::spawn(async move {
             loop {
                 binding.import_again.store(false, Ordering::SeqCst);
-                apple_music_import::import(&binding).await;
+                {
+                    // Never beside a sync, which changes what an import does.
+                    let _alone = binding.sync.lock.lock().await;
+                    apple_music_import::import(&binding).await;
+                }
                 // A sign-in that came meanwhile has its import next, with no gap in which none
                 // is under way.
                 if binding.import_again.load(Ordering::SeqCst) {
@@ -1314,6 +1521,20 @@ impl AppleMusicBinding {
                 }
             }
         });
+    }
+
+    /// Sets what tells the UI the list of library records changed.
+    pub(crate) fn set_records_changed(&self, records_changed: RecordsChanged) {
+        *lock(&self.records_changed) = Some(records_changed);
+    }
+
+    /// Tells the UI the list of library records changed, as when the binding took over records
+    /// a removed library left, whose sync settings the list shows.
+    pub(crate) fn tell_records_changed(&self) {
+        let records_changed = lock(&self.records_changed).clone();
+        if let Some(records_changed) = records_changed {
+            records_changed();
+        }
     }
 
     /// How many times the tokens changed (see `token_changes`), to take before what runs for
@@ -1416,9 +1637,10 @@ impl AppleMusicBinding {
         self.catalog().generation
     }
 
-    /// Reads again in the background, as Apple has them now, the lists that are kept and those
-    /// `owed` names, which were asked for without a sign-in.
-    fn read_again(&self, owed: HashSet<&'static str>) {
+    /// Reads again in the background, as Apple has them now, the lists that were kept before
+    /// `epoch` and those `owed` names, which were asked for without a sign-in. Lists already read
+    /// under `epoch` are not read a second time.
+    fn read_again(&self, owed: HashSet<&'static str>, epoch: ReadEpoch) {
         let Some(binding) = self.this.upgrade() else {
             return;
         };
@@ -1428,50 +1650,51 @@ impl AppleMusicBinding {
         tokio::spawn(async move {
             let now = binding.clock.now();
             let lists = &binding.lists;
-            let wanted = |name: &'static str, kept: bool| owed.contains(name) || kept;
-            let (songs, albums, artists, song_artists, recommendations) = (
-                wanted(SONGS.name, lists.songs.kept(now).await.is_some()),
-                wanted(ALBUMS.name, lists.albums.kept(now).await.is_some()),
-                wanted(ARTISTS.name, lists.artists.kept(now).await.is_some()),
-                wanted(
-                    SONG_ARTISTS.name,
-                    lists.song_artists.kept(now).await.is_some(),
-                ),
-                wanted(
-                    RECOMMENDATIONS.name,
-                    lists.recommendations.kept(now).await.is_some(),
-                ),
-            );
-            let read = async |wanted: bool, name: &str, read: BoxFuture<'_, Option<AppleError>>| {
-                if wanted && let Some(error) = read.await {
+            let read = async |name: &str, read: BoxFuture<'_, Option<AppleError>>| {
+                if let Some(error) = read.await {
                     log::info!("Could not read the Apple Music {name} after the sign-in: {error}");
                 }
             };
             futures::join!(
                 read(
-                    songs,
                     SONGS.name,
-                    lists.songs.current(now).map(Result::err).boxed()
+                    lists
+                        .songs
+                        .read_for_epoch(epoch, now, !owed.contains(SONGS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    albums,
                     ALBUMS.name,
-                    lists.albums.current(now).map(Result::err).boxed()
+                    lists
+                        .albums
+                        .read_for_epoch(epoch, now, !owed.contains(ALBUMS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    artists,
                     ARTISTS.name,
-                    lists.artists.current(now).map(Result::err).boxed()
+                    lists
+                        .artists
+                        .read_for_epoch(epoch, now, !owed.contains(ARTISTS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    song_artists,
                     SONG_ARTISTS.name,
-                    lists.song_artists.current(now).map(Result::err).boxed(),
+                    lists
+                        .song_artists
+                        .read_for_epoch(epoch, now, !owed.contains(SONG_ARTISTS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
                 read(
-                    recommendations,
                     RECOMMENDATIONS.name,
-                    lists.recommendations.current(now).map(Result::err).boxed(),
+                    lists
+                        .recommendations
+                        .read_for_epoch(epoch, now, !owed.contains(RECOMMENDATIONS.name))
+                        .map(Result::err)
+                        .boxed(),
                 ),
             );
         });
@@ -1576,6 +1799,37 @@ impl AppleMusicBinding {
         Ok(self.with_held_songs(own, generation).await)
     }
 
+    /// Reads the library's lists again as Apple has them now, as a sync does first: the songs,
+    /// answered with those Rune holds, then the albums, the artists, the catalog artists of the
+    /// songs and the recommendations. A list that cannot be read keeps what was kept, and is
+    /// logged; only the songs, which a sync needs, or a sign-in Apple rejects fail it.
+    pub(crate) async fn refresh_for_sync(&self) -> Result<Arc<AppleSongs>, AppleError> {
+        let songs = self.read_current_songs().await?;
+        let now = self.clock.now();
+        let lists = &self.lists;
+        let (albums, artists, song_artists, recommendations) = futures::join!(
+            lists.albums.current(now).map(Result::err),
+            lists.artists.current(now).map(Result::err),
+            lists.song_artists.current(now).map(Result::err),
+            lists.recommendations.current(now).map(Result::err),
+        );
+        for (name, error) in [
+            (ALBUMS.name, albums),
+            (ARTISTS.name, artists),
+            (SONG_ARTISTS.name, song_artists),
+            (RECOMMENDATIONS.name, recommendations),
+        ] {
+            match error {
+                None => {}
+                Some(AppleError::SignedOut) => return Err(AppleError::SignedOut),
+                Some(error) => log::warn!(
+                    "Could not read the Apple Music {name} again for a sync, keeping those kept: {error}"
+                ),
+            }
+        }
+        Ok(songs)
+    }
+
     /// The library's songs as Apple lists them now, joining a read under way or starting one,
     /// with the songs Rune holds in the library.
     pub(crate) async fn current_songs(&self) -> Result<Arc<AppleSongs>> {
@@ -1587,7 +1841,7 @@ impl AppleMusicBinding {
     /// `own`, the library's songs as Apple lists them, with the songs Rune holds in the library
     /// after them (see `apple_music_held`), each on the library's album of its catalog album as
     /// the albums are kept. This is the song list the binding knows from then on, unless the
-    /// account signed out since `generation`, taken before `own` was.
+    /// account signed out, or other tokens signed in, since `generation`, taken before `own` was.
     async fn with_held_songs(&self, own: Arc<AppleSongs>, generation: u64) -> Arc<AppleSongs> {
         let held = apple_music_held::held(self).await;
         // A look at the kept albums reads them again in the background once they are old, so they
@@ -2164,9 +2418,12 @@ impl AppleMusicBinding {
         // Library songs whose catalog id only their `catalog` relationship names.
         let mut unresolved = Vec::new();
         let mut catalog_named = Vec::new();
+        // How many songs the library's own list gave, before those of the playlists.
+        let mut own = 0_usize;
         let library = async {
             let mut pages = self.client.library_song_pages(SONG_INCLUDE, PARALLEL_READS);
             while let Some(page) = pages.try_next().await? {
+                own += page.len();
                 for entry in page {
                     match (is_library_song(&entry), entry.store_id()) {
                         (true, Some(catalog_id)) => list.add_twin(catalog_id, &entry.id),
@@ -2207,10 +2464,16 @@ impl AppleMusicBinding {
             }
         };
 
+        // The playlist a sync makes to hold the catalog songs of Rune's mixes is Rune's, and its
+        // songs are not the user's.
+        let holding = apple_music_sync::holding_playlist_id(self).await;
         // Owned ids: closures taking borrowed items here fail the compiler's Send check.
         let joining: Vec<String> = playlists
             .into_iter()
-            .filter(joins_song_list)
+            .filter(|playlist| {
+                joins_song_list(playlist)
+                    && !apple_music_sync::is_holding_playlist(playlist, holding.as_deref())
+            })
             .map(|playlist| playlist.id)
             .collect();
         let read: Vec<_> = stream::iter(joining)
@@ -2267,6 +2530,7 @@ impl AppleMusicBinding {
         for song in catalog_named.into_iter().chain(extra) {
             list.push(song);
         }
+        list.library_read = Some(own);
         Ok(list)
     }
 
@@ -2934,12 +3198,76 @@ impl AppleMusicBinding {
             .await
     }
 
+    /// Whether the library no longer holds the playlist `id`, which only a 404 of Apple's for it
+    /// tells: an answer without the playlist that is not a 404 fails.
+    pub(crate) async fn playlist_gone(&self, id: &str) -> Result<bool, AppleError> {
+        self.call(self.client.find_library_playlist(id))
+            .await
+            .map(|found| found.is_none())
+    }
+
     /// The songs of the library playlist `id`, read from Apple as they are now.
     pub(crate) async fn read_library_playlist_songs(
         &self,
         id: &str,
     ) -> Result<Vec<LibrarySong>, AppleError> {
         self.call(self.playlist_songs(id)).await
+    }
+
+    /// The ratings of the library songs `ids` and of the catalog songs `catalog_ids`, read from
+    /// Apple as they are now: each song Apple holds a rating for, with its value. A song without
+    /// one is absent.
+    pub(crate) async fn song_ratings(
+        &self,
+        ids: &[String],
+        catalog_ids: &[String],
+    ) -> Result<(HashMap<String, i8>, HashMap<String, i8>), AppleError> {
+        let values = |ratings: Vec<apple_music::models::Rating>| {
+            ratings
+                .into_iter()
+                .filter_map(|rating| Some((rating.id, rating.attributes?.value?)))
+                .collect::<HashMap<_, _>>()
+        };
+        let library = self.call(self.client.library_song_ratings(ids)).await?;
+        let catalog = self
+            .call(self.client.catalog_song_ratings(catalog_ids))
+            .await?;
+        Ok((values(library), values(catalog)))
+    }
+
+    /// The root folder of the library's playlists.
+    pub(crate) async fn read_playlist_root_folder(
+        &self,
+    ) -> Result<LibraryPlaylistFolder, AppleError> {
+        self.call(self.client.library_playlist_root_folder()).await
+    }
+
+    /// The folders and playlists in the playlist folder `id`.
+    pub(crate) async fn read_playlist_folder_children(
+        &self,
+        id: &str,
+    ) -> Result<Vec<PlaylistFolderChild>, AppleError> {
+        self.call(self.client.library_playlist_folder_children(id))
+            .await
+    }
+
+    /// The tokens of the sign-in now, which writes can be bound to (see `writer`); None when
+    /// signed out.
+    pub(crate) fn tokens_now(&self) -> Option<Tokens> {
+        self.tokens.read(Tokens::clone)
+    }
+
+    /// What writes to the user's Apple Music for the sign-in of `tokens` alone (see
+    /// `AppleWriter`).
+    pub(crate) fn writer(&self, tokens: &Tokens) -> AppleWriter<'_> {
+        AppleWriter {
+            binding: self,
+            tokens: tokens.clone(),
+            client: self.client.with_tokens(Arc::new(PinnedTokens {
+                session: Arc::clone(&self.tokens),
+                pinned: tokens.clone(),
+            })),
+        }
     }
 
     /// The library songs among `ids` the user rated liked on Apple.

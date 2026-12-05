@@ -1,9 +1,10 @@
 //! Async client for the Apple Music API (`api.music.apple.com`).
 //!
 //! The client is platform independent: tokens come from a [`TokenSource`]
-//! implemented by the host application. It covers the user's library, catalog
-//! songs and search, and song ratings, with typed models, paging, request
-//! retries and a cap on concurrent requests.
+//! implemented by the host application. It covers the user's library, its
+//! playlist folders and the playlists it can append to, catalog songs and
+//! search, and song ratings, with typed models, paging, request retries and a
+//! cap on concurrent requests.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -42,6 +43,9 @@ pub const LIBRARY_PAGE_SIZE: u32 = 100;
 /// Ids per request for rating lookups. Apple documents no limit for these, so
 /// this keeps URLs short.
 pub const ID_BATCH: usize = 100;
+/// Tracks per request that creates a library playlist or appends to one. Apple documents no
+/// limit, so this keeps request bodies small.
+pub const PLAYLIST_TRACKS_BATCH: usize = 100;
 /// Largest `limit` of a library search.
 pub const LIBRARY_SEARCH_LIMIT: u32 = 25;
 /// Largest `limit` of a catalog search, per type.

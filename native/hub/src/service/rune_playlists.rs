@@ -1,7 +1,8 @@
 //! Rune's own playlists in a streaming service's library, kept on this device in the library's
-//! records folder (see `device_records`). They hold tracks of the service by its own keys, and
-//! nothing is written to the service. The service's own playlists come in once, as Rune's (see
-//! `RunePlaylists::import`).
+//! records folder (see `device_records`). They hold tracks of the service by its own keys. The
+//! service's own playlists come in once, as Rune's (see `RunePlaylists::import`); after that,
+//! nothing is written to the service but by a sync the user asks for (see `apple_music_sync`),
+//! whose base is kept beside them (see `SYNC_STATE_FILE`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,16 @@ const IMPORTS_EXTENSION: &str = "imports";
 /// The file beside the playlists that keeps some ids of the service account the library belongs
 /// to, which tell whose the records are once the library's record is removed.
 const ACCOUNT_FILE: &str = "account.json";
+
+/// The file beside the playlists that keeps what a sync of the library with its service saw
+/// last, both sides agreeing, which the next sync compares each side with (see
+/// `apple_music_sync`). It lives in the records folder, so it follows the records wherever
+/// they go and is deleted with them.
+pub(crate) const SYNC_STATE_FILE: &str = "sync_state.json";
+
+/// The file beside the playlists that keeps what the user chose of how the library syncs with
+/// its service (see `apple_music_sync::settings`).
+pub(crate) const SYNC_SETTINGS_FILE: &str = "sync_settings.json";
 
 /// One track of a playlist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +101,10 @@ pub(crate) struct RunePlaylists {
     imports: PathBuf,
     /// See `ACCOUNT_FILE`.
     account: PathBuf,
+    /// See `SYNC_STATE_FILE`.
+    sync_state: PathBuf,
+    /// See `SYNC_SETTINGS_FILE`.
+    sync_settings: PathBuf,
 }
 
 fn playlist_not_found() -> anyhow::Error {
@@ -119,6 +134,8 @@ impl RunePlaylists {
             imported_marker: path.with_extension(IMPORTED_EXTENSION),
             imports: path.with_extension(IMPORTS_EXTENSION),
             account: path.with_file_name(ACCOUNT_FILE),
+            sync_state: path.with_file_name(SYNC_STATE_FILE),
+            sync_settings: path.with_file_name(SYNC_SETTINGS_FILE),
             store: store(path),
         }
     }
@@ -265,6 +282,7 @@ impl RunePlaylists {
     /// removed since (see `IMPORTS_EXTENSION`). The playlist is written whole, so an import cut
     /// short keeps all of it or none. Answers whether it was made. The playlists of an import
     /// come in one after another.
+    #[cfg(test)]
     pub(crate) async fn import(
         &self,
         name: &str,
@@ -272,8 +290,34 @@ impl RunePlaylists {
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
     ) -> Result<bool> {
+        Ok(self.bring_in(name, group, from, tracks).await?.is_some())
+    }
+
+    /// Keeps a playlist imported from the service's playlist `from` as `import` does, and
+    /// answers it, or None when it was not made.
+    pub(crate) async fn bring_in(
+        &self,
+        name: &str,
+        group: &str,
+        from: &str,
+        tracks: Vec<(String, TrackAbout)>,
+    ) -> Result<Option<StoredPlaylist>> {
+        self.bring_in_as(&Uuid::new_v4().to_string(), name, group, from, tracks)
+            .await
+    }
+
+    /// Keeps a playlist imported from the service's playlist `from` as `bring_in` does, with
+    /// the id `id`, which a caller noted before it was made.
+    pub(crate) async fn bring_in_as(
+        &self,
+        id: &str,
+        name: &str,
+        group: &str,
+        from: &str,
+        tracks: Vec<(String, TrackAbout)>,
+    ) -> Result<Option<StoredPlaylist>> {
         let playlist = StoredPlaylist {
-            id: Uuid::new_v4().to_string(),
+            id: id.to_owned(),
             name: name.to_owned(),
             group: group.to_owned(),
             entries: tracks
@@ -288,7 +332,7 @@ impl RunePlaylists {
         };
         let mut noted = self.noted_imports().await;
         if noted.contains(from) {
-            return Ok(false);
+            return Ok(None);
         }
         let made = self
             .store
@@ -297,27 +341,66 @@ impl RunePlaylists {
                     .iter()
                     .any(|kept| kept.imported_from == playlist.imported_from)
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                playlists.push(playlist);
-                Ok(true)
+                playlists.push(playlist.clone());
+                Ok(Some(playlist))
             })
             .await?;
-        if made {
+        if made.is_some() {
             noted.insert(from.to_owned());
-            let mut ids: Vec<String> = noted.into_iter().collect();
-            ids.sort_unstable();
-            // The playlist is kept either way; without the note, one removed before the import
-            // is finished may come in again.
-            if let Err(error) = self
-                .store
-                .write_beside(self.imports.clone(), serde_json::to_vec(&ids)?)
-                .await
-            {
-                log::warn!("Could not note that a playlist was imported: {error:#}");
-            }
+            self.write_imports(noted).await;
         }
         Ok(made)
+    }
+
+    /// Notes the service's playlist `from` as brought in (see `IMPORTS_EXTENSION`).
+    async fn note_import(&self, from: &str) {
+        let mut noted = self.noted_imports().await;
+        if noted.insert(from.to_owned()) {
+            self.write_imports(noted).await;
+        }
+    }
+
+    /// Writes `noted` as the service's playlists brought in. The playlists are kept either way;
+    /// without the note, one removed before an import is finished may come in again.
+    async fn write_imports(&self, noted: HashSet<String>) {
+        let mut ids: Vec<String> = noted.into_iter().collect();
+        ids.sort_unstable();
+        let written = match serde_json::to_vec(&ids) {
+            Ok(bytes) => self.store.write_beside(self.imports.clone(), bytes).await,
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = written {
+            log::warn!("Could not note that a playlist was imported: {error:#}");
+        }
+    }
+
+    /// Notes that the playlist `id` is the service's playlist `from` from now on, unless it
+    /// names one already. Answers whether it was noted; a playlist no longer kept is not.
+    pub(crate) async fn link(&self, id: &str, from: &str) -> Result<bool> {
+        let (id, linked) = (id.to_owned(), from.to_owned());
+        let linked = self
+            .store
+            .change(move |playlists| {
+                match playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.id == id && playlist.imported_from.is_none())
+                {
+                    Some(playlist) => {
+                        playlist.imported_from = Some(linked);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            })
+            .await?;
+        // Noted as an import is, so the service's playlist is not brought in once the user
+        // deletes this one.
+        if linked {
+            self.note_import(from).await;
+        }
+        Ok(linked)
     }
 
     /// The service's playlists an import brought in: those a playlist kept was imported from,
@@ -336,7 +419,7 @@ impl RunePlaylists {
 
     /// The service's playlists noted as brought in (see `IMPORTS_EXTENSION`); none when the
     /// note cannot be read.
-    async fn noted_imports(&self) -> HashSet<String> {
+    pub(crate) async fn noted_imports(&self) -> HashSet<String> {
         tokio::fs::read(&self.imports)
             .await
             .ok()
@@ -371,10 +454,65 @@ impl RunePlaylists {
         self.store.write_beside(self.account.clone(), bytes).await
     }
 
+    /// Replaces the playlist `expected` names with `replacement`, or removes it when that is
+    /// None, unless it changed since `expected` was read: a change the user made meanwhile is
+    /// never overwritten. Answers whether it was replaced; a playlist no longer kept is not.
+    pub(crate) async fn replace_if_unchanged(
+        &self,
+        expected: StoredPlaylist,
+        replacement: Option<StoredPlaylist>,
+    ) -> Result<bool> {
+        self.store
+            .change(move |playlists| {
+                let Some(index) = playlists.iter().position(|kept| *kept == expected) else {
+                    return Ok(false);
+                };
+                match replacement {
+                    Some(replacement) => playlists[index] = replacement,
+                    None => {
+                        playlists.remove(index);
+                    }
+                }
+                Ok(true)
+            })
+            .await
+    }
+
+    /// What `SYNC_STATE_FILE` holds; None when there is no such file. A file that cannot be read
+    /// fails.
+    pub(crate) async fn sync_state(&self) -> Result<Option<Vec<u8>>> {
+        read_if_there(&self.sync_state).await
+    }
+
+    /// Writes `SYNC_SETTINGS_FILE` whole, unless the store was closed or is held.
+    pub(crate) async fn write_sync_settings(&self, bytes: Vec<u8>) -> Result<()> {
+        self.store
+            .write_beside(self.sync_settings.clone(), bytes)
+            .await
+    }
+
+    /// Writes `SYNC_STATE_FILE` whole, unless the store was closed or is held.
+    pub(crate) async fn write_sync_state(&self, bytes: Vec<u8>) -> Result<()> {
+        self.store
+            .write_beside(self.sync_state.clone(), bytes)
+            .await
+    }
+
     /// Waits for a change being written, then refuses every later one: the library record is
     /// being removed.
     pub(crate) async fn close(&self) {
         self.store.close().await;
+    }
+}
+
+/// What the file at `path` holds; None when there is no such file.
+async fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(anyhow::Error::from(error).context(format!("Could not read {}", path.display())))
+        }
     }
 }
 
@@ -608,6 +746,53 @@ mod tests {
         let sources = playlists.imported_sources().await?;
         assert_eq!(sources, HashSet::from(["p.1".to_owned(), "p.2".to_owned()]));
         assert_eq!(playlists.list().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_playlist_is_replaced_only_as_it_was_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_, playlists) = store(dir.path());
+        let made = playlists.create("Night", "Favorite").await?;
+        let renamed = StoredPlaylist {
+            name: "Late".into(),
+            ..made.clone()
+        };
+        assert!(
+            playlists
+                .replace_if_unchanged(made.clone(), Some(renamed.clone()))
+                .await?
+        );
+        // `made` is no longer what is kept, so nothing is replaced or removed.
+        assert!(!playlists.replace_if_unchanged(made.clone(), None).await?);
+        assert_eq!(playlists.playlist(&made.id).await?, renamed);
+        assert!(playlists.replace_if_unchanged(renamed, None).await?);
+        assert!(playlists.list().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_sync_state_is_kept_beside_the_playlists_unless_held() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (path, playlists) = store(dir.path());
+        assert_eq!(playlists.sync_state().await?, None);
+        playlists.write_sync_state(b"{}".to_vec()).await?;
+        assert_eq!(
+            path.with_file_name(SYNC_STATE_FILE),
+            path.parent().unwrap().join("sync_state.json")
+        );
+        assert_eq!(
+            RunePlaylists::new(path.clone()).sync_state().await?,
+            Some(b"{}".to_vec())
+        );
+        let held = RunePlaylists::held(path.clone());
+        assert!(held.write_sync_state(b"[]".to_vec()).await.is_err());
+        playlists.close().await;
+        assert!(playlists.write_sync_state(b"[]".to_vec()).await.is_err());
+        assert_eq!(
+            RunePlaylists::new(path).sync_state().await?,
+            Some(b"{}".to_vec())
+        );
         Ok(())
     }
 
