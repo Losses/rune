@@ -62,8 +62,6 @@ void main() {
     VisualizerStatusResponse status(VisualizerRuntimeStatus runtime) =>
         VisualizerStatusResponse(
           runtime: runtime,
-          width: 640,
-          height: 480,
           targetFps: 60,
           measuredFps: 60,
           presetName: 'Scene',
@@ -77,7 +75,7 @@ void main() {
         status(
           const VisualizerRuntimeStatusRunning(
             adapter: 'GPU',
-            transport: VisualizerTransport.readback,
+            transport: VisualizerTransport.flutterShader,
           ),
         ),
       ),
@@ -88,7 +86,7 @@ void main() {
         status(
           const VisualizerRuntimeStatusStopped(
             adapter: 'GPU',
-            transport: VisualizerTransport.readback,
+            transport: VisualizerTransport.flutterShader,
           ),
         ),
       ),

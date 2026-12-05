@@ -426,3 +426,316 @@ async fn trace_builds(label: &str, db: &sea_orm::DatabaseConnection) -> Result<(
     }
     Ok(())
 }
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn local_snapshot_expiry(db: &sea_orm::DatabaseConnection, namespace: Uuid) -> Result<i64> {
+    use sea_orm::{
+        ConnectionTrait, ExprTrait,
+        sea_query::{Alias, Expr, Query},
+    };
+    let row = db
+        .query_one(
+            &Query::select()
+                .column(Alias::new("expires_at_ms"))
+                .from(Alias::new("sync_leases"))
+                .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+                .and_where(Expr::col(Alias::new("status")).eq(1))
+                .and_where(Expr::col(Alias::new("parent_lease")).is_null())
+                .and_where(Expr::col(Alias::new("descriptor")).is_not_null())
+                .limit(1)
+                .to_owned(),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing local snapshot lease"))?;
+    Ok(row.try_get_by_index(0)?)
+}
+
+/// Simulate an aging pin: slide the ready local snapshot lease (and its stored
+/// descriptor, atomically) to ~60s remaining so the next sink activity must
+/// renew it. Returns the backdate timestamp, or None if no ready lease exists.
+async fn backdate_local_snapshot(
+    db: &sea_orm::DatabaseConnection,
+    namespace: Uuid,
+) -> Result<Option<i64>> {
+    use sea_orm::{
+        ConnectionTrait, ExprTrait,
+        sea_query::{Alias, Expr, Query},
+    };
+    let row = db
+        .query_one(
+            &Query::select()
+                .column(Alias::new("id"))
+                .column(Alias::new("descriptor"))
+                .from(Alias::new("sync_leases"))
+                .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+                .and_where(Expr::col(Alias::new("status")).eq(1))
+                .and_where(Expr::col(Alias::new("parent_lease")).is_null())
+                .and_where(Expr::col(Alias::new("descriptor")).is_not_null())
+                .limit(1)
+                .to_owned(),
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: Vec<u8> = row.try_get_by_index(0)?;
+    let descriptor: Vec<u8> = row.try_get_by_index(1)?;
+    let now = now_ms();
+    let new_expiry = now + 60_000;
+    let mut json: serde_json::Value = serde_json::from_slice(&descriptor)?;
+    json["expires_unix_ms"] = serde_json::json!(new_expiry);
+    let rewritten = serde_json::to_vec(&json)?;
+    db.execute(
+        &Query::update()
+            .table(Alias::new("sync_leases"))
+            .value(Alias::new("expires_at_ms"), new_expiry)
+            .value(Alias::new("descriptor"), rewritten)
+            .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+            .and_where(Expr::col(Alias::new("id")).eq(id))
+            .to_owned(),
+    )
+    .await?;
+    Ok(Some(now))
+}
+
+/// Automated large-library regression against the real ORM sink and RuneModel.
+/// Generates >30,000 candidates committed as >5,000 small leaves; before the
+/// coalescing fix this deterministically failed with SyncError::StageQuota.
+/// Also proves the local snapshot pin renews during progress and bounded
+/// passes yield instead of timing out. Heavy in debug; prefer `--release`.
+#[tokio::test]
+#[ignore = "large ORM scale regression; run with --release -- --ignored"]
+async fn large_library_orm_sync_coalesces_and_renews() -> Result<()> {
+    let tracks = env::var("SYNC_SCALE_REGRESSION_TRACKS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8000usize);
+    let lib = Uuid::new_v4();
+    let source_actor = Uuid::new_v4();
+    let target_actor = Uuid::new_v4();
+    let source_sql = support::SqlLibrary::new(lib, source_actor).await?;
+    let target_sql = support::SqlLibrary::new(lib, target_actor).await?;
+    let source_library =
+        fixtures::open_library(source_sql.db.clone(), source_actor, Some(lib)).await?;
+    let dest = fixtures::open_library(target_sql.db.clone(), target_actor, Some(lib)).await?;
+    let source: support::Peer = Arc::new(source_library.endpoint());
+    let target: support::Peer = Arc::new(dest.endpoint());
+    let db = target_sql.db.clone();
+    let albums: Vec<_> = (0..20)
+        .map(|i| catalog_identity::parent(ParentKind::Album, &format!("Album {i}")))
+        .collect();
+    let artists: Vec<_> = (0..40)
+        .map(|i| catalog_identity::parent(ParentKind::Artist, &format!("Artist {i}")))
+        .collect();
+    let genres: Vec<_> = (0..8)
+        .map(|i| catalog_identity::parent(ParentKind::Genre, &format!("Genre {i}")))
+        .collect();
+    let playlists: Vec<_> = (0..10).map(|_| Uuid::new_v4()).collect();
+    for (i, id) in albums.iter().enumerate() {
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::Albums,
+                    id: *id,
+                },
+                Some(Payload::Album(Album {
+                    name: format!("Album {i}"),
+                    group: "A".into(),
+                })),
+            )
+            .await?;
+    }
+    for (i, id) in artists.iter().enumerate() {
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::Artists,
+                    id: *id,
+                },
+                Some(Payload::Artist(Artist {
+                    name: format!("Artist {i}"),
+                    group: "A".into(),
+                })),
+            )
+            .await?;
+    }
+    for (i, id) in genres.iter().enumerate() {
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::Genres,
+                    id: *id,
+                },
+                Some(Payload::Genre(Genre {
+                    name: format!("Genre {i}"),
+                    group: "G".into(),
+                })),
+            )
+            .await?;
+    }
+    for (i, id) in playlists.iter().enumerate() {
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::Playlists,
+                    id: *id,
+                },
+                Some(Payload::Playlist(Playlist {
+                    name: format!("Playlist {i}"),
+                    group: "P".into(),
+                })),
+            )
+            .await?;
+    }
+    for i in 0..tracks {
+        let track = Uuid::new_v4();
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::Tracks,
+                    id: track,
+                },
+                Some(Payload::Track(Track {
+                    extension: "ogg".into(),
+                    content_hash: Some(format!("{i:064x}")),
+                    content_size: Some(1234),
+                    duration: "180".to_owned().try_into().map_err(Error::msg)?,
+                    sample_rate: 44100,
+                    cover_art_id: None,
+                    metadata: vec![MetadataTag {
+                        id: Uuid::new_v4(),
+                        position: 0,
+                        key: "track_title".into(),
+                        value: format!("Track {i}"),
+                    }],
+                })),
+            )
+            .await?;
+        source
+            .write_local(
+                ObjectKey::track_album(track),
+                Some(Payload::TrackAlbum(TrackAlbum {
+                    track_id: track,
+                    album_id: albums[i % albums.len()],
+                    track_number: Some((i % 20 + 1) as i32),
+                })),
+            )
+            .await?;
+        let artist_id = artists[i % artists.len()];
+        let genre_id = genres[i % genres.len()];
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::FileArtists,
+                    id: catalog_identity::membership(track, ParentKind::Artist, artist_id),
+                },
+                Some(Payload::FileArtist(FileArtist {
+                    file_id: track,
+                    artist_id,
+                })),
+            )
+            .await?;
+        source
+            .write_local(
+                ObjectKey {
+                    collection: Collection::FileGenres,
+                    id: catalog_identity::membership(track, ParentKind::Genre, genre_id),
+                },
+                Some(Payload::FileGenre(FileGenre {
+                    file_id: track,
+                    genre_id,
+                })),
+            )
+            .await?;
+        if i % 10 == 0 {
+            source
+                .write_local(
+                    ObjectKey {
+                        collection: Collection::PlaylistEntries,
+                        id: Uuid::new_v4(),
+                    },
+                    Some(Payload::PlaylistEntry(PlaylistEntry {
+                        playlist_id: playlists[i % playlists.len()],
+                        track_id: track,
+                        position: i as i32,
+                    })),
+                )
+                .await?;
+        }
+    }
+    let source_records = source.head().await?.sequence;
+    assert!(source_records > 30_000, "need >30,000 candidates");
+    let mut limits = database_sync::session_limits();
+    limits.pages.max_scanned = 6;
+    limits.pages.max_bytes = 65536;
+    limits.apply.max_projection_items = 6;
+    limits.work.max_requests = 16;
+    limits.work.max_rows_scanned = 256;
+    let remote = sync::StorePeer(source.clone());
+    let mut coordinator = Coordinator::new(support::scope(), limits)?;
+    let mut yields = 0usize;
+    let mut steps = 0usize;
+    let mut backdated_at: Option<i64> = None;
+    let mut renewal_verified = false;
+    let started = Instant::now();
+    loop {
+        steps += 1;
+        anyhow::ensure!(steps < 2_000_000, "ORM scale session did not complete");
+        match coordinator
+            .advance(&*target, &*target, &*target, &remote, &*source)
+            .await?
+        {
+            SessionAdvance::Complete(_) => break,
+            SessionAdvance::BudgetExhausted => {
+                yields += 1;
+                coordinator.start_pass();
+            }
+            SessionAdvance::Incomplete => (),
+            SessionAdvance::Cancelled => anyhow::bail!("ORM scale session cancelled"),
+        }
+        // Only age the pin once a leaf has committed: the snapshot build phase
+        // can run for many steps, and rewriting the stored descriptor before
+        // `begin_reconciliation` would break its immutable-descriptor equality.
+        if backdated_at.is_none()
+            && steps > 100
+            && steps.is_multiple_of(256)
+            && media_files::Entity::find().count(&db).await? > 0
+        {
+            backdated_at = backdate_local_snapshot(&db, lib).await?;
+        }
+        if let Some(at) = backdated_at
+            && !renewal_verified
+        {
+            renewal_verified = local_snapshot_expiry(&db, lib).await? >= at + 500_000;
+        }
+    }
+    assert!(yields > 0, "expected bounded passes to yield");
+    assert!(
+        renewal_verified,
+        "ORM local pin was not renewed during progress"
+    );
+    assert_eq!(media_files::Entity::find().count(&db).await?, tracks as u64);
+    assert_eq!(
+        media_file_artists::Entity::find().count(&db).await?,
+        tracks as u64
+    );
+    assert_eq!(
+        media_file_genres::Entity::find().count(&db).await?,
+        tracks as u64
+    );
+    assert_eq!(
+        media_file_albums::Entity::find().count(&db).await?,
+        tracks as u64
+    );
+    println!(
+        "orm_scale tracks={tracks} source_records={source_records} steps={steps} yields={yields} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}

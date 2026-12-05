@@ -5,6 +5,7 @@ use fsio::self_test;
 use fsio::{DirEntryDetails, EntryKind, FileIoError, FsIo, FsNode, OpenMode, StorageLocation};
 use std::fs;
 use std::path as std_path;
+use tokio_util::sync::CancellationToken;
 
 fn std_fsio_in(temp: &tempfile::TempDir) -> (FsIo, std_path::PathBuf) {
     (FsIo::new(), temp.path().to_path_buf())
@@ -144,7 +145,7 @@ async fn std_walk_dir_finds_nested_files() {
     fsio.write(&root.join("x/y/f1"), b"1").await.unwrap();
     fsio.write(&root.join("f2"), b"2").await.unwrap();
 
-    let nodes = fsio.walk_dir(&root, false).unwrap().nodes;
+    let nodes = fsio.walk_dir(&root, false, None).unwrap().nodes;
     let names: Vec<_> = nodes.iter().map(|n| n.filename.as_str()).collect();
     assert!(names.contains(&"x"));
     assert!(names.contains(&"y"));
@@ -157,10 +158,25 @@ async fn std_walk_dir_of_an_empty_root_lists_only_the_root() {
     let temp = tempfile::tempdir().unwrap();
     let (fsio, root) = std_fsio_in(&temp);
 
-    let walk = fsio.walk_dir(&root, false).unwrap();
+    let walk = fsio.walk_dir(&root, false, None).unwrap();
     let listed: Vec<_> = walk.nodes.iter().map(|node| node.path.as_path()).collect();
     assert_eq!(listed, [root.as_path()]);
     assert!(walk.skipped.is_empty());
+}
+
+#[tokio::test]
+async fn std_walk_dir_fails_once_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fsio, root) = std_fsio_in(&temp);
+    fsio.write(&root.join("f1"), b"1").await.unwrap();
+
+    let token = CancellationToken::new();
+    let walk = fsio.walk_dir(&root, false, Some(&token)).unwrap();
+    assert_eq!(walk.nodes.len(), 2);
+
+    token.cancel();
+    let walk = fsio.walk_dir(&root, false, Some(&token));
+    assert!(matches!(walk, Err(FileIoError::Cancelled)), "{walk:?}");
 }
 
 #[cfg(unix)]
@@ -175,7 +191,7 @@ async fn std_walk_dir_errors_on_a_root_it_cannot_read() {
     fsio.create_dir_all(&locked).unwrap();
     fsio.write(&locked.join("track.ogg"), b"1").await.unwrap();
     fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
-    let walk = fsio.walk_dir(&locked, false);
+    let walk = fsio.walk_dir(&locked, false, None);
     fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
 
     assert!(
@@ -201,7 +217,7 @@ async fn std_walk_dir_reports_paths_that_are_not_unicode_apart() {
     let nested = root.join("nested").join(non_unicode_name("nested-", ""));
     fsio.write(&nested, b"4").await.unwrap();
 
-    let walk = fsio.walk_dir(&root, false).unwrap();
+    let walk = fsio.walk_dir(&root, false, None).unwrap();
     let mut listed: Vec<_> = walk.nodes.iter().map(|node| node.path.clone()).collect();
     listed.sort();
     assert_eq!(
@@ -231,7 +247,7 @@ async fn std_walk_dir_reports_a_root_link_that_is_not_unicode_alone() {
     symlink(&target, &link).unwrap();
 
     // walkdir enters a root link even when it does not follow links.
-    let walk = fsio.walk_dir(&link, false).unwrap();
+    let walk = fsio.walk_dir(&link, false, None).unwrap();
     assert!(walk.nodes.is_empty());
     assert_eq!(walk.skipped, [link]);
 }
@@ -329,7 +345,7 @@ async fn std_errors_on_missing_paths() {
     assert!(fsio.is_file(&missing).await.is_err());
     assert!(fsio.is_dir(&missing).await.is_err());
     assert!(!fsio.exists(&missing).unwrap());
-    let walk = fsio.walk_dir(&missing, false);
+    let walk = fsio.walk_dir(&missing, false, None);
     assert!(
         matches!(&walk, Err(FileIoError::Io(error)) if error.kind() == ErrorKind::NotFound),
         "{walk:?}"
@@ -503,7 +519,7 @@ async fn noop_stub_contract() {
     assert!(!fsio.is_file(path).await.unwrap());
     assert!(!fsio.is_dir(path).await.unwrap());
     assert!(fsio.read_dir(path).await.unwrap().is_empty());
-    assert!(fsio.walk_dir(path, false).unwrap().nodes.is_empty());
+    assert!(fsio.walk_dir(path, false, None).unwrap().nodes.is_empty());
 
     fsio.create_dir_all(path).unwrap();
     fsio.remove_file(path).await.unwrap();

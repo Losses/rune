@@ -5,6 +5,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../utils/playing_item.dart';
+import '../widgets/visualizer/engine/tier_frame_pace.dart';
 import '../utils/settings_manager.dart';
 import '../utils/theme_color_manager.dart';
 import '../bindings/bindings.dart';
@@ -125,6 +126,13 @@ class PlaybackStatusProvider with ChangeNotifier {
 
   bool _hasPendingNotification = false;
 
+  /// A notification of a new playback position, waiting for the tier's next
+  /// frame ([_scheduleNotification]).
+  Timer? _positionNotification;
+
+  /// The frames the visualizer and the spectrum draw on T0 and T1.
+  final TierFramePace _framePace;
+
   /// What the library of an item declares about its color; available when it
   /// declares nothing.
   final RequestCapability Function(PlayingItem item) _colorCapability;
@@ -132,8 +140,10 @@ class PlaybackStatusProvider with ChangeNotifier {
   PlaybackStatusProvider({
     Stream<RustSignalPack<PlaybackStatus>>? statusStream,
     RequestCapability Function(PlayingItem item)? colorCapability,
+    TierFramePace? framePace,
   }) : _colorCapability =
-           colorCapability ?? ((_) => const RequestCapabilityAvailable()) {
+           colorCapability ?? ((_) => const RequestCapabilityAvailable()),
+       _framePace = framePace ?? TierFramePace.shared {
     statusSubscription = (statusStream ?? PlaybackStatus.rustSignalStream)
         .listen(_updatePlaybackStatus);
   }
@@ -141,6 +151,7 @@ class PlaybackStatusProvider with ChangeNotifier {
   @override
   void dispose() {
     super.dispose();
+    _positionNotification?.cancel();
     statusSubscription.cancel();
   }
 
@@ -148,7 +159,28 @@ class PlaybackStatusProvider with ChangeNotifier {
   // the next frame. That frame is asked for here: when nothing else draws, a
   // post-frame callback would wait, and the page would show the old status
   // until something else drew.
-  void _scheduleNotification() {
+  //
+  // A new position alone, ten times a second while playing, waits while the
+  // visualizer or the spectrum sleeps between the frames it draws on T0 and
+  // T1 (TierFramePace), and is drawn with their next frame, at most 50 ms
+  // after it arrived at 20 fps. Asked for at once it took a frame between
+  // theirs, one more frame to raster and composite when the GPU had none to
+  // spare. Anything else (a pause, a new track) still draws at once.
+  void _scheduleNotification({required bool positionOnly}) {
+    if (positionOnly) {
+      final wait = _framePace.untilTickersWake();
+      if (wait != null) {
+        if (!_hasPendingNotification) {
+          _positionNotification ??= Timer(wait, () {
+            _positionNotification = null;
+            _scheduleNotification(positionOnly: false);
+          });
+        }
+        return;
+      }
+    }
+    _positionNotification?.cancel();
+    _positionNotification = null;
     if (!_hasPendingNotification) {
       _hasPendingNotification = true;
       SchedulerBinding.instance.scheduleFrameCallback((_) {
@@ -170,6 +202,10 @@ class PlaybackStatusProvider with ChangeNotifier {
 
     if (previousState != tempState) {
       final bool isNewTrack = _playbackStatusState.item != newStatus.item;
+      final moved = PlaybackStatusState.from(previousState)
+        ..progressSeconds = tempState.progressSeconds
+        ..progressPercentage = tempState.progressPercentage;
+      final positionOnly = moved == tempState;
 
       _playbackStatusState.state = newStatus.state;
 
@@ -208,7 +244,7 @@ class PlaybackStatusProvider with ChangeNotifier {
         }
       }
 
-      _scheduleNotification();
+      _scheduleNotification(positionOnly: positionOnly);
     }
   }
 

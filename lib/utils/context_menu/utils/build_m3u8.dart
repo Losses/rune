@@ -5,12 +5,30 @@ import '../../../widgets/track_list/utils/internal_media_file.dart';
 
 import '../../api/fetch_playlist_occurrences.dart';
 import '../../api/query_mix_tracks.dart';
+import '../../api/request_failure.dart';
 import '../../build_query.dart';
 import '../../query_list.dart';
 
 /// Page size used when reading tracks for M3U8 export.
 /// Must stay within `list_occurrences`'s `1..=128` page size bound.
 const int m3u8ExportPageSize = 100;
+
+/// Requests M3U8 text from a library that formats its own track locations.
+Future<String> buildCollectionM3u8(CollectionType type, int id) async {
+  final response = await awaitResponse(
+    'BuildCollectionM3u8Request',
+    BuildCollectionM3u8Response.rustSignalStream,
+    // The hub bounds the whole paginated export and returns a failure if it expires.
+    timeout: null,
+    responseCallId: (response) => response.message.callId?.toInt(),
+    send: (callId) => BuildCollectionM3u8Request(
+      collectionType: type,
+      collectionId: id,
+      callId: callId,
+    ).sendSignalToRust(),
+  );
+  return response.message.contents;
+}
 
 /// Builds an M3U8 playlist string containing every track path in the
 /// collection, paging until the collection ends.

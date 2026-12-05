@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -43,11 +43,15 @@ use tower_governor::{
     GovernorLayer, governor::GovernorConfigBuilder, key_extractor::PeerIpKeyExtractor,
 };
 
-use ::discovery::{DiscoveryParams, client::parse_certificate, ssl::generate_self_signed_cert};
+use ::discovery::{
+    DiscoveryParams, client::parse_certificate, ssl::generate_self_signed_cert, utils::DeviceInfo,
+};
 
 use crate::{
     library_pool::LibraryHandle,
-    messages::{LibraryContentChanged, PeerLibrary},
+    messages::{
+        LibraryContentChanged, MediaServerFailure, MediaServerStatus, MediaServerStatusUpdated,
+    },
     node::NodeContext,
     server::{
         AppState, ServerState,
@@ -188,13 +192,60 @@ impl JwtClaims {
     }
 }
 
+const STATUS_STOPPED: u8 = 0;
+const STATUS_STARTING: u8 = 1;
+const STATUS_RUNNING: u8 = 2;
+
+fn status_to_u8(status: MediaServerStatus) -> u8 {
+    match status {
+        MediaServerStatus::Stopped => STATUS_STOPPED,
+        MediaServerStatus::Starting => STATUS_STARTING,
+        MediaServerStatus::Running => STATUS_RUNNING,
+    }
+}
+
+fn status_from_u8(value: u8) -> MediaServerStatus {
+    match value {
+        STATUS_STARTING => MediaServerStatus::Starting,
+        STATUS_RUNNING => MediaServerStatus::Running,
+        _ => MediaServerStatus::Stopped,
+    }
+}
+
+fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+pub(crate) fn classify_server_start_error(error: &anyhow::Error, port: u16) -> MediaServerFailure {
+    if is_addr_in_use(error) {
+        MediaServerFailure::ServerPortInUse { port }
+    } else {
+        MediaServerFailure::ServerStartFailed
+    }
+}
+
+pub(crate) fn classify_broadcast_start_error(error: &anyhow::Error) -> MediaServerFailure {
+    if is_addr_in_use(error) {
+        MediaServerFailure::BroadcastPortInUse {
+            port: ::discovery::protocol::MULTICAST_PORT,
+        }
+    } else {
+        MediaServerFailure::BroadcastStartFailed
+    }
+}
+
 #[derive(Debug)]
 pub struct ServerManager {
     node: Weak<NodeContext>,
     server_handle: Mutex<Option<JoinHandle<()>>>,
+    startup_handle: Mutex<Option<JoinHandle<()>>>,
     start_lock: Mutex<()>,
     addr: Mutex<Option<SocketAddr>>,
-    is_running: AtomicBool,
+    status: AtomicU8,
     shutdown_handle: Mutex<Option<Handle>>,
     sync_cancel: Mutex<Option<tokio_util_sync::CancellationToken>>,
     sync_handle: Mutex<Option<JoinHandle<()>>>,
@@ -202,6 +253,7 @@ pub struct ServerManager {
     sync_auth: Mutex<Option<SyncAuth>>,
     watch_cancel: Mutex<Option<tokio_util_sync::CancellationToken>>,
     watch_handle: Mutex<Option<JoinHandle<()>>>,
+    discovery_device_info: Mutex<Option<Arc<RwLock<DeviceInfo>>>>,
     remote_control_cancel: StdMutex<tokio_util_sync::CancellationToken>,
     certificate: String,
     private_key: String,
@@ -209,13 +261,15 @@ pub struct ServerManager {
 }
 
 impl ServerManager {
-    /// Fetch the owned libraries advertised by a trusted paired device.
-    pub async fn list_peer_libraries(
+    /// Fetch the owned libraries advertised by a trusted paired device, along with
+    /// whether the peer allows this device to control its playback.
+    pub(crate) async fn list_peer_libraries(
         &self,
         fingerprint: &str,
-    ) -> Result<Vec<PeerLibrary>, RemoteConnectError> {
+    ) -> Result<super::libraries::PeerLibrariesListing, RemoteConnectError> {
         let node = self.node().map_err(token_error)?;
-        super::libraries::list_peer_libraries(&node, &self.private_key, fingerprint).await
+        super::libraries::list_peer_libraries_with_control(&node, &self.private_key, fingerprint)
+            .await
     }
 
     pub fn node(&self) -> Result<Arc<NodeContext>> {
@@ -239,9 +293,10 @@ impl ServerManager {
         Ok(Self {
             node: Arc::downgrade(&node),
             server_handle: Mutex::new(None),
+            startup_handle: Mutex::new(None),
             start_lock: Mutex::new(()),
             addr: Mutex::new(None),
-            is_running: AtomicBool::new(false),
+            status: AtomicU8::new(STATUS_STOPPED),
             shutdown_handle: Mutex::new(None),
             sync_cancel: Mutex::new(None),
             sync_handle: Mutex::new(None),
@@ -249,6 +304,7 @@ impl ServerManager {
             sync_auth: Mutex::new(None),
             watch_cancel: Mutex::new(None),
             watch_handle: Mutex::new(None),
+            discovery_device_info: Mutex::new(None),
             remote_control_cancel: StdMutex::new(tokio_util_sync::CancellationToken::new()),
             certificate,
             private_key,
@@ -268,7 +324,45 @@ impl ServerManager {
         discovery_params: DiscoveryParams,
         broadcast: bool,
     ) -> pin::Pin<Box<dyn future::Future<Output = Result<()>> + Send>> {
-        Box::pin(self.serve(addr, discovery_params, broadcast))
+        Box::pin(self.serve(addr, discovery_params, broadcast, false))
+    }
+
+    /// Starts the media server asynchronously during node startup without blocking
+    /// initialization. Marks the server as [`MediaServerStatus::Starting`] before returning
+    /// and broadcasts [`MediaServerStatusUpdated`] when startup succeeds or fails.
+    pub async fn spawn_startup(self: &Arc<Self>, node: Arc<NodeContext>, broadcast: bool) {
+        self.set_status(MediaServerStatus::Starting, false, None);
+        let manager = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let result = async {
+                let device_info = node.device_info().await?;
+                manager
+                    .clone()
+                    .serve(
+                        ([0, 0, 0, 0], ::discovery::endpoint::DEFAULT_DEVICE_PORT).into(),
+                        DiscoveryParams { device_info },
+                        broadcast,
+                        true,
+                    )
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                log::warn!("Could not start the media server: {error:#}");
+                let failure = (!node.token.is_cancelled()).then(|| {
+                    classify_server_start_error(&error, ::discovery::endpoint::DEFAULT_DEVICE_PORT)
+                });
+                manager.set_status(MediaServerStatus::Stopped, false, failure);
+            }
+        });
+        *self.startup_handle.lock().await = Some(handle);
+    }
+
+    /// Waits for any in-flight background startup task to settle.
+    pub async fn wait_startup(&self) {
+        if let Some(handle) = self.startup_handle.lock().await.take() {
+            let _ = handle.await;
+        }
     }
 
     async fn serve(
@@ -276,14 +370,46 @@ impl ServerManager {
         addr: SocketAddr,
         discovery_params: DiscoveryParams,
         broadcast: bool,
+        emit_startup_failure: bool,
     ) -> Result<()> {
         let node = self.node()?;
         let _start_guard = self.start_lock.lock().await;
         anyhow::ensure!(!node.token.is_cancelled(), "node is shutting down");
-        self.start_worker().await?;
-        if self.is_running.load(Ordering::SeqCst) {
+        if self.is_running() {
             return Err(anyhow::anyhow!("Server already running"));
         }
+        self.set_status(MediaServerStatus::Starting, false, None);
+        let outcome = self
+            .serve_inner(
+                &node,
+                addr,
+                discovery_params,
+                broadcast,
+                emit_startup_failure,
+            )
+            .await;
+        if let Err(error) = outcome {
+            if !emit_startup_failure {
+                self.set_status(MediaServerStatus::Stopped, false, None);
+            }
+            return Err(error);
+        }
+        if node.token.is_cancelled() {
+            self.stop().await?;
+            anyhow::bail!("node is shutting down");
+        }
+        Ok(())
+    }
+
+    async fn serve_inner(
+        self: &Arc<Self>,
+        node: &Arc<NodeContext>,
+        addr: SocketAddr,
+        discovery_params: DiscoveryParams,
+        broadcast: bool,
+        emit_startup_failure: bool,
+    ) -> Result<()> {
+        self.start_worker().await?;
         let mut device_info = discovery_params.device_info.clone();
         let websocket_service = node.websocket_service.clone();
 
@@ -292,12 +418,14 @@ impl ServerManager {
         });
 
         let watch_cancel = tokio_util_sync::CancellationToken::new();
+        let discovery_device_info = Arc::new(RwLock::new(discovery_params.device_info));
+        *self.discovery_device_info.lock().await = Some(Arc::clone(&discovery_device_info));
         let server_state = Arc::new(ServerState {
-            node: Arc::downgrade(&node),
+            node: Arc::downgrade(node),
             session_cancel: watch_cancel.clone(),
             app_state: app_state.clone(),
             websocket_service: websocket_service.clone(),
-            discovery_device_info: Arc::new(RwLock::new(discovery_params.device_info)),
+            discovery_device_info,
             permission_manager: node.permission_manager.clone(),
             device_scanner: node.device_scanner.clone(),
         });
@@ -442,6 +570,7 @@ impl ServerManager {
             }
         }));
         *self.watch_cancel.lock().await = Some(watch_cancel);
+        let mut broadcast_failure = None;
         if !node.device_scanner.is_listening().await
             && let Err(error) = node
                 .device_scanner
@@ -449,8 +578,12 @@ impl ServerManager {
                 .await
         {
             log::warn!("Could not start paired-device discovery: {error}");
+            if broadcast {
+                broadcast_failure = Some(classify_broadcast_start_error(&error));
+            }
         }
         if broadcast
+            && broadcast_failure.is_none()
             && !node.device_scanner.is_announcing().await
             && let Err(error) = node
                 .device_scanner
@@ -458,15 +591,18 @@ impl ServerManager {
                 .await
         {
             log::warn!("Could not announce paired-device service: {error}");
+            broadcast_failure = Some(classify_broadcast_start_error(&error));
         }
+        let broadcasting = node.device_scanner.is_announcing().await;
+        let startup_failure = if emit_startup_failure && !node.token.is_cancelled() {
+            broadcast_failure
+        } else {
+            None
+        };
         *self.server_handle.lock().await = Some(server_handle);
         *self.addr.lock().await = Some(addr);
         *self.shutdown_handle.lock().await = Some(shutdown_handle);
-        self.is_running.store(true, Ordering::SeqCst);
-        if node.token.is_cancelled() {
-            self.stop().await?;
-            anyhow::bail!("node is shutting down");
-        }
+        self.set_status(MediaServerStatus::Running, broadcasting, startup_failure);
         Ok(())
     }
 
@@ -534,7 +670,7 @@ impl ServerManager {
 
     pub async fn stop(&self) -> Result<()> {
         let node = self.node()?;
-        if !self.is_running.load(Ordering::SeqCst) {
+        if !self.is_running() {
             return Err(anyhow::anyhow!("Server not running"));
         }
 
@@ -561,9 +697,10 @@ impl ServerManager {
 
         node.device_scanner.stop_announcements().await;
         node.device_scanner.stop_listening().await;
+        *self.discovery_device_info.lock().await = None;
         *self.addr.lock().await = None;
         *self.shutdown_handle.lock().await = None;
-        self.is_running.store(false, Ordering::SeqCst);
+        self.set_status(MediaServerStatus::Stopped, false, None);
 
         match first_error {
             Some(error) => Err(error),
@@ -711,8 +848,28 @@ impl ServerManager {
         ))
     }
 
+    pub fn status(&self) -> MediaServerStatus {
+        status_from_u8(self.status.load(Ordering::SeqCst))
+    }
+
     pub fn is_running(&self) -> bool {
-        self.is_running.load(Ordering::SeqCst)
+        self.status() == MediaServerStatus::Running
+    }
+
+    fn set_status(
+        &self,
+        status: MediaServerStatus,
+        broadcasting: bool,
+        startup_failure: Option<MediaServerFailure>,
+    ) {
+        self.status.store(status_to_u8(status), Ordering::SeqCst);
+        if let Ok(node) = self.node() {
+            node.broadcaster.broadcast(&MediaServerStatusUpdated {
+                status,
+                broadcasting,
+                startup_failure,
+            });
+        }
     }
 
     /// The token open remote-control sessions end on. A session takes it before it reads the
@@ -743,14 +900,45 @@ impl ServerManager {
         };
         if !enabled {
             node.device_scanner.stop_announcements().await;
+            self.set_status(self.status(), false, None);
         } else if !node.device_scanner.is_announcing().await {
             let mut device_info = node.device_info().await?;
             device_info.api_port = addr.port();
+            if let Some(info_lock) = self.discovery_device_info.lock().await.clone() {
+                *info_lock.write().await = device_info.clone();
+            }
             node.device_scanner
                 .start_announcements(device_info, Duration::from_secs(3), None)
                 .await?;
+            self.set_status(self.status(), true, None);
         }
         Ok(())
+    }
+
+    /// Persists a new local device alias and updates the running server and
+    /// active multicast announcements immediately.
+    pub async fn update_device_alias(&self, new_alias: &str) -> Result<String> {
+        let trimmed = new_alias.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Device alias cannot be empty");
+        }
+        let node = self.node()?;
+        let config_path = Path::new(&*node.config_path);
+        update_alias(config_path, trimmed).await?;
+
+        let info_lock = self.discovery_device_info.lock().await.clone();
+        if let Some(info_lock) = info_lock {
+            let updated = {
+                let mut info = info_lock.write().await;
+                info.alias = trimmed.to_owned();
+                info.clone()
+            };
+            node.device_scanner
+                .update_announcement_device_info(&updated)
+                .await;
+        }
+
+        Ok(trimmed.to_owned())
     }
 
     pub async fn get_address(&self) -> Option<SocketAddr> {
@@ -936,6 +1124,7 @@ mod lifecycle_tests {
     use std::net::SocketAddr;
     use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
     use tokio::net::TcpSocket;
     use tokio::task;
     use tokio::time as tokio_time;
@@ -1575,6 +1764,7 @@ mod lifecycle_tests {
         let peer = fixture(dir.path()).await?;
         for name in [
             "ListLocalLibrariesRequest",
+            "GetOnlineLyricsRequest",
             "SetOnlineLyricsRequest",
             "SyncShareLibraryRequest",
             "ListPeerLibrariesRequest",
@@ -6136,6 +6326,7 @@ mod lifecycle_tests {
             alias: library.alias.clone(),
             connection: library.connection,
             sync: library.sync,
+            kind: library.kind,
         };
         let response = request
             .handle(
@@ -6311,7 +6502,7 @@ mod lifecycle_tests {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &replica
                 .global_params
                 .test_library()
@@ -6369,6 +6560,132 @@ mod lifecycle_tests {
             Some(RequestFailureCause::RemoteOpenFailed {
                 kind: LibraryOpenErrorKind::RemoteUnreachable
             })
+        );
+        for manager in [&a, &b, &replica] {
+            manager.stop_worker().await?;
+            manager.global_params.node.token.cancel();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replica_metadata_pass_reports_measured_progress_and_completion() -> Result<()> {
+        #[derive(Default)]
+        struct Capture {
+            progress: StdMutex<Vec<(u64, Option<u64>)>>,
+            retrying: StdMutex<Vec<bool>>,
+        }
+        impl Broadcaster for Capture {
+            fn broadcast(&self, message: &dyn RinfRustSignal) {
+                if let Some(progress) = message
+                    .as_any()
+                    .downcast_ref::<PeerMetadataSyncProgressUpdated>()
+                {
+                    self.progress
+                        .lock()
+                        .unwrap()
+                        .push((progress.applied, progress.total));
+                }
+                if let Some(status) = message
+                    .as_any()
+                    .downcast_ref::<PeerMetadataSyncStatusUpdated>()
+                {
+                    self.retrying.lock().unwrap().push(status.retrying);
+                }
+            }
+        }
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let library_id = Uuid::new_v4();
+        let a = fixture_with_library(first.path(), library_id).await?;
+        let capture = Arc::new(Capture::default());
+        let b = fixture_with_broadcaster(
+            second.path(),
+            Uuid::new_v4(),
+            Duration::from_secs(300),
+            capture.clone(),
+        )
+        .await?;
+        let fingerprint = info(&a).await?.fingerprint;
+        // The fixture library already carries candidates of its own, so the
+        // snapshot total is measured rather than assumed.
+        let baseline = {
+            use sea_orm::{ConnectionTrait, DbBackend, Statement};
+            a.global_params
+                .test_library()
+                .main_db
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT COUNT(*) FROM sync_candidates".to_owned(),
+                ))
+                .await?
+                .map(|row| row.try_get_by_index::<i64>(0))
+                .transpose()?
+                .unwrap_or(0) as u64
+        };
+        let expected_total = baseline + 24;
+        for i in 0..24u128 {
+            a.global_params
+                .test_library()
+                .library_sync
+                .write_local(
+                    ObjectKey {
+                        collection: Collection::Tracks,
+                        id: Uuid::from_u128(500 + i),
+                    },
+                    Some(Payload::Track(Track {
+                        extension: "ogg".into(),
+                        content_hash: None,
+                        content_size: None,
+                        duration: "1".to_owned().try_into().unwrap(),
+                        sample_rate: 44100,
+                        cover_art_id: None,
+                        metadata: Vec::new(),
+                    })),
+                )
+                .await?;
+        }
+        let addr = paired_full(&a, &b).await?;
+        a.stop_worker().await?;
+        b.stop_worker().await?;
+        let listed = request_peer_libraries(&b, &fingerprint).await?;
+        request_add_library(&b, &fingerprint, &listed.libraries[0]).await?;
+        let replica = fixture_open_replica(&b, library_id).await?;
+        replica
+            .global_params
+            .cert_validator
+            .read()
+            .await
+            .replace_hosts_for_fingerprint(&fingerprint, vec![format!("127.0.0.1:{}", addr.port())])
+            .await?;
+        replica.manager.start_worker().await?;
+        wait_until("measured replica progress and a settled pass", || async {
+            let measured = !capture.progress.lock().unwrap().is_empty();
+            let settled = capture.retrying.lock().unwrap().last() == Some(&false);
+            Ok((measured && settled).then_some(()))
+        })
+        .await?;
+        let progress = capture.progress.lock().unwrap().clone();
+        assert!(!progress.is_empty(), "no measured progress was broadcast");
+        let mut applied = 0;
+        for (count, total) in &progress {
+            assert_eq!(
+                *total,
+                Some(expected_total),
+                "the snapshot total must be exact"
+            );
+            assert!(*count >= applied, "the applied count regressed");
+            assert!(*count <= expected_total, "the applied count overshot");
+            applied = *count;
+        }
+        assert_eq!(
+            applied, expected_total,
+            "every candidate must be counted once"
+        );
+        assert_eq!(
+            capture.retrying.lock().unwrap().last(),
+            Some(&false),
+            "completion must be reported so the UI can settle"
         );
         for manager in [&a, &b, &replica] {
             manager.stop_worker().await?;
@@ -6676,6 +6993,7 @@ mod lifecycle_tests {
                     added: false,
                     connection: DeviceConnectionLevel::ViewEdit,
                     sync: DeviceSyncLevel::PullPush,
+                    kind: PeerLibraryKind::Native,
                 },
             ),
         )
@@ -6868,6 +7186,7 @@ mod lifecycle_tests {
                 added: false,
                 connection: DeviceConnectionLevel::ViewEdit,
                 sync: DeviceSyncLevel::PullPush,
+                kind: PeerLibraryKind::Native,
             },
         )
         .await?;
@@ -6957,6 +7276,7 @@ mod lifecycle_tests {
             added: false,
             connection: DeviceConnectionLevel::ViewEdit,
             sync: DeviceSyncLevel::PullPush,
+            kind: PeerLibraryKind::Native,
         };
         request_add_library(&b, &fingerprint, &peer_library).await?;
         let original = scan_held_track(&a, library_id, "first.ogg").await?;
@@ -7191,7 +7511,7 @@ mod lifecycle_tests {
                     missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                     cancel_token: None,
                 },
-                |_| {},
+                |_, _| {},
                 &b.global_params.test_library().library_sync.record_store(),
             )
             .await?;
@@ -8125,7 +8445,7 @@ mod lifecycle_tests {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &params.test_library().library_sync.record_store(),
         )
         .await?;

@@ -266,6 +266,138 @@ pub struct LocalPageRead<M: SyncModel> {
     pub origins: Vec<JournalOriginEntry>,
 }
 
+struct BufferedCandidate<M: SyncModel> {
+    tag: Vec<u8>,
+    candidate: protocol::Candidate<M>,
+    body: Vec<u8>,
+    digest: Vec<u8>,
+    state: i64,
+}
+struct BufferedJournalRow {
+    sequence: i64,
+    state: i64,
+    tag: Vec<u8>,
+    event_digest: Vec<u8>,
+    event_manifest: Vec<u8>,
+    anchor_after: Vec<u8>,
+}
+/// Pure-CPU encoding work for one authored key event, planned by the sequential
+/// state pass and carried out without touching the database.
+struct PendingEncode<M: SyncModel> {
+    sequence: i64,
+    state: i64,
+    collection: M::Collection,
+    tag: Vec<u8>,
+    candidate: Option<protocol::Candidate<M>>,
+    event: protocol::Event<M>,
+}
+struct EncodedItem<M: SyncModel> {
+    sequence: i64,
+    state: i64,
+    collection: M::Collection,
+    tag: Vec<u8>,
+    candidate: Option<BufferedCandidate<M>>,
+    event_digest: protocol::Digest,
+    manifest: protocol::ManifestRef,
+    fragments: Vec<protocol::Fragment>,
+}
+fn encode_one<M: SyncModel>(namespace: Uuid, item: PendingEncode<M>) -> Result<EncodedItem<M>> {
+    let PendingEncode {
+        sequence,
+        state,
+        collection,
+        tag,
+        candidate,
+        event,
+    } = item;
+    let candidate = match candidate {
+        Some(candidate) => {
+            let body = protocol::canonical_candidate(&candidate)?;
+            let digest = protocol::candidate_digest_bytes(&body)?;
+            Some(BufferedCandidate {
+                tag: tag.clone(),
+                candidate,
+                body,
+                digest: digest.to_vec(),
+                state,
+            })
+        }
+        None => None,
+    };
+    let event_bytes = protocol::canonical_event(&event)?;
+    let event_digest = protocol::event_digest_bytes(&event_bytes)?;
+    ensure!(
+        !namespace.is_nil() && (event_bytes.len() as u64) <= protocol::MAX_LOGICAL_BYTES,
+        "key event exceeds logical size limit"
+    );
+    let (manifest, fragments) = crate::causal_manifests::fragment_body(
+        protocol::ManifestKind::KeyEvent,
+        &event_bytes,
+        1,
+        1024 * 1024,
+    )?;
+    Ok(EncodedItem {
+        sequence,
+        state,
+        collection,
+        tag,
+        candidate,
+        event_digest,
+        manifest,
+        fragments,
+    })
+}
+/// Encode planned items in input order, spreading large batches over contiguous
+/// chunks on scoped threads. The first failure in input order is the one returned.
+fn encode_pending<M: SyncModel>(
+    namespace: Uuid,
+    pending: Vec<PendingEncode<M>>,
+) -> Result<Vec<EncodedItem<M>>> {
+    const PARALLEL_MIN_ITEMS: usize = 32;
+    const MAX_WORKERS: usize = 8;
+    if pending.len() < PARALLEL_MIN_ITEMS {
+        return pending
+            .into_iter()
+            .map(|item| encode_one(namespace, item))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_WORKERS);
+    let chunk_len = pending.len().div_ceil(workers);
+    let total = pending.len();
+    let mut source = pending.into_iter();
+    let mut chunks: Vec<Vec<PendingEncode<M>>> = Vec::with_capacity(workers);
+    loop {
+        let chunk: Vec<PendingEncode<M>> = source.by_ref().take(chunk_len).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|item| encode_one(namespace, item))
+                        .collect::<Result<Vec<EncodedItem<M>>>>()
+                })
+            })
+            .collect();
+        let mut encoded = Vec::with_capacity(total);
+        for handle in handles {
+            let part = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("batch encoding worker panicked"))??;
+            encoded.extend(part);
+        }
+        Ok(encoded)
+    })
+}
 struct DeltaApply<'a, M: SyncModel> {
     delta: &'a protocol::MergeDelta<M>,
     event: &'a protocol::Event<M>,
@@ -784,7 +916,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     key.id.as_bytes().to_vec().into(),
                     revision.actor.as_bytes().to_vec().into(),
                     i64::try_from(revision.counter)?.into(),
-                    bytes.into(),
+                    crate::body_codec::encode(&bytes).into(),
                     candidate_digest.to_vec().into(),
                     state.into(),
                     state.into(),
@@ -817,8 +949,7 @@ impl<M: SyncModel> CausalReplica<M> {
             1,
             1024 * 1024,
         )?;
-        crate::causal_manifests::publish_on(
-            tx,
+        let children = crate::causal_manifests::validate_admission(
             self.namespace,
             &manifest,
             &fragments,
@@ -827,6 +958,13 @@ impl<M: SyncModel> CausalReplica<M> {
                 protocol::decode_event::<M>(bytes)?;
                 Ok(vec![])
             },
+        )?;
+        crate::causal_manifests::publish_locked_on(
+            tx,
+            self.namespace,
+            &manifest,
+            &fragments,
+            children,
         )
         .await?;
         let q = Query::insert()
@@ -904,6 +1042,438 @@ impl<M: SyncModel> CausalReplica<M> {
         value: Option<M::Payload>,
     ) -> Result<protocol::Record<M>> {
         self.author_on(tx, key, value).await
+    }
+    /// Author one local assignment without re-acquiring the namespace writer
+    /// lock; the caller must already hold `lock_on` for this namespace.
+    pub async fn author_locked_on(
+        &self,
+        tx: &DatabaseTransaction,
+        key: protocol::ObjectKey<M>,
+        value: Option<M::Payload>,
+    ) -> Result<protocol::Record<M>> {
+        Ok(self
+            .write_observed_locked_on(tx, key, value, protocol::Observed::AllCurrent)
+            .await?
+            .record)
+    }
+    /// Author a batch of local assignments in one pass, acquiring the namespace
+    /// writer lock once for the entire batch.
+    pub async fn author_batch_on(
+        &self,
+        tx: &DatabaseTransaction,
+        items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
+    ) -> Result<Vec<CommandResult<M>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::causal_leases::lock_on(tx, self.namespace).await?;
+        self.author_batch_locked_on(tx, items).await
+    }
+    /// Author a batch of local assignments in one pass, skipping any `Some(v)`
+    /// whose current winning value already equals `v`. Returns `Some(result)`
+    /// for authored items and `None` for skipped unchanged items.
+    pub async fn author_batch_if_changed_on(
+        &self,
+        tx: &DatabaseTransaction,
+        items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
+    ) -> Result<Vec<Option<CommandResult<M>>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::causal_leases::lock_on(tx, self.namespace).await?;
+        self.author_batch_locked_inner(tx, items, true).await
+    }
+    /// Author a batch of local assignments in one pass while the caller holds
+    /// the namespace writer lock. All items share one metadata read and one
+    /// batched flush, producing exactly the stored state of sequential
+    /// [`Self::author_on`] calls in separate transactions.
+    pub async fn author_batch_locked_on(
+        &self,
+        tx: &DatabaseTransaction,
+        items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
+    ) -> Result<Vec<CommandResult<M>>> {
+        let results = self.author_batch_locked_inner(tx, items, false).await?;
+        Ok(results.into_iter().flatten().collect())
+    }
+    async fn author_batch_locked_inner(
+        &self,
+        tx: &DatabaseTransaction,
+        items: Vec<(protocol::ObjectKey<M>, Option<M::Payload>)>,
+        skip_unchanged: bool,
+    ) -> Result<Vec<Option<CommandResult<M>>>> {
+        use protocol::{Candidate, Dot, Event, KeyDelta, ProjectionChange, Revision};
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (identity, meta) = self.meta_on(tx).await?;
+        let mut head = meta.head;
+        let mut state_seq = meta.state_seq;
+        let initial_revision = u64::try_from(meta.revision_counter)?;
+        let mut revision_counter = initial_revision;
+        let mut old_anchor: [u8; 32] = meta
+            .head_anchor
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid anchor"))?;
+        // Pre-fetch all live candidates for keys in this batch in bulk per collection.
+        let mut by_collection: collections::BTreeMap<&'static str, collections::BTreeSet<Uuid>> =
+            collections::BTreeMap::new();
+        for (key, value) in &items {
+            ensure!(!key.id.is_nil(), "nil object UUID");
+            M::validate(key, value)?;
+            let tag = M::collection_tag(&key.collection);
+            ensure!(
+                M::collection_from_tag(tag) == Some(key.collection.clone()),
+                "invalid collection tag"
+            );
+            by_collection.entry(tag).or_default().insert(key.id);
+        }
+        let mut prefetched: collections::BTreeMap<(Vec<u8>, Uuid), Vec<Candidate<M>>> =
+            collections::BTreeMap::new();
+        for (tag, ids) in &by_collection {
+            let id_vec: Vec<Uuid> = ids.iter().copied().collect();
+            let grouped = crate::causal_candidates::live_for_objects_on(
+                tx,
+                self.namespace,
+                tag.as_bytes(),
+                state_seq,
+                &id_vec,
+            )
+            .await?;
+            let tag_bytes = tag.as_bytes().to_vec();
+            for (obj_id, rows) in grouped {
+                let mut decoded = Vec::with_capacity(rows.len());
+                let mut bytes = 0_usize;
+                for row in rows {
+                    bytes = bytes
+                        .checked_add(
+                            row.body
+                                .len()
+                                .checked_add(96)
+                                .ok_or_else(|| Error::new(protocol::SyncError::WorkLimit))?,
+                        )
+                        .ok_or_else(|| Error::new(protocol::SyncError::WorkLimit))?;
+                    let candidate: Candidate<M> = protocol::decode_candidate(&row.body)?;
+                    ensure!(
+                        candidate.namespace == self.namespace
+                            && candidate.key.id == obj_id
+                            && M::collection_tag(&candidate.key.collection) == *tag
+                            && candidate.dot.writer_incarnation.as_bytes() == row.writer.as_slice()
+                            && i64::try_from(candidate.dot.counter)? == row.counter
+                            && candidate.revision.actor.as_bytes() == row.author.as_slice()
+                            && i64::try_from(candidate.revision.counter)? == row.revision
+                            && protocol::candidate_digest(&candidate)?.as_slice()
+                                == row.digest.as_slice(),
+                        "stored candidate identity mismatch"
+                    );
+                    decoded.push(candidate);
+                }
+                ensure!(
+                    decoded.len() <= 1024 && bytes <= 4 * 1024 * 1024,
+                    protocol::SyncError::WorkLimit
+                );
+                prefetched.insert((tag_bytes.clone(), obj_id), decoded);
+            }
+        }
+        // Live candidates for keys an earlier item of this batch already wrote;
+        // their buffered rows are not visible to database reads yet.
+        let mut live: collections::BTreeMap<(Vec<u8>, Uuid), Vec<Candidate<M>>> = prefetched;
+        let mut candidate_rows: Vec<BufferedCandidate<M>> = Vec::new();
+        let mut retired: Vec<(i64, Vec<u8>, Dot)> = Vec::new();
+        let mut manifest_entries: Vec<(protocol::ManifestRef, Vec<protocol::Fragment>)> =
+            Vec::new();
+        let mut journal_rows: Vec<BufferedJournalRow> = Vec::new();
+        let mut contexts: collections::BTreeMap<&'static str, (Context, i64)> =
+            collections::BTreeMap::new();
+        let mut pending_encodes: Vec<PendingEncode<M>> = Vec::new();
+        let mut results = Vec::with_capacity(items.len());
+        for (key, value) in items {
+            let tag = M::collection_tag(&key.collection);
+            let tag_bytes = tag.as_bytes().to_vec();
+            let current = if let Some(known) = live.get(&(tag_bytes.clone(), key.id)) {
+                ensure!(known.len() <= 1024, protocol::SyncError::WorkLimit);
+                known.clone()
+            } else {
+                Vec::new()
+            };
+            let before = winner(&current)?;
+            if skip_unchanged
+                && value.is_some()
+                && before.as_ref().map(|c| &c.payload) == value.as_ref()
+            {
+                results.push(None);
+                continue;
+            }
+            let known: collections::BTreeSet<Dot> =
+                current.iter().map(|candidate| candidate.dot).collect();
+            let removed = known.clone();
+            ensure!(removed.len() <= 64, protocol::SyncError::WorkLimit);
+            let remaining: Vec<_> = current
+                .into_iter()
+                .filter(|candidate| !removed.contains(&candidate.dot))
+                .collect();
+            let counter = revision_counter
+                .checked_add(1)
+                .filter(|n| *n <= protocol::MAX_NUMBER)
+                .ok_or_else(|| Error::new(protocol::SyncError::ClockExhausted))?;
+            let revision = Revision {
+                counter,
+                actor: self.writer.author(),
+            };
+            revision_counter = counter;
+            M::validate_revision(&key, &value, &revision)?;
+            let receipt = protocol::Record {
+                key: key.clone(),
+                value: value.clone(),
+                revision,
+            };
+            if value.is_none() && removed.is_empty() {
+                live.insert((tag_bytes, key.id), remaining);
+                results.push(Some(CommandResult {
+                    record: receipt,
+                    projection: ProjectionChange {
+                        key,
+                        before: before.clone(),
+                        after: before,
+                    },
+                }));
+                continue;
+            }
+            let mut added = Vec::new();
+            if let Some(payload) = value {
+                let allocated = self
+                    .writer
+                    .allocate()
+                    .map_err(|_| protocol::SyncError::ClockExhausted)?;
+                let candidate = Candidate {
+                    model: identity.model.clone(),
+                    namespace: self.namespace,
+                    key: key.clone(),
+                    dot: Dot {
+                        writer_incarnation: allocated.writer_incarnation,
+                        counter: allocated.counter,
+                    },
+                    revision,
+                    payload,
+                };
+                added.push(candidate);
+            }
+            let mut after_candidates = remaining;
+            after_candidates.extend(added.iter().cloned());
+            let after = winner(&after_candidates)?;
+            if after.is_none() {
+                M::validate(&key, &None)?;
+            }
+            state_seq = state_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::new(protocol::SyncError::ClockExhausted))?;
+            head = head
+                .checked_add(1)
+                .ok_or_else(|| Error::new(protocol::SyncError::ClockExhausted))?;
+            let state = state_seq;
+            let sequence = head;
+            let event = Event::Key(KeyDelta {
+                key: key.clone(),
+                author: revision,
+                removed: removed.iter().copied().collect(),
+                added: added.clone(),
+            });
+            if let Some(candidate) = added.first() {
+                let entry = contexts
+                    .entry(tag)
+                    .or_insert_with(|| (Context::default(), state));
+                entry.0.insert(causal::Dot::new(
+                    candidate.dot.writer_incarnation,
+                    candidate.dot.counter,
+                )?)?;
+                entry.1 = state;
+            }
+            for dot in &removed {
+                retired.push((state, tag_bytes.clone(), *dot));
+            }
+            pending_encodes.push(PendingEncode {
+                sequence,
+                state,
+                collection: key.collection.clone(),
+                tag: tag_bytes.clone(),
+                candidate: added.into_iter().next(),
+                event,
+            });
+            live.insert((tag_bytes, key.id), after_candidates);
+            results.push(Some(CommandResult {
+                record: receipt,
+                projection: ProjectionChange { key, before, after },
+            }));
+        }
+        if head == meta.head && state_seq == meta.state_seq && revision_counter == initial_revision
+        {
+            return Ok(results);
+        }
+        // Encode every planned event, then chain anchors in the original order.
+        for item in encode_pending(self.namespace, pending_encodes)? {
+            let new_anchor = protocol::next_anchor::<M>(
+                old_anchor,
+                u64::try_from(item.sequence)?,
+                &item.collection,
+                item.event_digest,
+            )?;
+            old_anchor = new_anchor;
+            if let Some(row) = item.candidate {
+                candidate_rows.push(row);
+            }
+            let event_manifest = item.manifest.manifest_digest.to_vec();
+            manifest_entries.push((item.manifest, item.fragments));
+            journal_rows.push(BufferedJournalRow {
+                sequence: item.sequence,
+                state: item.state,
+                tag: item.tag,
+                event_digest: item.event_digest.to_vec(),
+                event_manifest,
+                anchor_after: new_anchor.to_vec(),
+            });
+        }
+        // Flush every buffered write in one batched pass.
+        for (tag, (context, state)) in &contexts {
+            let mut budget = u64::MAX;
+            crate::causal_observed::insert_on(
+                tx,
+                self.namespace,
+                tag.as_bytes(),
+                *state,
+                context,
+                &mut budget,
+            )
+            .await?;
+        }
+        let ns = self.namespace.as_bytes().to_vec();
+        for chunk in candidate_rows.chunks(64) {
+            let mut q = Query::insert();
+            q.into_table(Alias::new("sync_candidates")).columns(
+                [
+                    "namespace",
+                    "collection",
+                    "writer",
+                    "counter",
+                    "object",
+                    "author",
+                    "revision",
+                    "body",
+                    "digest",
+                    "retention_seq",
+                    "live_from",
+                ]
+                .map(Alias::new),
+            );
+            for row in chunk {
+                q.values_panic([
+                    ns.clone().into(),
+                    row.tag.clone().into(),
+                    row.candidate
+                        .dot
+                        .writer_incarnation
+                        .as_bytes()
+                        .to_vec()
+                        .into(),
+                    i64::try_from(row.candidate.dot.counter)?.into(),
+                    row.candidate.key.id.as_bytes().to_vec().into(),
+                    row.candidate.revision.actor.as_bytes().to_vec().into(),
+                    i64::try_from(row.candidate.revision.counter)?.into(),
+                    crate::body_codec::encode(&row.body).into(),
+                    row.digest.clone().into(),
+                    row.state.into(),
+                    row.state.into(),
+                ]);
+            }
+            tx.execute(&q).await?;
+        }
+        // Retire removed candidate dots, grouping dots retired at the same state.
+        let mut groups: collections::BTreeMap<i64, Vec<(Vec<u8>, Dot)>> =
+            collections::BTreeMap::new();
+        for (state, tag, dot) in retired {
+            groups.entry(state).or_default().push((tag, dot));
+        }
+        for (state, dots) in &groups {
+            let mut keys = Vec::with_capacity(dots.len());
+            for (tag, dot) in dots {
+                keys.push((
+                    ns.clone(),
+                    tag.clone(),
+                    dot.writer_incarnation.as_bytes().to_vec(),
+                    i64::try_from(dot.counter)?,
+                ));
+            }
+            // Row-value IN keeps the expression tree shallow when a merge
+            // retires up to max_projection_items dots at one state.
+            let q = Query::update()
+                .table(Alias::new("sync_candidates"))
+                .value(Alias::new("live_until"), *state)
+                .and_where(
+                    Expr::tuple([
+                        Expr::col(Alias::new("namespace")),
+                        Expr::col(Alias::new("collection")),
+                        Expr::col(Alias::new("writer")),
+                        Expr::col(Alias::new("counter")),
+                    ])
+                    .in_tuples(keys),
+                )
+                .and_where(Expr::col(Alias::new("live_until")).is_null())
+                .to_owned();
+            ensure!(
+                tx.execute(&q).await?.rows_affected() == dots.len() as u64,
+                "observed candidate changed"
+            );
+        }
+        crate::causal_manifests::publish_batch_locked_on(tx, self.namespace, &manifest_entries)
+            .await?;
+        for chunk in journal_rows.chunks(64) {
+            let mut q = Query::insert();
+            q.into_table(Alias::new("sync_journal")).columns(
+                [
+                    "namespace",
+                    "generation",
+                    "sequence",
+                    "state_seq",
+                    "collection",
+                    "event_digest",
+                    "event_manifest",
+                    "anchor_after",
+                    "origin_replica",
+                    "origin_generation",
+                ]
+                .map(Alias::new),
+            );
+            for row in chunk {
+                q.values_panic([
+                    ns.clone().into(),
+                    identity.generation.as_bytes().to_vec().into(),
+                    row.sequence.into(),
+                    row.state.into(),
+                    row.tag.clone().into(),
+                    row.event_digest.clone().into(),
+                    row.event_manifest.clone().into(),
+                    row.anchor_after.clone().into(),
+                    Option::<Vec<u8>>::None.into(),
+                    Option::<Vec<u8>>::None.into(),
+                ]);
+            }
+            tx.execute(&q).await?;
+        }
+        let q = Query::update()
+            .table(Alias::new("sync_meta"))
+            .value(Alias::new("head"), head)
+            .value(Alias::new("head_anchor"), old_anchor.to_vec())
+            .value(Alias::new("state_seq"), state_seq)
+            .value(
+                Alias::new("revision_counter"),
+                i64::try_from(revision_counter)?,
+            )
+            .and_where(Expr::col(Alias::new("namespace")).eq(ns))
+            .to_owned();
+        ensure!(
+            tx.execute(&q).await?.rows_affected() == 1,
+            "missing causal namespace"
+        );
+        Ok(results)
     }
     /// Apply one already-received keyed event inside the caller transaction,
     /// recording the immediate source store as its relay origin.
@@ -1334,15 +1904,16 @@ impl<M: SyncModel> CausalReplica<M> {
         let mut candidates = Vec::with_capacity(rows.len());
         let mut bytes = 0_usize;
         for row in rows {
+            let body = crate::body_codec::decode(&row.body)?;
             bytes = bytes
-                .checked_add(row.body.len())
+                .checked_add(body.len())
                 .ok_or_else(|| anyhow::anyhow!("candidate size overflow"))?;
             ensure!(
-                row.body.len() <= protocol::MAX_CANDIDATE_BYTES as usize
+                body.len() <= protocol::MAX_CANDIDATE_BYTES as usize
                     && bytes <= protocol::MAX_PROJECTION_BYTES as usize,
                 protocol::SyncError::WorkLimit
             );
-            let candidate = protocol::decode_candidate::<M>(&row.body)?;
+            let candidate = protocol::decode_candidate::<M>(&body)?;
             ensure!(
                 candidate.namespace == self.namespace
                     && candidate.key == *key
@@ -1936,7 +2507,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 for row in tx.query_all(&q).await? {
                     let counter: i64 = row.try_get_by_index(0)?;
                     let object: Vec<u8> = row.try_get_by_index(1)?;
-                    let body: Vec<u8> = row.try_get_by_index(2)?;
+                    let body = crate::body_codec::decode(&row.try_get_by_index::<Vec<u8>>(2)?)?;
                     existing_candidates.insert((writer_bytes.clone(), counter), (object, body));
                 }
             }
@@ -1981,8 +2552,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 .column(Alias::new("object"))
                 .expr(Func::count(Expr::val(1)))
                 .expr(Func::sum(
-                    Expr::expr(Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("body"))))
-                        .add(96),
+                    crate::body_codec::uncompressed_len_expr().add(96),
                 ))
                 .from(Alias::new("sync_candidates"))
                 .and_where(
@@ -2081,7 +2651,7 @@ impl<M: SyncModel> CausalReplica<M> {
                 let counter_raw: i64 = row.try_get_by_index(2)?;
                 let author_raw: Vec<u8> = row.try_get_by_index(3)?;
                 let revision_raw: i64 = row.try_get_by_index(4)?;
-                let body: Vec<u8> = row.try_get_by_index(5)?;
+                let body = crate::body_codec::decode(&row.try_get_by_index::<Vec<u8>>(5)?)?;
                 let digest_raw: Vec<u8> = row.try_get_by_index(6)?;
                 let object = Uuid::from_slice(&object_raw)?;
                 let body_len = body.len();
@@ -2251,7 +2821,7 @@ impl<M: SyncModel> CausalReplica<M> {
                     c.key.id.as_bytes().to_vec().into(),
                     c.revision.actor.as_bytes().to_vec().into(),
                     i64::try_from(c.revision.counter)?.into(),
-                    encoded.to_vec().into(),
+                    crate::body_codec::encode(encoded).into(),
                     digest.to_vec().into(),
                     state.into(),
                     state.into(),
@@ -2410,5 +2980,784 @@ impl<M: SyncModel> CausalReplica<M> {
             .await?;
         }
         Ok((changed, batch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::causal_schema;
+    use sea_orm::Database;
+    use serde::{Deserialize, Serialize};
+    use sync::protocol::ObjectKey;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Model;
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Collection {
+        Notes,
+        Other,
+        Third,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Note {
+        text: String,
+    }
+    impl SyncModel for Model {
+        type Collection = Collection;
+        type Payload = Note;
+        fn model_id() -> &'static str {
+            "notes"
+        }
+        fn schema_id() -> &'static str {
+            "1"
+        }
+        fn collections() -> Vec<Collection> {
+            vec![Collection::Notes, Collection::Other, Collection::Third]
+        }
+        fn collection_tag(collection: &Collection) -> &'static str {
+            match collection {
+                Collection::Notes => "notes",
+                Collection::Other => "other",
+                Collection::Third => "third",
+            }
+        }
+        fn collection_from_tag(tag: &str) -> Option<Collection> {
+            match tag {
+                "notes" => Some(Collection::Notes),
+                "other" => Some(Collection::Other),
+                "third" => Some(Collection::Third),
+                _ => None,
+            }
+        }
+        fn validate(_: &ObjectKey<Self>, _: &Option<Note>) -> protocol::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Create an empty store, then pin the given replica, generation, and writer
+    /// incarnation so two stores built this way are directly comparable.
+    async fn store_with_identity(
+        db: DatabaseConnection,
+        namespace: Uuid,
+        author: Uuid,
+        replica_id: Uuid,
+        generation: Uuid,
+        writer_id: Uuid,
+    ) -> Result<CausalReplica<Model>> {
+        let mut store = CausalReplica::<Model>::create_empty(db.clone(), namespace, author).await?;
+        let identity = StoreIdentity {
+            namespace,
+            model: ModelId {
+                model: Model::model_id().to_string(),
+                schema: Model::schema_id().to_string(),
+            },
+            replica: replica_id,
+            generation,
+        };
+        let anchor = protocol::initial_anchor(&identity)?;
+        let tx = begin_write(&db).await?;
+        let q = Query::update()
+            .table(Alias::new("sync_meta"))
+            .value(Alias::new("replica"), replica_id.as_bytes().to_vec())
+            .value(Alias::new("generation"), generation.as_bytes().to_vec())
+            .value(Alias::new("head_anchor"), anchor.to_vec())
+            .value(Alias::new("floor_anchor"), anchor.to_vec())
+            .value(
+                Alias::new("writer_incarnation"),
+                writer_id.as_bytes().to_vec(),
+            )
+            .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+            .to_owned();
+        ensure!(
+            tx.execute(&q).await?.rows_affected() == 1,
+            "missing causal namespace"
+        );
+        tx.commit().await?;
+        store.writer = Arc::new(
+            WriterIncarnation::with_reservation(
+                author,
+                writer_id,
+                0,
+                WRITER_RESERVATION_SIZE as u64,
+            )
+            .map_err(Error::msg)?,
+        );
+        Ok(store)
+    }
+
+    enum Col {
+        Int,
+        Blob,
+        NullInt,
+        NullBlob,
+    }
+
+    /// Dump one namespace's table rows as comparable strings in a fixed order.
+    async fn dump<C: ConnectionTrait>(
+        db: &C,
+        namespace: Uuid,
+        table: &str,
+        columns: &[(&str, Col)],
+        order: &[&str],
+        current_only: bool,
+    ) -> Result<Vec<Vec<String>>> {
+        let mut q = Query::select();
+        for (name, _) in columns {
+            q.column(Alias::new(*name));
+        }
+        q.from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()));
+        if current_only {
+            q.and_where(Expr::col(Alias::new("removed_seq")).is_null());
+        }
+        for name in order {
+            q.order_by(Alias::new(*name), Order::Asc);
+        }
+        let rows = db.query_all(&q).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut record = Vec::with_capacity(columns.len());
+            for (index, (_, kind)) in columns.iter().enumerate() {
+                let value = match kind {
+                    Col::Int => row.try_get_by_index::<i64>(index)?.to_string(),
+                    Col::Blob => format!("{:?}", row.try_get_by_index::<Vec<u8>>(index)?),
+                    Col::NullInt => row
+                        .try_get_by_index::<Option<i64>>(index)?
+                        .map_or_else(|| "null".to_string(), |v| v.to_string()),
+                    Col::NullBlob => row
+                        .try_get_by_index::<Option<Vec<u8>>>(index)?
+                        .map_or_else(|| "null".to_string(), |v| format!("{v:?}")),
+                };
+                record.push(value);
+            }
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    /// Author `items` both sequentially and as one batch, then require identical
+    /// receipts, projections, and stored rows.
+    async fn assert_batch_matches_sequential(
+        items: Vec<(ObjectKey<Model>, Option<Note>)>,
+    ) -> Result<()> {
+        let namespace = Uuid::new_v4();
+        let author = Uuid::new_v4();
+        let replica_id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let writer_id = Uuid::new_v4();
+        let db_seq = Database::connect("sqlite::memory:").await?;
+        causal_schema::install_fresh(&db_seq).await?;
+        let db_batch = Database::connect("sqlite::memory:").await?;
+        causal_schema::install_fresh(&db_batch).await?;
+        let store_seq = store_with_identity(
+            db_seq.clone(),
+            namespace,
+            author,
+            replica_id,
+            generation,
+            writer_id,
+        )
+        .await?;
+        let store_batch = store_with_identity(
+            db_batch.clone(),
+            namespace,
+            author,
+            replica_id,
+            generation,
+            writer_id,
+        )
+        .await?;
+
+        // Sequential path: one locking transaction per item.
+        let mut results_seq = Vec::with_capacity(items.len());
+        for (key, value) in items.clone() {
+            let tx = begin_write(&db_seq).await?;
+            results_seq.push(store_seq.write_local_projected_on(&tx, key, value).await?);
+            tx.commit().await?;
+        }
+        // Batch path: one transaction, one lock, one batched flush.
+        let tx = begin_write(&db_batch).await?;
+        lock_on(&tx, namespace).await?;
+        let results_batch = store_batch
+            .author_batch_locked_on(&tx, items.clone())
+            .await?;
+        tx.commit().await?;
+
+        assert_eq!(results_seq.len(), results_batch.len());
+        for (expected, actual) in results_seq.iter().zip(&results_batch) {
+            assert_eq!(expected.record, actual.record);
+            assert_eq!(expected.projection, actual.projection);
+        }
+
+        let meta = [
+            ("head", Col::Int),
+            ("head_anchor", Col::Blob),
+            ("state_seq", Col::Int),
+            ("revision_counter", Col::Int),
+        ];
+        assert_eq!(
+            dump(
+                &db_seq,
+                namespace,
+                "sync_meta",
+                &meta,
+                &["namespace"],
+                false
+            )
+            .await?,
+            dump(
+                &db_batch,
+                namespace,
+                "sync_meta",
+                &meta,
+                &["namespace"],
+                false
+            )
+            .await?
+        );
+        let journal = [
+            ("generation", Col::Blob),
+            ("sequence", Col::Int),
+            ("state_seq", Col::Int),
+            ("collection", Col::Blob),
+            ("event_digest", Col::Blob),
+            ("event_manifest", Col::Blob),
+            ("anchor_after", Col::Blob),
+            ("origin_replica", Col::NullBlob),
+            ("origin_generation", Col::NullBlob),
+        ];
+        assert_eq!(
+            dump(
+                &db_seq,
+                namespace,
+                "sync_journal",
+                &journal,
+                &["sequence"],
+                false
+            )
+            .await?,
+            dump(
+                &db_batch,
+                namespace,
+                "sync_journal",
+                &journal,
+                &["sequence"],
+                false
+            )
+            .await?
+        );
+        let candidates = [
+            ("collection", Col::Blob),
+            ("writer", Col::Blob),
+            ("counter", Col::Int),
+            ("object", Col::Blob),
+            ("author", Col::Blob),
+            ("revision", Col::Int),
+            ("body", Col::Blob),
+            ("digest", Col::Blob),
+            ("retention_seq", Col::Int),
+            ("live_from", Col::NullInt),
+            ("live_until", Col::NullInt),
+        ];
+        let candidate_order = ["collection", "object", "writer", "counter"];
+        assert_eq!(
+            dump(
+                &db_seq,
+                namespace,
+                "sync_candidates",
+                &candidates,
+                &candidate_order,
+                false
+            )
+            .await?,
+            dump(
+                &db_batch,
+                namespace,
+                "sync_candidates",
+                &candidates,
+                &candidate_order,
+                false
+            )
+            .await?
+        );
+        let manifests = [
+            ("digest", Col::Blob),
+            ("kind", Col::Int),
+            ("content_digest", Col::Blob),
+            ("encoded_bytes", Col::Int),
+            ("item_count", Col::Int),
+            ("fragment_count", Col::Int),
+            ("metadata", Col::Blob),
+        ];
+        assert_eq!(
+            dump(
+                &db_seq,
+                namespace,
+                "sync_manifests",
+                &manifests,
+                &["digest"],
+                false
+            )
+            .await?,
+            dump(
+                &db_batch,
+                namespace,
+                "sync_manifests",
+                &manifests,
+                &["digest"],
+                false
+            )
+            .await?
+        );
+        let chunks = [
+            ("manifest", Col::Blob),
+            ("ordinal", Col::Int),
+            ("offset", Col::Int),
+            ("digest", Col::Blob),
+            ("bytes", Col::Blob),
+        ];
+        assert_eq!(
+            dump(
+                &db_seq,
+                namespace,
+                "sync_chunks",
+                &chunks,
+                &["manifest", "ordinal"],
+                false
+            )
+            .await?,
+            dump(
+                &db_batch,
+                namespace,
+                "sync_chunks",
+                &chunks,
+                &["manifest", "ordinal"],
+                false
+            )
+            .await?
+        );
+        // The current observed intervals must agree as well; the batch stamps
+        // them with one coalesced state per collection instead of one state per
+        // item, so the per-row `added_seq` bookkeeping is intentionally excluded.
+        let observed = [
+            ("collection", Col::Blob),
+            ("writer", Col::Blob),
+            ("first", Col::Int),
+            ("last", Col::Int),
+        ];
+        let observed_order = ["collection", "writer", "first"];
+        assert_eq!(
+            dump(
+                &db_seq,
+                namespace,
+                "sync_observed",
+                &observed,
+                &observed_order,
+                true
+            )
+            .await?,
+            dump(
+                &db_batch,
+                namespace,
+                "sync_observed",
+                &observed,
+                &observed_order,
+                true
+            )
+            .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn author_batch_locked_on_matches_sequential_author_on() -> Result<()> {
+        let note = |text: &str| {
+            Some(Note {
+                text: text.to_string(),
+            })
+        };
+        let key = |collection: Collection, id: Uuid| ObjectKey { collection, id };
+        let ids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let items: Vec<(ObjectKey<Model>, Option<Note>)> = vec![
+            (key(Collection::Notes, ids[0]), note("first")),
+            (key(Collection::Other, ids[1]), note("other")),
+            (key(Collection::Notes, ids[2]), note("second")),
+            // Overwrite a key written earlier in the same batch.
+            (key(Collection::Notes, ids[0]), note("overwrite")),
+            (key(Collection::Third, ids[3]), note("third")),
+            (key(Collection::Other, ids[1]), note("other again")),
+            (key(Collection::Notes, ids[4]), note("fourth")),
+            // Delete a key written earlier in the same batch.
+            (key(Collection::Notes, ids[2]), None),
+            (key(Collection::Other, ids[5]), note("fifth")),
+            (key(Collection::Third, ids[3]), None),
+            // No-op delete of a key that never existed.
+            (key(Collection::Notes, ids[5]), None),
+            (key(Collection::Other, ids[2]), note("last")),
+        ];
+        assert!(items.len() >= 10);
+        assert_batch_matches_sequential(items).await
+    }
+
+    /// Large enough to take the parallel encoding branch, including overwrites
+    /// and deletes of keys authored earlier in the same batch.
+    #[tokio::test]
+    async fn author_batch_locked_on_parallel_encoding_matches_sequential() -> Result<()> {
+        let collections = [Collection::Notes, Collection::Other, Collection::Third];
+        let key = |index: usize, id: Uuid| ObjectKey {
+            collection: collections[index % collections.len()].clone(),
+            id,
+        };
+        let ids: Vec<Uuid> = (0..64).map(|_| Uuid::new_v4()).collect();
+        let mut items: Vec<(ObjectKey<Model>, Option<Note>)> = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            items.push((
+                key(index, *id),
+                Some(Note {
+                    text: format!("note {index}"),
+                }),
+            ));
+        }
+        for (index, id) in ids.iter().take(16).enumerate() {
+            let value = (index < 8).then(|| Note {
+                text: format!("overwrite {index}"),
+            });
+            items.push((key(index, *id), value));
+        }
+        // No-op delete of a key that never existed.
+        items.push((key(0, Uuid::new_v4()), None));
+        assert!(items.len() >= 32);
+        assert_batch_matches_sequential(items).await
+    }
+
+    /// Legacy raw bodies, freshly compressed bodies, and a mixture of both
+    /// must yield identical digests, Merkle roots, byte counts, and transferred
+    /// candidates, and the maintenance compression pass must converge.
+    #[tokio::test]
+    async fn compressed_and_legacy_bodies_share_protocol_identities() -> Result<()> {
+        type RootFingerprint = (protocol::KeyRange<Model>, u64, u64, protocol::Digest);
+
+        async fn stored_bodies(
+            db: &DatabaseConnection,
+            namespace: Uuid,
+        ) -> Result<Vec<(Vec<u8>, i64, Vec<u8>, Vec<u8>)>> {
+            let rows = db
+                .query_all(
+                    &Query::select()
+                        .columns(["writer", "counter", "body", "digest"].map(Alias::new))
+                        .from(Alias::new("sync_candidates"))
+                        .and_where(
+                            Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()),
+                        )
+                        .order_by(Alias::new("writer"), Order::Asc)
+                        .order_by(Alias::new("counter"), Order::Asc)
+                        .to_owned(),
+                )
+                .await?;
+            rows.into_iter()
+                .map(|row| {
+                    Ok((
+                        row.try_get_by_index(0)?,
+                        row.try_get_by_index(1)?,
+                        row.try_get_by_index(2)?,
+                        row.try_get_by_index(3)?,
+                    ))
+                })
+                .collect()
+        }
+
+        async fn set_body(
+            db: &DatabaseConnection,
+            namespace: Uuid,
+            writer: &[u8],
+            counter: i64,
+            body: Vec<u8>,
+        ) -> Result<()> {
+            db.execute(
+                &Query::update()
+                    .table(Alias::new("sync_candidates"))
+                    .value(Alias::new("body"), body)
+                    .and_where(Expr::col(Alias::new("namespace")).eq(namespace.as_bytes().to_vec()))
+                    .and_where(Expr::col(Alias::new("writer")).eq(writer.to_vec()))
+                    .and_where(Expr::col(Alias::new("counter")).eq(counter))
+                    .to_owned(),
+            )
+            .await?;
+            Ok(())
+        }
+
+        async fn roots(
+            db: &DatabaseConnection,
+            store: &CausalReplica<Model>,
+        ) -> Result<Vec<RootFingerprint>> {
+            let tx = db.begin().await?;
+            store.lock(&tx).await?;
+            let scope = protocol::Scope {
+                collections: [Collection::Notes].into_iter().collect(),
+            };
+            let limits = protocol::WorkLimits {
+                max_requests: 128,
+                max_bytes: 1024 * 1024,
+                max_depth: 32,
+                max_rows_scanned: 128,
+                max_mutations: 1024,
+            };
+            let descriptor = crate::causal_snapshot::open_bounded_on::<Model>(
+                &tx,
+                store.identity_on(&tx).await?,
+                scope,
+                1,
+                10_000,
+                limits,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(descriptor
+                .roots
+                .into_iter()
+                .map(|r| (r.range, r.candidate_count, r.candidate_bytes, r.aggregate))
+                .collect())
+        }
+
+        async fn leaf(
+            db: &DatabaseConnection,
+            store: &CausalReplica<Model>,
+            namespace: Uuid,
+        ) -> Result<Vec<protocol::Candidate<Model>>> {
+            let tx = db.begin().await?;
+            store.lock(&tx).await?;
+            let scope = protocol::Scope {
+                collections: [Collection::Notes].into_iter().collect(),
+            };
+            let limits = protocol::WorkLimits {
+                max_requests: 128,
+                max_bytes: 1024 * 1024,
+                max_depth: 32,
+                max_rows_scanned: 128,
+                max_mutations: 1024,
+            };
+            let descriptor = crate::causal_snapshot::open_bounded_on::<Model>(
+                &tx,
+                store.identity_on(&tx).await?,
+                scope,
+                1,
+                10_000,
+                limits,
+            )
+            .await?;
+            let page = crate::causal_snapshot::leaf_on::<Model>(
+                &tx,
+                namespace,
+                descriptor.snapshot_id,
+                2,
+                protocol::KeyRange {
+                    collection: Collection::Notes,
+                    lower: None,
+                    upper: None,
+                },
+                None,
+                protocol::PageLimits {
+                    max_scanned: 128,
+                    max_bytes: 1024 * 1024,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            ensure!(page.done, "leaf did not drain");
+            Ok(page.candidates)
+        }
+
+        let namespace = Uuid::new_v4();
+        let db = Database::connect("sqlite::memory:").await?;
+        causal_schema::install_fresh(&db).await?;
+        let store = store_with_identity(
+            db.clone(),
+            namespace,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .await?;
+
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(48);
+        let keys: Vec<ObjectKey<Model>> = (0..8)
+            .map(|_| ObjectKey {
+                collection: Collection::Notes,
+                id: Uuid::new_v4(),
+            })
+            .collect();
+        for key in &keys {
+            let tx = begin_write(&db).await?;
+            store
+                .write_local_projected_on(&tx, key.clone(), Some(Note { text: text.clone() }))
+                .await?;
+            tx.commit().await?;
+        }
+
+        // Fresh writes store the compressed framing for compressible bodies.
+        let initial = stored_bodies(&db, namespace).await?;
+        assert_eq!(initial.len(), 8);
+        assert!(
+            initial
+                .iter()
+                .all(|(_, _, body, _)| crate::body_codec::is_compressed(body))
+        );
+        let raw_total: u64 = initial
+            .iter()
+            .map(|(_, _, body, _)| crate::body_codec::decode(body).unwrap().len() as u64)
+            .sum();
+        let digests: Vec<Vec<u8>> = initial.iter().map(|(_, _, _, d)| d.clone()).collect();
+
+        let compressed_roots = roots(&db, &store).await?;
+        let compressed_leaf = leaf(&db, &store, namespace).await?;
+        let mut compressed_gets = Vec::new();
+        for key in &keys {
+            compressed_gets.push(store.get_on(&db, key).await?);
+        }
+        assert_eq!(compressed_roots.len(), 1);
+        assert_eq!(compressed_roots[0].1, 8);
+        // Count/Hash accounting must see uncompressed canonical lengths.
+        assert_eq!(compressed_roots[0].2, raw_total);
+        assert_eq!(compressed_leaf.len(), 8);
+
+        // Simulate a database written by an older uncompressed version.
+        for (writer, counter, body, _) in &initial {
+            set_body(
+                &db,
+                namespace,
+                writer,
+                *counter,
+                crate::body_codec::decode(body)?,
+            )
+            .await?;
+        }
+        let legacy = stored_bodies(&db, namespace).await?;
+        assert!(
+            legacy
+                .iter()
+                .all(|(_, _, body, _)| !crate::body_codec::is_compressed(body))
+        );
+        assert_eq!(roots(&db, &store).await?, compressed_roots);
+        assert_eq!(leaf(&db, &store, namespace).await?, compressed_leaf);
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(store.get_on(&db, key).await?, compressed_gets[index]);
+        }
+
+        // Mix the two framings row by row.
+        for (index, (writer, counter, body, _)) in legacy.iter().enumerate() {
+            if index % 2 == 0 {
+                set_body(
+                    &db,
+                    namespace,
+                    writer,
+                    *counter,
+                    crate::body_codec::encode(body),
+                )
+                .await?;
+            }
+        }
+        let mixed = stored_bodies(&db, namespace).await?;
+        assert!(
+            mixed
+                .iter()
+                .any(|(_, _, body, _)| crate::body_codec::is_compressed(body))
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|(_, _, body, _)| !crate::body_codec::is_compressed(body))
+        );
+        assert_eq!(roots(&db, &store).await?, compressed_roots);
+        assert_eq!(leaf(&db, &store, namespace).await?, compressed_leaf);
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(store.get_on(&db, key).await?, compressed_gets[index]);
+        }
+        // Local writes still read and validate the mixed-framing history.
+        let tx = begin_write(&db).await?;
+        store
+            .write_local_projected_on(&tx, keys[0].clone(), Some(Note { text: text.clone() }))
+            .await?;
+        tx.commit().await?;
+
+        // The maintenance pass compresses the remaining legacy rows in place.
+        let mut after = None;
+        let mut compressed = 0u64;
+        let mut steps = 0;
+        loop {
+            let tx = db.begin().await?;
+            let step =
+                crate::causal_candidates::compress_legacy_step_on(&tx, namespace, after, 3).await?;
+            tx.commit().await?;
+            compressed += step.compressed;
+            after = step.next;
+            steps += 1;
+            assert!(steps < 16, "compression scan did not converge");
+            if step.done {
+                break;
+            }
+        }
+        // The four odd-index rows were still legacy; the re-authored candidate
+        // was written through the compressing write path already.
+        assert_eq!(compressed, 4);
+        let final_bodies = stored_bodies(&db, namespace).await?;
+        assert_eq!(final_bodies.len(), 9);
+        assert!(
+            final_bodies
+                .iter()
+                .all(|(_, _, body, _)| crate::body_codec::is_compressed(body))
+        );
+        // Every original digest survives untouched, including the retired row.
+        assert!(
+            digests
+                .iter()
+                .all(|d| final_bodies.iter().any(|(_, _, _, stored)| stored == d))
+        );
+        // The live set keeps its shape: the re-authored candidate replaces its
+        // retired predecessor with identical payload bytes, so count and byte
+        // accounting match the compressed baseline (the aggregate legitimately
+        // changes because the replacement carries a new dot and revision).
+        let final_roots = roots(&db, &store).await?;
+        assert_eq!(final_roots[0].0, compressed_roots[0].0);
+        assert_eq!(final_roots[0].1, compressed_roots[0].1);
+        assert_eq!(final_roots[0].2, compressed_roots[0].2);
+        let candidates = leaf(&db, &store, namespace).await?;
+        assert_eq!(candidates.len(), 8);
+        let wire_bytes: u64 = candidates
+            .iter()
+            .map(|c| protocol::canonical_candidate(c).unwrap().len() as u64)
+            .sum();
+        assert_eq!(final_roots[0].2, wire_bytes);
+        let scope = protocol::Scope {
+            collections: [Collection::Notes].into_iter().collect(),
+        };
+        let mut hasher = protocol::RangeHasher::<Model>::new(
+            &scope,
+            final_roots[0].0.clone(),
+            final_roots[0].1,
+            wire_bytes,
+        )?;
+        for candidate in &candidates {
+            hasher.push_candidate(candidate)?;
+        }
+        assert_eq!(final_roots[0].3, hasher.finish()?);
+
+        // A second pass is a no-op.
+        let tx = db.begin().await?;
+        let again =
+            crate::causal_candidates::compress_legacy_step_on(&tx, namespace, None, 3).await?;
+        tx.commit().await?;
+        assert_eq!(again.compressed, 0);
+        assert!(again.done);
+        assert!(again.next.is_none());
+        Ok(())
     }
 }

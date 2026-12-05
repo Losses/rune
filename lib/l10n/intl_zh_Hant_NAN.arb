@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "運算裝置",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "選擇 GPU 抑是 CPU 予運算較緊較有效率。",
-  "@computingDeviceSubtitle": {},
   "gpu": "顯示卡",
   "@gpu": {},
-  "cpu": "中央處理器",
-  "@cpu": {},
   "performanceLevel": "性能等級",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "選擇欲同時執行的工作數量。",
@@ -1579,44 +1571,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "已導入 {name}",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "無通導入 {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "可视化效果無回應。",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "刪除場景",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "刪除 {name}？重新導入即可恢復。",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "可视化效果",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
@@ -1734,6 +1688,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "當咧同步遠端的 Rune 媒體庫",
   "shareLibraryModeSubtitle": "Rune 欲共你的媒體索引囥佇佗位？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1870,6 +1825,50 @@
   "recentlyPlayed": "最近播放",
   "forYou": "為您推薦",
   "mixesLibraryHomeSubtitle": "揣為您準備的 Mix 清單佮您家己存的",
-  "onlineLyricsNotice": "這个媒體庫歌曲的歌詞是對 LRCLIB（lrclib.net）來的，這是一个免費、開放的歌詞資料庫。拍開了後，Rune 會共逐條歌的標題、藝人、專輯佮長度送予 LRCLIB 來揣歌詞，袂送其他的資訊。",
-  "lookUpLyricsOnLrclib": "佇 LRCLIB 揣歌詞"
+  "mediaServerPortInUse": "連接埠 {port} 已經予其他應用程式抑是 Rune 視窗占去矣。關掉彼个程式了後，閣重新拍開媒體伺服器。",
+  "mediaServerStartFailed": "媒體伺服器無法度啟動。請檢查網路設定，了後閣試一擺。",
+  "broadcastPortInUse": "連接埠 {port} 已經予其他應用程式占去矣，無法度佇區域網路廣播這台設備。其他設備猶是會當用位址連線。關掉彼个應用程式了後，閣重新拍開廣播。",
+  "broadcastStartFailed": "無法度佇區域網路廣播這台設備。請檢查網路連線，了後閣試一擺。",
+  "databaseMaintenance": "資料庫維護",
+  "@databaseMaintenance": {
+    "description": "壓縮佮清理音樂庫資料庫的實驗室設定卡片標題。"
+  },
+  "databaseMaintenanceDescription": "共傷大的封面縮細，共舊式的元資料來源記錄簡化，閣回收資料庫無咧用的空間。隨時會使閣再行，未來的清理嘛會佇遮行。",
+  "@databaseMaintenanceDescription": {
+    "description": "實驗室設定內底資料庫維護卡片的說明。"
+  },
+  "databaseMaintenanceRun": "行維護",
+  "@databaseMaintenanceRun": {
+    "description": "開始資料庫維護的按鈕。"
+  },
+  "databaseMaintenanceRunning": "當咧行維護",
+  "@databaseMaintenanceRunning": {
+    "description": "資料庫維護當咧行的時陣顯示的進度文字。"
+  },
+  "databaseMaintenanceResult": "已優化封面：{covers}\n已簡化元資料列：{provenance}\n資料庫大細：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "維護完了後顯示的摘要：封面數、簡化的元資料列數、前後資料庫大細。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "已用 VACUUM 回收無咧用的空間。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "有行 VACUUM 的時陣附加到維護結果的文字。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM 無行，部份無咧用的空間可能猶佇咧。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "無行 VACUUM 的時陣附加到維護結果的文字。"
+  }
 }

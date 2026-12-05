@@ -1,110 +1,10 @@
 @preconcurrency import Flutter
+import Metal
 import UIKit
+import UserNotifications
 
-/// Hands scene files (`.runescene`) the system asked Rune to open over to Dart.
-///
-/// Paths queue until Dart has called `takePending` once, which also covers a file that launched
-/// the app before the Flutter engine existed. After that they are sent with `open` directly.
-@MainActor
-final class SceneFiles {
-  static let shared = SceneFiles()
-
-  private var channel: FlutterMethodChannel?
-  private var pending: [String] = []
-  private var dartListening = false
-
-  private init() {}
-
-  /// Creates the channel on the engine's messenger.
-  func attach(messenger: FlutterBinaryMessenger) {
-    let channel = FlutterMethodChannel(name: "ci.not.rune/scene_files", binaryMessenger: messenger)
-    channel.setMethodCallHandler { [weak self] (call, result) in
-      // Flutter delivers channel calls on the main thread.
-      MainActor.assumeIsolated {
-        switch call.method {
-        case "takePending":
-          let paths = self?.pending ?? []
-          self?.pending = []
-          self?.dartListening = true
-          result(paths)
-        case "copiesDir":
-          // Dart deletes a copy once it is imported, and only inside this folder.
-          result(SceneFiles.copiesDirectory.path)
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-    }
-    self.channel = channel
-  }
-
-  /// Takes the `.runescene` files among the URLs the system handed to the app.
-  func receive(_ urls: [URL]) {
-    var paths: [String] = []
-    for url in urls where url.isFileURL && url.pathExtension.lowercased() == "runescene" {
-      if let path = SceneFiles.copyToTemporary(url) {
-        paths.append(path)
-      }
-    }
-    if paths.isEmpty {
-      return
-    }
-    if dartListening, let channel = channel {
-      channel.invokeMethod("open", arguments: paths)
-    } else {
-      pending.append(contentsOf: paths)
-    }
-  }
-
-  /// The folder scene files are copied into, each copy in a folder of its own.
-  private static let copiesDirectory = URL(
-    fileURLWithPath: NSTemporaryDirectory(), isDirectory: true
-  ).appendingPathComponent("scene-imports", isDirectory: true)
-
-  /// Copies the file into a temporary folder, so that it stays readable without the security scope.
-  private static func copyToTemporary(_ url: URL) -> String? {
-    let scoped = url.startAccessingSecurityScopedResource()
-    defer {
-      if scoped {
-        url.stopAccessingSecurityScopedResource()
-      }
-    }
-    let folder = copiesDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    let target = folder.appendingPathComponent(url.lastPathComponent)
-    do {
-      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-      try FileManager.default.copyItem(at: url, to: target)
-      return target.path
-    } catch {
-      NSLog("Could not copy the scene file: \(error)")
-      return nil
-    }
-  }
-}
-
-/// Receives the files the system opens with Rune, both at launch and while it runs.
 @objc(SceneDelegate)
-class SceneDelegate: FlutterSceneDelegate {
-  override func scene(
-    _ scene: UIScene,
-    willConnectTo session: UISceneSession,
-    options connectionOptions: UIScene.ConnectionOptions
-  ) {
-    super.scene(scene, willConnectTo: session, options: connectionOptions)
-    let urls = connectionOptions.urlContexts.map { $0.url }
-    MainActor.assumeIsolated {
-      SceneFiles.shared.receive(urls)
-    }
-  }
-
-  override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-    super.scene(scene, openURLContexts: URLContexts)
-    let urls = URLContexts.map { $0.url }
-    MainActor.assumeIsolated {
-      SceneFiles.shared.receive(urls)
-    }
-  }
-}
+class SceneDelegate: FlutterSceneDelegate {}
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, @preconcurrency FlutterImplicitEngineDelegate {
@@ -124,23 +24,74 @@ class SceneDelegate: FlutterSceneDelegate {
       }
     })
 
-    SceneFiles.shared.attach(messenger: engineBridge.applicationRegistrar.messenger())
     // Apple Music plays through MusicKit here. Dart only passes the hub's batches and events on.
     AppleMusicHost.shared.attach(messenger: engineBridge.applicationRegistrar.messenger())
     // Rune's volume control moves the system volume while a platform host plays.
     SystemVolume.shared.attach(messenger: engineBridge.applicationRegistrar.messenger())
     SystemVolume.shared.registerView(with: engineBridge.applicationRegistrar)
+    registerPeerSyncNotifications(messenger: engineBridge.applicationRegistrar.messenger())
 
-    // The Rust hub registers the visualizer's texture with the engine itself. Its symbols live in
-    // rinf.framework, which is loaded in-process; resolving at run time avoids a link-time
-    // dependency.
-    if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "rune_flutter_attach"),
-      let textures = engineBridge.pluginRegistry.registrar(forPlugin: "RuneFlutterTexture")?
-        .textures()
-    {
-      typealias Attach = @convention(c) (UnsafeMutableRawPointer) -> Bool
-      let attach = unsafeBitCast(symbol, to: Attach.self)
-      _ = attach(Unmanaged.passUnretained(textures as AnyObject).toOpaque())
+    let gpuInfoChannel = FlutterMethodChannel(
+      name: "ci.not.rune/gpu_info",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger())
+    gpuInfoChannel.setMethodCallHandler { (call, result) in
+      if call.method == "getRendererGpu" {
+        result(MTLCreateSystemDefaultDevice()?.name)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  /// Routes background replica sync notices to Notification Center.
+  @MainActor
+  private func registerPeerSyncNotifications(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "ci.not.rune/peer_sync_notification", binaryMessenger: messenger)
+    let center = UNUserNotificationCenter.current()
+    let identifier = "rune.peer_library_sync"
+
+    // A previous process may have ended before removing its notice.
+    center.removePendingNotificationRequests(withIdentifiers: [identifier])
+    center.removeDeliveredNotifications(withIdentifiers: [identifier])
+
+    // A fixed identifier lets Flutter replace and remove this notice.
+    channel.setMethodCallHandler { call, result in
+      Task { @MainActor in
+        do {
+          switch call.method {
+          case "requestPermission":
+            _ = try await center.requestAuthorization(options: [.alert, .provisional])
+
+          // Notification Center delivers the status quietly on provisional authorization.
+          case "show":
+            guard let title = call.arguments as? String else {
+              result(FlutterError(code: "sync_notification_title", message: "Missing notification title", details: nil))
+              return
+            }
+            let status = await center.notificationSettings().authorizationStatus
+            guard status == .authorized || status == .provisional else {
+              result(false)
+              return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            result(true)
+            return
+
+          // Clear both queued and delivered notices when sync is no longer visible.
+          case "hide":
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            center.removeDeliveredNotifications(withIdentifiers: [identifier])
+          default:
+            result(FlutterMethodNotImplemented)
+            return
+          }
+          result(nil)
+        } catch {
+          result(FlutterError(code: "sync_notification", message: error.localizedDescription, details: nil))
+        }
+      }
     }
   }
 }

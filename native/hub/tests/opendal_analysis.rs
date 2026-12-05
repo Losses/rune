@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use analysis::{analysis::analyze_audio, utils::computing_device::ComputingDevice};
+use analysis::analysis::analyze_audio;
 use anyhow::{Context, Result};
 use database::{
     actions::{
@@ -251,16 +251,7 @@ async fn assert_large_audio_playback_and_analysis(
 
     let analysis_fs = Arc::new(fs);
     assert_eq!(
-        analysis_audio_library(
-            analysis_fs,
-            &db,
-            Path::new(""),
-            1,
-            ComputingDevice::Cpu,
-            |_, _| {},
-            None,
-        )
-        .await?,
+        analysis_audio_library(analysis_fs, &db, Path::new(""), 1, |_, _| {}, None,).await?,
         1,
     );
     assert!(media_analysis::Entity::find().count(&db).await? > 0);
@@ -332,16 +323,8 @@ async fn webdav_analysis_matches_local_and_never_writes_to_the_share() -> Result
             scanned_database(&local_fs, local_root.path(), Uuid::from_u128(0x202)).await?;
 
         assert_eq!(
-            analysis_audio_library(
-                remote_fs,
-                &remote_db,
-                Path::new(""),
-                1,
-                ComputingDevice::Cpu,
-                |_, _| {},
-                None,
-            )
-            .await?,
+            analysis_audio_library(remote_fs, &remote_db, Path::new(""), 1, |_, _| {}, None,)
+                .await?,
             1,
         );
         assert_eq!(
@@ -350,7 +333,6 @@ async fn webdav_analysis_matches_local_and_never_writes_to_the_share() -> Result
                 &local_db,
                 local_root.path(),
                 1,
-                ComputingDevice::Cpu,
                 |_, _| {},
                 None,
             )
@@ -401,7 +383,6 @@ async fn rejected_webdav_read_is_a_typed_per_file_failure_and_does_not_stop_anal
                 &db,
                 &root,
                 1,
-                ComputingDevice::Cpu,
                 move |processed, _| {
                     callback_count.store(processed, Ordering::SeqCst);
                     if processed == 1 {
@@ -417,17 +398,9 @@ async fn rejected_webdav_read_is_a_typed_per_file_failure_and_does_not_stop_anal
         assert_eq!(media_analysis::Entity::find().count(&db).await?, 1);
 
         let failure_fs = Arc::clone(&fs);
-        let result = spawn_blocking(move || {
-            analyze_audio(
-                &failure_fs,
-                "second.ogg",
-                1024,
-                512,
-                ComputingDevice::Cpu,
-                None,
-            )
-        })
-        .await?;
+        let result =
+            spawn_blocking(move || analyze_audio(&failure_fs, "second.ogg", 1024, 512, None))
+                .await?;
         let error = result.expect_err("rejected credentials must fail the file analysis");
         assert!(
             matches!(
@@ -493,7 +466,6 @@ async fn playback_and_analysis_can_read_the_same_webdav_library_concurrently() -
                 &analysis_db,
                 Path::new(""),
                 1,
-                ComputingDevice::Cpu,
                 move |processed, _| callback_progress.store(processed, Ordering::SeqCst),
                 None,
             )

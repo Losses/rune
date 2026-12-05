@@ -60,13 +60,14 @@ impl Signal for ListPeerLibrariesRequest {
         let manager = manager.ok_or(ExpectedRequestError::Unavailable {
             what: "server manager",
         })?;
-        let libraries = manager
+        let listing = manager
             .list_peer_libraries(&request.fingerprint)
             .await
             .map_err(peer_libraries_error)?;
         Ok(Some(ListPeerLibrariesResponse {
             call_id: None,
-            libraries,
+            libraries: listing.libraries,
+            can_control: listing.can_control,
         }))
     }
 }
@@ -94,6 +95,7 @@ impl Signal for AddRemoteLibraryRequest {
             &request.alias,
             request.connection.into(),
             request.sync,
+            request.kind,
         )
         .await?;
         Ok(Some(AddRemoteLibraryResponse {
@@ -138,6 +140,7 @@ mod tests {
             alias: "Shared".into(),
             connection: DeviceConnectionLevel::View,
             sync: DeviceSyncLevel::Pull,
+            kind: crate::messages::PeerLibraryKind::Native,
             call_id: None,
         };
         let config = Arc::new(dir.path().to_string_lossy().into_owned());

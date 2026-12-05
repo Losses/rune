@@ -12,6 +12,7 @@ import 'widgets/adaptive_switching_setting.dart';
 import 'widgets/mix_with_others_setting.dart';
 import 'widgets/middle_click_action_setting.dart';
 import 'widgets/cast_settings.dart';
+import 'widgets/online_lyrics_setting.dart';
 
 class SettingsPlayback extends StatefulWidget {
   const SettingsPlayback({super.key});
@@ -49,6 +50,7 @@ class _SettingsPlaybackState extends State<SettingsPlayback> {
                   ),
                   child: Text(s.onlineServices),
                 ),
+                const OnlineLyricsSetting(),
                 SettingsBoxScrobbleLogin(
                   title: "Last.fm",
                   subtitle: s.lastFmSubtitle,

@@ -459,7 +459,7 @@ async fn pinned_public_snapshot_batches_leaf_reads_across_concurrent_changes() -
         {
             Ok(WorkOutcome::Incomplete { cursor }) => resume = Some(cursor),
             Ok(WorkOutcome::Ready(_)) => anyhow::bail!("corrupt source produced a snapshot"),
-            Err(SyncError::Storage(message)) if message.contains("line 1 column") => {
+            Err(SyncError::Storage(_)) => {
                 rejected = true;
                 break;
             }

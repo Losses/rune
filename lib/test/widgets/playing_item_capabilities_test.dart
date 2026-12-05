@@ -234,6 +234,7 @@ void main() {
     late StreamController<PlayingItemCapabilities> declarations;
     late _StatusProvider status;
     late List<PlayingItem?> asked;
+    late StreamController<bool> onlineLyricsUpdates;
 
     /// Shows the page for [first], whose lyrics [load] reads, after Rust
     /// declared [declared].
@@ -248,8 +249,10 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       declarations = StreamController<PlayingItemCapabilities>();
+      onlineLyricsUpdates = StreamController<bool>.broadcast();
       addTearDown(() {
         unawaited(declarations.close());
+        unawaited(onlineLyricsUpdates.close());
       });
       final sizes = ScreenSizeProvider.withWriter(null, (_) async {});
       addTearDown(sizes.dispose);
@@ -283,6 +286,7 @@ void main() {
                 asked.add(item);
                 return load(item);
               },
+              onlineLyricsUpdates: onlineLyricsUpdates.stream,
             ),
           ),
         ),
@@ -405,5 +409,92 @@ void main() {
       final shown = tester.widget<LyricsDisplay>(find.byType(LyricsDisplay));
       expect(shown.lyrics.single.sections.single.content, 'asked last');
     });
+
+    testWidgets(
+      're-fetches lyrics when online lyrics toggle changes for an already-available track',
+      (tester) async {
+        var calls = 0;
+        await showPage(
+          tester,
+          first: _fullItem,
+          declared: [_fullCapabilities],
+          load: (_) async {
+            calls++;
+            if (calls == 1) return const [];
+            return [
+              LyricContentLine(
+                startTime: 0,
+                endTime: 600000,
+                sections: const [
+                  LyricContentLineSection(
+                    startTime: 0,
+                    endTime: 600000,
+                    content: 'From LRCLIB',
+                  ),
+                ],
+              ),
+            ];
+          },
+        );
+        expect(asked, [_fullItem]);
+
+        onlineLyricsUpdates.add(true);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(asked, [_fullItem, _fullItem]);
+
+        final shown = tester.widget<LyricsDisplay>(find.byType(LyricsDisplay));
+        expect(shown.lyrics.single.sections.single.content, 'From LRCLIB');
+      },
+    );
+
+    testWidgets(
+      'swallows superseded lyric load failure when online lyrics turns off before capabilities hide',
+      (tester) async {
+        final pending = Completer<List<LyricContentLine>>();
+        var calls = 0;
+        await showPage(
+          tester,
+          first: _fullItem,
+          declared: [_fullCapabilities],
+          load: (_) {
+            calls++;
+            if (calls == 1) {
+              return Future.value([
+                LyricContentLine(
+                  startTime: 0,
+                  endTime: 600000,
+                  sections: const [
+                    LyricContentLineSection(
+                      startTime: 0,
+                      endTime: 600000,
+                      content: 'From LRCLIB',
+                    ),
+                  ],
+                ),
+              ]);
+            }
+            return pending.future;
+          },
+        );
+        expect(find.byType(LyricsDisplay), findsOneWidget);
+
+        // OnlineLyricsSettingsUpdated(false) arrives before capabilities flip to hidden.
+        onlineLyricsUpdates.add(false);
+        await tester.pump();
+        declarations.add(_declared(_fullRef, const RequestCapabilityHidden()));
+        await tester.pump();
+
+        // The in-flight load fails with unsupported after _lyric was cleared to null.
+        pending.completeError(
+          StateError('RequestErrorKind.unsupported after opt-out'),
+        );
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 1));
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(LyricsDisplay), findsNothing);
+      },
+    );
   });
 }

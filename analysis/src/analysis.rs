@@ -3,11 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use fsio::FsIo;
 
-use crate::{
-    analyzer::core_analyzer::Analyzer,
-    measure_time,
-    utils::{computing_device::ComputingDevice, features::*},
-};
+use crate::{analyzer::core_analyzer::Analyzer, measure_time, utils::features::*};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioStat {
@@ -74,25 +70,15 @@ pub fn analyze_audio(
     file_path: &str,
     window_size: usize,
     overlap_size: usize,
-    computing_device: ComputingDevice,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<AnalysisResult>> {
     anyhow::ensure!(
         window_size >= 2 && window_size.is_multiple_of(2) && overlap_size < window_size,
         "Invalid analysis window/overlap"
     );
-    let mut analyzer = Analyzer::new(
-        ComputingDevice::Cpu, // v2 uses the validated streaming CPU backend.
-        window_size,
-        overlap_size,
-        None,
-        cancel_token,
-    );
+    let mut analyzer = Analyzer::new(window_size, overlap_size, cancel_token);
 
-    let audio_desc = measure_time!(
-        &format!("[{computing_device:?}] Analyzer"),
-        analyzer.process(fsio, file_path)
-    )?;
+    let audio_desc = measure_time!("Analyzer", analyzer.process(fsio, file_path))?;
 
     if audio_desc.is_none() {
         return Ok(None);

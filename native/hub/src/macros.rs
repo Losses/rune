@@ -158,6 +158,16 @@ mod node_request_loop_tests {
             GetSslCertificateFingerprintResponse
         );
         error_handler!(
+            handle_get_device_alias_request,
+            GetDeviceAliasRequest,
+            GetDeviceAliasResponse
+        );
+        error_handler!(
+            handle_set_device_alias_request,
+            SetDeviceAliasRequest,
+            SetDeviceAliasResponse
+        );
+        error_handler!(
             handle_get_open_library_request,
             GetOpenLibraryRequest,
             GetOpenLibraryResponse
@@ -191,6 +201,11 @@ mod node_request_loop_tests {
             handle_sign_out_service_library_request,
             SignOutServiceLibraryRequest,
             SignOutServiceLibraryResponse
+        );
+        error_handler!(
+            handle_get_online_lyrics_request,
+            GetOnlineLyricsRequest,
+            GetOnlineLyricsResponse
         );
         error_handler!(
             handle_set_online_lyrics_request,
@@ -260,11 +275,6 @@ mod node_request_loop_tests {
         );
         error_handler!(handle_start_listening_request, StartListeningRequest, ());
         error_handler!(handle_stop_listening_request, StopListeningRequest, ());
-        error_handler!(
-            handle_set_visualizer_preset_dirs_request,
-            SetVisualizerPresetDirsRequest,
-            ()
-        );
         error_handler!(
             handle_set_visualizer_scenes_request,
             SetVisualizerScenesRequest,
@@ -449,11 +459,12 @@ mod node_request_loop_tests {
         let (connect_tx, connect_rx) = signal_channel();
         let (fetch_certificate_tx, fetch_certificate_rx) = signal_channel();
         let (fingerprint_tx, fingerprint_rx) = signal_channel();
+        let (_get_device_alias_tx, get_device_alias_rx) = signal_channel();
+        let (_set_device_alias_tx, set_device_alias_rx) = signal_channel();
         let (visualizer_support_tx, visualizer_support_rx) = signal_channel();
         let (visualizer_presets_tx, visualizer_presets_rx) = signal_channel();
         let (listening_tx, listening_rx) = signal_channel();
         let (stop_listening_tx, stop_listening_rx) = signal_channel();
-        let (visualizer_dirs_tx, visualizer_dirs_rx) = signal_channel();
         let (visualizer_scenes_tx, visualizer_scenes_rx) = signal_channel();
         let (remove_tx, remove_rx) = signal_channel();
         let (local_tx, local_rx) = signal_channel();
@@ -467,6 +478,7 @@ mod node_request_loop_tests {
         let (_register_service_tx, register_service_rx) = signal_channel();
         let (_sign_in_service_tx, sign_in_service_rx) = signal_channel();
         let (_sign_out_service_tx, sign_out_service_rx) = signal_channel();
+        let (_get_online_lyrics_tx, get_online_lyrics_rx) = signal_channel();
         let (_online_lyrics_tx, online_lyrics_rx) = signal_channel();
         let (output_tx, mut output_rx) = mpsc::unbounded_channel();
         let emit = move |signal: &dyn RinfRustSignal| {
@@ -513,11 +525,12 @@ mod node_request_loop_tests {
                 connect_request_receiver: connect_rx,
                 fetch_server_certificate_request_receiver: fetch_certificate_rx,
                 get_ssl_certificate_fingerprint_request_receiver: fingerprint_rx,
+                get_device_alias_request_receiver: get_device_alias_rx,
+                set_device_alias_request_receiver: set_device_alias_rx,
                 visualizer_support_request_receiver: visualizer_support_rx,
                 list_visualizer_presets_request_receiver: visualizer_presets_rx,
                 start_listening_request_receiver: listening_rx,
                 stop_listening_request_receiver: stop_listening_rx,
-                set_visualizer_preset_dirs_request_receiver: visualizer_dirs_rx,
                 set_visualizer_scenes_request_receiver: visualizer_scenes_rx,
                 remove_library_record_request_receiver: remove_rx,
                 register_local_library_request_receiver: local_rx,
@@ -531,6 +544,7 @@ mod node_request_loop_tests {
                 register_service_library_request_receiver: register_service_rx,
                 sign_in_service_library_request_receiver: sign_in_service_rx,
                 sign_out_service_library_request_receiver: sign_out_service_rx,
+                get_online_lyrics_request_receiver: get_online_lyrics_rx,
                 set_online_lyrics_request_receiver: online_lyrics_rx,
             },
         ));
@@ -606,6 +620,7 @@ mod node_request_loop_tests {
                 alias: String::new(),
                 connection: DeviceConnectionLevel::None,
                 sync: DeviceSyncLevel::None,
+                kind: PeerLibraryKind::Native,
                 call_id: None,
             },
             binary: Vec::new(),
@@ -717,19 +732,6 @@ mod node_request_loop_tests {
         );
         stop_listening_tx.send(DartSignalPack {
             message: StopListeningRequest { call_id: None },
-            binary: Vec::new(),
-        });
-        assert_eq!(
-            response_or_loop_exit(&mut loop_future, &mut output_rx)
-                .await
-                .0,
-            "RequestFailedResponse"
-        );
-        visualizer_dirs_tx.send(DartSignalPack {
-            message: SetVisualizerPresetDirsRequest {
-                paths: Vec::new(),
-                call_id: None,
-            },
             binary: Vec::new(),
         });
         assert_eq!(

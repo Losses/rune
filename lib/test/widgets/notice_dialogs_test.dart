@@ -22,7 +22,6 @@ import '../../providers/visualizer_scenes.dart';
 import '../../screens/bsod/bsod.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/device_sign_in.dart';
-import '../../utils/show_visualizer_import.dart';
 import '../../widgets/ax_reveal/widgets/reveal_effect_context.dart';
 import '../../widgets/router/rune_router_frame_implementation.dart';
 
@@ -30,7 +29,7 @@ final _s = AppLocalizationsEn();
 
 void main() {
   testWidgets(
-    'only the current replica shows one retry notice until recovery',
+    'a peer metadata sync retry shows no modal dialog, only the inline state',
     (tester) async {
       await _pumpApp(
         tester,
@@ -59,24 +58,23 @@ void main() {
         await _frames(tester);
       }
 
-      final warning = find.text(_s.peerMetadataSyncRetrying);
       await report('other owner', true);
-      expect(warning, findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
       await report('owner', true);
-      expect(warning, findsOneWidget);
+      expect(find.byType(ContentDialog), findsNothing);
+      expect(find.text(_s.peerMetadataSyncRetrying), findsNothing);
       await report('owner', true);
-      expect(warning, findsOneWidget);
+      expect(find.byType(ContentDialog), findsNothing);
       await report('owner', false);
-      expect(warning, findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
       await report('owner', true);
-      expect(warning, findsOneWidget);
-      await _close(tester);
-      await report('owner', true);
-      expect(warning, findsNothing);
+      expect(find.byType(ContentDialog), findsNothing);
     },
   );
 
-  testWidgets('a queued retry notice follows the open replica', (tester) async {
+  testWidgets('peer metadata sync retries on any open replica show no dialog', (
+    tester,
+  ) async {
     LibraryRecordSummary replica(String id) => LibraryRecordSummary(
       recordId: id,
       alias: id,
@@ -101,16 +99,6 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    _receive(
-      'RequestFailedResponse',
-      const RequestFailedResponse(
-        request: 'SetVisualizerLogRequest',
-        kind: RequestErrorKind.unavailable,
-        detail: 'not running',
-      ).bincodeSerialize(),
-    );
-    await _showNotice(tester);
-    expect(find.text(_s.requestUnavailable), findsOneWidget);
 
     for (final id in ['first replica', 'second replica']) {
       _receive(
@@ -126,10 +114,19 @@ void main() {
     open = 'second replica';
     final context = tester.element(find.byType(RuneLifecycle));
     await context.read<LibraryRegistryProvider>().refresh();
-    await tester.tap(find.text(_s.close));
     await _frames(tester);
-    expect(find.text(_s.peerMetadataSyncRetrying), findsOneWidget);
-    await _close(tester);
+    expect(find.byType(ContentDialog), findsNothing);
+    expect(find.text(_s.peerMetadataSyncRetrying), findsNothing);
+    _receive(
+      'PeerMetadataSyncStatusUpdated',
+      PeerMetadataSyncStatusUpdated(
+        libraryId: 'second replica',
+        ownerFingerprint: 'owner',
+        retrying: false,
+      ).bincodeSerialize(),
+    );
+    await _frames(tester);
+    expect(find.byType(ContentDialog), findsNothing);
   });
 
   for (final (kind, message) in [
@@ -151,39 +148,6 @@ void main() {
       expect(find.byType(ContentDialog), findsOneWidget);
       expect(find.text(_s.unknownError), findsOneWidget);
       expect(find.text(message), findsOneWidget);
-
-      await _close(tester);
-      expect(find.byType(ContentDialog), findsNothing);
-    });
-  }
-
-  for (final (result, title, text) in [
-    (
-      const VisualizerImported('Night Drive'),
-      _s.visualizerScenes,
-      _s.visualizerSceneImported('Night Drive'),
-    ),
-    (
-      const VisualizerImportRejected('Night Drive', 'not a scene'),
-      _s.visualizerSceneImportFailed('Night Drive'),
-      'not a scene',
-    ),
-    (
-      const VisualizerImportUnanswered('Night Drive'),
-      _s.visualizerSceneImportFailed('Night Drive'),
-      _s.visualizerNoAnswer,
-    ),
-  ]) {
-    testWidgets('a ${result.runtimeType} scene import shows in a dialog', (
-      tester,
-    ) async {
-      await _pumpPage(tester);
-      final context = tester.element(find.byKey(_anchor));
-      unawaited(showVisualizerImport(context, result));
-      await tester.pumpAndSettle();
-      expect(find.byType(ContentDialog), findsOneWidget);
-      expect(find.text(title), findsOneWidget);
-      expect(find.text(text), findsOneWidget);
 
       await _close(tester);
       expect(find.byType(ContentDialog), findsNothing);
@@ -243,8 +207,12 @@ void main() {
     );
     await _showNotice(tester);
     expect(find.byType(ContentDialog), findsOneWidget);
-    // The title, and the message of a failure with nothing more to say.
-    expect(find.text(_s.unknownError), findsNWidgets(2));
+    // The title stays generic; the message keeps the hub's real reason.
+    expect(find.text(_s.unknownError), findsOneWidget);
+    expect(
+      find.text('${_s.unknownError}: no such table: media_file_playlists'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -592,9 +560,6 @@ class _Status extends ChangeNotifier implements PlaybackStatusProvider {
 }
 
 class _Scenes extends ChangeNotifier implements VisualizerScenesProvider {
-  @override
-  Stream<VisualizerImport> get imports => const Stream.empty();
-
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

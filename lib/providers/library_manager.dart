@@ -97,6 +97,56 @@ class DeduplicateTaskProgress {
   }
 }
 
+/// The initial metadata sync of a freshly added remote replica, tracked from
+/// the moment its record is opened until the peer's first pass has landed.
+class PeerInitialSyncProgress {
+  final String recordId;
+  final String libraryId;
+  final String ownerFingerprint;
+  TaskStatus status;
+  bool retrying;
+
+  PeerInitialSyncProgress({
+    required this.recordId,
+    required this.libraryId,
+    required this.ownerFingerprint,
+    this.status = TaskStatus.working,
+    this.retrying = false,
+  });
+
+  @override
+  String toString() {
+    return 'PeerInitialSyncProgress(recordId: $recordId, libraryId: $libraryId, status: $status, retrying: $retrying)';
+  }
+}
+
+/// What the hub last reported about the metadata sync of one replica library,
+/// keyed by the library's id.
+class _PeerSyncStatus {
+  _PeerSyncStatus(this.ownerFingerprint, this.retrying);
+
+  String ownerFingerprint;
+  bool retrying;
+}
+
+/// Measured work of a running replica metadata sync pass: [applied] candidates
+/// reconciled so far, and the exact [total] of the snapshot being reconciled
+/// when the hub knows it. A null [total] means the pass has no trustworthy
+/// denominator yet, so only the real count can be shown.
+class PeerSyncProgress {
+  const PeerSyncProgress({required this.applied, this.total});
+
+  final int applied;
+  final int? total;
+
+  /// The measured fraction, or null when no trustworthy total is known.
+  double? get fraction {
+    final total = this.total;
+    if (total == null || total <= 0) return null;
+    return (applied / total).clamp(0.0, 1.0);
+  }
+}
+
 class LibraryManagerProvider with ChangeNotifier {
   final Map<String, AnalyzeTaskProgress> _analyzeTasks = {};
   final Map<String, ScanTaskProgress> _scanTasks = {};
@@ -105,6 +155,8 @@ class LibraryManagerProvider with ChangeNotifier {
   StreamSubscription? _libraryContentSubscription;
   StreamSubscription? _libraryTaskSubscription;
   StreamSubscription? _requestFailureSubscription;
+  StreamSubscription? _peerMetadataSubscription;
+  StreamSubscription? _peerMetadataProgressSubscription;
   final StreamController<RequestFailure> _failureFeedback =
       StreamController<RequestFailure>.broadcast();
 
@@ -114,8 +166,13 @@ class LibraryManagerProvider with ChangeNotifier {
   final Map<(String, LibraryTaskKind), String> _taskRunIds = {};
   final Map<String, bool> _analysisInitializeIntent = {};
   final Map<String, bool> _scanInitializeUsesLibraryNavigator = {};
+  final Map<String, bool> _peerSyncInitializeUsesLibraryNavigator = {};
   final Map<int, _PendingLibraryTaskCall> _pendingTaskCalls = {};
   final Map<String, Future<ShareSyncFailure?>> _shareSyncs = {};
+  final Map<String, _PeerSyncStatus> _peerSyncStatuses = {};
+  final Map<String, PeerSyncProgress> _peerSyncProgresses = {};
+  PeerInitialSyncProgress? _initialPeerSync;
+  final Map<String, Completer<TaskStatus>> _peerSyncCompleters = {};
   bool _disposed = false;
 
   final void Function(ScanAudioLibraryRequest)? _sendScanRequest;
@@ -123,6 +180,9 @@ class LibraryManagerProvider with ChangeNotifier {
   final Future<ShareSyncFailure?> Function(String libraryId) _syncShareLibrary;
   final Stream<LibraryTaskStateChanged> _libraryTaskStates;
   final Stream<RequestFailedResponse> _requestFailures;
+  final Stream<LibraryContentChanged> _libraryContentChanges;
+  final Stream<PeerMetadataSyncStatusUpdated> _peerMetadataStatuses;
+  final Stream<PeerMetadataSyncProgressUpdated> _peerMetadataProgresses;
 
   LibraryManagerProvider({
     void Function(ScanAudioLibraryRequest)? sendScanRequest,
@@ -130,6 +190,9 @@ class LibraryManagerProvider with ChangeNotifier {
     Future<ShareSyncFailure?> Function(String libraryId)? syncShareLibrary,
     Stream<LibraryTaskStateChanged>? libraryTaskStates,
     Stream<RequestFailedResponse>? requestFailures,
+    Stream<LibraryContentChanged>? libraryContentChanges,
+    Stream<PeerMetadataSyncStatusUpdated>? peerMetadataStatuses,
+    Stream<PeerMetadataSyncProgressUpdated>? peerMetadataProgresses,
   }) : _sendScanRequest = sendScanRequest,
        _navigate = navigate,
        _syncShareLibrary = syncShareLibrary ?? library_api.syncShareLibrary,
@@ -142,22 +205,126 @@ class LibraryManagerProvider with ChangeNotifier {
            requestFailures ??
            RequestFailedResponse.rustSignalStream.map(
              (event) => event.message,
+           ),
+       _libraryContentChanges =
+           libraryContentChanges ??
+           LibraryContentChanged.rustSignalStream.map((event) => event.message),
+       _peerMetadataStatuses =
+           peerMetadataStatuses ??
+           PeerMetadataSyncStatusUpdated.rustSignalStream.map(
+             (event) => event.message,
+           ),
+       _peerMetadataProgresses =
+           peerMetadataProgresses ??
+           PeerMetadataSyncProgressUpdated.rustSignalStream.map(
+             (event) => event.message,
            ) {
     initListeners();
   }
 
   void initListeners() {
-    _libraryContentSubscription = LibraryContentChanged.rustSignalStream.listen(
-      (_) {
-        CollectionCache().clearAll();
-      },
-    );
+    _libraryContentSubscription = _libraryContentChanges.listen((_) {
+      CollectionCache().clearAll();
+      // Content landing is the first metadata pass of a tracked replica
+      // having arrived.
+      _completeInitialPeerSync(TaskStatus.finished);
+    });
     _libraryTaskSubscription = _libraryTaskStates.listen((event) {
       _applyLibraryTaskState(event.state);
     });
     _requestFailureSubscription = _requestFailures.listen(
       _handleRequestFailure,
     );
+    _peerMetadataSubscription = _peerMetadataStatuses.listen(
+      _applyPeerMetadataStatus,
+    );
+    _peerMetadataProgressSubscription = _peerMetadataProgresses.listen(
+      _applyPeerMetadataProgress,
+    );
+  }
+
+  void _applyPeerMetadataProgress(PeerMetadataSyncProgressUpdated progress) {
+    final applied = progress.applied.toInt();
+    final total = progress.total?.toInt();
+    final previous = _peerSyncProgresses[progress.libraryId];
+    if (previous != null &&
+        previous.applied == applied &&
+        previous.total == total) {
+      return;
+    }
+    _peerSyncProgresses[progress.libraryId] = PeerSyncProgress(
+      applied: applied,
+      total: total,
+    );
+    notifyListeners();
+  }
+
+  void _applyPeerMetadataStatus(PeerMetadataSyncStatusUpdated status) {
+    final existing = _peerSyncStatuses[status.libraryId];
+    final ownerChanged =
+        existing != null && existing.ownerFingerprint != status.ownerFingerprint;
+    final changed =
+        existing == null ||
+        existing.retrying != status.retrying ||
+        ownerChanged;
+    if (existing == null) {
+      _peerSyncStatuses[status.libraryId] = _PeerSyncStatus(
+        status.ownerFingerprint,
+        status.retrying,
+      );
+    } else {
+      existing
+        ..retrying = status.retrying
+        ..ownerFingerprint = status.ownerFingerprint;
+    }
+    // A completed pass, or a different owner taking over the library, ends the
+    // measured run; its counts must not linger into the next one.
+    final progressCleared =
+        (!status.retrying || ownerChanged) &&
+        _peerSyncProgresses.remove(status.libraryId) != null;
+    if (!status.retrying) {
+      // A pass that completed for this replica ends a tracked initial sync,
+      // as content landing does.
+      if (_initialPeerSync?.libraryId == status.libraryId) {
+        _completeInitialPeerSync(TaskStatus.finished);
+      }
+      if (changed || progressCleared) notifyListeners();
+      return;
+    }
+    final initial = _initialPeerSync;
+    var initialChanged = false;
+    if (initial != null &&
+        initial.libraryId == status.libraryId &&
+        initial.status == TaskStatus.working &&
+        !initial.retrying) {
+      initial.retrying = true;
+      initialChanged = true;
+    }
+    if (changed || initialChanged || progressCleared) notifyListeners();
+  }
+
+  void _completeInitialPeerSync(TaskStatus status) {
+    final initial = _initialPeerSync;
+    if (initial == null || initial.status != TaskStatus.working) return;
+    initial.status = status;
+    final recordId = initial.recordId;
+    if (status == TaskStatus.finished) {
+      final nestedNavigator = _peerSyncInitializeUsesLibraryNavigator.remove(
+        recordId,
+      );
+      if (nestedNavigator != null) {
+        if (_navigate case final navigate?) {
+          navigate('/library');
+        } else if (nestedNavigator) {
+          $replace('/library');
+        } else {
+          $$replace('/library');
+        }
+      }
+    }
+    if (status != TaskStatus.working) _initialPeerSync = null;
+    _peerSyncCompleters.remove(recordId)?.complete(status);
+    notifyListeners();
   }
 
   void _handleRequestFailure(RequestFailedResponse response) {
@@ -246,7 +413,9 @@ class LibraryManagerProvider with ChangeNotifier {
           TaskStatus.working,
           getScanTaskProgress(recordId)?.initialize ?? false,
         );
-        CollectionCache().clearAll();
+        // The cache is not cleared per progress tick; `LibraryTaskStateScanEnded`
+        // clears it when the scan finishes, is cancelled, or fails, and
+        // `LibraryContentChanged` clears it whenever content actually changes.
       case LibraryTaskStateScanEnded(
         :final recordId,
         :final runId,
@@ -451,6 +620,12 @@ class LibraryManagerProvider with ChangeNotifier {
     _scanInitializeUsesLibraryNavigator.clear();
     _analyzeTasks.clear();
     _deduplicateTasks.clear();
+    if (_initialPeerSync?.recordId == recordId) {
+      _initialPeerSync!.status = TaskStatus.cancelled;
+      _initialPeerSync = null;
+      _peerSyncInitializeUsesLibraryNavigator.remove(recordId);
+      _peerSyncCompleters.remove(recordId)?.complete(TaskStatus.cancelled);
+    }
     notifyListeners();
   }
 
@@ -526,8 +701,6 @@ class LibraryManagerProvider with ChangeNotifier {
     );
     _analysisInitializeIntent[recordId] = initialize;
     _analyzeCompleters.putIfAbsent(recordId, Completer<void>.new);
-    final computingDevice = 'cpu';
-
     double workloadFactor = 0.75;
 
     String? performanceLevel = await $settingsManager.getValue<String>(
@@ -543,9 +716,6 @@ class LibraryManagerProvider with ChangeNotifier {
     }
 
     AnalyzeAudioLibraryRequest(
-      computingDevice: computingDevice == 'gpu'
-          ? ComputingDeviceRequest.gpu
-          : ComputingDeviceRequest.cpu,
       workloadFactor: workloadFactor,
       callId: requestCallId,
     ).sendSignalToRust();
@@ -576,6 +746,12 @@ class LibraryManagerProvider with ChangeNotifier {
     return _scanTasks[recordId];
   }
 
+  /// Whether any library scan is running right now, from the last task state
+  /// seen (or the scan request itself): true from a scan's start until it
+  /// finished, was cancelled, or failed.
+  bool get isScanning =>
+      _scanTasks.values.any((task) => task.status == TaskStatus.working);
+
   AnalyzeTaskProgress? getAnalyzeTaskProgress(String recordId) {
     return _analyzeTasks[recordId];
   }
@@ -598,32 +774,32 @@ class LibraryManagerProvider with ChangeNotifier {
   }
 
   Future<void> waitForAnalyzeToComplete(String recordId) {
+    final existed = _analyzeCompleters[recordId];
+    if (existed != null) return existed.future;
+
     final taskProgress = getAnalyzeTaskProgress(recordId);
     if (taskProgress != null && taskProgress.status != TaskStatus.working) {
       return Future.value();
     }
-    if (taskProgress == null && !_analyzeCompleters.containsKey(recordId)) {
+    if (taskProgress == null) {
       return Future.value();
     }
-
-    final existed = _analyzeCompleters[recordId];
-    if (existed != null) return existed.future;
 
     _analyzeCompleters[recordId] = Completer<void>();
     return _analyzeCompleters[recordId]!.future;
   }
 
   Future<void> waitForDeduplicateToComplete(String recordId) {
+    final existed = _deduplicateCompleters[recordId];
+    if (existed != null) return existed.future;
+
     final taskProgress = getDeduplicateTaskProgress(recordId);
     if (taskProgress != null && taskProgress.status != TaskStatus.working) {
       return Future.value();
     }
-    if (taskProgress == null && !_deduplicateCompleters.containsKey(recordId)) {
+    if (taskProgress == null) {
       return Future.value();
     }
-
-    final existed = _deduplicateCompleters[recordId];
-    if (existed != null) return existed.future;
 
     _deduplicateCompleters[recordId] = Completer<void>();
     return _deduplicateCompleters[recordId]!.future;
@@ -632,6 +808,92 @@ class LibraryManagerProvider with ChangeNotifier {
   /// Whether a sync of [libraryId] with its shared folder, started here, has
   /// not ended yet.
   bool isShareSyncing(String libraryId) => _shareSyncs.containsKey(libraryId);
+
+  /// Whether the replica library [libraryId] is having a metadata sync pass
+  /// fail and retried right now.
+  bool isPeerRetrying(String libraryId) =>
+      _peerSyncStatuses[libraryId]?.retrying ?? false;
+
+  /// Whether the replica library [libraryId] is syncing metadata with its
+  /// peer right now: a pass is being retried, its initial sync is still being
+  /// tracked, or the hub is reporting measured work of a running pass.
+  bool isPeerSyncing(String libraryId) {
+    if (isPeerRetrying(libraryId)) return true;
+    if (_peerSyncProgresses.containsKey(libraryId)) return true;
+    final initial = _initialPeerSync;
+    return initial != null &&
+        initial.libraryId == libraryId &&
+        initial.status == TaskStatus.working;
+  }
+
+  /// The measured work of the running metadata sync of [libraryId], or null
+  /// when the hub has reported none (an idle peer, or a pass with nothing
+  /// measured yet).
+  PeerSyncProgress? getPeerSyncProgress(String libraryId) =>
+      _peerSyncProgresses[libraryId];
+
+  /// The initial metadata sync tracked for the record [recordId], if any.
+  PeerInitialSyncProgress? getPeerInitialSync(String? recordId) {
+    final initial = _initialPeerSync;
+    return initial != null && initial.recordId == recordId ? initial : null;
+  }
+
+  /// Whether a local library scan or peer metadata sync is currently running:
+  /// the long-running wait window for background shader warmup, and what keeps
+  /// the Android sync foreground service up.
+  bool get hasActiveInitializationWork {
+    if (_scanTasks.values.any((task) => task.status == TaskStatus.working)) {
+      return true;
+    }
+    final initial = _initialPeerSync;
+    if (initial != null && initial.status == TaskStatus.working) {
+      return true;
+    }
+    if (_peerSyncProgresses.isNotEmpty) return true;
+    return _peerSyncStatuses.values.any((status) => status.retrying);
+  }
+
+  /// Tracks the initial metadata sync of the freshly added replica opened as
+  /// [recordId]: the '/scanning' page is shown until the peer's first pass
+  /// has landed, and '/library' is shown then. The returned future completes
+  /// with the sync's outcome; [cancelPeerInitialSync] settles it as cancelled.
+  Future<TaskStatus> trackPeerInitialSync(
+    String recordId, {
+    required String libraryId,
+    required String ownerFingerprint,
+  }) {
+    _initialPeerSync = PeerInitialSyncProgress(
+      recordId: recordId,
+      libraryId: libraryId,
+      ownerFingerprint: ownerFingerprint,
+    );
+    _peerSyncInitializeUsesLibraryNavigator[recordId] = $hasLibraryNavigator;
+    if (_navigate case final navigate?) {
+      navigate('/scanning');
+    } else if ($hasLibraryNavigator) {
+      $replace('/scanning');
+    } else {
+      $$replace('/scanning');
+    }
+    final completer = _peerSyncCompleters.putIfAbsent(
+      recordId,
+      Completer<TaskStatus>.new,
+    );
+    notifyListeners();
+    return completer.future;
+  }
+
+  /// Stops tracking the initial sync of [recordId], as its scanning page's
+  /// skip leaves it. The replica keeps syncing in the background.
+  void cancelPeerInitialSync(String recordId) {
+    final initial = getPeerInitialSync(recordId);
+    if (initial == null) return;
+    initial.status = TaskStatus.cancelled;
+    _peerSyncInitializeUsesLibraryNavigator.remove(recordId);
+    _initialPeerSync = null;
+    _peerSyncCompleters.remove(recordId)?.complete(TaskStatus.cancelled);
+    notifyListeners();
+  }
 
   /// Syncs a library stored in a shared folder with that folder now, and
   /// returns why the pass failed, or null when it succeeded. The sync is
@@ -668,6 +930,8 @@ class LibraryManagerProvider with ChangeNotifier {
     _libraryContentSubscription?.cancel();
     _libraryTaskSubscription?.cancel();
     _requestFailureSubscription?.cancel();
+    _peerMetadataSubscription?.cancel();
+    _peerMetadataProgressSubscription?.cancel();
     _failureFeedback.close();
     super.dispose();
   }

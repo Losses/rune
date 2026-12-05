@@ -77,9 +77,9 @@ fn sorted_json(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     }
     Ok(())
 }
-fn encode(v: Value) -> Result<Vec<u8>> {
+fn encode(v: &Value) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    sorted_json(&v, &mut out)?;
+    sorted_json(v, &mut out)?;
     Ok(out)
 }
 fn write_json_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
@@ -632,7 +632,10 @@ pub fn candidate_bytes_digest(canonical_bytes: &[u8]) -> Result<Digest> {
     tagged("sync.candidate", canonical_bytes)
 }
 pub fn candidate_digest<M: SyncModel>(c: &Candidate<M>) -> Result<Digest> {
-    tagged("sync.candidate", &canonical_candidate(c)?)
+    candidate_digest_bytes(&canonical_candidate(c)?)
+}
+pub fn candidate_digest_bytes(canonical: &[u8]) -> Result<Digest> {
+    tagged("sync.candidate", canonical)
 }
 /// Deterministic displayed-value ordering. All surviving candidates remain stored.
 pub fn candidate_rank<M: SyncModel>(c: &Candidate<M>) -> Result<(Revision, Digest, Dot)> {
@@ -827,7 +830,10 @@ pub fn event_bytes_digest(canonical_bytes: &[u8]) -> Result<Digest> {
     tagged("sync.event", canonical_bytes)
 }
 pub fn event_digest<M: SyncModel>(e: &Event<M>) -> Result<Digest> {
-    tagged("sync.event", &canonical_event(e)?)
+    event_digest_bytes(&canonical_event(e)?)
+}
+pub fn event_digest_bytes(canonical: &[u8]) -> Result<Digest> {
+    tagged("sync.event", canonical)
 }
 pub fn scope_id<M: SyncModel>(scope: &Scope<M>) -> Result<Digest> {
     validate_model::<M>()?;
@@ -1299,7 +1305,7 @@ pub fn canonical_context_root<M: SyncModel>(root: &ContextRoot<M>) -> Result<Vec
         }
         refs.push(json!({"collection":tag,"context":{"digest":hex(&item.context.digest),"manifest":manifest(m)}}));
     }
-    let bytes = encode(json!({"scope":hex(&digest),"contexts":refs}))?;
+    let bytes = encode(&json!({"scope":hex(&digest),"contexts":refs}))?;
     if bytes.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
@@ -1378,7 +1384,7 @@ impl<M: SyncModel> RangeHasher<M> {
         {
             return Err(SyncError::LogicalLimit);
         }
-        let bounds = encode(range(&parent)?)?;
+        let bounds = encode(&range(&parent)?)?;
         let mut hash = PortableHasher::new();
         hash_lp(&mut hash, b"sync.range")?;
         hash_lp(&mut hash, M::model_id().as_bytes())?;
@@ -1399,19 +1405,23 @@ impl<M: SyncModel> RangeHasher<M> {
             last_candidate: None,
         })
     }
-    /// Feed a candidate whose canonical bytes and digest have already been verified.
-    pub fn push_verified_candidate(
+    /// Push the stored content digest of a candidate without decoding its body.
+    /// The digest column commits to exactly the tagged canonical bytes that
+    /// `push_candidate` hashes; receivers re-derive the aggregate from the
+    /// transferred bodies before admitting a range.
+    pub fn push_candidate_digest(
         &mut self,
         cursor: CandidateCursor<M>,
-        encoded_bytes: u64,
-        digest: Digest,
+        digest: &[u8],
+        body_len: u64,
     ) -> Result<()> {
         if self.candidates_seen >= self.candidates_expected
             || cursor.key.collection != self.parent.collection
             || self.parent.lower.is_some_and(|x| cursor.key.id < x)
             || self.parent.upper.is_some_and(|x| cursor.key.id >= x)
-            || encoded_bytes == 0
-            || encoded_bytes > MAX_CANDIDATE_BYTES
+            || body_len == 0
+            || body_len > MAX_CANDIDATE_BYTES
+            || digest.len() != 32
         {
             return Err(SyncError::Invalid(
                 "candidate outside range or sequence".into(),
@@ -1426,28 +1436,39 @@ impl<M: SyncModel> RangeHasher<M> {
         }
         let candidate_bytes_seen = self
             .candidate_bytes_seen
-            .checked_add(encoded_bytes)
+            .checked_add(body_len)
             .ok_or(SyncError::LogicalLimit)?;
         if candidate_bytes_seen > self.candidate_bytes_expected {
             return Err(SyncError::Invalid("candidate byte count".into()));
         }
-        if self.hash.len().checked_add(32).is_none() {
-            return Err(SyncError::LogicalLimit);
-        }
-        self.hash.update(&digest)?;
+        let mut hash = self.hash.clone();
+        hash.update(digest)?;
+        self.hash = hash;
         self.candidate_bytes_seen = candidate_bytes_seen;
         self.candidates_seen += 1;
         self.last_candidate = Some(cursor);
         Ok(())
     }
+    /// Feed a candidate whose canonical bytes and digest have already been verified.
+    pub fn push_verified_candidate(
+        &mut self,
+        cursor: CandidateCursor<M>,
+        encoded_bytes: u64,
+        digest: Digest,
+    ) -> Result<()> {
+        self.push_candidate_digest(cursor, &digest, encoded_bytes)
+    }
     pub fn push_candidate(&mut self, candidate: &Candidate<M>) -> Result<()> {
         let encoded = canonical_candidate(candidate)?;
         let digest = tagged("sync.candidate", &encoded)?;
-        let cursor = CandidateCursor {
-            key: candidate.key.clone(),
-            dot: candidate.dot,
-        };
-        self.push_verified_candidate(cursor, encoded.len() as u64, digest)
+        self.push_candidate_digest(
+            CandidateCursor {
+                key: candidate.key.clone(),
+                dot: candidate.dot,
+            },
+            &digest,
+            encoded.len() as u64,
+        )
     }
     /// Versioned portable state for durable bounded source work.
     pub fn checkpoint(&self) -> Result<Vec<u8>> {
@@ -1458,7 +1479,7 @@ impl<M: SyncModel> RangeHasher<M> {
             .map(|b| format!("{b:02x}"))
             .collect();
         encode(
-            json!({"version":2,"model":M::model_id(),"schema":M::schema_id(),"scope":hex(&self.scope_digest),"parent":range(&self.parent)?,"candidates_expected":self.candidates_expected,"candidate_bytes_expected":self.candidate_bytes_expected,"candidates_seen":self.candidates_seen,"candidate_bytes_seen":self.candidate_bytes_seen,"last_candidate":self.last_candidate,"hash":hash}),
+            &json!({"version":2,"model":M::model_id(),"schema":M::schema_id(),"scope":hex(&self.scope_digest),"parent":range(&self.parent)?,"candidates_expected":self.candidates_expected,"candidate_bytes_expected":self.candidate_bytes_expected,"candidates_seen":self.candidates_seen,"candidate_bytes_seen":self.candidate_bytes_seen,"last_candidate":self.last_candidate,"hash":hash}),
         )
     }
     /// Restore only for the caller's pinned scope/range; invalid state is rejected.
@@ -1489,7 +1510,7 @@ impl<M: SyncModel> RangeHasher<M> {
             || parse_digest(&m["scope"])? != scope_id(scope)?
             || decode_range::<M>(&m["parent"])? != *parent
             || !scope.collections.contains(&parent.collection)
-            || encode(value.clone())? != bytes
+            || encode(&value)? != bytes
         {
             return Err(SyncError::Invalid(
                 "invalid range checkpoint identity".into(),

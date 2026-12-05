@@ -645,26 +645,6 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
-            request: "ResizeVisualizerRequest".to_string(),
-            response: None,
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::Library,
-            routing: RequestRouting::OpenLibrary,
-        },
-        RequestResponse {
-            request: "SetVisualizerPresetDirsRequest".to_string(),
-            response: None,
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::NodeLoop,
-            routing: RequestRouting::OpenLibrary,
-        },
-        RequestResponse {
             request: "SetVisualizerAccentRequest".to_string(),
             response: None,
             scope: RequestScope::Node,
@@ -676,6 +656,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
         },
         RequestResponse {
             request: "SetVisualizerVisibleRequest".to_string(),
+            response: None,
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "SetVisualizerViewportRequest".to_string(),
             response: None,
             scope: RequestScope::Node,
             access: RequestAccess::NodeLocal,
@@ -717,26 +707,6 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
         RequestResponse {
             request: "RandomVisualizerPresetRequest".to_string(),
             response: None,
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::Library,
-            routing: RequestRouting::OpenLibrary,
-        },
-        RequestResponse {
-            request: "ImportVisualizerSceneRequest".to_string(),
-            response: Some("ImportVisualizerSceneResponse".to_string()),
-            scope: RequestScope::Node,
-            access: RequestAccess::NodeLocal,
-            body_libraries: BodyLibraries::NoLibrary,
-            introduced_minor: None,
-            receiver: RequestReceiver::Library,
-            routing: RequestRouting::OpenLibrary,
-        },
-        RequestResponse {
-            request: "RemoveVisualizerSceneRequest".to_string(),
-            response: Some("RemoveVisualizerSceneResponse".to_string()),
             scope: RequestScope::Node,
             access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
@@ -844,9 +814,20 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::Library,
             routing: RequestRouting::OpenLibrary,
         },
+        // Character (the desktop pet runtime lives in this process)
         RequestResponse {
-            request: "VisualizerTextureShownRequest".to_string(),
-            response: None,
+            request: "CharacterCommandRequest".to_string(),
+            response: Some("CharacterCommandResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "CharacterStatusRequest".to_string(),
+            response: Some("CharacterStatusResponse".to_string()),
             scope: RequestScope::Node,
             access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
@@ -881,6 +862,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             response: Some("GetAnalyzeCountResponse".to_string()),
             scope: RequestScope::Library,
             access: RequestAccess::ConnectionView,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        // Database maintenance
+        RequestResponse {
+            request: "CompactLibraryDatabaseRequest".to_string(),
+            response: Some("CompactLibraryDatabaseResponse".to_string()),
+            scope: RequestScope::Library,
+            access: RequestAccess::ConnectionEdit,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
             receiver: RequestReceiver::Library,
@@ -1542,6 +1534,26 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
+            request: "GetDeviceAliasRequest".to_string(),
+            response: Some("GetDeviceAliasResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "SetDeviceAliasRequest".to_string(),
+            response: Some("SetDeviceAliasResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
             request: "AddTrustedServerRequest".to_string(),
             response: Some("AddTrustedServerResponse".to_string()),
             scope: RequestScope::Node,
@@ -1725,6 +1737,26 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             request: "EmptyLibraryCleanupRequest".to_string(),
             response: Some("EmptyLibraryCleanupResponse".to_string()),
             scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "GetOnlineLyricsRequest".to_string(),
+            response: Some("GetOnlineLyricsResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
+            request: "BuildCollectionM3u8Request".to_string(),
+            response: Some("BuildCollectionM3u8Response".to_string()),
+            scope: RequestScope::Library,
             access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
@@ -2211,12 +2243,15 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             pub fn local() -> Self {
                 let mut slots = Self::unimplemented();
                 #(slots.#slot_fields = Slot::Native;)*
+                // File-backed collections are still exported by the client.
+                slots.build_collection_m3u8_request = Slot::Unsupported { reason: UnsupportedReason::NotImplemented };
                 slots
             }
 
             pub fn rune() -> Self {
                 let mut slots = Self::unimplemented();
                 #(slots.#slot_fields = Slot::Forward;)*
+                slots.build_collection_m3u8_request = Slot::Unsupported { reason: UnsupportedReason::OwnerOnly };
                 slots
             }
 

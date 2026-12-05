@@ -3,6 +3,7 @@
 //! Apple's models to the hub's messages.
 
 pub(crate) mod artist_page;
+mod m3u8;
 pub(crate) mod mix_collections;
 pub(crate) mod search;
 
@@ -28,38 +29,40 @@ use crate::apple_music_held::{self, is_rune_album};
 use crate::macros::{RequestSlots, RequestTranslator};
 use crate::messages::{
     AddItemToMixRequest, AddItemToPlaylistRequest, AddItemToPlaylistResponse, Album, Artist,
-    AudioAvailability, AudioOrigin, Collection, CollectionGroup, CollectionGroupSummary,
-    CollectionGroupSummaryResponse, CollectionType, ComplexQueryRequest, ComplexQueryResponse,
-    CreateMixRequest, CreatePlaylistRequest, CreatePlaylistResponse, FetchAllMixesRequest,
-    FetchAllPlaylistsRequest, FetchAllPlaylistsResponse, FetchArtistPageRequest,
-    FetchArtistSectionAlbumsRequest, FetchCollectionByIdsRequest, FetchCollectionByIdsResponse,
-    FetchCollectionGroupSummaryRequest, FetchCollectionGroupsRequest,
+    AudioAvailability, AudioOrigin, BuildCollectionM3u8Request, Collection, CollectionGroup,
+    CollectionGroupSummary, CollectionGroupSummaryResponse, CollectionType, ComplexQueryRequest,
+    ComplexQueryResponse, CreateMixRequest, CreatePlaylistRequest, CreatePlaylistResponse,
+    FetchAllMixesRequest, FetchAllPlaylistsRequest, FetchAllPlaylistsResponse,
+    FetchArtistPageRequest, FetchArtistSectionAlbumsRequest, FetchCollectionByIdsRequest,
+    FetchCollectionByIdsResponse, FetchCollectionGroupSummaryRequest, FetchCollectionGroupsRequest,
     FetchCollectionGroupsResponse, FetchMediaFileByIdsRequest, FetchMediaFileByIdsResponse,
     FetchMediaFilesRequest, FetchMediaFilesResponse, FetchMixQueriesRequest,
     FetchParsedMediaFileRequest, FetchParsedMediaFileResponse, FetchPlaylistOccurrencesRequest,
     FetchPlaylistOccurrencesResponse, GetLikedRequest, GetLikedResponse, GetLyricByTrackIdRequest,
-    GetLyricByTrackIdResponse, GetMediaFilesCountRequest, GetMediaFilesCountResponse,
-    GetMixByIdRequest, GetPlaylistByIdRequest, GetPlaylistByIdResponse,
-    GetPrimaryColorByTrackIdRequest, MediaFile, MediaFileSummary, MixQueryRequest,
-    MixQueryResponse, PlayingItemRef, Playlist, PlaylistOccurrence, PlaylistOccurrenceCursor,
-    RemoveItemFromPlaylistRequest, RemoveItemFromPlaylistResponse, RemoveMixRequest,
-    RemovePlaylistRequest, RemovePlaylistResponse, ReorderPlaylistItemPositionRequest,
+    GetMediaFilesCountRequest, GetMediaFilesCountResponse, GetMixByIdRequest,
+    GetPlaylistByIdRequest, GetPlaylistByIdResponse, GetPrimaryColorByTrackIdRequest, MediaFile,
+    MediaFileSummary, MixQueryRequest, MixQueryResponse, PlayingItemRef, Playlist,
+    PlaylistOccurrence, PlaylistOccurrenceCursor, RemoveItemFromPlaylistRequest,
+    RemoveItemFromPlaylistResponse, RemoveMixRequest, RemovePlaylistRequest,
+    RemovePlaylistResponse, ReorderPlaylistItemPositionRequest,
     ReorderPlaylistItemPositionResponse, ResolveMixQueryRequest, ResolveMixQueryResponse,
     SearchCollectionSummaryRequest, SearchCollectionSummaryResponse, SearchForRequest,
     SearchMediaFileSummaryRequest, SearchMediaFileSummaryResponse, SetLikedRequest,
     SetLikedResponse, UpdateMixRequest, UpdatePlaylistRequest, UpdatePlaylistResponse,
 };
 use crate::request_error::ExpectedRequestError;
-use crate::rpc::{RequestTranslationFuture, Slot, UnsupportedReason};
+use crate::rpc::{RequestTranslationFuture, Slot};
 use crate::service::{
     ServiceBinding, ServiceFuture,
     home::{self, HomeItem, HomeMix, HomeSource, HomeTrack},
-    lrclib,
-    mixes::{self, ArtistListing, MixItem, MixSource, MixTarget, Plan, unsupported_query},
+    mixes::{
+        self, ArtistListing, MixItem, MixSource, MixTarget, Plan, QueryPlan, unsupported_query,
+    },
     positional_occurrences::{listed_after, occurrence_page, occurrences_response},
     rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout},
 };
 use artist_page::{fetch_artist_page_request, fetch_artist_section_albums_request};
+use m3u8::build_collection_m3u8_request;
 use mix_collections::{
     add_item_to_mix_request, create_mix_request, fetch_all_mixes_request,
     fetch_mix_queries_request, get_mix_by_id_request, remove_mix_request, update_mix_request,
@@ -1198,11 +1201,34 @@ fn playing_track(binding: &AppleMusicBinding, entry: &StoredEntry) -> String {
 /// holds, then those it lacks, read together. An entry whose library song is gone plays the
 /// catalog song it was a copy of, when that is known. A track Apple no longer has, or that names
 /// no song, is None, so its entry is still listed and can be removed; Apple is not asked for it
-/// again under this sign-in.
-async fn rune_songs(binding: &AppleMusicBinding, entries: &[StoredEntry]) -> Vec<Option<Listed>> {
-    let mut read = binding
-        .read_unknown_tracks(entries.iter().map(|entry| entry.track.clone()))
-        .await;
+/// again under this sign-in. Export propagates lookup errors instead of treating them as absent.
+async fn rune_songs(
+    binding: &AppleMusicBinding,
+    entries: &[StoredEntry],
+    strict: bool,
+) -> Result<Vec<Option<Listed>>> {
+    let mut held = HashMap::new();
+    for entry in entries {
+        if let Some(song) = binding.known_song(&entry.track) {
+            held.insert(entry.track.clone(), song);
+        }
+        if let Some(copy) = catalog_copy(entry)
+            && let Some(song) = binding.known_song(&copy)
+        {
+            held.insert(copy, song);
+        }
+    }
+    let read_tracks = async |tracks: Vec<String>| {
+        if strict {
+            binding
+                .try_read_unknown_tracks(tracks)
+                .await
+                .map_err(|error| binding.request_error(error, "Apple Music song"))
+        } else {
+            Ok(binding.read_unknown_tracks(tracks).await)
+        }
+    };
+    let mut read = read_tracks(entries.iter().map(|entry| entry.track.clone()).collect()).await?;
     // A library song that read found gone plays its catalog copy, which is read too.
     let copies: Vec<String> = entries
         .iter()
@@ -1212,12 +1238,15 @@ async fn rune_songs(binding: &AppleMusicBinding, entries: &[StoredEntry]) -> Vec
         .map(|(track, _)| track)
         .collect();
     if !copies.is_empty() {
-        read.extend(binding.read_unknown_tracks(copies).await);
+        read.extend(read_tracks(copies).await?);
     }
-    entries
+    // A lookup can evict a known song from the cache. Keep this call's snapshot until every
+    // entry is assembled; newly read songs take precedence over the snapshot.
+    held.extend(read);
+    Ok(entries
         .iter()
-        .map(|entry| rune_song(binding, &read, entry))
-        .collect()
+        .map(|entry| rune_song(binding, &held, entry))
+        .collect())
 }
 
 /// The song of one entry of a Rune playlist, as `rune_songs` reads them: from what was read, else
@@ -1287,7 +1316,7 @@ async fn listed_occurrences(
     page: &[StoredEntry],
     start: usize,
 ) -> Result<(Vec<PlaylistOccurrence>, Vec<(i32, String)>)> {
-    let songs = rune_songs(binding, page).await;
+    let songs = rune_songs(binding, page, false).await?;
     let found: Vec<Listed> = songs.iter().flatten().cloned().collect();
     let (files, covers) = media_files(binding, song_refs(&found))?;
     let mut files = files.into_iter();
@@ -1405,8 +1434,8 @@ async fn rune_occurrences(
 /// The songs of the Rune playlist `stored` that Apple still has, in order.
 async fn rune_playlist_songs(binding: &AppleMusicBinding, stored: &str) -> Result<Vec<Listed>> {
     let playlist = binding.rune_playlists.playlist(stored).await?;
-    Ok(rune_songs(binding, &playlist.entries)
-        .await
+    Ok(rune_songs(binding, &playlist.entries, false)
+        .await?
         .into_iter()
         .flatten()
         .collect())
@@ -1433,8 +1462,8 @@ async fn rune_playlist_page(
             break;
         }
         found.extend(
-            rune_songs(binding, step)
-                .await
+            rune_songs(binding, step, false)
+                .await?
                 .into_iter()
                 .flatten()
                 .filter(|(_, song)| !cover_only || song_has_cover(song)),
@@ -1667,19 +1696,35 @@ async fn mix_detail_songs(binding: &AppleMusicBinding, query: DetailQuery) -> Re
     detail_songs(binding, query).await
 }
 
-/// The songs of a collection that a mix query names: a catalog album's or playlist's, read
-/// afresh when `afresh` is set and otherwise as kept (see `catalog_collection_songs`); a library
-/// album's or artist's as `mix_detail_songs` gives them; or those of a Rune playlist that Apple
-/// still has.
+#[derive(Clone, Copy)]
+enum CollectionRead {
+    Browse { afresh: bool },
+    Export,
+}
+
+/// The songs of a collection that a mix query names. Export reads the catalog afresh without
+/// the catalog artist's browsing cap; browsing can reuse its previous read.
 async fn collection_songs(
     binding: &AppleMusicBinding,
     target: MixTarget,
-    afresh: bool,
+    read: CollectionRead,
 ) -> Result<Vec<Listed>> {
     if let Some(stored) = rune_playlist_target(binding, target) {
         return rune_playlist_songs(binding, &stored).await;
     }
     if let Some((collection, catalog_id)) = catalog_collection(binding, target)? {
+        if matches!(
+            (read, collection),
+            (CollectionRead::Export, CatalogCollection::Artist(_))
+        ) {
+            return Ok(binding
+                .catalog_artist_songs_for_export(&catalog_id)
+                .await?
+                .into_iter()
+                .map(|song| (catalog_track(&song.id), AppleSong::Catalog(song)))
+                .collect());
+        }
+        let afresh = !matches!(read, CollectionRead::Browse { afresh: false });
         return catalog_songs(binding, collection, &catalog_id, afresh).await;
     }
     let query = match target {
@@ -1709,13 +1754,64 @@ pub(crate) async fn mix_query_request(
     // Songs without a cover are dropped before the page is cut, so a page is full of covers.
     // The cover wall draws at random and shows only covers, which it reads once.
     let cover_wall = planned.cover_only && matches!(planned.plan, Plan::Random(_));
-    let mut page: Vec<Listed> = match planned.plan {
+    let mut page = mix_query_page(
+        binding,
+        planned,
+        cursor,
+        count,
+        request.random_seed,
+        CollectionRead::Browse {
+            afresh: cursor == 0,
+        },
+    )
+    .await?;
+    // The wall's covers must be on disk before it gets the tracks. A song whose cover cannot be
+    // had is left out. Track lists show a cover whenever its download lands.
+    if cover_wall {
+        let cached = binding
+            .cache_covers(
+                page.iter()
+                    .filter_map(|(_, song)| cover_url(song.as_ref().artwork()))
+                    .collect(),
+            )
+            .await;
+        page.retain(|(_, song)| {
+            cover_url(song.as_ref().artwork()).is_some_and(|url| cached.contains(&url))
+        });
+    }
+    let (mut files, covers) = media_files(binding, song_refs(&page))?;
+    let cover_art_map = if request.bake_cover_arts || cover_wall {
+        binding.cover_map(covers).await?
+    } else {
+        HashMap::new()
+    };
+    // A batch larger than the cache can evict a cover cached above before the map is built.
+    // The wall reads its covers once, so a song whose cover is gone is left out.
+    if cover_wall {
+        files.retain(|file| cover_art_map.contains_key(&file.id));
+    }
+    Ok(Some(MixQueryResponse {
+        call_id: None,
+        files,
+        cover_art_map,
+    }))
+}
+
+/// A mix's songs in listing order, before converting to wire files or baking covers.
+async fn mix_query_page(
+    binding: &AppleMusicBinding,
+    planned: QueryPlan,
+    cursor: usize,
+    count: usize,
+    random_seed: Option<u64>,
+    read: CollectionRead,
+) -> Result<Vec<Listed>> {
+    let page = match planned.plan {
         Plan::Collection(target) => match rune_playlist_target(binding, target) {
             Some(stored) => {
                 rune_playlist_page(binding, &stored, planned.cover_only, cursor, count).await?
             }
-            // A catalog album or playlist is read afresh for the first page.
-            None => collection_songs(binding, target, cursor == 0)
+            None => collection_songs(binding, target, read)
                 .await?
                 .into_iter()
                 .filter(|(_, song)| !planned.cover_only || song_has_cover(song))
@@ -1755,7 +1851,7 @@ pub(crate) async fn mix_query_request(
             // Every query draws afresh, as for a local library, so the page cuts this draw.
             // A query that names a seed draws the same each time, so its pages agree. Only the
             // songs picked are cloned.
-            let picked = match request.random_seed {
+            let picked = match random_seed {
                 Some(seed) => {
                     mixes::sample_indices(&mut StdRng::seed_from_u64(seed), pool.len(), wanted)
                 }
@@ -1772,7 +1868,7 @@ pub(crate) async fn mix_query_request(
                 .collect()
         }
         // Items together are read whole, to join them, and cut after.
-        Plan::Items(items) => items_songs(binding, &items, cursor == 0)
+        Plan::Items(items) => items_songs(binding, &items, read)
             .await?
             .into_iter()
             .filter(|(_, song)| !planned.cover_only || song_has_cover(song))
@@ -1780,57 +1876,33 @@ pub(crate) async fn mix_query_request(
             .take(count)
             .collect(),
     };
-    // The wall's covers must be on disk before it gets the tracks. A song whose cover cannot be
-    // had is left out. Track lists show a cover whenever its download lands.
-    if cover_wall {
-        let cached = binding
-            .cache_covers(
-                page.iter()
-                    .filter_map(|(_, song)| cover_url(song.as_ref().artwork()))
-                    .collect(),
-            )
-            .await;
-        page.retain(|(_, song)| {
-            cover_url(song.as_ref().artwork()).is_some_and(|url| cached.contains(&url))
-        });
-    }
-    let (mut files, covers) = media_files(binding, song_refs(&page))?;
-    let cover_art_map = if request.bake_cover_arts || cover_wall {
-        binding.cover_map(covers).await?
-    } else {
-        HashMap::new()
-    };
-    // A batch larger than the cache can evict a cover cached above before the map is built.
-    // The wall reads its covers once, so a song whose cover is gone is left out.
-    if cover_wall {
-        files.retain(|file| cover_art_map.contains_key(&file.id));
-    }
-    Ok(Some(MixQueryResponse {
-        call_id: None,
-        files,
-        cover_art_map,
-    }))
+    Ok(page)
 }
 
-/// The songs of single tracks and collections together, as `mixes::union_order` lists them:
-/// each collection's as its own page lists them, a catalog album or playlist read afresh when
-/// `afresh` is set, and each song once. An id the binding never gave names no song, as for a
-/// local library, and a song Apple no longer has is left out, as is an artist the library's
-/// artist list no longer holds (`mix_detail_songs`).
-async fn items_songs(
-    binding: &AppleMusicBinding,
-    items: &[MixItem],
-    afresh: bool,
-) -> Result<Vec<Listed>> {
-    // The single tracks the binding lacks are read together first.
-    let tracks: Vec<String> = items
+/// The track keys of the single tracks in a mix, omitting ids the binding never gave.
+fn mix_item_tracks(binding: &AppleMusicBinding, items: &[MixItem]) -> Vec<String> {
+    items
         .iter()
         .filter_map(|item| match item {
             MixItem::Track(id) => binding.resolve_track(*id).ok(),
             MixItem::Collection(_) => None,
         })
-        .collect();
-    binding.read_unknown_tracks(tracks).await;
+        .collect()
+}
+
+/// The songs of single tracks and collections together, as `mixes::union_order` lists them:
+/// each collection's as its own page lists them, and each song once. An id the binding never gave names no song, as for a
+/// local library, and a song Apple no longer has is left out, as is an artist the library's
+/// artist list no longer holds (`mix_detail_songs`).
+async fn items_songs(
+    binding: &AppleMusicBinding,
+    items: &[MixItem],
+    read: CollectionRead,
+) -> Result<Vec<Listed>> {
+    // The single tracks the binding lacks are read together first.
+    binding
+        .read_unknown_tracks(mix_item_tracks(binding, items))
+        .await;
     let mut songs = Vec::new();
     for item in mixes::union_order(items) {
         match item {
@@ -1842,7 +1914,7 @@ async fn items_songs(
                 }
             }
             MixItem::Collection(target) => {
-                songs.extend(collection_songs(binding, target, afresh).await?);
+                songs.extend(collection_songs(binding, target, read).await?);
             }
         }
     }
@@ -1865,7 +1937,8 @@ impl MixSource for AppleMusicBinding {
                     .map(|entry| playing_track(self, entry))
                     .collect());
             }
-            let songs = collection_songs(self, target, false).await?;
+            let songs =
+                collection_songs(self, target, CollectionRead::Browse { afresh: false }).await?;
             Ok(songs.into_iter().map(|(track, _)| track).collect())
         })
     }
@@ -2143,40 +2216,6 @@ pub(crate) async fn get_liked_request(
     }))
 }
 
-/// Answers the lyrics of a song from LRCLIB, by the song's title, credit, album and length.
-/// Apple gives Rune no lyrics. A song without lyrics, or whose lyrics could not be looked up,
-/// has no lines, as a song of a local library without lyrics has none. A library the user has
-/// not allowed to look lyrics up has none for its songs, as its item slots say.
-pub(crate) async fn get_lyric_by_track_id_request(
-    binding: &AppleMusicBinding,
-    request: &GetLyricByTrackIdRequest,
-) -> Result<Option<GetLyricByTrackIdResponse>> {
-    if !binding.looks_up_lyrics() {
-        return Err(ExpectedRequestError::Unsupported {
-            request: GetLyricByTrackIdRequest::wire_name(),
-            reason: UnsupportedReason::NotImplemented,
-        }
-        .into());
-    }
-    let track = item_track(binding, &request.item)?;
-    let lines = match binding.song(&track).await {
-        Ok(song) => binding
-            .lyrics_of(&track, song.as_ref())
-            .await
-            .map(|lyrics| lrclib::lines(&lyrics))
-            .unwrap_or_default(),
-        Err(error) => {
-            log::warn!("Lyrics were not looked up, as the song could not be read: {error:#}");
-            Vec::new()
-        }
-    };
-    Ok(request.item.clone().map(|item| GetLyricByTrackIdResponse {
-        item,
-        lines,
-        call_id: request.call_id,
-    }))
-}
-
 macro_rules! apple_music_requests {
     (
         supported { $($request:ty => $handler:ident as $method:ident),* $(,)? }
@@ -2244,6 +2283,7 @@ apple_music_requests! {
         ReorderPlaylistItemPositionRequest => reorder_playlist_item_position_request as translate_reorder_playlist_item_position_request,
         RemoveItemFromPlaylistRequest => remove_item_from_playlist_request as translate_remove_item_from_playlist_request,
         FetchPlaylistOccurrencesRequest => fetch_playlist_occurrences_request as translate_fetch_playlist_occurrences_request,
+        BuildCollectionM3u8Request => build_collection_m3u8_request as translate_build_collection_m3u8_request,
         FetchAllMixesRequest => fetch_all_mixes_request as translate_fetch_all_mixes_request,
         GetMixByIdRequest => get_mix_by_id_request as translate_get_mix_by_id_request,
         FetchMixQueriesRequest => fetch_mix_queries_request as translate_fetch_mix_queries_request,
@@ -2253,7 +2293,6 @@ apple_music_requests! {
         AddItemToMixRequest => add_item_to_mix_request as translate_add_item_to_mix_request,
         SetLikedRequest => set_liked_request as translate_set_liked_request,
         GetLikedRequest => get_liked_request as translate_get_liked_request,
-        GetLyricByTrackIdRequest => get_lyric_by_track_id_request as translate_get_lyric_by_track_id_request,
         SearchForRequest => search_for_request as translate_search_for_request,
         FetchArtistPageRequest => fetch_artist_page_request as translate_fetch_artist_page_request,
         FetchArtistSectionAlbumsRequest => fetch_artist_section_albums_request as translate_fetch_artist_section_albums_request,
@@ -2270,9 +2309,6 @@ apple_music_requests! {
         // Likes are kept in Rune, on this device, so an item is liked whichever library is open.
         SetLikedRequest => Translate,
         GetLikedRequest => Translate,
-        // Apple gives Rune no lyrics, so the library looks them up at LRCLIB, once the user
-        // allows it (see `service::item_slots`).
-        GetLyricByTrackIdRequest => Translate,
         // The hub takes the color of a streaming item from its cover in the library's cover cache.
         GetPrimaryColorByTrackIdRequest => Native,
     }

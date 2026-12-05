@@ -1,9 +1,14 @@
 use crate::request_error::ExpectedRequestError;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::Result;
 use database::library_registry::{
-    LibraryRecordId, LibraryRegistry, ProtocolAdapter, RuneForwardMode, ServiceKind,
+    CatalogPlacement, LibraryRecordId, LibraryRegistry, ProtocolAdapter, RuneForwardMode,
+    ServiceKind,
 };
 use log::warn;
 use uuid::Uuid;
@@ -15,14 +20,14 @@ use crate::{
         LibraryRecordSummary, LibraryRecordsChanged, ListLibraryRecordsRequest,
         ListLibraryRecordsResponse, ListLocalLibrariesRequest, ListLocalLibrariesResponse,
         LocalLibrary, OpenRecord, RemoveLibraryRecordFailureKind, RemoveLibraryRecordRequest,
-        RemoveLibraryRecordResponse, SetOnlineLyricsRequest, SetOnlineLyricsResponse,
+        RemoveLibraryRecordResponse,
     },
     node::NodeContext,
-    service::{
-        folder::{delete_left_service_library_folders, delete_service_library_folder},
-        looks_up_lyrics_online, online_lyrics,
+    service::folder::{
+        delete_left_replica_folders, delete_left_service_library_folders, delete_replica_folder,
+        delete_service_library_folder,
     },
-    utils::{GlobalParams, ParamsExtractor, held_service_binding},
+    utils::{GlobalParams, ParamsExtractor},
 };
 
 async fn record_summaries(
@@ -76,20 +81,13 @@ async fn record_summaries(
                     .is_some_and(|binding| binding.signed_in()),
             );
         }
-        // A library whose lyrics come from online says whether the user allowed it to look them
-        // up, which is kept on this device.
-        if record
-            .protocol
-            .service()
-            .is_some_and(looks_up_lyrics_online)
-        {
-            summary.online_lyrics = Some(online_lyrics::allowed(
-                Path::new(&*node.config_path),
-                record.record_id.0,
-            ));
-        }
         match &mut summary.kind {
             LibraryRecordKindSummary::Replica {
+                owner_fingerprint,
+                owner_alias,
+                ..
+            }
+            | LibraryRecordKindSummary::RunePeerService {
                 owner_fingerprint,
                 owner_alias,
                 ..
@@ -242,6 +240,11 @@ impl Signal for RemoveLibraryRecordRequest {
                 .service()
                 .map(|_| record.catalog_library_id().unwrap_or(record.record_id.0))
         });
+        let replica_library_id = record.and_then(|record| {
+            matches!(record.catalog, CatalogPlacement::ConfigReplica)
+                .then(|| record.catalog_library_id())
+                .flatten()
+        });
         if !LibraryRegistry::remove_record(config, LibraryRecordId(id), &node.credentials).await? {
             return Err(removal_failure(
                 RemoveLibraryRecordFailureKind::RecordNotFound,
@@ -267,6 +270,14 @@ impl Signal for RemoveLibraryRecordRequest {
         {
             warn!("Could not delete the folder of service library {library_id}: {error}");
         }
+        // A replica's node-local copy goes only with a reset: its catalog may hold edits of the
+        // user not synced yet, and a library added again takes the copy over.
+        if request.delete_device_data
+            && let Some(library_id) = replica_library_id
+            && let Err(error) = delete_replica_folder(config, library_id).await
+        {
+            warn!("Could not delete the folder of replica library {library_id}: {error}");
+        }
         // A reset also deletes what the user made in Rune in the service libraries removed
         // before, which outlived their library records.
         if request.delete_device_data {
@@ -279,9 +290,9 @@ impl Signal for RemoveLibraryRecordRequest {
     }
 }
 
-/// Deletes the records the service libraries removed before left, those of no library the
-/// registry in `config` still holds. What cannot be deleted is only logged, as the removal that
-/// asked for it is done.
+/// Deletes what the libraries removed before left on this device, of no library the registry in
+/// `config` still holds: the records of service libraries and the node-local copies of replicas.
+/// What cannot be deleted is only logged, as the removal that asked for it is done.
 async fn delete_left_device_data(config: &Path) {
     let registry = match LibraryRegistry::load(config) {
         Ok(registry) => registry,
@@ -290,15 +301,18 @@ async fn delete_left_device_data(config: &Path) {
             return;
         }
     };
-    let known = registry
+    let known: HashSet<Uuid> = registry
         .libraries
         .iter()
         .chain(registry.invalid_records().map(|(record, _)| record))
         .flat_map(|record| [Some(record.record_id.0), record.catalog_library_id()])
         .flatten()
         .collect();
-    if let Err(error) = delete_left_service_library_folders(config, known).await {
+    if let Err(error) = delete_left_service_library_folders(config, known.clone()).await {
         warn!("Could not delete the records removed service libraries left: {error}");
+    }
+    if let Err(error) = delete_left_replica_folders(config, known).await {
+        warn!("Could not delete the copies removed replicas left: {error}");
     }
 }
 
@@ -347,67 +361,19 @@ impl Signal for ListLocalLibrariesRequest {
     }
 }
 
-impl ParamsExtractor for SetOnlineLyricsRequest {
-    type Params = Arc<NodeContext>;
-
-    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
-        params.node.clone()
-    }
-}
-
-impl Signal for SetOnlineLyricsRequest {
-    type Params = Arc<NodeContext>;
-    type Response = SetOnlineLyricsResponse;
-
-    /// Keeps whether the service library of the record may look its songs' lyrics up online,
-    /// for a library whose lyrics come from there. A binding this device holds for it follows
-    /// at once, and the UI hears what the library's items support now and the records again.
-    async fn handle(
-        &self,
-        node: Self::Params,
-        _: Option<Session>,
-        request: &Self,
-    ) -> Result<Option<Self::Response>> {
-        let record_id = Uuid::parse_str(&request.record_id)
-            .map(LibraryRecordId)
-            .map_err(|error| {
-                ExpectedRequestError::invalid_input(format!("invalid record UUID: {error}"))
-            })?;
-        let config_dir = Path::new(&*node.config_path).to_owned();
-        let registry = LibraryRegistry::load(&config_dir)?;
-        let offered = registry
-            .record(record_id)
-            .ok()
-            .and_then(|record| record.protocol.service())
-            .is_some_and(looks_up_lyrics_online);
-        if !offered {
-            return Err(ExpectedRequestError::invalid_input(
-                "The record is not a library whose lyrics come from online",
-            )
-            .into());
-        }
-        let enabled = request.enabled;
-        tokio::task::spawn_blocking(move || {
-            online_lyrics::set_allowed(&config_dir, record_id.0, enabled)
-        })
-        .await??;
-        if let Some(binding) = held_service_binding(&node, record_id.0)? {
-            binding.set_online_lyrics(enabled);
-        }
-        node.item_capabilities_changed();
-        publish_library_records_changed(&node).await?;
-        Ok(Some(SetOnlineLyricsResponse { call_id: None }))
-    }
-}
-
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
     use database::{
         connection::StorageMode,
-        library_registry::{LibraryRecord, create_replica, resolve_library},
+        credentials::{Credential, CredentialStoreError, Secret},
+        library_registry::{
+            CatalogPlacement, FsAdapter, LibraryRecord, create_replica, resolve_library,
+        },
     };
     use fsio::FsIo;
+
+    use crate::{server::utils::device::RunMode, utils::LocalGuiBroadcaster};
 
     async fn list(config: &Arc<String>) -> Result<Vec<LocalLibrary>> {
         let request = ListLocalLibrariesRequest { call_id: None };
@@ -470,6 +436,184 @@ mod tests {
         expected.sort();
         assert_eq!(again, expected);
         assert_eq!(LibraryRegistry::load(dir.path())?.libraries.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reset_deletes_the_replica_folder_and_the_folders_left_before() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(dir.path().to_string_lossy().into_owned());
+        crate::test_node::disable_media_server(dir.path())?;
+        let node = NodeContext::new(
+            &config,
+            &config,
+            Arc::new(LocalGuiBroadcaster),
+            false,
+            RunMode::App,
+            Arc::new(::visualizer::Visualizer::new()),
+        )
+        .await?;
+        let mut registry = LibraryRegistry::load(dir.path())?;
+        let removed = create_replica(
+            dir.path(),
+            &mut registry,
+            Uuid::new_v4(),
+            "Removed",
+            "owner",
+        )
+        .await?;
+        let kept =
+            create_replica(dir.path(), &mut registry, Uuid::new_v4(), "Kept", "owner").await?;
+        let removed_root = removed.root(dir.path()).unwrap();
+        std::fs::write(removed_root.join(".rune/.0.db"), b"copy")?;
+        // A replica removed before left its folder, named by no record any more.
+        let left = dir.path().join("replicas").join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(left.join(".rune"))?;
+        std::fs::write(left.join(".rune/.0.db"), b"left")?;
+        let request = RemoveLibraryRecordRequest {
+            record_id: removed.record_id.0.to_string(),
+            call_id: None,
+            delete_device_data: true,
+        };
+        request.handle(node.clone(), None, &request).await?.unwrap();
+        assert!(!removed_root.exists());
+        assert!(!left.exists());
+        assert!(
+            kept.root(dir.path())
+                .unwrap()
+                .join(".rune/library.json")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removing_a_replica_record_keeps_its_folder_for_a_later_add() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(dir.path().to_string_lossy().into_owned());
+        crate::test_node::disable_media_server(dir.path())?;
+        let node = NodeContext::new(
+            &config,
+            &config,
+            Arc::new(LocalGuiBroadcaster),
+            false,
+            RunMode::App,
+            Arc::new(::visualizer::Visualizer::new()),
+        )
+        .await?;
+        let mut registry = LibraryRegistry::load(dir.path())?;
+        let removed = create_replica(
+            dir.path(),
+            &mut registry,
+            Uuid::new_v4(),
+            "Removed",
+            "owner",
+        )
+        .await?;
+        let removed_root = removed.root(dir.path()).unwrap();
+        std::fs::write(removed_root.join(".rune/.0.db"), b"copy")?;
+        let request = RemoveLibraryRecordRequest {
+            record_id: removed.record_id.0.to_string(),
+            call_id: None,
+            delete_device_data: false,
+        };
+        request.handle(node.clone(), None, &request).await?.unwrap();
+        assert_eq!(std::fs::read(removed_root.join(".rune/.0.db"))?, b"copy");
+        // Adding the library again takes over the copy the removed record left.
+        let mut registry = LibraryRegistry::load(dir.path())?;
+        let again = create_replica(
+            dir.path(),
+            &mut registry,
+            removed.catalog_library_id().unwrap(),
+            "Removed",
+            "owner",
+        )
+        .await?;
+        assert_eq!(
+            again.root(dir.path()).as_deref(),
+            Some(removed_root.as_path())
+        );
+        assert_eq!(std::fs::read(removed_root.join(".rune/.0.db"))?, b"copy");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_credential_removal_keeps_record_listed_until_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(dir.path().to_string_lossy().into_owned());
+        crate::test_node::disable_media_server(dir.path())?;
+        let node = NodeContext::new(
+            &config,
+            &config,
+            Arc::new(LocalGuiBroadcaster),
+            false,
+            RunMode::App,
+            Arc::new(::visualizer::Visualizer::new()),
+        )
+        .await?;
+        let credential = node
+            .credentials
+            .put(Credential {
+                username: "user".into(),
+                secret: Secret::new(b"secret".to_vec()),
+            })
+            .await?;
+        let record = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "WebDAV".into(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: vec![FsAdapter::WebDav {
+                endpoint: "http://example.test".into(),
+                root: "/music/".into(),
+                username: "user".into(),
+                credential,
+            }],
+            catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
+        };
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries.push(record.clone());
+            Ok(())
+        })
+        .await?;
+        let listed = || async {
+            let request = ListLibraryRecordsRequest { call_id: None };
+            let response = request.handle(node.clone(), None, &request).await?.unwrap();
+            Ok::<_, anyhow::Error>(
+                response
+                    .records
+                    .iter()
+                    .any(|listed| listed.record_id == record.record_id.0.to_string()),
+            )
+        };
+        let remove = || async {
+            let request = RemoveLibraryRecordRequest {
+                record_id: record.record_id.0.to_string(),
+                call_id: None,
+                delete_device_data: false,
+            };
+            request.handle(node.clone(), None, &request).await
+        };
+
+        let key_file = dir.path().join("credentials.key");
+        let key = std::fs::read(&key_file)?;
+        std::fs::write(&key_file, &key[..key.len() - 1])?;
+        assert!(remove().await.is_err());
+        assert!(listed().await?);
+        assert!(
+            LibraryRegistry::load(dir.path())?
+                .record(record.record_id)
+                .is_ok()
+        );
+
+        std::fs::write(&key_file, &key)?;
+        assert!(remove().await?.is_some());
+        assert!(!listed().await?);
+        assert!(LibraryRegistry::load(dir.path())?.libraries.is_empty());
+        assert!(matches!(
+            node.credentials.get(credential).await,
+            Err(CredentialStoreError::CredentialMissing(_))
+        ));
         Ok(())
     }
 }

@@ -4,9 +4,12 @@
 //! sections, onset streams, the leading stream and loudness curves; every level is relative to
 //! the song). The visualizer analyses the file that plays itself, in the background
 //! ([`ChartFollower`]); until the chart is ready the live beat tracker drives the scenes. With a
-//! chart the scenes know what is coming: the next section, the next downbeat.
+//! chart the scenes know what is coming: the next section, the next downbeat. A streamed track
+//! has no file here: its player's download of it is analysed once all of it is there
+//! ([`WholeAudio`]).
 
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::path::PathBuf;
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -18,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chart_analyzer::MediaSource;
 use chart_analyzer::chart::{Beat, Curves};
 use chart_analyzer::decode::Cancelled;
 use fsio::FsIo;
@@ -509,6 +513,29 @@ pub enum ChartItem {
     IndependentFile { path: String },
 }
 
+/// The whole audio of a track that is no file here, as a streamed track's player downloads it:
+/// what [`ChartFollower`] analyses once all of it is there. It should not keep the audio: the
+/// player owns it, and once the player lets it go it is lost.
+pub trait WholeAudio: fmt::Debug + Send + Sync {
+    /// Which audio this is: the same for every handle of it, another for another download of
+    /// the same track.
+    fn id(&self) -> u64;
+    /// How far the audio is.
+    fn whole(&self) -> Whole;
+    /// The file name extension its format goes by, a hint for the probe.
+    fn extension(&self) -> Option<String>;
+}
+
+/// How far a [`WholeAudio`] is.
+pub enum Whole {
+    /// Some of it is still to come.
+    Pending,
+    /// All of it is there: a reader of it from its start.
+    Ready(Box<dyn MediaSource>),
+    /// It never will be, as when its download failed or stopped, or the player let it go.
+    Lost,
+}
+
 /// Where the current chart comes from.
 #[derive(Debug, Clone, Default)]
 pub enum ChartSource {
@@ -517,6 +544,12 @@ pub enum ChartSource {
     LocalFile {
         path: PathBuf,
         fsio: Option<Arc<FsIo>>,
+    },
+    /// A track this device's player streams: `id` names the track (the same for every download
+    /// of it), `audio` is the player's download of it, once the player has one.
+    Stream {
+        id: String,
+        audio: Option<Arc<dyn WholeAudio>>,
     },
     Remote {
         item: ChartItem,
@@ -546,11 +579,36 @@ impl ChartSource {
                         _ => false,
                     }
             }
+            (Self::Stream { id: current, .. }, Self::Stream { id: next, .. }) => current == next,
             (Self::Remote { item: current, .. }, Self::Remote { item: next, .. }) => {
                 current == next
             }
             (Self::RemoteWithoutItem, Self::RemoteWithoutItem) => true,
             _ => false,
+        }
+    }
+
+    /// The name of the song this device's player plays, which its seed is made from: the
+    /// file's path, or the streamed track's id. None for a song that is not a file or stream.
+    pub(crate) fn song_name(&self) -> Option<String> {
+        match self {
+            Self::LocalFile { path, .. } if !path.as_os_str().is_empty() => {
+                Some(path.display().to_string())
+            }
+            Self::Stream { id, .. } if !id.is_empty() => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// The source without a stream's audio, which the follower takes from the playback as it
+    /// comes: as the follower holds it and as it is kept with its chart (see [`KeptChart`]).
+    fn kept(&self) -> Self {
+        match self {
+            Self::Stream { id, .. } => Self::Stream {
+                id: id.clone(),
+                audio: None,
+            },
+            source => source.clone(),
         }
     }
 
@@ -632,6 +690,9 @@ pub struct ChartFollower {
     loading: Option<Receiver<Option<Chart>>>,
     /// Stops the running analysis, if any.
     cancel: Option<Arc<AtomicBool>>,
+    /// The id of the download of the streamed song that was analysed (or found lost), not to be
+    /// analysed again: another download of the song may come, as when the track loads again.
+    analysed_audio: Option<u64>,
     clock: SongClock,
     /// The song time of the last tick.
     time: f64,
@@ -647,6 +708,7 @@ impl ChartFollower {
             arrivals: 0,
             loading: None,
             cancel: None,
+            analysed_audio: None,
             clock: SongClock::default(),
             time: 0.0,
             kept,
@@ -656,10 +718,12 @@ impl ChartFollower {
     /// The chart at the song time of `now`, if the playing file has one (and it has loaded).
     pub fn tick(&mut self, playback: &Playback, now: Instant) -> Option<ChartState> {
         if !self.source.same_item(&playback.source) {
-            self.source = playback.source.clone();
+            // Without a stream's audio: the follower takes it from the playback each tick.
+            self.source = playback.source.kept();
             self.chart = None;
             self.clock.reset();
             self.cancel_analysis();
+            self.analysed_audio = None;
             let kept = self
                 .kept
                 .lock()
@@ -667,8 +731,8 @@ impl ChartFollower {
                 .take()
                 .filter(|(source, _)| self.source.same_item(source));
             if let Some((_, chart)) = kept {
-                if let ChartSource::LocalFile { path, .. } = &self.source {
-                    info!("The chart of {} was kept", path.display());
+                if let Some(name) = self.source.song_name() {
+                    info!("The chart of {name} was kept");
                 }
                 self.chart = Some(chart);
                 self.arrivals += 1;
@@ -678,9 +742,13 @@ impl ChartFollower {
             } = &self.source
                 && !path.as_os_str().is_empty()
             {
-                self.loading = Some(self.analyse(Arc::clone(fsio), path.clone()));
+                self.loading = Some(self.analyse(Analysis::File {
+                    fsio: Arc::clone(fsio),
+                    path: path.clone(),
+                }));
             }
         }
+        self.analyse_stream(&playback.source);
         if let ChartSource::Remote {
             item: _,
             chart: Some(chart),
@@ -706,11 +774,46 @@ impl ChartFollower {
         }
         let t = self.clock.tick(playback, now);
         self.time = t;
-        if arrived && let ChartSource::LocalFile { path, .. } = &self.source {
+        if arrived && let Some(name) = self.source.song_name() {
             // Until now the live tracker had the beats.
-            info!("The chart of {} took over at {t:.1} s", path.display());
+            info!("The chart of {name} took over at {t:.1} s");
         }
         self.chart.as_ref().map(|chart| chart.at(t))
+    }
+
+    /// Starts analysing the download of the streamed song followed, once all of it is there,
+    /// unless there is a chart or an analysis already. `source` is the player's: the download it
+    /// has now, which may come after the song (the player had none yet) and change during it
+    /// (the track loaded again).
+    fn analyse_stream(&mut self, source: &ChartSource) {
+        if self.chart.is_some() || self.loading.is_some() || !self.source.same_item(source) {
+            return;
+        }
+        let ChartSource::Stream {
+            id,
+            audio: Some(audio),
+        } = source
+        else {
+            return;
+        };
+        if self.analysed_audio == Some(audio.id()) {
+            return;
+        }
+        match audio.whole() {
+            Whole::Pending => {}
+            Whole::Lost => {
+                info!("The audio of {id} cannot be analysed: its download did not finish");
+                self.analysed_audio = Some(audio.id());
+            }
+            Whole::Ready(reader) => {
+                self.analysed_audio = Some(audio.id());
+                self.loading = Some(self.analyse(Analysis::Source {
+                    reader,
+                    extension: audio.extension(),
+                    name: id.clone(),
+                }));
+            }
+        }
     }
 
     /// The sections of the chart, once there is one (else none).
@@ -721,22 +824,18 @@ impl ChartFollower {
             .unwrap_or_default()
     }
 
-    /// The chart of the file that plays, once there is one, with the number of its arrival, and
-    /// where the file is.
-    pub fn chart(&self) -> Option<(u64, Arc<Chart>, &Path)> {
+    /// The chart of the file or stream that plays, once there is one, with the number of its
+    /// arrival, and the song's name (see [`Self::song_name`]).
+    pub fn chart(&self) -> Option<(u64, Arc<Chart>, String)> {
         let chart = self.chart.as_ref()?;
-        let ChartSource::LocalFile { path, .. } = &self.source else {
-            return None;
-        };
-        Some((self.arrivals, Arc::clone(chart), path))
+        let name = self.song_name()?;
+        Some((self.arrivals, Arc::clone(chart), name))
     }
 
-    /// The file followed, once there is one (it may be empty: a song that is not a file).
-    pub fn path(&self) -> Option<&Path> {
-        match &self.source {
-            ChartSource::LocalFile { path, .. } => Some(path),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        }
+    /// The name of the file or stream followed, which the song's seed is made from: the file's
+    /// path or the stream's id. None for a song that is neither (or a file of an empty path).
+    pub fn song_name(&self) -> Option<String> {
+        self.source.song_name()
     }
 
     /// The song time of the last [`Self::tick`], with or without a chart.
@@ -752,24 +851,25 @@ impl ChartFollower {
         }
     }
 
-    /// Starts analysing `path`; the chart (none if it failed) comes over the receiver.
-    fn analyse(&mut self, fsio: Arc<FsIo>, path: PathBuf) -> Receiver<Option<Chart>> {
+    /// Starts an analysis; the chart (none if it failed) comes over the receiver.
+    fn analyse(&mut self, analysis: Analysis) -> Receiver<Option<Chart>> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(Arc::clone(&cancel));
         let (sender, receiver) = mpsc::channel();
         let job = move || {
             let start = Instant::now();
-            let chart = match chart_analyzer::analyze_file(&fsio, &path, &cancel) {
+            let name = analysis.name();
+            let chart = match analysis.run(&cancel) {
                 Ok(chart) => {
-                    info!("Analysed {} in {:.2?}", path.display(), start.elapsed());
+                    info!("Analysed {name} in {:.2?}", start.elapsed());
                     Some(Chart::from_analysis(chart))
                 }
                 Err(e) if e.downcast_ref::<Cancelled>().is_some() => {
-                    info!("Analysis of {} cancelled", path.display());
+                    info!("Analysis of {name} cancelled");
                     None
                 }
                 Err(e) => {
-                    warn!("Failed to analyse {}: {e:#}", path.display());
+                    warn!("Failed to analyse {name}: {e:#}");
                     None
                 }
             };
@@ -790,9 +890,45 @@ impl Drop for ChartFollower {
     fn drop(&mut self) {
         info!("The visualizer stopped following the song");
         self.cancel_analysis();
-        if let (ChartSource::LocalFile { .. }, Some(chart)) = (&self.source, &self.chart) {
+        if let (ChartSource::LocalFile { .. } | ChartSource::Stream { .. }, Some(chart)) =
+            (&self.source, &self.chart)
+        {
             *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((self.source.clone(), Arc::clone(chart)));
+                Some((self.source.kept(), Arc::clone(chart)));
+        }
+    }
+}
+
+/// What an analysis reads: a file, or the whole audio of a stream.
+enum Analysis {
+    File {
+        fsio: Arc<FsIo>,
+        path: PathBuf,
+    },
+    Source {
+        reader: Box<dyn MediaSource>,
+        extension: Option<String>,
+        name: String,
+    },
+}
+
+impl Analysis {
+    /// The name the log gives it.
+    fn name(&self) -> String {
+        match self {
+            Self::File { path, .. } => path.display().to_string(),
+            Self::Source { name, .. } => name.clone(),
+        }
+    }
+
+    fn run(self, cancel: &AtomicBool) -> anyhow::Result<chart_analyzer::Chart> {
+        match self {
+            Self::File { fsio, path } => chart_analyzer::analyze_file(&fsio, &path, cancel),
+            Self::Source {
+                reader,
+                extension,
+                name,
+            } => chart_analyzer::analyze_source(reader, extension.as_deref(), &name, cancel),
         }
     }
 }
@@ -807,6 +943,7 @@ mod tests {
     use crate::{Visualizer, VisualizerInputs};
     use std::f64::consts::PI;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
 
     const CHART: &str = r#"{
         "version": 1, "title": "t", "audio": "/a.wav", "duration": 20,
@@ -1281,6 +1418,270 @@ mod tests {
         assert!(follower.tick(&online, Instant::now()).is_none());
         assert!(follower.loading.is_none() && follower.cancel.is_none());
         fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A streamed track's audio as a test sets it: pending, lost or whole, with the bytes of a
+    /// file.
+    #[derive(Debug)]
+    struct TestAudio {
+        id: u64,
+        state: Mutex<TestWhole>,
+        bytes: Vec<u8>,
+    }
+
+    /// The id of the next test audio: each is another download.
+    static NEXT_AUDIO: AtomicU64 = AtomicU64::new(1);
+
+    /// Another handle of the same download, as the session makes one when it shows itself again.
+    #[derive(Debug)]
+    struct SameAudio(Arc<TestAudio>);
+
+    impl WholeAudio for SameAudio {
+        fn id(&self) -> u64 {
+            self.0.id
+        }
+
+        fn whole(&self) -> Whole {
+            self.0.whole()
+        }
+
+        fn extension(&self) -> Option<String> {
+            self.0.extension()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TestWhole {
+        Pending,
+        Ready,
+        Lost,
+    }
+
+    impl TestAudio {
+        fn new(state: TestWhole, path: &Path) -> Arc<Self> {
+            Self::with_bytes(state, fs::read(path).unwrap())
+        }
+
+        fn with_bytes(state: TestWhole, bytes: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                id: NEXT_AUDIO.fetch_add(1, Ordering::Relaxed),
+                state: Mutex::new(state),
+                bytes,
+            })
+        }
+
+        fn set(&self, state: TestWhole) {
+            *self.state.lock().unwrap() = state;
+        }
+    }
+
+    impl WholeAudio for TestAudio {
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        fn whole(&self) -> Whole {
+            match *self.state.lock().unwrap() {
+                TestWhole::Pending => Whole::Pending,
+                TestWhole::Lost => Whole::Lost,
+                TestWhole::Ready => {
+                    Whole::Ready(Box::new(std::io::Cursor::new(self.bytes.clone())))
+                }
+            }
+        }
+
+        fn extension(&self) -> Option<String> {
+            Some("wav".into())
+        }
+    }
+
+    fn streaming(id: &str, audio: Option<Arc<TestAudio>>, position: f64) -> Playback {
+        Playback {
+            source: ChartSource::Stream {
+                id: id.into(),
+                audio: audio.map(|audio| audio as Arc<dyn WholeAudio>),
+            },
+            position: Duration::from_secs_f64(position),
+            playing: false,
+            at: Some(Instant::now()),
+            ..Playback::default()
+        }
+    }
+
+    #[test]
+    fn a_stream_is_analysed_once_all_of_it_is_there() {
+        let path = write_clicks("stream", 20);
+        let audio = TestAudio::new(TestWhole::Pending, &path);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let mut follower = ChartFollower::new(KeptChart::default());
+
+        // The player has no download yet, then one that is still downloading: the live tracker
+        // has the say, and nothing is analysed.
+        assert!(
+            follower
+                .tick(&streaming("library/track", None, 10.0), Instant::now())
+                .is_none()
+        );
+        let playback = streaming("library/track", Some(Arc::clone(&audio)), 10.0);
+        assert!(follower.tick(&playback, Instant::now()).is_none());
+        assert!(follower.loading.is_none() && follower.cancel.is_none());
+
+        // Once all of it is there it is analysed, as a file would be.
+        audio.set(TestWhole::Ready);
+        let state = wait_for_chart(&mut follower, &playback).expect("no chart in time");
+        assert!((state.bpm - 120.0).abs() < 1.0, "{}", state.bpm);
+        // The song's name is the stream's id, which its seed is made from.
+        assert_eq!(
+            follower.chart().map(|(_, _, name)| name).as_deref(),
+            Some("library/track")
+        );
+    }
+
+    #[test]
+    fn a_lost_download_is_left_for_the_next_download_of_the_track() {
+        let path = write_clicks("lost", 20);
+        let lost = TestAudio::new(TestWhole::Lost, &path);
+        let next = TestAudio::new(TestWhole::Ready, &path);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let mut follower = ChartFollower::new(KeptChart::default());
+
+        assert!(
+            follower
+                .tick(&streaming("library/track", Some(lost), 1.0), Instant::now())
+                .is_none()
+        );
+        assert!(follower.loading.is_none() && follower.analysed_audio.is_some());
+
+        // The track loads again, and the player downloads it anew: that download is analysed.
+        let playback = streaming("library/track", Some(next), 1.0);
+        assert!(wait_for_chart(&mut follower, &playback).is_some());
+    }
+
+    #[test]
+    fn another_stream_cancels_the_analysis_and_a_failed_one_is_not_tried_again() {
+        let long = write_clicks("stream_long", 600);
+        let short = write_clicks("stream_short", 5);
+        let first = TestAudio::new(TestWhole::Ready, &long);
+        let second = TestAudio::new(TestWhole::Ready, &short);
+        for path in [&long, &short] {
+            fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+        let mut follower = ChartFollower::new(KeptChart::default());
+        follower.tick(&streaming("library/a", Some(first), 0.0), Instant::now());
+        let cancel = follower.cancel.clone().expect("analysing");
+        follower.tick(&streaming("library/b", Some(second), 0.0), Instant::now());
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "the first stream's analysis went on"
+        );
+        assert!(follower.loading.is_some());
+
+        // Audio that is no audio fails once, and the same download is not analysed again.
+        let noise = TestAudio::with_bytes(TestWhole::Ready, b"not audio at all".to_vec());
+        let playback = streaming("library/c", Some(Arc::clone(&noise)), 0.0);
+        let mut follower = ChartFollower::new(KeptChart::default());
+        follower.tick(&playback, Instant::now());
+        let until = Instant::now() + Duration::from_secs(10);
+        while follower.loading.is_some() && Instant::now() < until {
+            follower.tick(&playback, Instant::now());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(follower.loading.is_none() && follower.chart.is_none());
+        follower.tick(&playback, Instant::now());
+        assert!(
+            follower.loading.is_none(),
+            "the failed download was analysed again"
+        );
+        // Nor through another handle of it, as when the session shows itself again.
+        let again = Playback {
+            source: ChartSource::Stream {
+                id: "library/c".into(),
+                audio: Some(Arc::new(SameAudio(noise))),
+            },
+            ..playback
+        };
+        follower.tick(&again, Instant::now());
+        assert!(
+            follower.loading.is_none(),
+            "another handle of the failed download was analysed again"
+        );
+    }
+
+    #[test]
+    fn a_new_download_during_the_analysis_of_the_first_is_not_analysed_again() {
+        let path = write_clicks("stream_reload", 20);
+        let first = TestAudio::new(TestWhole::Ready, &path);
+        let second = TestAudio::new(TestWhole::Ready, &path);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let mut follower = ChartFollower::new(KeptChart::default());
+        follower.tick(
+            &streaming("library/track", Some(Arc::clone(&first)), 1.0),
+            Instant::now(),
+        );
+        let running = follower
+            .cancel
+            .clone()
+            .expect("analysing the first download");
+        // The track loads again while the first download is analysed: the same song, so the
+        // analysis goes on, no second one starts, and its chart serves the new download.
+        let playback = streaming("library/track", Some(second), 1.0);
+        follower.tick(&playback, Instant::now());
+        let still = follower.cancel.clone().expect("still analysing");
+        assert!(Arc::ptr_eq(&running, &still), "a second analysis started");
+        assert!(
+            !running.load(Ordering::Relaxed),
+            "the first analysis stopped"
+        );
+        assert_eq!(follower.analysed_audio, Some(first.id));
+        assert!(wait_for_chart(&mut follower, &playback).is_some());
+        assert_eq!(follower.analysed_audio, Some(first.id));
+    }
+
+    #[test]
+    fn the_follower_does_not_keep_a_streams_download() {
+        let path = write_clicks("stream_unkept", 5);
+        let audio = TestAudio::new(TestWhole::Pending, &path);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let mut follower = ChartFollower::new(KeptChart::default());
+        let playback = streaming("library/track", Some(Arc::clone(&audio)), 1.0);
+        follower.tick(&playback, Instant::now());
+        drop(playback);
+        assert_eq!(
+            Arc::strong_count(&audio),
+            1,
+            "the follower holds the download"
+        );
+        // Nor once it is analysed.
+        audio.set(TestWhole::Ready);
+        let playback = streaming("library/track", Some(Arc::clone(&audio)), 1.0);
+        assert!(wait_for_chart(&mut follower, &playback).is_some());
+        drop(playback);
+        assert_eq!(Arc::strong_count(&audio), 1);
+    }
+
+    #[test]
+    fn a_streams_chart_is_kept_without_its_download() {
+        let kept = KeptChart::default();
+        let path = write_clicks("stream_kept", 5);
+        let audio = TestAudio::new(TestWhole::Pending, &path);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let mut follower = ChartFollower::new(Arc::clone(&kept));
+        follower.tick(
+            &streaming("library/track", Some(Arc::clone(&audio)), 1.0),
+            Instant::now(),
+        );
+        follower.chart = Some(Arc::new(chart()));
+        drop(follower);
+        // The kept source does not hold the download, whose file would stay.
+        assert_eq!(Arc::strong_count(&audio), 1);
+        // The visualizer starts again on the same track, through another download of it: the
+        // chart is there at once.
+        let mut follower = ChartFollower::new(Arc::clone(&kept));
+        assert!(
+            follower
+                .tick(&streaming("library/track", None, 2.0), Instant::now())
+                .is_some()
+        );
     }
 
     #[test]

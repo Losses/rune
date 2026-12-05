@@ -11,6 +11,7 @@ use opendal::{ErrorKind, HttpTransporter, OperationContext, Operator, Reader};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::{DirWalk, FileIo, FileIoError, FileStream, FsNode, OpenMode, StorageLocation};
 use reqwest::Client;
@@ -221,28 +222,59 @@ impl OpenDalFsIo {
         key: &str,
         visited: &mut HashSet<String>,
         nodes: &mut Vec<FsNode>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<(), FileIoError> {
-        let key = directory_key(key);
-        if !visited.insert(key.clone()) {
+        const LIST_CONCURRENCY: usize = 4;
+        let root_key = directory_key(key);
+        if !visited.insert(root_key.clone()) {
             return Ok(());
         }
-        let entries = self.run("list", self.operator.list(&key))?;
-        let current = key.trim_matches('/');
-        let mut seen = HashSet::new();
-        for entry in entries {
-            let entry_key = normalize_key(entry.path())?;
-            let normalized = entry_key.trim_matches('/');
-            if normalized == current || !seen.insert(normalized.to_string()) {
-                continue;
+        let operator = self.operator.clone();
+        let mut pending = std::collections::VecDeque::from([root_key]);
+        self.handle.block_on(async {
+            let mut in_flight = task::JoinSet::new();
+            loop {
+                if cancel.is_some_and(|token| token.is_cancelled()) {
+                    return Err(FileIoError::Cancelled);
+                }
+                while in_flight.len() < LIST_CONCURRENCY {
+                    let Some(dir_key) = pending.pop_front() else {
+                        break;
+                    };
+                    let op = operator.clone();
+                    in_flight.spawn(async move {
+                        let entries = op
+                            .list(&dir_key)
+                            .await
+                            .map_err(|error| map_open_error(&error, "list"))?;
+                        Ok::<_, FileIoError>((dir_key, entries))
+                    });
+                }
+                let Some(joined) = in_flight.join_next().await else {
+                    break;
+                };
+                let (dir_key, entries) = joined.map_err(|_| remote_error("list"))??;
+                let current = dir_key.trim_matches('/');
+                let mut seen = HashSet::new();
+                for entry in entries {
+                    let entry_key = normalize_key(entry.path())?;
+                    let normalized = entry_key.trim_matches('/');
+                    if normalized == current || !seen.insert(normalized.to_string()) {
+                        continue;
+                    }
+                    let node = Self::listed_node(&entry)?;
+                    let directory = node.is_dir;
+                    nodes.push(node);
+                    if directory {
+                        let next_key = directory_key(&entry_key);
+                        if visited.insert(next_key.clone()) {
+                            pending.push_back(next_key);
+                        }
+                    }
+                }
             }
-            let node = Self::listed_node(&entry)?;
-            let directory = node.is_dir;
-            nodes.push(node);
-            if directory {
-                self.list_recursive(&entry_key, visited, nodes)?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn list_one(&self, key: &str) -> Result<Vec<FsNode>, FileIoError> {
@@ -300,8 +332,31 @@ fn path_string(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::path_to_key;
+    use super::{classify_open_error, path_to_key, OpenDalErrorKind};
+    use opendal::{Error, ErrorKind};
     use std::path::Path;
+
+    #[test]
+    fn an_error_url_does_not_change_its_kind() {
+        let missing = Error::new(ErrorKind::NotFound, "object missing")
+            .with_context("uri", "http://127.0.0.1:44011/bucket/missing");
+        assert_eq!(classify_open_error(&missing), OpenDalErrorKind::NotFound);
+
+        let rejected = Error::new(ErrorKind::Unexpected, "request rejected").with_context(
+            "response",
+            "Parts { status: 401, version: HTTP/1.1, headers: {} }",
+        );
+        assert_eq!(
+            classify_open_error(&rejected),
+            OpenDalErrorKind::Authentication
+        );
+
+        let unrelated = Error::new(ErrorKind::Unexpected, "status: 401, in an error message");
+        assert_eq!(
+            classify_open_error(&unrelated),
+            OpenDalErrorKind::Unreachable
+        );
+    }
 
     #[test]
     fn windows_shaped_paths_become_relative_slash_separated_keys() {
@@ -321,12 +376,13 @@ fn remote_error(operation: &str) -> FileIoError {
 }
 
 pub fn classify_open_error(error: &opendal::Error) -> OpenDalErrorKind {
-    if error.kind() == ErrorKind::PermissionDenied || error.to_string().contains("401") {
-        OpenDalErrorKind::Authentication
-    } else if matches!(error.kind(), ErrorKind::NotFound) {
-        OpenDalErrorKind::NotFound
-    } else {
-        OpenDalErrorKind::Unreachable
+    match error.kind() {
+        ErrorKind::PermissionDenied => OpenDalErrorKind::Authentication,
+        ErrorKind::NotFound => OpenDalErrorKind::NotFound,
+        _ if error.to_string().contains("response: Parts { status: 401,") => {
+            OpenDalErrorKind::Authentication
+        }
+        _ => OpenDalErrorKind::Unreachable,
     }
 }
 
@@ -497,10 +553,15 @@ impl FileIo for OpenDalFsIo {
         Err(FileIoError::NotSupported("remote delete".into()))
     }
 
-    fn walk_dir(&self, path: &Path, _follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        path: &Path,
+        _follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         let key = self.key(path)?;
         let mut nodes = Vec::new();
-        self.list_recursive(&key, &mut HashSet::new(), &mut nodes)?;
+        self.list_recursive(&key, &mut HashSet::new(), &mut nodes, cancel)?;
         // OpenDAL keys are text, so every entry has a node.
         Ok(DirWalk {
             nodes,

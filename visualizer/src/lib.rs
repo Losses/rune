@@ -1,49 +1,25 @@
-//! A scene visualizer: a render thread that turns PCM into BGRA frames.
-//!
-//! The thread owns a headless wgpu device and the scene on screen (see [`scene`]). Each frame it
-//! drains the PCM ring buffer and renders. On Apple platforms it draws straight into an IOSurface-backed pixel buffer, on
-//! Windows into a DirectX 12 texture shared with Flutter's adapter, and on Linux into a Vulkan
-//! image whose memory Flutter's OpenGL context imports, which the app can show without a copy.
-//! On Android it presents into the native window of a Flutter texture (`Visualizer::set_window`),
-//! where Flutter takes the frame itself, so no [`Frame`] is made. Elsewhere, or if that fails, it
-//! renders into an offscreen texture that is copied into a readback buffer, and the mapped
-//! buffer itself is the frame. Apart from Android, the result is the latest [`Frame`]. Readers ([`Visualizer::latest_frame`]) only
-//! clone an `Arc` under a short lock and never wait for the GPU. A reader that keeps frames holds
-//! their buffers, and the renderer skips frames while none is free.
+//! A pure-CPU scene visualizer engine that turns PCM audio, beat tracking, and charts into
+//! [`FrameSnapshot`] frames and [`CoverPayload`] updates for Flutter's `FragmentProgram` shader
+//! graph renderer.
 
-mod adaptive;
-mod bench;
 pub mod bind;
 mod builtin;
+pub mod character;
 mod chart;
 mod course;
-mod covers;
-mod gpu_time;
-mod in_flight;
+mod engine;
 mod inspect;
 mod lab;
-mod loading;
 mod moments;
-pub mod package;
-mod pipeline;
 mod plan;
 mod presets;
-mod published;
-mod readback;
 mod rhythm;
 mod scene;
-#[cfg(target_os = "windows")]
-mod shared_dx12;
-#[cfg(target_os = "linux")]
-mod shared_vulkan;
-#[cfg(target_vendor = "apple")]
-mod surface;
 mod switching;
 mod transition;
-#[cfg(target_os = "android")]
-mod window;
 
 use std::collections::VecDeque;
+use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -52,23 +28,26 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Error;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, bail};
 use fsio::FsIo;
 use log::{debug, error, info, warn};
 use rtrb::Consumer;
-use std::env;
-#[cfg(target_os = "windows")]
-use std::ffi;
 
 pub use bind::{Level, RuntimeBindings, Used};
+pub use character::{
+    CharacterError, CharacterRuntime, CharacterState, Event, Frame, Outcome, Request, RequestId,
+    RequestKind, RequestType,
+};
 
 /// The runtime's decisions as the visualizer is built with them (`runtime.toml`), the text a lab
 /// edits and sends with [`LabCommand::RuntimeBindings`].
 pub const RUNTIME_TOML: &str = bind::RUNTIME_TOML;
 pub use builtin::{Credit, credits as builtin_credits};
-pub use chart::{Chart, ChartItem, ChartSource, ChartState};
+pub use chart::{Chart, ChartItem, ChartSource, ChartState, Whole, WholeAudio};
 use chart::{ChartFollower, Playback};
+pub use chart_analyzer::MediaSource;
+pub use engine::{DEFAULT_PRESET_NAME, FrameSnapshot, Transport, probe_gpu};
+use engine::{Engine, SceneBuild};
 pub use inspect::{
     Inspect, InspectBinding, InspectDirector, InspectEffects, InspectInput, InspectLens,
     InspectLooks, InspectMusic, InspectSection, InspectShot, InspectSignal, InspectSwitching,
@@ -77,25 +56,19 @@ pub use inspect::{
 };
 pub use lab::RATE as LAB_RATE;
 pub use lab::{ColumnGroup, ColumnKind, ColumnPlan, LabColumn, LabColumns, LabSample, PlanSeries};
-use loading::Loads;
 pub use moments::{Chances, EffectLevel, Strength};
-pub use pipeline::{DEFAULT_PRESET_NAME, Transport, probe_gpu};
-use pipeline::{Pipeline, Rendered, SceneBuild};
 pub use plan::{PlanCut, PlanLook, PlanMoment, PlanSection, SongPlan};
 pub use presets::{Location, PresetInfo, PresetLoadError, VisualizerInputs};
 use presets::{Preset, PresetList};
 pub use rhythm::{BeatTracker, Rhythm};
-use scene::Scene;
 pub use scene::SceneInputs;
 pub use scene::{ShotSize, Tier};
-#[cfg(target_os = "linux")]
-pub use shared_vulkan::SharedFrame;
-pub use transition::CutInStyle;
+pub use transition::{CutInStyle, TransitionUniforms};
 use transition::{Durations, Transition};
-#[cfg(target_os = "android")]
-pub use window::Window;
 
 pub const DEFAULT_FPS: u32 = 60;
+/// Maximum number of random album covers requested alongside the playing cover.
+pub const RANDOM_COVERS: usize = 63;
 
 /// Analyse a track once and encode the chart for a renderer feed.
 pub fn analyze_chart_file(fsio: &FsIo, path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -103,25 +76,57 @@ pub fn analyze_chart_file(fsio: &FsIo, path: &Path) -> anyhow::Result<Vec<u8>> {
     Chart::from_analysis(chart_analyzer::analyze_file(fsio, path, &cancelled)?).encode()
 }
 
-/// Told the id of each new frame (see [`Visualizer::set_frame_listener`]).
-pub type FrameListener = Arc<dyn Fn(u64) + Send + Sync>;
+/// [`analyze_chart_file`] of audio that is no file here, such as the whole of a streamed track
+/// (see [`chart_analyzer::analyze_source`]); `name` names it. It stops, with an error, once
+/// `cancel` is set.
+pub fn analyze_chart_source(
+    reader: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    name: &str,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Vec<u8>> {
+    Chart::from_analysis(chart_analyzer::analyze_source(
+        reader, extension, name, cancel,
+    )?)
+    .encode()
+}
 
-/// Told how frames leave the GPU (see [`Visualizer::set_transport_listener`]).
+/// Raw encoded cover bytes pushed to Flutter for cut-in bands and `CRT Wall`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverPayload {
+    pub playing_cover: Option<Vec<u8>>,
+    pub covers: Vec<Vec<u8>>,
+}
+
+/// Receives each evaluated [`FrameSnapshot`] at the visualizer cadence.
+pub type FrameListener = Arc<dyn Fn(FrameSnapshot) + Send + Sync>;
+
+/// Receives updated [`CoverPayload`] images when covers change.
+pub type CoversListener = Arc<dyn Fn(CoverPayload) + Send + Sync>;
+
+/// Told how frames leave the engine (see [`Visualizer::set_transport_listener`]).
 pub type TransportListener = Arc<dyn Fn(Transport) + Send + Sync>;
 
-/// Told every error (see [`Visualizer::set_error_listener`]): what was being done, in a word or
-/// two such as `load_scene`, and the error.
+/// Told every error (see [`Visualizer::set_error_listener`]): what was being done and the error.
 pub type ErrorListener = Arc<dyn Fn(&'static str, &str) + Send + Sync>;
+
+/// Reads the hours since local midnight on the device's clock (0 to 24). It gives `None` when it
+/// cannot read them.
+pub type LocalTimeReader = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
+
+/// How long the render thread keeps a time of day it read before it reads it again: the sky of a
+/// scene that follows the clock moves in minutes, and reading the zone's offset costs a system
+/// call.
+const LOCAL_TIME_EVERY: Duration = Duration::from_secs(1);
 
 /// Sample rate assumed until the first track tells the real one.
 const FALLBACK_SAMPLE_RATE: u32 = 44_100;
 
 /// How often the measured fps in [`Status`] is refreshed.
 const FPS_WINDOW: Duration = Duration::from_millis(500);
-/// How often a paused render thread looks at whether the music plays again.
+/// How often a paused worker thread checks for commands or seeks.
 const PAUSED_POLL: Duration = Duration::from_millis(50);
-/// How far the paused song's place must move to count as sought and be drawn again: less is a
-/// report of the same place.
+/// How far the paused song's place must move to count as sought.
 const SOUGHT: Duration = Duration::from_millis(10);
 
 /// The audio the visualizer listens to.
@@ -133,143 +138,28 @@ pub struct PcmInput {
     /// Sample rate of the samples (0 while unknown).
     pub sample_rate: Arc<AtomicU32>,
     /// Callback to get a new consumer when the old one is abandoned.
-    /// Returns None if no new consumer is available.
     pub on_consumer_abandoned: Box<dyn Fn() -> Option<Consumer<f32>> + Send + Sync>,
-}
-
-/// One rendered picture.
-pub struct Frame {
-    /// Starts at 1 and only ever increases, also across restarts.
-    pub id: u64,
-    pub width: u32,
-    pub height: u32,
-    pub data: FrameData,
-}
-
-pub enum FrameData {
-    /// A mapped readback buffer: rows top to bottom, BGRA on Apple and RGBA elsewhere.
-    Mapped(readback::MappedFrame),
-    /// An IOSurface-backed `kCVPixelFormatType_32BGRA` pixel buffer.
-    #[cfg(target_vendor = "apple")]
-    PixelBuffer(surface::PixelBuffer),
-    /// A DirectX 12 texture (`DXGI_FORMAT_R8G8B8A8_UNORM`) shared through an NT handle.
-    #[cfg(target_os = "windows")]
-    Shared(shared_dx12::SharedTexture),
-    /// A Vulkan image (`VK_FORMAT_R8G8B8A8_UNORM`) whose memory and semaphore can be exported as
-    /// file descriptors.
-    #[cfg(target_os = "linux")]
-    Shared(shared_vulkan::SharedFrame),
-}
-
-impl Frame {
-    /// The pixels and the bytes from one row to the next (at least `width * 4`; equal to it when
-    /// the width is a multiple of 64), if the frame was read back. BGRA on Apple, RGBA elsewhere.
-    pub fn pixels(&self) -> Option<(&[u8], usize)> {
-        match &self.data {
-            FrameData::Mapped(frame) => Some((frame.bytes(), frame.stride())),
-            #[cfg(target_vendor = "apple")]
-            FrameData::PixelBuffer(_) => None,
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            FrameData::Shared(_) => None,
-        }
-    }
-
-    /// The IOSurface-backed `kCVPixelFormatType_32BGRA` pixel buffer the frame is in, if it is in
-    /// one.
-    #[cfg(target_vendor = "apple")]
-    pub fn pixel_buffer(
-        &self,
-    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
-        match &self.data {
-            FrameData::PixelBuffer(buffer) => Some(buffer.retained()),
-            FrameData::Mapped(_) => None,
-        }
-    }
-
-    /// The NT handle of the shared texture, if the frame is in one. It stays valid while the frame
-    /// is held; the receiver opens its own reference and must not close the handle.
-    #[cfg(target_os = "windows")]
-    pub fn shared_handle(&self) -> Option<*mut ffi::c_void> {
-        match &self.data {
-            FrameData::Shared(texture) => Some(texture.handle()),
-            FrameData::Mapped(_) => None,
-        }
-    }
-
-    /// The shared image the frame is in, if it is in one. Its memory and semaphore are exported
-    /// from it while the frame is held.
-    #[cfg(target_os = "linux")]
-    pub fn shared_image(&self) -> Option<&shared_vulkan::SharedFrame> {
-        match &self.data {
-            FrameData::Shared(frame) => Some(frame),
-            FrameData::Mapped(_) => None,
-        }
-    }
-
-    /// The pixels as tightly packed rows (BGRA on Apple, RGBA elsewhere). Copies; for tests. A
-    /// frame in a shared texture (Windows) or image (Linux) has no pixels to copy here.
-    pub fn to_packed(&self) -> Result<Vec<u8>> {
-        match &self.data {
-            FrameData::Mapped(frame) => {
-                let row = self.width as usize * 4;
-                let (bytes, stride) = (frame.bytes(), frame.stride());
-                if stride < row || bytes.len() < stride * (self.height as usize - 1) + row {
-                    bail!("The frame is smaller than its size says");
-                }
-                Ok((0..self.height as usize)
-                    .flat_map(|y| &bytes[y * stride..y * stride + row])
-                    .copied()
-                    .collect())
-            }
-            #[cfg(target_vendor = "apple")]
-            FrameData::PixelBuffer(buffer) => buffer.read_bgra(self.width, self.height),
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            FrameData::Shared(_) => bail!("The frame is in a shared texture"),
-        }
-    }
-}
-
-/// The device and driver UUIDs of a GPU, as Vulkan (`VkPhysicalDeviceIDProperties`) and OpenGL
-/// (`GL_DEVICE_UUID_EXT`, `GL_DRIVER_UUID_EXT`) report them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceUuids {
-    pub device: [u8; 16],
-    pub driver: [u8; 16],
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
     pub running: bool,
-    pub width: u32,
-    pub height: u32,
     pub target_fps: u32,
     pub measured_fps: f32,
     pub preset_name: String,
-    /// Where the scene on screen is, as [`Location`]'s text (`builtin:<name>`, a folder's path or
-    /// `app:cover-wall`): the name alone does not tell a built-in scene from a folder scene of that
-    /// name. Empty until the scene the visualizer begins with is on screen.
+    /// Where the scene on screen is, as [`Location`]'s text (`builtin:<name>` or `app:cover-wall`).
     pub preset_path: String,
-    /// Scenes to choose from: the built-in ones and those of the chosen folders.
+    /// Built-in scenes (and cover wall if offered).
     pub preset_count: usize,
-    /// Inputs available to installed scenes; `None` also means no installed scene can use them.
+    /// Inputs available to installed scenes.
     pub inputs: VisualizerInputs,
     pub adapter: String,
-    /// How frames leave the GPU, once the render thread runs.
     pub transport: Option<Transport>,
     pub last_error: Option<String>,
 }
 
 enum Command {
-    Resize(u32, u32),
-    /// Build this scene on another thread and show it when it is done; one from a folder is then
-    /// watched for changes. The scene on screen stays meanwhile.
     LoadScene(Location),
-    /// Show the built-in scene that comes first (no scene folder is left), built the same way.
-    LoadDefaultScene,
-    /// Android: present frames of this size into this window from now on.
-    #[cfg(target_os = "android")]
-    ReplaceWindow(Window, u32, u32),
-    /// A scene lab's request (see [`Visualizer::lab`]).
     Lab(LabCommand),
     Stop,
 }
@@ -303,15 +193,7 @@ impl Library {
 }
 
 struct Shared {
-    /// The frames published for readers (see [`published`]).
-    frames: Mutex<published::Published<Arc<Frame>>>,
-    /// How long the frame taken last by [`Visualizer::next_frame`] waited from being published,
-    /// in nanoseconds plus one; 0 once the render thread has seen it.
-    taken_age: AtomicU64,
     status: Mutex<Status>,
-    next_frame_id: AtomicU64,
-    /// Read frames back even where pixel buffers work (tests, and comparing the two paths).
-    prefer_readback: AtomicBool,
     /// Whether the music plays. While it does not, the picture and its clock stand still.
     playing: AtomicBool,
     /// Whether the app's window can be seen. While it cannot, nothing is drawn and the clock
@@ -319,13 +201,19 @@ struct Shared {
     visible: AtomicBool,
     /// The app's accent colour (0xAARRGGBB) for scenes, or 0 before the app tells it.
     accent: AtomicU32,
+    /// Render viewport width in physical pixels (default 1280).
+    viewport_width: AtomicU32,
+    /// Render viewport height in physical pixels (default 720).
+    viewport_height: AtomicU32,
+    /// Packed `f32` quality (`0.0..=1.0`, default `1.0`) for `frame.quality`.
+    quality_bits: AtomicU32,
     /// How often effects play: the user's setting (0 default, 1 more).
     effect_level: AtomicU8,
     /// A scene lab's chance for every moment, in percent, or [`NO_LAB_CHANCE`] for the setting's.
     lab_chance: AtomicU8,
-    /// Whether the render thread fills [`Shared::inspect`] (see [`Visualizer::set_inspecting`]).
+    /// Whether the worker fills [`Shared::inspect`] (see [`Visualizer::set_inspecting`]).
     inspecting: AtomicBool,
-    /// What the render thread saw in its last frame, while inspecting.
+    /// What the worker saw in its last frame, while inspecting.
     inspect: Mutex<Option<Inspect>>,
     /// The song on screen played through ahead of time, while inspecting and it has a chart.
     plan: Mutex<PlanSlot>,
@@ -343,11 +231,11 @@ struct Shared {
     kept_chart: chart::KeptChart,
     /// Whether the scene on screen reads the atlas of album covers.
     wants_covers: AtomicBool,
-    /// The latest atlas of covers and its version, which the render thread uploads.
+    /// Latest compressed cover image bytes for the atlas and playing cover.
     covers: Mutex<CoverAtlas>,
     /// The number of the latest `set_covers` job; an older job drops its result.
     covers_job: AtomicU64,
-    /// The latest cell for the cover of the track playing and its version.
+    /// Latest compressed cover bytes for the track playing.
     playing_cover: Mutex<PlayingCover>,
     /// The bounded encoded covers from the current renderer feed.
     feed_covers: Mutex<Option<FeedCovers>>,
@@ -356,28 +244,24 @@ struct Shared {
     /// Asked to provide covers (by calling [`Visualizer::set_covers`]) when a scene that reads
     /// them is loaded.
     covers_requester: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Told the id of every new frame.
+    /// How to read the time of day on the device's clock (see [`Visualizer::set_local_time`]).
+    local_time: Mutex<Option<LocalTimeReader>>,
+    /// Receives each evaluated frame snapshot.
     frame_listener: Mutex<Option<FrameListener>>,
-    /// Told how frames leave the GPU, when the render thread knows and when that changes.
+    /// Receives updated cover byte payloads.
+    covers_listener: Mutex<Option<CoversListener>>,
+    /// Told how frames leave the engine.
     transport_listener: Mutex<Option<TransportListener>>,
     /// Told every error.
     error_listener: Mutex<Option<ErrorListener>>,
-    /// The LUID of the adapter Flutter renders on (see [`adapter_luid`]), 0 while unknown.
-    adapter_luid: AtomicU64,
-    /// The UUIDs of the GPU Flutter renders on, while known.
-    device_uuids: Mutex<Option<DeviceUuids>>,
-    /// The app could not show a shared frame: the render thread reads frames back from its next
-    /// frame on.
-    fall_back: AtomicBool,
     /// Latest realtime spectrum from the renderer feed, retained between display frames.
     feed_spectrum: Mutex<Option<Vec<f32>>>,
-    /// Android: the window the next render thread presents into, which it takes.
-    #[cfg(target_os = "android")]
-    window: Mutex<Option<Window>>,
 }
 
 /// The most events the lab's log keeps: when it is not read, the oldest go.
 const LAB_EVENTS: usize = 512;
+/// Maximum covers in the 8x8 atlas: 1 playing cover (cell 0) + 63 random covers.
+const MAX_ATLAS_COVERS: usize = 64;
 
 /// The plan of the song made last (none: there is no chart) and how often it was replaced.
 #[derive(Default)]
@@ -386,17 +270,18 @@ struct PlanSlot {
     version: u64,
 }
 
-/// The atlas of covers made last (none: there are no covers) and how often it was replaced.
+/// Raw encoded cover images stored for `CRT Wall` and cut-in transitions.
 #[derive(Default)]
 struct CoverAtlas {
-    atlas: Option<Arc<covers::Atlas>>,
+    current: Option<Vec<u8>>,
+    random: Vec<Vec<u8>>,
     version: u64,
 }
 
-/// The cell made last for the track playing (none: not told yet) and how often it was replaced.
+/// Raw encoded image bytes for the currently playing track.
 #[derive(Default)]
 struct PlayingCover {
-    cell: Option<Arc<covers::Cell>>,
+    bytes: Option<Vec<u8>>,
     version: u64,
 }
 
@@ -453,26 +338,51 @@ impl Shared {
         }
     }
 
-    /// Keep `atlas`, made by job `job`, unless a later job was started or the covers were dropped
-    /// since.
-    fn store_covers(&self, job: u64, atlas: Option<Arc<covers::Atlas>>) {
-        let mut state = lock(&self.covers);
-        if self.covers_job.load(Ordering::Relaxed) != job {
-            return;
+    fn current_cover_payload(&self) -> CoverPayload {
+        let atlas = lock(&self.covers);
+        let playing = lock(&self.playing_cover);
+        let playing_cover = playing.bytes.clone().or_else(|| atlas.current.clone());
+        let max_random = MAX_ATLAS_COVERS.saturating_sub(1);
+        let covers: Vec<Vec<u8>> = atlas.random.iter().take(max_random).cloned().collect();
+        CoverPayload {
+            playing_cover,
+            covers,
         }
-        state.atlas = atlas;
-        state.version += 1;
     }
 
-    /// Keep `cell`, made by job `job`, unless a later job was started or the covers were dropped
-    /// since.
-    fn store_playing_cover(&self, job: u64, cell: covers::Cell) {
-        let mut state = lock(&self.playing_cover);
-        if self.playing_cover_job.load(Ordering::Relaxed) != job {
-            return;
+    fn notify_covers(&self) {
+        let listener = lock(&self.covers_listener).clone();
+        if let Some(listener) = listener {
+            listener(self.current_cover_payload());
         }
-        state.cell = Some(Arc::new(cell));
-        state.version += 1;
+    }
+
+    /// Keep covers read by job `job`, unless a later job was started or covers were dropped since.
+    fn store_covers(&self, job: u64, current: Option<Vec<u8>>, random: Vec<Vec<u8>>) {
+        {
+            let mut state = lock(&self.covers);
+            if self.covers_job.load(Ordering::Relaxed) != job {
+                return;
+            }
+            state.current = current;
+            state.random = random;
+            state.version += 1;
+        }
+        self.notify_covers();
+    }
+
+    /// Keep playing cover bytes read by job `job`, unless a later job was started or covers were
+    /// dropped since.
+    fn store_playing_cover(&self, job: u64, bytes: Option<Vec<u8>>) {
+        {
+            let mut state = lock(&self.playing_cover);
+            if self.playing_cover_job.load(Ordering::Relaxed) != job {
+                return;
+            }
+            state.bytes = bytes;
+            state.version += 1;
+        }
+        self.notify_covers();
     }
 
     /// Drop the atlas and the playing cover, and the results of jobs still running.
@@ -480,13 +390,17 @@ impl Shared {
         {
             let mut covers = lock(&self.covers);
             self.covers_job.fetch_add(1, Ordering::Relaxed);
-            covers.atlas = None;
+            covers.current = None;
+            covers.random.clear();
             covers.version += 1;
         }
-        let mut playing_cover = lock(&self.playing_cover);
-        self.playing_cover_job.fetch_add(1, Ordering::Relaxed);
-        playing_cover.cell = None;
-        playing_cover.version += 1;
+        {
+            let mut playing_cover = lock(&self.playing_cover);
+            self.playing_cover_job.fetch_add(1, Ordering::Relaxed);
+            playing_cover.bytes = None;
+            playing_cover.version += 1;
+        }
+        self.notify_covers();
     }
 
     fn status(&self) -> MutexGuard<'_, Status> {
@@ -513,7 +427,7 @@ struct Worker {
 pub struct Visualizer {
     shared: Arc<Shared>,
     worker: Mutex<Option<Worker>>,
-    /// Shared with the render thread, which picks the scene to begin with and a lab's next one.
+    /// Shared with the worker thread, which picks the scene to begin with and a lab's next one.
     library: Arc<Mutex<Library>>,
 }
 
@@ -532,14 +446,7 @@ impl Visualizer {
         };
         Self {
             shared: Arc::new(Shared {
-                frames: Mutex::default(),
-                taken_age: AtomicU64::new(0),
                 status: Mutex::new(status),
-                next_frame_id: AtomicU64::new(1),
-                // `RUNE_VISUALIZER_READBACK=1` picks the readback path, to compare the two.
-                prefer_readback: AtomicBool::new(
-                    env::var_os("RUNE_VISUALIZER_READBACK").is_some_and(|v| v == "1"),
-                ),
                 // Until the player says otherwise, draw.
                 playing: AtomicBool::new(true),
                 inspecting: AtomicBool::new(false),
@@ -550,6 +457,9 @@ impl Visualizer {
                 lab: Mutex::default(),
                 visible: AtomicBool::new(true),
                 accent: AtomicU32::new(0),
+                viewport_width: AtomicU32::new(1280),
+                viewport_height: AtomicU32::new(720),
+                quality_bits: AtomicU32::new(1.0_f32.to_bits()),
                 effect_level: AtomicU8::new(0),
                 lab_chance: AtomicU8::new(NO_LAB_CHANCE),
                 playback: Mutex::new(Playback::default()),
@@ -561,15 +471,12 @@ impl Visualizer {
                 feed_covers: Mutex::new(None),
                 playing_cover_job: AtomicU64::new(0),
                 covers_requester: Mutex::new(None),
+                local_time: Mutex::new(None),
                 frame_listener: Mutex::new(None),
+                covers_listener: Mutex::new(None),
                 transport_listener: Mutex::new(None),
                 error_listener: Mutex::new(None),
-                adapter_luid: AtomicU64::new(0),
-                device_uuids: Mutex::new(None),
-                fall_back: AtomicBool::new(false),
                 feed_spectrum: Mutex::new(None),
-                #[cfg(target_os = "android")]
-                window: Mutex::new(None),
             }),
             worker: Mutex::new(None),
             library: Arc::new(Mutex::new(library)),
@@ -606,10 +513,7 @@ impl Visualizer {
         let plan = lock(&self.shared.plan).plan.clone()?;
         // The plan of a song that no longer plays (it changed while the visualizer was stopped or
         // showed the cover wall, and planned nothing) is not this song's.
-        let playing = match &lock(&self.shared.playback).source {
-            ChartSource::LocalFile { path, .. } => Some(path.display().to_string()),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        };
+        let playing = lock(&self.shared.playback).source.song_name();
         (playing.as_deref() == Some(plan.path.as_str())).then_some(plan)
     }
 
@@ -658,6 +562,19 @@ impl Visualizer {
         self.shared.accent.store(argb, Ordering::Relaxed);
     }
 
+    /// Update the viewport pixel dimensions and tier quality (`0.0..=1.0`) for `frame`.
+    pub fn set_viewport(&self, width: u32, height: u32, quality: f32) {
+        self.shared
+            .viewport_width
+            .store(width.max(1), Ordering::Relaxed);
+        self.shared
+            .viewport_height
+            .store(height.max(1), Ordering::Relaxed);
+        self.shared
+            .quality_bits
+            .store(quality.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
     /// Whether the scene on screen reads the atlas of album covers (`covers = true`). Only then
     /// is it worth finding covers for [`Self::set_covers`].
     pub fn wants_covers(&self) -> bool {
@@ -670,10 +587,15 @@ impl Visualizer {
         *lock(&self.shared.covers_requester) = Some(Arc::new(request));
     }
 
-    /// The album covers for scenes that read them: the cover of the track playing (none if it has
-    /// none) and random ones from the library, image files. The atlas is built on a background
-    /// thread (a file that does not decode is skipped) and the scene picks it up with the next
-    /// frame; a later call replaces an earlier one.
+    /// How to read the time of day on the device's clock. Scenes take it from the bind source
+    /// `local_time` (a sky that follows the time of day). The render thread calls `read` about
+    /// once a second, so it must not block. Without it `local_time` is -1.
+    pub fn set_local_time(&self, read: impl Fn() -> Option<f32> + Send + Sync + 'static) {
+        *lock(&self.shared.local_time) = Some(Arc::new(read));
+    }
+
+    /// The album covers for scenes that read them: raw compressed image bytes read on a
+    /// background thread and delivered via [`Self::set_covers_listener`].
     pub fn set_covers(&self, current: Option<PathBuf>, random: Vec<PathBuf>) {
         if lock(&self.shared.playback).source.is_remote() {
             return;
@@ -683,17 +605,20 @@ impl Visualizer {
         let spawned = thread::Builder::new()
             .name("visualizer-covers".into())
             .spawn(move || {
-                let atlas = covers::build(current.as_ref(), &random).map(Arc::new);
-                shared.store_covers(job, atlas);
+                let current_bytes = current.as_ref().and_then(|p| fs::read(p).ok());
+                let random_bytes: Vec<Vec<u8>> = random
+                    .into_iter()
+                    .take(MAX_ATLAS_COVERS.saturating_sub(1))
+                    .filter_map(|p| fs::read(p).ok())
+                    .collect();
+                shared.store_covers(job, current_bytes, random_bytes);
             });
         if let Err(e) = spawned {
             error!("Visualizer: no thread for the covers: {e}");
         }
     }
 
-    /// The track playing changed: its cover file is `path` (none if it has none). Only cell 0 of
-    /// the atlas changes, the random covers stay. The file is decoded on a background thread and
-    /// the scene picks it up with the next frame; a later call replaces an earlier one.
+    /// The track playing changed: reads raw compressed cover bytes and updates the playing cover.
     pub fn set_playing_cover(&self, path: Option<PathBuf>) {
         if lock(&self.shared.playback).source.is_remote() {
             return;
@@ -707,7 +632,8 @@ impl Visualizer {
         let spawned = thread::Builder::new()
             .name("visualizer-cover".into())
             .spawn(move || {
-                shared.store_playing_cover(job, covers::build_cell(path.as_ref()));
+                let bytes = path.as_ref().and_then(|p| fs::read(p).ok());
+                shared.store_playing_cover(job, bytes);
             });
         if let Err(e) = spawned {
             error!("Visualizer: no thread for the playing cover: {e}");
@@ -749,7 +675,37 @@ impl Visualizer {
         if playback.source.is_remote() {
             return;
         }
-        self.take_local_playback(playback, path, position, playing, fsio);
+        let source = match path {
+            Some(path) => ChartSource::LocalFile {
+                path: path.to_path_buf(),
+                fsio,
+            },
+            None => ChartSource::None,
+        };
+        self.take_local_playback(playback, source, position, playing);
+    }
+
+    /// [`Self::set_playback`] for a track this device's player streams, which has no file here:
+    /// `id` names the track, the same for every download of it, and `audio` is the player's
+    /// download of it, once it has one. Its chart is analysed from the download once all of it is
+    /// there.
+    pub fn set_stream_playback(
+        &self,
+        id: String,
+        audio: Option<Arc<dyn WholeAudio>>,
+        position: Duration,
+        playing: bool,
+    ) {
+        let playback = lock(&self.shared.playback);
+        if playback.source.is_remote() {
+            return;
+        }
+        self.take_local_playback(
+            playback,
+            ChartSource::Stream { id, audio },
+            position,
+            playing,
+        );
     }
 
     /// End the remote feed's ownership of the playback, as when this device's player becomes
@@ -760,7 +716,7 @@ impl Visualizer {
         if !playback.source.is_remote() {
             return;
         }
-        self.take_local_playback(playback, None, Duration::ZERO, false, None);
+        self.take_local_playback(playback, ChartSource::None, Duration::ZERO, false);
     }
 
     /// The local write behind [`Self::set_playback`], where the caller has decided that this
@@ -768,28 +724,17 @@ impl Visualizer {
     fn take_local_playback(
         &self,
         mut playback: MutexGuard<'_, Playback>,
-        path: Option<&Path>,
+        source: ChartSource,
         position: Duration,
         playing: bool,
-        fsio: Option<Arc<FsIo>>,
     ) {
         let leaving_feed = playback.source.is_remote();
-        let previous_path = match &playback.source {
-            ChartSource::LocalFile { path, .. } => Some(path.as_path()),
-            ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
-        };
-        let track_changed = previous_path != path;
+        let track_changed = local_track(&playback.source) != local_track(&source);
         if track_changed {
             playback.generation += 1;
             *lock(&self.shared.feed_spectrum) = None;
         }
-        playback.source = match path {
-            Some(path) => ChartSource::LocalFile {
-                path: path.to_path_buf(),
-                fsio,
-            },
-            None => ChartSource::None,
-        };
+        playback.source = source;
         playback.position = position;
         playback.playing = playing;
         playback.at = Some(Instant::now());
@@ -847,9 +792,10 @@ impl Visualizer {
         self.shared.playing.store(playing, Ordering::Relaxed);
         let current_item = match &playback.source {
             ChartSource::Remote { item, .. } => Some(item.clone()),
-            ChartSource::None | ChartSource::LocalFile { .. } | ChartSource::RemoteWithoutItem => {
-                None
-            }
+            ChartSource::None
+            | ChartSource::LocalFile { .. }
+            | ChartSource::Stream { .. }
+            | ChartSource::RemoteWithoutItem => None,
         };
         drop(playback);
         if track_changed {
@@ -945,13 +891,14 @@ impl Visualizer {
         let atlas_job = self.shared.covers_job.fetch_add(1, Ordering::Relaxed) + 1;
         let shared = Arc::clone(&self.shared);
         let current_atlas = current.clone();
-        let random_atlas = random.clone();
+        let random_atlas: Vec<Vec<u8>> = random
+            .into_iter()
+            .take(MAX_ATLAS_COVERS.saturating_sub(1))
+            .collect();
         thread::Builder::new()
             .name("visualizer-feed-covers".into())
             .spawn(move || {
-                let atlas =
-                    covers::build_from_bytes(current_atlas.as_deref(), &random_atlas).map(Arc::new);
-                shared.store_covers(atlas_job, atlas);
+                shared.store_covers(atlas_job, current_atlas, random_atlas);
             })
             .map_err(Error::from)?;
 
@@ -964,10 +911,7 @@ impl Visualizer {
         thread::Builder::new()
             .name("visualizer-feed-cover".into())
             .spawn(move || {
-                shared.store_playing_cover(
-                    cover_job,
-                    covers::build_cell_from_bytes(current.as_deref()),
-                );
+                shared.store_playing_cover(cover_job, current);
             })
             .map_err(Error::from)?;
         Ok(())
@@ -980,60 +924,9 @@ impl Visualizer {
         self.shared.visible.store(visible, Ordering::Relaxed);
     }
 
-    /// Read frames back even on Apple, Windows and Linux, where they normally go into
-    /// IOSurface-backed pixel buffers, shared textures or shared images. Applies from the next
-    /// [`Self::start`].
-    pub fn prefer_readback(&self, readback: bool) {
-        self.shared
-            .prefer_readback
-            .store(readback, Ordering::Relaxed);
-    }
-
-    /// The adapter Flutter renders on, by the parts of its DXGI LUID (`None` if unknown). On
-    /// Windows frames go to Flutter in shared textures, which only works on that adapter: with it
-    /// the visualizer renders there, without it frames are read back. Elsewhere it has no
-    /// effect. Applies from the next [`Self::start`].
-    pub fn set_graphics_adapter(&self, luid: Option<(u32, i32)>) {
-        let luid = luid.map_or(0, |(low, high)| adapter_luid(low, high));
-        self.shared.adapter_luid.store(luid, Ordering::Relaxed);
-    }
-
-    /// The GPU Flutter's OpenGL context runs on, by its device and driver UUIDs (`None` if unknown
-    /// or if that context cannot import Vulkan memory). On Linux frames go to Flutter in Vulkan
-    /// images whose memory OpenGL imports, which only works on that GPU and driver: with it the
-    /// visualizer renders there, without it frames are read back. Elsewhere it has no effect.
-    /// Applies from the next [`Self::start`].
-    pub fn set_graphics_device(&self, uuids: Option<DeviceUuids>) {
-        *lock(&self.shared.device_uuids) = uuids;
-    }
-
-    /// Read frames back from the next frame on, until the render thread stops: the app could not
-    /// show a frame it was handed in a shared texture or image (or could not register a texture
-    /// for them).
-    pub fn fall_back_to_readback(&self) {
-        self.shared.fall_back.store(true, Ordering::Relaxed);
-    }
-
-    /// Android: the window the render thread presents frames into, from the next [`Self::start`]
-    /// (`None`: no window, so frames are read back and nothing shows them). The render thread
-    /// takes it and holds it until it stops or is given another one ([`Self::replace_window`]).
-    #[cfg(target_os = "android")]
-    pub fn set_window(&self, window: Option<Window>) {
-        *lock(&self.shared.window) = window;
-    }
-
-    /// Android: present frames of `width` by `height` into `window` from now on, in place of the
-    /// running render thread's window, which it lets go of first.
-    #[cfg(target_os = "android")]
-    pub fn replace_window(&self, window: Window, width: u32, height: u32) -> Result<()> {
-        self.send(Command::ReplaceWindow(window, width, height))
-    }
-
-    /// Start the render thread. It returns at once; a missing GPU or an engine error shows up
-    /// in [`Status::last_error`] with `running` false. Fails if a thread is already there, so
-    /// call [`Self::stop`] first (it gives the `PcmInput` back).
-    pub fn start(&self, input: PcmInput, width: u32, height: u32, fps: u32) -> Result<()> {
-        let (width, height, fps) = (width.max(1), height.max(1), fps.clamp(1, 240));
+    /// Start the pure-CPU visualizer worker thread at `fps`.
+    pub fn start(&self, input: PcmInput, fps: u32) -> Result<()> {
+        let fps = fps.clamp(1, 240);
         let mut worker = lock(&self.worker);
         if worker.is_some() {
             bail!("The visualizer is already started");
@@ -1044,52 +937,31 @@ impl Visualizer {
             let mut status = self.shared.status();
             *status = Status {
                 running: true,
-                width,
-                height,
                 target_fps: fps,
                 preset_count,
                 inputs,
                 ..Status::default()
             };
         }
-        self.shared.fall_back.store(false, Ordering::Relaxed);
         let (commands, receiver) = mpsc::channel();
         let shared = Arc::clone(&self.shared);
         let library = Arc::clone(&self.library);
         let handle = thread::Builder::new()
             .name("visualizer".into())
-            .spawn(move || worker_main(shared, library, input, (width, height, fps), receiver))
+            .spawn(move || worker_main(shared, library, input, fps, receiver))
             .context("Failed to spawn the visualizer thread")?;
         *worker = Some(Worker { commands, handle });
         Ok(())
     }
 
-    /// Stop the render thread and hand back the PCM input so that it can be reused.
+    /// Stop the worker thread and hand back the PCM input so that it can be reused.
     pub fn stop(&self) -> Option<PcmInput> {
         let worker = lock(&self.worker).take()?;
         let _ = worker.commands.send(Command::Stop);
-        let input = worker.handle.join().ok();
-        let frames = lock(&self.shared.frames).clear();
-        drop(frames);
-        self.shared.taken_age.store(0, Ordering::Relaxed);
-        input
+        worker.handle.join().ok()
     }
 
-    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
-        self.send(Command::Resize(width, height))
-    }
-
-    /// Show the scene in the folder `path`, which is watched for changes. The scene is built in
-    /// the background: this returns at once, the old scene stays on screen until the new one is
-    /// built, and a scene that does not load shows up in [`Status::last_error`] then.
-    pub fn load_preset_path(&self, path: &Path) -> Result<()> {
-        self.load_entry(&Preset::from_path(path))
-    }
-
-    /// Show the scene at `location`: a folder (watched for changes) or a built-in scene, which
-    /// becomes the newest of the history (what a visualizer that starts resumes). Built in the
-    /// background like [`Visualizer::load_preset_path`]; a newer request replaces one that is
-    /// still being built.
+    /// Show the built-in scene (or Cover Wall) at `location`.
     pub fn load_preset(&self, location: Location) -> Result<()> {
         let mut library = lock(&self.library);
         anyhow::ensure!(
@@ -1106,63 +978,21 @@ impl Visualizer {
         self.send(Command::LoadScene(preset.location.clone()))
     }
 
-    /// Scan the folders `dirs` and their subfolders for scenes (folders with a `scene.toml`) for
-    /// next/previous/random, replacing the earlier folders and emptying the history. A scene
-    /// folder named like a built-in scene is listed beside it. Returns the number of scenes to
-    /// choose from, the built-in ones included. A folder that cannot be read is skipped and shows
-    /// up in [`Status::last_error`]. A running visualizer whose scene is no longer in the folders
-    /// changes to the first built-in scene.
-    pub fn set_preset_dirs(&self, dirs: &[PathBuf]) -> Result<usize> {
-        let mut library = lock(&self.library);
-        let (count, errors) = library.folder.scan_all(dirs);
-        self.shared.status().preset_count = count;
-        if !errors.is_empty() {
-            let message: Vec<String> = errors.iter().map(|e| format!("{e:#}")).collect();
-            self.shared.set_error("scan_scenes", message.join("; "));
-        }
-        let inputs = library.folder.source_inputs();
-        let replacement = update_inputs(
-            &self.shared,
-            &mut library.folder,
-            inputs,
-            InputUpdateCause::SceneListChanged,
-        );
-        // Not running: `start` begins with a scene that is listed.
-        let current = Location::parse(&self.shared.status().preset_path);
-        let not_running = !self.shared.status().running;
-        if replacement.is_none()
-            && not_running
-            && matches!(current, Location::Folder(_))
-            && !library.folder.contains(&current)
-        {
-            let _ = self.send(Command::LoadDefaultScene);
-        }
-        if let Some(preset) = replacement {
-            drop(library);
-            let _ = self.load_entry(&preset);
-        }
-        Ok(count)
-    }
-
-    /// Make the app's cover wall one of the scenes (see [`Location::CoverWall`]): picked like a
-    /// scene, it stops the drawing until another scene comes.
+    /// Make the app's cover wall one of the scenes (see [`Location::CoverWall`]).
     pub fn offer_cover_wall(&self) {
         let mut library = lock(&self.library);
         library.folder.set_cover_wall(true);
         self.shared.status().preset_count = library.folder.len();
     }
 
-    /// How the scenes are picked, replacing what was set before: switches go through them in
-    /// `order`, leaving out those at `disabled`, which are still listed and can be loaded by name.
-    /// Scenes not in `order` come after those that are.
+    /// How the scenes are picked, replacing what was set before.
     pub fn set_scene_choice(&self, order: Vec<Location>, disabled: Vec<Location>) {
         let mut library = lock(&self.library);
         library.folder.set_order(order);
         library.folder.set_disabled(disabled);
     }
 
-    /// The scene on screen when the app last ran, which a visualizer that starts resumes unless
-    /// another scene was shown since the app started.
+    /// The scene on screen when the app last ran, which a visualizer that starts resumes.
     pub fn resume_from(&self, location: Location) {
         lock(&self.library).folder.resume_from(&location);
     }
@@ -1199,8 +1029,7 @@ impl Visualizer {
         }
     }
 
-    /// A new random scene; the history ahead of the current one is dropped. Nothing happens
-    /// without scenes.
+    /// A new random scene; the history ahead of the current one is dropped.
     pub fn random_preset(&self) -> Result<()> {
         let mut library = lock(&self.library);
         if library.folder.len() == 0 {
@@ -1211,8 +1040,7 @@ impl Visualizer {
         self.load_entry(&preset)
     }
 
-    /// Record an error of `operation` that happened outside the render thread, for
-    /// [`Status::last_error`] and the error listener.
+    /// Record an error of `operation` that happened outside the worker thread.
     pub fn report_error(&self, operation: &'static str, message: String) {
         self.shared.set_error(operation, message);
     }
@@ -1221,49 +1049,25 @@ impl Visualizer {
         self.shared.status().clone()
     }
 
-    /// The most recent frame, if the visualizer is running and has rendered one.
-    pub fn latest_frame(&self) -> Option<Arc<Frame>> {
-        lock(&self.shared.frames).newest()
-    }
-
-    /// The frame to show next: the oldest frame that was not handed out here yet, else the one
-    /// handed out last again (none before the first frame). A reader that calls this once per
-    /// display refresh shows every frame even when two were finished within one refresh (see
-    /// [`published`]); while another frame waits, the frame listener is told about it again.
-    pub fn next_frame(&self) -> Option<Arc<Frame>> {
-        let taken = lock(&self.shared.frames).take(Instant::now());
-        // Dropped outside the lock: releasing a readback buffer unmaps it.
-        drop(taken.replaced);
-        if let Some(age) = taken.age {
-            let nanos = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX - 1);
-            self.shared.taken_age.store(nanos + 1, Ordering::Relaxed);
-        }
-        if let Some(next) = taken.next {
-            let listener = lock(&self.shared.frame_listener).clone();
-            if let Some(listener) = listener {
-                listener(next.id);
-            }
-        }
-        taken.frame
-    }
-
-    /// `listener` is called with the id of every new frame, from the render thread right after
-    /// [`Self::latest_frame`] returns it, so it must not block; `None` stops the calls. It
-    /// replaces an earlier listener and stays across restarts.
+    /// Register a listener notified with each evaluated [`FrameSnapshot`].
     pub fn set_frame_listener(&self, listener: Option<FrameListener>) {
         *lock(&self.shared.frame_listener) = listener;
     }
 
-    /// `listener` is called with the transport once the render thread has chosen it, and again
-    /// whenever it changes (frames fall back to being read back), from the render thread: it must
-    /// not block. `None` stops the calls. It replaces an earlier listener and stays across
-    /// restarts; set it before [`Self::start`] to see the first call, or read
-    /// [`Status::transport`] after setting it.
+    /// Register a listener notified whenever the cover payload changes.
+    pub fn set_covers_listener(&self, listener: Option<CoversListener>) {
+        *lock(&self.shared.covers_listener) = listener.clone();
+        if let Some(listener) = listener {
+            listener(self.shared.current_cover_payload());
+        }
+    }
+
+    /// Tell `listener` how frames leave the visualizer.
     pub fn set_transport_listener(&self, listener: Option<TransportListener>) {
         *lock(&self.shared.transport_listener) = listener;
     }
 
-    /// Tell `listener` every error from now on, with what was being done (see [`ErrorListener`]).
+    /// Tell `listener` every error from now on.
     pub fn set_error_listener(&self, listener: Option<ErrorListener>) {
         *lock(&self.shared.error_listener) = listener;
     }
@@ -1282,14 +1086,13 @@ impl Visualizer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputUpdateCause {
     SourceChanged,
-    SceneListChanged,
 }
 
 fn update_inputs(
     shared: &Shared,
     folder: &mut PresetList,
     inputs: VisualizerInputs,
-    cause: InputUpdateCause,
+    _cause: InputUpdateCause,
 ) -> Option<Preset> {
     let inputs_changed = folder.set_inputs(inputs);
     let available = folder.available_inputs();
@@ -1303,9 +1106,7 @@ fn update_inputs(
             Location::parse(&status.preset_path),
         )
     };
-    if !running
-        || !(inputs_changed || status_changed || cause == InputUpdateCause::SceneListChanged)
-    {
+    if !running || !(inputs_changed || status_changed) {
         return None;
     }
     if !folder.supports_source_inputs(&current) {
@@ -1326,9 +1127,22 @@ fn update_inputs(
     None
 }
 
-/// A DXGI LUID as one number: the high part (as its bits) above the low part.
-fn adapter_luid(low: u32, high: i32) -> u64 {
-    (u64::from(high as u32) << 32) | u64::from(low)
+/// The track of this device's player that `source` follows, to tell one track from the next: a
+/// file's path (whatever filesystem it is read through) or a stream's id. None for no track or a
+/// remote feed's.
+fn local_track(source: &ChartSource) -> Option<LocalTrack<'_>> {
+    match source {
+        ChartSource::LocalFile { path, .. } => Some(LocalTrack::File(path)),
+        ChartSource::Stream { id, .. } => Some(LocalTrack::Stream(id)),
+        ChartSource::None | ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem => None,
+    }
+}
+
+/// See [`local_track`].
+#[derive(PartialEq)]
+enum LocalTrack<'a> {
+    File(&'a Path),
+    Stream(&'a str),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1339,17 +1153,11 @@ fn worker_main(
     shared: Arc<Shared>,
     library: Arc<Mutex<Library>>,
     mut input: PcmInput,
-    (width, height, fps): (u32, u32, u32),
+    fps: u32,
     commands: Receiver<Command>,
 ) -> PcmInput {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        run(
-            &shared,
-            &library,
-            &mut input,
-            (width, height, fps),
-            &commands,
-        )
+        run(&shared, &library, &mut input, fps, &commands)
     }));
     let failure = match result {
         Ok(Ok(())) => None,
@@ -1367,43 +1175,20 @@ fn run(
     shared: &Arc<Shared>,
     library: &Mutex<Library>,
     input: &mut PcmInput,
-    (width, height, fps): (u32, u32, u32),
+    fps: u32,
     commands: &Receiver<Command>,
 ) -> Result<()> {
     let sample_rate = match input.sample_rate.load(Ordering::Relaxed) {
         0 => FALLBACK_SAMPLE_RATE,
         rate => rate,
     };
-    let on_gpu_error = {
-        let shared = Arc::clone(shared);
-        Arc::new(move |message: String| shared.set_error("gpu", message))
-    };
-    let readback = shared.prefer_readback.load(Ordering::Relaxed);
-    let adapter_luid = match shared.adapter_luid.load(Ordering::Relaxed) {
-        0 => None,
-        luid => Some(luid),
-    };
-    let device_uuids = *lock(&shared.device_uuids);
-    let mut pipeline = Pipeline::new(
-        width,
-        height,
-        sample_rate,
-        readback,
-        adapter_luid,
-        device_uuids,
-        on_gpu_error,
-        #[cfg(target_os = "android")]
-        lock(&shared.window).take(),
-    )?;
-    pipeline.set_target_fps(fps);
-    let mut transport = pipeline.transport();
-    info!(
-        "Visualizer started on {} ({transport:?})",
-        pipeline.adapter_name
-    );
+    let mut engine = Engine::new(sample_rate)?;
+    engine.set_target_fps(fps);
+    let transport = engine.transport();
+    info!("Visualizer started ({transport:?})");
     {
         let mut status = shared.status();
-        status.adapter = pipeline.adapter_name.clone();
+        status.adapter = engine.adapter_name().to_string();
         status.transport = Some(transport);
     }
     notify_transport(shared, transport);
@@ -1414,68 +1199,45 @@ fn run(
     let mut pcm: Vec<f32> = Vec::new();
     let mut window_start = started;
     let mut window_frames = 0u32;
-    // Scenes being built on other threads (see [`loading`]).
-    let mut loads = Loads::new();
-    // Time spent with the music paused or the window out of sight, which the visualizer's clock
-    // leaves out.
     let mut frozen = Duration::ZERO;
-    // While paused or out of sight one frame is drawn (the first one, or after a command such as
-    // a resize) and then held.
     let mut still_drawn = false;
-    // Where the player said the song was when the last frame was drawn: a seek while paused draws
-    // the frame of the new place.
     let mut drawn_position: Option<Duration> = None;
-    // The folder of the scene on screen, reloaded when it is saved (live editing).
-    let mut watched: Option<Watched> = None;
     let mut tracker = BeatTracker::new(sample_rate);
+    // When the render thread last read the time of day, and what it read (see LOCAL_TIME_EVERY).
+    let mut local_time: Option<(Instant, Option<f32>)> = None;
     let mut feed_spectrum_active = false;
     let mut charts = ChartFollower::new(Arc::clone(&shared.kept_chart));
     let mut planner = Planner::default();
-    // The version of the atlas of covers the pipeline has.
     let mut covers_seen: Option<u64> = None;
-    // The same for the cell of the track playing.
     let mut playing_cover_seen: Option<u64> = None;
-    // Benchmark mode (see [`bench`]) shows every built-in scene in turn, whatever is asked for.
-    let mut bench = bench::seconds_from_env().map(bench::Bench::new);
-    // Whether nothing is drawn: the cover wall is on, or the scene to begin with is being built.
     let mut hidden = false;
-    // The pipeline comes with the default scene. The visualizer begins with the scene shown last,
-    // or without one with the first in the order. Another scene is shown at once when it is
-    // built.
-    // The status names no scene until one is on screen, so that the app does not take the default
-    // scene for the one it resumes.
-    let begin = Location::Builtin(pipeline.preset_name().to_string());
-    if bench.is_none() {
-        let (first, begin_supported) = {
-            let mut library = lock(library);
-            let first = library.folder.resume();
-            let begin_supported = library.folder.supports_source_inputs(&begin);
-            (first, begin_supported)
-        };
-        if let Some(preset) = first.filter(|preset| preset.location != begin) {
-            hidden = true;
-            start_scene_load(shared, &pipeline, &mut loads, preset.location, AT_ONCE);
-        } else if !begin_supported {
-            hidden = true;
-            start_scene_load(shared, &pipeline, &mut loads, Location::CoverWall, AT_ONCE);
-        }
-    }
-    if !hidden {
-        show_pipeline_scene(shared, &pipeline);
+
+    let begin = Location::Builtin(engine.preset_name().to_string());
+    let (first, begin_supported) = {
+        let mut library = lock(library);
+        let first = library.folder.resume();
+        let begin_supported = library.folder.supports_source_inputs(&begin);
+        (first, begin_supported)
+    };
+    if let Some(preset) = first.filter(|preset| preset.location != begin) {
+        install_scene(shared, &mut engine, &mut hidden, preset.location, AT_ONCE);
+    } else if !begin_supported {
+        install_scene(
+            shared,
+            &mut engine,
+            &mut hidden,
+            Location::CoverWall,
+            AT_ONCE,
+        );
+    } else {
+        show_engine_scene(shared, &engine);
     }
 
     loop {
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
-                Ok(command) => apply(
-                    shared,
-                    library,
-                    &mut pipeline,
-                    &mut loads,
-                    &mut hidden,
-                    command,
-                ),
+                Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -1485,38 +1247,27 @@ fn run(
             n => n as usize,
         };
 
-        // If the consumer is abandoned (due to a format change recreating the ring),
-        // get a new consumer and re-read both channels and sample_rate from the new format.
-        // This ensures each drained batch uses the format published with the ring that produced it.
         if input.consumer.is_abandoned() {
             if let Some(new_consumer) = (input.on_consumer_abandoned)() {
                 input.consumer = new_consumer;
-                // Re-read both channels and sample_rate after consumer replacement
-                // to get the format that matches the new ring
                 channels = match input.channels.load(Ordering::Relaxed) {
                     0 => 2,
                     n => n as usize,
                 };
                 drain(&mut input.consumer, &mut pcm);
             } else {
-                // No new consumer available, skip this frame
                 pcm.clear();
-                // Continue processing commands - don't return early
             }
         } else {
             drain(&mut input.consumer, &mut pcm);
         }
-        // The tracker hears every sample, also while the window is out of sight, so it keeps
-        // the beat for when it is back. Read sample_rate after draining to ensure it matches
-        // the ring that produced the samples we just consumed.
+
         let sample_rate = input.sample_rate.load(Ordering::Relaxed);
         match sample_rate {
             0 => {}
             rate if rate != tracker.sample_rate() => {
                 tracker = BeatTracker::new(rate);
-                // The spectrum is read from the same audio: the frequency a bin is at moves
-                // with the rate, or the same tone would land on another column.
-                pipeline.set_sample_rate(rate);
+                engine.set_sample_rate(rate);
             }
             _ => {}
         }
@@ -1524,87 +1275,74 @@ fn run(
         keep_recent(&mut pcm, channels, sample_rate);
         match lock(&shared.feed_spectrum).clone() {
             Some(spectrum) => {
-                pipeline.set_feed_spectrum(&spectrum);
+                engine.set_feed_spectrum(&spectrum);
                 feed_spectrum_active = true;
             }
             None if feed_spectrum_active => {
-                pipeline.clear_feed_spectrum();
+                engine.clear_feed_spectrum();
                 feed_spectrum_active = false;
             }
             None => {}
         }
 
-        // A scene that finished building replaces the one on screen, also while paused: then at
-        // once, without a transition.
-        if let Some(loaded) = loads.take() {
-            let paused = bench.is_none()
-                && (!shared.playing.load(Ordering::Relaxed)
-                    || !shared.visible.load(Ordering::Relaxed));
-            install(
-                shared,
-                &mut pipeline,
-                &mut watched,
-                &mut hidden,
-                loaded,
-                paused,
+        let wants = engine.wants_covers();
+        let prev_wants = shared.wants_covers.swap(wants, Ordering::Relaxed);
+        if wants && !prev_wants {
+            let remote_feed = matches!(
+                &lock(&shared.playback).source,
+                ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem
             );
-            still_drawn = false;
+            if !remote_feed && let Some(request) = lock(&shared.covers_requester).clone() {
+                request();
+            }
         }
-
-        if let Some(file) = &mut watched
-            && file.reload_if_saved(shared, &mut pipeline)
-        {
-            // Show the new version even while the music is paused.
-            still_drawn = false;
-        }
-
-        shared
-            .wants_covers
-            .store(pipeline.wants_covers(), Ordering::Relaxed);
         {
             let state = lock(&shared.covers);
             if covers_seen != Some(state.version) {
                 covers_seen = Some(state.version);
-                pipeline.set_covers(state.atlas.clone());
+                let playing = lock(&shared.playing_cover);
+                let has_cover =
+                    state.current.is_some() || !state.random.is_empty() || playing.bytes.is_some();
+                let count = if !has_cover {
+                    0
+                } else {
+                    (1 + state.random.len()).min(MAX_ATLAS_COVERS) as u32
+                };
+                engine.set_covers(has_cover);
+                engine.set_cover_count(count);
             }
         }
         {
             let state = lock(&shared.playing_cover);
             if playing_cover_seen != Some(state.version) {
                 playing_cover_seen = Some(state.version);
-                pipeline.set_playing_cover(state.cell.clone());
+                let covers_state = lock(&shared.covers);
+                let has_cover = state.bytes.is_some()
+                    || covers_state.current.is_some()
+                    || !covers_state.random.is_empty();
+                let count = if !has_cover {
+                    0
+                } else {
+                    (1 + covers_state.random.len()).min(MAX_ATLAS_COVERS) as u32
+                };
+                engine.set_playing_cover(has_cover);
+                engine.set_cover_count(count);
             }
         }
 
-        // A chart takes over the tracker's clock and musical signals when it is ready.
         let chart = charts.tick(&lock(&shared.playback), Instant::now());
-
-        // The benchmark draws with the music paused or the window out of sight too.
-        let paused = bench.is_none()
-            && (!shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed));
-        // A scene switch that began while the music played runs its transition to the end first,
-        // so that the new scene does not wait for the music to play again.
-        if paused && still_drawn && !pipeline.switching() {
-            // Keep the last frame on screen and wait, for commands, the music or the window.
+        let paused =
+            !shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed);
+        if paused && still_drawn && !engine.switching() {
             let since = Instant::now();
-            // The frame drawn last may still be on its way.
-            show_finished(shared, &mut pipeline, since + PAUSED_POLL)?;
             match commands.recv_timeout(PAUSED_POLL) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(command) => {
-                    apply(
-                        shared,
-                        library,
-                        &mut pipeline,
-                        &mut loads,
-                        &mut hidden,
-                        command,
-                    );
+                    apply(shared, library, &mut engine, &mut hidden, command);
                     still_drawn = false;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            // The song was sought while paused (in sight): draw where it is now.
             let position = lock(&shared.playback).position;
             if shared.visible.load(Ordering::Relaxed)
                 && drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
@@ -1620,24 +1358,15 @@ fn run(
         still_drawn = paused;
         drawn_position = Some(lock(&shared.playback).position);
         if !pcm.is_empty() && !hidden {
-            pipeline.push_pcm(&pcm, channels);
+            engine.push_pcm(&pcm, channels);
         }
 
         let time = (started.elapsed() - frozen).as_secs_f64();
         if hidden {
-            // Nothing to draw: wait for commands and the next song with the clock standing
-            // still, as while the music is paused.
             let since = Instant::now();
             match commands.recv_timeout(PAUSED_POLL) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Ok(command) => apply(
-                    shared,
-                    library,
-                    &mut pipeline,
-                    &mut loads,
-                    &mut hidden,
-                    command,
-                ),
+                Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
                 Err(RecvTimeoutError::Timeout) => {}
             }
             frozen += since.elapsed();
@@ -1647,76 +1376,59 @@ fn run(
             continue;
         }
 
-        // A lab may hold the music at a lower fallback level than the song has.
-        let chart = bind::forced_chart(pipeline.lab().level, chart);
+        let chart = bind::forced_chart(engine.lab().level, chart);
         let rhythm = chart::trusted_rhythm(tracker.rhythm(), chart.as_ref());
-        pipeline.set_rhythm(&rhythm);
-        pipeline.set_chart(chart.as_ref());
-        // With the song's chart (and no lab holding the music at a level), scenes decide by song
-        // time, with the seed the song is planned with.
-        let song_seed = charts
-            .path()
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(|path| scene::song_seed(&path.display().to_string()));
+        engine.set_rhythm(&rhythm);
+        engine.set_chart(chart.as_ref());
+
+        let song_seed = charts.song_name().map(|name| scene::song_seed(&name));
         let song_chart = charts
             .chart()
-            .filter(|_| pipeline.lab().level.is_none())
+            .filter(|_| engine.lab().level.is_none())
             .zip(song_seed)
             .map(|((_, chart, _), seed)| scene::SongChart { chart, seed });
-        pipeline.set_song_chart(song_chart);
-        pipeline.set_song_seed(song_seed);
-        pipeline.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
-        pipeline.set_accent(match shared.accent.load(Ordering::Relaxed) {
-            0 => None,
-            argb => Some(scene::argb_to_linear(argb)),
-        });
-        // How often the music's moments play an effect: the user's setting, or a lab's chance.
-        let chances = shared.effect_chances();
-        pipeline.set_effect_chances(chances);
-        if shared.fall_back.swap(false, Ordering::Relaxed) {
-            pipeline.fall_back_to_readback();
+        engine.set_song_chart(song_chart);
+        engine.set_song_seed(song_seed);
+        engine.set_song(charts.song_time(), shared.playing.load(Ordering::Relaxed));
+        engine.set_accent(shared.accent.load(Ordering::Relaxed));
+        let now = Instant::now();
+        if local_time.is_none_or(|(read_at, _)| now.duration_since(read_at) >= LOCAL_TIME_EVERY) {
+            let reader = lock(&shared.local_time).clone();
+            local_time = Some((now, reader.and_then(|read| read())));
         }
-        if let Some(bench) = &mut bench
-            && bench.step(&mut pipeline, Instant::now())
-        {
-            show_pipeline_scene(shared, &pipeline);
+        engine.set_local_time(local_time.and_then(|(_, hours)| hours));
+        engine.set_viewport(
+            shared.viewport_width.load(Ordering::Relaxed),
+            shared.viewport_height.load(Ordering::Relaxed),
+            f32::from_bits(shared.quality_bits.load(Ordering::Relaxed)),
+        );
+        engine.set_effect_chances(shared.effect_chances());
+        engine.record_events(shared.inspecting.load(Ordering::Relaxed));
+
+        let snapshot = engine.step(time)?;
+        if !hidden {
+            let mut status = shared.status();
+            if status.preset_name != engine.preset_name() {
+                status.preset_name = engine.preset_name().to_string();
+            }
         }
-        pipeline.record_events(shared.inspecting.load(Ordering::Relaxed));
-        let rendered = pipeline.render(time)?;
-        let age = match shared.taken_age.swap(0, Ordering::Relaxed) {
-            0 => None,
-            nanos => Some(Duration::from_nanos(nanos - 1)),
-        };
-        if let Some(bench) = &mut bench {
-            let taken = lock(&shared.frames).count();
-            bench.frame(&mut pipeline, Instant::now(), taken, age);
+        if let Some(listener) = lock(&shared.frame_listener).clone() {
+            listener(snapshot);
         }
-        show(shared, &pipeline, rendered);
-        let events = pipeline.take_events();
+
+        let events = engine.take_events();
         shared.log_events(events);
         let inspecting = shared.inspecting.load(Ordering::Relaxed);
         if inspecting {
             let song = lock(&shared.playback).generation;
-            let (scene, runtime, edits) = pipeline.lab_key();
-            lock(&shared.lab).follow((scene, runtime, edits, song), || pipeline.lab_scene());
+            let (scene, runtime, edits) = engine.lab_key();
+            lock(&shared.lab).follow((scene, runtime, edits, song), || engine.lab_scene());
         }
-        planner.update(shared, &pipeline, &charts);
+        planner.update(shared, &engine, &charts);
         if inspecting {
-            let seen = inspection(shared, &pipeline, &charts, time);
-            lock(&shared.lab).record(
-                pipeline.song_time(),
-                &seen,
-                bind::Level::of(pipeline.music()),
-            );
+            let seen = inspection(shared, &engine, &charts, time);
+            lock(&shared.lab).record(engine.song_time(), &seen, bind::Level::of(engine.music()));
             *lock(&shared.inspect) = Some(seen);
-        }
-        // The output falls back to reading frames back if pixel buffers, shared textures or shared
-        // images stop working, or the app could not show them.
-        if pipeline.transport() != transport {
-            transport = pipeline.transport();
-            info!("Visualizer frames now leave the GPU by {transport:?}");
-            shared.status().transport = Some(transport);
-            notify_transport(shared, transport);
         }
 
         window_frames += 1;
@@ -1727,52 +1439,24 @@ fn run(
             window_frames = 0;
         }
 
-        // Wait for the next frame: first for the frames still being drawn, to show each as soon as
-        // the GPU has finished it, then for commands.
         deadline += interval;
-        // Publish frames a little before Flutter takes them (see [`published`]).
-        if let Some(age) = age {
-            let step = published::phase_step(age, interval);
-            let shift = Duration::from_secs_f64(step.abs());
-            deadline = if step >= 0.0 {
-                deadline + shift
-            } else {
-                deadline.checked_sub(shift).unwrap_or(deadline)
-            };
-        }
-        show_finished(shared, &mut pipeline, deadline)?;
         let now = Instant::now();
-        // A frame that is late by less than one interval starts the next one at once, so that
-        // frames keep the target's rate on average. Counting again from a late frame made every
-        // frame that late: a wait for the GPU ends a little after its deadline more often than
-        // not, and on an iPhone that alone cost 52 fps instead of 60.
         if deadline > now {
             match commands.recv_timeout(deadline - now) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Ok(command) => apply(
-                    shared,
-                    library,
-                    &mut pipeline,
-                    &mut loads,
-                    &mut hidden,
-                    command,
-                ),
+                Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         } else if now - deadline >= interval {
-            // Rendering is slower than the target: do not try to catch up.
             deadline = now;
         }
     }
 }
 
-/// A scene built on another thread, with what the render loop does once it is on screen.
 /// How a scene switch looks: the transition and how long it takes.
 #[derive(Clone, Copy)]
 struct Switch(Transition, Durations);
 
-/// A scene the user chose (a command to load one): a short fade through black, 0.25 s out and
-/// 0.25 s in, quick enough to feel like an answer to the click.
 const MANUAL_SWITCH: Switch = Switch(
     Transition::Fade,
     Durations {
@@ -1781,7 +1465,6 @@ const MANUAL_SWITCH: Switch = Switch(
     },
 );
 
-/// A cut: how a scene replaces the cover wall, or nothing at the start.
 const AT_ONCE: Switch = Switch(
     Transition::Cut,
     Durations {
@@ -1790,257 +1473,144 @@ const AT_ONCE: Switch = Switch(
     },
 );
 
-struct Loaded {
-    /// How to show it.
-    switch: Switch,
-    /// Where the scene is from; a folder is watched for changes.
-    location: Location,
-    /// None for the cover wall, which has nothing to build.
-    scene: Result<Option<Scene>>,
-}
-
-/// Start building the scene `build` makes, which replaces any load still running. The scene on
-/// screen stays until it is built (see [`install`]). `location` is where it is from.
-fn start_load(
+fn install_scene(
     shared: &Shared,
-    loads: &mut Loads<Loaded>,
-    location: Location,
-    switch: Switch,
-    build: Result<SceneBuild>,
-) {
-    let started = build.and_then(|build| {
-        loads
-            .start(move || Loaded {
-                switch,
-                location,
-                scene: build.run().map(Some),
-            })
-            .context("Failed to start a thread to build the scene")
-    });
-    if let Err(e) = started {
-        shared.set_error("load_scene", format!("{e:#}"));
-    }
-}
-
-/// Show a scene that finished building, or its error (the scene on screen stays then). The cover
-/// wall hides the scene on screen; the scene after it shows at once, and so does a scene while the
-/// music is `paused`.
-fn install(
-    shared: &Shared,
-    pipeline: &mut Pipeline,
-    watched: &mut Option<Watched>,
+    engine: &mut Engine,
     hidden: &mut bool,
-    loaded: Loaded,
-    paused: bool,
+    location: Location,
+    switch: Switch,
 ) {
-    let switched = loaded.scene.and_then(|scene| {
-        let Some(scene) = scene else {
+    let paused = !shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed);
+    match location.clone() {
+        Location::CoverWall => {
+            engine.set_cover_wall(true);
             *hidden = true;
-            return Ok(());
-        };
-        let Switch(transition, durations) = if *hidden || paused {
-            AT_ONCE
-        } else {
-            loaded.switch
-        };
-        pipeline.switch_to(scene, transition, durations)?;
-        *hidden = false;
-        Ok(())
-    });
-    match switched {
-        Ok(()) if loaded.location == Location::CoverWall => {
-            *watched = None;
-            let mut status = shared.status();
-            status.preset_name = Preset::cover_wall().name;
-            status.preset_path = loaded.location.to_string();
-            status.last_error = None;
-        }
-        Ok(()) => {
-            *watched = match &loaded.location {
-                Location::Folder(dir) => Some(Watched::new(dir.clone())),
-                Location::Builtin(_) | Location::CoverWall => None,
-            };
             {
                 let mut status = shared.status();
-                status.preset_name = pipeline.preset_name().to_string();
-                status.preset_path = loaded.location.to_string();
+                status.preset_name = Preset::cover_wall().name;
+                status.preset_path = location.to_string();
+                status.last_error = None;
             }
-            let remote_feed = matches!(
-                &lock(&shared.playback).source,
-                ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem
-            );
-            if pipeline.wants_covers() && !remote_feed {
-                shared.wants_covers.store(true, Ordering::Relaxed);
-                let request = lock(&shared.covers_requester).clone();
-                if let Some(request) = request {
-                    request();
-                }
+            if let Some(listener) = lock(&shared.frame_listener).clone() {
+                listener(FrameSnapshot::cover_wall());
             }
-            shared.status().last_error = None;
         }
-        Err(e) => {
-            // A scene that was to replace the one the visualizer began with failed: show that one
-            // instead of nothing. The cover wall stays up.
-            if shared.status().preset_path != Location::CoverWall.to_string() {
-                if *hidden {
-                    show_pipeline_scene(shared, pipeline);
+        Location::Builtin(name) => {
+            let result = engine
+                .scene_build_builtin(&name)
+                .and_then(SceneBuild::run)
+                .and_then(|scene| {
+                    let Switch(transition, durations) =
+                        if *hidden || paused { AT_ONCE } else { switch };
+                    engine.switch_to(scene, transition, durations)
+                });
+            match result {
+                Ok(()) => {
+                    *hidden = false;
+                    {
+                        let mut status = shared.status();
+                        status.preset_name = engine.preset_name().to_string();
+                        status.preset_path = location.to_string();
+                    }
+                    let remote_feed = matches!(
+                        &lock(&shared.playback).source,
+                        ChartSource::Remote { .. } | ChartSource::RemoteWithoutItem
+                    );
+                    if engine.wants_covers() && !remote_feed {
+                        shared.wants_covers.store(true, Ordering::Relaxed);
+                        if let Some(request) = lock(&shared.covers_requester).clone() {
+                            request();
+                        }
+                    }
+                    shared.status().last_error = None;
                 }
-                *hidden = false;
+                Err(e) => {
+                    if shared.status().preset_path != Location::CoverWall.to_string() {
+                        if *hidden {
+                            show_engine_scene(shared, engine);
+                        }
+                        *hidden = false;
+                    }
+                    shared.set_error("load_scene", format!("{e:#}"));
+                }
             }
-            shared.set_error("load_scene", format!("{e:#}"));
         }
     }
 }
 
-/// Name the built-in scene the pipeline draws in the status: the one it began with, or the
-/// benchmark's.
-fn show_pipeline_scene(shared: &Shared, pipeline: &Pipeline) {
+fn show_engine_scene(shared: &Shared, engine: &Engine) {
     let mut status = shared.status();
-    status.preset_name = pipeline.preset_name().to_string();
+    status.preset_name = engine.preset_name().to_string();
     status.preset_path = Location::Builtin(status.preset_name.clone()).to_string();
 }
 
-/// Start building the scene at `location`, to be shown through `switch` (see [`start_load`]).
-fn start_scene_load(
-    shared: &Shared,
-    pipeline: &Pipeline,
-    loads: &mut Loads<Loaded>,
-    location: Location,
-    switch: Switch,
-) {
-    match location {
-        Location::Folder(dir) => {
-            let build = Ok(pipeline.scene_build_dir(&dir));
-            start_load(shared, loads, Location::Folder(dir), switch, build);
-        }
-        Location::Builtin(name) => {
-            start_load(
-                shared,
-                loads,
-                Location::Builtin(name.clone()),
-                switch,
-                pipeline.scene_build_builtin(&name),
-            );
-        }
-        Location::CoverWall => {
-            let started = loads.start(move || Loaded {
-                switch,
-                location: Location::CoverWall,
-                scene: Ok(None),
-            });
-            if let Err(e) = started {
-                shared.set_error(
-                    "load_scene",
-                    format!("Failed to start a thread for the cover wall: {e}"),
-                );
-            }
-        }
-    }
-}
-
-/// Carry out a command. A scene it loads is shown through [`MANUAL_SWITCH`].
+/// Carry out a command.
 fn apply(
     shared: &Shared,
     library: &Mutex<Library>,
-    pipeline: &mut Pipeline,
-    loads: &mut Loads<Loaded>,
+    engine: &mut Engine,
     hidden: &mut bool,
     command: Command,
 ) {
-    let switch = MANUAL_SWITCH;
-    let result = match command {
-        Command::Resize(width, height) => pipeline.resize(width, height).map(|()| {
-            let (width, height) = pipeline.size();
-            let mut status = shared.status();
-            status.width = width;
-            status.height = height;
-        }),
-        // Scenes are built on another thread; the loop shows them when they are done.
+    match command {
         Command::LoadScene(location) => {
-            if location == Location::CoverWall {
-                *hidden = true;
-            }
-            start_scene_load(shared, pipeline, loads, location, switch);
-            return;
-        }
-        Command::LoadDefaultScene => {
-            let build = pipeline.scene_build_builtin(pipeline::DEFAULT_PRESET_NAME);
-            let location = Location::Builtin(pipeline::DEFAULT_PRESET_NAME.to_string());
-            start_load(shared, loads, location, switch, build);
-            return;
-        }
-        #[cfg(target_os = "android")]
-        Command::ReplaceWindow(window, width, height) => {
-            pipeline.replace_window(window, width, height).map(|()| {
-                let (width, height) = pipeline.size();
-                let mut status = shared.status();
-                status.width = width;
-                status.height = height;
-            })
+            install_scene(shared, engine, hidden, location, MANUAL_SWITCH);
         }
         Command::Lab(command) => {
-            lab(shared, library, pipeline, loads, command);
-            return;
+            lab(shared, library, engine, hidden, command);
         }
-        Command::Stop => Ok(()),
-    };
-    match result {
-        Ok(()) => shared.status().last_error = None,
-        Err(e) => shared.set_error("resize", format!("{e:#}")),
+        Command::Stop => {}
     }
 }
 
 /// [`Shared::lab_chance`] when no scene lab set a chance.
 const NO_LAB_CHANCE: u8 = u8::MAX;
 
-/// Carry out a scene lab's request. The scene a switch asks for is built in the background and
-/// shown like one the user chose, but through the transition asked for, with the durations a
-/// switch of that kind takes with the music (see [`switching::requested`]).
+/// Carry out a scene lab's request.
 fn lab(
     shared: &Shared,
     library: &Mutex<Library>,
-    pipeline: &mut Pipeline,
-    loads: &mut Loads<Loaded>,
+    engine: &mut Engine,
+    hidden: &mut bool,
     command: LabCommand,
 ) {
     match command {
-        LabCommand::Cut => pipeline.cut_now(),
+        LabCommand::Cut => engine.cut_now(),
         LabCommand::EffectChance(percent) => {
             let percent = percent.map_or(NO_LAB_CHANCE, |p| p.min(100));
             shared.lab_chance.store(percent, Ordering::Relaxed);
         }
-        LabCommand::CutDressed(transition) => pipeline.cut_dressed(transition.into()),
-        LabCommand::Flare => pipeline.start_flare(),
-        LabCommand::Leak => pipeline.start_leak(),
-        LabCommand::LensGlitch => pipeline.start_overlay(transition::Overlay::Glitch),
-        LabCommand::LensMosaic => pipeline.start_overlay(transition::Overlay::Mosaic),
-        LabCommand::Burst => pipeline.start_burst(),
+        LabCommand::CutDressed(transition) => engine.cut_dressed(transition.into()),
+        LabCommand::Flare => engine.start_flare(),
+        LabCommand::Leak => engine.start_leak(),
+        LabCommand::LensGlitch => engine.start_overlay(transition::Overlay::Glitch),
+        LabCommand::LensMosaic => engine.start_overlay(transition::Overlay::Mosaic),
+        LabCommand::Burst => engine.start_burst(),
         LabCommand::Shot(index) => {
-            if !pipeline.hold_shot(index) {
+            if !engine.hold_shot(index) {
                 info!("The scene has no shot {index:?} to hold");
             }
         }
         LabCommand::Look(index) => {
-            if !pipeline.hold_look(index) {
+            if !engine.hold_look(index) {
                 info!("The scene has no look {index:?} to hold");
             }
         }
-        LabCommand::CyclePace => pipeline.cycle_pace(),
-        LabCommand::PaceWith(pace) => pipeline.set_pace(pace),
-        LabCommand::SwitchWith(transition) => pipeline.set_lab_switch(transition),
-        LabCommand::CutsWith(transition) => pipeline.set_lab_cuts(transition),
-        LabCommand::BurstsWith(bursts) => pipeline.set_lab_bursts(bursts),
-        LabCommand::LensWith(lens) => pipeline.set_lab_lens(lens),
-        LabCommand::ForceLevel(level) => pipeline.set_lab_level(level),
+        LabCommand::CyclePace => engine.cycle_pace(),
+        LabCommand::PaceWith(pace) => engine.set_pace(pace),
+        LabCommand::SwitchWith(transition) => engine.set_lab_switch(transition),
+        LabCommand::CutsWith(transition) => engine.set_lab_cuts(transition),
+        LabCommand::BurstsWith(bursts) => engine.set_lab_bursts(bursts),
+        LabCommand::LensWith(lens) => engine.set_lab_lens(lens),
+        LabCommand::ForceLevel(level) => engine.set_lab_level(level),
         LabCommand::RuntimeBindings(text) => match bind::RuntimeBindings::parse(&text) {
-            // Read in full before anything changes: a mistake leaves the old ones.
             Ok(runtime) => {
-                pipeline.set_runtime(Arc::new(runtime));
+                engine.set_runtime(Arc::new(runtime));
                 shared.status().last_error = None;
             }
             Err(e) => shared.set_error("lab", format!("{e:#}")),
         },
-        LabCommand::SceneBindings(text) => match pipeline.set_scene_bindings(&text) {
+        LabCommand::SceneBindings(text) => match engine.set_scene_bindings(&text) {
             Ok(()) => shared.status().last_error = None,
             Err(e) => shared.set_error("lab", format!("{e:#}")),
         },
@@ -2050,12 +1620,17 @@ fn lab(
             match next {
                 Some(Ok(preset)) => {
                     let (transition, durations) = switching::replaced(
-                        pipeline.lab().switch.map(Into::into),
-                        switching::requested(transition.into(), pipeline.music()),
-                        pipeline.music(),
+                        engine.lab().switch.map(Into::into),
+                        switching::requested(transition.into(), engine.music()),
+                        engine.music(),
                     );
-                    let switch = Switch(transition, durations);
-                    start_scene_load(shared, pipeline, loads, preset.location, switch);
+                    install_scene(
+                        shared,
+                        engine,
+                        hidden,
+                        preset.location,
+                        Switch(transition, durations),
+                    );
                 }
                 Some(Err(e)) => shared.set_error("lab", format!("{e:#}")),
                 None => info!("There is no scene to switch to"),
@@ -2067,51 +1642,35 @@ fn lab(
 /// What a plan of the song depends on: when it changes, the song is played through again.
 #[derive(Clone, PartialEq)]
 struct PlanKey {
-    /// Which chart of the file (see [`ChartFollower::chart`]).
     chart: u64,
-    /// The scene on screen, and how often the runtime's decisions were replaced.
     scene: u64,
     runtime: u64,
-    /// How often the scene's bindings or parameters were replaced.
     edits: u64,
-    /// Which catalogue the lab's series follow (`LabColumns::version`): a lab turned off and on
-    /// again starts a new one, and the plan of the old one is not the plan of that.
     columns: u64,
-    /// The level a lab holds the music at.
     level: Option<Level>,
-    /// The chances, and what a lab holds or overrides in the scene's decisions.
     settings: scene::DeciderSettings,
 }
 
-/// Whether the plan kept for `old` must be dropped before the one for `new` is made: it is when
-/// the lab's catalogue changed (another scene, song or edit, or the lab turned off and on), as
-/// the old plan would then show series that no longer exist.
 fn clears(old: Option<&PlanKey>, new: &PlanKey) -> bool {
     old.is_none_or(|old| old.columns != new.columns)
 }
 
-/// Keeps the plan of the song current (see [`plan`]): while a lab inspects and the song has a
-/// chart, a change of what the plan depends on starts playing the song through on a thread of
-/// its own, and the result is kept unless a newer change came meanwhile.
 #[derive(Default)]
 struct Planner {
-    /// What the plan kept (or being made) is of.
     key: Option<PlanKey>,
 }
 
 impl Planner {
-    fn update(&mut self, shared: &Arc<Shared>, pipeline: &Pipeline, charts: &ChartFollower) {
-        // A lab holding the music at a level decides without the chart, which the plan cannot show.
-        let chart = charts.chart().filter(|_| {
-            shared.inspecting.load(Ordering::Relaxed) && pipeline.lab().level.is_none()
-        });
+    fn update(&mut self, shared: &Arc<Shared>, engine: &Engine, charts: &ChartFollower) {
+        let chart = charts
+            .chart()
+            .filter(|_| shared.inspecting.load(Ordering::Relaxed) && engine.lab().level.is_none());
         let Some((arrival, chart, path)) = chart else {
             if self.key.take().is_some() {
                 shared.clear_plan();
             }
             return;
         };
-        // The catalogue the series follow is made before the plan.
         let (columns, lab_scene) = {
             let lab = lock(&shared.lab);
             (lab.columns(), lab.scene())
@@ -2122,30 +1681,26 @@ impl Planner {
         else {
             return;
         };
-        let (scene, runtime, settings) = pipeline.plan_parts();
+        let (scene, runtime, settings) = engine.plan_parts();
         let key = PlanKey {
             chart: arrival,
             scene,
             runtime,
-            edits: pipeline.lab_key().2,
+            edits: engine.lab_key().2,
             columns: lab.columns.version,
-            level: pipeline.lab().level,
+            level: engine.lab().level,
             settings,
         };
         if self.key.as_ref() == Some(&key) {
             return;
         }
-        // The plan of another catalogue is not shown while the new one is made. A plan of the same
-        // catalogue stays until the new one replaces it, so the app does not flicker.
         if clears(self.key.as_ref(), &key) {
             shared.clear_plan();
         }
         self.key = Some(key);
         let job = shared.plan_job.fetch_add(1, Ordering::Relaxed) + 1;
-        let decider = pipeline.plan_decider();
-        let path = path.display().to_string();
-        // The scene's name, not where it is (`Status::preset_path`).
-        let scene = pipeline.preset_name().to_string();
+        let decider = engine.plan_decider();
+        let scene = engine.preset_name().to_string();
         let shared = Arc::clone(shared);
         let spawned = thread::Builder::new()
             .name("song plan".into())
@@ -2175,90 +1730,45 @@ impl Planner {
     }
 }
 
-/// What the render thread saw in the frame it drew at `time`, for [`Visualizer::inspect`].
-fn inspection(shared: &Shared, pipeline: &Pipeline, charts: &ChartFollower, time: f64) -> Inspect {
+/// What the worker saw in the frame at `time`, for [`Visualizer::inspect`].
+fn inspection(shared: &Shared, engine: &Engine, charts: &ChartFollower, time: f64) -> Inspect {
     Inspect {
-        scene: pipeline.preset_name().to_string(),
+        scene: engine.preset_name().to_string(),
         fps: shared.status().measured_fps,
-        gpu_ms: pipeline.last_gpu_seconds().map(|s| (s * 1e3) as f32),
-        music: InspectMusic::of(pipeline.music()),
-        signals: InspectSignal::all(pipeline.music(), pipeline.bound_cut()),
+        gpu_ms: None,
+        music: InspectMusic::of(engine.music()),
+        signals: InspectSignal::all(engine.music(), &engine.bound_frame()),
         sections: charts.sections(),
-        director: pipeline.director_view().map(InspectDirector::of),
-        looks: pipeline.looks_view().map(InspectLooks::of),
-        effects: InspectEffects::of(pipeline.effects()),
+        director: engine.director_view().map(InspectDirector::of),
+        looks: engine.looks_view().map(InspectLooks::of),
+        effects: InspectEffects::of(engine.effects()),
         lens: {
-            let mut lens = InspectLens::from(pipeline.lens_view());
-            let running = pipeline.overlay_running();
+            let mut lens = InspectLens::from(engine.lens_view());
+            let running = engine.overlay_running();
             lens.glitch_running = running == Some(transition::Overlay::Glitch);
             lens.mosaic_running = running == Some(transition::Overlay::Mosaic);
             lens
         },
-        overrides: pipeline.lab(),
-        bindings: pipeline
+        overrides: engine.lab(),
+        bindings: engine
             .bindings()
             .into_iter()
             .map(InspectBinding::from)
             .collect(),
-        inputs: pipeline.inputs(),
-        runtime_bindings: pipeline.runtime().report(pipeline.music()),
+        inputs: engine.inputs(),
+        runtime_bindings: engine.runtime().report(engine.music()),
         chance: match shared.lab_chance.load(Ordering::Relaxed) {
             NO_LAB_CHANCE => None,
             percent => Some(percent),
         },
         switching: InspectSwitching {
-            transition: pipeline.transition_progress(time).map(|(kind, progress)| {
+            transition: engine.transition_progress(time).map(|(kind, progress)| {
                 InspectTransition {
                     kind: kind.into(),
                     progress,
                 }
             }),
         },
-    }
-}
-
-/// The folder of the scene on screen. Its files are looked at twice a second and the scene is
-/// built again when they changed, so scenes can be written while watching them; a version that
-/// does not load shows its error and the next save tries again.
-struct Watched {
-    dir: PathBuf,
-    next_check: Instant,
-}
-
-impl Watched {
-    /// How often the files are looked at: a few small files cost nothing.
-    const INTERVAL: Duration = Duration::from_millis(500);
-
-    fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            next_check: Instant::now() + Self::INTERVAL,
-        }
-    }
-
-    /// Whether the scene was loaded again.
-    fn reload_if_saved(&mut self, shared: &Shared, pipeline: &mut Pipeline) -> bool {
-        let now = Instant::now();
-        if now < self.next_check {
-            return false;
-        }
-        self.next_check = now + Self::INTERVAL;
-        match pipeline.reload_scene() {
-            Ok(changed) => {
-                if changed {
-                    info!("Reloaded {}", self.dir.display());
-                    shared.status().last_error = None;
-                }
-                changed
-            }
-            Err(e) => {
-                let message = format!("{e:#}");
-                if shared.status().last_error.as_deref() != Some(message.as_str()) {
-                    shared.set_error("reload_scene", message);
-                }
-                false
-            }
-        }
     }
 }
 
@@ -2277,8 +1787,7 @@ fn drain(consumer: &mut Consumer<f32>, pcm: &mut Vec<f32>) {
     }
 }
 
-/// Keep at most the last quarter second of `pcm` (after a stall, the scene only needs the
-/// newest samples).
+/// Keep at most the last quarter second of `pcm`.
 fn keep_recent(pcm: &mut Vec<f32>, channels: usize, sample_rate: u32) {
     let keep = (sample_rate as usize / 4) * channels;
     if pcm.len() > keep {
@@ -2287,35 +1796,7 @@ fn keep_recent(pcm: &mut Vec<f32>, channels: usize, sample_rate: u32) {
     }
 }
 
-/// Make a frame that came out of the pipeline the latest one, if it is one that is handed out.
-fn show(shared: &Shared, pipeline: &Pipeline, rendered: Rendered) {
-    let (width, height) = pipeline.size();
-    match rendered {
-        Rendered::Mapped(frame) => publish(shared, width, height, FrameData::Mapped(frame)),
-        #[cfg(target_vendor = "apple")]
-        Rendered::PixelBuffer(buffer) => {
-            publish(shared, width, height, FrameData::PixelBuffer(buffer));
-        }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        Rendered::Shared(texture) => publish(shared, width, height, FrameData::Shared(texture)),
-        #[cfg(target_os = "android")]
-        Rendered::Presented => {}
-        Rendered::Nothing => {}
-    }
-}
-
-/// Show the frames on their way as the GPU finishes them, until none is left or `until`. A
-/// pipeline drops the frames on their way when its size changes, so its size is theirs.
-fn show_finished(shared: &Shared, pipeline: &mut Pipeline, until: Instant) -> Result<()> {
-    loop {
-        match pipeline.wait_for_frame(until)? {
-            Rendered::Nothing => return Ok(()),
-            rendered => show(shared, pipeline, rendered),
-        }
-    }
-}
-
-/// Tell the transport listener how frames leave the GPU.
+/// Tell the transport listener how frames leave the engine.
 fn notify_transport(shared: &Shared, transport: Transport) {
     let listener = lock(&shared.transport_listener).clone();
     if let Some(listener) = listener {
@@ -2323,32 +1804,13 @@ fn notify_transport(shared: &Shared, transport: Transport) {
     }
 }
 
-/// Make `data` the latest frame and tell the frame listener. The one it replaces gives its buffer
-/// back once no reader holds it any more.
-fn publish(shared: &Shared, width: u32, height: u32, data: FrameData) {
-    let id = shared.next_frame_id.fetch_add(1, Ordering::Relaxed);
-    let frame = Arc::new(Frame {
-        id,
-        width,
-        height,
-        data,
-    });
-    let dropped = lock(&shared.frames).push(frame, Instant::now());
-    // Dropped outside the lock: releasing a readback buffer unmaps it.
-    drop(dropped);
-    let listener = lock(&shared.frame_listener).clone();
-    if let Some(listener) = listener {
-        listener(id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::env;
-    use std::fs;
+    #[cfg(target_os = "linux")]
     use std::process as std_process;
-    use std::slice;
 
     fn feed_item(track: &str) -> ChartItem {
         ChartItem::LibraryTrack {
@@ -2577,51 +2039,6 @@ mod tests {
     }
 
     #[test]
-    fn spectrum_only_with_an_imported_scene_is_available_and_selects_only_it() {
-        let visualizer = Visualizer::new();
-        visualizer.offer_cover_wall();
-        visualizer.set_inputs(VisualizerInputs::SpectrumOnly);
-        assert_eq!(visualizer.status().inputs, VisualizerInputs::None);
-
-        let root = env::temp_dir().join(format!("rune-visualizer-inputs-{}", std_process::id()));
-        let scene = root.join("spectrum-only");
-        fs::create_dir_all(&scene).unwrap();
-        fs::write(
-            scene.join("scene.toml"),
-            r#"format = 1
-name = "Spectrum Only"
-inputs_required = "spectrum"
-license = "MPL-2.0"
-
-[[pass]]
-shader = "view.wgsl"
-target = "out"
-"#,
-        )
-        .unwrap();
-
-        visualizer.set_preset_dirs(slice::from_ref(&root)).unwrap();
-        assert_eq!(visualizer.status().inputs, VisualizerInputs::SpectrumOnly);
-
-        let mut library = lock(&visualizer.library);
-        let selected = library
-            .folder
-            .next_other(&Location::Builtin("Armillary".into()))
-            .unwrap();
-        assert_eq!(selected.location, Location::Folder(scene.clone()));
-        assert!(
-            library
-                .folder
-                .supports_inputs(&selected.location, VisualizerInputs::SpectrumOnly)
-        );
-        assert!(!library.folder.supports_inputs(
-            &Location::Builtin("Armillary".into()),
-            VisualizerInputs::SpectrumOnly
-        ));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn loading_a_chart_scene_is_rejected_when_source_lacks_chart() {
         let visualizer = Visualizer::new();
         visualizer.set_inputs(VisualizerInputs::SpectrumOnly);
@@ -2793,6 +2210,78 @@ target = "out"
         assert_eq!((first.bucket, first.columns_version), (0, new));
     }
 
+    /// Audio that is never whole, for the playback of a streamed track.
+    #[derive(Debug)]
+    struct PendingAudio(u64);
+
+    impl WholeAudio for PendingAudio {
+        fn id(&self) -> u64 {
+            self.0
+        }
+
+        fn whole(&self) -> Whole {
+            Whole::Pending
+        }
+
+        fn extension(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_streamed_track_is_a_new_song_by_its_id_not_by_its_download() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        let stream = |id: &str, download: Option<u64>| {
+            visualizer.set_stream_playback(
+                id.into(),
+                download.map(|id| Arc::new(PendingAudio(id)) as Arc<dyn WholeAudio>),
+                Duration::ZERO,
+                true,
+            );
+        };
+        stream("library/a", None);
+        let a = song();
+        // The player's download comes, and another download of the same track: the same song.
+        stream("library/a", Some(1));
+        stream("library/a", Some(2));
+        assert_eq!(song(), a);
+        // Another track is another song, and so is a file after it and a stream after a file.
+        stream("library/b", Some(3));
+        let b = song();
+        assert_ne!(b, a);
+        visualizer.set_playback(Some(Path::new("/music/a.flac")), Duration::ZERO, true, None);
+        let file = song();
+        assert_ne!(file, b);
+        stream("library/b", Some(3));
+        assert_ne!(song(), file);
+    }
+
+    #[test]
+    fn a_streamed_track_does_not_take_the_playback_from_a_remote_feed() {
+        let visualizer = Visualizer::new();
+        let song = || lock(&visualizer.shared.playback).generation;
+        visualizer.set_feed_playback(Some(feed_item("remote")), Duration::ZERO, true);
+        let remote = song();
+        visualizer.set_stream_playback(
+            "library/a".into(),
+            Some(Arc::new(PendingAudio(1))),
+            Duration::ZERO,
+            true,
+        );
+        assert_eq!(song(), remote);
+        assert!(visualizer.is_feed_playback());
+        // Once the feed lets go, this device's stream is a new song.
+        visualizer.release_feed();
+        let released = song();
+        visualizer.set_stream_playback("library/a".into(), None, Duration::ZERO, true);
+        assert_ne!(song(), released);
+        assert!(matches!(
+            lock(&visualizer.shared.playback).source,
+            ChartSource::Stream { .. }
+        ));
+    }
+
     #[test]
     fn a_new_feed_item_is_a_new_catalogue_and_a_repeated_report_keeps_the_old_one() {
         let visualizer = Visualizer::new();
@@ -2831,35 +2320,18 @@ target = "out"
     #[cfg(target_os = "linux")]
     mod cover_jobs {
         use super::*;
-        use std::io;
         use std::mem;
 
-        use image::{ImageFormat, Rgba, RgbaImage};
+        const OLD: &[u8] = b"old-cover-bytes";
+        const NEW: &[u8] = b"new-cover-bytes";
 
-        const OLD: [u8; 4] = [255, 0, 0, 255];
-        const NEW: [u8; 4] = [0, 0, 255, 255];
-
-        /// A PNG of one colour.
-        fn png(colour: [u8; 4]) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            RgbaImage::from_pixel(8, 8, Rgba(colour))
-                .write_to(&mut io::Cursor::new(&mut bytes), ImageFormat::Png)
-                .unwrap();
-            bytes
-        }
-
-        /// A PNG file of one colour, named `name`.
-        fn png_file(name: &str, colour: [u8; 4]) -> PathBuf {
+        /// A file of raw cover bytes, named `name`.
+        fn cover_file(name: &str, bytes: &[u8]) -> PathBuf {
             let dir = env::temp_dir().join(format!("rune-visualizer-covers-{}", std_process::id()));
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join(name);
-            fs::write(&path, png(colour)).unwrap();
+            fs::write(&path, bytes).unwrap();
             path
-        }
-
-        /// The colour of the first pixel of `rgba`: of cell 0 for an atlas.
-        fn first_pixel(rgba: &[u8]) -> [u8; 4] {
-            rgba[..4].try_into().unwrap()
         }
 
         fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -2915,38 +2387,37 @@ target = "out"
         fn a_local_atlas_job_overtaken_while_waiting_for_its_slot_keeps_the_newer_atlas() {
             let visualizer = Visualizer::new();
             let shared = &visualizer.shared;
-            let old = png_file("old-atlas.png", OLD);
-            let new = png_file("new-atlas.png", NEW);
+            let old = cover_file("old-atlas.png", OLD);
             invalidate_waiting_job(
                 &visualizer,
                 &shared.covers,
                 &shared.covers_job,
                 || visualizer.set_covers(Some(old), Vec::new()),
                 |state| {
-                    state.atlas = covers::build(Some(&new), &[]).map(Arc::new);
+                    state.current = Some(NEW.to_vec());
                     state.version += 1;
                 },
             );
-            let atlas = lock(&shared.covers).atlas.clone().unwrap();
-            assert_eq!(first_pixel(&atlas.rgba), NEW);
+            let current = lock(&shared.covers).current.clone().unwrap();
+            assert_eq!(current.as_slice(), NEW);
         }
 
         #[test]
         fn a_local_playing_cover_job_overtaken_while_waiting_for_its_slot_keeps_it_cleared() {
             let visualizer = Visualizer::new();
             let shared = &visualizer.shared;
-            let old = png_file("old-cell.png", OLD);
+            let old = cover_file("old-cell.png", OLD);
             invalidate_waiting_job(
                 &visualizer,
                 &shared.playing_cover,
                 &shared.playing_cover_job,
                 || visualizer.set_playing_cover(Some(old)),
                 |state| {
-                    state.cell = None;
+                    state.bytes = None;
                     state.version += 1;
                 },
             );
-            assert!(lock(&shared.playing_cover).cell.is_none());
+            assert!(lock(&shared.playing_cover).bytes.is_none());
         }
 
         #[test]
@@ -2961,15 +2432,15 @@ target = "out"
                 &shared.covers_job,
                 || {
                     visualizer
-                        .set_feed_covers(&item, Some(png(OLD)), Vec::new())
+                        .set_feed_covers(&item, Some(OLD.to_vec()), Vec::new())
                         .unwrap()
                 },
                 |state| {
-                    state.atlas = None;
+                    state.current = None;
                     state.version += 1;
                 },
             );
-            assert!(lock(&shared.covers).atlas.is_none());
+            assert!(lock(&shared.covers).current.is_none());
         }
 
         #[test]
@@ -2984,16 +2455,16 @@ target = "out"
                 &shared.playing_cover_job,
                 || {
                     visualizer
-                        .set_feed_covers(&item, Some(png(OLD)), Vec::new())
+                        .set_feed_covers(&item, Some(OLD.to_vec()), Vec::new())
                         .unwrap()
                 },
                 |state| {
-                    state.cell = Some(Arc::new(covers::build_cell_from_bytes(Some(&png(NEW)))));
+                    state.bytes = Some(NEW.to_vec());
                     state.version += 1;
                 },
             );
-            let cell = lock(&shared.playing_cover).cell.clone().unwrap();
-            assert_eq!(first_pixel(&cell.rgba), NEW);
+            let bytes = lock(&shared.playing_cover).bytes.clone().unwrap();
+            assert_eq!(bytes.as_slice(), NEW);
         }
     }
 }

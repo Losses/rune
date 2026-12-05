@@ -28,7 +28,7 @@ pub mod test_fixtures;
 mod tokens;
 
 pub use client::{AppleMusicClient, ClientBuilder, DEFAULT_BASE_URL, RetryPolicy};
-pub use error::{ApiError, Error, Result};
+pub use error::{ApiError, Error, Result, sanitize_error_codes};
 pub use tokens::{StaticTokens, TokenSource};
 
 /// Largest number of catalog song ids per request.

@@ -21,6 +21,7 @@ pub mod registry;
 pub mod row_policy;
 
 pub mod base_exporter;
+pub mod body_codec;
 pub mod derived_effect;
 pub mod owned_list;
 

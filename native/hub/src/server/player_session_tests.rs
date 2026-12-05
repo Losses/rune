@@ -35,7 +35,7 @@ use crate::messages::{
 use crate::node::{NodeContext, ReconnectConfig};
 use crate::request_owner::{CurrentPlayer, OpenLibrary};
 use crate::rpc::TargetRequest;
-use crate::test_wait::{TEST_DEADLINE, wait_until};
+use crate::test_wait::{HeavyDeadline, TEST_DEADLINE, wait_deadline, wait_until};
 use crate::utils::{
     files_to_playback_request, library_item_metadata, open_library_by_record_on_node,
     playback_implementation_for_item, record_library_item_played,
@@ -1459,6 +1459,7 @@ async fn open_fails_and_closes_when_the_last_selection_cannot_be_saved() -> Resu
 /// directory read-only, so the first save fails on its write. The second save needs no write
 /// at all: the selection it would write is the one the registry already has, so its update
 /// ends without touching the disk.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_open_leaves_a_binding_opened_during_its_save_open() -> Result<()> {
     use crate::messages::{OpenLibraryFailureKind, OpenLibraryRequest};
@@ -3292,7 +3293,7 @@ async fn webdav_lyric_requests_do_not_panic_in_the_async_runtime() -> Result<()>
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         &library.library_sync.record_store(),
     )
     .await?;
@@ -3390,7 +3391,7 @@ async fn webdav_lyric_sidecar_is_read_through_the_library_backend() -> Result<()
             missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
             cancel_token: None,
         },
-        |_| {},
+        |_, _| {},
         &library.library_sync.record_store(),
     )
     .await?;
@@ -5929,6 +5930,11 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
         Ok(())
     })
     .await?;
+    a.global_params
+        .node
+        .library_pool
+        .release_background(removed_id)
+        .await;
     a.global_params.player.lock().await.clear_playlist();
     a.global_params
         .player
@@ -5942,7 +5948,14 @@ async fn session_f2_batches_playlist_metadata_per_library_in_queue_order() -> Re
                 .collect(),
             AddMode::AppendToEnd,
         );
-    wait_player(&a, |status| status.playlist == queue).await?;
+    let status = a
+        .global_params
+        .player
+        .lock()
+        .await
+        .status_after_pending()
+        .await;
+    assert_eq!(status.playlist, queue);
 
     let unavailable =
         playlist_update_with_titles(&signals, &["Unknown Title", "B1", "Unknown Title"]).await?;
@@ -8911,7 +8924,7 @@ pub(super) async fn replicate_host_library_at(
     // One session for the whole replication: an incomplete pass resumes its work on the
     // next pass instead of abandoning it, as the background worker does.
     let session = TestPeerSession::default();
-    timeout(TEST_DEADLINE, async {
+    timeout(wait_deadline(), async {
         loop {
             match session
                 .pass(
@@ -9459,6 +9472,7 @@ mod faulty_player {
         PlaylistStatus, TakeBackBlockResult,
     };
     use playback::pcm_tap::PcmTap;
+    use playback::stream_audio::StreamAudios;
     use playback::{InternalLog, PlayerCommand, SimpleReceiver};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot::{self, Receiver};
@@ -9609,6 +9623,9 @@ mod faulty_player {
         }
         fn pcm_tap(&self) -> Arc<PcmTap> {
             self.0.pcm_tap()
+        }
+        fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+            self.0.stream_audios()
         }
         fn set_adaptive_switching_enabled(&mut self, enabled: bool) {
             self.0.set_adaptive_switching_enabled(enabled)
@@ -9794,6 +9811,9 @@ mod faulty_player {
         }
         fn pcm_tap(&self) -> Arc<PcmTap> {
             self.0.pcm_tap()
+        }
+        fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+            self.0.stream_audios()
         }
         fn set_adaptive_switching_enabled(&mut self, enabled: bool) {
             self.0.set_adaptive_switching_enabled(enabled)
@@ -10587,12 +10607,23 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
         .lock()
         .await
         .set_playback_mode(PlaybackMode::RepeatOne);
+    // A mode change on the target would mark the session dirty and mask a
+    // missing write of the rolled-back playlist.
+    target
+        .global_params
+        .player
+        .lock()
+        .await
+        .set_playback_mode(PlaybackMode::RepeatOne);
     source.global_params.player.lock().await.switch(0);
     let source_before = wait_player(&source, |status| {
         status.state == PlayerPlaybackState::Playing
     })
     .await?;
-    let target_before = wait_player(&target, |status| status.playlist.len() == 1).await?;
+    let target_before = wait_player(&target, |status| {
+        status.playlist.len() == 1 && status.playback_mode == PlaybackMode::RepeatOne
+    })
+    .await?;
     let (resolver, gate) = GatedResolver::new(&target.global_params.node);
     gate.send_replace(false);
     target
@@ -10624,6 +10655,8 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     )
     .await?;
     assert!(!target.global_params.player.lock().await.get_status().ready);
+    let store = target_dir.path().join("sessions/local.json");
+    wait_persisted_queue(&store, 2).await?;
 
     let mut close = start::<CloseLibraryRequest>(params);
     close.send(CloseLibraryRequest { call_id: Some(1) });
@@ -10631,12 +10664,24 @@ async fn closing_library_rolls_back_an_unconfirmed_handoff() -> Result<()> {
     close.stop().await;
     assert!(params.main_token.is_cancelled());
     handoff.join().await;
-    let (target_after, _) = target.global_params.node.session()?.playback_snapshot().await;
+    let (target_after, revision) = target.global_params.node.session()?.playback_snapshot().await;
     assert_eq!(
         target_after.playlist,
         target_before.playlist,
         "closing the source library must remove the unconfirmed handoff block",
     );
+    assert_eq!(
+        target_after.index, target_before.index,
+        "rolling back an unconfirmed handoff must not leave an idle target's cursor inside the removed block",
+    );
+    wait_until("the rolled-back target queue to persist", || async {
+        let stored = serde_json::from_slice::<SessionState>(&fs::read(&store)?)?;
+        Ok((stored.queue_entries() == target_before.playlist
+            && stored.index == target_before.index
+            && stored.queue_revision == revision)
+            .then_some(()))
+    })
+    .await?;
     assert!(params.node.renderer_link()?.is_none());
     let source_after = wait_player(&source, |status| {
         status.state == PlayerPlaybackState::Playing
@@ -11094,6 +11139,7 @@ async fn failed_handoff_resumes_a_source_whose_play_reopens_its_track() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn handoff_moves_queue_and_position_and_preserves_source_sessions() -> Result<()> {
+    let _heavy = HeavyDeadline::enter();
     use crate::messages::{
         HandoffBlockId, HandoffRequest, MovePlaylistItemRequest, RemoveRequest,
         SetPlaybackModeRequest, TakeBackHandoffBlockRequest,
@@ -13938,7 +13984,7 @@ async fn assert_opendal_library_scan(service_kind: OpenDalServiceKind) -> Result
                     missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                     cancel_token: None,
                 },
-                |_| {},
+                |_, _| {},
                 &store,
             ))
         })
@@ -14801,6 +14847,136 @@ async fn a_request_during_a_departure_is_refused_until_the_departure_has_paused(
 
     node.shutdown().await?;
     b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detach_during_attach_does_not_acknowledge_a_renderer_that_is_gone() -> Result<()> {
+    use crate::messages::{AttachRendererRequest, DetachRendererRequest, PlayRequest};
+
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let a = fixture(a_dir.path()).await?;
+    let b = fixture(b_dir.path()).await?;
+    let node = a.global_params.node.clone();
+    let fingerprint = pair_renderer(&a, &b).await?;
+    let track = session_audio(&a, "detach-during-attach.ogg").await?;
+    queue_session(&a, &[track]).await?;
+    dispatch_gui_request(&a.global_params, &PlayRequest { call_id: None }).await?;
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Playing).await?;
+
+    // Hold the real player's command lock so the attach publishes its selection but cannot
+    // queue Pause until the separately dispatched detach has taken the link away.
+    let player = a.global_params.player.lock().await;
+    let tenure = node.local_player_tenure()?;
+    let attach = tokio::spawn({
+        let params = a.global_params.clone();
+        let fingerprint = fingerprint.clone();
+        async move {
+            dispatch_gui_request(
+                &params,
+                &AttachRendererRequest {
+                    fingerprint,
+                    call_id: Some(1),
+                },
+            )
+            .await
+        }
+    });
+    timeout(TEST_DEADLINE, tenure.ended()).await?;
+    let attached = node
+        .renderer_link()?
+        .context("the renderer was not installed")?;
+    assert_eq!(attached.fingerprint(), fingerprint);
+    assert!(matches!(
+        node.current_player_snapshot()?,
+        CurrentPlayer::RunePeer { link: Some(link), .. } if link.id() == attached.id()
+    ));
+    assert_eq!(player.get_status().state, PlayerPlaybackState::Playing);
+
+    let mut duplicate = std::pin::pin!(node.attach_renderer(&fingerprint));
+    assert!(
+        futures::poll!(&mut duplicate).is_pending(),
+        "duplicate attach succeeded before the first transition finished"
+    );
+
+    let request = DetachRendererRequest { call_id: Some(2) };
+    let mut detach = std::pin::pin!(dispatch_gui_request(&a.global_params, &request));
+    assert!(futures::poll!(&mut detach).is_pending());
+    assert!(node.renderer_link()?.is_none());
+    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+    assert!(attached.is_closed());
+    drop(player);
+
+    timeout(TEST_DEADLINE, detach).await??;
+    let reply = timeout(TEST_DEADLINE, attach).await??;
+    timeout(TEST_DEADLINE, &mut duplicate).await??;
+    node.detach_renderer().await?;
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Paused).await?;
+    assert!(node.renderer_link()?.is_none());
+    assert!(matches!(node.current_player()?, CurrentPlayer::Local));
+    assert!(matches!(node.current_player_snapshot()?, CurrentPlayer::Local));
+    // A cast waits for the attach acknowledgement before sending its load to the current
+    // player. That would send the load to this device instead of the requested renderer.
+    let error = reply
+        .err()
+        .context("attach acknowledged a renderer that was already detached")?;
+    assert_eq!(classify(&error), RequestErrorKind::Conflict);
+
+    node.shutdown().await?;
+    b.global_params.node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renderer_closed_during_attach_is_not_left_selected() -> Result<()> {
+    use crate::messages::{AttachRendererRequest, PlayRequest};
+
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let a = fixture(a_dir.path()).await?;
+    let b = fixture(b_dir.path()).await?;
+    let node = a.global_params.node.clone();
+    let fingerprint = pair_renderer(&a, &b).await?;
+    let track = session_audio(&a, "closed-during-attach.ogg").await?;
+    queue_session(&a, &[track]).await?;
+    dispatch_gui_request(&a.global_params, &PlayRequest { call_id: None }).await?;
+    wait_player(&a, |status| status.state == PlayerPlaybackState::Playing).await?;
+
+    let player = a.global_params.player.lock().await;
+    let tenure = node.local_player_tenure()?;
+    let attach = tokio::spawn({
+        let params = a.global_params.clone();
+        async move {
+            dispatch_gui_request(
+                &params,
+                &AttachRendererRequest {
+                    fingerprint,
+                    call_id: Some(1),
+                },
+            )
+            .await
+        }
+    });
+    timeout(TEST_DEADLINE, tenure.ended()).await?;
+    let attached = node
+        .renderer_link()?
+        .context("the renderer was not installed")?;
+    attached.close();
+    drop(player);
+
+    let reply = timeout(TEST_DEADLINE, attach).await??;
+    let left = node.renderer_link()?;
+    let current = node.current_player_snapshot()?;
+    node.shutdown().await?;
+    b.global_params.node.shutdown().await?;
+
+    let error = reply
+        .err()
+        .context("attach acknowledged a closed renderer")?;
+    assert_eq!(classify(&error), RequestErrorKind::Conflict);
+    assert!(left.is_none(), "the failed attach left its closed link selected");
+    assert!(matches!(current, CurrentPlayer::Local));
     Ok(())
 }
 
@@ -15854,8 +16030,6 @@ async fn visualizer_starts_while_a_service_library_is_open() -> Result<()> {
     let started = dispatch_gui_request(
         &ui,
         &StartVisualizerRequest {
-            width: 16,
-            height: 16,
             fps: 1,
             call_id: None,
         },
@@ -18091,7 +18265,7 @@ async fn rr_reconnect_leaving_stops_attempts() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_capability_snapshot_marks_every_request_available() -> Result<()> {
+async fn local_capability_snapshot_hides_hub_m3u8_export() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let signals = Arc::new(RecordedSignals::default());
     let fixture = fixture_with_broadcaster(
@@ -18104,7 +18278,10 @@ async fn local_capability_snapshot_marks_every_request_available() -> Result<()>
 
     assert_eq!(
         capability_snapshot(&fixture.global_params.node)?,
-        RequestCapabilities::all_available()
+        RequestCapabilities {
+            build_collection_m3u8_request: RequestCapability::Hidden,
+            ..RequestCapabilities::all_available()
+        }
     );
     assert_eq!(
         signals
@@ -19272,9 +19449,7 @@ async fn a_mix_without_a_stored_mode_keeps_the_players_mode_instead_of_failing_r
 /// error text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_settings_and_scene_requests_answer_typed_failures() -> Result<()> {
-    use crate::messages::{
-        ImportVisualizerSceneRequest, RemoveVisualizerSceneRequest, SetDownloadRuleRequest,
-    };
+    use crate::messages::SetDownloadRuleRequest;
     use crate::request_error::classify;
 
     let dir = tempfile::tempdir()?;
@@ -19300,29 +19475,6 @@ async fn failed_settings_and_scene_requests_answer_typed_failures() -> Result<()
         .expect("an offline rule that selects nothing or a missing mix");
         assert_eq!(classify(&error), kind, "{error:#}");
     }
-
-    let scenes = tempfile::tempdir()?;
-    let import = ImportVisualizerSceneRequest {
-        file: scenes.path().join("missing.rune-scene").to_string_lossy().into(),
-        dir: scenes.path().to_string_lossy().into(),
-        call_id: None,
-    };
-    let error = import
-        .handle(import.extract_params(params), None, &import)
-        .await
-        .err()
-        .expect("a file that is not there");
-    assert_eq!(classify(&error), RequestErrorKind::InvalidInput, "{error:#}");
-    let remove = RemoveVisualizerSceneRequest {
-        path: scenes.path().join("not-a-scene").to_string_lossy().into(),
-        dir: scenes.path().to_string_lossy().into(),
-        call_id: None,
-    };
-    remove
-        .handle(remove.extract_params(params), None, &remove)
-        .await
-        .err()
-        .expect("a scene that is not there");
 
     fixture.global_params.node.shutdown().await?;
     Ok(())

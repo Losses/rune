@@ -27,7 +27,7 @@ mod access_policy_tests {
     use playback::player::PlayingItem;
     use crate::messages::{ExcludedItems, ResolveMixQueryRequest};
     use crate::request_error::ExpectedRequestError;
-    use crate::server::api::remove_trusted_device;
+    use crate::server::api::{fetch_device_info, remove_trusted_device};
     use crate::server::libraries::{
         cast_library_state, list_peer_libraries, list_renderer_candidates,
     };
@@ -2733,16 +2733,13 @@ mod access_policy_tests {
             "SetMixWithOthersRequest" => RequestAccess::NodeLocal,
             "StartVisualizerRequest" => RequestAccess::NodeLocal,
             "StopVisualizerRequest" => RequestAccess::NodeLocal,
-            "ResizeVisualizerRequest" => RequestAccess::NodeLocal,
-            "SetVisualizerPresetDirsRequest" => RequestAccess::NodeLocal,
             "SetVisualizerAccentRequest" => RequestAccess::NodeLocal,
             "SetVisualizerVisibleRequest" => RequestAccess::NodeLocal,
+            "SetVisualizerViewportRequest" => RequestAccess::NodeLocal,
             "LoadVisualizerPresetRequest" => RequestAccess::NodeLocal,
             "NextVisualizerPresetRequest" => RequestAccess::NodeLocal,
             "PreviousVisualizerPresetRequest" => RequestAccess::NodeLocal,
             "RandomVisualizerPresetRequest" => RequestAccess::NodeLocal,
-            "ImportVisualizerSceneRequest" => RequestAccess::NodeLocal,
-            "RemoveVisualizerSceneRequest" => RequestAccess::NodeLocal,
             "SetVisualizerScenesRequest" => RequestAccess::NodeLocal,
             "SetVisualizerLogRequest" => RequestAccess::NodeLocal,
             "SetVisualizerLabRequest" => RequestAccess::NodeLocal,
@@ -2753,7 +2750,8 @@ mod access_policy_tests {
             "VisualizerStatusRequest" => RequestAccess::NodeLocal,
             "ListVisualizerPresetsRequest" => RequestAccess::NodeLocal,
             "ListVisualizerCreditsRequest" => RequestAccess::NodeLocal,
-            "VisualizerTextureShownRequest" => RequestAccess::NodeLocal,
+            "CharacterCommandRequest" => RequestAccess::NodeLocal,
+            "CharacterStatusRequest" => RequestAccess::NodeLocal,
             "SfxPlayRequest" => RequestAccess::NodeLocal,
             "IfAnalyzeExistsRequest" => RequestAccess::ConnectionView,
             "GetAnalyzeCountRequest" => RequestAccess::ConnectionView,
@@ -2810,6 +2808,7 @@ mod access_policy_tests {
             "ClearLogRequest" => RequestAccess::NodeLocal,
             "RemoveLogRequest" => RequestAccess::NodeLocal,
             "SystemInfoRequest" => RequestAccess::NodeLocal,
+            "CompactLibraryDatabaseRequest" => RequestAccess::ConnectionEdit,
             "RegisterLicenseRequest" => RequestAccess::NodeLocal,
             "ValidateLicenseRequest" => RequestAccess::NodeLocal,
             "StartListeningRequest" => RequestAccess::NodeLocal,
@@ -2818,6 +2817,8 @@ mod access_policy_tests {
             "ListClientsRequest" => RequestAccess::NodeLocal,
             "ListPairedServersRequest" => RequestAccess::NodeLocal,
             "GetSslCertificateFingerprintRequest" => RequestAccess::NodeLocal,
+            "GetDeviceAliasRequest" => RequestAccess::NodeLocal,
+            "SetDeviceAliasRequest" => RequestAccess::NodeLocal,
             "AddTrustedServerRequest" => RequestAccess::NodeLocal,
             "RemoveTrustedClientRequest" => RequestAccess::NodeLocal,
             "UpdateClientStatusRequest" => RequestAccess::NodeLocal,
@@ -2833,7 +2834,9 @@ mod access_policy_tests {
             "RegisterServiceLibraryRequest" => RequestAccess::NodeLocal,
             "SignInServiceLibraryRequest" => RequestAccess::NodeLocal,
             "SignOutServiceLibraryRequest" => RequestAccess::NodeLocal,
+            "GetOnlineLyricsRequest" => RequestAccess::NodeLocal,
             "SetOnlineLyricsRequest" => RequestAccess::NodeLocal,
+            "BuildCollectionM3u8Request" => RequestAccess::NodeLocal,
             "GetOpenLibraryRequest" => RequestAccess::Control,
             _ => return None,
         })
@@ -3856,5 +3859,243 @@ mod access_policy_tests {
             "the committed removal was undone"
         );
         pair.close().await
+    }
+
+    /// Exercises the real two-device, one-way pairing user journey end to end:
+    /// - Editing device alias updates `GetDeviceAliasRequest`, `cid`, and live `GET /device-info`
+    /// - `StartListeningRequest` is idempotent and `StopListeningRequest` preserves a running server
+    /// - Client pairs one-way (B -> A only, A never registers on B) via real HTTPS `/ping` and `/register`
+    /// - Server approves B via `UpdateClientStatusRequest` with `DevicePreset::MyDevice`
+    /// - Client lists peer libraries (`can_control == true`), adds replica, and receives `LibraryRecordsChanged`
+    /// - Client sees Server in `list_renderer_candidates` and attaches remote control over real `/ws`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_way_pairing_end_to_end_journey() -> Result<()> {
+        let server_dir = tempfile::tempdir()?;
+        let client_dir = tempfile::tempdir()?;
+        let server_library_id = Uuid::new_v4();
+        let server = fixture_with_library(server_dir.path(), server_library_id).await?;
+        let client = fixture_with_library(client_dir.path(), Uuid::new_v4()).await?;
+
+        // Enable media server + remote control on server, and also start media server on client
+        // so client's discovery scanner is already listening (matching a real desktop user).
+        crate::test_node::describe_running_server(&server.global_params.node, true).await;
+        crate::test_node::describe_running_server(&client.global_params.node, false).await;
+        server
+            .manager
+            .clone()
+            .start(
+                ([127, 0, 0, 1], 0).into(),
+                DiscoveryParams {
+                    device_info: info(&server).await?,
+                },
+                true,
+            )
+            .await?;
+        client
+            .manager
+            .clone()
+            .start(
+                ([127, 0, 0, 1], 0).into(),
+                DiscoveryParams {
+                    device_info: info(&client).await?,
+                },
+                false,
+            )
+            .await?;
+        let server_addr = server.get_address().await.context("server listener address")?;
+        let server_host = format!("127.0.0.1:{}", server_addr.port());
+        let server_fp = info(&server).await?.fingerprint;
+        let client_fp = info(&client).await?.fingerprint;
+
+        // 1. Device alias edit updates cid + live server /device-info immediately.
+        let set_alias = SetDeviceAliasRequest {
+            alias: "Living Room Desktop".into(),
+            call_id: None,
+        };
+        let alias_resp = set_alias
+            .handle(server.global_params.node.clone(), None, &set_alias)
+            .await?
+            .context("set alias response")?;
+        assert_eq!(alias_resp.alias, "Living Room Desktop");
+
+        let get_alias = GetDeviceAliasRequest { call_id: None };
+        let got_alias = get_alias
+            .handle(server.global_params.config_path.clone(), None, &get_alias)
+            .await?
+            .context("get alias response")?;
+        assert_eq!(got_alias.alias, "Living Room Desktop");
+
+        // 2. Nearby search StartListeningRequest is idempotent while client media server runs,
+        // and StopListeningRequest does not tear down the running media server's listener.
+        let start_listen = StartListeningRequest {
+            alias: "discovery".into(),
+            call_id: None,
+        };
+        start_listen
+            .handle(
+                (
+                    Arc::clone(&client.global_params.device_scanner),
+                    Arc::clone(&client.global_params.config_path),
+                ),
+                None,
+                &start_listen,
+            )
+            .await?;
+        let stop_listen = StopListeningRequest { call_id: None };
+        stop_listen
+            .handle(client.global_params.node.clone(), None, &stop_listen)
+            .await?;
+
+        // 3. Strictly ONE-WAY pairing: client trusts server and registers on server over HTTPS.
+        let add_trust = AddTrustedServerRequest {
+            certificate: Some(TrustedServerCertificate {
+                fingerprint: server_fp.clone(),
+                hosts: vec![server_host.clone()],
+            }),
+            call_id: None,
+        };
+        add_trust
+            .handle(
+                Arc::clone(&client.global_params.cert_validator),
+                None,
+                &add_trust,
+            )
+            .await?;
+
+        let register = RegisterDeviceOnServerRequest {
+            alias: "Pocket Phone".into(),
+            hosts: vec![server_host.clone()],
+            fingerprint: server_fp.clone(),
+            call_id: None,
+        };
+        register
+            .handle(
+                register.extract_params(&client.global_params),
+                None,
+                &register,
+            )
+            .await?;
+
+        // Verify live /device-info reflects the renamed alias.
+        let tls = Arc::new(sync_worker::tls_config(
+            client.global_params.cert_validator.read().await.clone(),
+            &server_fp,
+        ));
+        let device_info = fetch_device_info(&server_host, tls).await?;
+        assert_eq!(device_info.alias, "Living Room Desktop");
+
+        // Server sees client as Pending and approves with MyDevice preset.
+        let pending = server
+            .global_params
+            .permission_manager
+            .read()
+            .await
+            .verify_by_fingerprint(&client_fp)
+            .await
+            .context("client should be registered on server")?;
+        assert_eq!(pending.status, discovery::server::UserStatus::Pending);
+
+        let approve = UpdateClientStatusRequest {
+            fingerprint: client_fp.clone(),
+            status: ClientStatus::Approved,
+            preset: Some(DevicePreset::MyDevice),
+            call_id: None,
+        };
+        approve
+            .handle(server.global_params.node.clone(), None, &approve)
+            .await?;
+
+        // Confirm pairing is strictly ONE-WAY: server never registered on client.
+        assert!(
+            client
+                .global_params
+                .permission_manager
+                .read()
+                .await
+                .verify_by_fingerprint(&server_fp)
+                .await
+                .is_none(),
+            "server must not be registered on client in one-way pairing"
+        );
+
+        // 4. Client lists server libraries without needing reverse pairing, and sees can_control == true.
+        let list_req = ListPeerLibrariesRequest {
+            fingerprint: server_fp.clone(),
+            call_id: None,
+        };
+        let listed = list_req
+            .handle(Some(client.manager.clone()), None, &list_req)
+            .await?
+            .context("list peer libraries response")?;
+        assert!(listed.can_control, "MyDevice + accept_remote_control must report can_control");
+        let peer_lib = listed
+            .libraries
+            .iter()
+            .find(|lib| lib.library_id == server_library_id.to_string())
+            .context("server library should be listed")?;
+
+        // 5. Client adds the remote library and receives LibraryRecordsChanged immediately.
+        let add_lib = AddRemoteLibraryRequest {
+            fingerprint: server_fp.clone(),
+            library_id: peer_lib.library_id.clone(),
+            alias: peer_lib.alias.clone(),
+            connection: peer_lib.connection,
+            sync: peer_lib.sync,
+            call_id: None,
+            kind: peer_lib.kind,
+        };
+        let added = add_lib
+            .handle(Arc::clone(&client.global_params.config_path), None, &add_lib)
+            .await?
+            .context("add remote library response")?;
+        assert!(!added.record_id.is_empty());
+
+        // 6. Client sees server in Play On renderer candidates and attaches remote control over /ws.
+        let candidates = list_renderer_candidates(
+            client.global_params.node.clone(),
+            vec![server_library_id],
+        )
+        .await?;
+        let server_candidate = candidates
+            .iter()
+            .find(|c| c.fingerprint == server_fp)
+            .context("one-way paired server must appear in renderer candidates")?;
+        assert_eq!(server_candidate.alias, "Living Room Desktop");
+
+        client
+            .global_params
+            .node
+            .attach_renderer(&server_fp)
+            .await
+            .context("one-way paired client must attach remote control over /ws")?;
+        assert!(
+            client
+                .global_params
+                .node
+                .renderer_link()?
+                .is_some_and(|link| link.fingerprint() == server_fp && !link.is_closed())
+        );
+
+        // Close the link and verify re-attaching reconnects cleanly instead of returning stale Ok.
+        if let Some(link) = client.global_params.node.renderer_link()? {
+            link.close();
+        }
+        client
+            .global_params
+            .node
+            .attach_renderer(&server_fp)
+            .await
+            .context("re-attaching after link close must reconnect")?;
+        assert!(
+            client
+                .global_params
+                .node
+                .renderer_link()?
+                .is_some_and(|link| link.fingerprint() == server_fp && !link.is_closed())
+        );
+
+        client.stop().await?;
+        server.stop().await?;
+        Ok(())
     }
 }

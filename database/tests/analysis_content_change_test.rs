@@ -2,7 +2,6 @@ use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
 
-use analysis::utils::computing_device::ComputingDevice;
 use anyhow::Result;
 use database::actions::analysis::{
     AggregatedAnalysisResult, analysis_audio_library, get_analyze_count, if_analyze_exists,
@@ -58,16 +57,7 @@ async fn changed_audio_is_reanalyzed_and_old_features_are_not_recommended() -> R
         1
     );
     assert_eq!(
-        analysis_audio_library(
-            Arc::new(fs.clone()),
-            &db,
-            dir.path(),
-            1,
-            ComputingDevice::Cpu,
-            |_, _| {},
-            None,
-        )
-        .await?,
+        analysis_audio_library(Arc::new(fs.clone()), &db, dir.path(), 1, |_, _| {}, None,).await?,
         1
     );
 
@@ -119,16 +109,7 @@ async fn changed_audio_is_reanalyzed_and_old_features_are_not_recommended() -> R
 
     // The next analysis run processes the new bytes and stores their features.
     assert_eq!(
-        analysis_audio_library(
-            Arc::new(fs.clone()),
-            &db,
-            dir.path(),
-            1,
-            ComputingDevice::Cpu,
-            |_, _| {},
-            None,
-        )
-        .await?,
+        analysis_audio_library(Arc::new(fs.clone()), &db, dir.path(), 1, |_, _| {}, None,).await?,
         1,
         "changed audio must be analyzed again"
     );
@@ -137,15 +118,8 @@ async fn changed_audio_is_reanalyzed_and_old_features_are_not_recommended() -> R
     assert_ne!(new.source_uuid, old.source_uuid);
     assert!(if_analyze_exists(&db, after.id).await?);
 
-    let fresh = analysis::analysis::analyze_audio(
-        &fs,
-        path.to_str().unwrap(),
-        1024,
-        512,
-        ComputingDevice::Cpu,
-        None,
-    )?
-    .unwrap();
+    let fresh =
+        analysis::analysis::analyze_audio(&fs, path.to_str().unwrap(), 1024, 512, None)?.unwrap();
     let fresh = analysis::analysis::normalize_analysis_result(&fresh);
     let old_centroid = old.spectral_centroid.unwrap().to_f32().unwrap();
     let new_centroid = new.spectral_centroid.unwrap().to_f32().unwrap();
@@ -171,16 +145,7 @@ async fn changed_audio_is_reanalyzed_and_old_features_are_not_recommended() -> R
 
     // An unchanged file is not analyzed again.
     assert_eq!(
-        analysis_audio_library(
-            Arc::new(fs),
-            &db,
-            dir.path(),
-            1,
-            ComputingDevice::Cpu,
-            |_, _| {},
-            None,
-        )
-        .await?,
+        analysis_audio_library(Arc::new(fs), &db, dir.path(), 1, |_, _| {}, None,).await?,
         0
     );
     Ok(())

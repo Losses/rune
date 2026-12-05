@@ -1,11 +1,11 @@
-import 'dart:io' show Platform;
-
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../utils/l10n.dart';
+import '../../../utils/format_shortcut.dart';
+import '../../../utils/platform.dart';
 import '../../../bindings/bindings.dart';
 import '../../../utils/api/play_play.dart';
 import '../../../utils/api/play_mode.dart';
@@ -38,6 +38,13 @@ import '../cover_wall_button.dart';
 import '../play_pause_button.dart';
 import '../playback_mode_button.dart';
 
+/// Builds the overflow menu flyout item for a playback controller [entry].
+typedef ControllerFlyoutEntryBuilder =
+    Future<MenuFlyoutItem> Function(
+      BuildContext context,
+      ControllerEntry entry,
+    );
+
 class ControllerEntry {
   final String id;
   final IconData Function(BuildContext context) icon;
@@ -46,8 +53,7 @@ class ControllerEntry {
   final String Function(BuildContext context) tooltipBuilder;
   final Widget Function(BuildContext context, List<Shadow>? shadows)
   controllerButtonBuilder;
-  final Future<MenuFlyoutItem> Function(BuildContext context)
-  flyoutEntryBuilder;
+  final ControllerFlyoutEntryBuilder _flyoutEntryBuilder;
   final List<SingleActivator>? shortcuts;
   final void Function(BuildContext context)? onShortcut;
 
@@ -66,12 +72,36 @@ class ControllerEntry {
     required this.subtitleBuilder,
     required this.tooltipBuilder,
     required this.controllerButtonBuilder,
-    required this.flyoutEntryBuilder,
+    required ControllerFlyoutEntryBuilder flyoutEntryBuilder,
     required this.shortcuts,
     required this.onShortcut,
     this.isAvailable = _alwaysAvailable,
     this.capability = _alwaysCapable,
-  });
+  }) : _flyoutEntryBuilder = flyoutEntryBuilder;
+
+  /// Builds the flyout menu item for this entry.
+  Future<MenuFlyoutItem> flyoutEntryBuilder(BuildContext context) =>
+      _flyoutEntryBuilder(context, this);
+
+  /// Formats this entry's display shortcut hint for [platform] and [device],
+  /// or returns `null` when no hint should be shown.
+  String? shortcutHint({TargetPlatform? platform, IosDevice? device}) =>
+      formatShortcutHint(shortcuts, platform: platform, device: device);
+
+  /// Builds the flyout menu label, including a [ShortcutText] only when
+  /// [shortcutHint] is non-null.
+  Widget buildFlyoutLabel(
+    String label, {
+    TargetPlatform? platform,
+    IosDevice? device,
+  }) {
+    final hint = shortcutHint(platform: platform, device: device);
+    if (hint == null) return Text(label);
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [Text(label), ShortcutText(hint)],
+    );
+  }
 }
 
 RequestCapability _alwaysCapable(BuildContext context, bool listen) =>
@@ -136,7 +166,7 @@ List<ControllerEntry> controllerItems = [
 
       return PreviousButton(disabled: notReady, shadows: shadows);
     },
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final statusProvider = Provider.of<PlaybackStatusProvider>(
         context,
         listen: false,
@@ -145,13 +175,7 @@ List<ControllerEntry> controllerItems = [
 
       return MenuFlyoutItem(
         leading: const Icon(Symbols.skip_previous),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(S.of(context).previous),
-            const ShortcutText('Ctrl+←'),
-          ],
-        ),
+        text: entry.buildFlyoutLabel(S.of(context).previous),
         onPressed: notReady
             ? null
             : () {
@@ -229,7 +253,7 @@ List<ControllerEntry> controllerItems = [
         shadows: shadows,
       );
     },
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final statusProvider = Provider.of<PlaybackStatusProvider>(
         context,
         listen: false,
@@ -241,14 +265,10 @@ List<ControllerEntry> controllerItems = [
         leading: status.state == PlaybackState.playing
             ? const Icon(Symbols.pause)
             : const Icon(Symbols.play_arrow),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            status.state == PlaybackState.playing
-                ? Text(S.of(context).pause)
-                : Text(S.of(context).play),
-            const ShortcutText('Ctrl+P'),
-          ],
+        text: entry.buildFlyoutLabel(
+          status.state == PlaybackState.playing
+              ? S.of(context).pause
+              : S.of(context).play,
         ),
         onPressed: notReady
             ? null
@@ -305,7 +325,7 @@ List<ControllerEntry> controllerItems = [
 
       return NextButton(disabled: notReady, shadows: shadows);
     },
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final statusProvider = Provider.of<PlaybackStatusProvider>(
         context,
         listen: false,
@@ -314,10 +334,7 @@ List<ControllerEntry> controllerItems = [
 
       return MenuFlyoutItem(
         leading: const Icon(Symbols.skip_next),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [Text(S.of(context).next), const ShortcutText('Ctrl+→')],
-        ),
+        text: entry.buildFlyoutLabel(S.of(context).next),
         onPressed: notReady
             ? null
             : () {
@@ -350,7 +367,7 @@ List<ControllerEntry> controllerItems = [
     tooltipBuilder: (context) => S.of(context).volume,
     controllerButtonBuilder: (context, shadows) =>
         VolumeButton(shadows: shadows),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final volumeProvider = Provider.of<VolumeProvider>(
         context,
         listen: false,
@@ -369,11 +386,11 @@ List<ControllerEntry> controllerItems = [
               volumeProvider.showsSystemVolumeView
               // The system's volume view, as it is: scaling a platform view is not safe.
               ? const SizedBox(
-                  width: 100,
-                  height: 32,
+                  width: 148,
+                  height: 36,
                   child: VolumeController(
-                    width: 100,
-                    height: 32,
+                    width: 148,
+                    height: 36,
                     vertical: false,
                   ),
                 )
@@ -440,7 +457,7 @@ List<ControllerEntry> controllerItems = [
         PlaybackModeButton(shadows: shadows),
     shortcuts: [],
     onShortcut: null,
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       Typography typography = FluentTheme.of(context).typography;
       Color accentColor = Color.alphaBlend(
         FluentTheme.of(context).inactiveColor.withAlpha(100),
@@ -509,16 +526,10 @@ List<ControllerEntry> controllerItems = [
     // Preserve the open queue when its toolbar button moves under that region.
     controllerButtonBuilder: (context, shadows) =>
         QueueButton(key: GlobalObjectKey(context), shadows: shadows),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       return MenuFlyoutItem(
         leading: const Icon(Symbols.list_alt),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(S.of(context).playlist),
-            const ShortcutText('Ctrl+Q'),
-          ],
-        ),
+        text: entry.buildFlyoutLabel(S.of(context).playlist),
         onPressed: () {
           Navigator.pop(context);
           showPlayQueueDialog(context);
@@ -548,14 +559,14 @@ List<ControllerEntry> controllerItems = [
           : S.of(context).playOnPlayingOn(renderer.alias);
     },
     controllerButtonBuilder: (context, shadows) => const PlayOnButton(),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final remotePath = Provider.of<LibraryOpenStateProvider>(
         context,
         listen: false,
       ).isRemoteControl;
       return MenuFlyoutItem(
         leading: const Icon(Symbols.cast),
-        text: Text(S.of(context).playOn),
+        text: entry.buildFlyoutLabel(S.of(context).playOn),
         onPressed: remotePath
             ? null
             : () {
@@ -574,7 +585,7 @@ List<ControllerEntry> controllerItems = [
     onShortcut: null,
     tooltipBuilder: (context) => S.of(context).hidden,
     controllerButtonBuilder: (context, shadows) => Container(),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       return MenuFlyoutItem(
         leading: const Icon(Symbols.hide),
         text: Text(S.of(context).hidden),
@@ -597,17 +608,11 @@ List<ControllerEntry> controllerItems = [
     tooltipBuilder: (context) => _coverWallTitle(context),
     controllerButtonBuilder: (context, shadows) =>
         CoverWallButton(shadows: shadows),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final visualizer = _coverWallShowsVisualizer(context, listen: false);
       return MenuFlyoutItem(
         leading: Icon(visualizer ? Symbols.graphic_eq : Symbols.photo),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(_coverWallTitle(context, listen: false)),
-            ShortcutText(Platform.isMacOS ? '⌥+N' : 'Alt+N'),
-          ],
-        ),
+        text: entry.buildFlyoutLabel(_coverWallTitle(context, listen: false)),
         onPressed: () {
           Navigator.pop(context);
           showCoverArtWall();
@@ -633,16 +638,10 @@ List<ControllerEntry> controllerItems = [
     tooltipBuilder: (context) => S.of(context).lyrics,
     controllerButtonBuilder: (context, shadows) =>
         LyricsButton(shadows: shadows),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       return MenuFlyoutItem(
         leading: const Icon(Symbols.lyrics),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(S.of(context).lyrics),
-            ShortcutText(Platform.isMacOS ? '⌥+L' : 'Alt+L'),
-          ],
-        ),
+        text: entry.buildFlyoutLabel(S.of(context).lyrics),
         onPressed: () {
           Navigator.pop(context);
           showLyrics();
@@ -673,7 +672,7 @@ List<ControllerEntry> controllerItems = [
     tooltipBuilder: (context) => S.of(context).fullscreen,
     controllerButtonBuilder: (context, shadows) =>
         FullScreenButton(shadows: shadows),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       final fullScreen = Provider.of<FullScreenProvider>(
         context,
         listen: false,
@@ -683,10 +682,7 @@ List<ControllerEntry> controllerItems = [
         leading: fullScreen.isFullScreen
             ? const Icon(Symbols.fullscreen_exit)
             : const Icon(Symbols.fullscreen),
-        text: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [Text(S.of(context).fullscreen), const ShortcutText('F11')],
-        ),
+        text: entry.buildFlyoutLabel(S.of(context).fullscreen),
         onPressed: () {
           Navigator.pop(context);
           fullScreen.setFullScreen(!fullScreen.isFullScreen);
@@ -715,10 +711,10 @@ List<ControllerEntry> controllerItems = [
     tooltipBuilder: (context) => S.of(context).visualizerLab,
     controllerButtonBuilder: (context, shadows) =>
         VisualizerLabButton(shadows: shadows),
-    flyoutEntryBuilder: (context) async {
+    flyoutEntryBuilder: (context, entry) async {
       return MenuFlyoutItem(
         leading: const Icon(Symbols.science),
-        text: Text(S.of(context).visualizerLab),
+        text: entry.buildFlyoutLabel(S.of(context).visualizerLab),
         onPressed: () {
           Navigator.pop(context);
           toggleVisualizerLab(context);

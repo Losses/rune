@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
@@ -35,10 +37,12 @@ class SettingsDevicesPage extends StatefulWidget {
     super.key,
     this.loadSyncSettings = getSyncSettings,
     this.saveSyncSettings = setSyncSettings,
+    this.mediaServerStatusUpdates,
   });
 
   final Future<GetSyncSettingsResponse> Function() loadSyncSettings;
   final Future<void> Function(SyncSettingsChange change) saveSyncSettings;
+  final Stream<MediaServerStatusUpdated>? mediaServerStatusUpdates;
 
   @override
   State<SettingsDevicesPage> createState() => _SettingsDevicesPageState();
@@ -47,10 +51,14 @@ class SettingsDevicesPage extends StatefulWidget {
 class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
   String selectedUserId = '';
   GetSyncSettingsResponse? syncSettings;
+  MediaServerStatusUpdated? _liveMediaServerUpdate;
   bool savingSyncSettings = false;
+  bool _savingMediaServer = false;
+  bool _savingBroadcast = false;
   bool offlineCleanupDefault = true;
   final Map<String, DeviceGrantsInfo> grants = {};
   BroadcastProvider? broadcast;
+  StreamSubscription<MediaServerStatusUpdated>? _mediaServerStatusSubscription;
   bool loadingGrants = false;
   bool refreshGrantsAgain = false;
 
@@ -89,6 +97,7 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
 
   @override
   void dispose() {
+    _mediaServerStatusSubscription?.cancel();
     broadcast?.removeListener(_onClientsChanged);
     super.dispose();
   }
@@ -96,6 +105,24 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
   @override
   void initState() {
     super.initState();
+    final statusStream =
+        widget.mediaServerStatusUpdates ??
+        MediaServerStatusUpdated.rustSignalStream.map(
+          (signal) => signal.message,
+        );
+    _mediaServerStatusSubscription = statusStream.listen((update) {
+      if (!mounted) return;
+      setState(() {
+        _liveMediaServerUpdate = update;
+        final shown = syncSettings;
+        if (shown != null) {
+          syncSettings = shown.copyWith(
+            mediaServerStatus: update.status,
+            broadcasting: update.broadcasting,
+          );
+        }
+      });
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initializeData();
     });
@@ -117,7 +144,16 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
     widget
         .loadSyncSettings()
         .then((value) {
-          if (mounted) setState(() => syncSettings = value);
+          if (!mounted) return;
+          final liveUpdate = _liveMediaServerUpdate;
+          setState(() {
+            syncSettings = liveUpdate == null
+                ? value
+                : value.copyWith(
+                    mediaServerStatus: liveUpdate.status,
+                    broadcasting: liveUpdate.broadcasting,
+                  );
+          });
         })
         .catchError((Object error) {
           if (mounted) {
@@ -139,16 +175,37 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
     String title,
     SyncSettingsChange change,
   ) async {
-    setState(() => savingSyncSettings = true);
+    final togglingMediaServer = change.mediaServer != null;
+    final togglingBroadcast = change.broadcast != null;
+    setState(() {
+      savingSyncSettings = true;
+      if (togglingMediaServer) _savingMediaServer = true;
+      if (togglingBroadcast) _savingBroadcast = true;
+    });
     try {
       try {
         await widget.saveSyncSettings(change);
         final shown = syncSettings;
         if (mounted && shown != null) {
-          setState(() => syncSettings = change.applyTo(shown));
+          final liveUpdate = _liveMediaServerUpdate;
+          final applied = change.applyTo(shown);
+          setState(() {
+            syncSettings = liveUpdate != null && togglingMediaServer
+                ? applied.copyWith(
+                    mediaServerStatus: liveUpdate.status,
+                    broadcasting: liveUpdate.broadcasting,
+                  )
+                : applied;
+          });
         }
       } finally {
-        if (mounted) setState(() => savingSyncSettings = false);
+        if (mounted) {
+          setState(() {
+            savingSyncSettings = false;
+            _savingMediaServer = false;
+            _savingBroadcast = false;
+          });
+        }
       }
     } catch (error) {
       if (!mounted) return;
@@ -165,16 +222,24 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
     GetSyncSettingsResponse settings,
   ) {
     final s = S.of(context);
+    final mediaServerRunning =
+        settings.mediaServerStatus == MediaServerStatus.running;
+    final mediaServerBusy =
+        settings.mediaServerStatus == MediaServerStatus.starting ||
+        _savingMediaServer;
     Widget permission(
       String title,
       String subtitle,
       bool value,
-      SyncSettingsChange Function(bool value) change,
-    ) => SettingsBoxToggle(
+      SyncSettingsChange Function(bool value) change, {
+      bool busy = false,
+    }) => SettingsBoxToggle(
       title: title,
       subtitle: subtitle,
       value: value,
-      onChanged: settings.mediaServer && !savingSyncSettings
+      busy: busy,
+      onChanged:
+          mediaServerRunning && !savingSyncSettings && !mediaServerBusy && !busy
           ? (value) => _saveSyncSettings(title, change(value))
           : null,
     );
@@ -183,8 +248,9 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
       SettingsBoxToggle(
         title: s.mediaServer,
         subtitle: s.mediaServerSubtitle,
-        value: settings.mediaServer,
-        onChanged: savingSyncSettings
+        value: mediaServerRunning,
+        busy: mediaServerBusy,
+        onChanged: savingSyncSettings || mediaServerBusy
             ? null
             : (value) => _saveSyncSettings(
                 s.mediaServer,
@@ -194,8 +260,9 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
       permission(
         s.enableBroadcast,
         s.enableBroadcastSubtitle,
-        settings.broadcast,
+        mediaServerRunning ? settings.broadcasting : settings.broadcast,
         (value) => SyncSettingsChange(broadcast: value),
+        busy: _savingBroadcast,
       ),
       permission(
         s.allowRemoteControl,

@@ -6,8 +6,8 @@ use anyhow::Result;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult, JoinType,
     sea_query::{
-        Alias, Expr, Func, IntoTableRef, Order, Query, SelectStatement, TableRef, UnionType,
-        extension::sqlite::SqliteBinOper,
+        Alias, CommonTableExpression, Expr, Func, IntoTableRef, Order, Query, SelectStatement,
+        SimpleExpr, TableRef, UnionType, WithClause, extension::sqlite::SqliteBinOper,
     },
 };
 
@@ -486,12 +486,21 @@ pub(super) async fn counts(db: &DatabaseConnection, kind: Kind) -> Result<Vec<(S
         super::resolved_metadata::ensure_tracks_current(db).await?;
     }
     let group = Alias::new("group");
+    // Materialize the browse rows so the correlated browse_group subquery is
+    // evaluated once per row instead of once for SELECT and once for GROUP BY.
+    let cte = CommonTableExpression::new()
+        .table_name(Alias::new("items"))
+        .query(browse_rows(kind))
+        .materialized(true)
+        .to_owned();
+    let with = WithClause::new().cte(cte).to_owned();
     let rows = db
         .query_all(
             Query::select()
+                .with_cte(with)
                 .column(group.clone())
                 .expr_as(Func::count(Expr::val(1)), "n")
-                .from_subquery(browse_rows(kind), "items")
+                .from(Alias::new("items"))
                 .group_by_col(group.clone())
                 .order_by(group, Order::Asc),
         )
@@ -587,21 +596,46 @@ pub(super) async fn list<T: FromQueryResult>(
         super::resolved_metadata::ensure_tracks_current(db).await?;
     }
     let limit = u64::try_from(i64::try_from(limit)?)?;
+    let order: Vec<(SimpleExpr, Order)> = match mode {
+        CollectionQueryListMode::Forward => {
+            vec![(Func::abs(Expr::col(Alias::new("id"))).into(), Order::Asc)]
+        }
+        CollectionQueryListMode::Reverse => {
+            vec![(Func::abs(Expr::col(Alias::new("id"))).into(), Order::Desc)]
+        }
+        CollectionQueryListMode::Random => vec![(Func::random().into(), Order::Asc)],
+        CollectionQueryListMode::Name => vec![
+            (nocase(Expr::col(Alias::new("name"))), Order::Asc),
+            (Expr::col(Alias::new("id")), Order::Asc),
+        ],
+    };
+    // Sort and limit the lightweight candidate rows first; the correlated
+    // browse_group subquery then runs only for the final rows.
+    let mut candidates = Query::select();
+    candidates
+        .columns(["id", "name", "source_uuid"].map(|c| (Alias::new("browse"), Alias::new(c))))
+        .from(browse_selection(kind))
+        .limit(limit);
+    for (expr, ord) in &order {
+        candidates.order_by_expr(expr.clone(), ord.clone());
+    }
+
     let mut query = Query::select();
     query
-        .columns(["id", "name", "source_uuid", "group"].map(Alias::new))
-        .from_subquery(browse_rows(kind), "items")
-        .limit(limit);
-
-    let id = Expr::col(Alias::new("id"));
-    match mode {
-        CollectionQueryListMode::Forward => query.order_by_expr(Func::abs(id).into(), Order::Asc),
-        CollectionQueryListMode::Reverse => query.order_by_expr(Func::abs(id).into(), Order::Desc),
-        CollectionQueryListMode::Random => query.order_by_expr(Func::random().into(), Order::Asc),
-        CollectionQueryListMode::Name => query
-            .order_by_expr(nocase(Expr::col(Alias::new("name"))), Order::Asc)
-            .order_by(Alias::new("id"), Order::Asc),
-    };
+        .columns(["id", "name", "source_uuid"].map(Alias::new))
+        .expr_as(
+            browse_group(
+                kind,
+                alias_col("items", "source_uuid"),
+                alias_col("items", "name"),
+            ),
+            "group",
+        )
+        .from_subquery(candidates, "items");
+    // Re-assert the ordering on the (at most `limit`) final rows.
+    for (expr, ord) in &order {
+        query.order_by_expr(expr.clone(), ord.clone());
+    }
     collection_models(db, kind, query).await
 }
 
@@ -653,7 +687,8 @@ pub(super) async fn resolve_search(
                     .column(Alias::new("id"))
                     .from(browse_selection(kind))
                     .and_where(Expr::col(Alias::new("id")).is_in(old.iter().copied()))
-                    .union(UnionType::Distinct, legacy_matches(kind, old)),
+                    .union(UnionType::Distinct, legacy_matches(kind, old))
+                    .union(UnionType::Distinct, handle_matches(kind, old)),
             )
             .await?;
         for row in rows {
@@ -664,6 +699,21 @@ pub(super) async fn resolve_search(
         }
     }
     Ok(ids)
+}
+
+fn handle_matches(kind: Kind, ids: &[i64]) -> SelectStatement {
+    // Catalog FTS documents are keyed by the negated browse-handle id.
+    let handles: Vec<i64> = ids.iter().map(|id| -id).collect();
+    Query::select()
+        .column((Alias::new("browse"), Alias::new("id")))
+        .from_as(browse_handles::Entity, "handle")
+        .inner_join(
+            browse_selection(kind),
+            field("browse", "source_uuid").eq(alias_col("handle", "source_uuid")),
+        )
+        .and_where(alias_col("handle", "kind").eq(kind.label()))
+        .and_where(alias_col("handle", "id").is_in(handles))
+        .to_owned()
 }
 
 fn legacy_matches(kind: Kind, ids: &[i64]) -> SelectStatement {

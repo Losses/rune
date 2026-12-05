@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/bindings/bindings.dart';
+import 'package:rune/config/navigation_query.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/screens/settings_devices/device_access.dart';
@@ -293,4 +294,19 @@ void main() {
       expect(saved, isEmpty);
     },
   );
+
+  test('device access route has /settings/devices as its navigation parent', () {
+    expect(
+      navigationQuery.getParent('/settings/device-access', false)?.path,
+      '/settings/devices',
+    );
+    expect(
+      navigationQuery.getParent('/settings/device-access', true)?.path,
+      '/settings/devices',
+    );
+    expect(
+      navigationQuery.getItem('/settings/device-access', false)?.hidden,
+      isTrue,
+    );
+  });
 }

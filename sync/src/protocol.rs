@@ -16,7 +16,7 @@ mod portable_hash;
 pub use merge::plan_leaf_merge;
 mod receiver;
 pub use codec::*;
-pub use coordinator::{Coordinator, PassUsage, SessionAdvance, SessionLimits};
+pub use coordinator::{Coordinator, PassUsage, ReconcileWork, SessionAdvance, SessionLimits};
 pub use memory::MemorySyncStore;
 pub use portable_hash::PortableHasher;
 pub use receiver::{
@@ -61,10 +61,16 @@ pub const MAX_ROUND_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_DEPTH: u32 = 64;
 pub const DEFAULT_ROWS: u64 = 1_000_000;
 pub const MAX_ROWS: u64 = 16_000_000;
+/// Row budget for one durable source continuation step. Larger steps amortize
+/// the fixed per-transaction commit cost on slow durable storage.
+pub const MAX_SOURCE_STEP_ROWS: u64 = 16_384;
 pub const DEFAULT_MUTATIONS: u64 = 65_536;
 pub const MAX_MUTATIONS: u64 = 1_048_576;
 pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 600_000;
 pub const MAX_SNAPSHOT_TTL_MS: u64 = 86_400_000;
+/// Wall-clock budget for one coordinator pass; expiry yields like any other
+/// exhausted budget so long syncs resume instead of failing.
+pub const DEFAULT_PASS_TIME_SLICE_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(

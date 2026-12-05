@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "算端",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "自圖形若中央擇一器，以處速便。",
-  "@computingDeviceSubtitle": {},
   "gpu": "圖形處理器",
   "@gpu": {},
-  "cpu": "中央處理器",
-  "@cpu": {},
   "performanceLevel": "效等",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "擇並行數。",
@@ -1577,44 +1569,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "已導入 {name}",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "不可導入 {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "視音不應。",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "除場景",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "除 {name}？復導入即可恢復。",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "視音",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
@@ -1732,6 +1686,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "方同彼器之符聆樂庫",
   "shareLibraryModeSubtitle": "符聆將置曲目索引於何處？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1868,6 +1823,50 @@
   "recentlyPlayed": "近奏",
   "forYou": "為君薦",
   "mixesLibraryHomeSubtitle": "覓為君所制之彙，與君所藏之彙",
-  "onlineLyricsNotice": "此庫之曲詞，取諸 LRCLIB（lrclib.net），乃無償公開之詞庫也。啟之，則 Rune 以每曲之名、作者、輯、長短告 LRCLIB 以尋其詞，他物不告。",
-  "lookUpLyricsOnLrclib": "於 LRCLIB 尋詞"
+  "mediaServerPortInUse": "埠 {port} 為他器或他 Rune 視窗所占。閉之，復啟媒伺。",
+  "mediaServerStartFailed": "媒伺不能啟。請察網路之設，而後復試。",
+  "broadcastPortInUse": "埠 {port} 為他器所占，故不得廣播於區網。他器仍可憑址而連。閉彼器，復啟廣播。",
+  "broadcastStartFailed": "不得廣播於區網。請察網路之連，而後復試。",
+  "databaseMaintenance": "庫籍繕治",
+  "@databaseMaintenance": {
+    "description": "壓縮清治庫籍之實驗室設定卡題。"
+  },
+  "databaseMaintenanceDescription": "斂過巨之封面，簡舊式元數據之源流，復庫籍閒置之隙。可屢行無患，後之滌盪亦行於此。",
+  "@databaseMaintenanceDescription": {
+    "description": "實驗室設定中庫籍繕治卡之說。"
+  },
+  "databaseMaintenanceRun": "行繕治",
+  "@databaseMaintenanceRun": {
+    "description": "啟庫籍繕治之鈕。"
+  },
+  "databaseMaintenanceRunning": "方繕治",
+  "@databaseMaintenanceRunning": {
+    "description": "繕治方行時所示之文。"
+  },
+  "databaseMaintenanceResult": "既善封面：{covers}\n既簡元數據之列：{provenance}\n庫籍之量：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "繕治既畢所陳之略：封面之數、既簡元數據之列、前後庫籍之量。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "既以 VACUUM 復閒置之隙。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "行 VACUUM 時附於繕治之果之文。"
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM 罷未行，閒置之隙或猶存。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "未行 VACUUM 時附於繕治之果之文。"
+  }
 }

@@ -79,11 +79,7 @@ enum Commands {
     Index,
 
     /// Analyze the audio files in the library
-    Analyze {
-        /// The compute device to use (cpu/gpu)
-        #[arg(short, long, default_value = "gpu")]
-        computing_device: String,
-    },
+    Analyze,
 
     /// Show information of the track in the library
     Info {
@@ -396,15 +392,8 @@ async fn main() {
                 std_process::exit(1);
             }
         }
-        Commands::Analyze { computing_device } => {
-            analyze_audio_library(
-                computing_device.as_str().into(),
-                fsio,
-                &main_db,
-                &analysis_db,
-                &path,
-            )
-            .await;
+        Commands::Analyze => {
+            analyze_audio_library(fsio, &main_db, &analysis_db, &path).await;
         }
         Commands::Info { file_ids } => {
             match get_metadata_summary_by_file_ids(&main_db, file_ids.to_vec()).await {

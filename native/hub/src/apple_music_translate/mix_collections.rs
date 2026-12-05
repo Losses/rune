@@ -401,24 +401,27 @@ pub(crate) async fn get_mix_by_id_request(
     Ok(Some(GetMixByIdResponse { mix, call_id: None }))
 }
 
-/// The queries a mix plays: a Rune mix's as kept, with the ids the UI knows their items by, and
-/// the one query naming what a recommended mix plays.
+/// The queries a mix plays, with the session ids for their items.
+pub(super) async fn mix_queries(binding: &AppleMusicBinding, mix_id: i32) -> Result<Vec<MixQuery>> {
+    match binding.mix_ref(mix_id) {
+        MixRef::Rune(stored) => {
+            session_queries(binding, &binding.rune_mixes.mix(&stored).await?.queries)
+        }
+        MixRef::Recommended(id) => {
+            known_mix(binding, id).await?.ok_or_else(mix_not_found)?;
+            Ok(vec![mix_query(mix_target(binding, id)?)])
+        }
+    }
+}
+
+/// Lists the queries of a saved or recommended mix for the UI.
 pub(crate) async fn fetch_mix_queries_request(
     binding: &AppleMusicBinding,
     request: &FetchMixQueriesRequest,
 ) -> Result<Option<FetchMixQueriesResponse>> {
-    let queries = match binding.mix_ref(request.mix_id) {
-        MixRef::Rune(stored) => {
-            let mix = binding.rune_mixes.mix(&stored).await?;
-            session_queries(binding, &mix.queries)?
-        }
-        MixRef::Recommended(id) => {
-            known_mix(binding, id).await?.ok_or_else(mix_not_found)?;
-            vec![mix_query(mix_target(binding, id)?)]
-        }
-    };
     Ok(Some(FetchMixQueriesResponse {
-        result: queries
+        result: mix_queries(binding, request.mix_id)
+            .await?
             .into_iter()
             .enumerate()
             .map(|(index, query)| StoredMixQuery {

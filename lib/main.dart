@@ -1,6 +1,9 @@
+// ignore_for_file: implementation_imports, invalid_use_of_internal_member
+
 import 'dart:io';
 import 'dart:async';
 
+import 'package:flutter/src/foundation/_features.dart';
 import 'package:rinf/rinf.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/foundation.dart';
@@ -19,6 +22,7 @@ import 'package:system_tray/system_tray.dart';
 
 import 'l10n/app_localizations.dart';
 import 'utils/blink_cursor_option.dart';
+import 'utils/android_sync_foreground.dart';
 import 'utils/profile_option.dart';
 import 'utils/display_blank_option.dart';
 import 'utils/l10n.dart';
@@ -34,12 +38,16 @@ import 'utils/dialogs/remote_reconnecting_dialog.dart';
 import 'utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import 'utils/remote_connection_messages.dart';
 import 'utils/share_sync_messages.dart';
+import 'utils/peer_sync_notification.dart';
 import 'utils/router/navigation.dart';
 import 'utils/router/router_aware_flyout_controller.dart';
 import 'utils/locale.dart';
 import 'utils/rune_log.dart';
-import 'utils/scene_files.dart';
 import 'utils/platform.dart';
+import 'utils/gpu_info.dart';
+import 'utils/msix_package.dart';
+import 'utils/warmup_shaders_mode.dart';
+import 'utils/warmup_shaders_option.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
 import 'utils/close_manager.dart';
@@ -62,8 +70,10 @@ import 'config/shortcuts.dart';
 
 import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
+import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
+import 'widgets/visualizer/engine/shader_warmup.dart';
 import 'widgets/router/discovery_frame.dart';
 import 'widgets/router/no_effect_page_route.dart';
 import 'widgets/title_bar/window_frame.dart';
@@ -82,6 +92,7 @@ import 'providers/crash.dart';
 import 'providers/remote_connection_loss.dart';
 import 'providers/visualizer_scenes.dart';
 import 'providers/visualizer_lab.dart';
+import 'providers/visualizer_tier.dart';
 import 'providers/volume.dart';
 import 'providers/status.dart';
 import 'providers/license.dart';
@@ -120,7 +131,18 @@ bool isWindows11 = false;
 late bool cafeMode;
 
 void main(List<String> arguments) async {
+  // The desktop assistant lives in a second Flutter window. The windowing API is
+  // experimental and off by default; turn it on before the binding starts so
+  // the assistant window can be created. The kiosk's headless Linux has no display
+  // server and no second window.
+  if (isDesktop && !isHeadlessLinux) {
+    isWindowingEnabled = true;
+  }
   WidgetsFlutterBinding.ensureInitialized();
+  if (warmupShadersAtLaunch(arguments)) {
+    await _warmupShadersAndExit(arguments);
+    return;
+  }
   PlatformDispatcher.instance.onError = (error, stack) {
     if (error is! RequestFailure) return false;
     if (error.needsServiceSignIn) return true;
@@ -148,7 +170,16 @@ void main(List<String> arguments) async {
       warn$('Acrylic shader warm-up failed: $error');
     }
   }
+  // Subscribe before initializing the node, which can start a replica pass
+  // before the Flutter UI is mounted.
+  final peerSyncNotification = PeerSyncNotification();
   await initializeRust(assignRustSignal);
+  MediaServerStatusUpdated.rustSignalStream.listen((signal) {
+    final failure = signal.message.startupFailure;
+    if (failure != null) {
+      _noticeMediaServerStartupFailure(failure);
+    }
+  });
   // Start device-level sharing and sync before any library is open. A
   // failure here is not fatal: opening a library retries and reports it.
   try {
@@ -167,8 +198,6 @@ void main(List<String> arguments) async {
   } on RequestFailure catch (failure) {
     error$('Could not initialize this device: ${failure.detail}');
   }
-  // Scene files the app was opened with, or is asked to open later.
-  SceneFiles.start(arguments);
 
   appTheme.cursorBlinks = cursorBlinksAtLaunch(
     arguments,
@@ -200,7 +229,9 @@ void main(List<String> arguments) async {
     'Cached license: isStoreMode: ${licenseProvider.isStoreMode}, isPro: ${licenseProvider.isPro}',
   );
 
-  await FullScreen.ensureInitialized();
+  if (!isHeadlessLinux) {
+    await FullScreen.ensureInitialized();
+  }
 
   // Product names can still report Windows 10 on Windows 11.
   if (Platform.isWindows) {
@@ -296,13 +327,16 @@ void main(List<String> arguments) async {
   await registerPlatformHosts();
   try {
     await libraryRegistry.ready;
+    if (isDesktop && initialPath == null) {
+      await libraryRegistry.migrateLegacyLocalHistory();
+    }
   } on Object catch (error) {
-    error$('Could not list the libraries: $error');
+    error$('Could not prepare the library registry: $error');
   }
   hasStartupLibrary = shouldOpenLibraryAtStartup(initialPath, libraryRegistry);
   await findSystemLocale();
 
-  $closeManager;
+  await $closeManager.initialize();
   await localNotifier.setup(
     appName: 'Rune',
     shortcutPolicy: ShortcutPolicy.requireCreate,
@@ -359,9 +393,50 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
 
-  mainLoop(licenseProvider, linuxCustomWindowControls, appScale);
+  // The assistant window shares these so it reads the same track and declares the
+  // same cover-color capability, without a second provider's side effects.
+  final playingItemCapabilities = PlayingItemCapabilitiesProvider();
+  final playbackStatus = PlaybackStatusProvider(
+    colorCapability: (item) => playingItemCapabilities.capabilityFor(
+      item,
+      (c) => c.getPrimaryColorByTrackIdRequest,
+    ),
+  );
+
+  mainLoop(
+    licenseProvider,
+    linuxCustomWindowControls,
+    appScale,
+    peerSyncNotification: peerSyncNotification,
+    playbackStatus: playbackStatus,
+    playingItemCapabilities: playingItemCapabilities,
+  );
   if (isDesktop && !Platform.isMacOS) {
     appWindow.show();
+  }
+
+  // The desktop assistant watches the music from its own transparent window beside
+  // the main one. It opens after the main window so it never takes the focus.
+  // The Assistant settings page drives the enable setting live from here,
+  // where the main window's playback provider is in scope.
+  if (isDesktop && !isHeadlessLinux) {
+    Future<void> openAssistant() async {
+      final skin =
+          await settingsManager.getValue<String>(kAssistantSkinKey) ??
+          kAssistantDefaultSkin;
+      await openAssistantWindow(status: playbackStatus, characterName: skin);
+    }
+
+    if (await settingsManager.getValue<bool>(kAssistantEnabledKey) ?? true) {
+      unawaited(openAssistant());
+    }
+    settingsManager.listenValue<bool>(kAssistantEnabledKey, (enabled) {
+      if (enabled ?? true) {
+        unawaited(openAssistant());
+      } else {
+        unawaited($assistantWindow?.dispose());
+      }
+    });
   }
 
   bool? storedFullScreen = await settingsManager.getValue<bool>(
@@ -378,7 +453,7 @@ void main(List<String> arguments) async {
       appWindow.alignment = Alignment.center;
       appWindow.show();
 
-      if (storedFullScreen != null) {
+      if (storedFullScreen != null && !isHeadlessLinux) {
         FullScreen.setFullScreen(storedFullScreen);
       }
 
@@ -391,114 +466,133 @@ void main(List<String> arguments) async {
   }
 }
 
+/// The silent `--warmup-shaders` launch: no Rust hub, no tray, no library,
+/// no window show (the Windows runner keeps its window hidden in this mode).
+/// One frame still renders, because the engine's GPU context must exist for
+/// the 1x1 warmup draws to reach ANGLE's shader compiler and disk cache.
+Future<void> _warmupShadersAndExit(List<String> arguments) async {
+  StorageKeyManager.initialize(profileAtLaunch(arguments));
+  runApp(const SizedBox.shrink());
+  await WidgetsBinding.instance.endOfFrame;
+  await runShaderWarmupMode(
+    start: VisualizerShaderWarmup.instance.start,
+    resolveTier: () => resolveWarmupTier(SettingsManager()),
+    buildSignature: executableBuildSignature(),
+    exitProcess: exit,
+  );
+}
+
 void mainLoop(
   LicenseProvider licenseProvider,
   bool linuxCustomWindowControls,
-  AppScaleProvider appScale,
-) {
+  AppScaleProvider appScale, {
+  required PeerSyncNotification peerSyncNotification,
+  required PlaybackStatusProvider playbackStatus,
+  required PlayingItemCapabilitiesProvider playingItemCapabilities,
+}) {
+  final mainApp = MultiProvider(
+    providers: [
+      ChangeNotifierProvider.value(value: appScale),
+      Provider(
+        lazy: false,
+        create: (_) => peerSyncNotification,
+        dispose: (_, notification) => notification.dispose(),
+      ),
+      ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
+      ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
+      ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => RendererAttachmentProvider(),
+      ),
+      // After the renderer attachment: the system volume stands in only without a renderer.
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (context) => VolumeProvider(
+          renderers: context.read<RendererAttachmentProvider>(),
+        ),
+      ),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => RequestCapabilitiesProvider(),
+      ),
+      ChangeNotifierProvider.value(value: playingItemCapabilities),
+      ChangeNotifierProvider(lazy: false, create: (_) => ControllersProvider()),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (context) =>
+            ScreenSizeProvider(context.read<AppScaleProvider>()),
+      ),
+      ChangeNotifierProvider.value(value: playbackStatus),
+      ChangeNotifierProvider.value(value: libraryRegistry),
+      Provider(create: (_) => LocalFolderPickerProvider()),
+      // The hub keeps the sign-ins made on this device in memory only, so
+      // they are made again at every start, before the library open last is
+      // opened again.
+      Provider(
+        lazy: false,
+        create: (context) => DeviceSignIns(
+          context.read<LibraryRegistryProvider>(),
+          methods: platformSignInMethods,
+        )..signInAtStartup(),
+      ),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (context) => LibraryOpenStateProvider(
+          initialPath,
+          context.read<LibraryRegistryProvider>(),
+          beforeOpen: context.read<DeviceSignIns>().readyForStartup,
+        ),
+      ),
+      ChangeNotifierProxyProvider<ScreenSizeProvider, ResponsiveProvider>(
+        create: (context) =>
+            ResponsiveProvider(context.read<ScreenSizeProvider>()),
+        update: (context, screenSizeProvider, previous) =>
+            previous ?? ResponsiveProvider(screenSizeProvider),
+      ),
+      ChangeNotifierProvider(create: (_) => $router),
+      ChangeNotifierProvider(create: (_) => licenseProvider),
+      ChangeNotifierProvider(create: (_) => BroadcastProvider()),
+      ChangeNotifierProvider(create: (_) => FullScreenProvider()),
+      ChangeNotifierProvider(create: (_) => VisualizerScenesProvider()),
+      ChangeNotifierProvider(create: (_) => VisualizerTierProvider()),
+      ChangeNotifierProxyProvider2<
+        PlaybackStatusProvider,
+        VisualizerScenesProvider,
+        VisualizerLabProvider
+      >(
+        lazy: false,
+        create: (_) => VisualizerLabProvider(),
+        update: (_, status, scenes, previous) => previous!
+          ..attachStatus(status)
+          ..attachGpu(scenes.gpu),
+      ),
+      ChangeNotifierProvider(create: (_) => LibraryHomeProvider()),
+      // Eager, so the peer metadata sync statuses are tracked from startup
+      // and not only once a page reads the provider.
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => LibraryManagerProvider(),
+      ),
+      ChangeNotifierProvider(create: (_) => PlaybackControllerProvider()),
+      ChangeNotifierProvider(
+        lazy: false,
+        create: (_) => LinuxCustomWindowControlsProvider()
+          ..initializeWithValue(linuxCustomWindowControls)
+          ..initialize(),
+      ),
+    ],
+    child: const Rune(),
+  );
+  // The assistant window renders as a side view of this same root tree. A second
+  // runApp/runWidget would replace the root and detach the main window's view,
+  // blanking both windows, so the assistant joins through a ViewAnchor instead. The
+  // main app widget is held constant so toggling the assistant never rebuilds it.
   runApp(
-    MultiProvider(
-      providers: [
-        ChangeNotifierProvider.value(value: appScale),
-        ChangeNotifierProvider(lazy: false, create: (_) => CrashProvider()),
-        ChangeNotifierProvider(lazy: false, create: (_) => ScrobbleProvider()),
-        ChangeNotifierProvider(lazy: false, create: (_) => PlaylistProvider()),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => RendererAttachmentProvider(),
-        ),
-        // After the renderer attachment: the system volume stands in only without a renderer.
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (context) => VolumeProvider(
-            renderers: context.read<RendererAttachmentProvider>(),
-          ),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => RequestCapabilitiesProvider(),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => PlayingItemCapabilitiesProvider(),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => ControllersProvider(),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (context) =>
-              ScreenSizeProvider(context.read<AppScaleProvider>()),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          // The theme follows the cover only of an item whose library gives
-          // its color.
-          create: (context) {
-            final capabilities = context
-                .read<PlayingItemCapabilitiesProvider>();
-            return PlaybackStatusProvider(
-              colorCapability: (item) => capabilities.capabilityFor(
-                item,
-                (c) => c.getPrimaryColorByTrackIdRequest,
-              ),
-            );
-          },
-        ),
-        ChangeNotifierProvider.value(value: libraryRegistry),
-        Provider(create: (_) => LocalFolderPickerProvider()),
-        // The hub keeps the sign-ins made on this device in memory only, so
-        // they are made again at every start, before the library open last is
-        // opened again.
-        Provider(
-          lazy: false,
-          create: (context) => DeviceSignIns(
-            context.read<LibraryRegistryProvider>(),
-            methods: platformSignInMethods,
-          )..signInAtStartup(),
-        ),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (context) => LibraryOpenStateProvider(
-            initialPath,
-            context.read<LibraryRegistryProvider>(),
-            beforeOpen: context.read<DeviceSignIns>().readyForStartup,
-          ),
-        ),
-        ChangeNotifierProxyProvider<ScreenSizeProvider, ResponsiveProvider>(
-          create: (context) =>
-              ResponsiveProvider(context.read<ScreenSizeProvider>()),
-          update: (context, screenSizeProvider, previous) =>
-              previous ?? ResponsiveProvider(screenSizeProvider),
-        ),
-        ChangeNotifierProvider(create: (_) => $router),
-        ChangeNotifierProvider(create: (_) => licenseProvider),
-        ChangeNotifierProvider(create: (_) => BroadcastProvider()),
-        ChangeNotifierProvider(create: (_) => FullScreenProvider()),
-        ChangeNotifierProvider(create: (_) => VisualizerScenesProvider()),
-        ChangeNotifierProxyProvider2<
-          PlaybackStatusProvider,
-          VisualizerScenesProvider,
-          VisualizerLabProvider
-        >(
-          lazy: false,
-          create: (_) => VisualizerLabProvider(),
-          update: (_, status, scenes, previous) => previous!
-            ..attachStatus(status)
-            ..attachGpu(scenes.gpu),
-        ),
-        ChangeNotifierProvider(create: (_) => LibraryHomeProvider()),
-        ChangeNotifierProvider(create: (_) => LibraryManagerProvider()),
-        ChangeNotifierProvider(create: (_) => PlaybackControllerProvider()),
-        ChangeNotifierProvider(
-          lazy: false,
-          create: (_) => LinuxCustomWindowControlsProvider()
-            ..initializeWithValue(linuxCustomWindowControls)
-            ..initialize(),
-        ),
-      ],
-      child: const Rune(),
+    ListenableBuilder(
+      listenable: $assistantWindowHost,
+      builder: (_, __) =>
+          ViewAnchor(view: $assistantWindowHost.window, child: mainApp),
     ),
   );
 }
@@ -508,6 +602,7 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 /// The notices of the running app, for the failures caught outside the widget
 /// tree. [RuneLifecycle] owns them.
 NoticeQueue? _notices;
+MediaServerFailure? _pendingMediaServerStartupFailure;
 
 /// Shows a failure nobody waits for. Failures that read the same are shown
 /// once.
@@ -517,6 +612,28 @@ void _noticeRequestFailure(RequestFailure failure) {
   _notices?.add(
     requestFailureMessage(S.of(context), failure),
     (context) => showRequestFailureDialog(context, failure),
+  );
+}
+
+/// Shows an asynchronous media server or broadcast startup failure once the
+/// root overlay is available.
+void _noticeMediaServerStartupFailure(MediaServerFailure failure) {
+  final notices = _notices;
+  final context = rootNavigatorKey.currentContext;
+  if (notices == null || context == null || !context.mounted) {
+    _pendingMediaServerStartupFailure = failure;
+    return;
+  }
+  final s = S.of(context);
+  final title = mediaServerFailureTitle(s, failure);
+  final message = mediaServerFailureMessage(s, failure);
+  notices.add(
+    '$title: $message',
+    (dialogContext) => showErrorDialog(
+      context: dialogContext,
+      title: title,
+      errorMessage: message,
+    ),
   );
 }
 
@@ -564,6 +681,29 @@ class Rune extends StatefulWidget {
 class _RuneState extends State<Rune> {
   /// Hands the menus shown on the app's own navigator their routes.
   final _flyoutRoutes = FlyoutRouteObserver();
+
+  // Resolve system locales separately since Flutter also calls the locale
+  // callback for an explicit app locale.
+  final _systemLocaleResolver = LocalizationsResolver(
+    supportedLocales: AppLocalizations.supportedLocales,
+    localeListResolutionCallback: resolveAppLocale,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _systemLocaleResolver.addListener(_onSystemLocaleChanged);
+  }
+
+  void _onSystemLocaleChanged() {
+    if (appTheme.locale == null) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _systemLocaleResolver.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -614,7 +754,12 @@ class _RuneState extends State<Rune> {
             Brightness.dark,
             fontFamily: getWindowsFont(appTheme),
           ),
-          locale: appTheme.locale,
+          locale:
+              resolveAppLocaleOverride(
+                appTheme.locale,
+                AppLocalizations.supportedLocales,
+              ) ??
+              _systemLocaleResolver.locale,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           builder: (context, child) {
@@ -663,13 +808,11 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   late final RemoteConnectionLossHandler _remoteLoss;
   late final RendererLinkLossHandler _rendererLinkLoss;
   late final LibraryShareSyncNotice _shareSyncNotice;
-  final _retryingPeerMetadata = <(String, String)>{};
-  final _peerMetadataRetry = ValueNotifier<String?>(null);
-  late final StreamSubscription<RustSignalPack<PeerMetadataSyncStatusUpdated>>
-  _peerMetadataSyncSubscription;
   late final RemoteLibraryReconnectNotice _remoteReconnect;
   late final HostedPlayerBridge _hostedPlayer;
   LibraryOpenStateProvider? _libraryState;
+  LibraryManagerProvider? _libraryManager;
+  bool _warmupActive = false;
   String? _noticeOpenRecordId;
   StreamSubscription<RustSignalPack<RequestFailedResponse>>?
   _requestFailureSubscription;
@@ -686,6 +829,14 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
     );
+    final pendingMediaServerFailure = _pendingMediaServerStartupFailure;
+    if (pendingMediaServerFailure != null) {
+      _pendingMediaServerStartupFailure = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _noticeMediaServerStartupFailure(pendingMediaServerFailure);
+      });
+    }
     final registry = context.read<LibraryRegistryProvider>();
     _automaticSignIn = AutomaticDeviceSignIn(
       signIns: context.read<DeviceSignIns>(),
@@ -799,16 +950,6 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         );
       },
     );
-    _peerMetadataSyncSubscription = PeerMetadataSyncStatusUpdated
-        .rustSignalStream
-        .listen((signal) {
-          final status = signal.message;
-          final key = (status.libraryId, status.ownerFingerprint);
-          final changed = status.retrying
-              ? _retryingPeerMetadata.add(key)
-              : _retryingPeerMetadata.remove(key);
-          if (changed && mounted) _updatePeerMetadataRetry();
-        });
     _rendererLinkLoss = RendererLinkLossHandler(
       losses: RendererLinkLost.rustSignalStream.map((signal) => signal.message),
       showNotice: (alias) {
@@ -850,6 +991,42 @@ class RuneLifecycleState extends State<RuneLifecycle> {
         ),
       );
     }
+
+    if (Platform.isWindows && isMsixPackage()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_warmupMsixShaders());
+      });
+    }
+  }
+
+  /// MSIX/Store builds cannot run a post-install warmup executable, so the
+  /// first launch of each build warms the shaders at idle instead. The run
+  /// yields between shaders and is a no-op once the build's signature is
+  /// stored; a library scan starting or ending takes the run over or cancels
+  /// it, and the next launch tries again.
+  Future<void> _warmupMsixShaders() async {
+    try {
+      // Let the GPU tier resolve before choosing which shaders to compile.
+      await GpuInfo.getPerformance().timeout(const Duration(seconds: 30));
+    } on Object catch (error) {
+      warn$('Could not resolve the GPU tier for shader warmup: $error');
+    }
+    if (!mounted || _warmupActive) return;
+    final tierProvider = Provider.of<VisualizerTierProvider?>(
+      context,
+      listen: false,
+    );
+    if (tierProvider == null) return;
+    final scenesProvider = Provider.of<VisualizerScenesProvider?>(
+      context,
+      listen: false,
+    );
+    await VisualizerShaderWarmup.instance.start(
+      tier: tierProvider.effectiveTier,
+      disabledScenePaths:
+          scenesProvider?.disabledScenePaths ?? const <String>{},
+      buildSignature: executableBuildSignature(),
+    );
   }
 
   Future<void> _recoverFailedStartupOpen(LibraryOpenStateProvider libraryPath) {
@@ -908,6 +1085,9 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   void didChangeDependencies() {
     super.didChangeDependencies();
 
+    context.read<PeerSyncNotification?>()?.start(
+      title: () => S.of(context).syncingRemoteLibrary,
+    );
     final libraryPath = context.read<LibraryOpenStateProvider>();
     if (!_startupOpenChecked) {
       _startupOpenChecked = true;
@@ -920,6 +1100,20 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       _libraryState = libraryPath;
       _noticeOpenRecordId = libraryPath.registry.openRecordId;
       libraryPath.addListener(_libraryChanged);
+    }
+
+    final libraryManager = Provider.of<LibraryManagerProvider?>(
+      context,
+      listen: false,
+    );
+    if (_libraryManager != libraryManager) {
+      _libraryManager?.removeListener(_updateShaderWarmup);
+      _libraryManager?.removeListener(_updateSyncForeground);
+      _libraryManager = libraryManager;
+      libraryManager?.addListener(_updateShaderWarmup);
+      libraryManager?.addListener(_updateSyncForeground);
+      _updateShaderWarmup();
+      _updateSyncForeground();
     }
 
     status = Provider.of<PlaybackStatusProvider>(context, listen: false);
@@ -942,14 +1136,18 @@ class RuneLifecycleState extends State<RuneLifecycle> {
     _remoteLoss.dispose();
     _rendererLinkLoss.dispose();
     _shareSyncNotice.dispose();
-    _peerMetadataSyncSubscription.cancel();
-    _peerMetadataRetry.dispose();
     _hostedPlayer.dispose();
     _requestFailureSubscription?.cancel();
     for (final subscription in _hostSubscriptions) {
       subscription.cancel();
     }
     _libraryState?.removeListener(_libraryChanged);
+    _libraryManager?.removeListener(_updateShaderWarmup);
+    _libraryManager?.removeListener(_updateSyncForeground);
+    if (_warmupActive) {
+      VisualizerShaderWarmup.instance.cancel();
+      _warmupActive = false;
+    }
     _remoteReconnect.dispose();
     license.removeListener(_updateLicense);
     status.removeListener(_throttleUpdateTray);
@@ -964,29 +1162,40 @@ class RuneLifecycleState extends State<RuneLifecycle> {
       _noticeOpenRecordId = recordId;
       _remoteReconnect.clear();
     }
-    _updatePeerMetadataRetry();
   }
 
-  void _updatePeerMetadataRetry() {
-    final record = context.read<LibraryRegistryProvider>().openRecord;
-    final replica = record?.kind;
-    final retrying =
-        replica is LibraryRecordKindSummaryReplica &&
-        _retryingPeerMetadata.contains((
-          replica.libraryId,
-          replica.ownerFingerprint,
-        ));
-    final recordId = retrying ? record!.recordId : null;
-    if (_peerMetadataRetry.value == recordId) return;
-    _peerMetadataRetry.value = recordId;
-    if (recordId == null) return;
+  void _updateShaderWarmup() {
+    if (!mounted) return;
+    final active = _libraryManager?.hasActiveInitializationWork ?? false;
+    if (active == _warmupActive) return;
+    _warmupActive = active;
+    if (active) {
+      final tierProvider = Provider.of<VisualizerTierProvider?>(
+        context,
+        listen: false,
+      );
+      final scenesProvider = Provider.of<VisualizerScenesProvider?>(
+        context,
+        listen: false,
+      );
+      if (tierProvider == null) return;
+      unawaited(
+        VisualizerShaderWarmup.instance.start(
+          tier: tierProvider.effectiveTier,
+          disabledScenePaths:
+              scenesProvider?.disabledScenePaths ?? const <String>{},
+          buildSignature: executableBuildSignature(),
+        ),
+      );
+    } else {
+      VisualizerShaderWarmup.instance.cancel();
+    }
+  }
 
-    final message = S.of(context).peerMetadataSyncRetrying;
-    _notices?.add(message, (dialogContext) async {
-      if (mounted && _peerMetadataRetry.value != null) {
-        await showPeerMetadataRetryDialog(dialogContext, _peerMetadataRetry);
-      }
-    });
+  void _updateSyncForeground() {
+    if (!mounted) return;
+    final active = _libraryManager?.hasActiveInitializationWork ?? false;
+    unawaited(updateAndroidSyncForeground(active));
   }
 
   void _reconnectChanged() {

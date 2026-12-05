@@ -41,7 +41,11 @@ use crate::strategies::{
     AddMode, PlaybackStrategy, RepeatAllStrategy, RepeatOneStrategy, SequentialStrategy,
     ShuffleStrategy, UpdateReason,
 };
-use crate::stream_utils::create_stream_with_authorizer;
+use crate::stream_audio::{StreamAudio, StreamAudios};
+use crate::stream_utils::{
+    AudioStorage, create_stream_from_url_in, create_stream_with_authorizer_in,
+};
+use bytes::Bytes;
 use std::fmt;
 use std::io;
 use std::mem;
@@ -208,14 +212,18 @@ pub enum AnySource {
         RuneBuffered<RuneDecoder<BufReader<Box<dyn FileStream>>>>,
         Option<Arc<Mutex<Option<UnavailableReason>>>>,
     ),
+    /// A stream, with the audio its download keeps for readers other than the player, if any.
     Online(
         RuneBuffered<RuneDecoder<ManagedStream>>,
         Arc<Mutex<Option<UnavailableReason>>>,
+        Option<StreamAudio>,
     ),
+    /// A track buffered whole, with its audio for readers other than the player.
     Buffered(
-        RuneBuffered<RuneDecoder<Cursor<Vec<u8>>>>,
+        RuneBuffered<RuneDecoder<Cursor<Bytes>>>,
         AudioPlaybackNote,
         Arc<Mutex<Option<UnavailableReason>>>,
+        StreamAudio,
     ),
 }
 
@@ -228,9 +236,10 @@ async fn open_library_stream(
     let size = remote.size;
     let guard = remote.cancellation.clone().drop_guard();
     debug!("Opening initial HTTP range for library track {id}");
-    let reader =
-        crate::stream_utils::create_stream_with_authorizer(remote.request, &remote.url).await?;
+    let (storage, provider) = AudioStorage::new();
+    let reader = create_stream_with_authorizer_in(remote.request, &remote.url, provider).await?;
     let failed = remote.failure_reason;
+    let audio = storage.audio(&reader, failed.clone(), Some(remote.extension.clone()));
     let reader = ManagedStream::new_with_failure(reader, remote.cancellation, failed.clone());
     debug!("Probing decoder for library track {id}");
     // A transport failure boxes its typed cause away, so the failure slot of the source is what
@@ -263,7 +272,7 @@ async fn open_library_stream(
     guard.disarm();
     debug!("Decoder ready for library track {id}");
     Ok((
-        AnySource::Online(rune_buffered(decoder), failed),
+        AnySource::Online(rune_buffered(decoder), failed, audio),
         PathBuf::new(),
     ))
 }
@@ -275,18 +284,23 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
     match remote.request.prepare().await? {
         AudioSourceMode::Buffered { bytes, note } => {
             let size = u64::try_from(bytes.len()).ok();
+            // Shared, not copied, with the audio kept for other readers.
+            let bytes = Bytes::from(bytes);
+            let audio = StreamAudio::buffered(bytes.clone(), Some(remote.extension.clone()));
             let mut decoder =
                 probe_decoder(Cursor::new(bytes), Some(remote.extension), size).await?;
             decoder.set_failure_sink(failed.clone());
             guard.disarm();
             return Ok((
-                AnySource::Buffered(rune_buffered(decoder), note, failed),
+                AnySource::Buffered(rune_buffered(decoder), note, failed, audio),
                 PathBuf::new(),
             ));
         }
         AudioSourceMode::Ranged => {}
     }
-    let reader = match create_stream_with_authorizer(remote.request, &remote.url).await {
+    let (storage, provider) = AudioStorage::new();
+    let reader = match create_stream_with_authorizer_in(remote.request, &remote.url, provider).await
+    {
         Ok(reader) => reader,
         Err(error) => {
             let reason = failed.lock().ok().and_then(|reason| *reason);
@@ -304,13 +318,14 @@ async fn open_service_stream(remote: RemoteAudioSource) -> Result<(AnySource, Pa
             });
         }
     };
+    let audio = storage.audio(&reader, failed.clone(), Some(remote.extension.clone()));
     let reader = ManagedStream::new_with_failure(reader, remote.cancellation, failed.clone());
     let mut decoder =
         probe_decoder(reader, Some(remote.extension), (size != 0).then_some(size)).await?;
     decoder.set_failure_sink(failed.clone());
     guard.disarm();
     Ok((
-        AnySource::Online(rune_buffered(decoder), failed),
+        AnySource::Online(rune_buffered(decoder), failed, audio),
         PathBuf::new(),
     ))
 }
@@ -376,8 +391,8 @@ impl Debug for AnySource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AnySource::Local(_, _) => f.debug_struct("AnySource::Local").finish(),
-            AnySource::Online(_, _) => f.debug_struct("AnySource::Online").finish(),
-            AnySource::Buffered(_, note, _) => {
+            AnySource::Online(..) => f.debug_struct("AnySource::Online").finish(),
+            AnySource::Buffered(_, note, ..) => {
                 f.debug_tuple("AnySource::Buffered").field(note).finish()
             }
         }
@@ -388,8 +403,8 @@ impl AnySource {
     fn current_samples(&self) -> Option<Vec<Sample>> {
         match self {
             AnySource::Local(s, _) => s.current_samples(),
-            AnySource::Online(s, _) => s.current_samples(),
-            AnySource::Buffered(s, _, _) => s.current_samples(),
+            AnySource::Online(s, ..) => s.current_samples(),
+            AnySource::Buffered(s, ..) => s.current_samples(),
         }
     }
 }
@@ -400,8 +415,8 @@ impl Iterator for AnySource {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             AnySource::Local(s, _) => s.next(),
-            AnySource::Online(s, _) => s.next(),
-            AnySource::Buffered(s, _, _) => s.next(),
+            AnySource::Online(s, ..) => s.next(),
+            AnySource::Buffered(s, ..) => s.next(),
         }
     }
 }
@@ -410,40 +425,40 @@ impl Source for AnySource {
     fn current_span_len(&self) -> Option<usize> {
         match self {
             AnySource::Local(s, _) => s.current_span_len(),
-            AnySource::Online(s, _) => s.current_span_len(),
-            AnySource::Buffered(s, _, _) => s.current_span_len(),
+            AnySource::Online(s, ..) => s.current_span_len(),
+            AnySource::Buffered(s, ..) => s.current_span_len(),
         }
     }
 
     fn channels(&self) -> ChannelCount {
         match self {
             AnySource::Local(s, _) => s.channels(),
-            AnySource::Online(s, _) => s.channels(),
-            AnySource::Buffered(s, _, _) => s.channels(),
+            AnySource::Online(s, ..) => s.channels(),
+            AnySource::Buffered(s, ..) => s.channels(),
         }
     }
 
     fn sample_rate(&self) -> SampleRate {
         match self {
             AnySource::Local(s, _) => s.sample_rate(),
-            AnySource::Online(s, _) => s.sample_rate(),
-            AnySource::Buffered(s, _, _) => s.sample_rate(),
+            AnySource::Online(s, ..) => s.sample_rate(),
+            AnySource::Buffered(s, ..) => s.sample_rate(),
         }
     }
 
     fn total_duration(&self) -> Option<Duration> {
         match self {
             AnySource::Local(s, _) => s.total_duration(),
-            AnySource::Online(s, _) => s.total_duration(),
-            AnySource::Buffered(s, _, _) => s.total_duration(),
+            AnySource::Online(s, ..) => s.total_duration(),
+            AnySource::Buffered(s, ..) => s.total_duration(),
         }
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         match self {
             AnySource::Local(s, _) => s.try_seek(pos),
-            AnySource::Online(s, _) => s.try_seek(pos),
-            AnySource::Buffered(s, _, _) => s.try_seek(pos),
+            AnySource::Online(s, ..) => s.try_seek(pos),
+            AnySource::Buffered(s, ..) => s.try_seek(pos),
         }
     }
 }
@@ -452,8 +467,17 @@ impl AnySource {
     fn stream_failure(&self) -> Option<Arc<Mutex<Option<UnavailableReason>>>> {
         match self {
             AnySource::Local(_, failed) => failed.clone(),
-            AnySource::Online(_, failed) => Some(failed.clone()),
-            AnySource::Buffered(_, _, failed) => Some(failed.clone()),
+            AnySource::Online(_, failed, _) => Some(failed.clone()),
+            AnySource::Buffered(_, _, failed, _) => Some(failed.clone()),
+        }
+    }
+
+    /// What the source keeps of its audio for readers other than the player: a stream's.
+    fn stream_audio(&self) -> Option<&StreamAudio> {
+        match self {
+            AnySource::Local(..) => None,
+            AnySource::Online(_, _, audio) => audio.as_ref(),
+            AnySource::Buffered(_, _, _, audio) => Some(audio),
         }
     }
 }
@@ -1028,6 +1052,8 @@ pub(crate) struct PlayerInternal {
     realtime_fft: Arc<Mutex<RealTimeFFT>>,
     fft_enabled: Arc<Mutex<bool>>,
     pcm_tap: Arc<PcmTap>,
+    /// The audio of the streamed tracks the player plays, for readers other than the player.
+    stream_audios: Arc<StreamAudios>,
     playlist: Vec<PlaylistItem>,
     // Playlist positions of the occurrences interrupted by live handoff blocks.
     interrupted_occurrences: HashMap<HandoffBlockId, usize>,
@@ -1170,6 +1196,7 @@ impl PlayerInternal {
             volume: 1.0,
             fft_enabled: Arc::new(Mutex::new(false)),
             pcm_tap,
+            stream_audios: StreamAudios::new(),
             stream_error_sender,
             stream_error_receiver,
             output_generation: 0,
@@ -1203,6 +1230,12 @@ impl PlayerInternal {
         host_bridge: Arc<RwLock<Option<Arc<dyn HostBridge>>>>,
     ) -> Self {
         self.host_bridge = host_bridge;
+        self
+    }
+
+    /// Notes the audio of the streamed tracks it plays in `stream_audios`.
+    pub fn with_stream_audios(mut self, stream_audios: Arc<StreamAudios>) -> Self {
+        self.stream_audios = stream_audios;
         self
     }
 
@@ -1992,8 +2025,11 @@ impl PlayerInternal {
                         PlayingItem::Online(url, _) => {
                             info!("Downloading from url: {url}");
                             let ext = url.split('?').next().and_then(|u| u.rsplit('.').next());
-                            let reader = crate::stream_utils::create_stream_from_url(url).await?;
+                            let (storage, provider) = AudioStorage::new();
+                            let reader = create_stream_from_url_in(url, provider).await?;
                             let failed = Arc::new(Mutex::new(None));
+                            let audio =
+                                storage.audio(&reader, failed.clone(), ext.map(str::to_owned));
                             let reader = ManagedStream::new_with_failure(
                                 reader,
                                 CancellationToken::new(),
@@ -2003,7 +2039,7 @@ impl PlayerInternal {
                                 probe_decoder(reader, ext.map(str::to_owned), None).await?;
                             decoder.set_failure_sink(failed.clone());
                             Ok((
-                                AnySource::Online(rune_buffered(decoder), failed).into(),
+                                AnySource::Online(rune_buffered(decoder), failed, audio).into(),
                                 PathBuf::new(),
                                 resolved_item.clone(),
                             ))
@@ -2142,6 +2178,9 @@ impl PlayerInternal {
         self.pending_seek = None;
 
         self.active_stream_failure = source.stream_failure();
+        if let Some(audio) = source.stream_audio() {
+            self.stream_audios.note(&track.item, audio);
+        }
         let source = SharedSource::new(source);
         let source_for_fft = Arc::clone(&source.inner);
 
@@ -2657,6 +2696,8 @@ impl PlayerInternal {
         } else {
             warn!("Stop command received but no track is loaded");
         }
+        self.current_item = None;
+        self.current_track_path = None;
         self.active_stream_failure = None;
         self.output_stale = false;
         self.resume_after_interruption = false;
@@ -3047,6 +3088,8 @@ impl PlayerInternal {
         self.playback_strategy
             .on_playlist_updated(0, UpdateReason::ClearPlaylist);
         self.current_track_index = None;
+        self.current_item = None;
+        self.current_track_path = None;
         self.active_stream_failure = None;
         self.pending_load = None;
         self.restore_position = None;
@@ -3190,7 +3233,7 @@ impl PlayerInternal {
 
     fn send_progress(&mut self) -> Result<()> {
         let id = self.current_item.clone();
-        let index = self.current_playlist_index();
+        let index = id.as_ref().and_then(|_| self.current_playlist_index());
         let path = self.current_track_path.clone();
         let playback_mode = self.playback_mode;
         // A track reports where a seek put it even while its output does not run, so the

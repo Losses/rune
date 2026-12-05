@@ -382,7 +382,7 @@ async fn ordinary_scan_retries_failed_album_indexing() -> Result<()> {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &store,
         )
     };

@@ -42,37 +42,6 @@ pub(crate) fn verified_audio() -> TableRef {
     subquery(rows, "music_metadata_audio")
 }
 
-pub(super) const EVIDENCE: &str = "recording_evidence";
-
-pub(super) fn recording_evidence() -> TableRef {
-    use audio::Column as A;
-    use recording_sources::Column as S;
-    // Providers have no indexed file. The UNION gives both sources the same fields.
-    let providers = Query::select()
-        .exprs([Expr::val(None::<i32>), Expr::val(None::<String>)])
-        .columns([
-            S::Provider,
-            S::ResourceId,
-            S::RecordingId,
-            S::RecordingMbid,
-            S::RecordingIsrc,
-        ])
-        .from(recording_sources::Entity)
-        .to_owned();
-    let rows = Query::select()
-        .column(A::FileId)
-        .expr_as(column(A::Id), "audio_id")
-        .expr_as(Expr::val(None::<String>), "provider")
-        .expr_as(Expr::val(None::<String>), "resource_id")
-        .column(A::RecordingId)
-        .expr_as(column(A::RecordingMbid), "mbid")
-        .expr_as(column(A::RecordingIsrc), "isrc")
-        .from(verified_audio())
-        .union(UnionType::All, providers)
-        .to_owned();
-    subquery(rows, EVIDENCE)
-}
-
 pub(super) const TRACK_RECORDINGS: &str = "track_recordings";
 
 pub(super) fn track_recordings() -> TableRef {

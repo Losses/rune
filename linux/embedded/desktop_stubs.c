@@ -104,67 +104,9 @@ static void on_desktop_message(void *userdata, const FlutterPlatformMessage *mes
         return;
     }
 
-    if (strcasecmp(m, "isMaximized") == 0 ||
-        strcasecmp(m, "isVisible") == 0 ||
-        strcasecmp(m, "isFocused") == 0 ||
-        strcasecmp(m, "initSystemTray") == 0 ||
+    if (strcasecmp(m, "initSystemTray") == 0 ||
         strcasecmp(m, "init") == 0) {
         platch_respond_success_std(message->response_handle, &STDBOOL(true));
-        return;
-    }
-
-    if (strcasecmp(m, "isFullScreen") == 0 ||
-        strcasecmp(m, "isMinimized") == 0 ||
-        strcasecmp(m, "isPreventClose") == 0) {
-        platch_respond_success_std(message->response_handle, &STDBOOL(false));
-        return;
-    }
-
-    if (strcasecmp(m, "getSize") == 0 ||
-        strcasecmp(m, "getMinimumSize") == 0 ||
-        strcasecmp(m, "getMaximumSize") == 0) {
-        struct std_value map = STDMAP2(
-            STDSTRING("width"), STDFLOAT64(1024.0),
-            STDSTRING("height"), STDFLOAT64(600.0)
-        );
-        platch_respond_success_std(message->response_handle, &map);
-        return;
-    }
-
-    if (strcasecmp(m, "getPosition") == 0 ||
-        strcasecmp(m, "getCursorScreenPoint") == 0) {
-        struct std_value map = STDMAP2(
-            STDSTRING("x"), STDFLOAT64(0.0),
-            STDSTRING("y"), STDFLOAT64(0.0)
-        );
-        platch_respond_success_std(message->response_handle, &map);
-        return;
-    }
-
-    if (strcasecmp(m, "getPrimaryDisplay") == 0 ||
-        strcasecmp(m, "getAllDisplays") == 0) {
-        struct std_value size_map = STDMAP2(
-            STDSTRING("width"), STDFLOAT64(1024.0),
-            STDSTRING("height"), STDFLOAT64(600.0)
-        );
-        struct std_value pos_map = STDMAP2(
-            STDSTRING("x"), STDFLOAT64(0.0),
-            STDSTRING("y"), STDFLOAT64(0.0)
-        );
-        struct std_value display = STDMAP6(
-            STDSTRING("id"), STDINT64(0),
-            STDSTRING("name"), STDSTRING("Builtin"),
-            STDSTRING("size"), size_map,
-            STDSTRING("visiblePosition"), pos_map,
-            STDSTRING("visibleSize"), size_map,
-            STDSTRING("scaleFactor"), STDFLOAT64(1.0)
-        );
-        if (strcasecmp(m, "getAllDisplays") == 0) {
-            struct std_value list = STDLIST1(display);
-            platch_respond_success_std(message->response_handle, &list);
-        } else {
-            platch_respond_success_std(message->response_handle, &display);
-        }
         return;
     }
 
@@ -178,8 +120,6 @@ static void on_desktop_message(void *userdata, const FlutterPlatformMessage *mes
 }
 
 static const char *kDesktopChannels[] = {
-    "window_manager",
-    "screen_retriever",
     "flutter/system_tray/tray",
     "flutter/system_tray/menu_manager",
     "flutter/system_tray/app_window",

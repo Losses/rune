@@ -25,7 +25,7 @@ void main() {
     expect(
       peerLibrariesState(
         s,
-        const ListPeerLibrariesResponse(libraries: []),
+        const ListPeerLibrariesResponse(libraries: [], canControl: false),
       ).status,
       PeerLibrariesStatus.empty,
     );
@@ -36,6 +36,7 @@ void main() {
         added: false,
         connection: DeviceConnectionLevel.view,
         sync: DeviceSyncLevel.pull,
+        kind: PeerLibraryKind.native,
       ),
       PeerLibrary(
         libraryId: '2',
@@ -43,11 +44,12 @@ void main() {
         added: true,
         connection: DeviceConnectionLevel.viewEdit,
         sync: DeviceSyncLevel.pullPush,
+        kind: PeerLibraryKind.native,
       ),
     ];
     final rows = peerLibrariesState(
       s,
-      const ListPeerLibrariesResponse(libraries: libraries),
+      const ListPeerLibrariesResponse(libraries: libraries, canControl: false),
     );
     expect(rows.status, PeerLibrariesStatus.rows);
     expect(rows.libraries.map((e) => e.added), [false, true]);

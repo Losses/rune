@@ -53,7 +53,8 @@ use ::database::{
     },
     connection::{
         LibraryState, MainDbConnection, RecommendationDbConnection, check_library_state,
-        check_storage_mode, connect_main_db, connect_main_db_redirected, connect_recommendation_db,
+        check_storage_mode, connect_main_db, connect_main_db_local_catalog,
+        connect_main_db_redirected, connect_recommendation_db,
         connect_recommendation_db_redirected, create_redirect,
     },
     credentials::{Credential, CredentialRef, CredentialStore, Secret},
@@ -110,12 +111,16 @@ pub async fn initialize_databases(
     path: &str,
     db_path: Option<&str>,
     node_id: &str,
+    local_catalog: bool,
 ) -> Result<DatabaseConnections> {
     info!("Initializing databases");
 
-    let main_db = connect_main_db(fsio, path, db_path, node_id)
-        .await
-        .with_context(|| "Failed to connect to main DB")?;
+    let main_db = if local_catalog {
+        connect_main_db_local_catalog(fsio, path, db_path, node_id).await
+    } else {
+        connect_main_db(fsio, path, db_path, node_id).await
+    }
+    .with_context(|| "Failed to connect to main DB")?;
 
     let recommend_db = connect_recommendation_db(fsio, path, db_path, &main_db)
         .await
@@ -406,6 +411,17 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_get_online_lyrics_request(
+        &self,
+        node: &NodeSlot,
+        request: &GetOnlineLyricsRequest,
+    ) -> impl Future<Output = Result<Option<GetOnlineLyricsResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
     fn handle_set_online_lyrics_request(
         &self,
         node: &NodeSlot,
@@ -437,9 +453,11 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
     ) -> impl Future<Output = Result<Option<AddRemoteLibraryResponse>>> + Send {
         async move {
             let node = node.current().await?;
-            request
+            let response = request
                 .handle(node.config_path.clone(), None, request)
-                .await
+                .await?;
+            publish_library_records_changed(&node).await?;
+            Ok(response)
         }
     }
 
@@ -526,22 +544,7 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
     ) -> impl Future<Output = Result<Option<()>>> + Send {
         async move {
             let node = node.current().await?;
-            request
-                .handle((Arc::clone(&node.device_scanner),), None, request)
-                .await
-        }
-    }
-
-    fn handle_set_visualizer_preset_dirs_request(
-        &self,
-        node: &NodeSlot,
-        request: &SetVisualizerPresetDirsRequest,
-    ) -> impl Future<Output = Result<Option<()>>> + Send {
-        async move {
-            let node = node.current().await?;
-            request
-                .handle((Arc::clone(&node.gui_broadcaster), node), None, request)
-                .await
+            request.handle(node, None, request).await
         }
     }
 
@@ -566,6 +569,30 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
             request
                 .handle(node.config_path.clone(), None, request)
                 .await
+        }
+    }
+
+    fn handle_get_device_alias_request(
+        &self,
+        node: &NodeSlot,
+        request: &GetDeviceAliasRequest,
+    ) -> impl Future<Output = Result<Option<GetDeviceAliasResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request
+                .handle(node.config_path.clone(), None, request)
+                .await
+        }
+    }
+
+    fn handle_set_device_alias_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetDeviceAliasRequest,
+    ) -> impl Future<Output = Result<Option<SetDeviceAliasResponse>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
         }
     }
 
@@ -623,9 +650,7 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
     ) -> impl Future<Output = Result<Option<GetSyncSettingsResponse>>> + Send {
         async move {
             let node = node.current().await?;
-            request
-                .handle(Arc::clone(&node.sync_settings), None, request)
-                .await
+            request.handle(node, None, request).await
         }
     }
 
@@ -982,7 +1007,13 @@ pub(crate) async fn detect_opendal_share_data(
     let store = OpenDalObjectStore::new(config)
         .map_err(|_| RegisterLibraryFailureKind::OpenDalUnreachable)?;
     let library = ObjectStore::get(&store, &library_key()).await;
-    let probe = if matches!(library, Err(StoreError::NotFound)) {
+    // Some providers answer the descriptor GET with 403 instead of 404 for a missing file, so a
+    // forbidden read still needs the write probe to tell an empty writable share from a
+    // read-only one.
+    let probe = if matches!(
+        library,
+        Err(StoreError::NotFound | StoreError::PermissionDenied)
+    ) {
         let prefix = format!("devices/{}.1", Uuid::new_v4());
         store.probe(&prefix).await
     } else {
@@ -1008,7 +1039,12 @@ fn classify_opendal_share_data(
             }
             _ => Err(RegisterLibraryFailureKind::OpenDalShareInvalid),
         },
-        Err(StoreError::PermissionDenied) => Ok(OpenDalShareDataDetection::ReadOnly),
+        Err(StoreError::PermissionDenied) => match probe {
+            Ok(capabilities) if capabilities.write_probe => {
+                Ok(OpenDalShareDataDetection::WritableEmpty)
+            }
+            _ => Ok(OpenDalShareDataDetection::ReadOnly),
+        },
         Err(StoreError::Unauthorized) => {
             Err(RegisterLibraryFailureKind::OpenDalAuthenticationRejected)
         }
@@ -1095,7 +1131,7 @@ pub(crate) async fn register_opendal_library_on_node(
     let probe = task::spawn_blocking(move || {
         catch_unwind(AssertUnwindSafe(|| -> Result<usize, FileIoError> {
             let fsio = FsIo::new_opendal(fs_config, handle)?;
-            let nodes = fsio.walk_dir(Path::new(""), false)?.nodes;
+            let nodes = fsio.walk_dir(Path::new(""), false, None)?.nodes;
             match fsio.canonicalize(Path::new("")) {
                 Ok(root) if root.is_dir => {}
                 Ok(_) => {
@@ -2215,6 +2251,12 @@ pub(crate) async fn open_library_by_record_on_node(
                 }
             }
         }
+        ProtocolAdapter::RuneForward {
+            owner_fingerprint,
+            mode: RuneForwardMode::Service { library_id },
+        } => {
+            open_peer_service_record(&node, record.record_id, owner_fingerprint, *library_id).await
+        }
         ProtocolAdapter::SubsonicTranslate {
             endpoint,
             credential,
@@ -2503,10 +2545,139 @@ pub(crate) async fn service_binding_for_library(
         } => Ok(
             subsonic_binding_from_record(node, library_id, endpoint, *credential, *mode).await?,
         ),
+        ProtocolAdapter::RuneForward {
+            owner_fingerprint,
+            mode:
+                RuneForwardMode::Service {
+                    library_id: remote_library_id,
+                },
+        } => Ok(peer_service_binding_from_record(
+            node,
+            library_id,
+            owner_fingerprint,
+            *remote_library_id,
+        )
+        .await?),
         ProtocolAdapter::Native
         | ProtocolAdapter::RuneForward { .. }
         | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)),
     }
+}
+
+/// Builds the binding of a peer's streaming service: connects to the peer and fetches its
+/// service info. Its callers box it: held inline, the future is large enough to grow every
+/// future that resolves an item's binding until a deep one, such as a handoff, overflows its
+/// stack.
+async fn build_peer_service_binding(
+    node: &NodeContext,
+    library_id: Uuid,
+    owner_fingerprint: &str,
+    remote_library_id: Uuid,
+) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
+    let config_dir = Path::new(&*node.config_path);
+    let alias = crate::server::get_or_generate_alias(config_dir).await?;
+    let (own_fingerprint, _, private_key) =
+        crate::server::generate_or_load_certificates(config_dir, &alias).await?;
+    let transport = Arc::new(crate::rune_peer_service_binding::PeerServiceTransport::new(
+        owner_fingerprint.to_owned(),
+        remote_library_id,
+        own_fingerprint,
+        private_key,
+        config_dir.to_path_buf(),
+        Arc::clone(&node.cert_validator),
+        node.sync_tokens.clone(),
+    ));
+    let info = transport.service_info().await?;
+    let binding = crate::rune_peer_service_binding::RunePeerServiceBinding::new(
+        library_id,
+        remote_library_id,
+        transport,
+        &info,
+        config_dir,
+        Arc::clone(&node.gui_broadcaster),
+    );
+    // Register the cover cache so it can be cancelled when the library is removed.
+    node.register_cover_cache(library_id, &binding.covers);
+    Ok(binding)
+}
+
+pub(crate) fn peer_service_audio_error(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<RemoteConnectError>() {
+        Some(RemoteConnectError::UntrustedEndpoint | RemoteConnectError::NotAuthorized) => {
+            Error::new(RemoteAudioError::AccessRevoked)
+        }
+        Some(RemoteConnectError::Unreachable) => {
+            Error::new(RemoteAudioError::unreachable("Remote service unreachable"))
+        }
+        Some(RemoteConnectError::PeerNeedsUpdate { .. } | RemoteConnectError::Protocol(_))
+        | None => Error::new(RemoteAudioError::LibraryUnavailable),
+    }
+}
+
+async fn peer_service_binding_from_record(
+    node: &NodeContext,
+    library_id: Uuid,
+    owner_fingerprint: &str,
+    remote_library_id: Uuid,
+) -> Result<Arc<crate::rune_peer_service_binding::RunePeerServiceBinding>> {
+    Box::pin(build_peer_service_binding(
+        node,
+        library_id,
+        owner_fingerprint,
+        remote_library_id,
+    ))
+    .await
+    .map_err(peer_service_audio_error)
+}
+
+async fn open_peer_service_record(
+    node: &Arc<NodeContext>,
+    record_id: LibraryRecordId,
+    owner_fingerprint: &str,
+    remote_library_id: Uuid,
+) -> StdResult<u64, (OpenLibraryFailureKind, anyhow::Error)> {
+    let hosts = node
+        .cert_validator
+        .read()
+        .await
+        .get_hosts_for_fingerprint(owner_fingerprint)
+        .await;
+    if hosts.is_empty() {
+        return Err((
+            OpenLibraryFailureKind::RemoteUntrusted,
+            anyhow::anyhow!("Fingerprint is no longer trusted"),
+        ));
+    }
+    let library_id = record_id.0;
+    let binding = Box::pin(build_peer_service_binding(
+        node,
+        library_id,
+        owner_fingerprint,
+        remote_library_id,
+    ))
+    .await
+    .map_err(|error| (remote_open_failure(&error), error))?;
+    let mut params = node
+        .params_for_ui()
+        .map_err(|error| (OpenLibraryFailureKind::Storage, error))?;
+    params.library_id = Some(library_id);
+    let params = Arc::new(params);
+    node.attach_ui(&params).await;
+    let generation = match node
+        .set_open_service_catalog(
+            Some(record_id),
+            Arc::clone(&binding) as Arc<dyn ServiceBinding>,
+        )
+        .await
+    {
+        Ok(generation) => generation,
+        Err(error) => {
+            node.close_ui(&params.main_token).await;
+            return Err((OpenLibraryFailureKind::Storage, error));
+        }
+    };
+    listen_local_gui(&params, &params.main_token);
+    Ok(generation)
 }
 
 /// The library records of this node, as they are on disk now.
@@ -3392,6 +3563,31 @@ mod opendal_share_data_detection_tests {
             ),
             Ok(OpenDalShareDataDetection::ReadOnly),
         );
+    }
+
+    #[test]
+    fn a_forbidden_descriptor_read_with_a_successful_write_probe_is_writable_empty() {
+        let capabilities = ObjectStoreCapabilities {
+            write_probe: true,
+            ..ObjectStoreCapabilities::default()
+        };
+        assert_eq!(
+            classify_opendal_share_data(Err(StoreError::PermissionDenied), Ok(capabilities)),
+            Ok(OpenDalShareDataDetection::WritableEmpty),
+        );
+    }
+
+    #[test]
+    fn a_forbidden_descriptor_read_without_a_successful_write_probe_stays_read_only() {
+        for probe in [
+            Ok(ObjectStoreCapabilities::default()),
+            Err(StoreError::PermissionDenied),
+        ] {
+            assert_eq!(
+                classify_opendal_share_data(Err(StoreError::PermissionDenied), probe),
+                Ok(OpenDalShareDataDetection::ReadOnly),
+            );
+        }
     }
 
     #[test]

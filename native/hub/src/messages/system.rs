@@ -2,7 +2,7 @@ use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CastLibraryState, FileDialogFailure, LibraryOpenErrorKind, LibraryTaskKind,
+    CastLibraryState, FileDialogFailure, LibraryOpenErrorKind, LibraryTaskKind, MediaServerFailure,
     OpenLibraryFailureKind, RegisterLibraryFailureKind, RemoveLibraryRecordFailureKind,
     ScrobbleAuthenticationFailure,
 };
@@ -89,6 +89,10 @@ pub enum RequestFailureCause {
     /// Rune's file dialog could not read or change an item.
     FileDialogFailed {
         failure: FileDialogFailure,
+    },
+    /// Starting the media server or its LAN broadcast failed.
+    MediaServerFailed {
+        failure: MediaServerFailure,
     },
     /// The target does not implement the request for what it names, as the library of an item
     /// declares: asking again changes nothing.

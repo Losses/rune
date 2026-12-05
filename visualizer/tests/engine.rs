@@ -1,0 +1,232 @@
+//! Pure-CPU visualizer engine integration tests: frame snapshot streaming, built-in scene
+//! switching, pause/visibility gating, lab bindings, and inspection.
+
+use std::f32::consts::TAU;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use playback::pcm_tap::PcmTap;
+use rtrb::{Producer, RingBuffer};
+use visualizer::{
+    FrameSnapshot, LabCommand, Location, PcmInput, RUNTIME_TOML, Transport, Visualizer,
+    VisualizerInputs,
+};
+
+const SAMPLE_RATE: u32 = 48_000;
+
+struct Feeder {
+    producer: Producer<f32>,
+    samples_sent: u64,
+    started: Instant,
+    noise: u32,
+}
+
+impl Feeder {
+    fn pump(&mut self) {
+        let due = (self.started.elapsed().as_secs_f64() * f64::from(SAMPLE_RATE)) as u64;
+        while self.samples_sent < due {
+            let t = self.samples_sent as f32 / SAMPLE_RATE as f32;
+            self.noise = self
+                .noise
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let noise = (self.noise >> 16) as f32 / 65_536.0 - 0.5;
+            let beat = (-(t * 4.0).fract() * 6.0).exp();
+            let value = 0.8 * beat * (t * 110.0 * TAU).sin() + 0.05 * noise;
+            let _ = self.producer.push(value);
+            let _ = self.producer.push(value);
+            self.samples_sent += 1;
+        }
+    }
+}
+
+fn start() -> (Visualizer, Feeder, Arc<Mutex<Vec<FrameSnapshot>>>) {
+    let (producer, consumer) = RingBuffer::new(1 << 16);
+    let tap = PcmTap::new();
+    tap.restore_consumer(consumer);
+    tap.sample_rate().store(SAMPLE_RATE, Ordering::Relaxed);
+    tap.channels().store(2, Ordering::Relaxed);
+    let on_consumer_abandoned = {
+        let tap = Arc::clone(&tap);
+        move || tap.take_consumer()
+    };
+    let input = PcmInput {
+        consumer: tap.take_consumer().expect("PCM consumer"),
+        channels: tap.channels(),
+        sample_rate: tap.sample_rate(),
+        on_consumer_abandoned: Box::new(on_consumer_abandoned),
+    };
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&snapshots);
+    let visualizer = Visualizer::new();
+    visualizer.set_inputs(VisualizerInputs::Full);
+    visualizer.set_frame_listener(Some(Arc::new(move |snap| {
+        captured.lock().unwrap().push(snap);
+    })));
+    visualizer.start(input, 60).unwrap();
+    let feeder = Feeder {
+        producer,
+        samples_sent: 0,
+        started: Instant::now(),
+        noise: 0x1234_5678,
+    };
+    (visualizer, feeder, snapshots)
+}
+
+fn wait_for_frames(
+    feeder: &mut Feeder,
+    snapshots: &Arc<Mutex<Vec<FrameSnapshot>>>,
+    target_len: usize,
+) -> Vec<FrameSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        feeder.pump();
+        {
+            let guard = snapshots.lock().unwrap();
+            if guard.len() >= target_len {
+                return guard.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for frames");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn commands_before_start_are_errors() {
+    let visualizer = Visualizer::new();
+    visualizer.set_inputs(VisualizerInputs::Full);
+    assert!(visualizer.next_preset().is_err());
+    assert!(
+        visualizer
+            .load_preset(Location::Builtin("Armillary".into()))
+            .is_err()
+    );
+}
+
+#[test]
+fn frame_listener_receives_changing_snapshots() {
+    let (visualizer, mut feeder, snapshots) = start();
+    let frames = wait_for_frames(&mut feeder, &snapshots, 5);
+    assert_eq!(
+        visualizer.status().transport,
+        Some(Transport::FlutterShader)
+    );
+    let first = frames.first().unwrap();
+    let last = frames.last().unwrap();
+    assert_eq!(first.scene_name, "Armillary");
+    assert_eq!(first.spectrum.len(), 64);
+    assert_eq!(first.waveform.len(), 64);
+    assert!(last.time > first.time);
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn paused_music_and_hidden_window_hold_clock() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 3);
+
+    visualizer.set_playing(false);
+    thread::sleep(Duration::from_millis(80));
+    let count_paused = snapshots.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        snapshots.lock().unwrap().len() <= count_paused + 2,
+        "frames should settle when paused"
+    );
+
+    visualizer.set_playing(true);
+    let resumed_target = snapshots.lock().unwrap().len() + 3;
+    wait_for_frames(&mut feeder, &snapshots, resumed_target);
+
+    visualizer.set_visible(false);
+    thread::sleep(Duration::from_millis(80));
+    let count_hidden = snapshots.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        snapshots.lock().unwrap().len() <= count_hidden + 2,
+        "frames should settle when hidden"
+    );
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn missing_builtin_scene_keeps_running_and_reports_error() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 2);
+
+    assert!(
+        visualizer
+            .load_preset(Location::Builtin("Does Not Exist".into()))
+            .is_err()
+    );
+    let status = visualizer.status();
+    assert!(status.running);
+    assert_eq!(status.preset_name, "Armillary");
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn every_builtin_scene_steps_cleanly() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 2);
+    let names = [
+        "Armillary",
+        "Bellamy",
+        "CRT Wall",
+        "Emoji Tunnel",
+        "Growth",
+        "Neon Street",
+        "Paperclip",
+        "Torii Sea",
+    ];
+    for name in names {
+        snapshots.lock().unwrap().clear();
+        visualizer
+            .load_preset(Location::Builtin(name.into()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            feeder.pump();
+            if snapshots
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.scene_name == name)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out switching to {name}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(visualizer.status().last_error.is_none());
+    }
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn runtime_bindings_and_inspect_work() {
+    let (visualizer, mut feeder, snapshots) = start();
+    visualizer.set_inspecting(true);
+    wait_for_frames(&mut feeder, &snapshots, 4);
+
+    let inspect = visualizer.inspect().expect("inspect data");
+    assert_eq!(inspect.scene, "Armillary");
+
+    visualizer
+        .lab(LabCommand::RuntimeBindings(RUNTIME_TOML.to_string()))
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(visualizer.status().last_error.is_none());
+
+    visualizer
+        .lab(LabCommand::RuntimeBindings("invalid = [toml".to_string()))
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(visualizer.status().last_error.is_some());
+    let _ = Path::new("");
+    let _ = visualizer.stop();
+}

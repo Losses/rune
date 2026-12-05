@@ -126,6 +126,7 @@ pub(crate) async fn get_lyric_request(
         .song(&track)
         .await
         .map_err(|error| subsonic_request_error(binding, error))?;
+    binding.remember_song(&track, song.clone());
     let needs_extension = binding
         .probe()
         .extensions

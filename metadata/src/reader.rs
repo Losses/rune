@@ -63,10 +63,9 @@ pub fn get_metadata(
     Ok(legacy_tags(&tags, blacklist))
 }
 
-/// Read embedded lyrics through the same TagLib reader used by the library scanner.
-pub fn get_lyrics(fsio: &FsIo, path: &Path) -> Result<Option<String>> {
-    let mut tags = taglib::read_file(fsio, path, ReadFields::Tags)?.tags;
-    Ok([
+/// Extract embedded lyrics from already-read native tags.
+pub fn extract_lyrics(tags: &RawTagMap) -> Option<String> {
+    [
         "SYLT",
         "SYNCEDLYRICS",
         "SYNCED LYRICS",
@@ -75,8 +74,15 @@ pub fn get_lyrics(fsio: &FsIo, path: &Path) -> Result<Option<String>> {
     ]
     .into_iter()
     .find_map(|key| {
-        tags.remove(key)?
-            .into_iter()
+        tags.get(key)?
+            .iter()
             .find(|value| !value.trim().is_empty())
-    }))
+            .cloned()
+    })
+}
+
+/// Read embedded lyrics through the same TagLib reader used by the library scanner.
+pub fn get_lyrics(fsio: &FsIo, path: &Path) -> Result<Option<String>> {
+    let tags = taglib::read_file(fsio, path, ReadFields::Tags)?.tags;
+    Ok(extract_lyrics(&tags))
 }

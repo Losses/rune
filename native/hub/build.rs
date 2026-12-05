@@ -12,6 +12,8 @@ fn main() -> Result<()> {
     if let Ok("android") = target_os.as_ref().map(|x| &**x) {
         println!("cargo:rustc-link-lib=dylib=stdc++");
         println!("cargo:rustc-link-lib=c++_shared");
+        println!("cargo:rustc-cdylib-link-arg=-Wl,-z,max-page-size=16384");
+        println!("cargo:rustc-cdylib-link-arg=-Wl,-z,common-page-size=16384");
     }
 
     let build = BuildBuilder::all_build()?;

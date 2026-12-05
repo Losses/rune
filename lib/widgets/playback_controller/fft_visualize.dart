@@ -4,10 +4,13 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:provider/provider.dart';
 
 import '../../utils/settings_manager.dart';
 import '../../bindings/bindings.dart';
 import '../../constants/configurations.dart';
+import '../../providers/visualizer_tier.dart';
+import '../visualizer/engine/tier_frame_pace.dart';
 
 class FFTVisualizerRegistry {
   static final FFTVisualizerRegistry _instance =
@@ -91,9 +94,54 @@ class FFTBars extends ChangeNotifier {
   void changed() => notifyListeners();
 }
 
+/// How far the bars move towards the spectrum in [ticks] ticks, moving
+/// [step] of the way on each: one repaint after [ticks] ticks leaves them
+/// where [ticks] repaints would.
+double spectrumStep(double step, int ticks) =>
+    ticks == 1 ? step : 1 - pow(1 - step, ticks).toDouble();
+
+/// When the spectrum repaints. On T0 and T1 it repaints on the frames the
+/// visualizer draws on ([TierFramePace]): on a 60 Hz screen every third
+/// refresh on T0 and every second on T1, on the same frames as the scene. On
+/// T2 and T3 every tick repaints.
+class SpectrumPace {
+  SpectrumPace([TierFramePace? frames])
+    : _frames = frames ?? TierFramePace.shared;
+
+  final TierFramePace _frames;
+
+  /// The frame time of the last repaint, or a refresh before the first tick
+  /// after a start.
+  Duration? _since;
+
+  /// The tick of the frame at [frameTime] (its vsync time): if the spectrum
+  /// repaints on it, returns the refreshes of a [refreshRate] screen since
+  /// the last repaint, this one included, which the bars move by; returns
+  /// null for a tick it skips. [targetFps] is null where every tick repaints.
+  /// Between repaints the ticker may sleep (TierTickerSleep), so the
+  /// refreshes come from the frame times.
+  int? tick(Duration frameTime, int? targetFps, [double refreshRate = 60]) {
+    final period = Duration(microseconds: (1e6 / refreshRate).round());
+    final since = _since ??= frameTime - period;
+    if (targetFps != null && !_frames.due(frameTime, targetFps)) return null;
+    _since = frameTime;
+    if (targetFps == null) return 1;
+    return max(
+      1,
+      ((frameTime - since).inMicroseconds / period.inMicroseconds).round(),
+    );
+  }
+
+  /// Forgets the last repaint, for a ticker that starts again: its first
+  /// repaint moves the bars by the refreshes since it started.
+  void reset() => _since = null;
+}
+
 class FFTVisualizeState extends State<FFTVisualize>
     with SingleTickerProviderStateMixin {
   final _bars = FFTBars();
+  final _pace = SpectrumPace();
+  final _sleep = TierTickerSleep();
   SpectrumGlow? _glow;
   List<double> _targetFftValues = [];
   late final Ticker _ticker = createTicker(_onTick);
@@ -134,13 +182,32 @@ class FFTVisualizeState extends State<FFTVisualize>
       if (!_hasData) {
         _hasData = true;
         if (!_ticker.isTicking) {
+          _pace.reset();
           _ticker.start();
         }
       }
     });
   }
 
+  /// The frame rate the spectrum keeps to, or null to repaint every tick.
+  int? _targetFps() {
+    try {
+      final tier = context.read<VisualizerTierProvider>().effectiveTier;
+      return tier.number <= 1 ? TierProfile.forTier(tier).targetFps : null;
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   void _onTick(Duration elapsed) {
+    final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
+    final targetFps = _targetFps();
+    final refreshRate = screenRefreshRate(context);
+    final ticks = _pace.tick(frameTime, targetFps, refreshRate);
+    if (targetFps != null) {
+      _sleep.untilDue(_ticker, TierFramePace.shared, targetFps, refreshRate);
+    }
+    if (ticks == null) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastUpdateTime > 168) {
       final current = _bars.values;
@@ -150,6 +217,7 @@ class FFTVisualizeState extends State<FFTVisualize>
         // spectrum arrives.
         _bars.values = List.filled(current.length, 0.0);
         _bars.changed();
+        _sleep.cancel();
         _ticker.stop();
         return;
       }
@@ -158,7 +226,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       _hasData = false;
     }
 
-    _lerpedFftValues();
+    _lerpedFftValues(ticks);
     _bars.changed();
   }
 
@@ -178,6 +246,7 @@ class FFTVisualizeState extends State<FFTVisualize>
     _glow?.dispose();
     _fftSubscription?.cancel();
     _mildSpectrumSubscription?.cancel();
+    _sleep.cancel();
     _ticker.dispose();
     _bars.dispose();
     _registry.unregister(this);
@@ -205,7 +274,9 @@ class FFTVisualizeState extends State<FFTVisualize>
     );
   }
 
-  void _lerpedFftValues() {
+  /// Moves the bars towards the spectrum as [ticks] ticks of the per-tick
+  /// step would, so that a slower repaint keeps their speed.
+  void _lerpedFftValues(int ticks) {
     if (_targetFftValues.isEmpty) return;
 
     var current = _bars.values;
@@ -213,12 +284,9 @@ class FFTVisualizeState extends State<FFTVisualize>
       current = _bars.values = List.filled(_targetFftValues.length, 0.0);
     }
 
+    final t = spectrumStep(_mildSpectrum ? 0.08 : 0.2, ticks);
     for (int i = 0; i < current.length; i++) {
-      current[i] = ui.lerpDouble(
-        current[i],
-        _targetFftValues[i],
-        _mildSpectrum ? 0.08 : 0.2,
-      )!;
+      current[i] = ui.lerpDouble(current[i], _targetFftValues[i], t)!;
     }
   }
 }
@@ -294,6 +362,11 @@ class SpectrumGlow {
   /// The columns on each side that lib/shaders/spectrum_glow.frag can take
   /// in.
   static const int maxReach = 72;
+
+  /// The reads lib/shaders/spectrum_glow.frag holds room for, four to an
+  /// entry of its arrays: the middle column, then [maxReach] columns on each
+  /// side two to a read, rounded up to whole entries.
+  static const int _glowReads = 40;
 
   /// lib/shaders/spectrum_bars.frag, the first pass.
   final ui.FragmentShader _barsShader;
@@ -382,21 +455,40 @@ class SpectrumGlow {
       'The glow blurs $maxReach columns across at most, but a resolution of '
       '$resolution needs $columnReach.',
     );
-    var weights = 0.0;
-    for (int offset = -columnReach; offset <= columnReach; offset++) {
-      weights += exp(-0.5 * pow(offset / columnSigma, 2));
+    // The weights of the columns 0..columnReach from the middle, and the
+    // reads that take them: the middle column alone, then each pair of
+    // neighbours (2k - 1, 2k) on either side in one bilinear read at the point
+    // where their weights balance (a last column without a neighbour is read
+    // alone, at its own middle).
+    final weights = [
+      for (int offset = 0; offset <= columnReach; offset++)
+        exp(-0.5 * pow(offset / columnSigma, 2)),
+    ];
+    final total =
+        weights[0] + 2 * weights.skip(1).fold<double>(0.0, (a, b) => a + b);
+    final pairs = (columnReach + 1) ~/ 2;
+    _glowShader
+      ..setFloat(0, 0.0)
+      ..setFloat(_glowReads, weights[0] / total);
+    for (int i = 1; i < _glowReads; i++) {
+      final near = 2 * i - 1;
+      final far = 2 * i;
+      final wNear = near <= columnReach ? weights[near] : 0.0;
+      final wFar = far <= columnReach ? weights[far] : 0.0;
+      final w = wNear + wFar;
+      _glowShader
+        ..setFloat(i, w > 0 ? (near * wNear + far * wFar) / w : 0.0)
+        ..setFloat(_glowReads + i, w / total);
     }
     _glowShader
-      ..setFloat(0, color.r * alpha)
-      ..setFloat(1, color.g * alpha)
-      ..setFloat(2, color.b * alpha)
-      ..setFloat(3, alpha)
-      ..setFloat(4, width.toDouble())
-      ..setFloat(5, height.toDouble())
-      ..setFloat(6, columnSigma)
-      ..setFloat(7, columnReach.toDouble())
-      ..setFloat(8, 1 / weights)
-      ..setImageSampler(0, columns);
+      ..setFloat(2 * _glowReads, color.r * alpha)
+      ..setFloat(2 * _glowReads + 1, color.g * alpha)
+      ..setFloat(2 * _glowReads + 2, color.b * alpha)
+      ..setFloat(2 * _glowReads + 3, alpha)
+      ..setFloat(2 * _glowReads + 4, width.toDouble())
+      ..setFloat(2 * _glowReads + 5, height.toDouble())
+      ..setFloat(2 * _glowReads + 6, pairs.toDouble());
+    _glowShader.setImageSampler(0, columns, filterQuality: FilterQuality.low);
     final glowRecorder = ui.PictureRecorder();
     Canvas(glowRecorder).drawRect(source, Paint()..shader = _glowShader);
     final glowPicture = glowRecorder.endRecording();

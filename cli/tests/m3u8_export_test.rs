@@ -204,7 +204,7 @@ fn mix_export_to_a_relative_path_names_the_tracks_from_any_folder() -> Result<()
 #[tokio::test]
 async fn recommend_export_preserves_rank_for_a_relative_library() -> Result<()> {
     let library = Library::scanned()?;
-    library.succeed(&library.root, &["Music", "analyze", "-c", "cpu"])?;
+    library.succeed(&library.root, &["Music", "analyze"])?;
     let music = library.root.join("Music");
     let db = connect_main_db(
         &FsIo::new(),

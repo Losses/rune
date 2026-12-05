@@ -8,10 +8,12 @@ let
   # Pinned toolchains. Bump these two lines to upgrade Rust / Flutter;
   # `nix flake update` alone will NOT move them.
   rustVersion = "1.98.1";
-  flutterPkg = pkgs.flutter347;
+  flutterPkg = pkgs.flutter350;
 
   # rinf code generator, pinned to the rinf version in native/hub/Cargo.toml.
   rinfCli = import ../packages/rinf-cli.nix { inherit pkgs; };
+
+  pkgConfigShim = pkgs.callPackage ../packages/pkg-config-shim.nix { };
 
   rustToolchain = rust-bin.stable.${rustVersion}.default.override {
     extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
@@ -91,6 +93,7 @@ pkgs.mkShell {
     rinfCli
     yq
     openssl
+    pkgConfigShim
     pkg-config
     flutterPkg
     android-studio
@@ -144,13 +147,18 @@ pkgs.mkShell {
     alias ls=eza
     alias find=fd
     flutter config --jdk-dir "${pinnedJDK}"
-    # The visualizer's wgpu loads the Vulkan loader at run time; without it no
-    # GPU adapter is found and it cannot draw.
+    # Flutter's graphics backend loads the Vulkan loader at run time; without it
+    # it cannot draw.
     export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (with pkgs; [ wayland fontconfig libxkbcommon libx11 libGL vulkan-loader ])}:$LD_LIBRARY_PATH
     # Keep user-installed cargo binaries (protoc-gen-prost, ...) reachable,
     # but AFTER the Nix toolchain so they can never shadow it (the Nix rinf
     # intentionally shadows the broken prebuilt one in ~/.cargo/bin).
     export PATH="$PATH:$HOME/.cargo/bin:$HOME/.pub-cache/bin"
+
+    # Native-assets build hooks only see NIX_-prefixed variables; the
+    # pkg-config shim reads the search path back from this one. The devshell
+    # serves the target role, so the populated list is _FOR_TARGET.
+    export NIX_RUNE_PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_TARGET''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
     # mkShell accumulates -isystem flags from every (transitive) input with
     # heavy duplication; past a certain size gcc fails to spawn cc1/collect2
@@ -195,6 +203,15 @@ pkgs.mkShell {
       export I686_LINUX_ANDROID_OPENSSL_DIR="${prebuiltOpenSSL}/x86"
       export X86_64_LINUX_ANDROID_OPENSSL_DIR="${prebuiltOpenSSL}/x86_64"
 
+      # Gradle 9 refuses to configure a project whose directory is read-only,
+      # and the Nix Flutter SDK lives in the read-only store. Give
+      # :integration_test a writable copy; android/settings.gradle picks it up
+      # through this variable.
+      export RUNE_NIX_INTEGRATION_TEST_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/rune/flutter-integration-test-android"
+      rm -rf "$RUNE_NIX_INTEGRATION_TEST_DIR"
+      mkdir -p "$RUNE_NIX_INTEGRATION_TEST_DIR"
+      cp -rL --no-preserve=mode "${flutterPkg}/packages/integration_test/android/." "$RUNE_NIX_INTEGRATION_TEST_DIR/"
+
       export PATH="${toolchainBinPath}:${androidSdk}/share/android-sdk/platform-tools:${androidSdk}/share/android-sdk/tools:${androidSdk}/share/android-sdk/tools/bin:$PATH"
       echo "Android environment is ready."
     }
@@ -204,6 +221,7 @@ pkgs.mkShell {
       if [ -n "$_NATIVE_PATH" ]; then export PATH=$_NATIVE_PATH && unset _NATIVE_PATH; fi
       unset ANDROID_NDK_ROOT ANDROID_NDK_PATH CMAKE_TOOLCHAIN_FILE CFLAGS BINDGEN_EXTRA_CLANG_ARGS RUSTFLAGS GRADLE_OPTS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR
       unset ARMV7_LINUX_ANDROIDEABI_OPENSSL_DIR AARCH64_LINUX_ANDROID_OPENSSL_DIR I686_LINUX_ANDROID_OPENSSL_DIR X86_64_LINUX_ANDROID_OPENSSL_DIR
+      unset RUNE_NIX_INTEGRATION_TEST_DIR
       echo "Native environment restored."
     }
     export -f setup_android_env teardown_android_env

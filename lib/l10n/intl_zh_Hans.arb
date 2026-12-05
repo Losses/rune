@@ -114,16 +114,20 @@
   "@axiomDesign": {
     "description": "支持本项目的设计研究机构。您应保留原名，不作翻译。"
   },
-  "computingDevice": "计算设备",
-  "@computingDevice": {
-    "description": "一个设置条目标题，允许用户选择负责执行音频分析任务的硬件设备。"
-  },
-  "computingDeviceSubtitle": "选择 GPU 或 CPU 以获得更快或更高效的处理。",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
+  "gpuScore": "GPU 性能分数",
+  "@gpuScore": {},
+  "gpuTier": "GPU 性能档位",
+  "@gpuTier": {},
+  "gpuTierValue": "第 {tier} 档",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "performanceLevel": "性能水平",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "选择要同时运行的任务量。",
@@ -257,6 +261,10 @@
   "albumCoversCollected": " 张专辑封面已收集",
   "@albumCoversCollected": {
     "description": "扫描等待界面上的提示文字，告知用户已扫描到多少张专辑封面。"
+  },
+  "tracksIndexedReconciling": " 首曲目已索引，正在整合媒体库",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
   },
   "editPlaylist": "编辑播放列表",
   "@editPlaylist": {
@@ -1400,44 +1408,6 @@
   "@visualizerScenesSubtitle": {
     "description": "可视化场景设置项的副标题。"
   },
-  "visualizerSceneImported": "已导入 {name}",
-  "@visualizerSceneImported": {
-    "description": "导入可视化场景文件后的通知。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "无法导入 {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "文件不是可视化场景时的通知，下方附英文原因。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "可视化效果没有响应",
-  "@visualizerNoAnswer": {
-    "description": "可视化效果没有答复时，显示在场景导入失败下方的原因。"
-  },
-  "visualizerDeleteScene": "删除场景",
-  "@visualizerDeleteScene": {
-    "description": "删除已导入的可视化场景的按钮与对话框标题。"
-  },
-  "visualizerDeleteSceneConfirm": "删除 {name}？重新导入它的场景文件即可恢复。",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "确认删除已导入可视化场景的对话框正文。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "可视化",
   "@visualizer": {
     "description": "可视化设置页与打开它的导航项的标题，也是可视化可用时封面墙按钮的名称。"
@@ -1654,6 +1624,25 @@
   "requestPublicKeyMismatch": "设备密钥与指纹不匹配",
   "requestRegistrationConflict": "此指纹对应的设备已注册",
   "peerMetadataSyncRetrying": "资料库同步中断，正在重试…",
+  "peerMetadataSyncProgress": "正在同步 {applied} / {total} 个项目",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "正在同步 {applied} 个项目",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "正在重新连接到 {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1736,6 +1725,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "正在同步远端 Rune 媒体库",
   "shareLibraryModeSubtitle": "Rune 会将您的媒体索引存储在哪里？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1883,6 +1873,52 @@
   "recentlyPlayed": "最近播放",
   "forYou": "为您推荐",
   "mixesLibraryHomeSubtitle": "发现为您推荐的 Mix 和您保存的 Mix",
-  "onlineLyricsNotice": "此媒体库歌曲的歌词来自 LRCLIB（lrclib.net），这是一个免费、开放的歌词数据库。开启后，Rune 会将每首歌曲的标题、艺术家、专辑和时长发送给 LRCLIB 以查找歌词，不会发送其他任何信息。",
-  "lookUpLyricsOnLrclib": "在 LRCLIB 上查找歌词"
+  "onlineLyrics": "在线歌词",
+  "onlineLyricsSubtitle": "曲目本身没有歌词时从 LRCLIB（lrclib.net）查找歌词。会发送每首曲目的标题、艺术家、专辑和时长，不会发送其他信息。",
+  "mediaServerPortInUse": "端口 {port} 已被其他应用或 Rune 窗口占用。关闭该程序后，再重新开启媒体服务器。",
+  "mediaServerStartFailed": "媒体服务器无法启动。请检查网络设置，然后重试。",
+  "broadcastPortInUse": "端口 {port} 已被其他应用占用，无法在局域网广播此设备。其他设备仍可通过地址连接。关闭该应用后，再重新开启广播。",
+  "broadcastStartFailed": "无法在局域网广播此设备。请检查网络连接，然后重试。",
+  "databaseMaintenance": "数据库维护",
+  "@databaseMaintenance": {
+    "description": "压缩并清理音乐库数据库的实验室设置卡片标题。"
+  },
+  "databaseMaintenanceDescription": "缩小过大的封面图片、精简旧式元数据来源记录，并回收数据库未使用的空间。可随时重复运行；未来的清理流程也会在此运行。",
+  "@databaseMaintenanceDescription": {
+    "description": "实验室设置中数据库维护卡片的说明。"
+  },
+  "databaseMaintenanceRun": "运行维护",
+  "@databaseMaintenanceRun": {
+    "description": "启动数据库维护流程的按钮。"
+  },
+  "databaseMaintenanceRunning": "正在运行维护...",
+  "@databaseMaintenanceRunning": {
+    "description": "数据库维护运行期间显示的进度文本。"
+  },
+  "databaseMaintenanceResult": "已优化封面：{covers}\n已精简元数据行：{provenance}\n数据库大小：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "维护完成后显示的摘要：封面数、精简的元数据行数，以及前后的数据库大小。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "已使用 VACUUM 回收未使用空间。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "运行 VACUUM 时附加到维护结果的文本。"
+  },
+  "databaseMaintenanceVacuumSkipped": "已跳过 VACUUM，部分未使用空间可能仍保留。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "未运行 VACUUM 时附加到维护结果的文本。"
+  }
 }

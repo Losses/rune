@@ -5,11 +5,9 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 import 'package:reorderables/reorderables.dart';
 
-import '../../../utils/dialogs/unavailable_dialog_on_band.dart';
 import '../../../providers/visualizer_scenes.dart';
 import '../../../utils/build_draggable_feedback.dart';
 import '../../../utils/l10n.dart';
-import '../../../utils/rune_log.dart';
 import '../../../utils/visualizer_supported.dart';
 import '../../../widgets/pointer_type.dart';
 import '../../../widgets/settings/settings_block_title.dart';
@@ -90,18 +88,6 @@ class VisualizerScenesSetting extends StatelessWidget {
                                   ),
                                 ),
                               ),
-                              if (scene.imported)
-                                Tooltip(
-                                  message: s.visualizerDeleteScene,
-                                  child: IconButton(
-                                    icon: const Icon(Symbols.delete),
-                                    onPressed: () => _confirmDelete(
-                                      context,
-                                      provider,
-                                      scene,
-                                    ),
-                                  ),
-                                ),
                               Icon(
                                 Symbols.drag_indicator,
                                 color: theme.resources.textFillColorSecondary,
@@ -119,42 +105,4 @@ class VisualizerScenesSetting extends StatelessWidget {
       ),
     );
   }
-
-  // An imported scene is gone once deleted, until its file is imported again.
-  Future<void> _confirmDelete(
-    BuildContext context,
-    VisualizerScenesProvider provider,
-    VisualizerScene scene,
-  ) async {
-    final confirmed = await showDeleteSceneDialog(context, scene.name);
-    if (confirmed != true) return;
-    final error = await provider.removeScene(scene);
-    if (error != null) {
-      error$('Failed to delete the scene ${scene.name}: $error');
-    }
-  }
-}
-
-/// Asks before deleting the imported scene called [name].
-Future<bool?> showDeleteSceneDialog(BuildContext context, String name) {
-  final s = S.of(context);
-  return showDialog<bool>(
-    context: context,
-    builder: (context) => ScrollableDialogFrame(
-      child: ContentDialog(
-        title: Text(s.visualizerDeleteScene),
-        content: Text(s.visualizerDeleteSceneConfirm(name)),
-        actions: [
-          FilledButton(
-            child: Text(s.delete),
-            onPressed: () => Navigator.pop(context, true),
-          ),
-          Button(
-            child: Text(s.cancel),
-            onPressed: () => Navigator.pop(context, false),
-          ),
-        ],
-      ),
-    ),
-  );
 }

@@ -1,47 +1,23 @@
 //! Scene switches that are not a cut: the old scene fades to black and the new one fades in, or the
 //! old picture dissolves into the new scene, or one of the strong ones: a flash of the theme
 //! colour, a glitch, a hard mosaic. While a transition runs, scenes draw into an
-//! intermediate texture and one fullscreen pass (`transition.wgsl`) writes the output from it;
+//! intermediate target and the Flutter composite pass applies the transition;
 //! when none runs, nothing extra is drawn or held.
 //!
 //! The same passes also dress a camera cut inside one scene (see [`Dressed`]): the picture before
-//! the cut is the old one and the scene drawing on after it is the new one. A scene that lets
-//! cuts be dressed keeps the last frame in a texture (see [`Plan::Keep`]); one that does not pays
-//! nothing.
+//! the cut is the old one and the scene drawing on after it is the new one.
 //!
-//! This module owns the GPU side and the arithmetic of the phases. The [`crate::pipeline`] decides
+//! This module owns the arithmetic and state of the phases. [`crate::engine`] decides
 //! when scenes are installed, since that needs the scene.
 
 use std::cell::Cell;
 
 use crate::bind::CourseBinds;
 use crate::course::{Course, Phrase};
-use crate::covers::{Cell as CoverCell, SHARP};
 use crate::scene::{MusicValues, Scene};
-use wgpu::AddressMode;
-use wgpu::BindingResource;
-use wgpu::BindingType;
-use wgpu::BufferBindingType;
-use wgpu::BufferUsages;
-use wgpu::Color;
-use wgpu::ColorWrites;
-use wgpu::FilterMode;
-use wgpu::LoadOp;
-use wgpu::SamplerBindingType;
-use wgpu::ShaderSource;
-use wgpu::ShaderStages;
-use wgpu::StoreOp;
-use wgpu::TextureDimension;
-use wgpu::TextureFormat;
-use wgpu::TextureSampleType;
-use wgpu::TextureUsages;
-use wgpu::TextureViewDimension;
-
-/// The pass and, appended, the cut-in it draws for one of its kinds.
-const SHADER: &str = concat!(include_str!("transition.wgsl"), include_str!("cutin.wgsl"));
 
 /// How a scene switch looks. They are chosen by `crate::switching`; a cut is what
-/// [`crate::pipeline::Pipeline::install`] does and only the placeholder of a scene built ahead
+/// [`crate::engine::Engine::install`] does and only the placeholder of a scene built ahead
 /// names it.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,6 +629,7 @@ impl Dressed {
     }
 
     /// How far the course is, 0 to 1 over the whole of it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn progress(&self, seconds: f64) -> f32 {
         let Durations { out, into } = self.durations;
         let whole = if self.kind.goes_out_and_in() {
@@ -665,12 +642,11 @@ impl Dressed {
 }
 
 /// How a scene that lets its cuts be dressed has been asked to dress the next one, when the lab
-/// asks for it (see [`crate::pipeline::Pipeline::cut_dressed`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// asks for it (see [`crate::engine::Engine::cut_dressed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Forced {
+    #[default]
     None,
-    /// Waiting for a frame to be kept, so that the cut has a picture before it.
-    Wanted(Transition),
     /// The director was told to cut: the cut of the next frame is dressed like this.
     Armed(Transition),
 }
@@ -686,22 +662,15 @@ pub struct Running {
     pub pending: Option<Scene>,
 }
 
-/// The transition pass and the textures it needs while one runs.
+/// The transition state machine and uniform computation for the Flutter composite pass.
+#[derive(Default)]
 pub struct Transitions {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
-    format: wgpu::TextureFormat,
-    /// The cover of the song playing, as the bytes of its sharp copy (not decoded from sRGB,
-    /// since the frames are blended as bytes), for the band of a cut-in. A pixel until there is
-    /// a cover, so that no cover costs nothing.
-    cover: wgpu::Texture,
-    cover_view: wgpu::TextureView,
     has_cover: bool,
-    sampler: wgpu::Sampler,
     pub running: Option<Running>,
-    targets: Option<Targets>,
-    /// Whether the dissolve's picture was drawn into the held texture since it was asked for.
+    active: bool,
+    held: bool,
+    kept: bool,
+    /// Whether the dissolve's picture was captured since it was asked for.
     captured: Cell<bool>,
     /// The transition that dresses a camera cut, while it plays.
     pub dressed: Option<Dressed>,
@@ -716,198 +685,25 @@ pub struct Transitions {
     pub overlay: Option<OverlayRun>,
 }
 
-/// The textures of a running transition.
-struct Targets {
-    size: (u32, u32),
-    fresh: (wgpu::Texture, wgpu::TextureView),
-    held: Option<(wgpu::Texture, wgpu::TextureView)>,
-    group: wgpu::BindGroup,
-    /// Whether `held` has the frame before (see [`Transitions::keep`]).
-    kept: bool,
+/// CPU-computed parameters for the Flutter transition/composite pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TransitionUniforms {
+    pub kind: u32,
+    pub progress: f32,
+    pub seed: u32,
+    pub color: [f32; 4],
+    pub cutin: [f32; 4],
+    pub extra: [f32; 4],
 }
 
 impl Transitions {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: ShaderStages::FRAGMENT,
-            ty,
-            count: None,
-        };
-        let texture = BindingType::Texture {
-            sample_type: TextureSampleType::Float { filterable: false },
-            view_dimension: TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("transition"),
-            entries: &[
-                entry(
-                    0,
-                    BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-                entry(1, texture),
-                entry(2, texture),
-                entry(
-                    3,
-                    BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                entry(4, BindingType::Sampler(SamplerBindingType::Filtering)),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("transition"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("transition"),
-            source: ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("transition"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("transition"),
-            size: UNIFORM_SIZE,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let cover = cover_texture(device, 1);
-        let cover_view = cover.create_view(&Default::default());
-        // The cover pans past its edge while the band holds: mirrored there.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("transition cover"),
-            address_mode_u: AddressMode::MirrorRepeat,
-            address_mode_v: AddressMode::MirrorRepeat,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..Default::default()
-        });
-        Self {
-            pipeline,
-            layout,
-            uniform,
-            format,
-            cover,
-            cover_view,
-            has_cover: false,
-            sampler,
-            running: None,
-            targets: None,
-            captured: Cell::new(false),
-            dressed: None,
-            forced: Forced::None,
-            lab_cuts: None,
-            punch: None,
-            overlay: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// The cover of the song playing for the band of a cut-in, from its sharp copy (none: the
-    /// band shows a close crop of the old scene in the theme colour).
-    pub fn set_cover(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        cell: Option<&CoverCell>,
-    ) {
-        self.has_cover = cell.is_some_and(|cell| cell.has_cover);
-        let Some(cell) = cell.filter(|cell| cell.has_cover) else {
-            return;
-        };
-        if self.cover.width() != SHARP {
-            self.cover = cover_texture(device, SHARP);
-            self.cover_view = self.cover.create_view(&Default::default());
-            // The textures of a transition under way (or of one kept for a dressed cut) are
-            // bound with the pixel; they are bound again with the cover.
-            let group = self
-                .targets
-                .as_ref()
-                .map(|targets| self.bind(device, &targets.fresh.1, targets.held.as_ref()));
-            if let (Some(targets), Some(group)) = (&mut self.targets, group) {
-                targets.group = group;
-            }
-        }
-        queue.write_texture(
-            self.cover.as_image_copy(),
-            &cell.sharp,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(SHARP * 4),
-                rows_per_image: Some(SHARP),
-            },
-            wgpu::Extent3d {
-                width: SHARP,
-                height: SHARP,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-
-    /// The bind group of the pass over `fresh` and `held` (none: `fresh` is bound for both).
-    fn bind(
-        &self,
-        device: &wgpu::Device,
-        fresh: &wgpu::TextureView,
-        held: Option<&(wgpu::Texture, wgpu::TextureView)>,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("transition"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(fresh),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(held.map_or(fresh, |held| &held.1)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&self.cover_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
+    /// Whether a cover for the song playing is available for a cut-in band.
+    pub fn set_cover(&mut self, has_cover: bool) {
+        self.has_cover = has_cover;
     }
 
     /// Whether the picture of a dissolve was held (see [`Plan::Capture`]).
@@ -924,7 +720,9 @@ impl Transitions {
 
     /// The transition is over, or never was: nothing is held any more.
     pub fn end(&mut self) -> Option<Scene> {
-        self.targets = None;
+        self.active = false;
+        self.held = false;
+        self.kept = false;
         self.dressed = None;
         self.punch = None;
         self.overlay = None;
@@ -932,129 +730,54 @@ impl Transitions {
         self.running.take().and_then(|running| running.pending)
     }
 
-    /// The textures of `size`, for a frame of `plan`: created when the transition starts (or the
-    /// size changed) and dropped when it ends.
-    pub fn prepare(&mut self, device: &wgpu::Device, size: (u32, u32), plan: Plan) {
+    /// Update held-frame tracking for `plan`.
+    pub fn prepare(&mut self, plan: Plan) {
         if plan == Plan::None {
-            self.targets = None;
+            self.active = false;
+            self.held = false;
+            self.kept = false;
             return;
         }
-        let needs_held = plan.needs_held();
-        if let Some(targets) = &self.targets
-            && targets.size == size
-            && (targets.held.is_some() || !needs_held)
-        {
-            return;
+        self.active = true;
+        if plan.needs_held() {
+            self.held = true;
         }
-        let make = |label| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: self.format,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC
-                    | TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&Default::default());
-            (texture, view)
-        };
-        let fresh = make("transition fresh");
-        let held = needs_held.then(|| make("transition held"));
-        let group = self.bind(device, &fresh.1, held.as_ref());
-        self.targets = Some(Targets {
-            size,
-            fresh,
-            held,
-            group,
-            kept: false,
-        });
     }
 
     /// Whether the frame before is held, for a cut to be dressed with it.
     pub fn has_kept(&self) -> bool {
-        self.targets.as_ref().is_some_and(|targets| targets.kept)
+        self.active && self.kept
     }
 
     /// The course of the dressed cut is over: the picture held is the one before the cut, not
     /// the frame before.
     pub fn forget_kept(&mut self) {
-        if let Some(targets) = &mut self.targets {
-            targets.kept = false;
-        }
+        self.kept = false;
     }
 
     /// After a frame of [`Plan::Keep`] (or of a punch or an overlay, which draw over
-    /// the live frame as well, see [`Plan::is_live`]): hold what the scene drew, for a cut in the
-    /// next frame.
-    pub fn keep(&mut self, encoder: &mut wgpu::CommandEncoder, plan: Plan) {
-        let Some(targets) = &mut self.targets else {
-            return;
-        };
-        let (true, Some(held)) = (plan.is_live(), &targets.held) else {
-            return;
-        };
-        encoder.copy_texture_to_texture(
-            targets.fresh.0.as_image_copy(),
-            held.0.as_image_copy(),
-            wgpu::Extent3d {
-                width: targets.size.0,
-                height: targets.size.1,
-                depth_or_array_layers: 1,
-            },
-        );
-        targets.kept = true;
-    }
-
-    /// Where the scene draws in a frame of `plan`: the output itself without a transition,
-    /// else the texture the pass reads (the held one in a dissolve's first frame).
-    pub fn scene_target<'a>(
-        &'a self,
-        plan: Plan,
-        output: &'a wgpu::TextureView,
-    ) -> &'a wgpu::TextureView {
-        let Some(targets) = &self.targets else {
-            return output;
-        };
-        match (plan, &targets.held) {
-            (Plan::None, _) => output,
-            (Plan::Capture, Some(held)) => {
-                self.captured.set(true);
-                &held.1
-            }
-            _ => &targets.fresh.1,
+    /// the live frame as well, see [`Plan::is_live`]): mark what the scene drew as held.
+    pub fn keep(&mut self, plan: Plan) {
+        if self.active && self.held && plan.is_live() {
+            self.kept = true;
         }
     }
 
-    /// The pass of `plan` into `output`, which writes the frame's end timestamp (query 1) in
-    /// `timestamps`, where there is one. `tint` is the colour a flash floods the screen with, in
-    /// the output's bytes (see [`flood_color`]); `accent` (linear) is the theme colour that a
-    /// cut-in draws in. Nothing for [`Plan::None`].
-    pub fn composite(
+    /// Compute the uniform parameters of `plan` for the composite pass. `tint` is the colour a
+    /// flash floods the screen with, in the output's bytes (see [`flood_color`]); `accent`
+    /// (linear) is the theme colour that a cut-in draws in. `None` for [`Plan::None`].
+    pub fn uniforms(
         &self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
         (plan, tint): (Plan, [f32; 3]),
         accent: Option<[f32; 3]>,
-        timestamps: Option<&wgpu::QuerySet>,
-    ) {
-        let Some(targets) = &self.targets else {
-            return;
-        };
+    ) -> Option<TransitionUniforms> {
+        if !self.active && plan == Plan::None {
+            return None;
+        }
         let black = [0.0, 0.0, 0.0];
         let mut params = Params::default();
         let (kind, progress, seed, color) = match plan {
-            Plan::None => return,
-            // Nothing of a fade, shown as it is.
+            Plan::None => return None,
             Plan::Keep => (KIND_FADE, 0.0, 0, black),
             Plan::Fade(amount) => (KIND_FADE, amount, 0, black),
             Plan::FlashRise(amount) => {
@@ -1067,8 +790,10 @@ impl Transitions {
                 params.extra = flash_wash(accent);
                 (KIND_FLASH_HELD, amount, 0, tint)
             }
-            // The held picture is also what `fresh` reads as in this frame; the pass shows it.
-            Plan::Capture => (KIND_DISSOLVE, 0.0, 0, black),
+            Plan::Capture => {
+                self.captured.set(true);
+                (KIND_DISSOLVE, 0.0, 0, black)
+            }
             Plan::Dissolve(progress) => (KIND_DISSOLVE, progress, 0, black),
             Plan::Glitch(progress, seed) => {
                 let step = glitch_step(progress, seed);
@@ -1077,7 +802,6 @@ impl Transitions {
                 (KIND_GLITCH, progress, step.pattern, theme)
             }
             Plan::Mosaic(progress, seed) => {
-                // A switch: its course is worked out in the shader from the progress.
                 params.extra = [0.0, 0.0, 0.0, 0.0];
                 let theme = accent.unwrap_or(FALLBACK_ACCENT).map(encode_srgb);
                 (KIND_MOSAIC, progress, seed, theme)
@@ -1085,13 +809,10 @@ impl Transitions {
             Plan::Overlay(frame) => {
                 let theme = accent.unwrap_or(FALLBACK_ACCENT).map(encode_srgb);
                 match frame.kind {
-                    // Wide tears of the live picture that jump with the beat; the
-                    // accent of the beat in the progress.
                     Overlay::Glitch => {
                         params.extra = [frame.amount, frame.beats, frame.linear, 1.0];
                         (KIND_GLITCH, frame.accent, frame.seed, theme)
                     }
-                    // Big hard blocks that hit a region on the beat.
                     Overlay::Mosaic => {
                         params.extra = [1.0, frame.amount, frame.beats, frame.linear];
                         (KIND_MOSAIC, frame.accent, frame.seed, theme)
@@ -1121,64 +842,28 @@ impl Transitions {
             }
         };
         params.color = [color[0], color[1], color[2], 1.0];
-        queue.write_buffer(&self.uniform, 0, &params.bytes(kind, progress, seed));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("transition"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: LoadOp::Clear(Color::BLACK),
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timestamps.map(|query_set| wgpu::RenderPassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(1),
-            }),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &targets.group, &[]);
-        pass.draw(0..3, 0..1);
+        Some(TransitionUniforms {
+            kind,
+            progress,
+            seed,
+            color: params.color,
+            cutin: params.cutin,
+            extra: params.extra,
+        })
     }
 }
 
-/// The texture of the cover for a cut-in's band, `side` by `side`.
-fn cover_texture(device: &wgpu::Device, side: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("transition cover"),
-        size: wgpu::Extent3d {
-            width: side,
-            height: side,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-/// `kind` in `transition.wgsl`.
-const KIND_FADE: u32 = 0;
-const KIND_DISSOLVE: u32 = 1;
-const KIND_FLASH: u32 = 2;
-const KIND_GLITCH: u32 = 3;
-const KIND_MOSAIC: u32 = 4;
-const KIND_FADE_HELD: u32 = 5;
-const KIND_FLASH_HELD: u32 = 6;
-const KIND_CUTIN: u32 = 7;
-const KIND_PUNCH: u32 = 8;
-const KIND_FLASH_RISE: u32 = 9;
-/// Bytes of `struct Transition`: the kind, progress and seed, a word of padding, and three vec4f.
-const UNIFORM_SIZE: u64 = 64;
+/// Kind constants matching the shader transition modes.
+pub const KIND_FADE: u32 = 0;
+pub const KIND_DISSOLVE: u32 = 1;
+pub const KIND_FLASH: u32 = 2;
+pub const KIND_GLITCH: u32 = 3;
+pub const KIND_MOSAIC: u32 = 4;
+pub const KIND_FADE_HELD: u32 = 5;
+pub const KIND_FLASH_HELD: u32 = 6;
+pub const KIND_CUTIN: u32 = 7;
+pub const KIND_PUNCH: u32 = 8;
+pub const KIND_FLASH_RISE: u32 = 9;
 
 /// The theme colour (linear) of a cut-in when the app has not told one: a calm blue.
 const FALLBACK_ACCENT: [f32; 3] = [0.08, 0.25, 0.8];
@@ -1245,22 +930,6 @@ struct Params {
     extra: [f32; 4],
 }
 
-impl Params {
-    /// The bytes of `struct Transition`.
-    fn bytes(&self, kind: u32, progress: f32, seed: u32) -> [u8; UNIFORM_SIZE as usize] {
-        let mut bytes = [0; UNIFORM_SIZE as usize];
-        bytes[0..4].copy_from_slice(&kind.to_le_bytes());
-        bytes[4..8].copy_from_slice(&progress.to_le_bytes());
-        bytes[8..12].copy_from_slice(&seed.to_le_bytes());
-        for (at, vec) in [(16, self.color), (32, self.cutin), (48, self.extra)] {
-            for (i, v) in vec.iter().enumerate() {
-                bytes[at + 4 * i..at + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        bytes
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::ops;
@@ -1271,20 +940,6 @@ mod tests {
             Self::with(CourseBinds::default(), kind, start, phrase, music)
         }
     }
-    impl Transitions {
-        /// Whether any texture is held (none should be once a transition is over).
-        pub fn holds_textures(&self) -> bool {
-            self.targets.is_some()
-        }
-
-        /// Whether a picture is held besides the scene's frame.
-        pub fn has_held(&self) -> bool {
-            self.targets
-                .as_ref()
-                .is_some_and(|targets| targets.held.is_some())
-        }
-    }
-
     use super::*;
 
     #[test]
@@ -1405,27 +1060,6 @@ mod tests {
             style = style.next();
         }
         assert_eq!(style, CutInStyle::default());
-    }
-
-    #[test]
-    fn the_uniform_keeps_each_vector_where_the_shader_reads_it() {
-        let params = Params {
-            color: [1.0, 2.0, 3.0, 4.0],
-            cutin: [5.0, 6.0, 7.0, 8.0],
-            extra: [9.0, 10.0, 11.0, 12.0],
-        };
-        let bytes = params.bytes(KIND_CUTIN, 0.5, 7);
-        let word = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        assert_eq!(
-            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            KIND_CUTIN
-        );
-        assert_eq!(word(4), 0.5);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 7);
-        assert_eq!((word(16), word(28)), (1.0, 4.0));
-        assert_eq!((word(32), word(44)), (5.0, 8.0));
-        assert_eq!((word(48), word(60)), (9.0, 12.0));
-        assert_eq!(bytes.len() as u64, UNIFORM_SIZE);
     }
 
     #[test]

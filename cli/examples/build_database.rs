@@ -17,7 +17,6 @@ use std::{path::PathBuf, sync::Arc};
 use log::{error, info};
 use tracing_subscriber::filter::EnvFilter;
 
-use analysis::utils::computing_device::ComputingDevice;
 use fsio::FsIo;
 use std::env;
 use uuid::Uuid;
@@ -76,7 +75,6 @@ async fn main() {
         &main_db,
         &root_path,
         10,
-        ComputingDevice::Gpu,
         empty_analysis_progress_callback,
         None,
     )

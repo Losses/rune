@@ -11,6 +11,7 @@ class SettingsBoxToggle extends StatelessWidget {
     required this.subtitle,
     required this.value,
     required this.onChanged,
+    this.busy = false,
   });
 
   final String title;
@@ -18,12 +19,22 @@ class SettingsBoxToggle extends StatelessWidget {
 
   final bool value;
   final Function(bool)? onChanged;
+  final bool busy;
 
   Widget buildExpanderContent(BuildContext context) {
-    final onChanged = this.onChanged;
+    final onChanged = busy ? null : this.onChanged;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (busy)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 4),
+            child: SizedBox(
+              width: 16,
+              height: 16,
+              child: ProgressRing(strokeWidth: 2),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: RadioButton(
@@ -53,7 +64,23 @@ class SettingsBoxToggle extends StatelessWidget {
   }
 
   Widget buildDefaultContent(BuildContext context) {
-    return ToggleSwitch(checked: value, onChanged: onChanged);
+    final toggle = ToggleSwitch(
+      checked: value,
+      onChanged: busy ? null : onChanged,
+    );
+    if (!busy) return toggle;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(
+          width: 16,
+          height: 16,
+          child: ProgressRing(strokeWidth: 2),
+        ),
+        const SizedBox(width: 10),
+        toggle,
+      ],
+    );
   }
 
   @override

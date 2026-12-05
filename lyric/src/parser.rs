@@ -75,7 +75,9 @@ where
         Ok(false) => return None,
         Err(err) => {
             log::warn!("Unable to probe {file_path:?}: {err}");
-            return None;
+            return Some(Err(
+                anyhow::Error::new(err).context(format!("Unable to probe {file_path:?}"))
+            ));
         }
     }
 
@@ -83,7 +85,9 @@ where
         Ok(bytes) => Some(parse_fn(&decode_text(&bytes))),
         Err(err) => {
             log::warn!("Unable to read {file_path:?}: {err}");
-            None
+            Some(Err(
+                anyhow::Error::new(err).context(format!("Unable to read {file_path:?}"))
+            ))
         }
     }
 }

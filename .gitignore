@@ -169,3 +169,7 @@ RELEASE_NOTES.txt
 release_notes.txt
 *.release.txt
 upgrade.txt
+
+# GPU benchmark downloaded raw data & generated training outputs
+gpu-benchmark/data/raw/
+gpu-benchmark/output/

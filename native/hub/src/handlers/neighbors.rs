@@ -118,10 +118,13 @@ impl Signal for StartListeningRequest {
         _session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
+        if scanner.is_listening().await {
+            return Ok(None);
+        }
         info!("Start listening for devices with alias: {}", request.alias);
-        let certificate_id = request.alias.clone();
-        let (fingerprint, _, _) =
-            generate_or_load_certificates(Path::new(&*config_path), &certificate_id).await?;
+        let path = Path::new(&*config_path);
+        let certificate_id = get_or_generate_alias(path).await?;
+        let (fingerprint, _, _) = generate_or_load_certificates(path, &certificate_id).await?;
 
         scanner.start_listening(Some(fingerprint)).await?;
 
@@ -130,24 +133,26 @@ impl Signal for StartListeningRequest {
 }
 
 impl ParamsExtractor for StopListeningRequest {
-    type Params = (Arc<DiscoveryService>,);
+    type Params = Arc<NodeContext>;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (Arc::clone(&all_params.device_scanner),)
+        all_params.node.clone()
     }
 }
 
 impl Signal for StopListeningRequest {
-    type Params = (Arc<DiscoveryService>,);
+    type Params = Arc<NodeContext>;
     type Response = ();
 
     async fn handle(
         &self,
-        (scanner,): Self::Params,
+        node: Self::Params,
         _session: Option<Session>,
         _: &Self,
     ) -> anyhow::Result<Option<Self::Response>> {
-        scanner.stop_listening().await;
+        if !node.manager().is_ok_and(|manager| manager.is_running()) {
+            node.device_scanner.stop_listening().await;
+        }
         Ok(None)
     }
 }
@@ -333,6 +338,61 @@ impl Signal for GetSslCertificateFingerprintRequest {
         Ok(Some(GetSslCertificateFingerprintResponse {
             call_id: None,
             fingerprint,
+        }))
+    }
+}
+
+impl ParamsExtractor for GetDeviceAliasRequest {
+    type Params = Arc<String>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        Arc::clone(&all_params.config_path)
+    }
+}
+
+impl Signal for GetDeviceAliasRequest {
+    type Params = Arc<String>;
+    type Response = GetDeviceAliasResponse;
+
+    async fn handle(
+        &self,
+        config_path: Self::Params,
+        _session: Option<Session>,
+        _: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let alias = get_or_generate_alias(Path::new(&**config_path)).await?;
+        Ok(Some(GetDeviceAliasResponse {
+            call_id: None,
+            alias,
+        }))
+    }
+}
+
+impl ParamsExtractor for SetDeviceAliasRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.node.clone()
+    }
+}
+
+impl Signal for SetDeviceAliasRequest {
+    type Params = Arc<NodeContext>;
+    type Response = SetDeviceAliasResponse;
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        if request.alias.trim().is_empty() {
+            return Err(ExpectedRequestError::invalid_input("Device alias cannot be empty").into());
+        }
+        let alias = node.manager()?.update_device_alias(&request.alias).await?;
+        Ok(Some(SetDeviceAliasResponse {
+            call_id: None,
+            alias,
         }))
     }
 }

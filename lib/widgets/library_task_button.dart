@@ -185,6 +185,17 @@ class ScanLibraryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final libraryManager = Provider.of<LibraryManagerProvider>(context);
+    final recordId = Provider.of<LibraryOpenStateProvider>(
+      context,
+    ).openRecord?.recordId;
+    final scanProgress = recordId == null
+        ? null
+        : libraryManager.getScanTaskProgress(recordId);
+    final progress = scanProgress == null
+        ? null
+        : _shareDone(scanProgress.progress, scanProgress.total);
+
     Future<void> scan(
       LibraryManagerProvider libraryManager,
       String recordId,
@@ -230,7 +241,7 @@ class ScanLibraryButton extends StatelessWidget {
     return LibraryTaskButton(
       title: title ?? S.of(context).scan,
       progressTitle: S.of(context).scanning,
-      progress: null,
+      progress: progress,
       onPressedCancel: (libraryManager, recordId) async {
         final confirm = await showCancelDialog(context);
 

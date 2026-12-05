@@ -147,8 +147,6 @@ pub enum VisualizerSceneInputs {
 
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct StartVisualizerRequest {
-    pub width: u32,
-    pub height: u32,
     pub fps: u32,
     #[serde(default)]
     pub call_id: Option<u64>,
@@ -156,24 +154,6 @@ pub struct StartVisualizerRequest {
 
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct StopVisualizerRequest {
-    #[serde(default)]
-    pub call_id: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, DartSignal)]
-pub struct ResizeVisualizerRequest {
-    pub width: u32,
-    pub height: u32,
-    #[serde(default)]
-    pub call_id: Option<u64>,
-}
-
-/// Directories with scenes (folders with a `scene.toml`) listed beside the built-in ones: the
-/// app's folder of imported scenes. A running visualizer whose scene is gone changes to the
-/// built-in scene.
-#[derive(Serialize, Deserialize, DartSignal)]
-pub struct SetVisualizerPresetDirsRequest {
-    pub paths: Vec<String>,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -190,6 +170,16 @@ pub struct SetVisualizerAccentRequest {
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerVisibleRequest {
     pub visible: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+/// Updates viewport pixel dimensions and tier quality (`0.0..=1.0`) for visualizer scenes.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetVisualizerViewportRequest {
+    pub width: u32,
+    pub height: u32,
+    pub quality: f32,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -232,43 +222,6 @@ pub struct SetVisualizerScenesRequest {
     /// The scene on screen when the app last ran, which a visualizer that starts resumes unless
     /// another scene was shown since the app started.
     pub last: Option<String>,
-    #[serde(default)]
-    pub call_id: Option<u64>,
-}
-
-/// Unpack the scene file `file` (a `.runescene`, see `visualizer::package`) into a folder of its
-/// own in `dir`, the app's folder of imported scenes, replacing a scene of that name. The scenes
-/// of `dir` are listed again.
-#[derive(Serialize, Deserialize, DartSignal)]
-pub struct ImportVisualizerSceneRequest {
-    pub file: String,
-    pub dir: String,
-    #[serde(default)]
-    pub call_id: Option<u64>,
-}
-
-/// `path` is the folder of the imported scene; a file that is not one is a failed request.
-#[derive(Serialize, Deserialize, RustSignal)]
-pub struct ImportVisualizerSceneResponse {
-    pub file: String,
-    pub path: String,
-    #[serde(default)]
-    pub call_id: Option<u64>,
-}
-
-/// Delete the imported scene at `path`, which must be a folder directly in `dir`. The scenes of
-/// `dir` are listed again.
-#[derive(Serialize, Deserialize, DartSignal)]
-pub struct RemoveVisualizerSceneRequest {
-    pub path: String,
-    pub dir: String,
-    #[serde(default)]
-    pub call_id: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, RustSignal)]
-pub struct RemoveVisualizerSceneResponse {
-    pub path: String,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
@@ -316,8 +269,6 @@ pub struct VisualizerStatusRequest {
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct VisualizerStatusResponse {
     pub runtime: VisualizerRuntimeStatus,
-    pub width: u32,
-    pub height: u32,
     pub target_fps: u32,
     pub measured_fps: f32,
     pub preset_name: String,
@@ -346,38 +297,15 @@ pub enum VisualizerRuntimeStatus {
 
 #[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisualizerTransport {
-    Readback,
-    IoSurface,
-    DxgiShared,
-    VulkanShared,
-    Surface,
+    FlutterShader,
 }
 
 impl From<visualizer::Transport> for VisualizerTransport {
     fn from(value: visualizer::Transport) -> Self {
         match value {
-            Transport::Readback => Self::Readback,
-            Transport::IoSurface => Self::IoSurface,
-            Transport::DxgiShared => Self::DxgiShared,
-            Transport::VulkanShared => Self::VulkanShared,
-            Transport::Surface => Self::Surface,
+            Transport::FlutterShader => Self::FlutterShader,
         }
     }
-}
-
-/// The texture that shows the visualizer (macOS), sent once it started and whenever another one
-/// replaces it. Show it, then confirm with `VisualizerTextureShownRequest`.
-#[derive(Serialize, Deserialize, RustSignal)]
-pub struct VisualizerTextureResponse {
-    pub texture_id: i64,
-}
-
-/// The app shows the texture `texture_id`: the textures it replaced can go.
-#[derive(Serialize, Deserialize, DartSignal)]
-pub struct VisualizerTextureShownRequest {
-    pub texture_id: i64,
-    #[serde(default)]
-    pub call_id: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, DartSignal)]
@@ -761,4 +689,137 @@ pub struct VisualizerPlanResponse {
     pub plan: Option<VisualizerPlan>,
     #[serde(default)]
     pub call_id: Option<u64>,
+}
+
+/// Per-frame evaluated visualizer state pushed to Flutter's shader graph renderer.
+#[derive(Serialize, Deserialize, RustSignal, Clone, Debug, PartialEq)]
+pub struct VisualizerFrameSignal {
+    pub scene_name: String,
+    pub time: f32,
+    pub dt: f32,
+    pub song_time: f32,
+    pub seed: u32,
+    pub song_seed: u32,
+    pub frame_index: u32,
+    pub first_frame: bool,
+    pub covers_count: u32,
+    pub quality: f32,
+    pub accent_r: f32,
+    pub accent_g: f32,
+    pub accent_b: f32,
+    pub has_accent: bool,
+    pub energy: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    pub beat: f32,
+    pub phase: f32,
+    pub bpm: f32,
+    pub onset: f32,
+    pub is_cover_wall: bool,
+    pub wants_covers: bool,
+    pub music_floats: Vec<f32>,
+    pub inputs: Vec<f32>,
+    pub params: Vec<f32>,
+    pub shot: Vec<f32>,
+    pub look: Vec<f32>,
+    pub post: Vec<f32>,
+    pub spectrum: Vec<f32>,
+    pub waveform: Vec<f32>,
+    pub state: Vec<f32>,
+    pub transition_kind: i32,
+    pub transition_progress: f32,
+    pub transition_seed: u32,
+    pub transition_color: Vec<f32>,
+    pub transition_cutin: Vec<f32>,
+    pub transition_extra: Vec<f32>,
+}
+
+impl From<visualizer::FrameSnapshot> for VisualizerFrameSignal {
+    fn from(s: visualizer::FrameSnapshot) -> Self {
+        let (
+            transition_kind,
+            transition_progress,
+            transition_seed,
+            transition_color,
+            transition_cutin,
+            transition_extra,
+        ) = match s.transition {
+            Some(t) => (
+                t.kind as i32,
+                t.progress,
+                t.seed,
+                t.color.to_vec(),
+                t.cutin.to_vec(),
+                t.extra.to_vec(),
+            ),
+            None => (-1, 0.0, 0, Vec::new(), Vec::new(), Vec::new()),
+        };
+        Self {
+            scene_name: s.scene_name,
+            time: s.time,
+            dt: s.dt,
+            song_time: s.song_time,
+            seed: s.seed,
+            song_seed: s.song_seed,
+            frame_index: s.frame_index,
+            first_frame: s.first_frame,
+            covers_count: s.covers_count,
+            quality: s.quality,
+            accent_r: s.accent[0],
+            accent_g: s.accent[1],
+            accent_b: s.accent[2],
+            has_accent: s.has_accent,
+            energy: s.music.energy,
+            bass: s.music.bass,
+            mid: s.music.mids,
+            treble: s.music.treble,
+            beat: s.music.pulse,
+            phase: s.music.beat,
+            bpm: s.music.tempo,
+            onset: s.music.hit,
+            is_cover_wall: s.is_cover_wall,
+            wants_covers: s.wants_covers,
+            music_floats: s.music_floats,
+            inputs: s.inputs,
+            params: s.params,
+            shot: s.shot,
+            look: s.look,
+            post: s.post,
+            spectrum: s.spectrum,
+            waveform: s.waveform,
+            state: s.state,
+            transition_kind,
+            transition_progress,
+            transition_seed,
+            transition_color,
+            transition_cutin,
+            transition_extra,
+        }
+    }
+}
+
+/// Flattened cover bytes pushed to Flutter for `CRT Wall` and cut-in transitions.
+#[derive(Serialize, Deserialize, RustSignal, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisualizerCoversSignal {
+    pub playing_cover: Option<Vec<u8>>,
+    pub cover_bytes: Vec<u8>,
+    pub cover_lengths: Vec<u32>,
+}
+
+impl From<visualizer::CoverPayload> for VisualizerCoversSignal {
+    fn from(payload: visualizer::CoverPayload) -> Self {
+        let total: usize = payload.covers.iter().map(Vec::len).sum();
+        let mut cover_bytes = Vec::with_capacity(total);
+        let mut cover_lengths = Vec::with_capacity(payload.covers.len());
+        for bytes in payload.covers {
+            cover_lengths.push(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+            cover_bytes.extend_from_slice(&bytes);
+        }
+        Self {
+            playing_cover: payload.playing_cover,
+            cover_bytes,
+            cover_lengths,
+        }
+    }
 }

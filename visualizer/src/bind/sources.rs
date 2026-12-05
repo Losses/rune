@@ -49,10 +49,13 @@ pub struct Source {
 }
 
 /// What a frame has besides the music, for the sources that are not in it.
-#[derive(Clone, Copy, Debug, Default)]
-struct Frame {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Frame {
     /// Whether the scene's director cut to another shot in this frame.
-    cut: bool,
+    pub cut: bool,
+    /// The hours since local midnight on the device's clock (0 to 24). The frame has them once
+    /// the app has said how to read them (see `Visualizer::set_local_time`).
+    pub local_time: Option<f32>,
 }
 
 impl fmt::Debug for Source {
@@ -69,15 +72,17 @@ impl PartialEq for Source {
 }
 
 impl Source {
-    /// What the source says in this frame's music, in a frame where the scene did not cut (the
-    /// runtime's own bindings have no scene, so `cut` never counts there).
+    /// What the source says in this frame's music when the scene did not cut and no time of day
+    /// is known (the runtime's own bindings have no scene, so `cut` never counts there, and none
+    /// of them reads the time of day).
     pub fn read(&self, music: &MusicValues) -> Reading {
-        self.read_in(music, false)
+        self.read_in(music, &Frame::default())
     }
 
-    /// As [`Source::read`], in a frame where the scene's director did (`cut`) or did not cut.
-    pub fn read_in(&self, music: &MusicValues, cut: bool) -> Reading {
-        (self.read)(music, &Frame { cut })
+    /// What the source says in this frame's music when `frame` holds the rest of the frame:
+    /// whether the scene's director cut, and the time of day.
+    pub fn read_in(&self, music: &MusicValues, frame: &Frame) -> Reading {
+        (self.read)(music, frame)
     }
 
     /// Whether the source means something at `level`.
@@ -304,6 +309,12 @@ pub static SOURCES: &[Source] = &[
         ALL,
         "The scene's own camera cut to another shot in this frame, or took its first (strength 1); never in a scene without shots.",
         |_, frame| event(1.0, u32::from(frame.cut)),
+    ),
+    level_source(
+        "local_time",
+        ALL,
+        "The hours since local midnight on the device's clock (0 to 24). It is -1 until the app tells it. It does not come from the music, so every song hears the same.",
+        |_, frame| value(frame.local_time.unwrap_or(-1.0)),
     ),
     event_source(
         "moment.strong",

@@ -28,7 +28,13 @@ class SyncSettingsChange {
   GetSyncSettingsResponse applyTo(GetSyncSettingsResponse settings) =>
       settings.copyWith(
         mediaServer: mediaServer,
+        mediaServerStatus: mediaServer == null
+            ? null
+            : (mediaServer!
+                  ? MediaServerStatus.running
+                  : MediaServerStatus.stopped),
         broadcast: broadcast,
+        broadcasting: broadcast ?? (mediaServer == false ? false : null),
         acceptRemoteControl: acceptRemoteControl,
         acceptSync: acceptSync,
         autoDeviceSync: autoDeviceSync,

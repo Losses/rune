@@ -8,7 +8,6 @@ import '../../../providers/broadcast.dart';
 import '../../../providers/library_manager.dart';
 import '../../../providers/library_registry.dart';
 import '../../../providers/local_folder_picker.dart';
-import '../../../utils/api/device_grants.dart';
 import '../../../utils/api/request_failure.dart';
 import '../../../utils/api/testlibrary_initialized.dart';
 import '../../../utils/api/library_registry.dart';
@@ -44,13 +43,13 @@ class AddLibraryGuideDependencies {
     this.addNeighborManually,
     this.pairedDevices,
     this.loadLibraries,
-    this.loadGrants,
     this.addLibrary,
     this.registerControl,
     this.registerOpenDal,
     this.detectOpenDal,
     this.openRecord,
     this.scanLibrary,
+    this.trackPeerInitialSync,
     this.pickLocalFolder,
     this.testLocalLibrary,
     this.registerLocal,
@@ -62,7 +61,6 @@ class AddLibraryGuideDependencies {
   final Future<bool?> Function(BuildContext)? addNeighborManually;
   final List<ClientSummary>? pairedDevices;
   final PeerLibrariesLoader? loadLibraries;
-  final Future<GetDeviceGrantsResponse> Function(String)? loadGrants;
   final PeerLibraryAdder? addLibrary;
   final Future<RegisterLibraryResponse> Function(String, String)?
   registerControl;
@@ -76,6 +74,12 @@ class AddLibraryGuideDependencies {
   detectOpenDal;
   final Future<void> Function(String)? openRecord;
   final Future<void> Function(String)? scanLibrary;
+  final Future<void> Function(
+    String recordId,
+    String libraryId,
+    String ownerFingerprint,
+  )?
+  trackPeerInitialSync;
   final Future<String?> Function(BuildContext context)? pickLocalFolder;
   final Future<bool> Function(String)? testLocalLibrary;
   final Future<RegisterLibraryResponse> Function(
@@ -443,11 +447,11 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
           requestFailureMessage(S.of(context), failure),
         );
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         await showFailedToInitializeLibrary(
           context,
-          S.of(context).unknownError,
+          requestErrorText(S.of(context), error),
         );
       }
     }
@@ -845,10 +849,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
               children: [
                 if (selected)
                   Button(
-                    onPressed: () => setState(() {
-                      _step = 4;
-                      _selectedChoice = null;
-                    }),
+                    onPressed: _busy.contains(library.libraryId)
+                        ? null
+                        : library.kind == PeerLibraryKind.remoteService
+                        ? () => _sync(library)
+                        : () => setState(() {
+                            _step = 4;
+                            _selectedChoice = null;
+                          }),
                     child: Text(s.confirm),
                   ),
               ],
@@ -869,16 +877,14 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
       _canControl = false;
     });
     try {
-      final results = await Future.wait([
-        (widget.dependencies.loadLibraries ?? listPeerLibraries)(
-          device.fingerprint,
-        ),
-        (widget.dependencies.loadGrants ?? getDeviceGrants)(device.fingerprint),
-      ]);
+      final response =
+          await (widget.dependencies.loadLibraries ?? listPeerLibraries)(
+            device.fingerprint,
+          );
       if (!mounted) return;
       setState(() {
-        _libraries = results[0] as ListPeerLibrariesResponse;
-        _canControl = (results[1] as GetDeviceGrantsResponse).grants.control;
+        _libraries = response;
+        _canControl = response.canControl;
         _loading = false;
       });
     } on RequestFailure catch (failure) {
@@ -896,12 +902,29 @@ class _AddLibraryGuideDialogState extends State<_AddLibraryGuideDialog> {
   Future<void> _sync(PeerLibrary library) async {
     final device = _device!;
     setState(() => _busy.add(library.libraryId));
+    // Resolved before any await: opening the record closes the guide.
+    final libraryManager = widget.dependencies.trackPeerInitialSync == null
+        ? Provider.of<LibraryManagerProvider>(context, listen: false)
+        : null;
     try {
       final result = await (widget.dependencies.addLibrary ?? addRemoteLibrary)(
         library,
         device.fingerprint,
       );
-      await _openRecord(result.recordId);
+      // A brand-new replica starts empty: its initial metadata sync is shown
+      // full-screen, as a new local library's first scan is. A peer's
+      // streaming service is browsed in place and has no initial sync.
+      final replica = library.kind != PeerLibraryKind.remoteService;
+      if (await _openRecord(result.recordId, deferRootToScan: replica) &&
+          replica) {
+        await (widget.dependencies.trackPeerInitialSync ??
+            (recordId, libraryId, ownerFingerprint) =>
+                libraryManager!.trackPeerInitialSync(
+                  recordId,
+                  libraryId: libraryId,
+                  ownerFingerprint: ownerFingerprint,
+                ))(result.recordId, library.libraryId, device.fingerprint);
+      }
     } catch (error) {
       if (mounted) {
         await showErrorDialog(

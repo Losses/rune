@@ -57,3 +57,11 @@ bool get isMobile {
     TargetPlatform.android,
   ].contains(defaultTargetPlatform);
 }
+
+/// The kiosk's flutter-pi runs on DRM without a display server and has no
+/// window; nativeapi's symbols only exist in a desktop process.
+bool get isHeadlessLinux {
+  if (kIsWeb || !Platform.isLinux) return false;
+  final env = Platform.environment;
+  return env['DISPLAY'] == null && env['WAYLAND_DISPLAY'] == null;
+}

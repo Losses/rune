@@ -54,6 +54,8 @@ simple_channel = { path = "../simple-channel" }
 url = "2.5.7"
 reqwest = "0.12.18"
 stream-download = "0.24.5"
+bytes = "1.11.1"
+tempfile = "3.20.0"
 symphonia = { version = "0.5.4", features = ["all-codecs", "all-formats"] }
 symphonia-adapter-fdk-aac = "0.1.3"
 symphonia-adapter-libopus = "0.2.9"
@@ -78,7 +80,7 @@ souvlaki = { git = "https://github.com/Losses/souvlaki", rev = "480d00081330dcc1
 # The audio session on iOS, whose notifications tell the player about calls and headphones and
 # which is made active before an output opens, and the lock screen's Now Playing info and remote
 # commands: MediaPlayer, called on the main thread through the main dispatch queue, and UIKit for
-# the artwork's image. The objc2 crates are the versions the visualizer and flutter-texture use.
+# the artwork's image.
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }

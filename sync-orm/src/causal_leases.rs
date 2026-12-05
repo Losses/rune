@@ -518,10 +518,28 @@ pub async fn checkpoint_on(
     next: Vec<u8>,
     now_ms: i64,
 ) -> Result<(), DbErr> {
-    checkpoint_bounded_on(tx, ns, id, expected, next, now_ms, 64 * 1024).await
+    lock_on(tx, ns).await?;
+    checkpoint_bounded_on(
+        tx,
+        ns,
+        id,
+        expected,
+        next,
+        now_ms,
+        DEFAULT_CHECKPOINT_BYTES,
+        None,
+    )
+    .await
 }
 
+pub(crate) const DEFAULT_CHECKPOINT_BYTES: u64 = 64 * 1024;
+
 /// Version 2 builds retain a context accumulator within their admitted byte budget.
+/// The caller must already hold the namespace lock (`lock_on`).
+/// `renew_ttl_ms` slides the building lease's expiry forward on durable progress,
+/// throttled to the second half of the TTL like `causal_snapshot::renew_on`, so a
+/// long healthy build never outlives its pin while abandoned builds still expire.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn checkpoint_bounded_on(
     tx: &DatabaseTransaction,
     ns: Uuid,
@@ -530,6 +548,7 @@ pub(crate) async fn checkpoint_bounded_on(
     next: Vec<u8>,
     now_ms: i64,
     max_bytes: u64,
+    renew_ttl_ms: Option<i64>,
 ) -> Result<(), DbErr> {
     if max_bytes == 0
         || max_bytes > protocol::MAX_LOGICAL_BYTES
@@ -538,7 +557,6 @@ pub(crate) async fn checkpoint_bounded_on(
     {
         return Err(err("invalid source work checkpoint size"));
     }
-    lock_on(tx, ns).await?;
     let lease = load_on(tx, ns, id)
         .await?
         .ok_or_else(|| err("snapshot expired"))?;
@@ -548,9 +566,16 @@ pub(crate) async fn checkpoint_bounded_on(
     if lease.build_state.as_deref() != expected {
         return Err(err("stale source work checkpoint"));
     }
+    let expires_at_ms = match renew_ttl_ms {
+        Some(ttl) if ttl > 0 && lease.expires_at_ms - now_ms <= ttl / 2 => {
+            now_ms.saturating_add(cmp::min(ttl, protocol::MAX_SNAPSHOT_TTL_MS as i64))
+        }
+        _ => lease.expires_at_ms,
+    };
     let q = Query::update()
         .table(Alias::new("sync_leases"))
         .value(Alias::new("build_state"), next)
+        .value(Alias::new("expires_at_ms"), expires_at_ms)
         .and_where(Expr::col(Alias::new("namespace")).eq(namespace(ns)))
         .and_where(Expr::col(Alias::new("id")).eq(id.as_bytes().to_vec()))
         .and_where(Expr::col(Alias::new("status")).eq(0))

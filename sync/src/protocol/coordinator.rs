@@ -26,6 +26,7 @@ pub struct Coordinator<M: SyncModel> {
     local_snapshot: Option<SnapshotDescriptor<M>>,
     reconciliation: Option<Uuid>,
     queue: Vec<RangeSummary<M>>,
+    reconciled: u64,
     depths: Vec<u32>,
     child_ranges: Vec<KeyRange<M>>,
     child_summaries: Vec<RangeSummary<M>>,
@@ -42,6 +43,7 @@ pub struct Coordinator<M: SyncModel> {
     object_bytes: Vec<u8>,
     recovery: Recovery,
     pass: PassUsage,
+    pass_deadline: std::time::Instant,
     phase: Phase<M>,
 }
 #[derive(Clone)]
@@ -116,6 +118,15 @@ pub enum SessionAdvance {
 pub struct PassUsage {
     pub requests: u32,
     pub encoded_bytes: u64,
+}
+/// Candidates reconciled against the remote snapshot of the current receive
+/// pass. `total` is the exact candidate count advertised by that snapshot's
+/// descriptor, or `None` until a descriptor has been received. Both restart
+/// when a new snapshot pass begins after a recovery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileWork {
+    pub applied: u64,
+    pub total: Option<u64>,
 }
 impl<M: SyncModel> Coordinator<M> {
     fn start_leaf(&mut self) {
@@ -210,6 +221,7 @@ impl<M: SyncModel> Coordinator<M> {
             local_snapshot: None,
             reconciliation: None,
             queue: Vec::new(),
+            reconciled: 0,
             depths: Vec::new(),
             child_ranges: Vec::new(),
             child_summaries: Vec::new(),
@@ -226,6 +238,7 @@ impl<M: SyncModel> Coordinator<M> {
             object_bytes: Vec::new(),
             recovery: Recovery::Refresh,
             pass: PassUsage::default(),
+            pass_deadline: Self::pass_deadline(),
             phase: Phase::Source,
         })
     }
@@ -235,11 +248,24 @@ impl<M: SyncModel> Coordinator<M> {
         self.recovery = Recovery::Abort;
         self.phase = Phase::CleanupStage;
     }
+    fn pass_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_millis(DEFAULT_PASS_TIME_SLICE_MS)
+    }
     pub fn start_pass(&mut self) {
         self.pass = PassUsage::default();
+        self.pass_deadline = Self::pass_deadline();
     }
     pub fn pass_usage(&self) -> PassUsage {
         self.pass
+    }
+    pub fn reconcile_work(&self) -> ReconcileWork {
+        ReconcileWork {
+            applied: self.reconciled,
+            total: self
+                .remote_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.roots.iter().map(|root| root.candidate_count).sum()),
+        }
     }
     pub async fn advance(
         &mut self,
@@ -326,6 +352,7 @@ impl<M: SyncModel> Coordinator<M> {
                         .encoded_bytes
                         .checked_add(reserve)
                         .is_none_or(|v| v > self.limits.work.max_bytes)
+                    || std::time::Instant::now() >= self.pass_deadline
                 {
                     return Ok(SessionAdvance::BudgetExhausted);
                 }
@@ -476,6 +503,7 @@ impl<M: SyncModel> Coordinator<M> {
                     ));
                 }
                 self.queue = remote.roots;
+                self.reconciled = 0;
                 self.depths = vec![0; self.queue.len()];
                 self.contexts = remote
                     .contexts
@@ -674,6 +702,7 @@ impl<M: SyncModel> Coordinator<M> {
                     4096,
                     sink.accept_equal_range(session, summary.clone())
                 );
+                self.reconciled = self.reconciled.saturating_add(summary.candidate_count);
                 self.queue.remove(0);
                 self.depths.remove(0);
                 self.phase = self.after_contexts();
@@ -848,6 +877,9 @@ impl<M: SyncModel> Coordinator<M> {
                 }
                 self.graph_stage = None;
                 self.restarts = 0;
+                self.reconciled = self
+                    .reconciled
+                    .saturating_add(self.queue[0].candidate_count);
                 self.queue.remove(0);
                 self.depths.remove(0);
                 self.phase = self.after_contexts();
@@ -1290,6 +1322,7 @@ impl<M: SyncModel> Coordinator<M> {
                 self.remote_snapshot = None;
                 self.local_snapshot = None;
                 self.queue.clear();
+                self.reconciled = 0;
                 self.depths.clear();
                 self.child_ranges.clear();
                 self.child_summaries.clear();
@@ -1420,6 +1453,138 @@ mod tests {
             matches!(c.advance(&*store,&*store,&*store,&peer,&*store).await,Err(SyncError::LimitTooSmall {required}) if required>10000)
         );
         assert_eq!(c.pass_usage().requests, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_pass_time_slice_yields_and_resumes_without_error() {
+        let source = test_store(2);
+        let target = test_store(3);
+        let key = ObjectKey {
+            collection: Collection::One,
+            id: Uuid::from_u128(100),
+        };
+        source
+            .write_local(key.clone(), Some("seed".to_string()))
+            .await
+            .unwrap();
+        let limits = SessionLimits {
+            pages: PageLimits {
+                max_scanned: 8,
+                max_bytes: 16 * 1024,
+            },
+            stages: StageLimits {
+                max_total_bytes: DEFAULT_STAGE_BYTES,
+                max_stages: DEFAULT_STAGES,
+                max_event_bytes: DEFAULT_LOGICAL_BYTES,
+                max_event_items: DEFAULT_LOGICAL_ITEMS,
+                max_fragment_bytes: DEFAULT_PAGE_BYTES,
+            },
+            apply: ApplyLimits {
+                max_projection_items: 8,
+                max_projection_bytes: 16 * 1024,
+                max_mutations: 128,
+            },
+            work: WorkLimits {
+                max_requests: 64,
+                max_bytes: 256 * 1024,
+                max_depth: 16,
+                max_rows_scanned: 64,
+                max_mutations: 128,
+            },
+        };
+        let mut c = Coordinator::new(test_scope(), limits).unwrap();
+        let peer = StorePeer(source.clone());
+        c.pass_deadline = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        for _ in 0..3 {
+            assert!(matches!(
+                c.advance(&*target, &*target, &*target, &peer, &*source)
+                    .await,
+                Ok(SessionAdvance::BudgetExhausted)
+            ));
+            assert_eq!(c.pass_usage(), PassUsage::default());
+            assert!(matches!(c.phase, Phase::Source));
+        }
+        c.start_pass();
+        let progress = run_session(&mut c, &source, &target).await.unwrap();
+        assert_eq!(progress.sequence, 1);
+        assert_eq!(
+            target.get(&key).await.unwrap().unwrap().value,
+            Some("seed".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_work_counts_applied_candidates_across_bounded_slices() {
+        let source = test_store(2);
+        let target = test_store(3);
+        for i in 0..40u128 {
+            source
+                .write_local(
+                    ObjectKey {
+                        collection: Collection::One,
+                        id: Uuid::from_u128(100 + i),
+                    },
+                    Some(format!("item-{i}")),
+                )
+                .await
+                .unwrap();
+        }
+        let limits = SessionLimits {
+            pages: PageLimits {
+                max_scanned: 8,
+                max_bytes: 16 * 1024,
+            },
+            stages: StageLimits {
+                max_total_bytes: DEFAULT_STAGE_BYTES,
+                max_stages: DEFAULT_STAGES,
+                max_event_bytes: DEFAULT_LOGICAL_BYTES,
+                max_event_items: DEFAULT_LOGICAL_ITEMS,
+                max_fragment_bytes: DEFAULT_PAGE_BYTES,
+            },
+            apply: ApplyLimits {
+                max_projection_items: 4,
+                max_projection_bytes: 16 * 1024,
+                max_mutations: 128,
+            },
+            work: WorkLimits {
+                max_requests: 6,
+                max_bytes: 256 * 1024,
+                max_depth: 16,
+                max_rows_scanned: 64,
+                max_mutations: 128,
+            },
+        };
+        let mut c = Coordinator::new(test_scope(), limits).unwrap();
+        let peer = StorePeer(source.clone());
+        let mut applied = 0u64;
+        let mut total = None;
+        let mut slices = 0usize;
+        for _ in 0..4000 {
+            let step = c
+                .advance(&*target, &*target, &*target, &peer, &*source)
+                .await
+                .unwrap();
+            let work = c.reconcile_work();
+            if let Some(count) = work.total {
+                assert_eq!(count, 40, "snapshot total must stay fixed");
+                assert!(work.applied >= applied, "applied count regressed");
+                assert!(work.applied <= count);
+                applied = work.applied;
+                total = Some(count);
+            }
+            match step {
+                SessionAdvance::Complete(_) => break,
+                SessionAdvance::BudgetExhausted => {
+                    slices += 1;
+                    c.start_pass();
+                }
+                SessionAdvance::Incomplete => (),
+                SessionAdvance::Cancelled => panic!("unexpected cancellation"),
+            }
+        }
+        assert!(slices >= 2, "expected several bounded slices, got {slices}");
+        assert_eq!(total, Some(40));
+        assert_eq!(applied, 40, "every candidate must be counted once");
     }
 
     fn test_identity(replica: u128, generation: u128) -> StoreIdentity {

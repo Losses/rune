@@ -12,6 +12,7 @@ use crate::{
         folder::prepare_service_library_folder,
         ids::RemoteIdMap,
         lists::{KeptList, ListSpec, ServiceLists, keep_value, kept_value, lists_folder},
+        lrclib::SongQuery,
     },
     utils::Broadcaster,
     visualizer::RANDOM_COVERS,
@@ -397,7 +398,7 @@ async fn run_feed_session(
             _ = cancellation.cancelled() => {
                 let frame = encode_message("UnsubscribeVisualizerFeedRequest", &[], None);
                 let _ = socket.send(Message::Binary(frame.into())).await;
-                let _ = socket.close(None).await;
+                let _ = socket.send(Message::Close(None)).await;
                 return FeedSessionEnd::Cancelled;
             }
             message = socket.next() => match message {
@@ -997,6 +998,11 @@ impl SubsonicBinding {
             .song(track_id)
             .await
             .map_err(subsonic_playback_error)?;
+        self.remember_song(track_id, song.clone());
+        Ok(song)
+    }
+
+    pub(crate) fn remember_song(&self, track_id: &str, song: SubsonicSong) {
         let mut fetched = self
             .fetched_songs
             .lock()
@@ -1005,8 +1011,7 @@ impl SubsonicBinding {
         if fetched.len() >= MAX_FETCHED_SONGS {
             fetched.clear();
         }
-        fetched.insert(track_id.to_owned(), song.clone());
-        Ok(song)
+        fetched.insert(track_id.to_owned(), song);
     }
 
     /// A song this binding holds already, from an earlier fetch or from the catalog.
@@ -1071,6 +1076,34 @@ impl ServiceBinding for SubsonicBinding {
 
     fn service(&self) -> ServiceKind {
         ServiceKind::Subsonic
+    }
+
+    fn lyric_query<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, Option<SongQuery>> {
+        Box::pin(async move {
+            let song = match self.known_song(track) {
+                Some(song) => song,
+                None => self.song(track).await?,
+            };
+            let title = song.title.trim();
+            let artist = song.artist.as_deref().map(str::trim).unwrap_or_default();
+            if title.is_empty() || artist.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(SongQuery {
+                title: title.to_owned(),
+                artist: artist.to_owned(),
+                album: song
+                    .album
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|album| !album.is_empty())
+                    .map(str::to_owned),
+                duration: song
+                    .duration
+                    .filter(|seconds| *seconds > 0)
+                    .map(|seconds| Duration::from_secs(u64::from(seconds))),
+            }))
+        })
     }
 
     fn item_metadata<'a>(

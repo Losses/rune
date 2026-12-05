@@ -31,6 +31,7 @@ void main() {
       tester,
     ) async {
       final broadcast = _Broadcast(initialName);
+      var closed = false;
       addTearDown(broadcast.dispose);
       await tester.pumpWidget(
         FluentApp(
@@ -38,7 +39,9 @@ void main() {
           supportedLocales: AppLocalizations.supportedLocales,
           home: ChangeNotifierProvider<BroadcastProvider>.value(
             value: broadcast,
-            child: EditDeviceInformationSettingDialog($close: (_) {}),
+            child: EditDeviceInformationSettingDialog(
+              $close: (_) => closed = true,
+            ),
           ),
         ),
       );
@@ -66,6 +69,7 @@ void main() {
       await tester.tap(edit);
       await tester.pumpAndSettle();
       expect(broadcast.deviceAlias, 'Studio');
+      expect(closed, isTrue);
     });
   }
 }

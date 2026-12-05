@@ -5,7 +5,7 @@ pub(crate) mod libraries;
 mod manager;
 pub(crate) mod server_request;
 pub mod sync;
-mod sync_auth;
+pub(crate) mod sync_auth;
 pub(crate) mod sync_worker;
 pub use sync_worker::PairedAudioResolver;
 use tokio_util::sync as tokio_util_sync;
@@ -14,6 +14,7 @@ pub mod utils;
 pub use manager::{
     ServerManager, generate_or_load_certificates, get_or_generate_alias, update_root_password,
 };
+pub(crate) use manager::{classify_broadcast_start_error, classify_server_start_error};
 
 use std::{
     path::PathBuf,

@@ -77,16 +77,13 @@ RequestCapabilities snapshot({
     setMixWithOthersRequest: capability,
     startVisualizerRequest: capability,
     stopVisualizerRequest: capability,
-    resizeVisualizerRequest: capability,
-    setVisualizerPresetDirsRequest: capability,
     setVisualizerAccentRequest: capability,
     setVisualizerVisibleRequest: capability,
+    setVisualizerViewportRequest: capability,
     loadVisualizerPresetRequest: capability,
     nextVisualizerPresetRequest: capability,
     previousVisualizerPresetRequest: capability,
     randomVisualizerPresetRequest: capability,
-    importVisualizerSceneRequest: capability,
-    removeVisualizerSceneRequest: capability,
     setVisualizerScenesRequest: capability,
     setVisualizerLogRequest: capability,
     setVisualizerLabRequest: capability,
@@ -97,7 +94,6 @@ RequestCapabilities snapshot({
     visualizerStatusRequest: capability,
     listVisualizerPresetsRequest: capability,
     listVisualizerCreditsRequest: capability,
-    visualizerTextureShownRequest: capability,
     sfxPlayRequest: capability,
     ifAnalyzeExistsRequest: capability,
     getAnalyzeCountRequest: capability,
@@ -145,6 +141,7 @@ RequestCapabilities snapshot({
     complexQueryRequest: capability,
     searchForRequest: capability,
     fetchDirectoryTreeRequest: capability,
+    buildCollectionM3u8Request: const RequestCapabilityHidden(),
     authenticateSingleServiceRequest: capability,
     authenticateMultipleServiceRequest: capability,
     logoutSingleServiceRequest: capability,
@@ -160,6 +157,8 @@ RequestCapabilities snapshot({
     listClientsRequest: capability,
     listPairedServersRequest: capability,
     getSslCertificateFingerprintRequest: capability,
+    getDeviceAliasRequest: capability,
+    setDeviceAliasRequest: capability,
     getOpenLibraryRequest: capability,
     addTrustedServerRequest: capability,
     removeTrustedClientRequest: capability,
@@ -197,6 +196,10 @@ RequestCapabilities snapshot({
     prepareHandoffRequest: capability,
     cancelHandoffRequest: capability,
     emptyLibraryCleanupRequest: capability,
+    getOnlineLyricsRequest: capability,
+    compactLibraryDatabaseRequest: capability,
+    characterCommandRequest: capability,
+    characterStatusRequest: capability,
   ).copyWith(
     playRequest: play,
     pauseRequest: pause,
@@ -647,11 +650,11 @@ void main() {
             create: (_) => _LibraryOpenStateProvider(
               openRecord: const LibraryRecordSummary(
                 shareSync: false,
-                recordId: 'local-record',
+                recordId: 'replica-record',
                 alias: 'Music',
-                kind: LibraryRecordKindSummaryLocal(
+                kind: LibraryRecordKindSummaryReplica(
                   libraryId: 'library-id',
-                  path: '/music',
+                  ownerFingerprint: 'owner-fp',
                 ),
               ),
             ),
@@ -669,6 +672,55 @@ void main() {
     await tester.pump();
     expect(offered(), isTrue);
   });
+
+  testWidgets(
+    'offline selection is hidden for local, opendal, and remote-control libraries',
+    (tester) async {
+      final provider = RequestCapabilitiesProvider(
+        changes: const Stream.empty(),
+        initial: snapshot(),
+      );
+      addTearDown(provider.dispose);
+
+      for (final kind in const [
+        LibraryRecordKindSummaryLocal(libraryId: 'library-id', path: '/music'),
+        LibraryRecordKindSummaryOpenDal(
+          libraryId: 'library-id',
+          service: OpenDalServiceKind.webDav,
+          endpoint: 'https://dav.example.com',
+          root: '/music',
+        ),
+        LibraryRecordKindSummaryRemoteControl(fingerprint: 'peer-fp'),
+      ]) {
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<RequestCapabilitiesProvider>.value(
+                value: provider,
+              ),
+              ChangeNotifierProvider<LibraryOpenStateProvider>(
+                create: (_) => _LibraryOpenStateProvider(
+                  openRecord: LibraryRecordSummary(
+                    shareSync: false,
+                    recordId: 'record',
+                    alias: 'Music',
+                    kind: kind,
+                  ),
+                ),
+              ),
+            ],
+            child: const SizedBox(key: Key('menu-host')),
+          ),
+        );
+        expect(
+          supportsOfflineSelection(
+            tester.element(find.byKey(const Key('menu-host'))),
+          ),
+          isFalse,
+        );
+      }
+    },
+  );
 
   testWidgets('PlaybackStatusProvider maps playback states to button icons', (
     tester,

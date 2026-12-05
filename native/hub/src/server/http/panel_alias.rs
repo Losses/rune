@@ -1,14 +1,9 @@
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
-use anyhow::Context;
-use axum::{
-    Json,
-    extract::{Extension, State},
-    http::StatusCode,
-};
+use axum::{Json, extract::Extension, http::StatusCode};
 use serde::Deserialize;
 
-use crate::server::{ServerManager, ServerState, manager::update_alias};
+use crate::server::ServerManager;
 
 use super::register::AppError;
 
@@ -18,23 +13,13 @@ pub struct UpdateAliasRequest {
 }
 
 pub async fn update_alias_handler(
-    State(state): State<Arc<ServerState>>,
     Extension(server_manager): Extension<Arc<ServerManager>>,
     Json(payload): Json<UpdateAliasRequest>,
 ) -> Result<StatusCode, AppError> {
-    let node = server_manager
-        .node()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let config_path = Path::new(&*node.config_path);
-    update_alias(config_path, &payload.alias)
+    server_manager
+        .update_device_alias(&payload.alias)
         .await
-        .context("Failed to update alias")
         .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    {
-        let mut device_info = state.discovery_device_info.write().await;
-        device_info.alias = payload.alias;
-    }
 
     Ok(StatusCode::NO_CONTENT)
 }

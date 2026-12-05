@@ -128,6 +128,8 @@ pub struct ShotState {
 
 impl ShotState {
     /// The layout of `struct Shot`: nine words and three of padding (48 bytes, a multiple of 16).
+    /// The layout of `struct Shot`: used in layout tests.
+    #[cfg(test)]
     pub fn bytes(&self) -> [u8; 48] {
         let words = [
             self.index.to_le_bytes(),
@@ -1146,8 +1148,8 @@ mod tests {
     use crate::bind::RuntimeBindings;
     use crate::bind::tests::embedded_with;
     use crate::chart::Chart;
+    use crate::scene::SHOT_SIZE;
     use crate::scene::fixtures::chart_json;
-    use crate::scene::wgsl::SHOT_SIZE;
 
     fn shot(size: ShotSize, motion: ShotMove) -> Shot {
         Shot {

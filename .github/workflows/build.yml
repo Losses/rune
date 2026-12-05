@@ -1,5 +1,9 @@
 name: Build
 
+env:
+  # Managed by ./scripts/bump_flutter.sh (single source of truth: .flutter-version)
+  FLUTTER_VERSION: "3.50.1"
+
 on:
   workflow_dispatch:
     inputs:
@@ -13,28 +17,56 @@ on:
           - windows
           - linux
           - embedded-linux
+          - android
           - macos
           - steam-rt4
+          - steam-deploy
           - mac-app-store
           - ios-app-store
           - ios-unsigned
           - check-apple-secrets
       upload:
-        description: "Upload App Store build (TestFlight / App Store Connect) instead of validate-only rehearsal"
+        description: "Upload App Store / Steam build instead of validate-only rehearsal"
         required: false
         default: false
         type: boolean
+      release_tag:
+        description: "Existing GitHub Release tag to deploy to Steam (only for target=steam-deploy, e.g. v2.0.0-alpha.17)"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - v*
 
 jobs:
+  # `flutter build` only warns when a shader fails to compile for one runtime
+  # stage (it drops SkSL and carries on), so a release could ship a visualizer
+  # scene that never draws on the Skia backend, as flutter-pi on the embedded
+  # boards uses. Every build waits for this check.
+  check-shaders:
+    name: Check Shaders
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: "stable"
+
+      - name: Compile every bundled shader for every runtime stage
+        run: flutter test lib/test/shader_runtime_stages_test.dart
+
   # Nix-based Windows build (x64 + arm64): replaces the former subosito/
   # dtolnay/vcpkg pipeline. Rust, Flutter, CMake/Ninja and Inno Setup all come
   # from nix/platforms/windows via nova-nix for reproducibility; the actual
   # build + CargoKit interception lives in scripts/windows_build.ps1, the
   # same script exercised by .github/workflows/windows-test-build.yml.
   build-windows:
+    needs: check-shaders
     name: Build Windows (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
     runs-on: ${{ matrix.runner }}
@@ -206,16 +238,6 @@ jobs:
           Write-Host "Inno Setup installed to: $innoOut"
           Add-Content $env:GITHUB_PATH "$innoOut"
 
-          # DirectX Shader Compiler: wgpu loads dxcompiler.dll from the app folder
-          # on arm64 (x64 links DXC statically), else it falls back to slow FXC.
-          # windows_build.ps1 copies it into the release folder, so the zip, the
-          # Inno installer and the MSIX all get it.
-          if ("${{ matrix.arch }}" -eq "arm64") {
-            Set-Content -Path ".\dxc-attr.nix" -Value "(import ./nix/platforms/windows/default.nix { system = `"x86_64-windows`"; }).dxc.package"
-            $dxcOut = Get-NixStorePath -AttrFile ".\dxc-attr.nix" -Label "DirectX Shader Compiler"
-            Add-Content $env:GITHUB_ENV "RUNE_DXC_DIR=$dxcOut"
-          }
-
       # 6. Cache compiled Rust build artifacts (target/), keyed per
       #    architecture since x64 and arm64 both build under
       #    target/<rust_target>/release. This is on top of (not a
@@ -336,10 +358,22 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-linux:
+    needs: check-shaders
+    name: Build Linux (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux'
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+            flutter_arch: x64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            flutter_arch: arm64
     steps:
       - name: Checkout branch
         uses: actions/checkout@v4
@@ -350,14 +384,19 @@ jobs:
           sudo apt-get install -y jq alsa-base alsa-source librust-alsa-sys-dev libasound2-dev clang cmake ninja-build pkg-config libgtk-3-dev dpkg-dev libayatana-appindicator3-dev libnotify-dev
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
+        run: |
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          echo "$HOME/flutter/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
+          "$HOME/flutter/bin/flutter" precache --linux
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -389,29 +428,150 @@ jobs:
 
       - name: Add assets
         run: |
-          mkdir -p build/linux/x64/release/bundle/assets
-          cp -r assets/icons/Papirus build/linux/x64/release/bundle/assets/icons
-          cp assets/source/linux/* build/linux/x64/release/bundle/assets
+          mkdir -p build/linux/${{ matrix.flutter_arch }}/release/bundle/assets
+          cp -r assets/icons/Papirus build/linux/${{ matrix.flutter_arch }}/release/bundle/assets/icons
+          cp assets/source/linux/* build/linux/${{ matrix.flutter_arch }}/release/bundle/assets
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          path: build/linux/x64/release/bundle/
-          name: ${{ steps.artifact.outputs.prefix }}-linux
+          path: build/linux/${{ matrix.flutter_arch }}/release/bundle/
+          name: ${{ steps.artifact.outputs.prefix }}-linux-${{ matrix.arch }}
 
       - name: Build Zip for Release
         uses: thedoctor0/zip-release@master
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           type: "zip"
-          filename: Rune-${{ github.ref_name }}-linux-amd64.zip
-          directory: build/linux/x64/release/bundle/
+          filename: Rune-${{ github.ref_name }}-linux-${{ matrix.arch }}.zip
+          directory: build/linux/${{ matrix.flutter_arch }}/release/bundle/
 
       - name: Release
         uses: ncipollo/release-action@v1
         if: startsWith(github.ref, 'refs/tags/v')
         with:
-          artifacts: "build/linux/x64/release/bundle/Rune-${{ github.ref_name }}-linux-amd64.zip"
+          artifacts: "build/linux/${{ matrix.flutter_arch }}/release/bundle/Rune-${{ github.ref_name }}-linux-${{ matrix.arch }}.zip"
+          allowUpdates: true
+          replacesArtifacts: false
+          omitBodyDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
+          omitDraftDuringUpdate: true
+          omitNameDuringUpdate: true
+          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev') }}
+          makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
+
+  build-android:
+    needs: check-shaders
+    name: Build Android (${{ matrix.abi }})
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: armeabi-v7a
+            flutter_platform: android-arm
+            rust_target: armv7-linux-androideabi
+          - abi: arm64-v8a
+            flutter_platform: android-arm64
+            rust_target: aarch64-linux-android
+          - abi: x86_64
+            flutter_platform: android-x64
+            rust_target: x86_64-linux-android
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Fetch MusicKit for Android
+        run: git lfs pull --include "android/apple_music/libs/*.aar"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK components
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;27.1.12297006" "build-tools;34.0.0"
+          echo "ANDROID_NDK_PATH=${ANDROID_HOME}/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.1.12297006" >> "$GITHUB_ENV"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: "stable"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ matrix.abi }}
+
+      - name: Install the Rust dependencies
+        run: cargo install rinf_cli --version 8.11.0 --locked
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Generate message files
+        run: rinf gen
+
+      - name: Build APK (${{ matrix.abi }})
+        run: bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
+
+      - name: Verify permissions in release APK
+        run: bash android/tests/release-permissions.sh "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk"
+
+      - uses: benjlevesque/short-sha@v3.0
+        id: short-sha
+        with:
+          length: 7
+
+      - name: Prepare artifact
+        id: artifact
+        run: |
+          # A workflow_dispatch run can come from a branch name with "/", which upload-artifact and file paths reject.
+          safe_ref=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-')
+          suffix=""
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then suffix="-$SHORT_SHA"; fi
+          prefix="Rune-$safe_ref$suffix"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          cp "build/app/outputs/flutter-apk/app-${{ matrix.abi }}-release.apk" "dist/Rune-${safe_ref}-android-${{ matrix.abi }}.apk"
+        env:
+          SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          path: dist/*.apk
+          name: ${{ steps.artifact.outputs.prefix }}-android-${{ matrix.abi }}
+
+      - name: Release
+        uses: ncipollo/release-action@v1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          artifacts: "dist/Rune-${{ github.ref_name }}-android-${{ matrix.abi }}.apk"
           allowUpdates: true
           replacesArtifacts: false
           omitBodyDuringUpdate: true
@@ -422,6 +582,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-embedded-linux:
+    needs: check-shaders
     name: Build Embedded Linux (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'embedded-linux'
     runs-on: ${{ matrix.runner }}
@@ -473,7 +634,7 @@ jobs:
 
       - name: Setup Flutter
         run: |
-          git clone --depth 1 -b stable https://github.com/flutter/flutter.git $HOME/flutter
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git $HOME/flutter
           echo "$HOME/flutter/bin" >> $GITHUB_PATH
           echo "$HOME/flutter/bin/cache/dart-sdk/bin" >> $GITHUB_PATH
           $HOME/flutter/bin/flutter --version
@@ -547,6 +708,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-steam-rt4:
+    needs: check-shaders
     name: Build Steam Runtime 4 (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'steam-rt4'
     runs-on: ${{ matrix.runner }}
@@ -588,7 +750,7 @@ jobs:
 
       - name: Setup Flutter
         run: |
-          git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
           echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
           echo "$HOME/flutter/bin/cache/dart-sdk/bin" >> "$GITHUB_PATH"
           "$HOME/flutter/bin/flutter" --version
@@ -665,6 +827,7 @@ jobs:
           makeLatest: ${{ !(contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev')) }}
 
   build-macos:
+    needs: check-shaders
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: xcode-27
     env:
@@ -681,6 +844,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -768,7 +932,6 @@ jobs:
           name: ${{ steps.artifact.outputs.prefix }}-macOS.dmg
 
       - name: Upload artifact macOS ZIP
-        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           path: temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.zip
@@ -813,6 +976,7 @@ jobs:
           rm -f .env
 
   build-and-release-mac-app-store:
+    needs: check-shaders
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
@@ -828,6 +992,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -919,6 +1084,7 @@ jobs:
           rm -f .env
           rm -f $RUNNER_TEMP/*.p8
   build-and-release-ios-app-store:
+    needs: check-shaders
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
@@ -934,6 +1100,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -1011,6 +1178,7 @@ jobs:
           rm -f $RUNNER_TEMP/*.p8
 
   build-ios-unsigned:
+    needs: check-shaders
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-unsigned'
     runs-on: xcode-27
     env:
@@ -1027,6 +1195,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
 
       - name: Setup Rust toolchain
@@ -1112,3 +1281,246 @@ jobs:
       - name: Clean up
         if: ${{ always() }}
         run: rm -f "$RUNNER_TEMP"/check_*
+
+  deploy-steam:
+    name: Deploy to Steam
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    needs: [build-windows, build-steam-rt4, build-macos]
+    if: |
+      always() && (
+        (startsWith(github.ref, 'refs/tags/v') &&
+         needs.build-windows.result == 'success' &&
+         needs.build-steam-rt4.result == 'success' &&
+         needs.build-macos.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && (
+          (inputs.target == 'all' &&
+           needs.build-windows.result == 'success' &&
+           needs.build-steam-rt4.result == 'success' &&
+           needs.build-macos.result == 'success') ||
+          inputs.target == 'steam-deploy'
+        ))
+      )
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: benjlevesque/short-sha@v3.0
+        id: short-sha
+        with:
+          length: 7
+
+      - name: Compute Steam deploy metadata
+        id: meta
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_UPLOAD: ${{ inputs.upload }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          SHORT_SHA: ${{ steps.short-sha.outputs.sha }}
+          STEAM_X64_BRANCH: ${{ vars.STEAM_X64_BRANCH }}
+          STEAM_ARM64_BRANCH: ${{ vars.STEAM_ARM64_BRANCH }}
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_CONFIG_VDF: ${{ secrets.STEAM_CONFIG_VDF }}
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_TARGET" = "steam-deploy" ]; then
+            mode="release"
+            if [ -z "$INPUT_RELEASE_TAG" ]; then
+              echo "::error::release_tag input is required when target=steam-deploy"
+              exit 1
+            fi
+            version="$INPUT_RELEASE_TAG"
+            prefix=""
+          else
+            mode="artifacts"
+            safe_ref=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-')
+            suffix=""
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              suffix="-$SHORT_SHA"
+            fi
+            prefix="Rune-$safe_ref$suffix"
+            version="$GITHUB_REF_NAME"
+          fi
+
+          x64_branch="${STEAM_X64_BRANCH:-beta}"
+          arm64_branch="${STEAM_ARM64_BRANCH:-arm64}"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] || { [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_UPLOAD" = "true" ]; }; then
+            should_upload=true
+          else
+            should_upload=false
+          fi
+
+          if [ -n "$STEAM_USERNAME" ] && [ -n "$STEAM_CONFIG_VDF" ]; then
+            has_credentials=true
+          else
+            has_credentials=false
+          fi
+
+          if [ "$should_upload" = "true" ] && [ "$has_credentials" = "false" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::STEAM_USERNAME or STEAM_CONFIG_VDF secret is not configured."
+              exit 1
+            else
+              echo "::notice::STEAM_USERNAME or STEAM_CONFIG_VDF secret is not configured; skipping Steam upload."
+            fi
+          fi
+
+          {
+            echo "mode=$mode"
+            echo "prefix=$prefix"
+            echo "version=$version"
+            echo "x64_branch=$x64_branch"
+            echo "arm64_branch=$arm64_branch"
+            echo "should_upload=$should_upload"
+            echo "has_credentials=$has_credentials"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download Windows x64 artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-windows-x64
+          path: raw-artifacts/windows-x64
+
+      - name: Download Windows arm64 artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-windows-arm64
+          path: raw-artifacts/windows-arm64
+
+      - name: Download SteamRT4 Linux x64 artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-steam-rt4-amd64
+          path: raw-artifacts/linux-x64
+
+      - name: Download SteamRT4 Linux arm64 artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-steam-rt4-arm64
+          path: raw-artifacts/linux-arm64
+
+      - name: Download macOS artifact
+        if: steps.meta.outputs.mode == 'artifacts'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.prefix }}-macOS.zip
+          path: raw-artifacts/macos
+
+      - name: Stage Steam x64 and arm64 depots from artifacts
+        if: steps.meta.outputs.mode == 'artifacts'
+        run: |
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging-x64 \
+            --linux-arch x64 \
+            --windows-dir raw-artifacts/windows-x64 \
+            --linux-dir raw-artifacts/linux-x64 \
+            --macos-zip "raw-artifacts/macos/${{ steps.meta.outputs.prefix }}-macOS.zip"
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging-arm64 \
+            --linux-arch arm64 \
+            --windows-dir raw-artifacts/windows-arm64 \
+            --linux-dir raw-artifacts/linux-arm64 \
+            --macos-zip "raw-artifacts/macos/${{ steps.meta.outputs.prefix }}-macOS.zip"
+
+      - name: Download release assets and stage Steam depots
+        if: steps.meta.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p raw-releases
+          gh release download "$TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            --dir raw-releases \
+            --pattern "Rune-${TAG}-windows-amd64.zip" \
+            --pattern "Rune-${TAG}-windows-arm64.zip" \
+            --pattern "Rune-${TAG}-steam-rt4-amd64.zip" \
+            --pattern "Rune-${TAG}-steam-rt4-arm64.zip" \
+            --pattern "Rune-${TAG}-macOS.zip"
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging-x64 \
+            --linux-arch x64 \
+            --windows-zip "raw-releases/Rune-${TAG}-windows-amd64.zip" \
+            --linux-zip "raw-releases/Rune-${TAG}-steam-rt4-amd64.zip" \
+            --macos-zip "raw-releases/Rune-${TAG}-macOS.zip"
+          bash scripts/steam_stage.sh \
+            --output-dir steam-staging-arm64 \
+            --linux-arch arm64 \
+            --windows-zip "raw-releases/Rune-${TAG}-windows-arm64.zip" \
+            --linux-zip "raw-releases/Rune-${TAG}-steam-rt4-arm64.zip" \
+            --macos-zip "raw-releases/Rune-${TAG}-macOS.zip"
+
+      - name: Deploy x64 build to Steam
+        id: steam-deploy-x64
+        if: steps.meta.outputs.should_upload == 'true' && steps.meta.outputs.has_credentials == 'true'
+        uses: game-ci/steam-deploy@v3.3.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          username: ${{ secrets.STEAM_USERNAME }}
+          configVdf: ${{ secrets.STEAM_CONFIG_VDF }}
+          appId: ${{ vars.STEAM_APP_ID || '3462490' }}
+          buildDescription: "Rune ${{ steps.meta.outputs.version }} x64 (${{ steps.short-sha.outputs.sha }})"
+          rootPath: steam-staging-x64
+          depot1Path: windows
+          depot1Id: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
+          depot2Path: linux
+          depot2Id: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
+          depot3Path: macos
+          depot3Id: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
+          releaseBranch: ${{ steps.meta.outputs.x64_branch }}
+
+      - name: Deploy arm64 build to Steam
+        id: steam-deploy-arm64
+        if: steps.meta.outputs.should_upload == 'true' && steps.meta.outputs.has_credentials == 'true'
+        uses: game-ci/steam-deploy@v3.3.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          username: ${{ secrets.STEAM_USERNAME }}
+          configVdf: ${{ secrets.STEAM_CONFIG_VDF }}
+          appId: ${{ vars.STEAM_APP_ID || '3462490' }}
+          buildDescription: "Rune ${{ steps.meta.outputs.version }} arm64 (${{ steps.short-sha.outputs.sha }})"
+          rootPath: steam-staging-arm64
+          depot1Path: windows
+          depot1Id: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
+          depot2Path: linux
+          depot2Id: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
+          depot3Path: macos
+          depot3Id: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
+          releaseBranch: ${{ steps.meta.outputs.arm64_branch }}
+
+      - name: Write Steam deployment summary
+        env:
+          APP_ID: ${{ vars.STEAM_APP_ID || '3462490' }}
+          DEPOT_WIN: ${{ vars.STEAM_DEPOT_WINDOWS || '3462492' }}
+          DEPOT_LIN: ${{ vars.STEAM_DEPOT_LINUX || '3462493' }}
+          DEPOT_MAC: ${{ vars.STEAM_DEPOT_MACOS || '3462494' }}
+          MODE: ${{ steps.meta.outputs.mode }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          X64_BRANCH: ${{ steps.meta.outputs.x64_branch }}
+          ARM64_BRANCH: ${{ steps.meta.outputs.arm64_branch }}
+          SHOULD_UPLOAD: ${{ steps.meta.outputs.should_upload }}
+          HAS_CREDENTIALS: ${{ steps.meta.outputs.has_credentials }}
+          BUILD_ID_X64: ${{ steps.steam-deploy-x64.outputs.buildId }}
+          BUILD_ID_ARM64: ${{ steps.steam-deploy-arm64.outputs.buildId }}
+        run: |
+          {
+            echo "### Steam Deploy Summary"
+            echo "- Mode: \`$MODE\`"
+            echo "- Version: \`$VERSION\`"
+            echo "- App ID: \`$APP_ID\`"
+            echo "- Depots: Windows=\`$DEPOT_WIN\`, Linux=\`$DEPOT_LIN\`, macOS=\`$DEPOT_MAC\`"
+            echo "- Upload requested: \`$SHOULD_UPLOAD\`, Credentials present: \`$HAS_CREDENTIALS\`"
+            echo "- x64 branch: \`$X64_BRANCH\`${BUILD_ID_X64:+ (BuildID: \`$BUILD_ID_X64\`)}"
+            echo "- arm64 branch: \`$ARM64_BRANCH\`${BUILD_ID_ARM64:+ (BuildID: \`$BUILD_ID_ARM64\`)}"
+          } >> "$GITHUB_STEP_SUMMARY"

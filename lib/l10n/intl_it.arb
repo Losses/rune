@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "L'organizzazione di ricerca sul design che supporta questo progetto. Dovresti mantenere il nome così com'è, senza traduzione."
   },
-  "computingDevice": "Dispositivo di calcolo",
-  "@computingDevice": {
-    "description": "Un titolo di voce delle impostazioni che permette agli utenti di selezionare il dispositivo hardware responsabile dell'esecuzione dei compiti di analisi audio."
-  },
-  "computingDeviceSubtitle": "Seleziona GPU o CPU per una elaborazione più veloce o efficiente.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Livello di prestazioni",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Scegli quanti compiti eseguire contemporaneamente.",
@@ -1660,44 +1652,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "{name} importata",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "Impossibile importare {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "Il visualizzatore non ha risposto",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "Elimina scena",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "Eliminare {name}? Importala di nuovo per ripristinarla.",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "Visualizzatore",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
@@ -1734,6 +1688,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Sincronizzazione della libreria remota di Rune",
   "shareLibraryModeSubtitle": "Dove Rune memorizzerà il tuo indice multimediale?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1870,6 +1825,65 @@
   "recentlyPlayed": "Riprodotti di recente",
   "forYou": "Per te",
   "mixesLibraryHomeSubtitle": "Trova i mix creati per te e quelli che conservi",
-  "onlineLyricsNotice": "I testi dei brani di questa libreria provengono da LRCLIB (lrclib.net), un database di testi libero e aperto. Quando questa opzione è attiva, Rune invia a LRCLIB il titolo, l'artista, l'album e la durata di ogni brano per trovarne il testo. Non viene inviato nient'altro.",
-  "lookUpLyricsOnLrclib": "Cerca i Testi su LRCLIB"
+  "mediaServerPortInUse": "La porta {port} è già in uso da un'altra app o finestra di Rune. Chiudila, quindi riattiva Server Multimediale.",
+  "mediaServerStartFailed": "Impossibile avviare Server Multimediale. Controlla le impostazioni di rete, quindi riprova.",
+  "broadcastPortInUse": "La porta {port} è già in uso da un'altra app, quindi questo dispositivo non può trasmettere sulla rete locale. Gli altri dispositivi possono comunque connettersi tramite indirizzo. Chiudi l'app, quindi riattiva la trasmissione.",
+  "broadcastStartFailed": "Impossibile trasmettere questo dispositivo sulla rete locale. Controlla la connessione di rete, quindi riprova.",
+  "databaseMaintenance": "Manutenzione del database",
+  "@databaseMaintenance": {
+    "description": "Titolo della scheda delle impostazioni del laboratorio che compatta e pulisce il database della libreria."
+  },
+  "databaseMaintenanceDescription": "Riduce le copertine troppo grandi, alleggerisce le provenienze legacy dei metadati e recupera lo spazio inutilizzato del database. Si può eseguire di nuovo in qualsiasi momento; anche le future pulizie verranno eseguite qui.",
+  "@databaseMaintenanceDescription": {
+    "description": "Descrizione della scheda di manutenzione del database nelle impostazioni del laboratorio."
+  },
+  "databaseMaintenanceRun": "Esegui manutenzione",
+  "@databaseMaintenanceRun": {
+    "description": "Pulsante che avvia il passaggio di manutenzione del database."
+  },
+  "databaseMaintenanceRunning": "Manutenzione in corso...",
+  "@databaseMaintenanceRunning": {
+    "description": "Testo di avanzamento mostrato durante l'esecuzione della manutenzione."
+  },
+  "databaseMaintenanceResult": "Copertine ottimizzate: {covers}\nRighe di metadati alleggerite: {provenance}\nDimensione del database: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Riepilogo mostrato al termine della manutenzione: numero di copertine, righe di metadati alleggerite e dimensione del database prima e dopo.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Lo spazio inutilizzato è stato recuperato con VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Riga aggiunta al risultato della manutenzione quando VACUUM è stato eseguito."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM è stato saltato, quindi potrebbe rimanere spazio inutilizzato.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Riga aggiunta al risultato della manutenzione quando VACUUM non è stato eseguito."
+  },
+  "assistantNothingPlaying": "Al momento non è in riproduzione nulla.",
+  "assistantOptionsPrompt": "Cosa vuoi che faccia?",
+  "assistantOptionDance": "Ballare a ritmo di musica",
+  "assistantOptionNap": "Fare un pisolino",
+  "assistantOptionAnnounce": "Annunciare i cambi di brano",
+  "assistantAnnounceTrack": "In riproduzione: {title} di {artist}",
+  "assistantAnnounceTrackNoArtist": "In riproduzione: {title}",
+  "assistant": "Assistente",
+  "assistantSubtitle": "L’assistante desktop accanto al lettore.",
+  "assistantEnable": "Mostra l’assistante desktop",
+  "assistantEnableSubtitle": "Una finestra trasparente con il personaggio che osserva la musica.",
+  "assistantCharacter": "Personaggio",
+  "assistantCharacterSubtitle": "Il personaggio disegnato dalla finestra dell’assistante.",
+  "assistantAnnounce": "Annunciare i cambi di brano",
+  "assistantAnnounceSubtitle": "L’assistante dice titolo e artista di ogni nuovo brano nella sua nuvoletta."
 }

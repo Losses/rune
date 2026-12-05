@@ -16,16 +16,6 @@ Future<void> showRemoteReconnectingDialog(
   (context, alias) => S.of(context).remoteLibraryReconnecting(alias),
 );
 
-/// Shows a dismissible retry notice for the open replica until it recovers.
-Future<void> showPeerMetadataRetryDialog(
-  BuildContext context,
-  ValueListenable<String?> retrying,
-) => _showRetryDialog(
-  context,
-  retrying,
-  (context, _) => S.of(context).peerMetadataSyncRetrying,
-);
-
 Future<void> _showRetryDialog(
   BuildContext context,
   ValueListenable<String?> retrying,

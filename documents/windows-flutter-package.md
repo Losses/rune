@@ -4,14 +4,14 @@ Use this guide to select the Flutter SDK, change its Nix package, or diagnose SD
 
 ## Framework compatibility
 
-The project Nix package uses Flutter 3.47.6. Use `nix/platforms/windows/flutter.nix` to prepare it. The launcher applies `flutter-193372.patch` for semantics updates and `flutter-windows-ime-geometry.patch` for Windows composing rectangles to a writable framework copy.
+The project Nix package uses Flutter 3.50.1. Use `nix/platforms/windows/flutter.nix` to prepare it. The launcher applies `flutter-193372.patch` for semantics updates and `flutter-windows-ime-geometry.patch` for Windows composing rectangles to a writable framework copy.
 
-You can also prepare a separate Flutter 3.47.4 installation with `scripts/windows_prepare_flutter_ax_sdk.ps1`. This script applies the same patches.
+You can also prepare a separate Flutter 3.50.1 installation with `scripts/windows_prepare_flutter_ax_sdk.ps1`. This script applies the same patches.
 
-For a separate SDK, use official Flutter 3.47.4 at revision `9584c6713b324636289d067944a46fd6b49df14b`. Choose a new destination on the development drive:
+For a separate SDK, use official Flutter 3.50.1 at revision `ae9b586f34a8443573f82ef57c3bf914a908cbf7`. Choose a new destination on the development drive:
 
 ```powershell
-.\scripts\windows_prepare_flutter_ax_sdk.ps1 -SourceSdk D:\SDKs\flutter-3.47.4 -DestinationSdk D:\SDKs\flutter-rune
+.\scripts\windows_prepare_flutter_ax_sdk.ps1 -SourceSdk D:\SDKs\flutter-3.50.1 -DestinationSdk D:\SDKs\flutter-rune
 $env:PATH = "D:\SDKs\flutter-rune\bin;$env:PATH"
 flutter pub get
 . .\scripts\windows_verify_flutter_framework.ps1
@@ -55,7 +55,7 @@ Use Nix package changes to select a new SDK version. The launcher rejects Flutte
 
 ## Select a build architecture and validate packages
 
-Flutter selects the Windows target from the Dart runtime ABI. Use a native Windows ARM64 runner and ARM64 Dart for an ARM64 build. Select `-Arch arm64` in `scripts/windows_build.ps1`. Supply `-DxcDir` or `RUNE_DXC_DIR` with the ARM64 DirectX Shader Compiler files. Use `-Arch x64` for x64.
+Flutter selects the Windows target from the Dart runtime ABI. Use a native Windows ARM64 runner and ARM64 Dart for an ARM64 build. Select `-Arch arm64` in `scripts/windows_build.ps1`. Use `-Arch x64` for x64.
 
 Deliver the complete `build/windows/<arch>/runner/Release` directory. With `-BuildInstaller`, the build script also creates `Output/Rune-<arch>-Setup.exe`. The CI workflow in `.github/workflows/build.yml` creates the MSIX with `msix:create` and validates it through `scripts/test_windows_msix.ps1`.
 

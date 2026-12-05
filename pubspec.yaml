@@ -16,11 +16,11 @@ publish_to: "none" # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 2.0.1017
+version: 2.0.1020
 
 environment:
   sdk: ">=3.8.1 <4.0.0"
-  flutter: ">=3.47.0"
+  flutter: ">=3.50.0"
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -40,7 +40,7 @@ dependencies:
       ref: 299898e41588fbf85346eca8a18a3fb84d331465
   flutter_acrylic: ^1.1.4
   macos_window_utils: ^1.9.1
-  system_theme: 3.1.2
+  system_theme: 3.3.0
   provider: ^6.1.2
   url_launcher: ^6.3.0
   mesh_gradient: ^1.3.7
@@ -66,17 +66,18 @@ dependencies:
   tuple: ^2.0.2
   meta: ^1.15.0
   very_good_infinite_list: ^0.9.0
-  flutter_fullscreen: ^1.0.1
+  flutter_fullscreen: ^2.0.1
   device_info_plus: ^11.1.1
   macos_secure_bookmarks:
     git:
       url: https://github.com/XMLHexagram/macos_secure_bookmarks.git
       ref: 826ae1ad16a89d89e6345462dd520c01314e1fe1
-  permission_handler: ^11.3.1
   animated_flip_counter: ^0.3.4
   intl: ^0.20.2
   bitsdojo_window: ^0.1.6
   flutter_window_close: ^1.2.0
+  window_manager: ^0.7.2
+  nativeapi: ^0.6.3
   flutter_staggered_grid_view: ^0.7.0
   local_notifier: ^0.1.6
   system_tray:
@@ -141,9 +142,46 @@ flutter:
     - lib/shaders/lens_flare.frag
     - lib/shaders/spectrum_bars.frag
     - lib/shaders/spectrum_glow.frag
+    - lib/shaders/visualizer/bloom_pass.frag
+    - lib/shaders/visualizer/bloom_up.frag
+    - lib/shaders/visualizer/composite.frag
+    - lib/shaders/visualizer/armillary.frag
+    - lib/shaders/visualizer/armillary_lite.frag
+    - lib/shaders/visualizer/bellamy.frag
+    - lib/shaders/assistant/bellamy_assistant.frag
+    - lib/shaders/visualizer/crt_wall_scope.frag
+    - lib/shaders/visualizer/crt_wall_view.frag
+    - lib/shaders/visualizer/crt_wall_view_lite.frag
+    - lib/shaders/visualizer/crt_wall_view_t0.frag
+    - lib/shaders/visualizer/emoji_tunnel.frag
+    - lib/shaders/visualizer/emoji_tunnel_lite.frag
+    - lib/shaders/visualizer/growth_view.frag
+    - lib/shaders/visualizer/growth_view_lite.frag
+    - lib/shaders/visualizer/growth_depth.frag
+    - lib/shaders/visualizer/growth_dof.frag
+    - lib/shaders/visualizer/neon_street_street.frag
+    - lib/shaders/visualizer/neon_street_street_lite.frag
+    - lib/shaders/visualizer/neon_street_street_t0.frag
+    - lib/shaders/visualizer/neon_street_depth.frag
+    - lib/shaders/visualizer/neon_street_compose.frag
+    - lib/shaders/visualizer/neon_street_grade.frag
+    - lib/shaders/visualizer/paperclip_view.frag
+    - lib/shaders/visualizer/paperclip_pixel.frag
+    - lib/shaders/visualizer/torii_sea.frag
+    - lib/shaders/visualizer/torii_sea_lite.frag
+    - lib/shaders/visualizer/torii_sea_t0.frag
 
   # To add assets to your application, add an assets section, like this:
   assets:
+    - assets/visualizer/crt_wall/plastic.png
+    - assets/visualizer/crt_wall/plastic_tone.png
+    - assets/visualizer/emoji_tunnel/crests.png
+    - assets/visualizer/emoji_tunnel/emoji.png
+    - assets/visualizer/growth/surface.png
+    - assets/visualizer/growth/surface_tone.png
+    - assets/visualizer/neon_street/glyphs.png
+    - assets/visualizer/neon_street/glyphs_a.png
+    - assets/visualizer/noise.png
     - assets/arrow-circle-left-solid.svg
     - assets/mono_color_logo.svg
     - assets/device-layer-1.svg
@@ -246,10 +284,9 @@ msix_config:
   publisher_display_name: Losses Don
   identity_name: 23662LossesDon.RunePlayer
   publisher: CN=16FBEDB1-15BD-44BA-B4B4-FF0448A66E6C
-  msix_version: 2.0.1017.0
+  msix_version: 2.0.1020.0
   store: true
   capabilities: removableStorage
-  file_extension: .runescene
   logo_path: ./assets/source/microsoft_store/installer_icon.png
   debug: false
 

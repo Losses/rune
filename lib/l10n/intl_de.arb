@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "Die Designforschungsorganisation, die dieses Projekt unterstützt. Sie sollten den Namen unverändert lassen, ohne Übersetzung."
   },
-  "computingDevice": "Rechengerät",
-  "@computingDevice": {
-    "description": "Ein Einstellungs-Eintragstitel, der es Benutzern ermöglicht, das Hardwaregerät auszuwählen, das für die Durchführung von Audioanalyzeaufgaben verantwortlich ist."
-  },
-  "computingDeviceSubtitle": "Wählen Sie GPU oder CPU für schnellere oder effizientere Verarbeitung.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Leistungsstufe",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Wählen Sie, wie viele Aufgaben gleichzeitig ausgeführt werden sollen.",
@@ -1658,44 +1650,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "{name} importiert",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "{name} konnte nicht importiert werden",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "Die Visualisierung hat nicht geantwortet",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "Szene löschen",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "{name} löschen? Zum Wiederherstellen erneut importieren.",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "Visualisierung",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
@@ -1732,6 +1686,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Remote-Bibliothek von Rune wird synchronisiert",
   "shareLibraryModeSubtitle": "Wo soll Rune Ihren Medienindex speichern?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1868,6 +1823,65 @@
   "recentlyPlayed": "Zuletzt gespielt",
   "forYou": "Für Sie",
   "mixesLibraryHomeSubtitle": "Entdecken Sie Mixes, die für Sie gemacht sind, und Ihre eigenen",
-  "onlineLyricsNotice": "Die Songtexte der Titel dieser Mediathek stammen von LRCLIB (lrclib.net), einer freien, offenen Songtext-Datenbank. Wenn diese Option aktiviert ist, sendet Rune Titel, Künstler, Album und Länge jedes Songs an LRCLIB, um seinen Songtext zu finden. Sonst wird nichts gesendet.",
-  "lookUpLyricsOnLrclib": "Songtexte auf LRCLIB suchen"
+  "mediaServerPortInUse": "Port {port} wird bereits von einer anderen App oder einem anderen Rune-Fenster verwendet. Schließen Sie diese und aktivieren Sie den Medienserver erneut.",
+  "mediaServerStartFailed": "Der Medienserver konnte nicht gestartet werden. Überprüfen Sie Ihre Netzwerkeinstellungen und versuchen Sie es erneut.",
+  "broadcastPortInUse": "Port {port} wird bereits von einer anderen App verwendet, sodass dieses Gerät nicht im lokalen Netzwerk übertragen werden kann. Andere Geräte können weiterhin über die Adresse eine Verbindung herstellen. Schließen Sie die App und aktivieren Sie „Übertragung aktivieren“ erneut.",
+  "broadcastStartFailed": "Dieses Gerät konnte nicht im lokalen Netzwerk übertragen werden. Überprüfen Sie Ihre Netzwerkverbindung und versuchen Sie es erneut.",
+  "databaseMaintenance": "Datenbankwartung",
+  "@databaseMaintenance": {
+    "description": "Titel der Laborkarten-Einstellung, die die Bibliotheksdatenbank kompaktiert und bereinigt."
+  },
+  "databaseMaintenanceDescription": "Verkleinert übergroße Coverbilder, schlankt alte Metadaten-Herkunftseinträge und gibt ungenutzten Datenbankplatz frei. Jederzeit erneut ausführbar; künftige Bereinigungsschritte laufen ebenfalls hier.",
+  "@databaseMaintenanceDescription": {
+    "description": "Beschreibung der Datenbankwartungskarte in den Laboreinstellungen."
+  },
+  "databaseMaintenanceRun": "Wartung ausführen",
+  "@databaseMaintenanceRun": {
+    "description": "Schaltfläche, die den Datenbankwartungslauf startet."
+  },
+  "databaseMaintenanceRunning": "Wartung läuft...",
+  "@databaseMaintenanceRunning": {
+    "description": "Fortschrittstext, während die Datenbankwartung läuft."
+  },
+  "databaseMaintenanceResult": "Optimierte Cover: {covers}\nVerschlankte Metadatenzeilen: {provenance}\nDatenbankgröße: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Zusammenfassung nach der Datenbankwartung: Cover-Anzahl, verschlankte Metadatenzeilen und Datenbankgröße vorher und nachher.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Ungenutzter Speicherplatz wurde mit VACUUM freigegeben.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Zeile, die an das Wartungsergebnis angehängt wird, wenn VACUUM ausgeführt wurde."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM wurde übersprungen, daher kann ungenutzter Speicherplatz verbleiben.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Zeile, die an das Wartungsergebnis angehängt wird, wenn VACUUM nicht ausgeführt wurde."
+  },
+  "assistantNothingPlaying": "Gerade wird nichts abgespielt.",
+  "assistantOptionsPrompt": "Was soll ich für dich tun?",
+  "assistantOptionDance": "Zur Musik mittanzen",
+  "assistantOptionNap": "Ein Nickerchen machen",
+  "assistantOptionAnnounce": "Titelwechsel ankündigen",
+  "assistantAnnounceTrack": "Jetzt läuft: {title} von {artist}",
+  "assistantAnnounceTrackNoArtist": "Jetzt läuft: {title}",
+  "assistant": "Assistent",
+  "assistantSubtitle": "Der Desktop-Agent neben dem Player.",
+  "assistantEnable": "Desktop-Agent anzeigen",
+  "assistantEnableSubtitle": "Ein transparentes Fenster, in dem die Figur die Musik beobachtet.",
+  "assistantCharacter": "Figur",
+  "assistantCharacterSubtitle": "Die Figur, die das Agent-Fenster zeichnet.",
+  "assistantAnnounce": "Titelwechsel ankündigen",
+  "assistantAnnounceSubtitle": "Der Agent nennt Titel und Interpret jedes neuen Stücks in seiner Sprechblase."
 }

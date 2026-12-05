@@ -1,9 +1,11 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/rendering.dart';
+import 'package:provider/provider.dart';
 
 import '../../../bindings/bindings.dart';
 import '../../../providers/visualizer_lab.dart';
 import '../../../providers/visualizer_scenes.dart';
+import '../../../providers/visualizer_tier.dart';
 import '../../../utils/router/router_aware_flyout_controller.dart';
 import 'lab_menu.dart';
 import 'lab_section_flow.dart';
@@ -354,6 +356,14 @@ class LabPlayBody extends StatelessWidget {
     );
   }
 
+  VisualizerTierProvider? _maybeTierProvider(BuildContext context) {
+    try {
+      return context.watch<VisualizerTierProvider>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   Widget _buildState(
     BuildContext context,
     _PlayState state,
@@ -363,6 +373,22 @@ class LabPlayBody extends StatelessWidget {
     final cut = state.cut;
     final hasDirector = state.hasDirector;
     String nameOr(String name, int i) => name.isEmpty ? '#${i + 1}' : name;
+
+    final tierProvider = _maybeTierProvider(context);
+    final profile = tierProvider?.profile;
+    final stats = tierProvider?.perfStats;
+    // Fields two spaces apart and units after a space, as the timeline's
+    // marks read (labDescribeMark).
+    final effectiveLabel = tierProvider == null
+        ? ''
+        : stats != null
+            ? '${stats.effectiveTier.shortLabel}  '
+                'scale ${stats.renderScale.toStringAsFixed(2)}  '
+                '${stats.fps.round()} fps  '
+                '${stats.frameMs.toStringAsFixed(1)} ms'
+            : '${tierProvider.effectiveTier.shortLabel}  '
+                'scale ${profile!.renderScale.toStringAsFixed(2)}  '
+                '${profile.targetFps} fps';
 
     // As wide as the widest row of buttons, which the lists and the choice
     // fill without asking for more.
@@ -480,6 +506,41 @@ class LabPlayBody extends StatelessWidget {
             ),
           ),
         ),
+        if (tierProvider != null)
+          _line(
+            context,
+            'Tier',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LabFillWidth(
+                  child: LabSegmented<VisualizerTier?>(
+                    value: tierProvider.overrideTier,
+                    items: const [
+                      (null, 'Auto'),
+                      (VisualizerTier.t0, 'T0'),
+                      (VisualizerTier.t1, 'T1'),
+                      (VisualizerTier.t2, 'T2'),
+                      (VisualizerTier.t3, 'T3'),
+                    ],
+                    onChanged: (tier) => tierProvider.setOverride(tier),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    effectiveLabel,
+                    style: FluentTheme.of(context).typography.caption?.copyWith(
+                          color: FluentTheme.of(context)
+                              .resources
+                              .textFillColorSecondary,
+                        ),
+                  ),
+                ),
+              ],
+            ),
+          ),
       ],
     );
   }

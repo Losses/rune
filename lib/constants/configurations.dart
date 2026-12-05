@@ -8,12 +8,6 @@ const kForceLayoutModeKey = 'force_layout_mode';
 /// position after Rune is restarted or a session is resumed.
 const kLastQueueIndexKey = 'last_queue_index';
 
-/// The primary purpose of this key is to serve as an identifier for storing
-/// and retrieving the user's choice of computing device (e.g., CPU or GPU) from
-/// persistent storage.
-/// The setting has been hidden due to significant stability issues.
-const kAnalysisComputingDeviceKey = 'analysis_mode';
-
 /// This key is used to adjust the workloadFactor based on the user's performance
 /// level preference, which is then used to determine the batch size for
 /// processing tasks by multiplying the number of CPU cores with a workload factor
@@ -219,7 +213,41 @@ const kVisualizerLabPipStashAtKey = 'visualizer_lab_pip_stash_at';
 /// paths), which the visualizer resumes after a restart.
 const kVisualizerLastSceneKey = 'visualizer_last_scene';
 
+/// The path of a scene that was selected but had not drawn its first frame yet.
+/// It is set when a scene starts initializing and cleared once it renders. If it
+/// is still set on the next launch, that scene hung or crashed during its first
+/// compile, so the visualizer falls back to the cover wall instead of resuming
+/// it and hanging again.
+const kVisualizerScenePendingKey = 'visualizer_scene_pending';
+
+/// Manual visualizer performance tier override (`t0`, `t1`, `t2`, `t3`), or
+/// unset for automatic GPU-detected tiering.
+const kVisualizerTierOverrideKey = 'visualizer_tier_override';
+
+/// Which build and GPU tier the visualizer's shaders were already compiled
+/// for, as `'<build signature>:<tier>'` (see `VisualizerShaderWarmup`). While
+/// a library scan runs, the warmup compiles every shader the visualizer may
+/// draw so the first scene does not stutter; this records that it is done.
+const kVisualizerShadersWarmedKey = 'visualizer_shaders_warmed';
+
 /// Per-profile multiplier for the application's interface, as an integer percent.
 const kInterfaceScaleKey = 'interface_scale';
 
 const kOfflineCleanupDefaultKey = "offline_cleanup_default";
+
+/// Whether the desktop assistant opens beside the main window. On by default so
+/// existing installs keep the assistant; the Assistant settings page writes it and
+/// the app opens or closes the assistant window as it changes.
+const kAssistantEnabledKey = 'assistant_enabled';
+
+/// The character the desktop assistant draws. The Assistant settings page writes
+/// it; the assistant reads it when it opens.
+const kAssistantSkinKey = 'assistant_skin';
+
+/// The assistant character used when no skin is stored.
+const kAssistantDefaultSkin = 'Bellamy';
+
+/// Whether the desktop assistant announces each new track's title and artist in its
+/// bubble. Off by default; the Assistant settings page and the assistant's options
+/// bubble both write it.
+const kAssistantAnnounceTrackKey = 'assistant_announce_track';

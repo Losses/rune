@@ -9,6 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     DirWalk, FileIo, FileIoError, FileStream, FsIo, FsNode, OpenMode, StdFsIo, StorageLocation,
@@ -262,9 +263,14 @@ impl FileIo for FailingReadIo {
         self.inner.remove_dir_all(path).await
     }
 
-    fn walk_dir(&self, path: &Path, follow_links: bool) -> Result<DirWalk, FileIoError> {
+    fn walk_dir(
+        &self,
+        path: &Path,
+        follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError> {
         self.fault.check(path, DocumentOperation::Walk)?;
-        self.inner.walk_dir(path, follow_links)
+        self.inner.walk_dir(path, follow_links, cancel)
     }
 
     fn exists(&self, path: &Path) -> Result<bool, FileIoError> {

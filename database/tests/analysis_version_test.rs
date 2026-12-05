@@ -1,5 +1,4 @@
-use analysis::analysis as analysis_analysis;
-use analysis::{CURRENT_ANALYSIS_VERSION, utils::computing_device::ComputingDevice};
+use analysis::{CURRENT_ANALYSIS_VERSION, analysis as analysis_analysis};
 use anyhow::Result;
 use database::test_fixtures::fixtures;
 use database::{
@@ -102,33 +101,16 @@ async fn legacy_rows_are_invalid_and_replaced_only_after_success() -> Result<()>
     // Failed insertion must roll back deletion and never mark the file current.
     db.execute_unprepared("CREATE TRIGGER reject_analysis BEFORE INSERT ON media_analysis BEGIN SELECT RAISE(ABORT, 'test failure'); END").await?;
     assert!(
-        analysis_audio_library(
-            fs.clone(),
-            &db,
-            &root,
-            1,
-            ComputingDevice::Cpu,
-            |_, _| {},
-            None,
-        )
-        .await
-        .is_err(),
+        analysis_audio_library(fs.clone(), &db, &root, 1, |_, _| {}, None,)
+            .await
+            .is_err(),
         "an analysis result write failure must fail the batch"
     );
     assert_eq!(media_analysis::Entity::find().one(&db).await?.unwrap(), old);
     assert_eq!(get_analyze_count(&db).await?, 0);
     db.execute_unprepared("DROP TRIGGER reject_analysis")
         .await?;
-    analysis_audio_library(
-        fs.clone(),
-        &db,
-        &root,
-        1,
-        ComputingDevice::Cpu,
-        |_, _| {},
-        None,
-    )
-    .await?;
+    analysis_audio_library(fs.clone(), &db, &root, 1, |_, _| {}, None).await?;
     assert_eq!(media_analysis::Entity::find().count(&db).await?, 1);
     let new = media_analysis::Entity::find().one(&db).await?.unwrap();
     assert_eq!(new.analysis_version, CURRENT_ANALYSIS_VERSION);
@@ -141,7 +123,7 @@ async fn legacy_rows_are_invalid_and_replaced_only_after_success() -> Result<()>
         1
     );
     assert_eq!(
-        analysis_audio_library(fs, &db, &root, 1, ComputingDevice::Cpu, |_, _| {}, None).await?,
+        analysis_audio_library(fs, &db, &root, 1, |_, _| {}, None).await?,
         0
     );
     assert_eq!(media_analysis::Entity::find().one(&db).await?.unwrap(), new);
@@ -175,16 +157,8 @@ async fn undecodable_track_is_skipped_retried_and_does_not_block_neighbors() -> 
     .await?;
     fs::write(root.path().join("bad.ogg"), b"not an audio file")?;
 
-    let first_run = analysis_audio_library(
-        Arc::new(fs.clone()),
-        &db,
-        root.path(),
-        1,
-        ComputingDevice::Cpu,
-        |_, _| {},
-        None,
-    )
-    .await?;
+    let first_run =
+        analysis_audio_library(Arc::new(fs.clone()), &db, root.path(), 1, |_, _| {}, None).await?;
     assert_eq!(first_run, 2);
     let analyzed = media_analysis::Entity::find().all(&db).await?;
     assert_eq!(analyzed.len(), 1);
@@ -201,16 +175,8 @@ async fn undecodable_track_is_skipped_retried_and_does_not_block_neighbors() -> 
     assert_eq!(analyzed[0].file_id, good.id);
     assert!(analyzed.iter().all(|analysis| analysis.file_id != bad.id));
 
-    let second_run = analysis_audio_library(
-        Arc::new(fs),
-        &db,
-        root.path(),
-        1,
-        ComputingDevice::Cpu,
-        |_, _| {},
-        None,
-    )
-    .await?;
+    let second_run =
+        analysis_audio_library(Arc::new(fs), &db, root.path(), 1, |_, _| {}, None).await?;
     assert_eq!(second_run, 1, "the undecodable file must be retried");
     assert_eq!(media_analysis::Entity::find().count(&db).await?, 1);
     Ok(())
@@ -251,7 +217,6 @@ async fn analysis_write_failure_stops_queued_files() -> Result<()> {
         &db,
         root.path(),
         1,
-        ComputingDevice::Cpu,
         move |_, _| {
             progress_count_callback.fetch_add(1, Ordering::SeqCst);
         },
@@ -313,7 +278,6 @@ fn silence_short_clips_and_sample_rates_produce_finite_features() -> Result<()> 
                     path.to_str().unwrap(),
                     1024,
                     512,
-                    ComputingDevice::Cpu,
                     None,
                 )?
                 .unwrap();

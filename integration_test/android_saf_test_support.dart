@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/main.dart' as app;
 import 'package:rune/providers/library_manager.dart';
@@ -10,6 +9,7 @@ import 'package:rune/providers/library_open_state.dart';
 import 'package:rune/providers/local_folder_picker.dart';
 import 'package:rune/screens/home/widgets/welcome.dart';
 import 'package:rune/screens/library_home/library_home.dart';
+import 'package:rune/utils/android_media_permission.dart';
 import 'package:rune/utils/l10n.dart';
 import 'package:saf_util/saf_util.dart';
 
@@ -19,9 +19,9 @@ import 'e2e_library_flow_test.dart' as lifecycle;
 Future<LibraryOpenStateProvider> openGrantedFixture(
   WidgetTester tester,
   String treeId, {
+  String authority = 'com.android.externalstorage.documents',
   Future<void> Function()? prepareFixture,
 }) async {
-  const authority = 'com.android.externalstorage.documents';
   app.main(const []);
   final welcome = find.byType(WelcomePage);
   await lifecycle.expectVisible(tester, welcome);
@@ -45,7 +45,7 @@ Future<LibraryOpenStateProvider> openGrantedFixture(
   };
   // The host grants the app-op when this test APK starts.
   await Stream<void>.periodic(const Duration(milliseconds: 250))
-      .asyncMap((_) => Permission.manageExternalStorage.isGranted)
+      .asyncMap((_) => hasAndroidAllFilesAccess())
       .where((granted) => granted)
       .timeout(const Duration(seconds: 30))
       .first;

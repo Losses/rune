@@ -691,7 +691,7 @@ async fn live_candidate_bodies(db: &DatabaseConnection) -> Result<Vec<(usize, Va
     let rows = db.query_all_raw(stmt).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let body: Vec<u8> = row.try_get_by_index(0)?;
+        let body = sync_orm::body_codec::decode(&row.try_get_by_index::<Vec<u8>>(0)?)?;
         let parsed: Value = serde_json::from_slice(&body)?;
         out.push((body.len(), parsed));
     }

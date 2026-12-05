@@ -240,6 +240,9 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
     }
 
     // Insert the desired links first so moving the final encoding cannot delete a retained track.
+    let mut track_rows = Vec::new();
+    let mut deferred_recordings = Vec::new();
+    let mut binds = Vec::new();
     for (id, group) in &assignments {
         let display = group
             .iter()
@@ -266,12 +269,25 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
         } else {
             fallback
         };
-        put_track(db, *id, disc, recording, display.number, &display.title).await?;
+        track_rows.push(TrackRow {
+            id: *id,
+            disc,
+            recording,
+            number: display.number,
+            title: display.title.clone(),
+        });
 
         // Whole-file variants without identifiers share their release track's fallback.
-        let unassigned = group
+        let unassigned: Vec<_> = group
             .iter()
-            .filter(|row| row.anonymous && row.recording != recording);
+            .filter(|row| row.anonymous && row.recording != recording)
+            .collect();
+        if unassigned.is_empty() {
+            deferred_recordings.push(recording);
+        } else {
+            // The reassignment below needs its target identity before the track insert runs.
+            super::recording_identity::ensure_exists(db, recording).await?;
+        }
         for row in unassigned {
             replaced_recordings.insert(row.recording);
             db.execute(
@@ -284,9 +300,14 @@ async fn reconcile_disc(db: &impl ConnectionTrait, disc: Uuid) -> Result<()> {
         }
         for row in group {
             if row.current != Some(*id) {
-                bind_asset(db, *id, row.file, 0, None).await?;
+                binds.push((*id, row.file));
             }
         }
+    }
+    super::recording_identity::ensure_batch(db, &deferred_recordings).await?;
+    put_tracks(db, &track_rows).await?;
+    for (id, file) in binds {
+        bind_asset(db, id, file, 0, None).await?;
     }
     for (id, group) in assignments {
         for row in group.into_iter().filter(|row| row.current != Some(id)) {
@@ -442,6 +463,14 @@ fn track_fallback(track: Uuid) -> Uuid {
     Uuid::new_v5(&track, b"release-track-recording")
 }
 
+struct TrackRow {
+    id: Uuid,
+    disc: Uuid,
+    recording: Uuid,
+    number: Option<u32>,
+    title: String,
+}
+
 async fn put_track(
     db: &impl ConnectionTrait,
     id: Uuid,
@@ -451,6 +480,20 @@ async fn put_track(
     title: &str,
 ) -> Result<()> {
     super::recording_identity::ensure_exists(db, recording).await?;
+    put_tracks(
+        db,
+        &[TrackRow {
+            id,
+            disc,
+            recording,
+            number: track,
+            title: title.to_owned(),
+        }],
+    )
+    .await
+}
+
+async fn put_tracks(db: &impl ConnectionTrait, rows: &[TrackRow]) -> Result<()> {
     use orm_release_tracks::Column as T;
     let excluded = Alias::new("excluded");
     let changed = column(T::TrackNumber)
@@ -460,25 +503,34 @@ async fn put_track(
         )
         .or(column(T::Title).ne(Expr::col((excluded.clone(), T::Title))))
         .or(column(T::RecordingId).ne(Expr::col((excluded, T::RecordingId))));
-    db.execute(
-        Query::insert()
-            .into_table(orm_release_tracks::Entity)
-            .columns([T::Id, T::DiscId, T::RecordingId, T::TrackNumber, T::Title])
-            .values([
-                Expr::val(id.to_string()),
-                Expr::val(disc.to_string()),
-                Expr::val(recording.to_string()),
-                Expr::val(track.map(i64::from)),
-                Expr::val(title),
-            ])?
-            .on_conflict(
+    for chunk in rows.chunks(super::INSERT_CHUNK) {
+        let mut insert = Query::insert();
+        insert.into_table(orm_release_tracks::Entity).columns([
+            T::Id,
+            T::DiscId,
+            T::RecordingId,
+            T::TrackNumber,
+            T::Title,
+        ]);
+        for row in chunk {
+            insert.values([
+                Expr::val(row.id.to_string()),
+                Expr::val(row.disc.to_string()),
+                Expr::val(row.recording.to_string()),
+                Expr::val(row.number.map(i64::from)),
+                Expr::val(row.title.as_str()),
+            ])?;
+        }
+        db.execute(
+            insert.on_conflict(
                 OnConflict::column(T::Id)
                     .update_columns([T::RecordingId, T::TrackNumber, T::Title])
-                    .action_and_where(changed)
+                    .action_and_where(changed.clone())
                     .to_owned(),
             ),
-    )
-    .await?;
+        )
+        .await?;
+    }
     Ok(())
 }
 

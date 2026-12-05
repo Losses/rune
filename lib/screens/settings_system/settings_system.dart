@@ -25,8 +25,6 @@ class _SettingsAnalysisState extends State<SettingsAnalysis> {
           child: SettingsPagePadding(
             child: Column(
               children: const [
-                // The setting has been hidden due to significant stability issues.
-                // ComputingDeviceSetting(),
                 PerformanceLevelSetting(),
                 ClosingWindowBehaviorSetting(),
                 DeduplicateThresholdSetting(),

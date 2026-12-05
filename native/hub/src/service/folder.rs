@@ -1,7 +1,7 @@
 //! The folder a streaming service's library keeps on this device, for its covers, for what it
 //! read from its service and for what the user made in Rune (see `device_records`). The records
 //! outlive the library's record: a library added again may take over those a removed library
-//! left.
+//! left. The node-local copies of replica libraries are kept beside them, under `replicas`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -17,7 +17,7 @@ use crate::service::covers::cover_cache_root;
 use crate::service::device_records::device_records_folder;
 
 /// The folder, in the configuration folder, that holds the folder of each service library.
-const SERVICE_LIBRARIES: &str = "service-libraries";
+pub(crate) const SERVICE_LIBRARIES: &str = "service-libraries";
 
 /// The folder, in the configuration folder, where each Subsonic library kept its covers before
 /// every service library had a folder of its own.
@@ -114,6 +114,55 @@ pub(crate) async fn delete_left_service_library_folders(
         let removal = remove_if_there(
             tokio_fs::remove_dir_all(service_library_folder(config_dir, removed)).await,
         );
+        outcome = outcome.and(removal);
+    }
+    outcome
+}
+
+/// The folder, in the configuration folder, that holds the node-local copy of each replica
+/// library, named by its library id (the `ConfigReplica` placement in `database`).
+const REPLICAS: &str = "replicas";
+
+/// The folder of the replica `library_id`, named by its library id.
+pub(crate) fn replica_folder(config_dir: &Path, library_id: Uuid) -> PathBuf {
+    config_dir.join(REPLICAS).join(library_id.to_string())
+}
+
+/// Deletes the node-local copy of the replica `library_id` as a reset removes its record. A
+/// plain removal keeps it: the catalog may hold edits of the user not synced yet, and a library
+/// added again takes the copy over (see `delete_left_replica_folders` for what a reset sweeps).
+pub(crate) async fn delete_replica_folder(config_dir: &Path, library_id: Uuid) -> io::Result<()> {
+    remove_if_there(tokio_fs::remove_dir_all(replica_folder(config_dir, library_id)).await)
+}
+
+/// Deletes the replica folders that `known` does not name, which removals before left on this
+/// device. A folder of replicas that cannot be listed fails it, as nothing could be deleted. A
+/// folder that cannot be deleted does not keep the others: each is deleted, and the first
+/// failure is answered after.
+pub(crate) async fn delete_left_replica_folders(
+    config_dir: &Path,
+    known: HashSet<Uuid>,
+) -> io::Result<()> {
+    let root = config_dir.to_owned();
+    let left = tokio::task::spawn_blocking(move || {
+        let listing = match fs::read_dir(root.join(REPLICAS)) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let entries = listing.collect::<io::Result<Vec<_>>>()?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|entry| Uuid::parse_str(&entry.file_name().to_string_lossy()).ok())
+            .filter(|left| !known.contains(left))
+            .collect::<Vec<_>>())
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let mut outcome = Ok(());
+    for removed in left {
+        let removal =
+            remove_if_there(tokio_fs::remove_dir_all(replica_folder(config_dir, removed)).await);
         outcome = outcome.and(removal);
     }
     outcome

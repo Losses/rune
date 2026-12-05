@@ -5,6 +5,7 @@ mod columns;
 mod credits;
 pub(super) mod cue;
 mod details;
+pub(crate) use details::encode_provenance;
 pub(crate) mod lifecycle;
 pub(super) mod portable;
 pub(crate) mod queries;
@@ -21,7 +22,7 @@ mod tracks;
 pub(in crate::actions) use tracks::release_durations;
 pub use tracks::{disc_track_ids, release_track_metadata};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use metadata::{
@@ -135,6 +136,41 @@ fn evidence_upsert(
     Ok(query)
 }
 
+async fn evidence_upsert_batch(
+    db: &DatabaseTransaction,
+    table: impl IntoTableRef + Clone,
+    columns: &[&[&str]],
+    rows: &[Vec<Value>],
+    chunk_size: usize,
+) -> Result<()> {
+    let names: Vec<&str> = columns
+        .iter()
+        .flat_map(|group| group.iter().copied())
+        .collect();
+    let updates: Vec<Alias> = names
+        .iter()
+        .copied()
+        .filter(|name| !matches!(*name, "file_id" | "import_date"))
+        .map(Alias::new)
+        .collect();
+    for chunk in rows.chunks(chunk_size) {
+        let mut query = Query::insert();
+        query
+            .into_table(table.clone())
+            .columns(names.iter().copied().map(Alias::new));
+        for values in chunk {
+            query.values(values.iter().cloned().map(Expr::val))?;
+        }
+        query.on_conflict(
+            OnConflict::column(Alias::new("file_id"))
+                .update_columns(updates.clone())
+                .to_owned(),
+        );
+        db.execute(&query).await?;
+    }
+    Ok(())
+}
+
 pub(super) fn column(column: impl ColumnTrait) -> Expr {
     Expr::col(column.as_column_ref())
 }
@@ -175,13 +211,195 @@ pub(super) async fn contains(db: &impl ConnectionTrait, file_id: i32) -> Result<
         .is_some())
 }
 
+/// Rows per multi-row INSERT statement issued while reconciling a batch.
+pub(super) const INSERT_CHUNK: usize = 64;
+
+/// Catalog work one scan batch has already written for its earlier files.
+///
+/// Entries are recorded only once every write for a file succeeded, so a caller that rolls
+/// back its per-file savepoint after an error never leaves an entry behind.
+#[derive(Clone, Default)]
+pub(super) struct StoreBatchCache {
+    ensured_discs: HashSet<(Uuid, i32)>,
+    queued_scopes: HashSet<String>,
+    editions: HashMap<(String, release_group::ReleaseKeys), Uuid>,
+}
+
+#[cfg(test)]
 pub(super) async fn store(
     db: &DatabaseTransaction,
     file: &media_files::Model,
     metadata: &LocalMetadata,
     moved_from: Option<&str>,
 ) -> Result<()> {
-    store_on(db, file, metadata, moved_from, false).await?;
+    store_in_batch(
+        db,
+        file,
+        metadata,
+        moved_from,
+        false,
+        &mut StoreBatchCache::default(),
+    )
+    .await
+}
+
+/// Store one file of a scan batch. `is_new_file` declares that `file.id` was inserted in this
+/// transaction and still has no `music_metadata_*` rows, which makes replacing its previous
+/// evidence unnecessary.
+pub(super) async fn store_in_batch(
+    db: &DatabaseTransaction,
+    file: &media_files::Model,
+    metadata: &LocalMetadata,
+    moved_from: Option<&str>,
+    is_new_file: bool,
+    cache: &mut StoreBatchCache,
+) -> Result<()> {
+    store_on(db, file, metadata, moved_from, false, is_new_file, cache).await?;
+    Ok(())
+}
+
+/// Store a batch of brand-new local files in one pass using chunked multi-row
+/// inserts across all `music_metadata_*` evidence tables. Callers must wrap
+/// this in a savepoint and fall back to per-file `store_in_batch` on error.
+pub(super) async fn store_fresh_batch(
+    db: &DatabaseTransaction,
+    items: &[(&media_files::Model, &LocalMetadata)],
+    cache: &mut StoreBatchCache,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let import_date = jiff::Timestamp::now().to_string();
+    let mut audio_rows = Vec::with_capacity(items.len());
+    let mut album_rows = Vec::with_capacity(items.len());
+    let mut disc_rows = Vec::with_capacity(items.len());
+    let mut file_ids = Vec::with_capacity(items.len());
+    let mut release_key_items = Vec::with_capacity(items.len());
+    let mut meta_items = Vec::with_capacity(items.len());
+
+    for &(file, metadata) in items {
+        let file_id = file.id;
+        let source_uuid = file.source_uuid.parse()?;
+        let (album, disc, audio) = (&metadata.album, &metadata.disc, &metadata.audio);
+        let AlbumSource::Local { directory_path } = &album.source else {
+            anyhow::bail!("expected local album source");
+        };
+        let keys = release_group::ReleaseKeys::from_track(metadata);
+        let edition_key = (directory_path.clone(), keys.clone());
+        let album_id = match cache.editions.get(&edition_key) {
+            Some(&id) => id,
+            None => {
+                let id =
+                    release_group::album_id(db, directory_path, None, file_id, &keys, None).await?;
+                cache.editions.insert(edition_key, id);
+                id
+            }
+        };
+        let disc_key = (album_id, disc.disc_number as i32);
+        let disc_id = if cache.ensured_discs.contains(&disc_key) {
+            disc_id(album_id, disc.disc_number)
+        } else {
+            let id = ensure_disc(db, album_id, disc.disc_number).await?;
+            lifecycle::queue_disc(db, &id).await?;
+            cache.ensured_discs.insert(disc_key);
+            id
+        };
+        if !cache.queued_scopes.contains(directory_path) {
+            release_group::queue(db, directory_path).await?;
+            cache.queued_scopes.insert(directory_path.clone());
+        }
+        let ids = metadata::model::RecordingIdentifiers {
+            musicbrainz_id: external_uuid(&audio.base, "musicbrainz:recording"),
+            isrc: audio.isrc.as_deref().and_then(recording_identity::isrc),
+        };
+        let recording_id = recording_identity::prepare_source(
+            db,
+            None,
+            recording_identity::audio_fallback(source_uuid),
+            &ids,
+            false,
+        )
+        .await?;
+
+        let mut values = vec![
+            file_id.into(),
+            source_uuid.to_string().into(),
+            disc_id.into(),
+            recording_id.to_string().into(),
+            ids.musicbrainz_id.map(|id| id.to_string()).into(),
+            ids.isrc.into(),
+            file.content_hash.clone().into(),
+            file.content_size.into(),
+            external_uuid(&audio.base, "musicbrainz:release-track")
+                .map(|id| id.to_string())
+                .into(),
+            audio.title.clone().into(),
+            tracks::title_key(&audio.title).into(),
+            columns::bind_duration(audio.base.duration_ms)?,
+            import_date.clone().into(),
+        ];
+        columns::bind_common(&audio.base, &mut values)?;
+        columns::bind_audio(audio, &mut values)?;
+        columns::bind_encoding(
+            audio
+                .encoding
+                .as_ref()
+                .unwrap_or(&AudioEncodingInfo::default()),
+            &mut values,
+        )?;
+        audio_rows.push(values);
+
+        let mut values = vec![
+            file_id.into(),
+            release_group::album_title(metadata).into(),
+            metadata
+                .diagnostics
+                .raw_tags
+                .get("ALBUM")
+                .and_then(|values| values.last())
+                .cloned()
+                .into(),
+            release_group::title_priority(metadata).into(),
+            release_group::version_priority(metadata).into(),
+        ];
+        columns::bind_common(&album.base, &mut values)?;
+        columns::bind_album(album, &mut values)?;
+        album_rows.push(values);
+
+        let mut values = vec![
+            file_id.into(),
+            disc.title.clone().into(),
+            title_rank(disc).into(),
+        ];
+        columns::bind_common(&disc.base, &mut values)?;
+        columns::bind_disc(disc, &mut values)?;
+        disc_rows.push(values);
+
+        file_ids.push(file_id);
+        release_key_items.push((file_id, album_id, keys));
+        meta_items.push((file_id, metadata));
+    }
+
+    evidence_upsert_batch(db, orm_audio::Entity, AUDIO_COLUMNS, &audio_rows, 16).await?;
+    evidence_upsert_batch(db, album_evidence::Entity, ALBUM_COLUMNS, &album_rows, 20).await?;
+    evidence_upsert_batch(db, disc_evidence::Entity, DISC_COLUMNS, &disc_rows, 32).await?;
+
+    use crate::entities::music_metadata::native_audio;
+    for chunk in file_ids.chunks(128) {
+        let mut insert = Query::insert();
+        insert
+            .into_table(native_audio::Entity)
+            .columns([native_audio::Column::FileId]);
+        for &file_id in chunk {
+            insert.values_panic([Expr::val(file_id)]);
+        }
+        db.execute(insert.on_conflict(OnConflict::new().do_nothing().to_owned()))
+            .await?;
+    }
+
+    release_group::store_fresh_batch(db, &release_key_items).await?;
+    credits::store_fresh_batch(db, &meta_items).await?;
+    details::store_fresh_batch(db, &meta_items).await?;
     Ok(())
 }
 
@@ -191,6 +409,8 @@ async fn store_on(
     metadata: &LocalMetadata,
     moved_from: Option<&str>,
     managed: bool,
+    is_new_file: bool,
+    cache: &mut StoreBatchCache,
 ) -> Result<String> {
     let file_id = file.id;
     let source_uuid = file.source_uuid.parse()?;
@@ -199,20 +419,29 @@ async fn store_on(
         anyhow::bail!("expected local album source");
     };
     let keys = release_group::ReleaseKeys::from_track(metadata);
+    // A fresh file has no previous audio row, so its edition depends only on the
+    // directory and its release keys; an identical earlier file already resolved it.
+    let edition_key = (!managed && moved_from.is_none() && is_new_file)
+        .then(|| (directory_path.clone(), keys.clone()));
     let managed_key = if managed {
         Some(release_group::managed_key(db, source_uuid, &keys).await?)
     } else {
         None
     };
-    let album_id = release_group::album_id(
-        db,
-        directory_path,
-        managed_key.as_deref(),
-        file_id,
-        &keys,
-        moved_from,
-    )
-    .await?;
+    let album_id = match edition_key.as_ref().and_then(|key| cache.editions.get(key)) {
+        Some(&id) => id,
+        None => {
+            release_group::album_id(
+                db,
+                directory_path,
+                managed_key.as_deref(),
+                file_id,
+                &keys,
+                moved_from,
+            )
+            .await?
+        }
+    };
     let scope = if managed {
         db.query_one(
             Query::select()
@@ -226,19 +455,44 @@ async fn store_on(
     } else {
         directory_path.clone()
     };
-    let disc_id = ensure_disc(db, album_id, disc.disc_number).await?;
-    tracks::prepare_move(db, file_id, &disc_id).await?;
+    let disc_key = (album_id, disc.disc_number as i32);
+    let disc_cached = cache.ensured_discs.contains(&disc_key);
+    let disc_id = if disc_cached {
+        disc_id(album_id, disc.disc_number)
+    } else {
+        ensure_disc(db, album_id, disc.disc_number).await?
+    };
+    if is_new_file {
+        // A just-inserted file has no previous disc or release track to move,
+        // and the first file for this disc already queued it in this batch.
+        if !disc_cached {
+            lifecycle::queue_disc(db, &disc_id).await?;
+        }
+    } else {
+        tracks::prepare_move(db, file_id, &disc_id).await?;
+    }
     let ids = metadata::model::RecordingIdentifiers {
         musicbrainz_id: external_uuid(&audio.base, "musicbrainz:recording"),
         isrc: audio.isrc.as_deref().and_then(recording_identity::isrc),
     };
-    let recording_id = recording_identity::prepare_audio(
-        db,
-        source_uuid,
-        &ids,
-        (file.content_hash.as_deref(), file.content_size),
-    )
-    .await?;
+    let recording_id = if is_new_file {
+        recording_identity::prepare_source(
+            db,
+            None,
+            recording_identity::audio_fallback(source_uuid),
+            &ids,
+            false,
+        )
+        .await?
+    } else {
+        recording_identity::prepare_audio(
+            db,
+            source_uuid,
+            &ids,
+            (file.content_hash.as_deref(), file.content_size),
+        )
+        .await?
+    };
 
     // The conflict clause preserves the original import date.
     let mut values = vec![
@@ -313,10 +567,17 @@ async fn store_on(
             .on_conflict(OnConflict::new().do_nothing().to_owned()),
     )
     .await?;
-    release_group::store(db, file_id, album_id, keys).await?;
-    release_group::queue(db, &scope).await?;
-    credits::store(db, file_id, metadata).await?;
-    details::store(db, file_id, metadata).await?;
+    release_group::store(db, file_id, album_id, keys, is_new_file).await?;
+    if !cache.queued_scopes.contains(&scope) {
+        release_group::queue(db, &scope).await?;
+    }
+    credits::store(db, file_id, metadata, is_new_file).await?;
+    details::store(db, file_id, metadata, is_new_file).await?;
+    cache.ensured_discs.insert(disc_key);
+    cache.queued_scopes.insert(scope.clone());
+    if let Some(key) = edition_key {
+        cache.editions.insert(key, album_id);
+    }
     Ok(scope)
 }
 
@@ -325,7 +586,16 @@ pub(in crate::actions) async fn store_download(
     file: &media_files::Model,
     metadata: &LocalMetadata,
 ) -> Result<()> {
-    let scope = store_on(db, file, metadata, None, true).await?;
+    let scope = store_on(
+        db,
+        file,
+        metadata,
+        None,
+        true,
+        false,
+        &mut StoreBatchCache::default(),
+    )
+    .await?;
     recording_identity::reconcile(db).await?;
     release_group::refresh_scope(db, &scope).await
 }
@@ -417,9 +687,13 @@ pub(super) async fn track_album_directory(
         .transpose()
 }
 
+/// A disc ID is stable for its assigned release and medium number.
+fn disc_id(album: Uuid, number: u32) -> String {
+    Uuid::new_v5(&album, &number.to_be_bytes()).to_string()
+}
+
 async fn ensure_disc(db: &DatabaseTransaction, album: Uuid, number: u32) -> Result<String> {
-    // A disc ID is stable for its assigned release and medium number.
-    let id = Uuid::new_v5(&album, &number.to_be_bytes()).to_string();
+    let id = disc_id(album, number);
     db.execute(
         Query::insert()
             .into_table(orm_discs::Entity)
@@ -881,4 +1155,412 @@ pub async fn disc_ids(db: &impl ConnectionTrait, album: Uuid) -> Result<Vec<Uuid
     .iter()
     .map(|row| uuid(row, "id"))
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::music_metadata::{
+        credits as orm_credits, details as orm_details, recordings as orm_recordings,
+        release_tracks as orm_release_tracks, track_release_keys as orm_track_release_keys,
+        values as orm_values,
+    };
+    use anyhow::Context;
+    use metadata::{
+        model::{MetadataLink, MetadataLinkRelation},
+        resolve::ParseDiagnostics,
+    };
+    use sea_orm::{
+        Database, DatabaseConnection, EntityTrait, Iterable, QueryOrder, Set,
+        entity::prelude::Decimal,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const DIRECTORY: &str = "/library/fresh album";
+    const EDITION: Uuid = Uuid::from_u128(0x2f1d4c9a_7b3e_4f52_9a1c_6d8e0f123456);
+    const ARTIST: Uuid = Uuid::from_u128(0x7a4b1c2d_3e4f_4051_8293_a4b5c6d7e8f9);
+
+    /// Every row of a table in a total order, so two databases can be compared directly.
+    async fn rows<E: EntityTrait>(db: &impl ConnectionTrait) -> Result<Vec<E::Model>>
+    where
+        E::Column: Iterable,
+    {
+        let mut query = E::find();
+        for column in E::Column::iter() {
+            query = query.order_by_asc(column);
+        }
+        Ok(query.all(db).await?)
+    }
+
+    /// The import date records when a run happened, not what it persisted.
+    async fn audio_rows(db: &impl ConnectionTrait) -> Result<Vec<orm_audio::Model>> {
+        Ok(rows::<orm_audio::Entity>(db)
+            .await?
+            .into_iter()
+            .map(|mut row| {
+                row.import_date = String::new();
+                row
+            })
+            .collect())
+    }
+
+    async fn migrated() -> Result<DatabaseConnection> {
+        let db = Database::connect("sqlite::memory:").await?;
+        migration::up_with_actor(&db, Some("test-node"), None).await?;
+        Ok(db)
+    }
+
+    async fn insert_file(
+        db: &impl ConnectionTrait,
+        name: &str,
+        source: Uuid,
+    ) -> Result<media_files::Model> {
+        let id = media_files::Entity::insert(media_files::ActiveModel {
+            file_name: Set(name.to_owned()),
+            directory: Set(DIRECTORY.to_owned()),
+            extension: Set("flac".to_owned()),
+            file_hash: Set(name.to_owned()),
+            last_modified: Set("2026-01-01T00:00:00Z".to_owned()),
+            sample_rate: Set(44_100),
+            duration: Set(Decimal::from(180)),
+            local_available: Set(true),
+            content_hash: Set(Some(format!("content-{name}"))),
+            content_size: Set(Some(4_096)),
+            source_uuid: Set(source.to_string()),
+            ..Default::default()
+        })
+        .exec(db)
+        .await?
+        .last_insert_id;
+        media_files::Entity::find_by_id(id)
+            .one(db)
+            .await?
+            .context("inserted file disappeared")
+    }
+
+    /// Give both databases the same edition UUID, so every derived UUID is deterministic too.
+    async fn seed_edition(db: &DatabaseConnection) -> Result<()> {
+        let tx = db.begin().await?;
+        tx.execute(
+            Query::insert()
+                .into_table(orm_albums::Entity)
+                .columns([orm_albums::Column::Id, orm_albums::Column::DirectoryPath])
+                .values_panic([Expr::val(EDITION.to_string()), Expr::val(DIRECTORY)]),
+        )
+        .await?;
+        ensure_disc(&tx, EDITION, 1).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    fn tag(key: &str) -> FieldSource {
+        FieldSource {
+            kind: MetadataSourceKind::AudioTag,
+            key: Some(key.to_owned()),
+            path: None,
+            pattern: None,
+            entity_id: None,
+            confidence: None,
+        }
+    }
+
+    fn credit(credited_as: &str, role: &str) -> Credit {
+        Credit {
+            credited_as: credited_as.to_owned(),
+            role: role.to_owned(),
+            artist_id: None,
+            instrument: None,
+            source: tag("ARTIST"),
+            source_provider: None,
+        }
+    }
+
+    /// Two tracks of one freshly scanned medium, differing only in their own evidence.
+    fn track(index: u32) -> LocalMetadata {
+        let album = AlbumMetadata {
+            base: MetadataBase {
+                credits: Some(vec![credit("Fresh Artist", "Primary Artist")]),
+                genres: Some(vec!["Ambient".to_owned()]),
+                identifiers: Some(BTreeMap::from([(
+                    "musicbrainz:artist".to_owned(),
+                    vec![ARTIST.to_string()],
+                )])),
+                links: Some(vec![MetadataLink {
+                    relation: MetadataLinkRelation::Official,
+                    url: "https://example.test/fresh".to_owned(),
+                    title: None,
+                }]),
+                provenance: Some(BTreeMap::from([("title".to_owned(), vec![tag("ALBUM")])])),
+                ..Default::default()
+            },
+            title: "Fresh Album".to_owned(),
+            needs_review: false,
+            source: AlbumSource::Local {
+                directory_path: DIRECTORY.to_owned(),
+            },
+            extra_resources: None,
+            barcode: None,
+            catalog_number: Some("FRESH-001".to_owned()),
+            labels: Some(vec!["Fresh Label".to_owned()]),
+            release_country: None,
+            release_type: None,
+            release_secondary_types: BTreeMap::new(),
+            release_status: None,
+            disc_count: None,
+            total_tracks: None,
+            declared_track_count: None,
+            replaygain_album_gain_db: None,
+            replaygain_album_peak: None,
+            replaygain_reference_lufs: None,
+        };
+        let disc = DiscMetadata {
+            base: MetadataBase {
+                provenance: Some(BTreeMap::from([(
+                    "title".to_owned(),
+                    vec![tag("DISCSUBTITLE")],
+                )])),
+                ..Default::default()
+            },
+            title: Some("Second Medium".to_owned()),
+            disc_number: 2,
+            ..Default::default()
+        };
+        let audio = AudioMetadata {
+            base: MetadataBase {
+                credits: Some(vec![credit("Fresh Artist", "Primary Artist")]),
+                duration_ms: Some(180_000),
+                identifiers: Some(BTreeMap::from([
+                    (
+                        "musicbrainz:recording".to_owned(),
+                        vec![Uuid::new_v5(&EDITION, &index.to_be_bytes()).to_string()],
+                    ),
+                    (
+                        "musicbrainz:release-track".to_owned(),
+                        vec![Uuid::new_v5(&ARTIST, &index.to_be_bytes()).to_string()],
+                    ),
+                ])),
+                provenance: Some(BTreeMap::from([("title".to_owned(), vec![tag("TITLE")])])),
+                ..Default::default()
+            },
+            title: format!("Track {index}"),
+            track_number: Some(index),
+            track_total: Some(2),
+            disc_number: Some(2),
+            isrc: Some(format!("USABC123456{index}")),
+            codec: Some("flac".to_owned()),
+            sample_rate: Some(44_100),
+            encoding: Some(AudioEncodingInfo {
+                encoder: Some("test encoder".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        LocalMetadata {
+            album,
+            disc,
+            audio,
+            diagnostics: ParseDiagnostics {
+                raw_tags: BTreeMap::from([("ALBUM".to_owned(), vec!["Fresh Album".to_owned()])]),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_store_persists_what_per_file_store_persists() -> Result<()> {
+        let metadata = [track(1), track(2)];
+        let per_file = migrated().await?;
+        let mut batched = migrated().await?;
+        let mut sources = Vec::new();
+        for db in [&per_file, &batched] {
+            seed_edition(db).await?;
+            sources.push([
+                insert_file(db, "01.flac", Uuid::new_v5(&EDITION, b"one")).await?,
+                insert_file(db, "02.flac", Uuid::new_v5(&EDITION, b"two")).await?,
+            ]);
+        }
+        let batched_files = sources.pop().context("batched files")?;
+        let per_file_files = sources.pop().context("per-file files")?;
+
+        for (file, metadata) in per_file_files.iter().zip(&metadata) {
+            let tx = per_file.begin().await?;
+            store(&tx, file, metadata, None).await?;
+            tx.commit().await?;
+        }
+        let mut cache = StoreBatchCache::default();
+        for (file, metadata) in batched_files.iter().zip(&metadata) {
+            let tx = batched.begin().await?;
+            store_in_batch(&tx, file, metadata, None, true, &mut cache).await?;
+            tx.commit().await?;
+        }
+        assert_eq!(cache.ensured_discs.len(), 1);
+        assert_eq!(cache.queued_scopes.len(), 1);
+        assert_eq!(cache.editions.len(), 1);
+
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&statements);
+        batched.set_metric_callback(move |info| {
+            sink.lock().unwrap().push(info.statement.sql.clone());
+        });
+        reconcile_recordings(&per_file).await?;
+        reconcile_recordings(&batched).await?;
+
+        // Two tracks fit one chunk, so each reconcile insert must carry both rows.
+        let inserts = |table: &str| {
+            statements
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with(&format!("INSERT INTO \"{table}\"")))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let recording_inserts = inserts("music_metadata_recordings");
+        let track_inserts = inserts("music_metadata_release_tracks");
+        assert_eq!(recording_inserts.len(), 2, "{recording_inserts:?}");
+        assert_eq!(track_inserts.len(), 1, "{track_inserts:?}");
+        for sql in recording_inserts.iter().chain(&track_inserts) {
+            assert!(sql.contains("), ("), "expected a multi-row insert: {sql}");
+        }
+
+        // Both runs must have persisted evidence, not just agreeing empty tables.
+        assert_eq!(audio_rows(&per_file).await?.len(), 2);
+        assert_eq!(rows::<orm_discs::Entity>(&per_file).await?.len(), 2);
+        assert_eq!(
+            rows::<orm_release_tracks::Entity>(&per_file).await?.len(),
+            2
+        );
+        assert!(!rows::<orm_credits::Entity>(&per_file).await?.is_empty());
+        assert!(!rows::<orm_details::Entity>(&per_file).await?.is_empty());
+        assert!(!rows::<orm_values::Entity>(&per_file).await?.is_empty());
+
+        assert_eq!(
+            audio_rows(&per_file).await?,
+            audio_rows(&batched).await?,
+            "audio"
+        );
+        assert_eq!(
+            rows::<orm_albums::Entity>(&per_file).await?,
+            rows::<orm_albums::Entity>(&batched).await?,
+            "albums"
+        );
+        assert_eq!(
+            rows::<orm_discs::Entity>(&per_file).await?,
+            rows::<orm_discs::Entity>(&batched).await?,
+            "discs"
+        );
+        assert_eq!(
+            rows::<album_evidence::Entity>(&per_file).await?,
+            rows::<album_evidence::Entity>(&batched).await?,
+            "album evidence"
+        );
+        assert_eq!(
+            rows::<disc_evidence::Entity>(&per_file).await?,
+            rows::<disc_evidence::Entity>(&batched).await?,
+            "disc evidence"
+        );
+        assert_eq!(
+            rows::<orm_credits::Entity>(&per_file).await?,
+            rows::<orm_credits::Entity>(&batched).await?,
+            "credits"
+        );
+        assert_eq!(
+            rows::<orm_details::Entity>(&per_file).await?,
+            rows::<orm_details::Entity>(&batched).await?,
+            "details"
+        );
+        assert_eq!(
+            rows::<orm_values::Entity>(&per_file).await?,
+            rows::<orm_values::Entity>(&batched).await?,
+            "values"
+        );
+        assert_eq!(
+            rows::<orm_recordings::Entity>(&per_file).await?,
+            rows::<orm_recordings::Entity>(&batched).await?,
+            "recordings"
+        );
+        assert_eq!(
+            rows::<orm_release_tracks::Entity>(&per_file).await?,
+            rows::<orm_release_tracks::Entity>(&batched).await?,
+            "release tracks"
+        );
+        assert_eq!(
+            rows::<orm_dirty_tracks::Entity>(&per_file).await?,
+            rows::<orm_dirty_tracks::Entity>(&batched).await?,
+            "dirty tracks"
+        );
+        assert_eq!(
+            rows::<orm_track_release_keys::Entity>(&per_file).await?,
+            rows::<orm_track_release_keys::Entity>(&batched).await?,
+            "release keys"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edition_lookup_runs_once_per_directory_and_release_keys() -> Result<()> {
+        let metadata = [track(1), track(2)];
+        let mut databases = Vec::new();
+        let mut files = Vec::new();
+        let mut statements = Vec::new();
+        for _ in 0..2 {
+            let mut db = migrated().await?;
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = Arc::clone(&calls);
+            db.set_metric_callback(move |info| {
+                sink.lock().unwrap().push(info.statement.sql.clone());
+            });
+            files.push([
+                insert_file(&db, "01.flac", Uuid::new_v5(&EDITION, b"one")).await?,
+                insert_file(&db, "02.flac", Uuid::new_v5(&EDITION, b"two")).await?,
+            ]);
+            databases.push(db);
+            statements.push(calls);
+        }
+        let batched_statements = statements.pop().context("batched statements")?;
+        let per_file_statements = statements.pop().context("per-file statements")?;
+        let batched_files = files.pop().context("batched files")?;
+        let per_file_files = files.pop().context("per-file files")?;
+        let batched = &databases[1];
+        let per_file = &databases[0];
+
+        for (file, metadata) in per_file_files.iter().zip(&metadata) {
+            let tx = per_file.begin().await?;
+            store(&tx, file, metadata, None).await?;
+            tx.commit().await?;
+        }
+        let mut cache = StoreBatchCache::default();
+        for (file, metadata) in batched_files.iter().zip(&metadata) {
+            let tx = batched.begin().await?;
+            store_in_batch(&tx, file, metadata, None, true, &mut cache).await?;
+            tx.commit().await?;
+        }
+        assert_eq!(cache.editions.len(), 1);
+
+        let edition_selects = |calls: &Arc<Mutex<Vec<String>>>| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| {
+                    sql.contains("SELECT DISTINCT") && sql.contains("\"music_metadata_editions\"")
+                })
+                .count()
+        };
+        assert_eq!(edition_selects(&per_file_statements), 2);
+        assert_eq!(edition_selects(&batched_statements), 1);
+
+        // The cached lookup must resolve to the same single edition, not a second one.
+        assert_eq!(rows::<orm_albums::Entity>(per_file).await?.len(), 1);
+        assert_eq!(rows::<orm_albums::Entity>(batched).await?.len(), 1);
+        assert_eq!(rows::<orm_discs::Entity>(per_file).await?.len(), 1);
+        assert_eq!(rows::<orm_discs::Entity>(batched).await?.len(), 1);
+        assert_eq!(
+            rows::<orm_track_release_keys::Entity>(per_file)
+                .await?
+                .len(),
+            rows::<orm_track_release_keys::Entity>(batched).await?.len(),
+        );
+        Ok(())
+    }
 }

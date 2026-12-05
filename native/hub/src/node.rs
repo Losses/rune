@@ -54,6 +54,7 @@ use crate::service::ServicePlayer;
 use crate::service::{
     ServiceBinding,
     covers::ServiceCoverCache,
+    lrclib::OnlineLyrics,
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
 };
 use crate::session::PlayerWrap;
@@ -81,9 +82,7 @@ use crate::{
 };
 use ::visualizer::{Visualizer, VisualizerInputs};
 use database::library_registry::{LibraryRecordId, LibraryRegistry};
-use discovery::DiscoveryParams;
 use discovery::access_policy::{AccessPolicy, PeerIdentity};
-use discovery::endpoint::DEFAULT_DEVICE_PORT;
 use discovery::protocol_version::{PROTOCOL_VERSION, ProtocolVersion};
 use discovery::utils::DeviceInfo;
 
@@ -254,11 +253,18 @@ pub struct NodeContext {
     /// held briefly: an update reconciles the server, which can wait on open connections,
     /// while requests keep reading the settings.
     pub(crate) sync_settings_update: Mutex<()>,
+    /// Device-wide online lyrics consent and LRCLIB cache.
+    pub(crate) online_lyrics: Arc<OnlineLyrics>,
+    /// Serialises consent writes and resets for `online_lyrics`.
+    pub(crate) online_lyrics_update: Mutex<()>,
     pub broadcaster: Arc<dyn Broadcaster>,
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
     handoff_playback_events: broadcast::Sender<HandoffPlaybackEvent>,
     pub renderer_link: Arc<StdMutex<Option<Arc<RendererLink>>>>,
+    /// A duplicate attach waits for the transition already running. Detach stays outside this
+    /// lock so it can still supersede that transition.
+    renderer_attachment: Mutex<()>,
     ui_library: Arc<StdMutex<UiLibrary>>,
     current_player: Arc<StdMutex<CurrentPlayer>>,
     #[cfg(target_os = "linux")]
@@ -270,12 +276,16 @@ pub struct NodeContext {
     /// How many `HiddenLocalSession`s are alive. The session's events stay out of the UI while
     /// any is.
     local_session_hidden: Arc<AtomicUsize>,
-    /// The platform host that plays the current track of this device's own player, if one does,
-    /// so that it gives the visualizer nothing. Changed only under the `current_player` lock,
-    /// which orders the inputs published; that lock is taken first, this one after it.
+    /// The platform host that plays the current track of this device's own player, if one does.
+    /// Cleared whenever the reported path is `None` or a local file, so a stale host never
+    /// lingers for the volume control. Changed only under the `current_player` lock, taken first.
     local_track_host: StdMutex<Option<String>>,
+    /// Whether the visualizer last saw a hosted track on this device's own player. A report
+    /// without a path leaves this as it is so the visualizer inputs do not flap between two
+    /// hosted tracks. Changed only under the `current_player` lock.
+    local_visualizer_hosted: AtomicBool,
     /// Whether this device's own player has a track at all. The volume control goes back to
-    /// Rune's own volume without one, though `local_track_host` keeps what the last track said.
+    /// Rune's own volume without one.
     local_track_loaded: AtomicBool,
     /// The platform hosts on this device that said they have a volume of their own, which the
     /// player's gain sets. Changed only under the `current_player` lock, taken first.
@@ -598,6 +608,11 @@ impl NodeContext {
         deny_sync_of_libraries_with_background_sync_off(Path::new(config_path), &access_policy)
             .await?;
         keep_service_records_on_this_device(&access_policy, Path::new(config_path));
+        let online_lyrics = Arc::new(OnlineLyrics::new(
+            Path::new(config_path),
+            services.lyrics.clone(),
+            Arc::clone(&services.clock),
+        ));
         let (handoff_playback_events, _) = broadcast::channel(128);
         let node = Arc::new(Self {
             protocol_version: StdMutex::new(PROTOCOL_VERSION),
@@ -624,6 +639,8 @@ impl NodeContext {
             device_scanner: Arc::new(DiscoveryService::without_store()),
             sync_settings: Arc::new(RwLock::new(SyncSettings::load(Path::new(config_path)))),
             sync_settings_update: Mutex::new(()),
+            online_lyrics,
+            online_lyrics_update: Mutex::new(()),
             broadcaster: Arc::new(NodeBroadcaster {
                 current_player: current_player.clone(),
                 #[cfg(target_os = "linux")]
@@ -636,6 +653,7 @@ impl NodeContext {
             handoff_playback_events,
             websocket_service,
             renderer_link,
+            renderer_attachment: Mutex::new(()),
             ui_library,
             current_player,
             #[cfg(target_os = "linux")]
@@ -643,6 +661,7 @@ impl NodeContext {
             local_player_tenure: Arc::default(),
             local_session_hidden,
             local_track_host: StdMutex::new(None),
+            local_visualizer_hosted: AtomicBool::new(false),
             local_track_loaded: AtomicBool::new(false),
             own_volume_hosts: StdMutex::new(HashSet::new()),
             reported_hosted: AtomicBool::new(false),
@@ -712,20 +731,7 @@ impl NodeContext {
             (settings.media_server, settings.broadcast)
         };
         if media_server {
-            let result = async {
-                let device_info = node.device_info().await?;
-                manager
-                    .start(
-                        ([0, 0, 0, 0], DEFAULT_DEVICE_PORT).into(),
-                        DiscoveryParams { device_info },
-                        broadcast,
-                    )
-                    .await
-            }
-            .await;
-            if let Err(error) = result {
-                log::warn!("Could not start the media server: {error:#}");
-            }
+            manager.spawn_startup(node.clone(), broadcast).await;
         }
         node.publish_capabilities()?;
         Ok(node)
@@ -819,6 +825,18 @@ impl NodeContext {
         if let Ok(session) = self.session() {
             session.item_capabilities_changed();
         }
+    }
+
+    /// Resets device-wide online lyrics consent and deletes the kept LRCLIB cache on disk,
+    /// notifying the UI so open pages refresh. Always broadcasts the disabled state so open UI
+    /// switches stay in sync with in-memory state even if disk cleanup fails.
+    pub(crate) async fn reset_online_lyrics(&self) -> Result<()> {
+        let _guard = self.online_lyrics_update.lock().await;
+        let result = self.online_lyrics.reset().await;
+        self.item_capabilities_changed();
+        self.gui_broadcaster
+            .broadcast(&crate::messages::OnlineLyricsSettingsUpdated { enabled: false });
+        result
     }
 
     /// Starts a handoff. Any pause retry left by an earlier handoff stops at its
@@ -1015,9 +1033,23 @@ impl NodeContext {
         self.session()?.queue_for_library(library_id).await
     }
 
+    async fn require_attached_renderer(self: &Arc<Self>, id: Uuid) -> Result<Arc<RendererLink>> {
+        match self.renderer_link()? {
+            Some(link) if link.id() == id && !link.is_closed() => Ok(link),
+            Some(link) if link.id() == id => {
+                // Its loss may have run before installation. Do not leave a closed link selected.
+                self.renderer_link_lost(id).await;
+                Err(ExpectedRequestError::PlayerChanged.into())
+            }
+            _ => Err(ExpectedRequestError::PlayerChanged.into()),
+        }
+    }
+
     pub async fn attach_renderer(self: &Arc<Self>, fingerprint: &str) -> Result<()> {
+        let _attachment = self.renderer_attachment.lock().await;
         if let Some(link) = self.renderer_link()?
             && link.fingerprint() == fingerprint
+            && !link.is_closed()
         {
             self.gui_broadcaster.broadcast(&RendererAttachmentChanged {
                 renderer: Some(AttachedRenderer {
@@ -1026,25 +1058,31 @@ impl NodeContext {
                 }),
             });
             self.publish_capabilities()?;
+            self.require_attached_renderer(link.id()).await?;
             return Ok(());
         }
         let (link, alias) = self
             .connect_renderer(fingerprint, RendererLinkUse::Control)
             .await?;
         if let Some(previous) = self.renderer_link()?
+            && !previous.is_closed()
             && let Err(error) = previous.call(&PauseRequest { call_id: None }).await
         {
             link.close();
             return Err(error).context("Pause previously attached renderer");
         }
+        let id = link.id();
+        // Detach can take this link while the local player is pausing or while the
+        // renderer refreshes. Only acknowledge the attachment this request installed.
         let previous_player = self.current_player_snapshot()?;
         self.install_renderer_link(link, alias)?;
         self.transition_current_player(previous_player, self.current_player()?)
             .await?;
+        let link = self.require_attached_renderer(id).await?;
         self.publish_capabilities()?;
-        if let Some(link) = self.renderer_link()?
-            && let Err(error) = link.call(&RefreshSessionRequest { call_id: None }).await
-        {
+        let refreshed = link.call(&RefreshSessionRequest { call_id: None }).await;
+        self.require_attached_renderer(id).await?;
+        if let Err(error) = refreshed {
             log::warn!("Renderer attached, but its state refresh failed: {error:#}");
         }
         Ok(())
@@ -1518,12 +1556,10 @@ impl NodeContext {
     /// What `current` gives the visualizer. This device's own player gives nothing while a
     /// platform host plays its track.
     fn visualizer_inputs(&self, current: &CurrentPlayer) -> VisualizerInputs {
-        let hosted = self
-            .local_track_host
-            .lock()
-            .is_ok_and(|host| host.is_some());
         match current {
-            CurrentPlayer::Local if hosted => VisualizerInputs::None,
+            CurrentPlayer::Local if self.local_visualizer_hosted.load(Ordering::Acquire) => {
+                VisualizerInputs::None
+            }
             current => current.visualizer_inputs(),
         }
     }
@@ -1542,30 +1578,32 @@ impl NodeContext {
     /// changes nothing there: the inputs do not come back between two hosted tracks, and stay
     /// away after a hosted track until a file plays.
     ///
-    /// The volume control follows `has_track` as well: without a track it is Rune's own volume,
-    /// whatever the last track was. A paused hosted track, restored at startup too, still counts
-    /// as hosted, because the next play goes to the host.
+    /// The volume control follows `path` and `has_track` strictly: without a hosted path or
+    /// without a track it is Rune's own volume, so a stale host never lingers. A paused hosted
+    /// track, restored at startup too, still carries its `hosted://` path and counts as hosted,
+    /// because the next play goes to the host.
     pub(crate) fn note_local_track(&self, path: Option<&Path>, has_track: bool) -> Result<()> {
-        // The host of the track the path names, none for a file, and nothing without a path.
-        let host = path.map(|path| host_of_path(path).map(str::to_owned));
-        let host_changes = match &host {
-            Some(host) => *self.local_track_host()? != *host,
-            None => false,
-        };
-        if !host_changes && has_track == self.local_track_loaded.load(Ordering::Acquire) {
+        let host = path.and_then(host_of_path).map(str::to_owned);
+        let visualizer_hosted = path.map(|_| host.is_some());
+        let host_changes = *self.local_track_host()? != host;
+        let visualizer_changes = visualizer_hosted
+            .is_some_and(|hosted| hosted != self.local_visualizer_hosted.load(Ordering::Acquire));
+        if !host_changes
+            && !visualizer_changes
+            && has_track == self.local_track_loaded.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         let current = self
             .current_player
             .lock()
             .map_err(|_| anyhow::anyhow!("Current player lock poisoned"))?;
-        if let Some(host) = host {
-            let hosted = host.is_some();
-            let was_hosted = std::mem::replace(&mut *self.local_track_host()?, host).is_some();
-            if was_hosted != hosted {
-                self.publish_visualizer_inputs(&current)?;
-            }
+        if let Some(hosted) = visualizer_hosted
+            && self.local_visualizer_hosted.swap(hosted, Ordering::AcqRel) != hosted
+        {
+            self.publish_visualizer_inputs(&current)?;
         }
+        *self.local_track_host()? = host;
         self.local_track_loaded.store(has_track, Ordering::Release);
         self.publish_player_host(&current);
         Ok(())
@@ -2176,6 +2214,7 @@ impl NodeContext {
         LibraryTaskOwner::shutdown(&self.library_tasks, self.broadcaster.as_ref()).await;
         let mut result = session_result;
         if let Some(manager) = self.server_manager.get() {
+            manager.wait_startup().await;
             if manager.is_running() {
                 result = result.and(manager.stop().await);
             }
@@ -2185,7 +2224,7 @@ impl NodeContext {
         for handle in self.event_handles.lock().await.drain(..) {
             result = result.and(handle.await.context("Node event listener failed"));
         }
-        result = result.and(self.library_pool.close_idle().await);
+        result = result.and(self.library_pool.close_all().await);
         result
     }
 

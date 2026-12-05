@@ -1,13 +1,20 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:rinf/rinf.dart';
-import 'package:rune/bindings/bindings.dart';
-import 'package:rune/l10n/app_localizations.dart';
-import 'package:rune/providers/library_registry.dart';
-import 'package:rune/utils/api/request_failure.dart';
+
+import '../../bindings/bindings.dart';
+import '../../l10n/app_localizations.dart';
+import '../../providers/library_open_state.dart';
+import '../../providers/library_registry.dart';
+import '../../utils/api/request_failure.dart';
+import '../../utils/storage_key_manager.dart';
 
 LibraryRecordSummary _record() => const LibraryRecordSummary(
   shareSync: false,
@@ -30,7 +37,178 @@ OpenLibraryResponse _opened(String recordId, int callId) => OpenLibraryResponse(
   generation: Uint64.fromBigInt(BigInt.from(9)),
 );
 
+class _LegacyLibraryHub {
+  final records = <String, LibraryRecordSummary>{};
+  final needsInitialization = <String>{};
+  final registrationFailures = <String, Exception>{};
+  String? lastOpen;
+  Exception? openFailure;
+
+  Future<LibraryRegistryProvider> start() async {
+    final registry = LibraryRegistryProvider(
+      loadRecords: () async => ListLibraryRecordsResponse(
+        records: records.values.toList(),
+        invalidRecords: const [],
+        lastOpenRecord: lastOpen,
+      ),
+      registerLocal: (path, alias, mode) async {
+        expect(mode, isNull, reason: 'Migration must not initialize folders');
+        if (registrationFailures[path] case final error?) throw error;
+        if (needsInitialization.contains(path)) {
+          return const RegisterLibraryResponse(
+            outcome: RegisterLibraryOutcomeNeedsInitializeMode(),
+          );
+        }
+        final record = LibraryRecordSummary(
+          shareSync: false,
+          recordId: path,
+          alias: alias,
+          kind: LibraryRecordKindSummaryLocal(libraryId: path, path: path),
+        );
+        records[path] = record;
+        return RegisterLibraryResponse(
+          outcome: const RegisterLibraryOutcomeRegistered(),
+          record: record,
+        );
+      },
+      openRecord: (recordId, callId) async {
+        if (openFailure case final error?) throw error;
+        expect(records, contains(recordId));
+        lastOpen = recordId;
+        return _opened(recordId, callId);
+      },
+    );
+    addTearDown(registry.dispose);
+    await registry.ready;
+    await registry.migrateLegacyLocalHistory();
+    return registry;
+  }
+}
+
 void main() {
+  group('legacy local library startup', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late Directory profile;
+    late String older, latest, empty, slow, busy, missing;
+
+    setUpAll(() async {
+      profile = await Directory.systemTemp.createTemp('rune-legacy');
+      messenger.setMockMethodCallHandler(channel, (_) async => profile.path);
+      older = p.join(profile.path, 'Older Library');
+      latest = p.join(profile.path, 'Latest Library');
+      empty = p.join(profile.path, 'Uninitialized Folder');
+      slow = p.join(profile.path, 'Slow Library');
+      busy = p.join(profile.path, 'Busy Library');
+      missing = p.join(profile.path, 'Disconnected Drive');
+      await Directory(empty).create();
+      await File(p.join(profile.path, 'rune.gs')).writeAsString(
+        jsonEncode({
+          'ci.not.rune#legacy-fallback:library_path': [older, latest, empty],
+          'ci.not.rune#legacy-partial:library_path': [
+            older,
+            slow,
+            busy,
+            latest,
+            missing,
+          ],
+          'ci.not.rune#legacy-open:library_path': [older, latest],
+        }),
+      );
+    });
+
+    tearDownAll(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+      StorageKeyManager.initialize(null);
+      await profile.delete(recursive: true);
+    });
+
+    test(
+      'opens the newest usable library without initializing a folder',
+      () async {
+        StorageKeyManager.initialize('legacy-fallback');
+        final hub = _LegacyLibraryHub()..needsInitialization.add(empty);
+        final registry = await hub.start();
+        expect(shouldOpenLibraryAtStartup(null, registry), isTrue);
+        expect(registry.records.map((record) => record.alias), [
+          'Older Library',
+          'Latest Library',
+        ]);
+        final state = LibraryOpenStateProvider(null, registry);
+        addTearDown(state.dispose);
+        expect(await state.initialOpen, isTrue);
+        expect(state.openLocalFolderPath, latest);
+
+        hub.records.clear();
+        hub.lastOpen = null;
+        final afterRemoval = await hub.start();
+        expect(afterRemoval.records, isEmpty);
+        expect(shouldOpenLibraryAtStartup(null, afterRemoval), isFalse);
+      },
+    );
+
+    test(
+      'retries unfinished paths after a partial import and a restart',
+      () async {
+        StorageKeyManager.initialize('legacy-partial');
+        final hub = _LegacyLibraryHub()..needsInitialization.add(missing);
+        hub.registrationFailures[slow] = TimeoutException('put on hold');
+        hub.registrationFailures[busy] = const RequestFailure(
+          'RegisterLocalLibraryRequest',
+          RequestErrorKind.unavailable,
+          'storage busy',
+        );
+
+        final first = await hub.start();
+        expect(first.records.map((record) => record.recordId), [older, latest]);
+        final firstOpen = LibraryOpenStateProvider(null, first);
+        addTearDown(firstOpen.dispose);
+        expect(await firstOpen.initialOpen, isTrue);
+        expect(firstOpen.openLocalFolderPath, latest);
+
+        // The user removes one of the imported records before restarting.
+        hub.records.remove(older);
+        hub.registrationFailures.clear();
+        hub.needsInitialization.clear();
+        final restarted = await hub.start();
+        expect(
+          restarted.records.map((record) => record.recordId),
+          unorderedEquals([slow, busy, latest, missing]),
+        );
+        final reopened = LibraryOpenStateProvider(null, restarted);
+        addTearDown(reopened.dispose);
+        expect(await reopened.initialOpen, isTrue);
+        expect(reopened.openLocalFolderPath, latest);
+      },
+    );
+
+    test(
+      'retries the startup selection after an initial open failure',
+      () async {
+        StorageKeyManager.initialize('legacy-open');
+        final hub = _LegacyLibraryHub()
+          ..openFailure = TimeoutException('could not open this time');
+        final first = await hub.start();
+        final failed = LibraryOpenStateProvider(null, first);
+        addTearDown(failed.dispose);
+        expect(await failed.initialOpen, isFalse);
+        expect(failed.initialOpenFailure, isA<TimeoutException>());
+        expect(hub.lastOpen, isNull);
+
+        hub.openFailure = null;
+        final restarted = await hub.start();
+        expect(shouldOpenLibraryAtStartup(null, restarted), isTrue);
+        final state = LibraryOpenStateProvider(null, restarted);
+        addTearDown(state.dispose);
+        expect(await state.initialOpen, isTrue);
+        expect(state.openLocalFolderPath, latest);
+        expect(hub.lastOpen, latest);
+      },
+    );
+  });
+
   test(
     'loads record/open identity and opens the requested record id',
     () async {
@@ -78,6 +256,169 @@ void main() {
 
       await provider.open('record-1');
       expect(requests.map((request) => request.recordId), ['record-1']);
+    },
+  );
+
+  test(
+    'opening a newly added record refreshes records so openRecord is populated',
+    () async {
+      const added = LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'replica-record-2',
+        alias: 'Bedroom Library',
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-lib-1',
+          ownerFingerprint: 'peer-fp',
+        ),
+      );
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () async {
+          loads++;
+          return ListLibraryRecordsResponse(
+            records: loads == 1 ? [_record()] : [_record(), added],
+            invalidRecords: const [],
+            open: loads == 1
+                ? null
+                : OpenRecord(
+                    recordId: added.recordId,
+                    generation: Uint64.fromBigInt(BigInt.from(9)),
+                  ),
+            lastOpenRecord: loads == 1 ? null : added.recordId,
+          );
+        },
+        openRecord: (recordId, callId) async => _opened(recordId, callId),
+      );
+      addTearDown(provider.dispose);
+
+      await provider.ready;
+      expect(provider.openRecord, isNull);
+
+      await provider.open(added.recordId);
+      expect(loads, 2);
+      expect(provider.openRecord?.recordId, added.recordId);
+    },
+  );
+
+  test(
+    'a failing record-list reload after open does not turn open into a failure',
+    () async {
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () async {
+          loads++;
+          if (loads == 1) return _listed();
+          throw StateError('list failed');
+        },
+        openRecord: (recordId, callId) async => _opened(recordId, callId),
+      );
+      addTearDown(provider.dispose);
+      await provider.ready;
+
+      final response = await provider.open('newly-added');
+      expect(response.recordId, 'newly-added');
+      expect(loads, 2);
+      expect(provider.openRecordId, 'newly-added');
+      expect(provider.openGeneration, 9);
+    },
+  );
+
+  test(
+    'closing while the post-open record-list reload is in flight keeps the library closed',
+    () async {
+      const added = LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'replica-record-2',
+        alias: 'Bedroom Library',
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-lib-1',
+          ownerFingerprint: 'peer-fp',
+        ),
+      );
+      final reloadCompleter = Completer<ListLibraryRecordsResponse>();
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () {
+          loads++;
+          if (loads == 1) return Future.value(_listed());
+          return reloadCompleter.future;
+        },
+        openRecord: (recordId, callId) async => _opened(recordId, callId),
+      );
+      addTearDown(provider.dispose);
+      await provider.ready;
+
+      final openFuture = provider.open(added.recordId);
+      await Future<void>.delayed(Duration.zero);
+      provider.onClosed();
+      reloadCompleter.complete(
+        ListLibraryRecordsResponse(
+          records: [_record(), added],
+          invalidRecords: const [],
+          open: null,
+          lastOpenRecord: added.recordId,
+        ),
+      );
+      await openFuture;
+
+      expect(provider.openRecordId, isNull);
+      expect(provider.openGeneration, isNull);
+      expect(provider.records.map((r) => r.recordId), [
+        'record-1',
+        added.recordId,
+      ]);
+    },
+  );
+
+  test(
+    'a newer open completing while an earlier post-open reload is in flight is not rolled back',
+    () async {
+      const added = LibraryRecordSummary(
+        shareSync: false,
+        recordId: 'replica-record-2',
+        alias: 'Bedroom Library',
+        kind: LibraryRecordKindSummaryReplica(
+          libraryId: 'remote-lib-1',
+          ownerFingerprint: 'peer-fp',
+        ),
+      );
+      final reloadCompleter = Completer<ListLibraryRecordsResponse>();
+      var loads = 0;
+      final provider = LibraryRegistryProvider(
+        loadRecords: () {
+          loads++;
+          if (loads == 1) return Future.value(_listed());
+          return reloadCompleter.future;
+        },
+        openRecord: (recordId, callId) async => OpenLibraryResponse(
+          callId: Uint64.fromBigInt(BigInt.from(callId)),
+          recordId: recordId,
+          generation: Uint64.fromBigInt(
+            BigInt.from(recordId == added.recordId ? 5 : 6),
+          ),
+        ),
+      );
+      addTearDown(provider.dispose);
+      await provider.ready;
+
+      final firstOpen = provider.open(added.recordId);
+      await Future<void>.delayed(Duration.zero);
+      await provider.open('record-1');
+      reloadCompleter.complete(
+        ListLibraryRecordsResponse(
+          records: [_record(), added],
+          invalidRecords: const [],
+          open: OpenRecord(
+            recordId: added.recordId,
+            generation: Uint64.fromBigInt(BigInt.from(5)),
+          ),
+          lastOpenRecord: added.recordId,
+        ),
+      );
+      await firstOpen;
+
+      expect(provider.openRecordId, 'record-1');
+      expect(provider.openGeneration, 6);
     },
   );
 
@@ -228,5 +569,34 @@ void main() {
 
     expect(modes, [null, LibraryInitializeMode.portable]);
     expect(steps, ['bookmark /new/music', 'open record-1']);
+  });
+
+  test('open refreshes records when opening a newly added record', () async {
+    var loadCount = 0;
+    final record = _record();
+    final provider = LibraryRegistryProvider(
+      loadRecords: () async {
+        loadCount++;
+        return ListLibraryRecordsResponse(
+          records: loadCount == 1 ? const [] : [record],
+          invalidRecords: const [],
+          open: loadCount == 1
+              ? null
+              : OpenRecord(
+                  recordId: record.recordId,
+                  generation: Uint64(BigInt.one),
+                ),
+          lastOpenRecord: loadCount == 1 ? null : record.recordId,
+        );
+      },
+      openRecord: (recordId, callId) async => _opened(recordId, callId),
+    );
+    addTearDown(provider.dispose);
+    await provider.ready;
+    expect(provider.records, isEmpty);
+
+    await provider.open(record.recordId);
+    expect(loadCount, 2);
+    expect(provider.openRecord?.recordId, record.recordId);
   });
 }

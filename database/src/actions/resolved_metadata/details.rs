@@ -163,6 +163,7 @@ pub(super) async fn store(
     db: &DatabaseTransaction,
     file_id: i32,
     metadata: &LocalMetadata,
+    is_new_file: bool,
 ) -> Result<()> {
     let mut rows = Vec::new();
     for (scope, base) in [
@@ -209,12 +210,14 @@ pub(super) async fn store(
     }
 
     // Replace ordered tag values as a batch, keeping below SQLite's bind limit.
-    db.execute(
-        Query::delete()
-            .from_table(orm_values::Entity)
-            .and_where(Expr::col(orm_values::Column::FileId).eq(Expr::val(file_id))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_values::Entity)
+                .and_where(Expr::col(orm_values::Column::FileId).eq(Expr::val(file_id))),
+        )
+        .await?;
+    }
     for rows in rows.chunks(128) {
         use orm_values::Column as C;
         let mut insert = Query::insert();
@@ -235,12 +238,14 @@ pub(super) async fn store(
     }
 
     // Keep the structured, rarely filtered fields away from the scalar evidence.
-    db.execute(
-        Query::delete()
-            .from_table(orm_details::Entity)
-            .and_where(Expr::col(orm_details::Column::FileId).eq(Expr::val(file_id))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_details::Entity)
+                .and_where(Expr::col(orm_details::Column::FileId).eq(Expr::val(file_id))),
+        )
+        .await?;
+    }
     use orm_details::Column as DetailColumn;
     let mut insert = Query::insert();
     insert.into_table(orm_details::Entity).columns([
@@ -256,18 +261,137 @@ pub(super) async fn store(
         (DISC, &metadata.disc.base),
         (AUDIO, &metadata.audio.base),
     ] {
-        if base.artwork.is_some() || base.links.is_some() || base.provenance.is_some() {
+        let artwork = encode(&base.artwork)?;
+        let links = encode(&base.links)?;
+        let provenance = encode_provenance(scope, &base.provenance)?;
+        if artwork.is_some() || links.is_some() || provenance.is_some() {
             insert.values([
                 Expr::val(file_id),
                 Expr::val(scope),
-                Expr::val(encode(&base.artwork)?),
-                Expr::val(encode(&base.links)?),
-                Expr::val(encode(&base.provenance)?),
+                Expr::val(artwork),
+                Expr::val(links),
+                Expr::val(provenance),
             ])?;
             has_details = true;
         }
     }
     if has_details {
+        db.execute(&insert).await?;
+    }
+    Ok(())
+}
+
+struct DetailRow {
+    file_id: i32,
+    scope: i32,
+    artwork: Option<String>,
+    links: Option<String>,
+    provenance: Option<String>,
+}
+
+pub(super) async fn store_fresh_batch(
+    db: &DatabaseTransaction,
+    items: &[(i32, &LocalMetadata)],
+) -> Result<()> {
+    let mut value_rows: Vec<(i32, Vec<Value>)> = Vec::new();
+    let mut detail_rows: Vec<DetailRow> = Vec::new();
+    for &(file_id, metadata) in items {
+        let mut rows = Vec::new();
+        for (scope, base) in [
+            (ALBUM, &metadata.album.base),
+            (DISC, &metadata.disc.base),
+            (AUDIO, &metadata.audio.base),
+        ] {
+            Values {
+                scope,
+                rows: &mut rows,
+            }
+            .shared(base);
+            let artwork = encode(&base.artwork)?;
+            let links = encode(&base.links)?;
+            let provenance = encode_provenance(scope, &base.provenance)?;
+            if artwork.is_some() || links.is_some() || provenance.is_some() {
+                detail_rows.push(DetailRow {
+                    file_id,
+                    scope,
+                    artwork,
+                    links,
+                    provenance,
+                });
+            }
+        }
+        {
+            let mut values = Values {
+                scope: ALBUM,
+                rows: &mut rows,
+            };
+            values.list("labels", metadata.album.labels.as_deref());
+            for (&kind, &enabled) in &metadata.album.release_secondary_types {
+                values.add(
+                    "release_secondary_types",
+                    kind.as_str(),
+                    [if enabled { "1" } else { "0" }],
+                );
+            }
+            values.add(
+                "extra_resources",
+                "scans",
+                metadata
+                    .album
+                    .extra_resources
+                    .iter()
+                    .flatten()
+                    .map(|resource| resource.path.as_str()),
+            );
+        }
+        for (algorithm, value) in metadata.audio.fingerprints.iter().flatten() {
+            Values {
+                scope: AUDIO,
+                rows: &mut rows,
+            }
+            .add("fingerprints", algorithm, [value.as_str()]);
+        }
+        for row in rows {
+            value_rows.push((file_id, row));
+        }
+    }
+    for chunk in value_rows.chunks(128) {
+        use orm_values::Column as C;
+        let mut insert = Query::insert();
+        insert.into_table(orm_values::Entity).columns([
+            C::FileId,
+            C::Scope,
+            C::Field,
+            C::Qualifier,
+            C::Position,
+            C::Value,
+        ]);
+        for (file_id, row) in chunk {
+            insert.values(
+                std::iter::once(Expr::val(*file_id)).chain(row.iter().cloned().map(Expr::val)),
+            )?;
+        }
+        db.execute(&insert).await?;
+    }
+    for chunk in detail_rows.chunks(64) {
+        use orm_details::Column as DetailColumn;
+        let mut insert = Query::insert();
+        insert.into_table(orm_details::Entity).columns([
+            DetailColumn::FileId,
+            DetailColumn::Scope,
+            DetailColumn::Artwork,
+            DetailColumn::Links,
+            DetailColumn::Provenance,
+        ]);
+        for row in chunk {
+            insert.values([
+                Expr::val(row.file_id),
+                Expr::val(row.scope),
+                Expr::val(row.artwork.clone()),
+                Expr::val(row.links.clone()),
+                Expr::val(row.provenance.clone()),
+            ])?;
+        }
         db.execute(&insert).await?;
     }
     Ok(())
@@ -545,4 +669,36 @@ fn append_unique<T: PartialEq>(values: &mut Vec<T>, incoming: Vec<T>) -> bool {
         push(values, value);
     }
     values.len() > previous
+}
+
+/// Persist only the minimal provenance needed at read time.
+///
+/// Currently the only runtime consumer of stored provenance is `title_rank`
+/// for `DISC` titles (`DISCSUBTITLE` / `SETSUBTITLE` / `TSST` alias priority).
+/// Stripping redundant file paths and skipping raw per-field provenance for
+/// `ALBUM` and `AUDIO` avoids bloating `music_metadata_details` by hundreds of
+/// megabytes on large libraries.
+pub(crate) fn encode_provenance(
+    scope: i32,
+    provenance: &Option<MetadataProvenance>,
+) -> Result<Option<String>> {
+    if scope != DISC {
+        return Ok(None);
+    }
+    let Some(sources) = provenance.as_ref().and_then(|map| map.get("title")) else {
+        return Ok(None);
+    };
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let slimmed: Vec<_> = sources
+        .iter()
+        .cloned()
+        .map(|mut source| {
+            source.path = None;
+            source
+        })
+        .collect();
+    let minimal = BTreeMap::from([("title".to_owned(), slimmed)]);
+    encode(&Some(minimal))
 }

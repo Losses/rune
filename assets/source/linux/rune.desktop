@@ -6,4 +6,3 @@ Categories=AudioVideo;Audio;Player;Music;
 Icon=rune
 Exec=rune %F
 Terminal=false
-MimeType=application/x-rune-scene;

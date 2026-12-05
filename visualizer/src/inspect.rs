@@ -3,7 +3,7 @@
 //! things it can be told to do now (see [`crate::Visualizer::lab`]). The app uses neither: the
 //! render thread only fills an [`Inspect`] while inspection is on.
 
-use crate::bind::{Level, Report, Used};
+use crate::bind::{Frame, Level, Report, Used};
 use crate::scene::Pace;
 use crate::scene::{DirectorView, Effects, LensView, LooksView, MusicValues, ShotSize, Tier};
 use crate::switching::FOLLOWED;
@@ -180,12 +180,12 @@ impl InspectSignal {
     /// Every source's reading from the frame's music and whether the scene's director cut in it
     /// (what the bindings read through [`crate::bind::Source::read_in`]), with whether it means
     /// something at the level of that music.
-    pub(crate) fn all(music: &MusicValues, cut: bool) -> Vec<Self> {
+    pub(crate) fn all(music: &MusicValues, frame: &Frame) -> Vec<Self> {
         let level = Level::of(music);
         crate::bind::SOURCES
             .iter()
             .map(|source| {
-                let reading = source.read_in(music, cut);
+                let reading = source.read_in(music, frame);
                 Self {
                     name: source.name.to_string(),
                     event: source.event,
@@ -471,7 +471,7 @@ pub enum LabCommand {
     /// its own again. It changes how often the director cuts, and lasts as long as the scene.
     CyclePace,
     /// The camera director cuts now, dressed with the transition (see
-    /// [`crate::pipeline::Pipeline::cut_dressed`]), whether the scene lists it or not.
+    /// [`crate::engine::Engine::cut_dressed`]), whether the scene lists it or not.
     CutDressed(LabTransition),
     /// Start a lens flare now, as a section start would (even if the scene lists none).
     Flare,
@@ -634,7 +634,11 @@ mod tests {
             has_chart: 0,
             ..MusicValues::default()
         };
-        let signals = InspectSignal::all(&music, true);
+        let cut = Frame {
+            cut: true,
+            ..Frame::default()
+        };
+        let signals = InspectSignal::all(&music, &cut);
         // All of them, in the registry's order.
         let names: Vec<&str> = signals.iter().map(|s| s.name.as_str()).collect();
         let registry: Vec<&str> = crate::bind::SOURCES.iter().map(|s| s.name).collect();
@@ -647,13 +651,13 @@ mod tests {
         assert_eq!((hits.value, hits.count), (0.75, 2));
         // The cut source hears the frame's cut flag.
         assert_eq!(find("cut").count, 1);
-        let quiet = InspectSignal::all(&music, false);
+        let quiet = InspectSignal::all(&music, &Frame::default());
         assert_eq!(quiet.iter().find(|s| s.name == "cut").unwrap().count, 0);
         // Without a chart (level C) `bars` means nothing, and `tempo` does.
         assert!(!find("bars").meaningful);
         assert!(find("tempo").meaningful);
         for (signal, source) in signals.iter().zip(crate::bind::SOURCES) {
-            let reading = source.read_in(&music, true);
+            let reading = source.read_in(&music, &cut);
             assert_eq!((signal.value, signal.count), (reading.value, reading.count));
         }
     }

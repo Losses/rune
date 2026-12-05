@@ -55,7 +55,7 @@ use crate::{
         folder::prepare_service_library_folder,
         ids::RemoteIdMap,
         lists::{KeptList, ListSpec, ServiceLists, kept_value, lists_folder},
-        lrclib::{LibraryLyrics, Lrclib, Lyrics, SongQuery},
+        lrclib::SongQuery,
         reach::Reach,
         registry::{Clock, SignInFailure},
         rune_likes::{LIKES_FILE, RuneLikes},
@@ -677,15 +677,14 @@ impl fmt::Display for AppleError {
     }
 }
 
+impl std::error::Error for AppleError {}
+
 /// What Apple said about a failed request, without anything that could hold a token or the text
 /// of an answer.
 fn apple_detail(error: &AppleApiError) -> String {
     match error {
         AppleApiError::Api { status, errors } | AppleApiError::Server { status, errors } => {
-            let codes: Vec<&str> = errors
-                .iter()
-                .filter_map(|error| error.code.as_deref())
-                .collect();
+            let codes = apple_music::sanitize_error_codes(errors);
             if codes.is_empty() {
                 format!("status {status}")
             } else {
@@ -714,6 +713,51 @@ fn rejects_tokens(error: &AppleApiError) -> bool {
             | AppleApiError::Token(_)
     )
 }
+
+/// Concise, secret-free description of why a token-rejection probe failed.
+fn token_rejection_detail(error: &AppleApiError) -> &'static str {
+    match error {
+        AppleApiError::Unauthorized => "HTTP 401",
+        AppleApiError::Forbidden => "HTTP 403",
+        AppleApiError::MissingUserToken => "missing user token",
+        AppleApiError::Token(_) => "token source error",
+        _ => "token rejected",
+    }
+}
+
+/// Decides whether a 401 or 403 means the sign-in expired based on the `/v1/me/storefront`
+/// probe result, returning both the [`AppleError`] and a secret-free warning message.
+fn classify_auth_probe(status: u16, probe_error: Option<&AppleApiError>) -> (AppleError, String) {
+    match probe_error {
+        None => (
+            AppleError::Refused,
+            format!(
+                "Apple Music returned HTTP {status}, but /v1/me/storefront probe succeeded; \
+                 treating request as Refused (tokens still work)"
+            ),
+        ),
+        Some(again) if rejects_tokens(again) => (
+            AppleError::SignedOut,
+            format!(
+                "Apple Music returned HTTP {status} and /v1/me/storefront probe failed ({}); \
+                 treating as SignedOut",
+                token_rejection_detail(again),
+            ),
+        ),
+        Some(again) => (
+            AppleError::Refused,
+            format!(
+                "Apple Music returned HTTP {status} and /v1/me/storefront probe failed ({}); \
+                 treating request as Refused",
+                apple_detail(again),
+            ),
+        ),
+    }
+}
+
+/// Diagnostic reason logged when Apple refused one request even though tokens still work.
+const REFUSED_REQUEST_REASON: &str =
+    "Apple refused this request (storefront probe did not reject the tokens)";
 
 /// An error of Apple's client as the binding tells it, without deciding what a 401 or 403
 /// means: [`AppleMusicBinding::judged`] does that by reading with the same tokens.
@@ -1074,9 +1118,6 @@ pub(crate) struct AppleMusicBinding {
     content_change: Mutex<Option<tokio_time::Instant>>,
     /// The clock the kept lists age by.
     clock: Arc<dyn Clock>,
-    /// The lyrics of the library's songs, which Apple gives Rune none of, looked up at LRCLIB as
-    /// far as the user allowed it.
-    lyrics: LibraryLyrics,
 }
 
 /// Downloads covers by their address. Apple serves them from a content network that needs no
@@ -1116,8 +1157,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl AppleMusicBinding {
     /// A binding whose lists answer from what was kept on disk in `config_dir`, before Apple
     /// does and before any sign-in. Its client, which `client` makes for the binding's tokens,
-    /// reads Apple, what it keeps ages by `clock`, and its songs' lyrics are looked up at
-    /// `lyrics` once the user allows it.
+    /// reads Apple, and what it keeps ages by `clock`.
     ///
     /// The lists are kept for no account (`account: None`). This is a choice, made for a service
     /// that cannot tell its accounts apart: the platform hands over tokens at every launch, as
@@ -1133,10 +1173,8 @@ impl AppleMusicBinding {
         config_dir: &Path,
         broadcaster: Arc<dyn Broadcaster>,
         clock: Arc<dyn Clock>,
-        lyrics: Lrclib,
     ) -> Arc<Self> {
         prepare_service_library_folder(config_dir, library_id);
-        let lyrics = LibraryLyrics::new(config_dir, library_id, lyrics, Arc::clone(&clock));
         let held = apple_music_account::prepare(config_dir, library_id);
         let records = device_records_folder(config_dir, library_id);
         let tokens = Arc::new(SessionTokens::default());
@@ -1211,7 +1249,6 @@ impl AppleMusicBinding {
                 reach: Mutex::default(),
                 content_change: Mutex::default(),
                 clock,
-                lyrics,
             }
         })
     }
@@ -1475,7 +1512,7 @@ impl AppleMusicBinding {
             }
             .into(),
             AppleError::NotFound => ExpectedError::NotFound { what }.into(),
-            AppleError::Refused => unavailable("Apple refused the tokens"),
+            AppleError::Refused => unavailable(REFUSED_REQUEST_REASON),
             AppleError::Unavailable(detail) => unavailable(&detail),
             AppleError::Rejected(detail) => {
                 log::warn!("Apple Music rejected a request: {detail}");
@@ -1492,14 +1529,15 @@ impl AppleMusicBinding {
     /// sign-in only when a plain read with the same tokens fails too; otherwise Apple refused
     /// just this request.
     async fn judged(&self, error: AppleApiError) -> AppleError {
-        if matches!(
-            error,
-            AppleApiError::Unauthorized | AppleApiError::Forbidden
-        ) && matches!(self.client.user_storefront().await, Err(ref again) if rejects_tokens(again))
-        {
-            return AppleError::SignedOut;
-        }
-        classified(&error)
+        let status = match error {
+            AppleApiError::Unauthorized => 401,
+            AppleApiError::Forbidden => 403,
+            _ => return classified(&error),
+        };
+        let probe = self.client.user_storefront().await;
+        let (outcome, warning) = classify_auth_probe(status, probe.as_ref().err());
+        log::warn!("{warning}");
+        outcome
     }
 
     /// Runs a call that needs Apple: the sign-in is checked before anything is asked.
@@ -1530,17 +1568,20 @@ impl AppleMusicBinding {
     }
 
     /// The library's songs as Apple lists them now, joining a read under way or starting one,
-    /// with the songs Rune holds in the library.
-    pub(crate) async fn current_songs(&self) -> Result<Arc<AppleSongs>> {
+    /// with the songs Rune holds in the library, keeping Apple's error for background callers.
+    pub(crate) async fn read_current_songs(&self) -> Result<Arc<AppleSongs>, AppleError> {
         self.note_asked(SONGS.name);
         let generation = self.generation();
-        let own = self
-            .lists
-            .songs
-            .current(self.clock.now())
-            .await
-            .map_err(|error| self.request_error(error, "Apple Music song"))?;
+        let own = self.lists.songs.current(self.clock.now()).await?;
         Ok(self.with_held_songs(own, generation).await)
+    }
+
+    /// The library's songs as Apple lists them now, joining a read under way or starting one,
+    /// with the songs Rune holds in the library.
+    pub(crate) async fn current_songs(&self) -> Result<Arc<AppleSongs>> {
+        self.read_current_songs()
+            .await
+            .map_err(|error| self.request_error(error, "Apple Music song"))
     }
 
     /// `own`, the library's songs as Apple lists them, with the songs Rune holds in the library
@@ -1718,7 +1759,7 @@ impl AppleMusicBinding {
                 .await
                 .map_err(|error| self.request_error(error, "Apple Music playlist")),
             CatalogCollection::Artist(_) => self
-                .read_catalog_artist_songs(catalog_id)
+                .read_catalog_artist_songs(catalog_id, false)
                 .await
                 .map_err(|error| self.request_error(error, "Apple Music artist")),
         };
@@ -1742,13 +1783,37 @@ impl AppleMusicBinding {
         self.catalog().used_collection_songs(collection)
     }
 
+    /// The songs of all releases Apple lists for this artist, without the browsing page cap.
+    pub(crate) async fn catalog_artist_songs_for_export(
+        &self,
+        catalog_id: &str,
+    ) -> Result<Vec<Song>> {
+        self.read_catalog_artist_songs(catalog_id, true)
+            .await
+            .map_err(|error| self.request_error(error, "Apple Music artist"))
+    }
+
     /// The songs of the albums of the catalog artist `catalog_id`, album after album in the order
     /// Apple lists its albums, each album's by disc and number and on that album, each song once.
     /// They are the songs a mix of the artist plays: those of its own albums, singles and EPs,
-    /// as many as Apple lists (see `apple_music::CATALOG_ARTIST_ALBUMS_MAX_PAGES`).
-    async fn read_catalog_artist_songs(&self, catalog_id: &str) -> Result<Vec<Song>, AppleError> {
+    /// limited for browsing, but complete for export.
+    async fn read_catalog_artist_songs(
+        &self,
+        catalog_id: &str,
+        complete: bool,
+    ) -> Result<Vec<Song>, AppleError> {
         let albums = self
-            .call(self.client.catalog_artist_albums(catalog_id))
+            .call(async {
+                if complete {
+                    self.client
+                        .catalog_artist_album_pages(catalog_id)
+                        .await?
+                        .try_concat()
+                        .await
+                } else {
+                    self.client.catalog_artist_albums(catalog_id).await
+                }
+            })
             .await?;
         let mut seen = HashSet::new();
         let ids: Vec<String> = albums
@@ -1756,7 +1821,16 @@ impl AppleMusicBinding {
             .map(|album| album.id)
             .filter(|id| seen.insert(id.clone()))
             .collect();
-        let read = self.read_catalog_albums_with_tracks(&ids).await?;
+        let mut read = self.read_catalog_albums_with_tracks(&ids).await?;
+        if complete {
+            // Apple can return the batched album lookups in a different order than the listing.
+            let positions: HashMap<_, _> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.as_str(), i))
+                .collect();
+            read.sort_by_key(|(id, _)| positions.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
         let mut seen = HashSet::new();
         Ok(read
             .into_iter()
@@ -2642,6 +2716,20 @@ impl AppleMusicBinding {
         &self,
         tracks: impl IntoIterator<Item = String>,
     ) -> HashMap<String, AppleSong> {
+        match self.try_read_unknown_tracks(tracks).await {
+            Ok(read) => read,
+            Err(error) => {
+                log::warn!("Could not read the Apple Music songs the binding lacks: {error}");
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Like `read_unknown_tracks`, but a failed lookup is not evidence that a song is absent.
+    pub(crate) async fn try_read_unknown_tracks(
+        &self,
+        tracks: impl IntoIterator<Item = String>,
+    ) -> Result<HashMap<String, AppleSong>, AppleError> {
         let mut seen = HashSet::new();
         let wanted: Vec<String> = tracks
             .into_iter()
@@ -2654,21 +2742,17 @@ impl AppleMusicBinding {
             .collect();
         let mut read = HashMap::new();
         if wanted.is_empty() {
-            return read;
+            return Ok(read);
         }
         let generation = self.generation();
         for chunk in wanted.chunks(READ_TRACKS_CHUNK) {
             let changes = self.token_changes();
-            let found = match self.read_songs(chunk).await {
-                Ok(found) => found,
-                Err(error) => {
-                    log::warn!("Could not read the Apple Music songs the binding lacks: {error}");
-                    return HashMap::new();
-                }
-            };
+            let found = self.read_songs(chunk).await?;
             let mut catalog = self.catalog();
             if catalog.generation != generation {
-                return HashMap::new();
+                return Err(AppleError::Unavailable(
+                    "The Apple Music sign-in changed during the song lookup".into(),
+                ));
             }
             // A song asked for that Apple did not answer with is one it does not have, which is
             // not asked for again under this sign-in. Under other tokens since, which may be
@@ -2693,7 +2777,7 @@ impl AppleMusicBinding {
                 read.insert(track, song);
             }
         }
-        read
+        Ok(read)
     }
 
     /// The songs of `tracks`, read from Apple, library songs and catalog songs each in batches
@@ -2941,31 +3025,6 @@ impl AppleMusicBinding {
         Ok(song)
     }
 
-    /// Whether the user allowed looking the songs' lyrics up at LRCLIB for this library.
-    pub(crate) fn looks_up_lyrics(&self) -> bool {
-        self.lyrics.allowed()
-    }
-
-    /// The lyrics LRCLIB has for `song`, the song of `track`, found by its title, credit, album
-    /// and length and kept under its catalog id when it has one (see `LibraryLyrics::lyrics_of`).
-    pub(crate) async fn lyrics_of(&self, track: &str, song: SongRef<'_>) -> Option<Lyrics> {
-        let id = match song {
-            SongRef::Library(listed) => listed.store_id(),
-            SongRef::Catalog(catalog) => Some(catalog.id.as_str()),
-        }
-        .unwrap_or(track)
-        .to_owned();
-        let query = SongQuery {
-            title: song.title().to_owned(),
-            artist: song.artist().unwrap_or_default().to_owned(),
-            album: song.album().map(str::to_owned),
-            duration: Some(song.duration())
-                .filter(|seconds| *seconds > 0.0)
-                .map(Duration::from_secs_f64),
-        };
-        self.lyrics.lyrics_of(&id, &query).await
-    }
-
     pub(crate) fn song_summary(
         &self,
         track: &str,
@@ -3098,14 +3157,28 @@ impl ServiceBinding for AppleMusicBinding {
         self.is_signed_in()
     }
 
-    /// Apple gives Rune no lyrics, which the library looks up at LRCLIB as far as the user
-    /// allowed it.
-    fn online_lyrics(&self) -> bool {
-        self.looks_up_lyrics()
-    }
-
-    fn set_online_lyrics(&self, allowed: bool) {
-        self.lyrics.set_allowed(allowed);
+    fn lyric_query<'a>(&'a self, track: &'a str) -> ServiceFuture<'a, Option<SongQuery>> {
+        Box::pin(async move {
+            let song = self.song(track).await?;
+            let song = song.as_ref();
+            let title = song.title().trim();
+            let artist = song.artist().map(str::trim).unwrap_or_default();
+            if title.is_empty() || artist.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(SongQuery {
+                title: title.to_owned(),
+                artist: artist.to_owned(),
+                album: song
+                    .album()
+                    .map(str::trim)
+                    .filter(|album| !album.is_empty())
+                    .map(str::to_owned),
+                duration: Some(song.duration())
+                    .filter(|seconds| *seconds > 0.0)
+                    .map(Duration::from_secs_f64),
+            }))
+        })
     }
 
     /// Apple Music plays from Apple, so offline only the songs downloaded on this device play.

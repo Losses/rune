@@ -203,4 +203,217 @@ void main() {
       }
     },
   );
+
+  testWidgets('reordering the same covers does not reset or blank the grid', (
+    tester,
+  ) async {
+    final paths = ['a', 'b', 'c', 'd'];
+    final images = (await tester.runAsync(
+      () async => {for (final path in paths) path: await _image()},
+    ))!;
+    var requestCount = 0;
+    final proxy = _CountingProxy(images, () => requestCount++);
+
+    Widget grid(List<String> p) => FluentApp(
+      home: Center(
+        child: SizedBox(
+          width: 100,
+          height: 100,
+          child: FastFlipCoverGrid(
+            paths: p,
+            size: 100,
+            name: 'card',
+            colors: [Colors.red],
+            imageProxy: proxy,
+          ),
+        ),
+      ),
+    );
+
+    FlipGridPainter painter() =>
+        tester
+                .widget<CustomPaint>(
+                  find.descendant(
+                    of: find.byType(FastFlipCoverGrid),
+                    matching: find.byType(CustomPaint),
+                  ),
+                )
+                .painter!
+            as FlipGridPainter;
+
+    await tester.pumpWidget(grid(const ['a', 'b', 'c', 'd']));
+    await tester.pump();
+    final beforeImages = List<ui.Image?>.from(painter().images);
+    expect(beforeImages, everyElement(isNotNull));
+    final beforeRequests = requestCount;
+
+    // Same covers in a different order (e.g. HashMap reload): must not jump or blank.
+    await tester.pumpWidget(grid(const ['c', 'a', 'd', 'b']));
+    await tester.pump();
+    expect(painter().images, orderedEquals(beforeImages));
+    expect(requestCount, beforeRequests);
+
+    await tester.pumpWidget(const SizedBox());
+    for (final image in images.values) {
+      image.dispose();
+    }
+  });
+
+  testWidgets('changing duplicate cover counts rebuilds the grid size', (
+    tester,
+  ) async {
+    final proxy = _ImageProxy();
+    Widget grid(List<String> p) => FluentApp(
+      home: Center(
+        child: SizedBox(
+          width: 100,
+          height: 100,
+          child: FastFlipCoverGrid(
+            paths: p,
+            size: 100,
+            name: 'card',
+            colors: [Colors.red],
+            imageProxy: proxy,
+          ),
+        ),
+      ),
+    );
+    FlipGridPainter painter() =>
+        tester
+                .widget<CustomPaint>(
+                  find.descendant(
+                    of: find.byType(FastFlipCoverGrid),
+                    matching: find.byType(CustomPaint),
+                  ),
+                )
+                .painter!
+            as FlipGridPainter;
+
+    await tester.pumpWidget(grid(const ['', 'a', 'b']));
+    expect(painter().gridCount, 1);
+
+    await tester.pumpWidget(grid(const ['', '', 'a', 'b']));
+    expect(painter().gridCount, 2);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'a failing cover load releases its key, keeps remaining covers, and does not stall future flips',
+    (tester) async {
+      final paths = ['bad', 'g1', 'g2', 'g3', 'g4'];
+      final images = (await tester.runAsync(
+        () async => {
+          for (final path in paths.where((p) => p != 'bad'))
+            path: await _image(),
+        },
+      ))!;
+      final proxy = _FailingOneProxy('bad', images);
+      final testClock = clock;
+      final origin = testClock.now();
+      final fixed = Clock(
+        () =>
+            DateTime.utc(2026, 11, 24).add(testClock.now().difference(origin)),
+      );
+
+      await withClock(fixed, () async {
+        await tester.pumpWidget(
+          FluentApp(
+            home: Center(
+              child: SizedBox(
+                width: 100,
+                height: 100,
+                child: FastFlipCoverGrid(
+                  paths: paths,
+                  size: 100,
+                  name: 'card',
+                  colors: [Colors.red],
+                  speed: 50,
+                  imageProxy: proxy,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(proxy.requested, contains('bad'));
+        expect(proxy.released, contains('bad'));
+        expect(proxy.requested, containsAll(['g1', 'g2', 'g3']));
+
+        FlipGridPainter painter() =>
+            tester
+                    .widget<CustomPaint>(
+                      find.descendant(
+                        of: find.byType(FastFlipCoverGrid),
+                        matching: find.byType(CustomPaint),
+                      ),
+                    )
+                    .painter!
+                as FlipGridPainter;
+
+        // Remaining covers still render even though one load failed.
+        expect(painter().images.whereType<ui.Image>().length, greaterThan(0));
+
+        // Advance past flipInterval; if _isExecuting stayed stuck after the
+        // failed Future.wait, no further flips or cover requests would occur.
+        final requestsBeforeFlip = proxy.requested.length;
+        for (var round = 0; round < 3; round += 1) {
+          await tester.pump(const Duration(seconds: flipInterval + 1));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(tester.takeException(), isNull);
+        expect(proxy.requested.length, greaterThan(requestsBeforeFlip));
+
+        await tester.pumpWidget(const SizedBox());
+      });
+      for (final image in images.values) {
+        image.dispose();
+      }
+    },
+  );
+}
+
+class _CountingProxy extends ImageProxy {
+  _CountingProxy(this.images, this.onRequest)
+    : super(manager: ImageMemoryManager());
+  final Map<String, ui.Image> images;
+  final VoidCallback onRequest;
+  @override
+  ui.Image? getCachedImage(String path, int size) => images[path];
+  @override
+  Future<ui.Image> requestImage(String path, int size) {
+    onRequest();
+    return Future.value(images[path]);
+  }
+
+  @override
+  void dispose() {}
+}
+
+class _FailingOneProxy extends ImageProxy {
+  _FailingOneProxy(this.failingPath, this.images)
+    : super(manager: ImageMemoryManager());
+  final String failingPath;
+  final Map<String, ui.Image> images;
+  final requested = <String>[];
+  final released = <String>[];
+  @override
+  ui.Image? getCachedImage(String path, int size) => null;
+  @override
+  Future<ui.Image> requestImage(String path, int size) {
+    requested.add(path);
+    if (path == failingPath) {
+      return Future.error(Exception('evicted'));
+    }
+    return Future.value(images[path]);
+  }
+
+  @override
+  void release(String path, int size) {
+    released.add(path);
+  }
+
+  @override
+  void dispose() {}
 }

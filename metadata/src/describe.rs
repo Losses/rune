@@ -36,6 +36,35 @@ pub struct FileDescription {
 }
 
 impl FileDescription {
+    /// Reads the file once in chunks, updating the cached CRC (`file_hash`)
+    /// while streaming every read chunk to `on_chunk` (e.g. a BLAKE3 hasher).
+    /// Returns the total byte length read.
+    pub fn compute_crc_streaming(
+        &mut self,
+        fsio: &FsIo,
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> Result<u64> {
+        let file = fsio.open(&self.raw_node.path, OpenMode::Read)?;
+        let mut reader = BufReader::new(file);
+        let mut buffer = vec![0; CHUNK_SIZE];
+        let mut crc = MediaCrc::new();
+        let mut total_bytes: u64 = 0;
+
+        loop {
+            let bytes_read = reader.read(&mut buffer)?;
+            if bytes_read == 0 {
+                break;
+            }
+            let chunk = &buffer[..bytes_read];
+            crc.update(chunk);
+            on_chunk(chunk);
+            total_bytes += bytes_read as u64;
+        }
+
+        self.file_hash = Some(format!("{:08x}", crc.finalize()));
+        Ok(total_bytes)
+    }
+
     pub fn get_crc(&mut self, fsio: &FsIo) -> Result<String> {
         let full_path = match &self.lib_path {
             Some(root_path) => root_path.join(&self.directory).join(&self.file_name),
@@ -155,5 +184,54 @@ impl fmt::Display for FileDescription {
             "FileDescription {{ file_name: {}, directory: {}, extension: {}, last_modified: {} }}",
             self.file_name, self.directory, self.extension, self.last_modified
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn compute_crc_streaming_matches_get_crc_across_multiple_chunks() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rune-describe-crc-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("sample.flac");
+        let payload: Vec<u8> = (0..(CHUNK_SIZE + 12_345))
+            .map(|i| ((i.wrapping_mul(31)) ^ (i >> 3)) as u8)
+            .collect();
+        fs::write(&path, &payload).expect("write sample");
+
+        let fsio = FsIo::new();
+        let node = fsio
+            .walk_dir(&dir, false, None)
+            .expect("walk temp dir")
+            .nodes
+            .into_iter()
+            .find(|n| n.is_file && n.filename == "sample.flac")
+            .expect("sample node");
+        let root = Some(dir.clone());
+        let mut single_pass = describe_file(&fsio, &node, &root).expect("describe");
+        let mut legacy = single_pass.clone();
+
+        let mut streamed = Vec::with_capacity(payload.len());
+        let total = single_pass
+            .compute_crc_streaming(&fsio, |chunk| streamed.extend_from_slice(chunk))
+            .expect("streaming hash");
+        let legacy_crc = legacy.get_crc(&fsio).expect("legacy crc");
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(total as usize, payload.len());
+        assert_eq!(single_pass.file_hash.as_deref(), Some(legacy_crc.as_str()));
+        assert_eq!(streamed, payload);
     }
 }

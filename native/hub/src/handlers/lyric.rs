@@ -1,3 +1,7 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use log::{error, warn};
 
@@ -9,7 +13,10 @@ use ::lyric::{
     lrc::parse_lrc, parser::parse_audio_lyrics, srt::parse_srt, ttml::parse_ttml, types::LyricFile,
     vtt::parse_vtt,
 };
-use ::metadata::reader::get_lyrics;
+use ::metadata::{
+    reader::extract_lyrics,
+    taglib::{self, ReadFields, Snapshot},
+};
 
 use crate::{
     Session, Signal, TypedRequest,
@@ -19,8 +26,14 @@ use crate::{
     },
     library_pool::LibraryHandle,
     messages::*,
+    node::NodeContext,
     request_error::ExpectedRequestError,
     rpc::{Slot, TargetRequest},
+    service::{
+        ServiceBinding,
+        lrclib::{self, SongQuery},
+        online_lyrics,
+    },
     utils::{GlobalParams, ParamsExtractor, require_library},
 };
 
@@ -52,24 +65,54 @@ impl Signal for GetLyricByTrackIdRequest {
         };
         reject_remote_independent_item(session.as_ref(), item)?;
         // A streaming library's item is answered as its library declares for its items,
-        // whichever library is open: by that library's binding, or as unsupported.
+        // whichever library is open: by that library's binding, online via LRCLIB, or as
+        // unsupported.
         if let Some(slots) = item_service_slots(&node, library.as_ref(), item)? {
-            return match GetLyricByTrackIdRequest::slot(&slots) {
+            let mut slot = GetLyricByTrackIdRequest::slot(&slots);
+            let mut binding = None;
+            if matches!(slot, Slot::Translate | Slot::Native) {
+                let resolved = item_service_binding(&node, library.as_ref(), item)
+                    .await?
+                    .context("Streaming library is not available")?;
+                // Re-evaluate against the resolved binding's dynamic item slots so unopened
+                // capability-driven bindings (e.g. remote streaming services without native
+                // lyrics) honor online lyrics promotion consistently with item capabilities.
+                slot = GetLyricByTrackIdRequest::slot(
+                    &resolved.item_slots(node.online_lyrics.allowed()),
+                );
+                binding = Some(resolved);
+            }
+            return match slot {
                 Slot::Translate => {
-                    let binding = item_service_binding(&node, library.as_ref(), item)
-                        .await?
-                        .context("Streaming library is not available")?;
-                    binding
+                    let binding = binding.context("Streaming library is not available")?;
+                    let response = binding
                         .translate_get_lyric_by_track_id_request(dart_signal)
-                        .await
+                        .await?;
+                    let Some(mut response) = response else {
+                        return Ok(None);
+                    };
+                    if response.lines.is_empty() && node.online_lyrics.allowed() {
+                        response.lines =
+                            online_lyrics_for_service(&node, binding.as_ref(), item).await;
+                    }
+                    Ok(Some(response))
+                }
+                Slot::Native => {
+                    let binding = binding.context("Streaming library is not available")?;
+                    let lines = online_lyrics_for_service(&node, binding.as_ref(), item).await;
+                    Ok(Some(GetLyricByTrackIdResponse {
+                        call_id: None,
+                        item: item.clone(),
+                        lines,
+                    }))
                 }
                 Slot::Unsupported { reason } => Err(ExpectedRequestError::Unsupported {
                     request: GetLyricByTrackIdRequest::wire_name(),
                     reason,
                 }
                 .into()),
-                Slot::Native | Slot::Forward => {
-                    anyhow::bail!("A streaming library's lyrics come from its service")
+                Slot::Forward => {
+                    anyhow::bail!("A streaming library does not forward lyrics requests")
                 }
             };
         }
@@ -78,8 +121,12 @@ impl Signal for GetLyricByTrackIdRequest {
         let media_root = &library.media_root;
         let main_db = &library.main_db;
 
-        let lines = match load_lyric_lines(fsio, media_root, main_db, item, &library).await {
-            Ok(lines) => lines,
+        let lines = match load_local_lyrics(fsio, media_root, main_db, item, &library).await {
+            Ok(LocalLyrics::Own(lines)) => lines,
+            Ok(LocalLyrics::Missing(Some(query))) if node.online_lyrics.allowed() => {
+                online_lyrics_for_query(&node, &query).await
+            }
+            Ok(LocalLyrics::Missing(_)) => Vec::new(),
             Err(err) => {
                 error!("Unable to load lyric: item={item:#?}: {err:#}");
                 Vec::new()
@@ -94,13 +141,153 @@ impl Signal for GetLyricByTrackIdRequest {
     }
 }
 
-async fn load_lyric_lines(
+impl ParamsExtractor for GetOnlineLyricsRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
+        params.node.clone()
+    }
+}
+
+impl Signal for GetOnlineLyricsRequest {
+    type Params = Arc<NodeContext>;
+    type Response = GetOnlineLyricsResponse;
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _: Option<Session>,
+        _: &Self,
+    ) -> Result<Option<Self::Response>> {
+        Ok(Some(GetOnlineLyricsResponse {
+            enabled: node.online_lyrics.allowed(),
+            call_id: None,
+        }))
+    }
+}
+
+impl ParamsExtractor for SetOnlineLyricsRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, params: &GlobalParams) -> Self::Params {
+        params.node.clone()
+    }
+}
+
+impl Signal for SetOnlineLyricsRequest {
+    type Params = Arc<NodeContext>;
+    type Response = SetOnlineLyricsResponse;
+
+    /// Keeps whether this device may look lyrics up online when a track has none of its own,
+    /// refreshes item capabilities, and notifies open UI views.
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _: Option<Session>,
+        request: &Self,
+    ) -> Result<Option<Self::Response>> {
+        if request.clear_cache && !request.enabled {
+            node.reset_online_lyrics().await?;
+            return Ok(Some(SetOnlineLyricsResponse { call_id: None }));
+        }
+        let _guard = node.online_lyrics_update.lock().await;
+        if request.clear_cache {
+            node.online_lyrics.reset().await?;
+        }
+        let config_dir = Path::new(&*node.config_path).to_owned();
+        let enabled = request.enabled;
+        tokio::task::spawn_blocking(move || online_lyrics::set_allowed(&config_dir, enabled))
+            .await??;
+        node.online_lyrics.set_allowed(enabled);
+        node.item_capabilities_changed();
+        node.gui_broadcaster
+            .broadcast(&OnlineLyricsSettingsUpdated { enabled });
+        Ok(Some(SetOnlineLyricsResponse { call_id: None }))
+    }
+}
+
+async fn online_lyrics_for_query(node: &NodeContext, query: &SongQuery) -> Vec<LyricContentLine> {
+    node.online_lyrics
+        .lyrics_of(query)
+        .await
+        .map(|lyrics| lrclib::lines(&lyrics))
+        .unwrap_or_default()
+}
+
+async fn online_lyrics_for_service(
+    node: &NodeContext,
+    binding: &dyn ServiceBinding,
+    item: &PlayingItemRef,
+) -> Vec<LyricContentLine> {
+    let PlayingItemRef::LibraryTrack { track, .. } = item else {
+        return Vec::new();
+    };
+    let query = match binding.lyric_query(track).await {
+        Ok(Some(query)) => query,
+        Ok(None) => return Vec::new(),
+        Err(error) => {
+            warn!("Lyrics were not looked up, as the song could not be read: {error:#}");
+            return Vec::new();
+        }
+    };
+    online_lyrics_for_query(node, &query).await
+}
+
+enum LocalLyrics {
+    Own(Vec<LyricContentLine>),
+    /// Loading succeeded without finding the track's own lyrics; carries the raw tag query when
+    /// the file's own tags are sufficient for an online lookup.
+    Missing(Option<SongQuery>),
+}
+
+/// Builds an LRCLIB query strictly from the audio file's own raw tags and stream duration, never
+/// from directory names, filename stems, or scanner placeholders.
+fn song_query_from_snapshot(snapshot: &Snapshot) -> Option<SongQuery> {
+    fn first_tag(snapshot: &Snapshot, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|key| {
+            snapshot.tags.get(*key)?.iter().find_map(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+        })
+    }
+
+    fn joined_tag(snapshot: &Snapshot, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|key| {
+            let values: Vec<&str> = snapshot
+                .tags
+                .get(*key)?
+                .iter()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .collect();
+            (!values.is_empty()).then(|| values.join(", "))
+        })
+    }
+
+    // TagLib's property map normalizes these fields to uppercase standard keys across formats.
+    let title = first_tag(snapshot, &["TITLE"])?;
+    let artist = joined_tag(snapshot, &["ARTIST"])?;
+    let album = first_tag(snapshot, &["ALBUM"]);
+    let duration = snapshot
+        .duration_ms
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis);
+    Some(SongQuery {
+        title,
+        artist,
+        album,
+        duration,
+    })
+}
+
+async fn load_local_lyrics(
     fsio: &FsIo,
     media_root: &String,
     main_db: &MainDbConnection,
     item: &PlayingItemRef,
     library: &LibraryHandle,
-) -> Result<Vec<LyricContentLine>> {
+) -> Result<LocalLyrics> {
     let parsed_item = playing_item_from_request(item.clone(), Some(library)).await?;
     let dispatcher = PlayingItemActionDispatcher::new();
 
@@ -109,26 +296,32 @@ async fn load_lyric_lines(
         .await?;
 
     let Some(path) = paths.get(&parsed_item) else {
-        return Ok(Vec::new());
+        return Ok(LocalLyrics::Missing(None));
     };
 
-    // Reading embedded lyrics and the sidecar search are synchronous filesystem
-    // work: on OpenDAL backends they block the calling thread on a runtime, which
-    // must not be an async worker, so both run on one blocking worker.
+    // Reading raw tags, embedded lyrics, and the sidecar search are synchronous filesystem
+    // work: on OpenDAL backends they block the calling thread on a runtime, which must not be
+    // an async worker, so all run on one blocking worker in a single pass.
     let worker_fsio = fsio.clone();
     let worker_path = path.to_path_buf();
-    let lyric = tokio::task::spawn_blocking(move || -> Result<Option<LyricFile>> {
-        let embedded = match get_lyrics(&worker_fsio, &worker_path) {
-            Ok(x) => x.filter(|x| !x.trim().is_empty()),
+    tokio::task::spawn_blocking(move || -> Result<LocalLyrics> {
+        let snapshot = match taglib::read_file(&worker_fsio, &worker_path, ReadFields::Tags) {
+            Ok(snapshot) => Some(snapshot),
             Err(err) => {
                 error!("Unable to read embedded lyric: path={worker_path:?}: {err:#}");
                 None
             }
         };
 
+        let embedded = snapshot
+            .as_ref()
+            .and_then(|snapshot| extract_lyrics(&snapshot.tags));
+        let has_embedded = embedded.is_some();
         if let Some(content) = embedded {
             match parse_embedded_lyric(&content) {
-                Ok(file) if !file.lyrics.is_empty() => return Ok(Some(file)),
+                Ok(file) if !file.lyrics.is_empty() => {
+                    return Ok(LocalLyrics::Own(content_lines(file)));
+                }
                 Ok(_) => {
                     warn!("Embedded lyric has no timed lines, falling back: path={worker_path:?}")
                 }
@@ -141,18 +334,17 @@ async fn load_lyric_lines(
         }
 
         match parse_audio_lyrics(&worker_fsio, worker_path) {
-            Some(Ok(x)) => Ok(Some(x)),
+            Some(Ok(file)) => Ok(LocalLyrics::Own(content_lines(file))),
             Some(Err(err)) => Err(err.context("Unable to parse sidecar lyric")),
-            None => Ok(None),
+            // When the file carries its own embedded lyrics tag (even untimed or malformed), do
+            // not overwrite it with LRCLIB once no local sidecar was found.
+            None if has_embedded => Ok(LocalLyrics::Missing(None)),
+            None => Ok(LocalLyrics::Missing(
+                snapshot.as_ref().and_then(song_query_from_snapshot),
+            )),
         }
     })
-    .await??;
-
-    let Some(lyric) = lyric else {
-        return Ok(Vec::new());
-    };
-
-    Ok(content_lines(lyric))
+    .await?
 }
 
 fn content_lines(lyric: LyricFile) -> Vec<LyricContentLine> {

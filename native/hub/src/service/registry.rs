@@ -48,7 +48,7 @@ pub(crate) struct ServiceSetup {
     pub(crate) apple_music_host: Option<String>,
     /// The clock what the libraries keep ages by.
     pub(crate) clock: Arc<dyn Clock>,
-    /// Where the libraries whose lyrics come from online look them up.
+    /// Where this device looks up lyrics online when a track has none of its own.
     pub(crate) lyrics: Lrclib,
 }
 
@@ -224,7 +224,7 @@ impl ServiceRegistry {
             ServiceKind::AppleMusic => {
                 Some(self.hold_apple_music(record_id) as Arc<dyn ServiceBinding>)
             }
-            ServiceKind::Subsonic => None,
+            ServiceKind::Subsonic | ServiceKind::RunePeerService => None,
         }
     }
 
@@ -239,7 +239,6 @@ impl ServiceRegistry {
                 &self.config_dir,
                 Arc::clone(&self.broadcaster),
                 Arc::clone(&self.setup.clock),
-                self.setup.lyrics.clone(),
             )
         }));
         if made
@@ -277,8 +276,8 @@ impl ServiceRegistry {
             )
             .await
             .map(VerifiedSignIn),
-            // Subsonic signs in with the credential of its record.
-            ServiceKind::Subsonic => Err(SignInFailure::Protocol),
+            // Subsonic signs in with the credential of its record; RunePeerService uses device pairing.
+            ServiceKind::Subsonic | ServiceKind::RunePeerService => Err(SignInFailure::Protocol),
         }
     }
 

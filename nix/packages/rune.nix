@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  callPackage,
   flutter,
   rustPlatform,
   fetchFromGitHub,
@@ -8,19 +9,24 @@
   replaceVars,
   pkg-config,
   cmake,
+  clang,
   openssl,
   dbus,
   gsettings-desktop-schemas,
   dconf,
   libnotify,
   libayatana-appindicator,
+  gtk3,
+  xorg,
   vulkan-loader,
   rinf-cli,
   targetFlutterPlatform ? "linux",
 }:
 
 let
-  version = "2.0.1017";
+  version = "2.0.1020";
+
+  pkgConfigShim = callPackage ./pkg-config-shim.nix { };
 
   metaCommon = {
     description = "Experience timeless melodies with a music player that blends classic design with modern technology";
@@ -144,18 +150,30 @@ flutter.buildFlutterApplication {
   # `libhub` (see `customSourceBuilders`), so `cargoSetupHook` would only try
   # to unpack cargo dependencies that do not exist.
   nativeBuildInputs = [
+    pkgConfigShim
     pkg-config
+    # cnativeapi's native-assets hook compiles its C++ core with clang.
+    clang
   ];
+
+  preBuild = ''
+    export NIX_RUNE_PKG_CONFIG_PATH="$PKG_CONFIG_PATH"
+  '';
 
   buildInputs = [
     libnotify
     libayatana-appindicator
     gsettings-desktop-schemas
     dconf
+    # nativeapi (window_manager, flutter_fullscreen) compiles its C++ core
+    # against these during the native-assets build hook.
+    gtk3
+    xorg.libX11
+    xorg.libXi
   ];
 
-  # wgpu, which draws the visualizer, loads the Vulkan loader at run time, so
-  # it is not an ELF dependency and no RUNPATH would find it.
+  # Flutter's graphics backend loads the Vulkan loader at run time, so it is not
+  # an ELF dependency and no RUNPATH would find it.
   extraWrapProgramArgs = lib.optionalString stdenv.hostPlatform.isLinux ''
     --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ vulkan-loader ]}
   '';
@@ -192,7 +210,6 @@ flutter.buildFlutterApplication {
     ln -s $out/share/icons/Papirus $out/share/icons/Papirus-Light
     ln -s $out/share/icons/breeze/apps/1024/rune.png $out/share/icons/rune.png
     install -Dm0644 assets/source/linux/rune.desktop $out/share/applications/rune.desktop
-    install -Dm0644 assets/source/linux/rune-scene.xml $out/share/mime/packages/rune-scene.xml
   '';
 
   meta = metaCommon // {

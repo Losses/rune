@@ -13,12 +13,14 @@ import 'widgets/settings/cafe_mode_settings.dart';
 import 'widgets/settings/force_zune_settings.dart';
 import 'widgets/settings/branding_animation_settings.dart';
 import 'widgets/settings/cover_wall_richness_settings.dart';
+import 'widgets/settings/database_maintenance_settings.dart';
 import 'widgets/settings/fs_self_test_settings.dart';
 import 'widgets/settings/library_cover_wallpaper_settings.dart';
 import 'widgets/settings/mild_spectrum_settings.dart';
 import 'widgets/settings/tray_icon_color_mode_settings.dart';
 import 'widgets/settings/visualizer_diagnostics_settings.dart';
 import 'widgets/settings/visualizer_lab_settings.dart';
+import 'widgets/settings/visualizer_tier_settings.dart';
 
 class SettingsLaboratory extends StatelessWidget {
   const SettingsLaboratory({super.key});
@@ -105,8 +107,10 @@ class _ResponsiveSettingsGrid extends StatelessWidget {
           MildSpectrumSettings(),
           TrayIconColorModeSettings(),
           FsSelfTestSettings(),
+          DatabaseMaintenanceSettings(),
           VisualizerDiagnosticsSettings(),
           VisualizerLabSettings(),
+          VisualizerTierSettings(),
         ],
       ),
     );

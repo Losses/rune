@@ -8,7 +8,6 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use toml::Value as TomlValue;
-use wgpu::TextureFormat;
 
 /// The newest format this runtime reads.
 pub const FORMAT: u32 = 1;
@@ -631,27 +630,6 @@ pub enum Format {
     Rg16float,
 }
 
-impl Format {
-    pub fn wgpu(self) -> wgpu::TextureFormat {
-        match self {
-            Self::Rgba16float => TextureFormat::Rgba16Float,
-            Self::Rgba32float => TextureFormat::Rgba32Float,
-            Self::Rgba8unorm => TextureFormat::Rgba8Unorm,
-            Self::R16float => TextureFormat::R16Float,
-            Self::Rg16float => TextureFormat::Rg16Float,
-        }
-    }
-
-    pub fn bytes_per_pixel(self) -> u64 {
-        match self {
-            Self::Rgba32float => 16,
-            Self::Rgba16float => 8,
-            Self::Rgba8unorm | Self::Rg16float => 4,
-            Self::R16float => 2,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Buffer {
     pub id: String,
@@ -1042,6 +1020,7 @@ impl Manifest {
     /// The manifest with parameter defaults and the binds left out: when only those change, a
     /// reload keeps the pipelines and the state (the binds are only evaluated on the CPU; the
     /// inputs they drive are the struct's layout and stay).
+    #[cfg(test)]
     pub fn without_defaults(&self) -> Self {
         let mut copy = self.clone();
         copy.binds.clear();

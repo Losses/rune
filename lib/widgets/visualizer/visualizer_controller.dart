@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
@@ -22,12 +23,20 @@ class VisualizerController {
   /// [scenePath] is.
   final ValueNotifier<String?> sceneName = ValueNotifier(null);
 
-  /// The id of the texture the surface shows, null while there is none. A
-  /// widget that shows the same picture elsewhere gives its own `Texture` this
-  /// id; Rust renders once, whoever shows it.
-  final ValueNotifier<int?> textureId = ValueNotifier(null);
+  /// The latest rendered visualizer frame owned by [ShaderGraphRenderer], or
+  /// null while there is none. Widgets displaying the same output elsewhere
+  /// (such as [LabScenePreview]) render this image with `RawImage` when
+  /// populated (e.g. in tests).
+  final ValueNotifier<ui.Image?> previewImage = ValueNotifier(null);
 
-  /// The width over the height of the picture in the texture.
+  /// Monotonically incremented each time [ShaderGraphRenderer] prepares a new
+  /// composite snapshot for direct `CustomPaint` rendering.
+  final ValueNotifier<int> frameTick = ValueNotifier(0);
+
+  /// Direct canvas painter callback supplied by the active [VisualizerSurface].
+  void Function(ui.Canvas canvas, ui.Size size, {bool preview})? livePainter;
+
+  /// The width over the height of the picture in [previewImage].
   final ValueNotifier<double> textureAspect = ValueNotifier(16 / 9);
 
   /// Whether the page waits in the dark for the scene the visualizer begins
@@ -50,7 +59,9 @@ class VisualizerController {
     problem.value = null;
     scenePath.value = null;
     sceneName.value = null;
-    textureId.value = null;
+    previewImage.value = null;
+    frameTick.value = 0;
+    livePainter = null;
     _waitTimer?.cancel();
     waiting.value = resumesScene;
     if (resumesScene) _waitTimer = Timer(waitLimit, stopWaiting);
@@ -65,6 +76,8 @@ class VisualizerController {
 
   void detach() {
     _attached = false;
+    livePainter = null;
+    frameTick.value = 0;
     stopWaiting();
   }
 

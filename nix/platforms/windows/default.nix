@@ -48,10 +48,6 @@ let
     inherit fetchurl system arch;
   };
 
-  dxc = import ./dxc.nix {
-    inherit fetchurl system arch;
-  };
-
   devshell = import ./devshell.nix {
     inherit msvc rust flutter tools system arch;
   };
@@ -65,7 +61,7 @@ let
   };
 
 in {
-  inherit msvc portableMsvc rust flutter tools innosetup dxc rinf arch system;
+  inherit msvc portableMsvc rust flutter tools innosetup rinf arch system;
 
   devShells = {
     default = devshell;

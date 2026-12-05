@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use once_cell::sync::Lazy;
 use sea_orm::{
     ActiveValue, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect,
+    QueryOrder, QuerySelect,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -95,8 +95,21 @@ pub async fn ensure_magic_cover_art_id(main_db: &DatabaseConnection) -> Result<i
 pub static COVER_TEMP_DIR: Lazy<PathBuf> =
     Lazy::new(|| env::temp_dir().join("rune").join("cover_arts"));
 
-fn bake_cover_art_by_cover_arts(
+/// Minimum interval between `scan_cover_arts` progress callbacks.
+const SCAN_PROGRESS_THROTTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn bake_cover_art_by_cover_arts(
     _fsio: &FsIo,
+    cover_arts: Vec<media_cover_art::Model>,
+) -> Result<HashMap<i32, String>> {
+    // BLAKE3 hashing and disk I/O are blocking; keep them off the Tokio worker.
+    task::spawn_blocking(move || bake_cover_arts_to_temp_dir(cover_arts)).await?
+}
+
+/// Synchronously bake verified cover art bodies into the temp dir.
+/// The file name is the BLAKE3 digest of the bytes, so an existing file whose
+/// size matches the body is already baked and never needs to be re-read.
+fn bake_cover_arts_to_temp_dir(
     cover_arts: Vec<media_cover_art::Model>,
 ) -> Result<HashMap<i32, String>> {
     let mut cover_art_id_to_path: HashMap<i32, String> = HashMap::new();
@@ -115,16 +128,49 @@ fn bake_cover_art_by_cover_arts(
         {
             continue;
         }
-        let path: PathBuf = COVER_TEMP_DIR.clone().join(digest);
+        let path: PathBuf = COVER_TEMP_DIR.clone().join(&digest);
+        let expected_len = cover_art.binary.len() as u64;
 
-        if fs::read(&path).ok().as_deref() != Some(cover_art.binary.as_slice()) {
-            fs::write(&path, &cover_art.binary)?;
+        let already_baked = fs::metadata(&path)
+            .ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() == expected_len);
+        if !already_baked {
+            write_file_atomically(&path, &cover_art.binary)?;
         }
 
         cover_art_id_to_path.insert(id, path.to_str().unwrap_or_default().to_string());
     }
 
     Ok(cover_art_id_to_path)
+}
+
+/// Write `bytes` via a unique temp file in the same directory and rename it
+/// into place, so concurrent readers never observe a half-written cover file.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp_path = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cover"),
+        Uuid::new_v4()
+    ));
+    fs::write(&temp_path, bytes)?;
+    match fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            // Some platforms refuse to replace an existing destination; a
+            // concurrent bake may already have landed the same
+            // content-addressed file, which is fine.
+            if fs::metadata(path).ok().is_some_and(|meta| {
+                meta.is_file() && meta.len() > 0 && meta.len() == bytes.len() as u64
+            }) {
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        }
+    }
 }
 
 pub async fn bake_cover_art_by_cover_art_ids(
@@ -137,7 +183,7 @@ pub async fn bake_cover_art_by_cover_art_ids(
         .all(main_db)
         .await?;
 
-    bake_cover_art_by_cover_arts(fsio, cover_arts)
+    bake_cover_art_by_cover_arts(fsio, cover_arts).await
 }
 
 pub async fn bake_cover_art_by_media_files(
@@ -160,7 +206,7 @@ pub async fn bake_cover_art_by_media_files(
             .iter()
             .map(|row| (row.id, row.source_uuid.clone()))
             .collect();
-        let baked = bake_cover_art_by_cover_arts(fsio, artwork)?;
+        let baked = bake_cover_art_by_cover_arts(fsio, artwork).await?;
         for (id, uuid) in identity {
             if let Some(path) = baked.get(&id) {
                 paths.insert(uuid, path.clone());
@@ -235,6 +281,7 @@ where
     use futures::{StreamExt, stream};
     let mut cursor = 0;
     let mut processed = 0;
+    let mut last_progress_at: Option<std::time::Instant> = None;
     progress(0, total);
     loop {
         let rows = media_files::Entity::find()
@@ -262,16 +309,27 @@ where
                 let path = root.join(&file.directory).join(&file.file_name);
                 let expected = file_reference(&file);
                 let inspected = task::spawn_blocking(move || {
+                    let before = if expected.is_some() {
+                        file_version_snapshot(&fs, &path)
+                    } else {
+                        None
+                    };
                     if let Some(expected) = &expected
                         && hash_file(&fs, &path).ok().as_ref() != Some(expected)
                     {
                         return None;
                     }
                     let art = cover_art::extract_cover_art_binary_checked(&fs, Some(&root), &path);
-                    if let Some(expected) = &expected
-                        && hash_file(&fs, &path).ok().as_ref() != Some(expected)
-                    {
-                        return None;
+                    if let Some(expected) = &expected {
+                        // The pre-extraction hash already proved the body matches the
+                        // indexed digest. An unchanged size and modification time across
+                        // the extraction means no new version landed, so a second full
+                        // read is only needed when that cheap proof is unavailable.
+                        let unchanged =
+                            before.is_some() && file_version_snapshot(&fs, &path) == before;
+                        if !unchanged && hash_file(&fs, &path).ok().as_ref() != Some(expected) {
+                            return None;
+                        }
                     }
                     Some(art)
                 })
@@ -279,35 +337,55 @@ where
                 Ok::<_, anyhow::Error>((file, inspected))
             }
         }))
-        .buffer_unordered(batch_size.min(4));
+        .buffer_unordered(batch_size.min(8));
+        let mut inspected = Vec::new();
         while let Some(result) = work.next().await {
             let (file, inspection) = result?;
             if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Ok(processed);
+                break;
             }
             match inspection {
-                Some(Ok(art)) => {
-                    if let Err(error) = assign_inspected(db, store, &file, art).await {
-                        if super::metadata::is_fatal_scan_error(&error) {
-                            return Err(error);
-                        }
-                        log::warn!("artwork assignment for {} failed: {error:#}", file.id);
-                    }
-                }
+                Some(Ok(art)) => inspected.push((file, art)),
                 Some(Err(error)) => {
                     log::warn!("artwork inspection for {} failed: {error:#}", file.id)
                 }
                 None => {}
             }
             processed += 1;
-            progress(processed, total);
+            // Throttle progress to at most one callback per interval, but always
+            // report the first and the final item.
+            let now = std::time::Instant::now();
+            if processed == 1
+                || processed == total
+                || last_progress_at
+                    .is_none_or(|last| now.duration_since(last) >= SCAN_PROGRESS_THROTTLE)
+            {
+                progress(processed, total);
+                last_progress_at = Some(now);
+            }
+        }
+        // Cancellation stops further inspection, not the work already confirmed.
+        for (id, error) in assign_inspected_batch(db, store, inspected).await? {
+            if super::metadata::is_fatal_scan_error(&error) {
+                return Err(error);
+            }
+            log::warn!("artwork assignment for {id} failed: {error:#}");
+        }
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(processed);
         }
     }
     Ok(processed)
 }
 
+/// Audio bytes one external-artwork refresh pass may re-hash before yielding.
+pub const EXTERNAL_REFRESH_BYTE_BUDGET: u64 = 256 * 1024 * 1024;
+
 /// Revalidate checked folder artwork from the audio scan's existing local filesystem walk.
-pub(super) async fn refresh_checked_external_artwork(
+/// `byte_budget` caps how many audio bytes one pass re-hashes; tracks left over
+/// stay stale and are picked up by a later pass.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_checked_external_artwork(
     fsio: &FsIo,
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
@@ -315,6 +393,7 @@ pub(super) async fn refresh_checked_external_artwork(
     scanned_directories: collections::HashSet<String>,
     possible_covers: collections::HashSet<PathBuf>,
     cancel: Option<&CancellationToken>,
+    byte_budget: u64,
 ) -> Result<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Ok(());
@@ -335,6 +414,7 @@ pub(super) async fn refresh_checked_external_artwork(
     })
     .await?;
 
+    let mut spent = 0u64;
     'group: for (path, directories) in by_cover {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             break;
@@ -355,6 +435,7 @@ pub(super) async fn refresh_checked_external_artwork(
         });
         let mut art = None;
         for directories in directories.chunks(48) {
+            let mut candidates = Vec::new();
             for current in checked_tracks_without_embedded_artwork(db, directories).await? {
                 if cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Ok(());
@@ -362,34 +443,88 @@ pub(super) async fn refresh_checked_external_artwork(
                 if !artwork_inspection_is_current(&current) || current.cover_art_uuid == wanted {
                     continue;
                 }
-                // An artwork edit may outlive the indexed audio. Verify its
-                // bytes before publishing a new assignment for this identity.
                 let Some(expected) = file_reference(&current) else {
                     continue;
                 };
-                let fs = fsio.clone();
-                let path = root.join(&current.directory).join(&current.file_name);
-                let still_current = task::spawn_blocking(move || {
-                    hash_file(&fs, &path).ok().as_ref() == Some(&expected)
-                })
-                .await?;
-                if !still_current {
-                    continue;
+                candidates.push((current, expected));
+            }
+            let mut index = 0;
+            while index < candidates.len() {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(());
                 }
-                if let Some(bytes) = body.take() {
-                    match task::spawn_blocking(move || cover_art::cover_from_bytes(bytes)).await? {
-                        Ok(decoded) => art = Some(decoded),
-                        Err(error) => {
-                            log::warn!("Unable to decode external artwork: {error:#}");
-                            continue 'group;
+                // Take a window whose audio bytes fit the remaining budget, always
+                // at least one track so a single large file still progresses.
+                let mut window = Vec::new();
+                let mut window_bytes = 0u64;
+                while index < candidates.len() {
+                    let cost = candidates[index].1.size;
+                    if !window.is_empty() && spent + window_bytes + cost > byte_budget {
+                        break;
+                    }
+                    window.push(candidates[index].clone());
+                    window_bytes += cost;
+                    index += 1;
+                }
+                if window.is_empty() {
+                    break;
+                }
+                let verify_fs = fsio.clone();
+                let verify_root = root.to_owned();
+                let verify_cancel = cancel.cloned();
+                let verified = {
+                    use futures::{StreamExt, stream};
+                    stream::iter(window.into_iter().map(|(current, expected)| {
+                        let fs = verify_fs.clone();
+                        let path = verify_root
+                            .join(&current.directory)
+                            .join(&current.file_name);
+                        let token = verify_cancel.clone();
+                        async move {
+                            if token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                                return None;
+                            }
+                            // An artwork edit may outlive the indexed audio. Verify its
+                            // bytes before publishing a new assignment for this identity.
+                            let matches = task::spawn_blocking(move || {
+                                hash_file(&fs, &path).ok().as_ref() == Some(&expected)
+                            })
+                            .await
+                            .ok()?;
+                            matches.then_some(current)
+                        }
+                    }))
+                    .buffer_unordered(8)
+                    .filter_map(|item| async move { item })
+                    .collect::<Vec<_>>()
+                    .await
+                };
+                spent += window_bytes;
+                if !verified.is_empty() {
+                    if let Some(bytes) = body.take() {
+                        match task::spawn_blocking(move || cover_art::cover_from_bytes(bytes))
+                            .await?
+                        {
+                            Ok(decoded) => art = Some(decoded),
+                            Err(error) => {
+                                log::warn!("Unable to decode external artwork: {error:#}");
+                                continue 'group;
+                            }
                         }
                     }
-                }
-                if let Err(error) = assign_inspected(db, store, &current, art.clone()).await {
-                    if super::metadata::is_fatal_scan_error(&error) {
-                        return Err(error);
+                    let items = verified
+                        .into_iter()
+                        .map(|current| (current, art.clone()))
+                        .collect();
+                    for (id, error) in assign_inspected_batch(db, store, items).await? {
+                        if super::metadata::is_fatal_scan_error(&error) {
+                            return Err(error);
+                        }
+                        log::warn!("artwork assignment for {id} failed: {error:#}");
                     }
-                    log::warn!("artwork assignment for {} failed: {error:#}", current.id);
+                }
+                if spent >= byte_budget {
+                    return Ok(());
                 }
             }
         }
@@ -475,6 +610,16 @@ fn file_reference(file: &media_files::Model) -> Option<BlobRef> {
         digest: digest.clone(),
         size: size.try_into().ok()?,
     })
+}
+
+/// Cheap (size, modification time) identity of a file, used to detect a new
+/// version landing during artwork inspection without re-reading the body.
+/// `None` when the backend cannot report both, so the caller falls back to a
+/// full re-hash rather than trusting an incomplete proof.
+fn file_version_snapshot(fsio: &FsIo, path: &Path) -> Option<(u64, u64)> {
+    let node = fsio.canonicalize(path).ok()?;
+    let modified = fsio.modified_time(path).ok()?;
+    Some((node.size, modified))
 }
 
 fn artwork_inspection_is_current(file: &media_files::Model) -> bool {
@@ -755,6 +900,28 @@ mod tests {
         assert!(verify_body(Uuid::new_v4(), &digest, body.len() as u64, body).is_err());
         assert!(verify_body(id, &digest, MAX_ARTWORK_BYTES as u64 + 1, body).is_err());
     }
+
+    #[test]
+    fn large_body_gets_scaled_fetch_budget_capped_by_deadline() {
+        let now = tokio_time::Instant::now();
+        let far = now + std::time::Duration::from_secs(60);
+        assert_eq!(
+            fetch_limit(8 * 1024 * 1024, now, far),
+            now + std::time::Duration::from_secs(8),
+            "8 MiB body must get more than the small-body floor"
+        );
+        assert_eq!(
+            fetch_limit(1024, now, far),
+            now + std::time::Duration::from_secs(1),
+            "small bodies keep the 1 s floor"
+        );
+        let near = now + std::time::Duration::from_secs(2);
+        assert_eq!(
+            fetch_limit(8 * 1024 * 1024, now, near),
+            near,
+            "pass deadline stays the outer bound"
+        );
+    }
 }
 
 /// Store an already-verified body in the primary artwork table within the caller transaction.
@@ -826,7 +993,7 @@ async fn attach_verified_body_on(
 }
 
 /// Store a verified body in the primary artwork table within the caller transaction.
-async fn attach_body(
+pub(crate) async fn attach_body(
     tx: &sea_orm::DatabaseTransaction,
     id: Uuid,
     digest: &str,
@@ -838,25 +1005,27 @@ async fn attach_body(
     attach_verified_body_on(tx, id, digest, size, body, primary_color).await
 }
 
-/// Commit a successful artwork inspection and its assignments together.
-/// `None` must be supplied only after the caller has confirmed absence.
-pub async fn assign_inspected(
-    db: &sea_orm::DatabaseConnection,
+/// Re-author the collected source rows in one batched pass, ensuring artworks
+/// precede the tracks referencing them.
+async fn flush_cover_authors_on(
+    tx: &sea_orm::DatabaseTransaction,
     store: &crate::sync::SeaOrmSyncStore,
-    observed: &media_files::Model,
-    art: Option<cover_art::CoverArt>,
+    pending: &[ObjectKey],
 ) -> Result<()> {
-    use crate::entities::media_files;
-    use crate::sync::model::{Collection, ObjectKey, author_source_on};
-    use sea_orm::sea_query::Expr;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
+    use crate::sync::model::{PendingAuthor, author_sources_on};
+    let items: Vec<PendingAuthor> = pending.iter().cloned().map(PendingAuthor::Source).collect();
+    author_sources_on(tx, store, &items).await
+}
+
+/// Resolve the inspected file against the row fetched inside the batch transaction.
+fn checked_inspection<'a>(
+    current_rows: &'a HashMap<i32, media_files::Model>,
+    observed: &media_files::Model,
+) -> Result<(Uuid, &'a media_files::Model)> {
     let file_id: Uuid = observed.source_uuid.parse()?;
     ensure!(!file_id.is_nil(), "missing file source identity");
-    let tx = db.begin().await?;
-    store.lock(&tx).await?;
-    let current = media_files::Entity::find_by_id(observed.id)
-        .one(&tx)
-        .await?
+    let current = current_rows
+        .get(&observed.id)
         .ok_or_else(|| anyhow::anyhow!("inspected file disappeared"))?;
     ensure!(
         current.source_uuid == observed.source_uuid
@@ -868,46 +1037,150 @@ pub async fn assign_inspected(
             && current.local_available,
         "file changed during artwork inspection"
     );
-    let artwork_id = if let Some(art) = art {
-        let digest = blake3::hash(&art.data).to_hex().to_string();
-        let id = catalog_identity::artwork(&digest);
-        let size = art.data.len() as u64;
-        attach_body(&tx, id, &digest, size, art.data, Some(art.primary_color)).await?;
-        let key = ObjectKey {
-            collection: Collection::Artworks,
-            id,
-        };
-        author_source_on(&tx, store, key).await?;
-        Some(id)
-    } else {
-        None
-    };
-    media_files::Entity::update_many()
-        .col_expr(
-            media_files::Column::CoverArtUuid,
-            Expr::value(artwork_id.map(|id| id.to_string())),
-        )
-        .col_expr(
-            media_files::Column::CoverArtCheckedAt,
-            Expr::value(Some(Utc::now().to_rfc3339())),
-        )
-        .filter(media_files::Column::Id.eq(current.id))
-        .exec(&tx)
-        .await?;
-    author_source_on(
-        &tx,
-        store,
-        ObjectKey {
-            collection: Collection::Tracks,
-            id: file_id,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    Ok((file_id, current))
 }
 
-/// Return whether the local body fails the accepted artwork's complete identity.
+/// The bound of a single `IN (...)` list used by the batch assignment.
+const ASSIGNMENT_ID_CHUNK: usize = 64;
+
+/// Commit a whole chunk of confirmed inspections in one transaction and one lock.
+/// Per-file failures are reported to the caller so its error policy stays intact.
+async fn assign_inspected_batch(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+    items: Vec<(media_files::Model, Option<cover_art::CoverArt>)>,
+) -> Result<Vec<(i32, anyhow::Error)>> {
+    use sea_orm::TransactionTrait;
+    let mut failures = Vec::new();
+    if items.is_empty() {
+        return Ok(failures);
+    }
+    let batch_tx = db.begin().await?;
+    store.lock(&batch_tx).await?;
+    let ids: Vec<i32> = items.iter().map(|(file, _)| file.id).collect();
+    let mut current_rows = HashMap::new();
+    for chunk in ids.chunks(ASSIGNMENT_ID_CHUNK) {
+        for row in media_files::Entity::find()
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .all(&batch_tx)
+            .await?
+        {
+            current_rows.insert(row.id, row);
+        }
+    }
+    let mut attached_artworks: collections::HashSet<Uuid> = collections::HashSet::new();
+    let mut pending_authors: Vec<ObjectKey> = Vec::new();
+    let mut unchanged_none_ids: Vec<i32> = Vec::new();
+    for (observed, art) in items {
+        let (file_id, current) = match checked_inspection(&current_rows, &observed) {
+            Ok(checked) => checked,
+            Err(error) => {
+                failures.push((observed.id, error));
+                continue;
+            }
+        };
+        // Absence that was already recorded only moves the local check timestamp.
+        if art.is_none() && current.cover_art_uuid.is_none() {
+            unchanged_none_ids.push(observed.id);
+            continue;
+        }
+        let mut authors: Vec<ObjectKey> = Vec::new();
+        let mut newly_attached: Option<Uuid> = None;
+        let savepoint = batch_tx.begin().await?;
+        let assigned = async {
+            let new_cover_uuid = if let Some(art) = art {
+                let digest = blake3::hash(&art.data).to_hex().to_string();
+                let id = catalog_identity::artwork(&digest);
+                let size = art.data.len() as u64;
+                if !attached_artworks.contains(&id) {
+                    attach_body(
+                        &savepoint,
+                        id,
+                        &digest,
+                        size,
+                        art.data,
+                        Some(art.primary_color),
+                    )
+                    .await?;
+                    newly_attached = Some(id);
+                    authors.push(ObjectKey {
+                        collection: Collection::Artworks,
+                        id,
+                    });
+                }
+                Some(id.to_string())
+            } else {
+                None
+            };
+            media_files::Entity::update_many()
+                .col_expr(
+                    media_files::Column::CoverArtUuid,
+                    Expr::value(new_cover_uuid.clone()),
+                )
+                .col_expr(
+                    media_files::Column::CoverArtCheckedAt,
+                    Expr::value(Some(Utc::now().to_rfc3339())),
+                )
+                .filter(media_files::Column::Id.eq(current.id))
+                .exec(&savepoint)
+                .await?;
+            // An unchanged assignment leaves the replicated track payload identical.
+            if current.cover_art_uuid != new_cover_uuid {
+                authors.push(ObjectKey {
+                    collection: Collection::Tracks,
+                    id: file_id,
+                });
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        match assigned {
+            Ok(()) => {
+                savepoint.commit().await?;
+                if let Some(id) = newly_attached {
+                    attached_artworks.insert(id);
+                }
+                pending_authors.extend(authors);
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                failures.push((observed.id, error));
+            }
+        }
+    }
+    for chunk in unchanged_none_ids.chunks(ASSIGNMENT_ID_CHUNK) {
+        media_files::Entity::update_many()
+            .col_expr(
+                media_files::Column::CoverArtCheckedAt,
+                Expr::value(Some(Utc::now().to_rfc3339())),
+            )
+            .filter(media_files::Column::Id.is_in(chunk.iter().copied()))
+            .exec(&batch_tx)
+            .await?;
+    }
+    flush_cover_authors_on(&batch_tx, store, &pending_authors).await?;
+    batch_tx.commit().await?;
+    Ok(failures)
+}
+
+/// Commit a successful artwork inspection and its assignments together.
+/// `None` must be supplied only after the caller has confirmed absence.
+pub async fn assign_inspected(
+    db: &sea_orm::DatabaseConnection,
+    store: &crate::sync::SeaOrmSyncStore,
+    observed: &media_files::Model,
+    art: Option<cover_art::CoverArt>,
+) -> Result<()> {
+    let failures = assign_inspected_batch(db, store, vec![(observed.clone(), art)]).await?;
+    match failures.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Return whether the local body fails the accepted artwork's identity cheaply.
+/// Only decision columns are read; full body verification is deferred to
+/// [BodyIntegritySweep] so the steady state never reads or hashes stored bytes.
 pub async fn artwork_body_needed(
     db: &DatabaseConnection,
     id: Uuid,
@@ -915,15 +1188,105 @@ pub async fn artwork_body_needed(
 ) -> Result<bool> {
     let body = expected.body()?;
     let local = media_cover_art::Entity::find()
+        .select_only()
+        .column(media_cover_art::Column::LocalAvailable)
+        .column(media_cover_art::Column::ContentHash)
+        .column(media_cover_art::Column::ContentSize)
+        .column_as(Expr::cust("length(\"binary\")"), "body_len")
         .filter(media_cover_art::Column::SourceUuid.eq(id.to_string()))
+        .into_tuple::<(bool, Option<String>, Option<i64>, i64)>()
         .one(db)
         .await?;
-    Ok(local.is_none_or(|row| {
-        !row.local_available
-            || row.content_hash.as_deref() != Some(body.digest.as_str())
-            || row.content_size != Some(body.size as i64)
-            || verify_body(id, &body.digest, body.size, &row.binary).is_err()
+    Ok(local.is_none_or(|(available, hash, size, body_len)| {
+        !available
+            || hash.as_deref() != Some(body.digest.as_str())
+            || size != Some(body.size as i64)
+            || body_len != body.size as i64
     }))
+}
+
+/// Rotating full-body artwork verification, bounded per pass by bytes read.
+/// The cursor is stored in the caller's state across passes and wraps at the
+/// end of the table; a restart simply begins again at the first row.
+#[derive(Default)]
+pub struct BodyIntegritySweep {
+    after: Option<i32>,
+}
+
+/// Outcome of one bounded integrity pass.
+pub struct BodyIntegrityStep {
+    /// Bodies fully re-verified in this pass.
+    pub verified: usize,
+    /// Identities whose stored body failed verification and were marked unavailable.
+    pub failed: Vec<Uuid>,
+}
+
+impl BodyIntegritySweep {
+    /// Verify stored bodies in primary-key order until the byte budget is spent.
+    /// At least one row is verified per pass so a single large body still progresses.
+    pub async fn step(
+        &mut self,
+        db: &DatabaseConnection,
+        byte_budget: u64,
+    ) -> Result<BodyIntegrityStep> {
+        let mut query = media_cover_art::Entity::find()
+            .select_only()
+            .column(media_cover_art::Column::Id)
+            .column(media_cover_art::Column::SourceUuid)
+            .column(media_cover_art::Column::ContentHash)
+            .column(media_cover_art::Column::ContentSize)
+            .column_as(Expr::cust("length(\"binary\")"), "body_len")
+            .filter(media_cover_art::Column::LocalAvailable.eq(true))
+            .filter(media_cover_art::Column::ContentHash.is_not_null())
+            .order_by_asc(media_cover_art::Column::Id)
+            .limit(64);
+        if let Some(after) = self.after {
+            query = query.filter(media_cover_art::Column::Id.gt(after));
+        }
+        let rows = query
+            .into_tuple::<(i32, String, Option<String>, Option<i64>, i64)>()
+            .all(db)
+            .await?;
+        let mut step = BodyIntegrityStep {
+            verified: 0,
+            failed: Vec::new(),
+        };
+        if rows.is_empty() {
+            self.after = None;
+            return Ok(step);
+        }
+        let mut spent = 0u64;
+        for (row_id, source_uuid, hash, size, body_len) in rows {
+            if step.verified > 0 && spent + Ord::max(body_len, 0) as u64 > byte_budget {
+                break;
+            }
+            self.after = Some(row_id);
+            spent += Ord::max(body_len, 0) as u64;
+            let Ok(id) = source_uuid.parse::<Uuid>() else {
+                continue;
+            };
+            let (Some(hash), Some(size)) = (hash, size) else {
+                continue;
+            };
+            let Some(row) = media_cover_art::Entity::find_by_id(row_id).one(db).await? else {
+                continue;
+            };
+            step.verified += 1;
+            if verify_body(id, &hash, size as u64, &row.binary).is_err() {
+                media_cover_art::Entity::update_many()
+                    .col_expr(media_cover_art::Column::LocalAvailable, Expr::value(false))
+                    .col_expr(
+                        media_cover_art::Column::Binary,
+                        Expr::value(Vec::<u8>::new()),
+                    )
+                    .filter(media_cover_art::Column::Id.eq(row_id))
+                    .exec(db)
+                    .await?;
+                step.failed.push(id);
+            }
+        }
+        Ok(step)
+    }
 }
 
 /// Attach received bytes only while the accepted assignment still matches.
@@ -1119,34 +1482,6 @@ async fn load_local_artwork_metadata(
     Ok(local_map)
 }
 
-async fn verify_stored_artwork(
-    db: &DatabaseConnection,
-    id: Uuid,
-    digest: &str,
-    size: u64,
-) -> Result<bool> {
-    use sea_orm::{ConnectionTrait, sea_query::Alias};
-    let row = Query::select()
-        .column(Alias::new("binary"))
-        .from(Alias::new("media_cover_art"))
-        .and_where(Expr::col(Alias::new("source_uuid")).eq(id.to_string()))
-        .to_owned();
-    let Some(stored) = db.query_one(&row).await? else {
-        return Ok(false);
-    };
-    let bytes: Vec<u8> = stored.try_get_by_index(0)?;
-    if bytes.len() >= 64 * 1024 {
-        let digest = digest.to_owned();
-        Ok(
-            task::spawn_blocking(move || verify_body(id, &digest, size, &bytes).is_ok())
-                .await
-                .unwrap_or(false),
-        )
-    } else {
-        Ok(verify_body(id, digest, size, &bytes).is_ok())
-    }
-}
-
 async fn attach_verified_batch(
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
@@ -1208,7 +1543,21 @@ async fn attach_verified_batch(
     Ok((attached, pending))
 }
 
+/// Per-artwork fetch budget, capped by the outer pass deadline.
+/// Assumes at least 1 MiB/s from a LAN or Tailscale peer; small bodies keep a 1 s floor.
+fn fetch_limit(
+    size: i64,
+    now: tokio_time::Instant,
+    deadline: tokio_time::Instant,
+) -> tokio_time::Instant {
+    let bytes = Ord::max(size, 0) as u64;
+    let secs = Ord::max(bytes.div_ceil(1024 * 1024), 1);
+    deadline.min(now + std::time::Duration::from_secs(secs))
+}
+
 /// Fetch missing verified artwork bodies concurrently with batched commits and per-item isolation.
+/// Steady-state presence is decided from identity columns and byte length alone; full-body
+/// verification is handled in the background by [BodyIntegritySweep].
 pub async fn fetch_missing(
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
@@ -1220,13 +1569,11 @@ pub async fn fetch_missing(
     use crate::sync::model::Payload;
     use futures::stream::{self, StreamExt};
     use std::mem;
-    use std::time::Duration;
     use tokio::time::Instant;
 
     const CONCURRENCY: usize = 8;
     const COMMIT_BATCH_ITEMS: usize = 32;
     const COMMIT_BATCH_BYTES: usize = 8 * 1024 * 1024;
-    const ITEM_TIMEOUT: Duration = Duration::from_secs(15);
 
     let mut total_attached = 0usize;
     let mut total_pending = 0usize;
@@ -1244,79 +1591,32 @@ pub async fn fetch_missing(
             })
             .collect();
         let local_map = load_local_artwork_metadata(db, &records).await?;
-        let mut idx = 0usize;
+        let missing: Vec<(Uuid, Artwork)> = records
+            .into_iter()
+            .filter(|(id, artwork)| {
+                let Ok(body) = artwork.body() else {
+                    return true;
+                };
+                !local_map.get(&id.to_string()).is_some_and(
+                    |(local_available, content_hash, content_size, binary_len)| {
+                        *local_available
+                            && content_hash.as_deref() == Some(body.digest.as_str())
+                            && *content_size == Some(body.size as i64)
+                            && *binary_len == body.size as i64
+                    },
+                )
+            })
+            .collect();
         let mut stopped_early = false;
 
-        while idx < records.len() {
+        for chunk in missing.chunks(COMMIT_BATCH_ITEMS) {
             if Instant::now() >= deadline {
                 total_pending += 1;
                 stopped_early = true;
                 break;
             }
-            let mut chunk = Vec::new();
-            let mut last_inspected = None;
-            let mut last_verified_only = None;
-            let scan_start = Instant::now();
-            // Once at least one missing artwork is queued in this chunk, leave at least half
-            // of the remaining budget for fetching so local digest verification cannot consume
-            // the entire deadline before a missing body is fetched.
-            let verify_cutoff = scan_start + deadline.saturating_duration_since(scan_start) / 2;
-            let mut scan_hit_deadline = false;
-
-            while idx < records.len() && chunk.len() < COMMIT_BATCH_ITEMS {
-                let (id, artwork) = &records[idx];
-                let body = artwork.body().ok();
-                let metadata_matches = body.as_ref().is_some_and(|body| {
-                    local_map.get(&id.to_string()).is_some_and(
-                        |(local_available, content_hash, content_size, binary_len)| {
-                            *local_available
-                                && content_hash.as_deref() == Some(body.digest.as_str())
-                                && *content_size == Some(body.size as i64)
-                                && *binary_len == body.size as i64
-                        },
-                    )
-                });
-                if !metadata_matches {
-                    chunk.push((*id, artwork.clone()));
-                    last_inspected = Some(*id);
-                    idx += 1;
-                    continue;
-                }
-                let now = Instant::now();
-                if !chunk.is_empty() && now >= verify_cutoff {
-                    break;
-                }
-                if now >= deadline {
-                    scan_hit_deadline = true;
-                    break;
-                }
-                let body = body.expect("metadata_matches requires valid body");
-                // Verify stored bytes one artwork at a time in UUID order so same-length
-                // corruption is detected without reordering the resume cursor.
-                if verify_stored_artwork(db, *id, &body.digest, body.size).await? {
-                    if chunk.is_empty() {
-                        last_verified_only = Some(*id);
-                    }
-                } else {
-                    chunk.push((*id, artwork.clone()));
-                }
-                last_inspected = Some(*id);
-                idx += 1;
-            }
-
-            if chunk.is_empty() {
-                if let Some(id) = last_verified_only {
-                    cursor.advance(Some(id), false);
-                }
-                if scan_hit_deadline || Instant::now() >= deadline {
-                    total_pending += 1;
-                    stopped_early = true;
-                    break;
-                }
-                continue;
-            }
-
-            let mut results = stream::iter(chunk)
+            let last_in_chunk = chunk.last().map(|(id, _)| *id);
+            let mut results = stream::iter(chunk.iter().cloned())
                 .map(|(id, artwork)| {
                     let client = client.clone();
                     let url = format!("{server_base}/sync/artworks/{id}");
@@ -1330,7 +1630,7 @@ pub async fn fetch_missing(
                                 Err(anyhow::anyhow!("artwork deadline reached")),
                             );
                         }
-                        let limit = deadline.min(now + ITEM_TIMEOUT);
+                        let limit = fetch_limit(artwork.size, now, deadline);
                         let outcome = tokio_time::timeout_at(limit, async {
                             let body = artwork.body()?;
                             let bytes =
@@ -1402,15 +1702,10 @@ pub async fn fetch_missing(
                 total_pending += pending;
             }
             if chunk_hit_deadline || Instant::now() >= deadline {
-                // Preserve any verified-valid prefix strictly before this chunk, while keeping
-                // the cursor before the unfinished chunk so unvisited items retry next pass.
-                if let Some(id) = last_verified_only {
-                    cursor.advance(Some(id), false);
-                }
                 stopped_early = true;
                 break;
             }
-            if let Some(id) = last_inspected {
+            if let Some(id) = last_in_chunk {
                 cursor.advance(Some(id), false);
             }
         }

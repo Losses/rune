@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:path/path.dart' as p;
 import 'package:rinf/rinf.dart';
 
 import '../bindings/bindings.dart';
@@ -9,6 +10,8 @@ import '../l10n/app_localizations.dart';
 import '../utils/api/request_failure.dart';
 import '../utils/api/call_id.dart';
 import '../utils/api/library_registry.dart' as library_api;
+import '../utils/rune_log.dart';
+import '../utils/settings_manager.dart';
 import '../utils/dialogs/select_library_mode/show_select_library_mode_dialog.dart';
 import '../utils/file_storage/mac_secure_manager.dart';
 
@@ -78,7 +81,6 @@ class LibraryRegistryProvider extends ChangeNotifier {
     )?
     registerService,
     Future<void> Function(String recordId, ServiceSignIn signIn)? signInService,
-    Future<void> Function(String recordId, bool enabled)? setOnlineLyrics,
     Future<void> Function(String path)? saveBookmark,
     Future<void> Function()? closeRecord,
     Future<RemoveLibraryRecordResponse> Function(String recordId)? removeRecord,
@@ -90,7 +92,6 @@ class LibraryRegistryProvider extends ChangeNotifier {
        _registerRemote = registerRemote,
        _registerService = registerService,
        _signInService = signInService,
-       _setOnlineLyrics = setOnlineLyrics,
        _saveBookmark = saveBookmark,
        _closeRecord = closeRecord,
        _removeRecord = removeRecord {
@@ -111,6 +112,7 @@ class LibraryRegistryProvider extends ChangeNotifier {
   int? _openGeneration;
   int _pendingOpens = 0;
   String? _lastOpenRecordId;
+  bool _completeLegacyMigrationAfterOpen = false;
   bool _disposed = false;
   StreamSubscription<dynamic>? _recordsSubscription;
   late final Future<void> ready;
@@ -137,7 +139,6 @@ class LibraryRegistryProvider extends ChangeNotifier {
   )?
   _registerService;
   final Future<void> Function(String, ServiceSignIn)? _signInService;
-  final Future<void> Function(String, bool)? _setOnlineLyrics;
   final Future<void> Function(String)? _saveBookmark;
   final Future<void> Function()? _closeRecord;
   final Future<RemoveLibraryRecordResponse> Function(String)? _removeRecord;
@@ -176,8 +177,8 @@ class LibraryRegistryProvider extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> refresh() async {
-    final response = _loadRecords == null
+  Future<ListLibraryRecordsResponse> _fetchRecords() async {
+    return _loadRecords == null
         ? (await awaitResponse(
             'ListLibraryRecordsRequest',
             ListLibraryRecordsResponse.rustSignalStream,
@@ -186,8 +187,99 @@ class LibraryRegistryProvider extends ChangeNotifier {
                 ListLibraryRecordsRequest(callId: callId).sendSignalToRust(),
           )).message
         : await _loadRecords();
+  }
+
+  Future<void> refresh() async {
+    final response = await _fetchRecords();
     _setRecords(response.records, response.invalidRecords, response.open);
     _lastOpenRecordId = response.lastOpenRecord;
+    if (!_disposed) notifyListeners();
+  }
+
+  // A list journals the remaining paths (possibly empty while waiting for
+  // the first successful open). True means migration is finished.
+  static const _legacyMigrationKey = 'legacy_library_history_migration';
+
+  /// Imports pre-registry local library history before the app chooses its
+  /// startup route. Unfinished paths and the startup selection survive a retry.
+  Future<void> migrateLegacyLocalHistory() async {
+    final settings = SettingsManager();
+    final progress = await settings.getValue<Object>(_legacyMigrationKey);
+    if (progress == true) return;
+    final history = await settings.getValue<List<Object?>>('library_path');
+    final paths = history?.whereType<String>().where(p.isAbsolute).toList();
+    if (paths == null || paths.isEmpty) return;
+
+    final List<String> pending;
+    if (progress is List<Object?>) {
+      pending = progress.whereType<String>().toList();
+    } else {
+      // Never merge old history into an established registry. Journal first so
+      // records added by an interrupted import don't look like an existing setup.
+      if (_records.isNotEmpty ||
+          _invalidRecords.isNotEmpty ||
+          _lastOpenRecordId != null) {
+        await settings.setValue(_legacyMigrationKey, true);
+        return;
+      }
+      pending = paths.toSet().toList();
+      await settings.setValue(_legacyMigrationKey, pending);
+    }
+
+    final retry = <String>[];
+    for (final path in pending) {
+      if (_records.any((record) {
+        final kind = record.kind;
+        return kind is LibraryRecordKindSummaryLocal && kind.path == path;
+      })) {
+        continue;
+      }
+      try {
+        final response = await registerLocalFolder(
+          path,
+          p.basename(path),
+          null,
+        );
+        if (response.record != null) continue;
+        // The hub reports a folder with no database as uninitialized, even
+        // when its drive is unplugged. Only skip folders we can actually see.
+        if (response.outcome is RegisterLibraryOutcomeNeedsInitializeMode &&
+            await Directory(
+              path,
+            ).exists().timeout(const Duration(seconds: 30))) {
+          continue;
+        }
+      } on Exception catch (error) {
+        warn$('Could not migrate legacy library $path: $error');
+      }
+      retry.add(path);
+    }
+
+    final hadPersistedSelection = _lastOpenRecordId != null;
+    if (!hadPersistedSelection) {
+      final recordsByPath = {
+        for (final record in _records)
+          if (record.kind case LibraryRecordKindSummaryLocal(:final path))
+            path: record.recordId,
+      };
+      _lastOpenRecordId = paths.reversed
+          .map((path) => recordsByPath[path])
+          .whereType<String>()
+          .firstOrNull;
+    }
+    _completeLegacyMigrationAfterOpen =
+        retry.isEmpty && !hadPersistedSelection && _lastOpenRecordId != null;
+    if (retry.isEmpty && !_completeLegacyMigrationAfterOpen) {
+      await settings.setValue(_legacyMigrationKey, true);
+    } else if (retry.length != pending.length) {
+      await settings.setValue(_legacyMigrationKey, retry);
+    }
+  }
+
+  Future<void> _reloadRecordList() async {
+    final response = await _fetchRecords();
+    _records = List.unmodifiable(response.records);
+    _invalidRecords = List.unmodifiable(response.invalidRecords);
     if (!_disposed) notifyListeners();
   }
 
@@ -209,6 +301,29 @@ class LibraryRegistryProvider extends ChangeNotifier {
       _openRecordId = response.recordId;
       _openGeneration = response.generation.toInt();
       _lastOpenRecordId = response.recordId;
+      if (!_records.any((record) => record.recordId == response.recordId)) {
+        try {
+          await _reloadRecordList();
+          if (!_records.any((record) => record.recordId == response.recordId)) {
+            warn$(
+              'Opened library record ${response.recordId} is still absent after reloading library records',
+            );
+          }
+        } on Object catch (error) {
+          // The library is already open in the hub; do not turn a list-reload
+          // failure into an open failure.
+          warn$('Could not reload library records after opening: $error');
+        }
+      }
+      if (_completeLegacyMigrationAfterOpen) {
+        // The hub writes last-open before acknowledging a successful open.
+        try {
+          await SettingsManager().setValue(_legacyMigrationKey, true);
+          _completeLegacyMigrationAfterOpen = false;
+        } on Exception catch (error) {
+          warn$('Could not finish legacy library migration: $error');
+        }
+      }
       return response;
     } finally {
       _pendingOpens--;
@@ -288,14 +403,6 @@ class LibraryRegistryProvider extends ChangeNotifier {
       _signInService == null
       ? library_api.signInServiceLibrary(recordId, signIn)
       : _signInService(recordId, signIn);
-
-  /// Allows or stops looking the lyrics of the songs of the streaming service
-  /// library of [recordId] up online. The hub tells the new state with the
-  /// records.
-  Future<void> setOnlineLyrics(String recordId, bool enabled) =>
-      _setOnlineLyrics == null
-      ? library_api.setOnlineLyrics(recordId, enabled)
-      : _setOnlineLyrics(recordId, enabled);
 
   Future<RegisterLibraryResponse> _register(
     String request,

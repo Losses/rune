@@ -578,7 +578,7 @@ impl DocumentScan {
                 missing_host_file: MissingHostFilePolicy::RemoveEverywhere,
                 cancel_token: None,
             },
-            |_| {},
+            |_, _| {},
             &self.store,
         )
         .await
@@ -674,29 +674,35 @@ async fn tree_loss_or_incomplete_enumeration_preserves_the_catalog_before_cleanu
 #[tokio::test]
 async fn losing_tree_access_after_a_committed_batch_resumes_without_duplicating_tracks()
 -> Result<()> {
+    use database::actions::metadata::WRITE_BATCH_SIZE;
     use fsio::{
         FileIoError,
         failing_read::{DocumentOperation, document_failure_after},
     };
     let library = DocumentScan::new().await?;
-    for i in 0..17 {
+    // One full write batch plus a trailing file that fails in the next batch.
+    let count = WRITE_BATCH_SIZE + 1;
+    for i in 0..count {
         library.add(&format!("{i}.ogg"), 0)?;
     }
     let ordinary = FsIo::new();
     // Follow the walk order on the current filesystem without assuming lexical order.
-    let files =
-        metadata::scanner::AudioScanner::new(&ordinary, &library.root.path())?.read_files(17);
-    let last = &files[16];
+    let files = metadata::scanner::AudioScanner::new(&ordinary, &library.root.path(), None)?
+        .read_files(count);
+    let last = &files[count - 1];
     let lost = document_failure_after(&last.path, DocumentOperation::Open, 0, || {
         FileIoError::DocumentRootUnavailable("tree revoked".into())
     });
     let error = library.scan(&lost, false).await.unwrap_err();
     assert!(fsio::is_document_root_unavailable(&error));
     let committed = media_files::Entity::find().all(&library.db).await?;
-    assert_eq!(committed.len(), 16);
+    assert_eq!(committed.len(), WRITE_BATCH_SIZE);
     assert!(committed.iter().all(|f| f.file_name != last.filename));
     library.scan(&ordinary, false).await?;
-    assert_eq!(media_files::Entity::find().count(&library.db).await?, 17);
+    assert_eq!(
+        media_files::Entity::find().count(&library.db).await?,
+        count as u64
+    );
     for file in committed {
         assert_eq!(
             library.row(&file.file_name).await?.source_uuid,

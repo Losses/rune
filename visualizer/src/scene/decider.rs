@@ -453,12 +453,6 @@ impl Decider {
     }
 
     /// What the looks tell the scene now (`struct Look`), zeros without looks.
-    pub fn look_bytes(&self) -> [u8; super::wgsl::LOOK_SIZE as usize] {
-        self.looks
-            .as_ref()
-            .map_or([0; super::wgsl::LOOK_SIZE as usize], |l| l.state().bytes())
-    }
-
     /// The scene's shots with their sizes as the director lists them (names, sizes and the place
     /// in the burst), empty without a director.
     pub fn shots(&self) -> Vec<(String, ShotSize, u32)> {

@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "Komputila Aparato",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "Elektu GPU aŭ CPU por pli rapida aŭ pli efika prilaborado.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Rendimentonivelo",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Elektu kiom da taskoj kuri samtempe.",
@@ -1579,44 +1571,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "Importis {name}",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "Ne eblis importi {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "La vidigilo ne respondis",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "Forigi scenon",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "Forigi {name}? Importu ĝin denove por restarigi.",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "Vidigilo",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
@@ -1734,6 +1688,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Sinkronigado de fora Rune-biblioteko",
   "shareLibraryModeSubtitle": "Kie Rune konservu vian mediindekson?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1870,6 +1825,50 @@
   "recentlyPlayed": "Lastatempe ludita",
   "forYou": "Por vi",
   "mixesLibraryHomeSubtitle": "Trovu miksaĵojn faritajn por vi kaj tiujn, kiujn vi konservas",
-  "onlineLyricsNotice": "La kantotekstoj de la kantoj de ĉi tiu biblioteko venas de LRCLIB (lrclib.net), libera kaj malferma datumbazo de kantotekstoj. Kiam ĉi tio estas ŝaltita, Rune sendas al LRCLIB la titolon, artiston, albumon kaj daŭron de ĉiu kanto por trovi ĝian kantotekston. Nenio alia estas sendata.",
-  "lookUpLyricsOnLrclib": "Serĉi Kantotekstojn ĉe LRCLIB"
+  "mediaServerPortInUse": "Pordo {port} jam estas uzata de alia aplikaĵo aŭ fenestro de Rune. Fermu ĝin, poste reŝaltu Plurmedian Servilon.",
+  "mediaServerStartFailed": "Ne eblis lanĉi Plurmedian Servilon. Kontrolu viajn retajn agordojn, poste reprovu.",
+  "broadcastPortInUse": "Pordo {port} jam estas uzata de alia aplikaĵo, do ĉi tiu aparato ne povas dissendi en la loka reto. Aliaj aparatoj ankoraŭ povas konekti per adreso. Fermu tiun aplikaĵon, poste reŝaltu dissendadon.",
+  "broadcastStartFailed": "Ne eblis dissendi ĉi tiun aparaton en la loka reto. Kontrolu vian retkonekton, poste reprovu.",
+  "databaseMaintenance": "Datumbaza Prizorgado",
+  "@databaseMaintenance": {
+    "description": "Titolo de la laboratori-agorda karto, kiu kompaktigas kaj purigas la bibliotekan datumbazon."
+  },
+  "databaseMaintenanceDescription": "Malgrandigas tro grandajn kovrilbildojn, maldensigas malnovajn metadatenajn devenregistrojn kaj reakiras neuzatan datumbazan spacon. Sekure relanĉebla iam ajn; estontaj purigadoj ankaŭ okazos ĉi tie.",
+  "@databaseMaintenanceDescription": {
+    "description": "Priskribo de la datumbaza prizorgada karto en la laboratoriaj agordoj."
+  },
+  "databaseMaintenanceRun": "Lanĉi prizorgadon",
+  "@databaseMaintenanceRun": {
+    "description": "Butono, kiu startigas la datumbazan prizorgadon."
+  },
+  "databaseMaintenanceRunning": "Prizorgado daŭras...",
+  "@databaseMaintenanceRunning": {
+    "description": "Progresoteksto montrata dum la datumbaza prizorgado daŭras."
+  },
+  "databaseMaintenanceResult": "Optimigitaj kovriloj: {covers}\nMaldensigitaj metadatenaj vicoj: {provenance}\nDatumbaza grando: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Resumo montrata post la datumbaza prizorgado: nombro de kovriloj, maldensigitaj metadatenaj vicoj kaj datumbaza grando antaŭ kaj post.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Neuzata spaco estis reakirita per VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Linio aldonata al la prizorgada rezulto kiam VACUUM okazis."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM estis preterlasita, do iom da neuzata spaco povas resti.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Linio aldonata al la prizorgada rezulto kiam VACUUM ne okazis."
+  }
 }

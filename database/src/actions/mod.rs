@@ -13,6 +13,7 @@ pub mod genres;
 pub mod index;
 pub mod library;
 pub mod logging;
+pub mod maintenance;
 pub mod metadata;
 pub mod mixes;
 pub mod playlists;

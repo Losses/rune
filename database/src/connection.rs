@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -11,8 +12,11 @@ use sea_orm::sqlx;
 use sea_orm::{
     Database, SqlxSqliteConnector,
     sqlx::{
-        ConnectOptions, Connection, SqlitePool,
-        sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqliteSynchronous},
+        ConnectOptions, Connection,
+        sqlite::{
+            SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqlitePoolOptions,
+            SqliteSynchronous,
+        },
     },
 };
 #[cfg(windows)]
@@ -100,30 +104,24 @@ fn db_uses_local_fs(db_dir: &Path) -> bool {
 
 pub fn check_library_state(fsio: &FsIo, lib_path: &str) -> Result<LibraryState> {
     let rune_dir = rune_dir_path(lib_path);
+    let redirect_file = rune_dir.join(".redirect");
 
-    // The marker of an initialized library is its main DB or a redirect file —
-    // NOT the bare .rune directory, which FsIo on Android creates eagerly for
+    // The marker of an initialized library is its main DB or a redirect file,
+    // not the bare .rune directory: FsIo on Android creates that eagerly for
     // its fs cache (.rune/.android-fs.db) before any initialization happens.
-    let main_db = rune_dir.join(".0.db");
-    let redirect_file = rune_dir.join(".redirect");
-    if !fsio.exists(&main_db)? && !fsio.exists(&redirect_file)? {
-        return Ok(LibraryState::Uninitialized);
-    }
-
-    let mode = detect_storage_mode(fsio, &rune_dir)?;
-    Ok(LibraryState::Initialized(mode))
-}
-
-pub fn detect_storage_mode(fsio: &FsIo, rune_dir: &Path) -> Result<StorageMode> {
-    let redirect_file = rune_dir.join(".redirect");
-
+    // The redirect is probed first because a redirected catalog keeps its main
+    // DB outside the media root, and on Android every miss lists the whole tree.
     if fsio.exists(&redirect_file)? {
         let content = fsio.read_to_string(&redirect_file)?;
         let uuid = Uuid::parse_str(content.trim()).context("Invalid UUID in .redirect file")?;
-        Ok(StorageMode::Redirected(uuid))
-    } else {
-        Ok(StorageMode::Portable)
+        return Ok(LibraryState::Initialized(StorageMode::Redirected(uuid)));
     }
+
+    if !fsio.exists(&rune_dir.join(MAIN_DATABASE_FILE))? {
+        return Ok(LibraryState::Uninitialized);
+    }
+
+    Ok(LibraryState::Initialized(StorageMode::Portable))
 }
 
 #[cfg(windows)]
@@ -209,8 +207,7 @@ fn open_sqlite_options(path: &Path) -> SqliteConnectOptions {
         .filename(path)
         .create_if_missing(false)
         .synchronous(SqliteSynchronous::Extra)
-        .pragma("cache_size", "-32768")
-        .pragma("temp_store", "MEMORY")
+        .busy_timeout(Duration::from_secs(5))
 }
 
 async fn set_delete_mode(path: &Path, exclusive: bool) -> Result<()> {
@@ -254,10 +251,10 @@ async fn probe_wal(connection: &mut sqlx::SqliteConnection) -> Result<()> {
 
 async fn configure_journal_mode(
     path: &Path,
-    redirected: bool,
+    wal_preferred: bool,
     fail_wal_probe: bool,
 ) -> Result<bool> {
-    if !redirected {
+    if !wal_preferred {
         set_delete_mode(path, false).await?;
         return Ok(false);
     }
@@ -301,7 +298,7 @@ async fn configure_journal_mode(
                 | WalFallbackReason::ProbeFailed(detail) => detail,
             };
             warn!(
-                "SQLite WAL unavailable for redirected library; falling back to DELETE ({reason:?}): {detail}"
+                "SQLite WAL unavailable for this catalog; falling back to DELETE ({reason:?}): {detail}"
             );
             set_delete_mode(path, true).await?;
             Ok(false)
@@ -309,29 +306,67 @@ async fn configure_journal_mode(
     }
 }
 
-/// The migrations the SQLite database at [path] records; none for a new,
-/// empty file.
-async fn recorded_migrations(path: &Path) -> Result<Vec<String>> {
-    let mut connection = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .connect()
-        .await?;
+async fn query_recorded_migrations(connection: &mut sqlx::SqliteConnection) -> Result<Vec<String>> {
     let table: Option<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'seaql_migrations'",
     )
-    .fetch_optional(&mut connection)
+    .fetch_optional(&mut *connection)
     .await?;
     let versions = match table {
         Some(_) => {
             sqlx::query_scalar("SELECT version FROM seaql_migrations")
-                .fetch_all(&mut connection)
+                .fetch_all(&mut *connection)
                 .await?
         }
         None => Vec::new(),
     };
-    connection.close().await?;
     Ok(versions)
+}
+
+/// The migrations the SQLite database at [path] records; none for a new,
+/// empty file.
+async fn recorded_migrations(path: &Path) -> Result<Vec<String>> {
+    let readonly_result: Result<Vec<String>> = async {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let versions = query_recorded_migrations(&mut connection).await;
+        let _ = connection.close().await;
+        versions
+    }
+    .await;
+
+    match readonly_result {
+        Ok(versions) => Ok(versions),
+        Err(readonly_err) => {
+            // After an unclean shutdown (e.g. force-quit mid-scan) in WAL mode,
+            // SQLite cannot perform WAL recovery on a read-only connection and
+            // fails with SQLITE_READONLY_RECOVERY / SQLITE_CANTOPEN. Reopening
+            // without read_only lets SQLite replay committed WAL frames while
+            // we still only run SELECT queries and refuse newer schemas before
+            // migrating.
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if !PathBuf::from(wal_os).exists() {
+                return Err(readonly_err);
+            }
+            warn!(
+                "Read-only migration check failed on WAL database ({readonly_err:#}); retrying with WAL recovery"
+            );
+            let mut connection = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5))
+                .connect()
+                .await?;
+            let versions = query_recorded_migrations(&mut connection).await;
+            let _ = connection.close().await;
+            versions
+        }
+    }
 }
 
 /// A library database written by a newer Rune records migrations this
@@ -352,7 +387,19 @@ pub async fn connect_main_db(
     db_path: Option<&str>,
     node_id: &str,
 ) -> Result<MainDbConnection> {
-    connect_main_db_with_probe(fsio, lib_path, db_path, node_id, false).await
+    connect_main_db_with_probe(fsio, lib_path, db_path, node_id, false, false).await
+}
+
+/// Open a catalog kept in the app's own storage, such as a replica's. Its files are
+/// on a local disk rather than in a media folder that may be a network share or a
+/// removable drive, so WAL is safe to ask for and the probe still guards it.
+pub async fn connect_main_db_local_catalog(
+    fsio: &FsIo,
+    lib_path: &str,
+    db_path: Option<&str>,
+    node_id: &str,
+) -> Result<MainDbConnection> {
+    connect_main_db_with_probe(fsio, lib_path, db_path, node_id, false, true).await
 }
 
 async fn connect_main_db_with_probe(
@@ -361,10 +408,18 @@ async fn connect_main_db_with_probe(
     db_path: Option<&str>,
     node_id: &str,
     fail_wal_probe: bool,
+    local_catalog: bool,
 ) -> Result<MainDbConnection> {
     let storage_info = get_storage_info(fsio, lib_path, db_path)?;
     let catalog_fs = (!db_uses_local_fs(&storage_info.db_dir)).then_some(fsio);
-    connect_main_db_from_storage_info(catalog_fs, storage_info, node_id, fail_wal_probe).await
+    connect_main_db_from_storage_info(
+        catalog_fs,
+        storage_info,
+        node_id,
+        fail_wal_probe,
+        local_catalog,
+    )
+    .await
 }
 
 /// Open a redirected catalog whose media root is remote and has no Rune marker.
@@ -379,7 +434,7 @@ pub async fn connect_main_db_redirected(
         rune_dir: PathBuf::new(),
         db_dir: db_dir.to_path_buf(),
     };
-    connect_main_db_from_storage_info(None, storage_info, node_id, false).await
+    connect_main_db_from_storage_info(None, storage_info, node_id, false, false).await
 }
 
 async fn connect_main_db_from_storage_info(
@@ -387,6 +442,7 @@ async fn connect_main_db_from_storage_info(
     storage_info: StorageInfo,
     node_id: &str,
     fail_wal_probe: bool,
+    local_catalog: bool,
 ) -> Result<MainDbConnection> {
     let db_file = storage_info.get_main_db_path();
 
@@ -405,10 +461,11 @@ async fn connect_main_db_from_storage_info(
     // would otherwise be cut at its `?`.
     let wal_enabled = configure_journal_mode(
         &db_path,
-        matches!(
-            storage_info.state.storage_mode(),
-            Some(StorageMode::Redirected(_))
-        ),
+        local_catalog
+            || matches!(
+                storage_info.state.storage_mode(),
+                Some(StorageMode::Redirected(_))
+            ),
         fail_wal_probe,
     )
     .await?;
@@ -418,9 +475,42 @@ async fn connect_main_db_from_storage_info(
     } else {
         SqliteJournalMode::Delete
     };
-    let connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
+    let mut connection_options = open_sqlite_options(&db_path).journal_mode(journal_mode);
+    // Bound both pool size and per-connection page cache so worst-case memory
+    // stays <= 64 MiB on desktop (4 x 16 MiB) and <= 16 MiB on mobile (2 x 8 MiB).
+    // DELETE-mode (portable / network-share) databases serialize writers against
+    // readers inside SQLite, but readers still run concurrently with each other.
+    // A pool of 2 lets one write transaction plus one busy reader starve every
+    // other acquire, so desktop keeps 4 connections and a longer busy_timeout so
+    // SMB/NAS file-lock round-trips do not fail with SQLITE_BUSY during
+    // concurrent maintenance and scans.
+    let (max_connections, cache_size_kib): (u32, &str) =
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            (2, "-8192")
+        } else {
+            (4, "-16384")
+        };
+    let busy_timeout = if wal_enabled {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(30)
+    };
+    connection_options = connection_options
+        .pragma("cache_size", cache_size_kib)
+        .pragma("temp_store", "MEMORY")
+        .busy_timeout(busy_timeout);
+    if wal_enabled {
+        // WAL is crash-safe with synchronous=NORMAL; checkpoint every ~64MB
+        // (16000 pages) instead of SQLite's 1000-page (~4MB) default.
+        connection_options = connection_options
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("wal_autocheckpoint", "16000");
+    }
 
-    let pool = SqlitePool::connect_with(connection_options).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(max_connections)
+        .connect_with(connection_options)
+        .await?;
 
     info!("Initializing main database: {}", db_path.display());
 
@@ -461,6 +551,7 @@ pub async fn connect_fake_main_db() -> Result<MainDbConnection> {
 mod journal_mode_tests {
     use super::*;
     use sea_orm::sqlx;
+    use sea_orm::sqlx::SqlitePool;
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
     use std::fs;
     use tempfile::TempDir;
@@ -474,6 +565,17 @@ mod journal_mode_tests {
             .await?
             .context("missing journal mode")?
             .try_get::<String>("", "journal_mode")?)
+    }
+
+    async fn pragma_i64(db: &MainDbConnection, name: &str) -> Result<i64> {
+        Ok(db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                format!("PRAGMA {name}"),
+            ))
+            .await?
+            .context("missing pragma row")?
+            .try_get::<i64>("", name)?)
     }
 
     #[tokio::test]
@@ -636,6 +738,22 @@ mod journal_mode_tests {
     }
 
     #[tokio::test]
+    async fn local_catalog_reopens_a_portable_database_in_wal() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().to_str().context("library path")?;
+        let fsio = FsIo::new();
+        let portable = connect_main_db(&fsio, root, None, "node").await?;
+        assert_eq!(mode(&portable).await?.to_ascii_lowercase(), "delete");
+        portable.close().await?;
+
+        let local = connect_main_db_local_catalog(&fsio, root, None, "node").await?;
+        assert_eq!(mode(&local).await?.to_ascii_lowercase(), "wal");
+        assert_eq!(pragma_i64(&local, "synchronous").await?, 1);
+        local.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sqlite_connections_do_not_recreate_a_removed_catalog() -> Result<()> {
         let dir = TempDir::new()?;
         let root = dir.path().to_str().context("library path")?;
@@ -663,10 +781,165 @@ mod journal_mode_tests {
             Some(dir.path().to_str().context("temp path")?),
             "node",
             true,
+            false,
         )
         .await?;
         assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
         db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_main_db_connection_uses_normal_synchronous_and_tuned_pragmas() -> Result<()> {
+        let temp = TempDir::new()?;
+        let key = Uuid::new_v4();
+        let catalog = temp.path().join(key.to_string());
+        let db = connect_main_db_redirected(&catalog, key, "node").await?;
+        assert_eq!(mode(&db).await?.to_ascii_lowercase(), "wal");
+        // synchronous: NORMAL == 1, crash-safe in WAL mode
+        assert_eq!(pragma_i64(&db, "synchronous").await?, 1);
+        assert_eq!(pragma_i64(&db, "wal_autocheckpoint").await?, 16000);
+        // temp_store: MEMORY == 2
+        assert_eq!(pragma_i64(&db, "temp_store").await?, 2);
+        // negative cache_size is kibibytes: -16384 on desktop, -8192 on mobile
+        let expected_cache = if cfg!(any(target_os = "ios", target_os = "android")) {
+            -8192
+        } else {
+            -16384
+        };
+        assert_eq!(pragma_i64(&db, "cache_size").await?, expected_cache);
+        let expected_connections = if cfg!(any(target_os = "ios", target_os = "android")) {
+            2
+        } else {
+            4
+        };
+        assert_eq!(
+            db.get_sqlite_connection_pool()
+                .options()
+                .get_max_connections(),
+            expected_connections
+        );
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_fallback_main_db_connection_keeps_extra_synchronous() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("library").to_string_lossy().into_owned();
+        let fsio = FsIo::new();
+        create_redirect(&fsio, &root).await?;
+        let db = connect_main_db_with_probe(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+            "node",
+            true,
+            false,
+        )
+        .await?;
+        assert_eq!(mode(&db).await?.to_ascii_lowercase(), "delete");
+        // synchronous: EXTRA == 3, required for crash safety without WAL
+        assert_eq!(pragma_i64(&db, "synchronous").await?, 3);
+        // Readers run concurrently in DELETE mode; the desktop pool must not
+        // starve behind one writer plus one busy reader.
+        let expected_connections = if cfg!(any(target_os = "ios", target_os = "android")) {
+            2
+        } else {
+            4
+        };
+        assert_eq!(
+            db.get_sqlite_connection_pool()
+                .options()
+                .get_max_connections(),
+            expected_connections
+        );
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_database_recovers_after_unclean_shutdown_without_shm() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("library").to_string_lossy().into_owned();
+        let fsio = FsIo::new();
+        create_redirect(&fsio, &root).await?;
+        let storage_info = get_storage_info(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+        )?;
+        let db_path = storage_info.get_main_db_path();
+
+        // Open normally in WAL mode and commit a write while keeping frames in -wal.
+        let db = connect_main_db(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+            "node",
+        )
+        .await?;
+        assert_eq!(mode(&db).await?.to_ascii_lowercase(), "wal");
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "PRAGMA wal_autocheckpoint = 0".to_string(),
+        ))
+        .await?;
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "CREATE TABLE IF NOT EXISTS crash_probe (id INTEGER PRIMARY KEY, val TEXT)".to_string(),
+        ))
+        .await?;
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO crash_probe (id, val) VALUES (1, 'survived')".to_string(),
+        ))
+        .await?;
+
+        // Snapshot .0.db and .0.db-wal WITHOUT .0.db-shm while the live connection
+        // still holds uncheckpointed WAL frames (exact state left by SIGKILL/force-quit).
+        let mut wal_path = db_path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        let wal_path = PathBuf::from(wal_path);
+        assert!(wal_path.exists(), "WAL file must exist before snapshot");
+        let db_bytes = fs::read(&db_path)?;
+        let wal_bytes = fs::read(&wal_path)?;
+        db.close().await?;
+
+        // Restore the uncheckpointed .0.db + .0.db-wal with no .0.db-shm.
+        let mut shm_path = db_path.as_os_str().to_os_string();
+        shm_path.push("-shm");
+        let _ = fs::remove_file(PathBuf::from(shm_path));
+        fs::write(&db_path, db_bytes)?;
+        fs::write(&wal_path, wal_bytes)?;
+
+        // Reopening must recover cleanly instead of failing on read-only migration check.
+        let reopened = connect_main_db(
+            &fsio,
+            &root,
+            Some(dir.path().to_str().context("temp path")?),
+            "node",
+        )
+        .await?;
+        let integrity: String = reopened
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA integrity_check".to_string(),
+            ))
+            .await?
+            .context("integrity_check row")?
+            .try_get("", "integrity_check")?;
+        assert_eq!(integrity, "ok");
+        let recovered: String = reopened
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT val FROM crash_probe WHERE id = 1".to_string(),
+            ))
+            .await?
+            .context("crash_probe row")?
+            .try_get("", "val")?;
+        assert_eq!(recovered, "survived");
+        reopened.close().await?;
         Ok(())
     }
 }
@@ -814,4 +1087,69 @@ pub fn connect_fake_recommendation_db() -> Result<RecommendationDbConnection> {
     info!("Initializing fake recommendation database");
 
     Ok(RecommendationDbConnection::new())
+}
+
+#[cfg(test)]
+mod library_state_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    async fn rune_dir_with(name: &str, bytes: &[u8]) -> Result<(TempDir, PathBuf)> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("Library");
+        let rune = root.join(RUNE_INDEX_DIRECTORY);
+        tokio::fs::create_dir_all(&rune).await?;
+        tokio::fs::write(rune.join(name), bytes).await?;
+        Ok((dir, root))
+    }
+
+    fn state(root: &Path) -> Result<LibraryState> {
+        check_library_state(&FsIo::new(), root.to_str().context("library path")?)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_marks_the_library_initialized_without_a_main_database() -> Result<()> {
+        let key = Uuid::new_v4();
+        let (_dir, root) = rune_dir_with(".redirect", key.to_string().as_bytes()).await?;
+        assert_eq!(
+            state(&root)?,
+            LibraryState::Initialized(StorageMode::Redirected(key))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_main_database_marks_the_library_portable() -> Result<()> {
+        let (_dir, root) = rune_dir_with(MAIN_DATABASE_FILE, b"").await?;
+        assert_eq!(
+            state(&root)?,
+            LibraryState::Initialized(StorageMode::Portable)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_redirect_wins_over_a_main_database_beside_it() -> Result<()> {
+        let key = Uuid::new_v4();
+        let (_dir, root) = rune_dir_with(".redirect", key.to_string().as_bytes()).await?;
+        tokio::fs::write(
+            root.join(RUNE_INDEX_DIRECTORY).join(MAIN_DATABASE_FILE),
+            b"",
+        )
+        .await?;
+        assert_eq!(
+            state(&root)?,
+            LibraryState::Initialized(StorageMode::Redirected(key))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_index_directory_alone_leaves_the_library_uninitialized() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("Library");
+        tokio::fs::create_dir_all(root.join(RUNE_INDEX_DIRECTORY)).await?;
+        assert_eq!(state(&root)?, LibraryState::Uninitialized);
+        Ok(())
+    }
 }

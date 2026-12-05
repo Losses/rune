@@ -1,0 +1,21 @@
+[package]
+name = "gpu_catalog"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "gpu_catalog"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0.98"
+flate2 = "1.1.10"
+regex = "1.13.1"
+serde = { version = "1.0.219", features = ["derive"] }
+
+[build-dependencies]
+flate2 = "1.1.10"
+
+[lints]
+workspace = true

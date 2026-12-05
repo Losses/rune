@@ -181,6 +181,17 @@ impl MusicValues {
         ]
     }
 
+    /// Export all 58 fields as `f32` values in the exact order of `struct Music`.
+    pub fn to_floats(self) -> Vec<f32> {
+        self.fields()
+            .into_iter()
+            .map(|(_, word)| match word {
+                Word::F(v) => v,
+                Word::U(v) => v as f32,
+            })
+            .collect()
+    }
+
     /// The uniform's bytes, padded to a multiple of 16.
     pub fn bytes(&self) -> Vec<u8> {
         let mut bytes: Vec<u8> = self

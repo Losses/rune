@@ -34,7 +34,6 @@ sync-orm = { path = "../../sync-orm" }
 analysis = { path = "../../analysis" }
 playback = { path = "../../playback" }
 visualizer = { path = "../../visualizer" }
-flutter-texture = { path = "../../flutter-texture" }
 scrobbling = { path = "../../scrobbling" }
 metadata = { path = "../../metadata" }
 discovery = { path = "../../discovery" }
@@ -43,7 +42,7 @@ apple-music = { path = "../../apple-music" }
 lazy_static = "1.5.0"
 log = "0.4.22"
 tracing-subscriber = { version = "0.3.20", features = ["chrono", "registry"] }
-tokio-util = "0.7.11"
+tokio-util = "0.7.12"
 num_cpus = "1.16.0"
 thiserror = "2"
 anyhow = { version = "1.0.98", features = ["backtrace"] }
@@ -102,6 +101,7 @@ fsio = { version = "0.1.0", path = "../../fsio", features = ["endpoint-url"] }
 fsio_browse = { version = "0.1.0", path = "../../fsio-browse" }
 mimetype-detector = "0.1.1"
 http-request = { version = "0.1.0", path = "../../http-request" }
+gpu_catalog = { path = "../../gpu-catalog" }
 
 [build-dependencies]
 anyhow = { version = "1.0.98", features = ["backtrace"] }

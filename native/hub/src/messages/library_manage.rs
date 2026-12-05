@@ -58,17 +58,8 @@ pub struct EmptyLibraryCleanupResponse {
     pub call_id: Option<u64>,
 }
 
-#[derive(
-    Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq, NamedLibraries,
-)]
-pub enum ComputingDeviceRequest {
-    Cpu,
-    Gpu,
-}
-
 #[derive(Debug, Serialize, Deserialize, DartSignal, NamedLibraries)]
 pub struct AnalyzeAudioLibraryRequest {
-    pub computing_device: ComputingDeviceRequest,
     pub workload_factor: f32,
     #[serde(default)]
     pub call_id: Option<u64>,

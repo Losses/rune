@@ -14,6 +14,7 @@ use std::ops;
 use std::time;
 use thiserror::Error;
 use tokio::runtime;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Error, Debug)]
 pub enum FileIoError {
@@ -37,6 +38,8 @@ pub enum FileIoError {
     DocumentRuntime(String),
     #[error("operation not supported: {0}")]
     NotSupported(String),
+    #[error("operation cancelled")]
+    Cancelled,
     #[error("unknown error")]
     Unknown,
     #[error("remote storage error: {0}")]
@@ -285,8 +288,14 @@ pub trait FileIo: Send + Sync {
     /// when `path` itself is missing or cannot be read, so it is not taken for
     /// an empty folder, and leaves out entries below it that it cannot read.
     /// OpenDAL and NoOp list a missing `path` as empty, and the Android cache
-    /// returns what it last cached.
-    fn walk_dir(&self, path: &Path, follow_links: bool) -> Result<DirWalk, FileIoError>;
+    /// returns what it last cached. A cancelled walk fails with
+    /// [`FileIoError::Cancelled`] instead of reporting a partial tree.
+    fn walk_dir(
+        &self,
+        path: &Path,
+        follow_links: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DirWalk, FileIoError>;
     fn exists(&self, path: &Path) -> Result<bool, FileIoError>;
     /// Checks the entry itself, including links with a missing target.
     fn entry_exists(&self, _path: &Path) -> Result<bool, FileIoError> {
@@ -418,10 +427,17 @@ pub use opendal_fs::OpenDalConfig;
 mod opendal_object_store;
 pub use opendal_object_store::{ObjectStoreCapabilities, OpenDalObjectStore};
 #[cfg(feature = "test-fixtures")]
+pub mod counting_read;
+#[cfg(feature = "test-fixtures")]
 pub mod failing_read;
+#[cfg(feature = "test-fixtures")]
+pub mod slow_walk;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 use opendal_fs::OpenDalFsIo;
+
+#[cfg(any(target_os = "android", test))]
+mod saf_resolve;
 
 #[cfg(target_os = "android")]
 mod android_fs;

@@ -27,23 +27,22 @@ void main() {
     await lifecycle.expectVisible(tester, find.byType(WelcomePage));
     await lifecycle.addLibrary(tester, folder, expectLibraryHome: true);
 
-    // Missing scene imports produce real persisted logs through the native logger.
-    final imports = await Directory.systemTemp.createTemp(
-      'rune-log-pagination-',
-    );
-    addTearDown(() => imports.delete(recursive: true));
-    SetVisualizerLogRequest(enabled: false).sendSignalToRust();
+    // Invalid remote library additions produce real persisted logs through the
+    // native logger.
     for (var index = 0; index < 45; index++) {
-      final path = '${imports.path}/missing-$index.rune';
       await expectLater(
         awaitResponse(
-          'ImportVisualizerSceneRequest',
-          ImportVisualizerSceneResponse.rustSignalStream,
+          'AddRemoteLibraryRequest',
+          AddRemoteLibraryResponse.rustSignalStream,
           responseCallId: (response) => response.message.callId?.toInt(),
-          send: (callId) => ImportVisualizerSceneRequest(
-            file: path,
-            dir: imports.path,
+          send: (callId) => AddRemoteLibraryRequest(
+            fingerprint: 'rune-log-pagination',
+            libraryId: 'not-a-uuid-$index',
+            alias: 'Pagination',
+            connection: DeviceConnectionLevel.view,
+            sync: DeviceSyncLevel.pull,
             callId: callId,
+            kind: PeerLibraryKind.native,
           ).sendSignalToRust(),
         ),
         throwsA(
@@ -59,7 +58,13 @@ void main() {
         final watch = Stopwatch()..start();
         while (true) {
           final logs = await listLogs(0, 1000);
-          if (logs.where((log) => log.detail.contains(imports.path)).length ==
+          if (logs
+                  .where(
+                    (log) =>
+                        log.detail.contains('AddRemoteLibraryRequest') ||
+                        log.detail.contains('Invalid library id'),
+                  )
+                  .length ==
               index + 1) {
             break;
           }

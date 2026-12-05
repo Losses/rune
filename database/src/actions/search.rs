@@ -5,8 +5,8 @@ use deunicode::deunicode;
 use log::warn;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect,
     sea_query::{Alias, BinOper, Expr, ExprTrait, Order},
 };
 
@@ -45,20 +45,33 @@ impl TryFrom<i64> for CollectionQueryType {
     }
 }
 
+/// Build an FTS5 `MATCH` predicate targeting the `(key, entry_type)` owner pair.
+///
+/// Pairing this with exact `key = ? AND entry_type = ?` filters lets SQLite probe
+/// the FTS5 inverted index in O(1) instead of scanning the entire virtual table.
+pub(crate) fn fts5_owner_match(key: &str, entry_type: &str) -> Option<Expr> {
+    if key.is_empty() || entry_type.is_empty() {
+        return None;
+    }
+    let escaped_key = key.replace('"', "\"\"");
+    let escaped_type = entry_type.replace('"', "\"\"");
+    Some(Expr::col(Alias::new("search_index")).binary(
+        BinOper::Custom("MATCH"),
+        format!("key : \"{escaped_key}\" AND entry_type : \"{escaped_type}\""),
+    ))
+}
+
 pub async fn remove_term<E>(main_db: &E, entry_type: CollectionQueryType, id: i32) -> Result<()>
 where
     E: DatabaseExecutor + sea_orm::ConnectionTrait,
 {
     let key = id.to_string();
-    let kind = entry_type.to_string();
+    let entry_type = entry_type.to_string();
     let mut query = search_index::Entity::delete_many()
         .filter(search_index::Column::Key.eq(&key))
-        .filter(search_index::Column::EntryType.eq(&kind));
-    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        query = query.filter(Expr::cust_with_values(
-            "search_index MATCH ?",
-            [format!("key:\"{key}\"")],
-        ));
+        .filter(search_index::Column::EntryType.eq(&entry_type));
+    if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+        query = query.filter(fts_match);
     }
     query.exec(main_db).await?;
 
@@ -87,6 +100,42 @@ where
     .exec_without_returning(main_db)
     .await?;
 
+    Ok(())
+}
+
+/// Replace the FTS5 documents of a catalog owner that no sync derived effect manages,
+/// such as an album browse handle. Each text is indexed raw and transliterated.
+pub async fn replace_catalog_terms<E: ConnectionTrait>(
+    db: &E,
+    entry_type: CollectionQueryType,
+    id: i32,
+    texts: &[String],
+) -> Result<()> {
+    let key = id.to_string();
+    let entry_type = entry_type.to_string();
+    let mut delete = search_index::Entity::delete_many()
+        .filter(search_index::Column::Key.eq(&key))
+        .filter(search_index::Column::EntryType.eq(&entry_type));
+    if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+        delete = delete.filter(fts_match);
+    }
+    delete.exec(db).await?;
+
+    let docs: Vec<String> = texts
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .flat_map(|text| [text.clone(), deunicode(text)])
+        .collect();
+    if !docs.is_empty() {
+        search_index::Entity::insert_many(docs.into_iter().map(|doc| search_index::ActiveModel {
+            id: Set(String::new()),
+            key: Set(Some(key.clone())),
+            entry_type: Set(Some(entry_type.clone())),
+            doc: Set(Some(doc)),
+        }))
+        .exec_without_returning(db)
+        .await?;
+    }
     Ok(())
 }
 
@@ -187,4 +236,72 @@ pub async fn search_for(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{
+        ConnectionTrait, Database, DatabaseBackend, QueryTrait, Statement,
+        sea_query::SqliteQueryBuilder,
+    };
+
+    #[tokio::test]
+    async fn remove_term_uses_fts5_match_index_and_only_removes_exact_owner() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        migration::up_with_actor(&db, Some("test-node"), None).await?;
+
+        add_term(&db, CollectionQueryType::Track, 1, "Alpha Song").await?;
+        add_term(&db, CollectionQueryType::Track, 10, "Beta Song").await?;
+        add_term(&db, CollectionQueryType::Album, 1, "Alpha Album").await?;
+
+        // Verify EXPLAIN QUERY PLAN uses the FTS5 MATCH index rather than a full scan.
+        let key = "1".to_string();
+        let entry_type = CollectionQueryType::Track.to_string();
+        let mut delete_query = search_index::Entity::delete_many()
+            .filter(search_index::Column::Key.eq(&key))
+            .filter(search_index::Column::EntryType.eq(&entry_type));
+        if let Some(fts_match) = fts5_owner_match(&key, &entry_type) {
+            delete_query = delete_query.filter(fts_match);
+        }
+        let (sql, values) = delete_query.into_query().build(SqliteQueryBuilder);
+        let plan_rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {sql}"),
+                values,
+            ))
+            .await?;
+        let plan = plan_rows
+            .iter()
+            .map(|r| r.try_get::<String>("", "detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("VIRTUAL TABLE INDEX 0:M"),
+            "expected FTS5 MATCH index probe in query plan, got:\n{plan}"
+        );
+
+        // Removing Track 1 must leave Track 10 and Album 1 untouched.
+        remove_term(&db, CollectionQueryType::Track, 1).await?;
+        let track_type = CollectionQueryType::Track.to_string();
+        let album_type = CollectionQueryType::Album.to_string();
+        let remaining = search_index::Entity::find().all(&db).await?;
+        assert!(
+            remaining.iter().all(|row| !(row.key.as_deref() == Some("1")
+                && row.entry_type.as_deref() == Some(track_type.as_str()))),
+            "Track 1 should have been removed"
+        );
+        assert!(
+            remaining.iter().any(|row| row.key.as_deref() == Some("10")
+                && row.entry_type.as_deref() == Some(track_type.as_str())),
+            "Track 10 must remain"
+        );
+        assert!(
+            remaining.iter().any(|row| row.key.as_deref() == Some("1")
+                && row.entry_type.as_deref() == Some(album_type.as_str())),
+            "Album 1 must remain"
+        );
+        Ok(())
+    }
 }

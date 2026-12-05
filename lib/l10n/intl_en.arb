@@ -114,16 +114,20 @@
   "@axiomDesign": {
     "description": "The design research organization that supports this project. You should keep the name as is, without translation."
   },
-  "computingDevice": "Computing Device",
-  "@computingDevice": {
-    "description": "A settings entry title that allows users to select the hardware device responsible for performing audio analysis tasks."
-  },
-  "computingDeviceSubtitle": "Select GPU or CPU for faster or more efficient processing.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
+  "gpuScore": "GPU Score",
+  "@gpuScore": {},
+  "gpuTier": "GPU Tier",
+  "@gpuTier": {},
+  "gpuTierValue": "Tier {tier}",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "performanceLevel": "Performance Level",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Choose how many tasks to run simultaneously.",
@@ -257,6 +261,10 @@
   "albumCoversCollected": " album covers collected",
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
+  },
+  "tracksIndexedReconciling": " tracks indexed, reconciling library",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
   },
   "editPlaylist": "Edit Playlist",
   "@editPlaylist": {
@@ -1301,6 +1309,18 @@
   "@removeTrustSubtitle": {
     "description": "Explains that deletion removes all historical statuses and requires fresh registration. Use terms like 'erase' or 'clear history' if more natural, but maintain consistency with 'removeTrust' action."
   },
+  "storagePermissionTitle": "Permission Needed",
+  "@storagePermissionTitle": {
+    "description": "Title of the dialog shown when Android will not prompt for a storage permission and the user must grant it in the app settings."
+  },
+  "storagePermissionMedia": "Rune needs permission to read the audio files on this device to build and play a local library. Allow it in Settings, then try again.",
+  "@storagePermissionMedia": {
+    "description": "Explains why the audio media read permission is required and that it must be granted in the app settings."
+  },
+  "storagePermissionAllFiles": "Rune needs the All files access permission to read library folders on this device. Allow it in Settings, then try again.",
+  "@storagePermissionAllFiles": {
+    "description": "Explains why the all-files access permission is required and that it must be granted in the app settings."
+  },
   "pairingTitle": "Pairing",
   "@pairingTitle": {
     "description": "Title for secure device pairing dialog. Should emphasize mutual authentication process."
@@ -1410,44 +1430,6 @@
   "visualizerScenesSubtitle": "Check the scenes the cover wall's menu offers. Drag to reorder.",
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
-  },
-  "visualizerSceneImported": "Imported {name}",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "Could not import {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "The visualizer did not answer.",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "Delete Scene",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "Delete {name}? Import its scene file again to get it back.",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
   },
   "visualizer": "Visualizer",
   "@visualizer": {
@@ -1677,6 +1659,27 @@
   "requestPublicKeyMismatch": "The device key does not match its fingerprint.",
   "requestRegistrationConflict": "A device with this fingerprint is already registered.",
   "peerMetadataSyncRetrying": "Library sync interrupted. Retrying…",
+  "peerMetadataSyncProgress": "Syncing {applied} / {total} items",
+  "@peerMetadataSyncProgress": {
+    "description": "Scanning wait screen text showing the measured metadata sync progress of a replica library.",
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "Syncing {applied} items",
+  "@peerMetadataSyncApplied": {
+    "description": "Scanning wait screen text showing the measured metadata sync count of a replica library when the total is not known yet.",
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "Reconnecting to {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1753,6 +1756,10 @@
   "syncing": "Syncing",
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
+  },
+  "syncingRemoteLibrary": "Syncing remote Rune library",
+  "@syncingRemoteLibrary": {
+    "description": "System notification while a paired Rune library syncs in the background."
   },
   "shareLibraryModeSubtitle": "Where should Rune store your index?",
   "@shareLibraryModeSubtitle": {
@@ -2183,23 +2190,192 @@
   "@mixesLibraryHomeSubtitle": {
     "description": "Subtitle for the mixes section in the library home."
   },
-  "onlineLyricsNotice": "The lyrics of this library's songs come from LRCLIB (lrclib.net), a free, open lyrics database. When this is on, Rune sends LRCLIB each song's title, artist, album and length to look up its lyrics. Nothing else is sent.",
-  "@onlineLyricsNotice": {
-    "description": "The body of the Lyrics dialog of a streaming library in Settings, which says where its lyrics come from and what looking them up sends."
-  },
   "emptyLibraryCleanupTitle": "The Library Folder Appears Empty",
   "emptyLibraryCleanupExplanation": "If the folder is temporarily unavailable, keep the tracks and scan again once it returns. If you intentionally removed the files, you can remove {count, plural, one{one missing track} other{{count} missing tracks}} from this library and its synced copies.",
   "@emptyLibraryCleanupExplanation": {
     "placeholders": {
-      "count": {"type": "int"}
+      "count": {
+        "type": "int"
+      }
     }
   },
   "emptyLibraryCleanupRemove": "Remove Missing Tracks",
   "emptyLibraryCleanupKeep": "Keep Tracks",
   "emptyLibraryCleanupChanged": "The library or missing tracks changed. Scan again before confirming cleanup.",
   "emptyLibraryCleanupOutcomeUnknown": "Rune did not receive the cleanup result in time. Check your library before trying again.",
-  "lookUpLyricsOnLrclib": "Look Up Lyrics on LRCLIB",
-  "@lookUpLyricsOnLrclib": {
-    "description": "The label of the switch in the Lyrics dialog of a streaming library in Settings that allows or stops looking lyrics up at LRCLIB."
+  "onlineLyrics": "Online Lyrics",
+  "@onlineLyrics": {
+    "description": "The title of the setting under Online Services that enables or disables online lyrics lookup."
+  },
+  "onlineLyricsSubtitle": "Look up lyrics from LRCLIB (lrclib.net) when a track has none of its own. Sends each track's title, artist, album, and duration. Nothing else is sent.",
+  "@onlineLyricsSubtitle": {
+    "description": "The description of the Online Lyrics setting, explaining what metadata is sent to LRCLIB when a track has no lyrics of its own."
+  },
+  "mediaServerPortInUse": "Port {port} is already in use by another app or Rune window. Close it, then turn on Media Server again.",
+  "@mediaServerPortInUse": {
+    "description": "Shown in an error dialog when the local Media Server cannot bind its TCP port.",
+    "placeholders": {
+      "port": {
+        "type": "int",
+        "example": "7863"
+      }
+    }
+  },
+  "mediaServerStartFailed": "Media Server could not start. Check your network settings, then try again.",
+  "@mediaServerStartFailed": {
+    "description": "Shown in an error dialog when the local Media Server fails to start for a reason other than a port conflict."
+  },
+  "broadcastPortInUse": "Port {port} is already in use by another app, so this device cannot broadcast on the local network. Other devices can still connect by address. Close that app, then turn on Enable Broadcast again.",
+  "@broadcastPortInUse": {
+    "description": "Shown in an error dialog when LAN broadcast cannot bind its multicast UDP port.",
+    "placeholders": {
+      "port": {
+        "type": "int",
+        "example": "57863"
+      }
+    }
+  },
+  "broadcastStartFailed": "This device could not broadcast on the local network. Check your network connection, then try again.",
+  "@broadcastStartFailed": {
+    "description": "Shown in an error dialog when LAN broadcast fails to start for a reason other than a port conflict."
+  },
+  "databaseMaintenance": "Database Maintenance",
+  "@databaseMaintenance": {
+    "description": "Title of the Laboratory settings card that compacts and cleans the library database."
+  },
+  "databaseMaintenanceDescription": "Shrink oversized cover art, slim legacy metadata provenance, and reclaim unused database space. Safe to run again at any time; future cleanup passes will run here too.",
+  "@databaseMaintenanceDescription": {
+    "description": "Description of the Database Maintenance card in the Laboratory settings."
+  },
+  "databaseMaintenanceRun": "Run maintenance",
+  "@databaseMaintenanceRun": {
+    "description": "Button that starts the database maintenance pass."
+  },
+  "databaseMaintenanceRunning": "Running maintenance...",
+  "@databaseMaintenanceRunning": {
+    "description": "Progress text shown while database maintenance is running."
+  },
+  "databaseMaintenanceResult": "Covers optimized: {covers}\nMetadata rows slimmed: {provenance}\nDatabase size: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Summary shown after database maintenance finishes: cover count, slimmed metadata row count, and database size before and after.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Unused space was reclaimed with VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Line appended to the maintenance result when VACUUM ran."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM was skipped, so some unused space may remain.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Line appended to the maintenance result when VACUUM did not run."
+  },
+  "syncBatteryOptimizationTitle": "Keep Sync Running in the Background",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Title of the dialog offering the battery optimization exemption on Android while a library scan or replica sync runs."
+  },
+  "syncBatteryOptimizationMessage": "Android may stop library scans and replica sync once Rune leaves the foreground. Exempt Rune from battery optimizations so they keep running with the screen off.",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Explanation in the dialog offering the battery optimization exemption on Android."
+  },
+  "syncBatteryOptimizationAllow": "Allow",
+  "@syncBatteryOptimizationAllow": {
+    "description": "Button that opens the system screen asking to exempt Rune from battery optimizations."
+  },
+  "syncInterruptedTitle": "Background Sync Stopped",
+  "@syncInterruptedTitle": {
+    "description": "Title of the dialog shown when Android refused or ended the background sync service."
+  },
+  "syncInterruptedRefused": "Android did not let Rune keep syncing in the background. Bring Rune to the foreground to resume, or exempt Rune from battery optimizations.",
+  "@syncInterruptedRefused": {
+    "description": "Explanation shown when Android refused to run the sync service in the foreground."
+  },
+  "syncInterruptedTimeout": "Android ended background sync at its daily time limit for data sync. Bring Rune to the foreground and the limit resets.",
+  "@syncInterruptedTimeout": {
+    "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
+  },
+  "assistantNothingPlaying": "Nothing is playing right now.",
+  "@assistantNothingPlaying": {
+    "description": "The assistant media card when no track is playing."
+  },
+  "assistantOptionsPrompt": "What would you like me to do?",
+  "@assistantOptionsPrompt": {
+    "description": "The prompt at the top of the assistant options bubble."
+  },
+  "assistantOptionDance": "Dance along to the music",
+  "@assistantOptionDance": {
+    "description": "Agent option: keep dancing to the music."
+  },
+  "assistantOptionNap": "Take a nap",
+  "@assistantOptionNap": {
+    "description": "Agent option: play the sleep animation."
+  },
+  "assistantOptionAnnounce": "Announce track changes",
+  "@assistantOptionAnnounce": {
+    "description": "Agent option checkbox: announce track changes."
+  },
+  "assistantAnnounceTrack": "Now playing: {title} by {artist}",
+  "@assistantAnnounceTrack": {
+    "description": "The assistant announcement of a new track with its artist.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "assistantAnnounceTrackNoArtist": "Now playing: {title}",
+  "@assistantAnnounceTrackNoArtist": {
+    "description": "The assistant announcement of a new track without an artist.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "assistant": "Assistant",
+  "@assistant": {
+    "description": "Settings page and navigation title of the desktop assistant."
+  },
+  "assistantSubtitle": "The desktop assistant beside the player.",
+  "@assistantSubtitle": {
+    "description": "Settings navigation subtitle of the desktop assistant page."
+  },
+  "assistantEnable": "Show the desktop assistant",
+  "@assistantEnable": {
+    "description": "Settings toggle: open the desktop assistant window."
+  },
+  "assistantEnableSubtitle": "A transparent window with the character watching the music.",
+  "@assistantEnableSubtitle": {
+    "description": "Settings toggle subtitle: open the desktop assistant window."
+  },
+  "assistantCharacter": "Character",
+  "@assistantCharacter": {
+    "description": "Settings picker: the assistant character."
+  },
+  "assistantCharacterSubtitle": "The character the assistant window draws.",
+  "@assistantCharacterSubtitle": {
+    "description": "Settings picker subtitle: the assistant character."
+  },
+  "assistantAnnounce": "Announce track changes",
+  "@assistantAnnounce": {
+    "description": "Settings toggle: announce track changes."
+  },
+  "assistantAnnounceSubtitle": "The assistant says each new track’s title and artist in its bubble.",
+  "@assistantAnnounceSubtitle": {
+    "description": "Settings toggle subtitle: announce track changes."
   }
 }

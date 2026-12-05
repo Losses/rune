@@ -24,7 +24,7 @@ use symphonia::core::{
     codecs::{CODEC_TYPE_NULL, DecoderOptions},
     errors::Error,
     formats::FormatOptions,
-    io::MediaSourceStream,
+    io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
 };
@@ -86,9 +86,26 @@ pub fn decode_with(
     let src = fsio
         .open(path, OpenMode::Read)
         .with_context(|| format!("failed to open {}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(FsioMediaSource::new(src)), Default::default());
+    decode_source_with(
+        Box::new(FsioMediaSource::new(src)),
+        path.extension().and_then(|e| e.to_str()),
+        cancel,
+        sink,
+    )
+}
+
+/// [`decode_with`] of audio that is no file at a path, such as the whole of a streamed track:
+/// `source` read from its start, `extension` the file name extension its format goes by (a hint
+/// for the probe, which also reads the content).
+pub fn decode_source_with(
+    source: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(&[f32]),
+) -> Result<()> {
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = extension {
         hint.with_extension(ext);
     }
     let format_opts = FormatOptions {
@@ -336,6 +353,7 @@ impl Resampler {
 mod tests {
     use std::env;
     use std::fs;
+    use std::io;
     use std::process as std_process;
 
     use super::*;
@@ -405,6 +423,69 @@ mod tests {
     fn same_rate_is_untouched() {
         let x = sine(440.0, 22050, 0.1);
         assert_eq!(resample(x.clone(), 22050, 22050).unwrap(), x);
+    }
+
+    /// A 16-bit mono WAV of `samples` at `rate`.
+    fn wav(samples: &[f32], rate: u32) -> Vec<u8> {
+        let data = samples.len() as u32 * 2;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0, 1, 0]);
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&[2, 0, 16, 0]);
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&((sample * 20000.0) as i16).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn audio_that_is_no_file_decodes_as_its_file_does() {
+        let bytes = wav(&sine(440.0, 44100, 1.0), 44100);
+        let dir = env::temp_dir().join(format!("chart_analyzer_source_{}", std_process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sine.wav");
+        fs::write(&path, &bytes).unwrap();
+        let from_file = decode(&FsIo::new(), &path).unwrap();
+        fs::remove_dir_all(&dir).ok();
+
+        let mut from_source = Vec::new();
+        decode_source_with(
+            Box::new(io::Cursor::new(bytes.clone())),
+            Some("wav"),
+            &AtomicBool::new(false),
+            &mut |chunk| from_source.extend_from_slice(chunk),
+        )
+        .unwrap();
+        assert_eq!(from_source, from_file);
+        // Without the hint, the probe goes by the content.
+        let mut unhinted = Vec::new();
+        decode_source_with(
+            Box::new(io::Cursor::new(bytes)),
+            None,
+            &AtomicBool::new(false),
+            &mut |chunk| unhinted.extend_from_slice(chunk),
+        )
+        .unwrap();
+        assert_eq!(unhinted, from_file);
+    }
+
+    #[test]
+    fn a_cancelled_source_stops() {
+        let bytes = wav(&sine(440.0, 44100, 1.0), 44100);
+        let error = decode_source_with(
+            Box::new(io::Cursor::new(bytes)),
+            Some("wav"),
+            &AtomicBool::new(true),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
     }
 
     #[test]

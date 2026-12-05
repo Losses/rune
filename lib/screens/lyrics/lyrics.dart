@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:provider/provider.dart';
@@ -16,10 +17,18 @@ import 'band_screen_lyrics.dart';
 import 'widgets/lyrics_layout.dart';
 
 class LyricsPage extends StatefulWidget {
-  const LyricsPage({super.key, this.loadLyrics});
+  const LyricsPage({
+    super.key,
+    this.loadLyrics,
+    this.onlineLyricsUpdates,
+  });
 
   /// Reads the lyrics of an item; the hub's by default.
   final Future<List<LyricContentLine>> Function(PlayingItem? item)? loadLyrics;
+
+  /// Notifies when device-wide online lyrics are toggled; the hub's broadcast
+  /// by default.
+  final Stream<bool>? onlineLyricsUpdates;
 
   @override
   State<LyricsPage> createState() => _LyricsPageState();
@@ -47,6 +56,7 @@ class _LyricsPageState extends State<LyricsPage>
   // earlier one for the same song may answer after it.
   int _lyricLoad = 0;
   PlayingItemCapabilitiesProvider? _capabilities;
+  StreamSubscription<bool>? _onlineLyricsSubscription;
 
   List<LyricContentLine> _normalizedLyrics = [];
   List<LyricContentLine>? _normalizedSource;
@@ -66,6 +76,36 @@ class _LyricsPageState extends State<LyricsPage>
   int _anchorMicros = 0;
   double _durationMs = 0;
   bool _isPlaying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscribeOnlineLyrics();
+  }
+
+  @override
+  void didUpdateWidget(covariant LyricsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.onlineLyricsUpdates != oldWidget.onlineLyricsUpdates) {
+      _onlineLyricsSubscription?.cancel();
+      _subscribeOnlineLyrics();
+    }
+  }
+
+  void _subscribeOnlineLyrics() {
+    final updates =
+        widget.onlineLyricsUpdates ??
+        OnlineLyricsSettingsUpdated.rustSignalStream.map(
+          (event) => event.message.enabled,
+        );
+    _onlineLyricsSubscription = updates.listen((_) {
+      if (!mounted) return;
+      if (_offered is RequestCapabilityAvailable &&
+          _cachedPlayingItem != null) {
+        _startLyricLoad(_cachedPlayingItem);
+      }
+    });
+  }
 
   @override
   void didChangeDependencies() {
@@ -95,6 +135,7 @@ class _LyricsPageState extends State<LyricsPage>
 
   @override
   void dispose() {
+    _onlineLyricsSubscription?.cancel();
     playbackStatus.removeListener(_handlePlaybackStatusUpdate);
     _capabilities?.removeListener(_handlePlaybackStatusUpdate);
     _ticker.dispose();
@@ -179,6 +220,25 @@ class _LyricsPageState extends State<LyricsPage>
     return _normalizedLyrics;
   }
 
+  void _startLyricLoad(PlayingItem? item) {
+    setState(() {
+      _rawLyrics = [];
+      final load = ++_lyricLoad;
+      final future = (widget.loadLyrics ?? getLyricByTrackId)(item).then((
+        lyrics,
+      ) {
+        if (mounted && load == _lyricLoad) {
+          _rawLyrics = lyrics;
+        }
+        return lyrics;
+      });
+      // Observe errors even if this load is superseded or cleared (for
+      // example when item capabilities flip to hidden before the next build).
+      future.ignore();
+      _lyric = future;
+    });
+  }
+
   _handlePlaybackStatusUpdate() {
     _syncInterpolatedTime();
 
@@ -190,22 +250,19 @@ class _LyricsPageState extends State<LyricsPage>
         ) ??
         const RequestCapabilityAvailable();
     if (_cachedPlayingItem != item || _offered != offered) {
-      setState(() {
-        _cachedPlayingItem = item;
-        _offered = offered;
-        _rawLyrics = [];
-        final load = ++_lyricLoad;
-        // Only an item whose library answers about its lyrics is asked: the
-        // page stays empty for the others.
-        _lyric = offered is RequestCapabilityAvailable
-            ? (widget.loadLyrics ?? getLyricByTrackId)(item).then((lyrics) {
-                if (mounted && load == _lyricLoad) {
-                  _rawLyrics = lyrics;
-                }
-                return lyrics;
-              })
-            : null;
-      });
+      _cachedPlayingItem = item;
+      _offered = offered;
+      if (offered is RequestCapabilityAvailable) {
+        _startLyricLoad(item);
+      } else {
+        setState(() {
+          _rawLyrics = [];
+          ++_lyricLoad;
+          // Only an item whose library answers about its lyrics is asked: the
+          // page stays empty for the others.
+          _lyric = null;
+        });
+      }
     }
   }
 
@@ -222,7 +279,7 @@ class _LyricsPageState extends State<LyricsPage>
     return FutureBuilder(
       future: _lyric,
       builder: (context, snapshot) {
-        if (snapshot.data == null) return Container();
+        if (_lyric == null || snapshot.data == null) return Container();
 
         return Selector<PlaybackStatusProvider, (int, int)>(
           selector: _selectProgress,

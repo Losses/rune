@@ -34,10 +34,12 @@ class RequestFailure implements Exception {
   String toString() => 'RequestFailure($request, $kind: $detail)';
 }
 
+/// Waits for the reply with the sent call id. A null [timeout] delegates the
+/// deadline to the hub; use it only for requests bounded there.
 Future<T> awaitResponse<T>(
   String request,
   Stream<T> responses, {
-  Duration timeout = const Duration(seconds: 30),
+  Duration? timeout = const Duration(seconds: 30),
   Stream<RequestFailedResponse>? failures,
   required int? Function(T value) responseCallId,
   required void Function(Uint64 callId) send,
@@ -78,56 +80,92 @@ Future<T> awaitResponse<T>(
           );
   try {
     send(callId);
-    return await result.future.timeout(timeout);
+    return await (timeout == null
+        ? result.future
+        : result.future.timeout(timeout));
   } finally {
     await responseSubscription.cancel();
     await failureSubscription.cancel();
   }
 }
 
-String requestFailureMessage(AppLocalizations s, RequestFailure failure) =>
-    switch (failure.cause) {
-      RequestFailureCauseLibraryTaskAlreadyRunning(:final task) =>
-        '${switch (task) {
-          LibraryTaskKind.scan => s.scanning,
-          LibraryTaskKind.analyze => s.analyzing,
-          LibraryTaskKind.deduplicate => s.deduplicating,
-        }}: ${s.requestUnavailable}',
-      RequestFailureCauseReconnecting(:final alias) =>
-        s.remoteLibraryReconnecting(alias),
-      RequestFailureCauseStorageBusy() => s.requestStorageBusy,
-      RequestFailureCauseLicenseInvalid() => s.registerInvalidSubtitle,
-      RequestFailureCauseLibraryRegistrationFailed(:final kind) =>
-        libraryRegistryFailureMessage(s, kind),
-      RequestFailureCauseRemoteOpenFailed(:final kind) =>
-        remoteOpenErrorMessage(s, kind),
-      RequestFailureCauseLibraryOpenFailed(:final kind) =>
-        libraryRegistryFailureMessage(s, kind),
-      RequestFailureCauseLibraryRecordRemovalFailed(:final kind) =>
-        libraryRegistryFailureMessage(s, kind),
-      RequestFailureCauseCertificateMismatch() => s.requestCertificateMismatch,
-      RequestFailureCausePublicKeyMismatch() => s.requestPublicKeyMismatch,
-      RequestFailureCauseRegistrationConflict() =>
-        s.requestRegistrationConflict,
-      RequestFailureCausePeerNeedsUpdate(:final updateSide, :final peerAlias) =>
-        switch (updateSide) {
-          ProtocolUpdateSide.peer => s.requestPeerNeedsUpdatePeer(
-            peerAlias ?? s.requestOtherDeviceName,
-          ),
-          ProtocolUpdateSide.thisDevice => s.requestPeerNeedsUpdateThisDevice(
-            peerAlias ?? s.requestOtherDeviceName,
-          ),
-        },
-      _ => switch (failure.kind) {
-        RequestErrorKind.notFound => s.requestItemMissing,
-        RequestErrorKind.invalidInput => s.requestInvalid,
-        RequestErrorKind.unavailable => s.requestUnavailable,
-        RequestErrorKind.permissionDenied => s.requestPermissionDenied,
-        RequestErrorKind.conflict => s.requestConflict,
-        RequestErrorKind.peerNeedsUpdate => s.requestPeerNeedsUpdateFallback,
-        RequestErrorKind.internal => s.unknownError,
+String mediaServerFailureTitle(
+  AppLocalizations s,
+  MediaServerFailure failure,
+) => switch (failure) {
+  MediaServerFailureServerPortInUse() ||
+  MediaServerFailureServerStartFailed() => s.mediaServer,
+  MediaServerFailureBroadcastPortInUse() ||
+  MediaServerFailureBroadcastStartFailed() => s.enableBroadcast,
+  _ => s.mediaServer,
+};
+
+String mediaServerFailureMessage(
+  AppLocalizations s,
+  MediaServerFailure failure,
+) => switch (failure) {
+  MediaServerFailureServerPortInUse(:final port) => s.mediaServerPortInUse(
+    port,
+  ),
+  MediaServerFailureServerStartFailed() => s.mediaServerStartFailed,
+  MediaServerFailureBroadcastPortInUse(:final port) => s.broadcastPortInUse(
+    port,
+  ),
+  MediaServerFailureBroadcastStartFailed() => s.broadcastStartFailed,
+  _ => s.unknownError,
+};
+
+String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
+  final message = switch (failure.cause) {
+    RequestFailureCauseMediaServerFailed(:final failure) =>
+      mediaServerFailureMessage(s, failure),
+    RequestFailureCauseLibraryTaskAlreadyRunning(:final task) =>
+      '${switch (task) {
+        LibraryTaskKind.scan => s.scanning,
+        LibraryTaskKind.analyze => s.analyzing,
+        LibraryTaskKind.deduplicate => s.deduplicating,
+      }}: ${s.requestUnavailable}',
+    RequestFailureCauseReconnecting(:final alias) =>
+      s.remoteLibraryReconnecting(alias),
+    RequestFailureCauseStorageBusy() => s.requestStorageBusy,
+    RequestFailureCauseLicenseInvalid() => s.registerInvalidSubtitle,
+    RequestFailureCauseLibraryRegistrationFailed(:final kind) =>
+      libraryRegistryFailureMessage(s, kind),
+    RequestFailureCauseRemoteOpenFailed(:final kind) =>
+      remoteOpenErrorMessage(s, kind),
+    RequestFailureCauseLibraryOpenFailed(:final kind) =>
+      libraryRegistryFailureMessage(s, kind),
+    RequestFailureCauseLibraryRecordRemovalFailed(:final kind) =>
+      libraryRegistryFailureMessage(s, kind),
+    RequestFailureCauseCertificateMismatch() => s.requestCertificateMismatch,
+    RequestFailureCausePublicKeyMismatch() => s.requestPublicKeyMismatch,
+    RequestFailureCauseRegistrationConflict() =>
+      s.requestRegistrationConflict,
+    RequestFailureCausePeerNeedsUpdate(:final updateSide, :final peerAlias) =>
+      switch (updateSide) {
+        ProtocolUpdateSide.peer => s.requestPeerNeedsUpdatePeer(
+          peerAlias ?? s.requestOtherDeviceName,
+        ),
+        ProtocolUpdateSide.thisDevice => s.requestPeerNeedsUpdateThisDevice(
+          peerAlias ?? s.requestOtherDeviceName,
+        ),
       },
-    };
+    _ => switch (failure.kind) {
+      RequestErrorKind.notFound => s.requestItemMissing,
+      RequestErrorKind.invalidInput => s.requestInvalid,
+      RequestErrorKind.unavailable => s.requestUnavailable,
+      RequestErrorKind.permissionDenied => s.requestPermissionDenied,
+      RequestErrorKind.conflict => s.requestConflict,
+      RequestErrorKind.peerNeedsUpdate => s.requestPeerNeedsUpdateFallback,
+      RequestErrorKind.internal => s.unknownError,
+    },
+  };
+  // A generic mapping leaves the user nothing to report; keep the hub's reason.
+  if (message == s.unknownError && failure.detail.trim().isNotEmpty) {
+    return '${s.unknownError}: ${failure.detail}';
+  }
+  return message;
+}
 
 /// Show a request failure in an error dialog.
 Future<void> showRequestFailureDialog(

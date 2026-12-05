@@ -537,15 +537,21 @@ impl LibrarySyncStore {
         }
         Ok(library)
     }
-    pub async fn maintain(&self, state: &mut maintenance::Maintenance) -> Result<()> {
+    /// Run one bounded maintenance phase. False means no phase had work, so the
+    /// caller can stop its pass without opening another write transaction.
+    pub async fn maintain(&self, state: &mut maintenance::Maintenance) -> Result<bool> {
+        let identity = self.identity().await?;
+        let now_ms = Utc::now().timestamp_millis();
+        if !state
+            .pending_work(&self.db, identity.namespace, now_ms)
+            .await?
+        {
+            return Ok(false);
+        }
         state
-            .advance::<RuneModel>(
-                &self.db,
-                self.identity().await?,
-                Utc::now().timestamp_millis(),
-            )
+            .advance::<RuneModel>(&self.db, identity, now_ms)
             .await?;
-        Ok(())
+        Ok(true)
     }
     pub fn endpoint(&self) -> CausalEndpoint<RuneModel> {
         self.endpoint.clone()

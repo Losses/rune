@@ -102,16 +102,8 @@
   "@axiomDesign": {
     "description": "Організація дослідження дизайну, що підтримує цей проект. Назву слід залишити без перекладу."
   },
-  "computingDevice": "Обчислювальний пристрій",
-  "@computingDevice": {
-    "description": "Заголовок запису налаштувань, що дозволяє користувачам вибрати апаратний пристрій, відповідальний за виконання завдань аналізу аудіо."
-  },
-  "computingDeviceSubtitle": "Виберіть GPU або CPU для швидшої або ефективнішої обробки.",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
   "performanceLevel": "Рівень продуктивності",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "Виберіть, скільки завдань виконувати одночасно.",
@@ -1658,44 +1650,6 @@
   "@visualizerScenesSubtitle": {
     "description": "Subtitle of the visualizer scenes setting."
   },
-  "visualizerSceneImported": "Імпортовано {name}",
-  "@visualizerSceneImported": {
-    "description": "Notification after a visualizer scene file was imported.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "Не вдалося імпортувати {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "Notification when a file is not a visualizer scene; the reason, in English, follows below it.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "Візуалізатор не відповів",
-  "@visualizerNoAnswer": {
-    "description": "Reason shown under a failed scene import when the visualizer gave no answer."
-  },
-  "visualizerDeleteScene": "Видалити сцену",
-  "@visualizerDeleteScene": {
-    "description": "Button and dialog title that delete an imported visualizer scene."
-  },
-  "visualizerDeleteSceneConfirm": "Видалити {name}? Імпортуйте її знову, щоб відновити.",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "Text of the dialog that confirms deleting an imported visualizer scene.",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
   "visualizer": "Візуалізатор",
   "@visualizer": {
     "description": "Title of the visualizer settings page and the navigation entries that open it, also the name of the cover wall button while the visualizer is available."
@@ -1732,6 +1686,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "Синхронізація віддаленої бібліотеки Rune",
   "shareLibraryModeSubtitle": "Де Rune зберігатиме ваш медіа-індекс?",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1868,6 +1823,65 @@
   "recentlyPlayed": "Нещодавно відтворені",
   "forYou": "Для вас",
   "mixesLibraryHomeSubtitle": "Знаходьте мікси, створені для вас, і ті, що ви зберегли",
-  "onlineLyricsNotice": "Тексти пісень цієї бібліотеки надходять із LRCLIB (lrclib.net) — вільної та відкритої бази текстів пісень. Коли цю опцію ввімкнено, Rune надсилає LRCLIB назву, виконавця, альбом і тривалість кожної пісні, щоб знайти її текст. Нічого іншого не надсилається.",
-  "lookUpLyricsOnLrclib": "Шукати тексти пісень на LRCLIB"
+  "mediaServerPortInUse": "Порт {port} уже використовується іншою програмою або вікном Rune. Закрийте його та знову ввімкніть медіасервер.",
+  "mediaServerStartFailed": "Не вдалося запустити медіасервер. Перевірте налаштування мережі та повторіть спробу.",
+  "broadcastPortInUse": "Порт {port} уже використовується іншою програмою, тому цей пристрій не може транслювати себе в локальній мережі. Інші пристрої все ще можуть підключатися за адресою. Закрийте ту програму та знову ввімкніть трансляцію.",
+  "broadcastStartFailed": "Не вдалося транслювати цей пристрій у локальній мережі. Перевірте підключення до мережі та повторіть спробу.",
+  "databaseMaintenance": "Обслуговування бази даних",
+  "@databaseMaintenance": {
+    "description": "Заголовок картки налаштувань лабораторії, що ущільнює та очищає базу даних бібліотеки."
+  },
+  "databaseMaintenanceDescription": "Зменшує завеликі обкладинки, спрощує застарілі записи походження метаданих і повертає невикористаний простір бази даних. Можна безпечно запускати знову будь-коли; майбутні очищення також виконуватимуться тут.",
+  "@databaseMaintenanceDescription": {
+    "description": "Опис картки обслуговування бази даних у налаштуваннях лабораторії."
+  },
+  "databaseMaintenanceRun": "Запустити обслуговування",
+  "@databaseMaintenanceRun": {
+    "description": "Кнопка, що запускає прохід обслуговування бази даних."
+  },
+  "databaseMaintenanceRunning": "Обслуговування триває...",
+  "@databaseMaintenanceRunning": {
+    "description": "Текст поступу, що показується під час обслуговування бази даних."
+  },
+  "databaseMaintenanceResult": "Оптимізовано обкладинок: {covers}\nСпрощено рядків метаданих: {provenance}\nРозмір бази даних: {before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "Підсумок після обслуговування бази даних: кількість обкладинок, спрощених рядків метаданих і розмір бази до та після.",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "Невикористаний простір повернуто за допомогою VACUUM.",
+  "@databaseMaintenanceVacuumed": {
+    "description": "Рядок, що додається до результату обслуговування, коли VACUUM виконано."
+  },
+  "databaseMaintenanceVacuumSkipped": "VACUUM пропущено, тому частина невикористаного простору може залишитися.",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "Рядок, що додається до результату обслуговування, коли VACUUM не виконано."
+  },
+  "assistantNothingPlaying": "Зараз нічого не відтворюється.",
+  "assistantOptionsPrompt": "Що мені зробити?",
+  "assistantOptionDance": "Танцювати під музику",
+  "assistantOptionNap": "Здрімати",
+  "assistantOptionAnnounce": "Оголошувати зміну треку",
+  "assistantAnnounceTrack": "Зараз грає: {title} — {artist}",
+  "assistantAnnounceTrackNoArtist": "Зараз грає: {title}",
+  "assistant": "Асистент",
+  "assistantSubtitle": "Настільний агент поруч із плеєром.",
+  "assistantEnable": "Показувати настільного агента",
+  "assistantEnableSubtitle": "Прозоре вікно, у якому персонаж спостерігає за музикою.",
+  "assistantCharacter": "Персонаж",
+  "assistantCharacterSubtitle": "Персонаж, який малює вікно агента.",
+  "assistantAnnounce": "Оголошувати зміну треку",
+  "assistantAnnounceSubtitle": "Агент називає назву й виконавця кожного нового треку у своїй бульбашці."
 }

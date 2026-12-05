@@ -20,6 +20,7 @@ use crate::hosted::{HostBridge, HostEvent, HostedTrack};
 use crate::internal::{InternalLog, PlaybackMode, PlayerCommand, PlayerEvent, PlayerInternal};
 use crate::pcm_tap::PcmTap;
 use crate::strategies::AddMode;
+use crate::stream_audio::StreamAudios;
 use anyhow::Error;
 use std::error as std_error;
 use std::future;
@@ -644,6 +645,12 @@ pub trait Playable: Send {
     fn set_realtime_fft_enabled(&mut self, enabled: bool);
     /// The raw PCM tap (disabled by default); see [`PcmTap`].
     fn pcm_tap(&self) -> Arc<PcmTap>;
+    /// The audio of the streamed tracks this player plays, for readers other than the player,
+    /// such as the visualizer's analysis; see [`StreamAudios`]. A player that streams nothing has
+    /// none.
+    fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+        None
+    }
     fn set_adaptive_switching_enabled(&mut self, enabled: bool);
     /// iOS: lets other apps keep playing while this one does. Other platforms ignore it.
     fn set_mix_with_others(&mut self, enabled: bool);
@@ -722,6 +729,7 @@ pub struct Player {
     log_sender: SimpleSender<InternalLog>,
     realtime_fft_sender: SimpleSender<Vec<f32>>,
     pcm_tap: Arc<PcmTap>,
+    stream_audios: Arc<StreamAudios>,
     crash_sender: SimpleSender<String>,
     cancellation_token: CancellationToken,
     /// The revision the session editing the queue bumps, set before the edit's commands go out
@@ -782,6 +790,7 @@ impl Player {
         }));
 
         let pcm_tap = PcmTap::new();
+        let stream_audios = StreamAudios::new();
 
         let commands = Arc::new(Mutex::new(cmd_tx.clone()));
         // The player owns the audio session on iOS. Its category is set now, so that any audio
@@ -802,6 +811,7 @@ impl Player {
             playback_events_sender: playback_events_sender.clone(),
             realtime_fft_sender: realtime_fft_sender.clone(),
             pcm_tap: pcm_tap.clone(),
+            stream_audios: Arc::clone(&stream_audios),
             crash_sender: crash_sender.clone(),
             log_sender: log_sender.clone(),
             cancellation_token: cancellation_token.clone(),
@@ -824,7 +834,8 @@ impl Player {
                 source_resolver,
                 Arc::new(crate::output_stream::DeviceOutputs),
             )
-            .with_host_bridge(host_bridge);
+            .with_host_bridge(host_bridge)
+            .with_stream_audios(stream_audios);
             // Create a new Tokio runtime for asynchronous tasks
             let runtime = Runtime::new().expect("Failed to create Tokio runtime");
             // Run the main loop of PlayerInternal within the Tokio runtime
@@ -1339,6 +1350,10 @@ impl Playable for Player {
 
     fn pcm_tap(&self) -> Arc<PcmTap> {
         Arc::clone(&self.pcm_tap)
+    }
+
+    fn stream_audios(&self) -> Option<Arc<StreamAudios>> {
+        Some(Arc::clone(&self.stream_audios))
     }
 
     fn set_adaptive_switching_enabled(&mut self, enabled: bool) {

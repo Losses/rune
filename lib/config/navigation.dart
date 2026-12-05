@@ -145,6 +145,13 @@ final List<NavigationItem> navigationItems = [
           NavigationItem(
             (context) => S.of(context).devices,
             '/settings/devices',
+            children: [
+              NavigationItem(
+                (context) => S.of(context).customizeDevice,
+                '/settings/device-access',
+                hidden: true,
+              ),
+            ],
           ),
           NavigationItem(
             (context) => S.of(context).playback,
@@ -161,6 +168,10 @@ final List<NavigationItem> navigationItems = [
           NavigationItem(
             (context) => S.of(context).controller,
             '/settings/media_controller',
+          ),
+          NavigationItem(
+            (context) => S.of(context).assistant,
+            '/settings/assistant',
           ),
           NavigationItem(
             (context) => S.of(context).home,

@@ -13,7 +13,7 @@ mod apple_music_classes;
 mod apple_music_held;
 mod apple_music_import;
 mod apple_music_translate;
-pub mod flutter_bridge;
+mod character;
 #[macro_use]
 mod macros;
 mod handlers;
@@ -25,6 +25,7 @@ pub mod node;
 pub mod request_error;
 mod request_owner;
 pub mod rpc;
+mod rune_peer_service_binding;
 mod service;
 pub mod session;
 mod subsonic_binding;
@@ -98,7 +99,11 @@ pub trait TypedRequest {
 
 rinf::write_interface!();
 
-#[tokio::main(flavor = "current_thread")]
+// Scan/maintenance handlers drive async work through `Handle::block_on` from
+// `spawn_blocking` threads. On a current_thread runtime the single worker must
+// also poll the I/O reactor, so any stall on it freezes both UI RPCs and
+// background scans; a bounded multi-thread runtime keeps the reactor moving.
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     if let Err(e) = default_provider().install_default() {
         panic!("{e:#?}");
@@ -111,7 +116,10 @@ async fn main() {
     let scrobbler = Arc::new(Mutex::new(scrobbler));
 
     let _guard = if enable_log {
-        let file_filter = EnvFilter::new("debug");
+        // Every SQL statement is traced twice, once by sea_orm and once by
+        // sqlx, so a blanket debug level fills the diagnostic log faster than
+        // the app can be used. Driver chatter stays at warn.
+        let file_filter = EnvFilter::new("sqlx=warn,sea_orm=warn,debug");
         let now = Local::now();
         let file_name = format!("{}.rune.log", now.format("%Y-%m-%d_%H-%M-%S"));
         let file_appender = rolling::never(".", file_name);
@@ -131,6 +139,7 @@ async fn main() {
     };
 
     start_standalone_request_receivers();
+    tokio::spawn(handlers::gpu::receive_gpu_benchmark_requests());
     tokio::spawn(session::hosted::receive_hosted_player_events(
         node::node_slot(),
     ));

@@ -23,6 +23,8 @@ try {
     if (-not (Test-Path "$root\.ready")) { throw 'Facade initialization marker missing' }
     if ((Get-Item "$root\bin\cache").Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Mutable cache must not be a junction' }
     if (-not ((Get-Item "$root\bin\cache\dart-sdk").Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Dart SDK must remain linked, not copied' }
+    if ((Get-Item "$root\.git" -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Facade .git must be a private copy; a junction lets git fetch write into the store' }
+    if ((Test-Path "$root\.dart_tool") -and ((Get-Item "$root\.dart_tool" -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Facade .dart_tool must be a private copy; pub workspace resolution writes there' }
     if (Test-Path (Join-Path $Package 'flutter-193372.patch')) {
         $flutterPackage = Join-Path $root 'packages\flutter'
         if ((Get-Item $flutterPackage).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Patched Flutter package must be a private copy' }

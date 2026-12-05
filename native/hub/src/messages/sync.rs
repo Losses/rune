@@ -33,6 +33,31 @@ pub struct PeerMetadataSyncStatusUpdated {
 
 crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncStatusUpdated);
 
+/// Whether the local worker is running a metadata pass for this paired replica.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct PeerMetadataSyncActivityChanged {
+    /// The ID of the local replica library being synchronized.
+    pub library_id: String,
+    /// True when a metadata pass starts, false when it ends or is cancelled.
+    pub active: bool,
+}
+
+crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncActivityChanged);
+
+/// Measured work of a running replica metadata receive pass: candidates
+/// reconciled so far, and the exact candidate total of the snapshot being
+/// reconciled when its descriptor has been received. Counts restart when a
+/// recovery opens a new snapshot; an idle peer sends no progress at all.
+#[derive(Serialize, Deserialize, RustSignal)]
+pub struct PeerMetadataSyncProgressUpdated {
+    pub library_id: String,
+    pub owner_fingerprint: String,
+    pub applied: u64,
+    pub total: Option<u64>,
+}
+
+crate::implement_rinf_rust_signal_trait!(PeerMetadataSyncProgressUpdated);
+
 /// A device-local selection for persistent audio downloads.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetDownloadRuleRequest {
@@ -91,6 +116,36 @@ impl From<MissingHostFilePolicy> for MetadataMissingHostFilePolicy {
     }
 }
 
+/// Runtime lifecycle state of the local media server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub enum MediaServerStatus {
+    Stopped,
+    Starting,
+    Running,
+}
+
+/// Typed failures for starting the local media server or its LAN broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SignalPiece)]
+pub enum MediaServerFailure {
+    ServerPortInUse { port: u16 },
+    ServerStartFailed,
+    BroadcastPortInUse { port: u16 },
+    BroadcastStartFailed,
+}
+
+/// Broadcast whenever the media server or its LAN broadcast changes runtime
+/// state, or when an asynchronous startup attempt fails.
+#[derive(Clone, Debug, Serialize, Deserialize, RustSignal)]
+pub struct MediaServerStatusUpdated {
+    pub status: MediaServerStatus,
+    pub broadcasting: bool,
+    /// Present when an asynchronous startup attempt failed (either the server
+    /// itself or its LAN broadcast).
+    pub startup_failure: Option<MediaServerFailure>,
+}
+
+crate::implement_rinf_rust_signal_trait!(MediaServerStatusUpdated);
+
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct GetSyncSettingsRequest {
     pub request_id: String,
@@ -101,7 +156,9 @@ pub struct GetSyncSettingsRequest {
 pub struct GetSyncSettingsResponse {
     pub request_id: String,
     pub media_server: bool,
+    pub media_server_status: MediaServerStatus,
     pub broadcast: bool,
+    pub broadcasting: bool,
     pub accept_remote_control: bool,
     pub accept_sync: bool,
     pub auto_device_sync: bool,

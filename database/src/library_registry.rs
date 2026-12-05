@@ -3,6 +3,8 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::{Mutex as StdMutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +19,101 @@ use crate::credentials::{CredentialRef, CredentialStore, CredentialStoreError};
 use anyhow::Error;
 
 static REGISTRY_WRITE: Mutex<()> = Mutex::const_new(());
+
+/// The registry file's identity for cache validation: its length and modification time,
+/// or `Missing` when the file does not exist. Filesystems with coarse timestamp
+/// granularity can give two different writes the same fingerprint, so `save` replaces
+/// the cache entry itself instead of relying on the fingerprint alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistryFingerprint {
+    Missing,
+    Present { len: u64, mtime: Option<SystemTime> },
+}
+
+impl RegistryFingerprint {
+    /// `None` when the file cannot be stat'ed at all, in which case the cache is bypassed.
+    fn stat(path: &Path) -> Option<Self> {
+        match fs::metadata(path) {
+            Ok(metadata) => Some(Self::Present {
+                len: metadata.len(),
+                mtime: metadata.modified().ok(),
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(Self::Missing),
+            Err(_) => None,
+        }
+    }
+}
+
+struct CachedRegistry {
+    fingerprint: RegistryFingerprint,
+    registry: LibraryRegistry,
+}
+
+/// Process-wide cache of parsed registries keyed by the canonical registry file path.
+/// `load` is sync and runs on runtime threads several times a second, so a hit returns
+/// the cached registry after a single `stat`, without reading or parsing the file.
+static REGISTRY_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedRegistry>>> = OnceLock::new();
+
+fn registry_cache() -> &'static StdMutex<HashMap<PathBuf, CachedRegistry>> {
+    REGISTRY_CACHE.get_or_init(StdMutex::default)
+}
+
+/// The cache key of a registry file: its path under the canonical configuration
+/// directory when that resolves, else the lexically normalized path.
+fn registry_cache_key(path: &Path) -> PathBuf {
+    if let Some(dir) = path.parent().and_then(|dir| fs::canonicalize(dir).ok())
+        && let Some(name) = path.file_name()
+    {
+        return dir.join(name);
+    }
+    path.components().collect()
+}
+
+fn cached_registry(key: &Path, fingerprint: RegistryFingerprint) -> Option<LibraryRegistry> {
+    registry_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .map(|entry| entry.registry.clone())
+}
+
+fn cache_registry(key: PathBuf, fingerprint: RegistryFingerprint, registry: &LibraryRegistry) {
+    registry_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            key,
+            CachedRegistry {
+                fingerprint,
+                registry: registry.clone(),
+            },
+        );
+}
+
+/// Counts actual reads of each registry file, so tests can tell a cache hit apart from a
+/// re-read of unchanged bytes.
+#[cfg(test)]
+static REGISTRY_READS: StdMutex<BTreeMap<PathBuf, usize>> = StdMutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn note_registry_read(key: &Path) {
+    *REGISTRY_READS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(key.to_owned())
+        .or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn registry_reads(key: &Path) -> usize {
+    REGISTRY_READS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
 
 /// A stable, node-local identity for one registry entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +157,10 @@ impl ProtocolAdapter {
         match self {
             Self::SubsonicTranslate { .. } => Some(ServiceKind::Subsonic),
             Self::AppleMusic => Some(ServiceKind::AppleMusic),
+            Self::RuneForward {
+                mode: RuneForwardMode::Service { .. },
+                ..
+            } => Some(ServiceKind::RunePeerService),
             Self::Native | Self::RuneForward { .. } => None,
         }
     }
@@ -70,11 +171,12 @@ impl ProtocolAdapter {
 pub enum ServiceKind {
     AppleMusic,
     Subsonic,
+    RunePeerService,
 }
 
 impl ServiceKind {
     /// Every service.
-    pub const ALL: [Self; 2] = [Self::AppleMusic, Self::Subsonic];
+    pub const ALL: [Self; 3] = [Self::AppleMusic, Self::Subsonic, Self::RunePeerService];
 
     /// Whether a library of the service signs in on this device with what the platform hands
     /// over, kept in memory, rather than with a credential its record keeps. Such a sign-in
@@ -83,7 +185,7 @@ impl ServiceKind {
     pub fn signs_in_on_this_device(self) -> bool {
         match self {
             Self::AppleMusic => true,
-            Self::Subsonic => false,
+            Self::Subsonic | Self::RunePeerService => false,
         }
     }
 
@@ -92,7 +194,7 @@ impl ServiceKind {
     pub fn counts_its_own_plays(self) -> bool {
         match self {
             Self::AppleMusic => true,
-            Self::Subsonic => false,
+            Self::Subsonic | Self::RunePeerService => false,
         }
     }
 }
@@ -105,6 +207,11 @@ pub enum RuneForwardMode {
         connection_access: Option<LibraryConnectionAccess>,
     },
     RemoteControl,
+    /// Remote streaming service library served by a paired Rune Device: catalogue requests
+    /// forward over `/ws`, while audio streams locally via `/libraries/{library_id}/stream`.
+    Service {
+        library_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,17 +275,25 @@ fn replica_root(config_dir: &Path, library_id: Uuid) -> PathBuf {
     config_dir.join("replicas").join(library_id.to_string())
 }
 
-fn record_credential(record: &LibraryRecord) -> Option<CredentialRef> {
-    match &record.protocol {
+/// Every distinct credential a record references, from its protocol and all its adapters.
+fn record_credentials(record: &LibraryRecord) -> Vec<CredentialRef> {
+    let protocol = match &record.protocol {
         ProtocolAdapter::SubsonicTranslate { credential, .. } => Some(*credential),
-        ProtocolAdapter::AppleMusic => None,
-        _ => record.fs.iter().find_map(|adapter| match adapter {
-            FsAdapter::WebDav { credential, .. } | FsAdapter::S3 { credential, .. } => {
-                Some(*credential)
-            }
-            _ => None,
-        }),
+        _ => None,
+    };
+    let adapters = record.fs.iter().filter_map(|adapter| match adapter {
+        FsAdapter::WebDav { credential, .. } | FsAdapter::S3 { credential, .. } => {
+            Some(*credential)
+        }
+        _ => None,
+    });
+    let mut credentials = Vec::new();
+    for credential in protocol.into_iter().chain(adapters) {
+        if !credentials.contains(&credential) {
+            credentials.push(credential);
+        }
     }
+    credentials
 }
 
 impl LibraryRecord {
@@ -358,6 +473,17 @@ impl LibraryRecord {
                     || self.catalog != CatalogPlacement::None
                 {
                     return Err(InvalidRecord::RemoteControlInvalid);
+                }
+            }
+            ProtocolAdapter::RuneForward {
+                mode: RuneForwardMode::Service { .. },
+                ..
+            } => {
+                if self.library_id.is_some()
+                    || !self.fs.is_empty()
+                    || self.catalog != CatalogPlacement::None
+                {
+                    return Err(InvalidRecord::ServiceInvalid);
                 }
             }
             ProtocolAdapter::SubsonicTranslate { .. } => {
@@ -722,7 +848,7 @@ enum LegacyAuthority {
     Hosted { fingerprint: String },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RemovedRedirectedCatalog {
     library_id: Uuid,
     authority: LegacyAuthority,
@@ -741,6 +867,7 @@ fn check_version(data: &[u8]) -> Result<()> {
 }
 
 /// The libraries known to this node, stored under its configuration directory.
+#[derive(Clone)]
 pub struct LibraryRegistry {
     pub libraries: Vec<LibraryRecord>,
     pub invalid: Vec<(LibraryRecordId, InvalidRecord)>,
@@ -786,6 +913,18 @@ impl LibraryRegistry {
 
     fn load_inner(config_dir: &Path, persist_conversion: bool) -> Result<Self> {
         let path = config_dir.join("libraries.json");
+        let key = registry_cache_key(&path);
+        let fingerprint = RegistryFingerprint::stat(&path);
+        // A writer that persists a v2 conversion always reads the file itself, so a plain
+        // load's cache entry cannot stand in for it.
+        if !persist_conversion
+            && let Some(fingerprint) = fingerprint
+            && let Some(cached) = cached_registry(&key, fingerprint)
+        {
+            return Ok(cached);
+        }
+        #[cfg(test)]
+        note_registry_read(&key);
         let mut hidden_records = Vec::new();
         let loaded = match fs::read(&path) {
             Ok(data) => match validate_registry_version(&data) {
@@ -885,7 +1024,7 @@ impl LibraryRegistry {
         }
         let invalid_ids: HashSet<_> = invalid.iter().map(|(id, _)| *id).collect();
         libraries.retain(|record| !invalid_ids.contains(&record.record_id));
-        Ok(Self {
+        let registry = Self {
             libraries,
             invalid,
             invalid_records,
@@ -894,7 +1033,15 @@ impl LibraryRegistry {
             last_open_record,
             removed_redirected_catalogs,
             path,
-        })
+        };
+        // Cache under the fingerprint taken before the read: when the file changes while
+        // it is being read, the stored fingerprint no longer matches and the next load
+        // reads the file again. `save` replaces the entry itself, which also covers its
+        // own writes on filesystems whose timestamps are too coarse for a new fingerprint.
+        if let Some(fingerprint) = fingerprint {
+            cache_registry(key, fingerprint, &registry);
+        }
+        Ok(registry)
     }
     pub fn record(&self, record_id: LibraryRecordId) -> Result<&LibraryRecord> {
         if let Some((_, invalid)) = self.invalid.iter().find(|(id, _)| *id == record_id) {
@@ -1026,57 +1173,69 @@ impl LibraryRegistry {
     }
 
     /// Remove one node-local record without changing its catalog or storage files.
+    ///
+    /// Every credential the record references is removed before the record. If any of
+    /// them cannot be removed, the record stays registered so the removal can be retried.
+    /// This includes an unreadable credential store: the record cannot be removed until
+    /// the store can be read again.
     pub async fn remove_record(
         config_dir: &Path,
         record_id: LibraryRecordId,
         credentials: &CredentialStore,
     ) -> Result<bool> {
-        let (removed, credential) = Self::update(config_dir, |registry| {
-            let Some(index) = registry
-                .libraries
-                .iter()
-                .position(|record| record.record_id == record_id)
-            else {
-                let Some(index) = registry
-                    .invalid_records
-                    .iter()
-                    .position(|record| record.record_id == record_id)
-                else {
-                    return Ok((false, None));
-                };
-                let record = registry.invalid_records.remove(index);
-                registry.invalid.retain(|(id, _)| *id != record_id);
-                let credential = record_credential(&record);
-                return Ok((true, credential));
-            };
-            let record = registry.libraries.remove(index);
-            if let CatalogPlacement::Redirected(storage_key) = record.catalog
-                && record.local_folder_path().is_some()
-                && let Some(library_id) = record.catalog_library_id()
-            {
-                let authority = local_authority(&record);
-                registry.removed_redirected_catalogs.insert(
-                    storage_key,
-                    RemovedRedirectedCatalog {
-                        library_id,
-                        authority,
-                    },
-                );
-            }
-            let credential = record_credential(&record);
-            if registry.last_open_record == Some(record_id) {
-                registry.last_open_record = None;
-            }
-            Ok((true, credential))
-        })
-        .await?;
-        if let Some(credential) = credential {
+        // The credentials go first: until the record is dropped it remains the durable
+        // reference, so a failed removal can be retried instead of orphaning a secret.
+        let registry = Self::load(config_dir)?;
+        let references = registry
+            .libraries
+            .iter()
+            .chain(registry.invalid_records.iter())
+            .find(|record| record.record_id == record_id)
+            .map(record_credentials)
+            .unwrap_or_default();
+        for credential in references {
             match credentials.remove(credential).await {
                 Ok(()) | Err(CredentialStoreError::CredentialMissing(_)) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(removed)
+        Self::update(config_dir, |registry| {
+            if let Some(index) = registry
+                .libraries
+                .iter()
+                .position(|record| record.record_id == record_id)
+            {
+                let record = registry.libraries.remove(index);
+                if let CatalogPlacement::Redirected(storage_key) = record.catalog
+                    && record.local_folder_path().is_some()
+                    && let Some(library_id) = record.catalog_library_id()
+                {
+                    let authority = local_authority(&record);
+                    registry.removed_redirected_catalogs.insert(
+                        storage_key,
+                        RemovedRedirectedCatalog {
+                            library_id,
+                            authority,
+                        },
+                    );
+                }
+                if registry.last_open_record == Some(record_id) {
+                    registry.last_open_record = None;
+                }
+                return Ok(true);
+            }
+            let Some(index) = registry
+                .invalid_records
+                .iter()
+                .position(|record| record.record_id == record_id)
+            else {
+                return Ok(false);
+            };
+            registry.invalid_records.remove(index);
+            registry.invalid.retain(|(id, _)| *id != record_id);
+            Ok(true)
+        })
+        .await
     }
 
     /// Record an authority's current grant on its replica.
@@ -1146,6 +1305,48 @@ impl LibraryRegistry {
         }).await
     }
 
+    /// Register a remote streaming service library advertised by a trusted Rune Device.
+    pub async fn register_peer_service(
+        config_dir: &Path,
+        fingerprint: &str,
+        remote_library_id: Uuid,
+        alias: &str,
+    ) -> Result<LibraryRecord> {
+        Self::update(config_dir, |registry| {
+            if let Some(existing) = registry.libraries.iter_mut().find(|record| {
+                matches!(
+                    &record.protocol,
+                    ProtocolAdapter::RuneForward {
+                        owner_fingerprint,
+                        mode: RuneForwardMode::Service { library_id },
+                    } if owner_fingerprint == fingerprint && *library_id == remote_library_id
+                )
+            }) {
+                if existing.alias.is_empty() && !alias.is_empty() {
+                    existing.alias = alias.to_owned();
+                }
+                return Ok(existing.clone());
+            }
+            let record = LibraryRecord {
+                record_id: LibraryRecordId(Uuid::new_v4()),
+                alias: alias.to_owned(),
+                library_id: None,
+                protocol: ProtocolAdapter::RuneForward {
+                    owner_fingerprint: fingerprint.to_owned(),
+                    mode: RuneForwardMode::Service {
+                        library_id: remote_library_id,
+                    },
+                },
+                fs: Vec::new(),
+                catalog: CatalogPlacement::None,
+            };
+            record.validate()?;
+            registry.libraries.push(record.clone());
+            Ok(record)
+        })
+        .await
+    }
+
     /// Reload for a writer that already holds `REGISTRY_WRITE`; persists a v2 conversion.
     fn reload(&mut self) -> Result<()> {
         *self = Self::load_locked(
@@ -1210,7 +1411,13 @@ impl LibraryRegistry {
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result
+        result?;
+        // Replace the cache entry with the state just written, so the next load sees it
+        // immediately even when this write shares its fingerprint with the previous file.
+        if let Some(fingerprint) = RegistryFingerprint::stat(&self.path) {
+            cache_registry(registry_cache_key(&self.path), fingerprint, self);
+        }
+        Ok(())
     }
 }
 
@@ -1225,6 +1432,77 @@ fn local_authority(record: &LibraryRecord) -> LegacyAuthority {
 
 pub(crate) async fn registry_write_guard() -> MutexGuard<'static, ()> {
     REGISTRY_WRITE.lock().await
+}
+
+/// The namespace a portable catalog already records, read without opening it as a
+/// library. `None` when the file holds no catalog yet, so a new folder still gets a
+/// fresh identity. Recovery only runs SELECT queries and never migrates the catalog.
+async fn recorded_portable_namespace(fsio: &FsIo, db_file: &Path) -> Result<Option<Uuid>> {
+    use sea_orm::sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
+    // A document-provider catalog has no local path of its own; SQLite needs the
+    // one the provider exposes for it.
+    let path = fsio
+        .ensure_sqlite_path(db_file)
+        .await
+        .context("Failed to reach catalog to recover its identity")?;
+    let readonly_result: Result<Option<Uuid>> = async {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let namespace = query_portable_namespace(&mut connection).await;
+        let _ = connection.close().await;
+        namespace
+    }
+    .await;
+    match readonly_result {
+        Ok(namespace) => Ok(namespace),
+        Err(readonly_err) => {
+            // An unclean shutdown in WAL mode leaves frames a read-only handle
+            // cannot replay, the same limitation recorded_migrations works around.
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if !PathBuf::from(wal_os).exists() {
+                return Err(readonly_err).context("Failed to open catalog to recover its identity");
+            }
+            warn!(
+                "Read-only identity check failed on WAL database ({readonly_err:#}); retrying with WAL recovery"
+            );
+            let mut connection = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5))
+                .connect()
+                .await
+                .context("Failed to open catalog to recover its identity")?;
+            let namespace = query_portable_namespace(&mut connection).await;
+            let _ = connection.close().await;
+            namespace
+        }
+    }
+}
+
+async fn query_portable_namespace(
+    connection: &mut sea_orm::sqlx::SqliteConnection,
+) -> Result<Option<Uuid>> {
+    let has_meta: Option<String> = sea_orm::sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_meta'",
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    if has_meta.is_none() {
+        return Ok(None);
+    }
+    let row: Option<(Vec<u8>,)> =
+        sea_orm::sqlx::query_as("SELECT namespace FROM sync_meta ORDER BY namespace ASC LIMIT 1")
+            .fetch_optional(&mut *connection)
+            .await?;
+    match row {
+        Some((bytes,)) => Ok(Some(Uuid::from_slice(&bytes)?)),
+        None => Ok(None),
+    }
 }
 
 /// Resolve a local library when redirected catalogs use the registry directory as their root.
@@ -1272,9 +1550,17 @@ pub async fn resolve_library_with_db_root(
                 serde_json::from_slice::<PortableFile>(&data)
                     .context("Invalid library descriptor")?
             } else {
+                // A catalog that outlived its descriptor still records its namespace;
+                // recover that identity instead of minting a new one and stranding replicas.
+                let db_file = rune_dir.join(MAIN_DATABASE_FILE);
+                let recovered = if fsio.exists(&db_file)? {
+                    recorded_portable_namespace(fsio, &db_file).await?
+                } else {
+                    None
+                };
                 PortableFile {
                     version: 1,
-                    library_id: Uuid::new_v4(),
+                    library_id: recovered.unwrap_or_else(Uuid::new_v4),
                     alias: String::new(),
                     authority: None,
                 }
@@ -1349,9 +1635,26 @@ pub async fn resolve_library_with_db_root(
         file.alias.clone_from(&alias);
         fsio.create_dir_all(&rune_dir)
             .context("Failed to create library directory")?;
-        fsio.write(&descriptor_path, &serde_json::to_vec_pretty(&file)?)
+        let data = serde_json::to_vec_pretty(&file)?;
+        // Install through a sibling temp file so a crash cannot leave a catalog
+        // whose descriptor is half-written or missing.
+        let temp = rune_dir.join(format!(".library-{}.tmp", Uuid::new_v4()));
+        fsio.write(&temp, &data)
             .await
             .context("Failed to write library descriptor")?;
+        match fsio.rename_file(&temp, &descriptor_path).await {
+            Ok(()) => {}
+            Err(fsio::FileIoError::NotSupported(_)) => {
+                let _ = fsio.remove_file(&temp).await;
+                fsio.write(&descriptor_path, &data)
+                    .await
+                    .context("Failed to write library descriptor")?;
+            }
+            Err(error) => {
+                let _ = fsio.remove_file(&temp).await;
+                return Err(Error::new(error).context("Failed to install library descriptor"));
+            }
+        }
     }
     let existing = registry
         .libraries
@@ -1445,6 +1748,10 @@ pub async fn resolve_library_with_db_root(
 }
 
 /// Register a remote library in a single Portable folder in this node's config directory.
+///
+/// A folder whose hosted descriptor names another identity or authority is a copy this node
+/// can no longer sync, left by a removed replica; it is reset so the library can be added.
+/// A folder a record still roots at, or one holding a local library's catalog, is never reset.
 pub async fn create_replica(
     config_dir: &Path,
     registry: &mut LibraryRegistry,
@@ -1481,28 +1788,47 @@ pub async fn create_replica(
     let authority = LegacyAuthority::Hosted {
         fingerprint: authority_fingerprint.to_owned(),
     };
+    let fresh_descriptor = || -> Result<PortableFile> {
+        fs::create_dir_all(&rune_dir).context("Failed to create replica directory")?;
+        let file = PortableFile {
+            version: 1,
+            library_id,
+            alias: alias.to_owned(),
+            authority: Some(authority.clone()),
+        };
+        fs::write(&path, serde_json::to_vec_pretty(&file)?)
+            .context("Failed to write replica descriptor")?;
+        Ok(file)
+    };
     let file = match fs::read(&path) {
         Ok(data) => {
             check_version(&data)?;
             let file: PortableFile =
                 serde_json::from_slice(&data).context("Invalid replica descriptor")?;
-            if file.library_id != library_id || file.authority.as_ref() != Some(&authority) {
-                bail!("Replica folder has a different identity or authority");
+            if file.library_id == library_id && file.authority.as_ref() == Some(&authority) {
+                file
+            } else {
+                let hosted = matches!(file.authority, Some(LegacyAuthority::Hosted { .. }));
+                let in_use = registry
+                    .libraries
+                    .iter()
+                    .chain(registry.invalid_records.iter())
+                    .any(|entry| {
+                        entry
+                            .root(config_dir)
+                            .is_some_and(|entry_root| entry_root == root)
+                    });
+                if !hosted || in_use {
+                    bail!("Replica folder has a different identity or authority");
+                }
+                warn!(
+                    "Resetting the replica folder of library {library_id}: its descriptor names a different identity or authority"
+                );
+                fs::remove_dir_all(&root).context("Failed to reset the stale replica folder")?;
+                fresh_descriptor()?
             }
-            file
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(&rune_dir).context("Failed to create replica directory")?;
-            let file = PortableFile {
-                version: 1,
-                library_id,
-                alias: alias.to_owned(),
-                authority: Some(authority.clone()),
-            };
-            fs::write(&path, serde_json::to_vec_pretty(&file)?)
-                .context("Failed to write replica descriptor")?;
-            file
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => fresh_descriptor()?,
         Err(error) => return Err(error).context("Failed to read replica descriptor"),
     };
     let record = LibraryRecord {
@@ -2172,6 +2498,39 @@ mod tests {
         assert_eq!(loaded.libraries.len(), 2);
         assert!(loaded.libraries.contains(&third));
     }
+
+    #[tokio::test]
+    async fn portable_readd_recovers_identity_from_its_catalog() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let root = fixture.root("media");
+        let original = fixture
+            .resolve(&root, "Original", StorageMode::Portable)
+            .await;
+        let node = Uuid::new_v4();
+        let db = crate::connection::connect_main_db(&fixture.fsio, &root, None, &node.to_string())
+            .await?;
+        crate::sync::LibrarySyncStore::open(db.clone(), node, original.catalog_library_id())
+            .await?;
+        db.close().await?;
+
+        // The descriptor is lost while the catalog keeps its recorded namespace.
+        let descriptor = Path::new(&root).join(".rune/library.json");
+        fs::remove_file(&descriptor)?;
+
+        let restored = fixture
+            .resolve(&root, "Restored", StorageMode::Portable)
+            .await;
+        assert_eq!(
+            restored.catalog_library_id(),
+            original.catalog_library_id(),
+            "a catalog that outlived its descriptor must keep its identity"
+        );
+        assert!(descriptor.is_file(), "the descriptor must be written back");
+        let again = fixture.resolve(&root, "", StorageMode::Portable).await;
+        assert_eq!(again.catalog_library_id(), original.catalog_library_id());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn redirected_reopen() {
         let mut f = Fixture::new();
@@ -2281,6 +2640,158 @@ mod tests {
         assert_eq!(resolved.catalog, CatalogPlacement::ConfigReplica);
         // Replicas do not collide with each other the way path entries do.
         assert_eq!(f.registry.libraries.len(), 2);
+    }
+
+    /// Writes a replica descriptor naming `library_id` and `fingerprint`, with a catalog copy
+    /// beside it, as a removed replica leaves them.
+    fn write_replica_folder(dir: &Path, library_id: Uuid, descriptor_id: Uuid, fingerprint: &str) {
+        let rune_dir = dir
+            .join("replicas")
+            .join(library_id.to_string())
+            .join(".rune");
+        fs::create_dir_all(&rune_dir).unwrap();
+        let file = PortableFile {
+            version: 1,
+            library_id: descriptor_id,
+            alias: "Stale".into(),
+            authority: Some(LegacyAuthority::Hosted {
+                fingerprint: fingerprint.into(),
+            }),
+        };
+        fs::write(
+            rune_dir.join("library.json"),
+            serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+        fs::write(rune_dir.join(MAIN_DATABASE_FILE), b"stale catalog").unwrap();
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_resets_a_folder_left_by_another_authority() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        write_replica_folder(f.dir.path(), id, id, "old-owner");
+        let replica = create_replica(f.dir.path(), &mut f.registry, id, "Remote", "new-owner")
+            .await
+            .unwrap();
+        assert_eq!(replica.alias, "Remote");
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        let file: PortableFile =
+            serde_json::from_slice(&fs::read(rune_dir.join("library.json")).unwrap()).unwrap();
+        assert_eq!(file.library_id, id);
+        assert_eq!(
+            file.authority,
+            Some(LegacyAuthority::Hosted {
+                fingerprint: "new-owner".into()
+            })
+        );
+        assert!(!rune_dir.join(MAIN_DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_resets_a_folder_whose_descriptor_names_another_library() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        write_replica_folder(f.dir.path(), id, Uuid::new_v4(), "owner");
+        let replica = create_replica(f.dir.path(), &mut f.registry, id, "Remote", "owner")
+            .await
+            .unwrap();
+        assert_eq!(replica.alias, "Remote");
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        let file: PortableFile =
+            serde_json::from_slice(&fs::read(rune_dir.join("library.json")).unwrap()).unwrap();
+        assert_eq!(file.library_id, id);
+        assert!(!rune_dir.join(MAIN_DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_never_resets_a_local_library_folder() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        fs::create_dir_all(&rune_dir).unwrap();
+        let file = PortableFile {
+            version: 1,
+            library_id: Uuid::new_v4(),
+            alias: "Local".into(),
+            authority: Some(LegacyAuthority::Owned),
+        };
+        let descriptor = serde_json::to_vec_pretty(&file).unwrap();
+        fs::write(rune_dir.join("library.json"), &descriptor).unwrap();
+        fs::write(rune_dir.join(MAIN_DATABASE_FILE), b"local catalog").unwrap();
+        assert!(
+            create_replica(f.dir.path(), &mut f.registry, id, "Remote", "owner")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(rune_dir.join("library.json")).unwrap(), descriptor);
+        assert_eq!(
+            fs::read(rune_dir.join(MAIN_DATABASE_FILE)).unwrap(),
+            b"local catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_never_resets_a_folder_a_record_still_roots_at() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        write_replica_folder(f.dir.path(), id, id, "old-owner");
+        let root = f.dir.path().join("replicas").join(id.to_string());
+        let owned = native_record(Uuid::new_v4(), root.to_str().unwrap());
+        LibraryRegistry::update(f.dir.path(), |registry| {
+            registry.libraries.push(owned.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            create_replica(f.dir.path(), &mut f.registry, id, "Remote", "new-owner")
+                .await
+                .is_err()
+        );
+        assert!(root.join(".rune").join(MAIN_DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn adding_a_replica_leaves_a_newer_descriptor_untouched() {
+        let mut f = Fixture::new();
+        let id = Uuid::new_v4();
+        let rune_dir = f
+            .dir
+            .path()
+            .join("replicas")
+            .join(id.to_string())
+            .join(".rune");
+        fs::create_dir_all(&rune_dir).unwrap();
+        let descriptor = format!(
+            r#"{{"version":2,"library_id":"{}","alias":"Newer"}}"#,
+            Uuid::new_v4()
+        );
+        fs::write(rune_dir.join("library.json"), &descriptor).unwrap();
+        assert!(
+            create_replica(f.dir.path(), &mut f.registry, id, "Remote", "owner")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(rune_dir.join("library.json")).unwrap(),
+            descriptor
+        );
     }
 
     #[tokio::test]
@@ -2494,6 +3005,189 @@ mod tests {
             credentials.get(credential).await,
             Err(CredentialStoreError::CredentialMissing(_))
         ));
+    }
+
+    async fn register_webdav_record(
+        dir: &Path,
+        credentials: &CredentialStore,
+    ) -> (LibraryRecord, CredentialRef) {
+        use crate::credentials::{Credential, Secret};
+
+        let credential = credentials
+            .put(Credential {
+                username: "user".into(),
+                secret: Secret::new(b"secret".to_vec()),
+            })
+            .await
+            .unwrap();
+        let record = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "WebDAV".into(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: vec![FsAdapter::WebDav {
+                endpoint: "http://example.test".into(),
+                root: "/music/".into(),
+                username: "user".into(),
+                credential,
+            }],
+            catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
+        };
+        LibraryRegistry::update(dir, |registry| {
+            registry.libraries.push(record.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (record, credential)
+    }
+
+    #[tokio::test]
+    async fn failed_credential_removal_keeps_record_for_retry() {
+        let dir = TempDir::new().unwrap();
+        let credentials = CredentialStore::open(dir.path());
+        let (record, credential) = register_webdav_record(dir.path(), &credentials).await;
+
+        let key_file = dir.path().join("credentials.key");
+        let key = fs::read(&key_file).unwrap();
+        fs::write(&key_file, &key[..key.len() - 1]).unwrap();
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .record(record.record_id)
+                .unwrap(),
+            &record
+        );
+
+        fs::write(&key_file, &key).unwrap();
+        assert!(credentials.get(credential).await.is_ok());
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert!(matches!(
+            credentials.get(credential).await,
+            Err(CredentialStoreError::CredentialMissing(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn removal_completes_when_credential_is_already_gone() {
+        let dir = TempDir::new().unwrap();
+        let credentials = CredentialStore::open(dir.path());
+        let (record, credential) = register_webdav_record(dir.path(), &credentials).await;
+        credentials.remove(credential).await.unwrap();
+
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert!(
+            !LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_record_removes_every_credential_it_references() {
+        use crate::credentials::{Credential, Secret};
+
+        let dir = TempDir::new().unwrap();
+        let credentials = CredentialStore::open(dir.path());
+        let mut stored = Vec::new();
+        for secret in [b"webdav".as_slice(), b"s3".as_slice()] {
+            stored.push(
+                credentials
+                    .put(Credential {
+                        username: "user".into(),
+                        secret: Secret::new(secret.to_vec()),
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        let record = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "Two remotes".into(),
+            library_id: Some(Uuid::new_v4()),
+            protocol: ProtocolAdapter::Native,
+            fs: vec![
+                FsAdapter::WebDav {
+                    endpoint: "http://example.test".into(),
+                    root: "/music/".into(),
+                    username: "user".into(),
+                    credential: stored[0],
+                },
+                FsAdapter::S3 {
+                    endpoint: "http://s3.example.test".into(),
+                    bucket: "music".into(),
+                    region: "us-east-1".into(),
+                    root: "/".into(),
+                    access_key_id: "key".into(),
+                    credential: stored[1],
+                },
+            ],
+            catalog: CatalogPlacement::Redirected(Uuid::new_v4()),
+        };
+        fs::write(
+            dir.path().join("libraries.json"),
+            serde_json::to_vec(&saved_registry(std::slice::from_ref(&record))).unwrap(),
+        )
+        .unwrap();
+        let retained = vec![(record.record_id, InvalidRecord::OpenDalInvalid)];
+        assert_eq!(LibraryRegistry::load(dir.path()).unwrap().invalid, retained);
+
+        let key_file = dir.path().join("credentials.key");
+        let key = fs::read(&key_file).unwrap();
+        fs::write(&key_file, &key[..key.len() - 1]).unwrap();
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .is_err()
+        );
+        assert_eq!(LibraryRegistry::load(dir.path()).unwrap().invalid, retained);
+        fs::write(&key_file, &key).unwrap();
+        for credential in &stored {
+            assert!(credentials.get(*credential).await.is_ok());
+        }
+
+        assert!(
+            LibraryRegistry::remove_record(dir.path(), record.record_id, &credentials)
+                .await
+                .unwrap()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .invalid
+                .is_empty()
+        );
+        for credential in &stored {
+            assert!(matches!(
+                credentials.get(*credential).await,
+                Err(CredentialStoreError::CredentialMissing(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -3100,5 +3794,256 @@ mod tests {
         );
         let loaded = LibraryRegistry::load(dir.path()).unwrap();
         assert_eq!(loaded.last_open_record, Some(valid.record_id));
+    }
+
+    #[tokio::test]
+    async fn register_peer_service_is_idempotent_and_preserves_existing_alias() {
+        let dir = TempDir::new().unwrap();
+        let remote_id = Uuid::new_v4();
+        let first = LibraryRegistry::register_peer_service(
+            dir.path(),
+            "peer-fp",
+            remote_id,
+            "Streaming Service",
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.alias, "Streaming Service");
+        assert!(matches!(
+            first.protocol,
+            ProtocolAdapter::RuneForward {
+                ref owner_fingerprint,
+                mode: RuneForwardMode::Service { library_id },
+            } if owner_fingerprint == "peer-fp" && library_id == remote_id
+        ));
+
+        // Re-registering the same (fingerprint, remote_library_id) returns the same record
+        // without clobbering a user-customized alias.
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries[0].alias = "My Custom Name".to_owned();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let second = LibraryRegistry::register_peer_service(
+            dir.path(),
+            "peer-fp",
+            remote_id,
+            "Upstream Alias",
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.record_id, first.record_id);
+        assert_eq!(second.alias, "My Custom Name");
+
+        // Round-trip through the JSON on disk: `load` would be served from the cache.
+        let on_disk = registry_libraries(dir.path());
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(
+            serde_json::from_value::<LibraryRecord>(on_disk[0].clone()).unwrap(),
+            second
+        );
+    }
+
+    #[test]
+    fn peer_service_record_validation_rejects_fs_and_catalog() {
+        let remote_id = Uuid::new_v4();
+        let base = LibraryRecord {
+            record_id: LibraryRecordId(Uuid::new_v4()),
+            alias: "Remote Stream".into(),
+            library_id: None,
+            protocol: ProtocolAdapter::RuneForward {
+                owner_fingerprint: "peer-fp".into(),
+                mode: RuneForwardMode::Service {
+                    library_id: remote_id,
+                },
+            },
+            fs: Vec::new(),
+            catalog: CatalogPlacement::None,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut with_fs = base.clone();
+        with_fs.fs.push(FsAdapter::Local {
+            path: "/music".into(),
+        });
+        assert!(matches!(
+            with_fs.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        ));
+
+        let mut with_catalog = base.clone();
+        with_catalog.catalog = CatalogPlacement::ConfigReplica;
+        assert!(matches!(
+            with_catalog.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        ));
+
+        let mut with_library_id = base;
+        with_library_id.library_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            with_library_id.validate(),
+            Err(InvalidRecord::ServiceInvalid)
+        ));
+    }
+
+    fn cache_key_of(dir: &Path) -> PathBuf {
+        registry_cache_key(&dir.join("libraries.json"))
+    }
+
+    #[test]
+    fn repeated_loads_are_served_from_the_cache_without_reading_the_file() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        // A missing file is cached as well: repeated loads read it only once.
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert_eq!(registry_reads(&key), 1);
+
+        let record = native_record(Uuid::new_v4(), "/music");
+        write_registry_values(dir.path(), vec![to_value(&record)], None);
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.libraries, vec![record.clone()]);
+        assert_eq!(registry_reads(&key), 2);
+        for _ in 0..10 {
+            assert_eq!(
+                LibraryRegistry::load(dir.path()).unwrap().libraries,
+                vec![record.clone()]
+            );
+        }
+        assert_eq!(registry_reads(&key), 2);
+    }
+
+    #[tokio::test]
+    async fn save_refreshes_the_cache_so_the_next_load_is_fresh_without_a_read() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let first = native_record(Uuid::new_v4(), "/first");
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries.push(first.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Same-length write: on filesystems with coarse timestamps the file fingerprint
+        // can stay identical, so only the save-side cache replacement makes this fresh.
+        LibraryRegistry::update(dir.path(), |registry| {
+            registry.libraries[0].alias = "Other".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let reads_before_load = registry_reads(&key);
+        let loaded = LibraryRegistry::load(dir.path()).unwrap();
+        assert_eq!(loaded.libraries.len(), 1);
+        assert_eq!(loaded.libraries[0].record_id, first.record_id);
+        assert_eq!(loaded.libraries[0].alias, "Other");
+        assert_eq!(registry_reads(&key), reads_before_load);
+    }
+
+    #[test]
+    fn external_modification_of_the_file_invalidates_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let first = native_record(Uuid::new_v4(), "/first");
+        write_registry_values(dir.path(), vec![to_value(&first)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone()]
+        );
+        let reads = registry_reads(&key);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone()]
+        );
+        assert_eq!(registry_reads(&key), reads);
+
+        // Different length: the fingerprint no longer matches, so the file is re-read.
+        let second = native_record(Uuid::new_v4(), "/second");
+        write_registry_values(dir.path(), vec![to_value(&first), to_value(&second)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone(), second]
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+        // The re-read state is cached again.
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries.len(),
+            2
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+    }
+
+    #[test]
+    fn external_same_length_rewrite_with_a_new_mtime_invalidates_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let first = native_record(Uuid::new_v4(), "/first");
+        write_registry_values(dir.path(), vec![to_value(&first)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![first.clone()]
+        );
+        let reads = registry_reads(&key);
+
+        // Same length, different content: only the modification time tells the writes
+        // apart. Wait out coarse filesystem timestamp granularity so it really changes.
+        let path = dir.path().join("libraries.json");
+        let original_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut changed = first.clone();
+        changed.alias = "Other".into();
+        let mut changed_mtime = original_mtime;
+        for _ in 0..60 {
+            write_registry_values(dir.path(), vec![to_value(&changed)], None);
+            changed_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+            if changed_mtime != original_mtime {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_ne!(changed_mtime, original_mtime);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![changed]
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+    }
+
+    #[test]
+    fn external_deletion_and_recreation_of_the_file_invalidates_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = cache_key_of(dir.path());
+        let record = native_record(Uuid::new_v4(), "/music");
+        write_registry_values(dir.path(), vec![to_value(&record)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![record]
+        );
+        let reads = registry_reads(&key);
+        fs::remove_file(dir.path().join("libraries.json")).unwrap();
+        assert!(
+            LibraryRegistry::load(dir.path())
+                .unwrap()
+                .libraries
+                .is_empty()
+        );
+        assert_eq!(registry_reads(&key), reads + 1);
+        let recreated = native_record(Uuid::new_v4(), "/music2");
+        write_registry_values(dir.path(), vec![to_value(&recreated)], None);
+        assert_eq!(
+            LibraryRegistry::load(dir.path()).unwrap().libraries,
+            vec![recreated]
+        );
+        assert_eq!(registry_reads(&key), reads + 2);
     }
 }

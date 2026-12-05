@@ -49,7 +49,7 @@ static INITIAL_DISC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid initial disc marker")
 });
 
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ReleaseKeys(BTreeMap<String, String>);
 
 impl ReleaseKeys {
@@ -677,7 +677,7 @@ async fn assign_track(db: &DatabaseTransaction, album: Uuid, track: Candidate) -
     let disc = super::ensure_disc(db, album, track.disc).await?;
     super::tracks::prepare_move(db, track.file_id, &disc).await?;
     // Move evidence before the old disc's removal can cascade into its release.
-    store(db, track.file_id, album, track.keys).await?;
+    store(db, track.file_id, album, track.keys, false).await?;
     db.execute(
         Query::update()
             .table(orm_audio::Entity)
@@ -693,13 +693,18 @@ pub(super) async fn store(
     file_id: i32,
     album: Uuid,
     keys: ReleaseKeys,
+    is_new_file: bool,
 ) -> Result<()> {
-    db.execute(
-        Query::delete()
-            .from_table(orm_track_release_keys::Entity)
-            .and_where(Expr::col(orm_track_release_keys::Column::FileId).eq(Expr::val(file_id))),
-    )
-    .await?;
+    if !is_new_file {
+        db.execute(
+            Query::delete()
+                .from_table(orm_track_release_keys::Entity)
+                .and_where(
+                    Expr::col(orm_track_release_keys::Column::FileId).eq(Expr::val(file_id)),
+                ),
+        )
+        .await?;
+    }
     if keys.0.is_empty() {
         return Ok(());
     }
@@ -723,5 +728,41 @@ pub(super) async fn store(
         ])?;
     }
     db.execute(&insert).await?;
+    Ok(())
+}
+
+pub(super) async fn store_fresh_batch(
+    db: &DatabaseTransaction,
+    items: &[(i32, Uuid, ReleaseKeys)],
+) -> Result<()> {
+    use orm_track_release_keys::Column as K;
+    let mut flat: Vec<(i32, String, &str, &str)> = Vec::new();
+    for (file_id, album, keys) in items {
+        if keys.0.is_empty() {
+            continue;
+        }
+        let album_str = album.to_string();
+        for (field, value) in &keys.0 {
+            flat.push((*file_id, album_str.clone(), field.as_str(), value.as_str()));
+        }
+    }
+    for chunk in flat.chunks(128) {
+        let mut insert = Query::insert();
+        insert.into_table(orm_track_release_keys::Entity).columns([
+            K::FileId,
+            K::AlbumId,
+            K::Field,
+            K::Value,
+        ]);
+        for (file_id, album, field, value) in chunk {
+            insert.values([
+                Expr::val(*file_id),
+                Expr::val(album.as_str()),
+                Expr::val(*field),
+                Expr::val(*value),
+            ])?;
+        }
+        db.execute(&insert).await?;
+    }
     Ok(())
 }

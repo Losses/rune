@@ -1,6 +1,6 @@
 use std::{hint::black_box, time::Duration};
 
-use analysis::{analysis::analyze_audio, utils::computing_device::ComputingDevice};
+use analysis::analysis::analyze_audio;
 use criterion::{Criterion, criterion_group, criterion_main};
 use fsio::FsIo;
 
@@ -14,16 +14,9 @@ fn cpu_analysis_benchmark(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(30));
     group.bench_function("current analysis", |b| {
         b.iter(|| {
-            analyze_audio(
-                &fsio,
-                black_box(path),
-                1024,
-                512,
-                ComputingDevice::Cpu,
-                None,
-            )
-            .unwrap()
-            .unwrap()
+            analyze_audio(&fsio, black_box(path), 1024, 512, None)
+                .unwrap()
+                .unwrap()
         })
     });
     group.finish();

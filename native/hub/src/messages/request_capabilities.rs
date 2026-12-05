@@ -74,16 +74,13 @@ pub struct RequestCapabilities {
     pub set_mix_with_others_request: RequestCapability,
     pub start_visualizer_request: RequestCapability,
     pub stop_visualizer_request: RequestCapability,
-    pub resize_visualizer_request: RequestCapability,
-    pub set_visualizer_preset_dirs_request: RequestCapability,
     pub set_visualizer_accent_request: RequestCapability,
     pub set_visualizer_visible_request: RequestCapability,
+    pub set_visualizer_viewport_request: RequestCapability,
     pub load_visualizer_preset_request: RequestCapability,
     pub next_visualizer_preset_request: RequestCapability,
     pub previous_visualizer_preset_request: RequestCapability,
     pub random_visualizer_preset_request: RequestCapability,
-    pub import_visualizer_scene_request: RequestCapability,
-    pub remove_visualizer_scene_request: RequestCapability,
     pub set_visualizer_scenes_request: RequestCapability,
     pub set_visualizer_log_request: RequestCapability,
     pub set_visualizer_lab_request: RequestCapability,
@@ -94,7 +91,6 @@ pub struct RequestCapabilities {
     pub visualizer_status_request: RequestCapability,
     pub list_visualizer_presets_request: RequestCapability,
     pub list_visualizer_credits_request: RequestCapability,
-    pub visualizer_texture_shown_request: RequestCapability,
     pub sfx_play_request: RequestCapability,
     pub if_analyze_exists_request: RequestCapability,
     pub get_analyze_count_request: RequestCapability,
@@ -157,6 +153,8 @@ pub struct RequestCapabilities {
     pub list_clients_request: RequestCapability,
     pub list_paired_servers_request: RequestCapability,
     pub get_ssl_certificate_fingerprint_request: RequestCapability,
+    pub get_device_alias_request: RequestCapability,
+    pub set_device_alias_request: RequestCapability,
     pub get_open_library_request: RequestCapability,
     pub add_trusted_server_request: RequestCapability,
     pub remove_trusted_client_request: RequestCapability,
@@ -197,15 +195,22 @@ pub struct RequestCapabilities {
     pub empty_library_cleanup_request: RequestCapability,
     pub relayed_load_resolved_items_request: RequestCapability,
     pub relayed_playlist_revision_request: RequestCapability,
+    pub get_online_lyrics_request: RequestCapability,
+    pub build_collection_m3u8_request: RequestCapability,
+    pub compact_library_database_request: RequestCapability,
+    pub character_command_request: RequestCapability,
+    pub character_status_request: RequestCapability,
 }
 
 impl RequestCapabilities {
     /// How many fields at the end of a snapshot a paired device of an older build may leave
     /// out: those appended since protocol 2.0, the two artist page requests of 2.1, the request
     /// that pauses and reports what it stopped, the three service library requests and the one
-    /// that allows a service library to look lyrics up online, the two local handoff controls,
-    /// the local empty-folder cleanup request, and the two relayed control requests.
-    const APPENDED_SINCE_2_0: usize = 12;
+    /// that toggles online lyrics, the two local handoff controls, the local empty-folder cleanup
+    /// request, the two relayed control requests, the request that reads the online lyrics
+    /// setting, the collection export request, the local database maintenance request, and the two
+    /// desktop assistant requests.
+    const APPENDED_SINCE_2_0: usize = 17;
 
     /// Reads a snapshot a paired device sent. A device of an older build ends it before the
     /// fields appended since, so those are read as refused for a device too old to answer them.
@@ -303,7 +308,7 @@ mod tests {
     -> Result<()> {
         let (current, full) = current()?;
         // A device of 2.0 sends the same snapshot without the fields appended since.
-        let appended = rinf::serialize(&(
+        let appended = rinf::serialize(&[
             current.fetch_artist_page_request,
             current.fetch_artist_section_albums_request,
             current.pause_reporting_request,
@@ -316,7 +321,12 @@ mod tests {
             current.empty_library_cleanup_request,
             current.relayed_load_resolved_items_request,
             current.relayed_playlist_revision_request,
-        ))?;
+            current.get_online_lyrics_request,
+            current.build_collection_m3u8_request,
+            current.compact_library_database_request,
+            current.character_command_request,
+            current.character_status_request,
+        ])?;
         let old = &full[..full.len() - appended.len()];
 
         assert_eq!(
@@ -334,6 +344,11 @@ mod tests {
                 empty_library_cleanup_request: TOO_OLD,
                 relayed_load_resolved_items_request: TOO_OLD,
                 relayed_playlist_revision_request: TOO_OLD,
+                get_online_lyrics_request: TOO_OLD,
+                build_collection_m3u8_request: TOO_OLD,
+                compact_library_database_request: TOO_OLD,
+                character_command_request: TOO_OLD,
+                character_status_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -361,6 +376,11 @@ mod tests {
             current.empty_library_cleanup_request,
             current.relayed_load_resolved_items_request,
             current.relayed_playlist_revision_request,
+            current.get_online_lyrics_request,
+            current.build_collection_m3u8_request,
+            current.compact_library_database_request,
+            current.character_command_request,
+            current.character_status_request,
         ))?;
         let old = &full[..full.len() - appended.len()];
 
@@ -376,6 +396,11 @@ mod tests {
                 empty_library_cleanup_request: TOO_OLD,
                 relayed_load_resolved_items_request: TOO_OLD,
                 relayed_playlist_revision_request: TOO_OLD,
+                get_online_lyrics_request: TOO_OLD,
+                build_collection_m3u8_request: TOO_OLD,
+                compact_library_database_request: TOO_OLD,
+                character_command_request: TOO_OLD,
+                character_status_request: TOO_OLD,
                 ..current.clone()
             }
         );
@@ -437,6 +462,26 @@ mod tests {
             },
             RequestCapabilities {
                 relayed_playlist_revision_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                get_online_lyrics_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                build_collection_m3u8_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                compact_library_database_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                character_command_request: refused,
+                ..current.clone()
+            },
+            RequestCapabilities {
+                character_status_request: refused,
                 ..current.clone()
             },
         ];

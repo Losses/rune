@@ -21,7 +21,6 @@ use uuid::Uuid;
 use super::*;
 use crate::request_error::{classify, request_failure_cause};
 use crate::service::lists::lists_folder;
-use crate::service::lrclib::fake::FakeLrclib;
 use crate::service::registry::{Clock, SystemClock};
 use crate::service::store::ListStore;
 use crate::test_wait::wait_until;
@@ -107,11 +106,6 @@ fn tokens() -> Tokens {
     Tokens::new(DEVELOPER_TOKEN, USER_TOKEN).unwrap()
 }
 
-/// Lyrics looked up at a database of the test's own, which answers nothing until told to.
-fn no_lyrics() -> Lrclib {
-    Arc::new(FakeLrclib::default()).lrclib()
-}
-
 fn tokens_of(user: &str) -> Tokens {
     Tokens::new(DEVELOPER_TOKEN, user).unwrap()
 }
@@ -134,7 +128,6 @@ fn bound_in(fixtures: &FixtureServer, dir: &Path, library_id: Uuid) -> Bound {
         dir,
         told.clone(),
         clock.clone(),
-        no_lyrics(),
     );
     Bound {
         binding,
@@ -161,7 +154,6 @@ fn unserved() -> (TempDir, Arc<AppleMusicBinding>, Arc<Counted>) {
         dir.path(),
         counted.clone(),
         Arc::new(SystemClock),
-        no_lyrics(),
     );
     (dir, binding, counted)
 }
@@ -507,6 +499,64 @@ async fn refused_requests_with_working_tokens_are_not_an_expired_sign_in() {
     unavailable(binding.artists().await);
     unavailable(binding.albums().await);
     assert_eq!(fixtures.seen_for("GET", "/v1/me/storefront").len(), 2);
+}
+
+#[test]
+fn auth_probe_diagnostics_report_status_and_probe_outcome_without_misleading_copy() {
+    let (outcome, warning) = classify_auth_probe(401, None);
+    assert_eq!(outcome, AppleError::Refused);
+    assert!(warning.contains("HTTP 401"), "{warning}");
+    assert!(warning.contains("/v1/me/storefront"), "{warning}");
+    assert!(warning.contains("succeeded"), "{warning}");
+    assert!(warning.contains("Refused"), "{warning}");
+
+    let (outcome, warning) = classify_auth_probe(403, Some(&AppleApiError::Forbidden));
+    assert_eq!(outcome, AppleError::SignedOut);
+    assert!(warning.contains("HTTP 403"), "{warning}");
+    assert!(warning.contains("/v1/me/storefront"), "{warning}");
+    assert!(warning.contains("SignedOut"), "{warning}");
+
+    let (outcome, warning) = classify_auth_probe(401, Some(&AppleApiError::Unauthorized));
+    assert_eq!(outcome, AppleError::SignedOut);
+    assert!(warning.contains("HTTP 401"), "{warning}");
+    assert!(warning.contains("SignedOut"), "{warning}");
+
+    let (outcome, warning) = classify_auth_probe(
+        401,
+        Some(&AppleApiError::Server {
+            status: 503,
+            errors: vec![
+                apple_music::ApiError {
+                    id: None,
+                    status: Some("503".into()),
+                    code: Some("40100".into()),
+                    title: Some("SECRET_TITLE_DO_NOT_LOG".into()),
+                    detail: Some("SECRET_DETAIL_TOKEN_VALUE".into()),
+                },
+                apple_music::ApiError {
+                    id: None,
+                    status: None,
+                    code: Some("eyJhbGciOiJFUzI1NiJ9.secret-jwt.sig".into()),
+                    title: None,
+                    detail: None,
+                },
+            ],
+        }),
+    );
+    assert_eq!(outcome, AppleError::Refused);
+    assert!(warning.contains("HTTP 401"), "{warning}");
+    assert!(warning.contains("status 503"), "{warning}");
+    assert!(warning.contains("40100"), "{warning}");
+    assert!(warning.contains("Refused"), "{warning}");
+    assert!(!warning.contains("SECRET_TITLE"), "{warning}");
+    assert!(!warning.contains("SECRET_DETAIL"), "{warning}");
+    assert!(!warning.contains("eyJhbGciOiJFUzI1NiJ9"), "{warning}");
+
+    assert_eq!(
+        REFUSED_REQUEST_REASON,
+        "Apple refused this request (storefront probe did not reject the tokens)"
+    );
+    assert!(!REFUSED_REQUEST_REASON.contains("refused the tokens"));
 }
 
 #[tokio::test]
@@ -1321,14 +1371,13 @@ async fn an_old_list_is_given_at_once_and_only_one_that_changed_is_told() {
 async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once() {
     let fixtures = FixtureServer::start().await;
     serve_albums(&fixtures);
-    let (
-        _dir,
-        Bound {
-            binding,
-            told,
-            clock,
-        },
-    ) = signed_in(&fixtures);
+    let _dir = tempfile::tempdir().unwrap();
+    let Bound {
+        binding,
+        told,
+        clock,
+    } = bound_in(&fixtures, _dir.path(), Uuid::new_v4());
+    binding.tokens.replace(Some(tokens()));
     let reads = || fixtures.seen_for("GET", "/v1/me/library/albums").len();
     assert_eq!(binding.albums().await.unwrap().len(), 3);
 
@@ -1338,8 +1387,19 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
         ALBUMS_PAGE,
         Reply::fixture_status(503, "error_server.json"),
     );
+    // Each attempt is slow, so the failed read takes more than a second in all, as on a loaded
+    // runner.
+    fixtures.delay("GET", "/v1/me/library/albums", Duration::from_millis(300));
+    // In real time, before the failed read starts.
+    let began = Instant::now();
     assert_eq!(binding.albums().await.unwrap().len(), 3);
-    until(|| reads() > 1).await;
+    // The failed read runs its whole retry policy (five attempts) before it ends. Wait until
+    // that failure is in the list's cooldown, not merely until its last request reached Apple.
+    until(|| binding.lists.albums.is_cooling_down()).await;
+    // The minute counts from when the read failed: the test's clock when it began, which stands
+    // still, plus the real time the read took, which a loaded runner makes long.
+    let took = began.elapsed();
+    assert_eq!(reads(), 6);
     // Once the failed read has ended, asking again starts no other for a minute.
     tokio_time::sleep(Duration::from_millis(300)).await;
     let failed = reads();
@@ -1350,7 +1410,7 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
     assert_eq!(reads(), failed);
 
     // After that minute the next call reads again.
-    clock.advance(Duration::from_secs(61));
+    clock.advance(Duration::from_secs(61) + took);
     assert_eq!(binding.albums().await.unwrap().len(), 3);
     until(|| reads() > failed).await;
     assert_eq!(told.told(), 0);
@@ -1652,7 +1712,6 @@ async fn every_unknown_song_is_read_and_answered_past_the_cache_bound() {
         dir.path(),
         Arc::new(Counted::default()),
         Arc::new(SystemClock),
-        no_lyrics(),
     );
     binding.sign_in(tokens());
     let wanted = MAX_FETCHED_TRACKS + 500;
@@ -1841,23 +1900,18 @@ fn the_songs_of_catalog_collections_are_kept_within_their_bounds_least_used_firs
 }
 
 #[tokio::test]
-async fn kept_lyrics_survive_a_restart_and_a_sign_out() {
+async fn kept_online_lyrics_survive_a_restart() {
+    use crate::service::lrclib::{OnlineLyrics, fake::FakeLrclib};
     use crate::service::online_lyrics::{kept_lyrics_folder, set_allowed};
 
     let dir = tempfile::tempdir().unwrap();
-    let library_id = Uuid::new_v4();
-    set_allowed(dir.path(), library_id, true).unwrap();
-    let made = |lyrics: &Arc<FakeLrclib>| {
-        AppleMusicBinding::new(
-            library_id,
-            AppleMusicClient::new,
-            dir.path(),
-            Arc::new(Counted::default()),
-            Arc::new(SystemClock),
-            lyrics.lrclib(),
-        )
+    set_allowed(dir.path(), true).unwrap();
+    let song = SongQuery {
+        title: "Kept".into(),
+        artist: "Artist".into(),
+        album: Some("Album".into()),
+        duration: Some(Duration::from_secs(200)),
     };
-    let song: LibrarySong = serde_json::from_value(library_song("i.lyrics", "Kept")).unwrap();
     let first_lrclib = Arc::new(FakeLrclib::default());
     first_lrclib.answer(
         "/api/get",
@@ -1866,25 +1920,14 @@ async fn kept_lyrics_survive_a_restart_and_a_sign_out() {
             r#"{"instrumental":false,"plainLyrics":"one","syncedLyrics":null}"#,
         )),
     );
-    let first = made(&first_lrclib);
-    assert!(first.looks_up_lyrics());
-    assert!(
-        first
-            .lyrics_of("i.lyrics", SongRef::Library(&song))
-            .await
-            .is_some()
-    );
-    let kept = kept_lyrics_folder(dir.path(), library_id).join("lyrics.json");
+    let first = OnlineLyrics::new(dir.path(), first_lrclib.lrclib(), Arc::new(SystemClock));
+    assert!(first.allowed());
+    assert!(first.lyrics_of(&song).await.is_some());
+    let kept = kept_lyrics_folder(dir.path()).join("lyrics.json");
     until(|| kept.exists()).await;
-    // Signing out clears the lists, not the lyrics, which belong to no account.
-    first.sign_out();
+
     let gone = Arc::new(FakeLrclib::default());
-    let second = made(&gone);
-    assert!(
-        second
-            .lyrics_of("i.lyrics", SongRef::Library(&song))
-            .await
-            .is_some()
-    );
+    let second = OnlineLyrics::new(dir.path(), gone.lrclib(), Arc::new(SystemClock));
+    assert!(second.lyrics_of(&song).await.is_some());
     assert!(gone.asked().is_empty());
 }

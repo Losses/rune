@@ -114,16 +114,20 @@
   "@axiomDesign": {
     "description": "支持本項目的設計研究機構。您應保留原名，不作翻譯。"
   },
-  "computingDevice": "計算設備",
-  "@computingDevice": {
-    "description": "一個設置條目標題，允許用戶選擇負責執行音訊分析任務的硬體設備。"
-  },
-  "computingDeviceSubtitle": "選擇 GPU 或 CPU 以獲得更快或更高效的處理。",
-  "@computingDeviceSubtitle": {},
   "gpu": "GPU",
   "@gpu": {},
-  "cpu": "CPU",
-  "@cpu": {},
+  "gpuScore": "GPU 性能分數",
+  "@gpuScore": {},
+  "gpuTier": "GPU 性能檔位",
+  "@gpuTier": {},
+  "gpuTierValue": "第 {tier} 檔",
+  "@gpuTierValue": {
+    "placeholders": {
+      "tier": {
+        "type": "int"
+      }
+    }
+  },
   "performanceLevel": "性能水平",
   "@performanceLevel": {},
   "performanceLevelSubtitle": "選擇要同時執行的任務量。",
@@ -247,6 +251,10 @@
   "albumCoversCollected": " 張專輯封面已收集",
   "@albumCoversCollected": {
     "description": "掃描等待界面上的提示文字，告知用戶已掃描到多少張專輯封面。"
+  },
+  "tracksIndexedReconciling": " 首曲目已索引，正在整合媒體庫",
+  "@tracksIndexedReconciling": {
+    "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
   },
   "editPlaylist": "編輯播放列表",
   "@editPlaylist": {
@@ -1288,6 +1296,18 @@
   "@removeTrustSubtitle": {
     "description": "說明刪除行為會移除所有歷史狀態，並需要重新註冊。如更自然可使用“清除記錄”等表達，但應與“移除權限”保持一致。"
   },
+  "storagePermissionTitle": "需要權限",
+  "@storagePermissionTitle": {
+    "description": "Android 不會彈出授權視窗、需要使用者到應用程式設定中授權時，所顯示對話框的標題。"
+  },
+  "storagePermissionMedia": "Rune 需要讀取本機音訊檔案的權限，才能建立與播放本機媒體庫。請到設定中允許後再試一次。",
+  "@storagePermissionMedia": {
+    "description": "說明為何需要音訊媒體讀取權限，以及該權限必須在應用程式設定中授予。"
+  },
+  "storagePermissionAllFiles": "Rune 需要「所有檔案存取」權限，才能讀取本機上的媒體庫資料夾。請到設定中允許後再試一次。",
+  "@storagePermissionAllFiles": {
+    "description": "說明為何需要所有檔案存取權限，以及該權限必須在應用程式設定中授予。"
+  },
   "pairingTitle": "設備配對",
   "@pairingTitle": {
     "description": "用於安全配對對話框的標題。應突出雙向認證過程。"
@@ -1389,44 +1409,6 @@
   "visualizerScenesSubtitle": "查看封面牆選單提供的場景。拖曳以重新排序。",
   "@visualizerScenesSubtitle": {
     "description": "視覺化場景設置項的副標題。"
-  },
-  "visualizerSceneImported": "已匯入 {name}",
-  "@visualizerSceneImported": {
-    "description": "匯入視覺化場景檔案後的通知。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerSceneImportFailed": "無法匯入 {name}",
-  "@visualizerSceneImportFailed": {
-    "description": "檔案不是視覺化場景時的通知，下方附英文原因。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
-  },
-  "visualizerNoAnswer": "視覺化效果沒有回應",
-  "@visualizerNoAnswer": {
-    "description": "視覺化效果沒有答覆時，顯示在場景匯入失敗下方的原因。"
-  },
-  "visualizerDeleteScene": "刪除場景",
-  "@visualizerDeleteScene": {
-    "description": "刪除已匯入的視覺化場景的按鈕與對話框標題。"
-  },
-  "visualizerDeleteSceneConfirm": "刪除 {name}？重新匯入它的場景檔案即可恢復。",
-  "@visualizerDeleteSceneConfirm": {
-    "description": "確認刪除已匯入視覺化場景的對話框正文。",
-    "placeholders": {
-      "name": {
-        "type": "String",
-        "example": "Night Drive"
-      }
-    }
   },
   "visualizer": "視覺化",
   "@visualizer": {
@@ -1644,6 +1626,25 @@
   "requestPublicKeyMismatch": "設備密鑰與指紋不匹配。",
   "requestRegistrationConflict": "此指纹對應的設備已注册",
   "peerMetadataSyncRetrying": "資料庫同步中斷，正在重試…",
+  "peerMetadataSyncProgress": "正在同步 {applied} / {total} 個項目",
+  "@peerMetadataSyncProgress": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "peerMetadataSyncApplied": "正在同步 {applied} 個項目",
+  "@peerMetadataSyncApplied": {
+    "placeholders": {
+      "applied": {
+        "type": "int"
+      }
+    }
+  },
   "remoteLibraryReconnecting": "正在重新連接到 {alias}…",
   "@remoteLibraryReconnecting": {
     "placeholders": {
@@ -1736,6 +1737,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
+  "syncingRemoteLibrary": "正在同步远端 Rune 媒体库",
   "shareLibraryModeSubtitle": "Rune 會將您的媒體索引儲存在哪裡？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1883,6 +1885,91 @@
   "recentlyPlayed": "最近播放",
   "forYou": "為您推薦",
   "mixesLibraryHomeSubtitle": "發現為您推薦的 Mix 和您保存的 Mix",
-  "onlineLyricsNotice": "此媒體庫歌曲的歌詞來自 LRCLIB（lrclib.net），這是一個免費、開放的歌詞資料庫。開啟後，Rune 會將每首歌曲的標題、藝術家、專輯和時長發送給 LRCLIB 以查找歌詞，不會發送其他任何資訊。",
-  "lookUpLyricsOnLrclib": "在 LRCLIB 上查找歌詞"
+  "onlineLyrics": "線上歌詞",
+  "onlineLyricsSubtitle": "曲目本身沒有歌詞時從 LRCLIB（lrclib.net）查找歌詞。會發送每首曲目的標題、藝術家、專輯和時長，不會發送其他資訊。",
+  "mediaServerPortInUse": "連接埠 {port} 已被其他應用程式或 Rune 視窗使用。關閉該程式後，再重新開啟媒體伺服器。",
+  "mediaServerStartFailed": "媒體伺服器無法啟動。請檢查網路設定，然後重試。",
+  "broadcastPortInUse": "連接埠 {port} 已被其他應用程式使用，無法在區域網路廣播此裝置。其他裝置仍可透過位址連線。關閉該應用程式後，再重新開啟廣播。",
+  "broadcastStartFailed": "無法在區域網路廣播此裝置。請檢查網路連線，然後重試。",
+  "databaseMaintenance": "資料庫維護",
+  "@databaseMaintenance": {
+    "description": "壓縮並清理音樂庫資料庫的實驗室設定卡片標題。"
+  },
+  "databaseMaintenanceDescription": "縮小過大的封面圖片、精簡舊式中繼資料來源紀錄，並回收資料庫未使用的空間。可隨時重複執行；未來的清理程序也會在此執行。",
+  "@databaseMaintenanceDescription": {
+    "description": "實驗室設定中資料庫維護卡片的說明。"
+  },
+  "databaseMaintenanceRun": "執行維護",
+  "@databaseMaintenanceRun": {
+    "description": "啟動資料庫維護程序的按鈕。"
+  },
+  "databaseMaintenanceRunning": "正在執行維護...",
+  "@databaseMaintenanceRunning": {
+    "description": "資料庫維護執行期間顯示的進度文字。"
+  },
+  "databaseMaintenanceResult": "已最佳化封面：{covers}\n已精簡中繼資料列：{provenance}\n資料庫大小：{before} → {after}",
+  "@databaseMaintenanceResult": {
+    "description": "維護完成後顯示的摘要：封面數、精簡的中繼資料列數，以及前後的資料庫大小。",
+    "placeholders": {
+      "covers": {
+        "type": "int"
+      },
+      "provenance": {
+        "type": "int"
+      },
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      }
+    }
+  },
+  "databaseMaintenanceVacuumed": "已使用 VACUUM 回收未使用空間。",
+  "@databaseMaintenanceVacuumed": {
+    "description": "執行 VACUUM 時附加至維護結果的文字。"
+  },
+  "databaseMaintenanceVacuumSkipped": "已略過 VACUUM，部分未使用空間可能仍保留。",
+  "@databaseMaintenanceVacuumSkipped": {
+    "description": "未執行 VACUUM 時附加至維護結果的文字。"
+  },
+  "syncBatteryOptimizationTitle": "讓同步在背景繼續執行",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Android 上媒體庫掃描或複本同步執行時，提供電池最佳化豁免的對話框標題。"
+  },
+  "syncBatteryOptimizationMessage": "Rune 離開前景後，Android 可能會停止媒體庫掃描與複本同步。請將 Rune 排除於電池最佳化之外，讓它們在螢幕關閉時繼續執行。",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Android 上提供電池最佳化豁免的對話框說明。"
+  },
+  "syncBatteryOptimizationAllow": "允許",
+  "@syncBatteryOptimizationAllow": {
+    "description": "開啟系統畫面、要求將 Rune 排除於電池最佳化之外的按鈕。"
+  },
+  "syncInterruptedTitle": "背景同步已停止",
+  "@syncInterruptedTitle": {
+    "description": "Android 拒絕或結束背景同步服務時顯示的對話框標題。"
+  },
+  "syncInterruptedRefused": "Android 不允許 Rune 在背景繼續同步。請回到 Rune 前景以繼續，或將 Rune 排除於電池最佳化之外。",
+  "@syncInterruptedRefused": {
+    "description": "Android 拒絕讓同步服務在前景執行時顯示的說明。"
+  },
+  "syncInterruptedTimeout": "Android 已達每日資料同步時間上限，結束了背景同步。回到 Rune 前景後上限會重設。",
+  "@syncInterruptedTimeout": {
+    "description": "Android 依資料同步時間上限結束同步服務時顯示的說明。"
+  },
+  "assistantNothingPlaying": "現在沒有播放任何曲目。",
+  "assistantOptionsPrompt": "你想讓我做什麼？",
+  "assistantOptionDance": "隨著音樂跳舞",
+  "assistantOptionNap": "睡個午覺",
+  "assistantOptionAnnounce": "播報曲目變更",
+  "assistantAnnounceTrack": "正在播放：{artist} 的 {title}",
+  "assistantAnnounceTrackNoArtist": "正在播放：{title}",
+  "assistant": "助理",
+  "assistantSubtitle": "播放器旁的桌面助理。",
+  "assistantEnable": "顯示桌面助理",
+  "assistantEnableSubtitle": "一個透明視窗，讓角色在一旁看著音樂。",
+  "assistantCharacter": "角色",
+  "assistantCharacterSubtitle": "助理視窗繪製的角色。",
+  "assistantAnnounce": "播報曲目變更",
+  "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。"
 }

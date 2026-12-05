@@ -40,7 +40,6 @@ import 'package:rune/screens/settings_neighbors/utils/show_edit_device_informati
 import 'package:rune/screens/settings_neighbors/utils/show_fingerprint_quiz_dialog.dart';
 import 'package:rune/screens/settings_neighbors/utils/show_server_status_dialog.dart';
 import 'package:rune/screens/settings_neighbors/widgets/search_remote_device_dialog.dart';
-import 'package:rune/screens/settings_theme/widgets/visualizer_scenes_setting.dart';
 import 'package:rune/utils/api/run_fs_self_test.dart';
 import 'package:rune/utils/context_menu/offline_selection.dart';
 import 'package:rune/utils/dialogs/show_group_list_dialog.dart';
@@ -308,8 +307,10 @@ void main() {
                 added: false,
                 connection: DeviceConnectionLevel.view,
                 sync: DeviceSyncLevel.pull,
+                kind: PeerLibraryKind.native,
               ),
             ],
+            canControl: false,
           ),
           addLibrary: (_, _) async =>
               const AddRemoteLibraryResponse(recordId: ''),
@@ -552,10 +553,8 @@ void main() {
         ],
         afterRestore: (tester) async {
           await tester.tap(find.widgetWithText(FilledButton, 'Edit'));
-          await tester.pump();
-          expect(broadcast.deviceAlias, 'typed text');
-          await tester.tap(find.widgetWithText(Button, 'Cancel'));
           await tester.pumpAndSettle();
+          expect(broadcast.deviceAlias, 'typed text');
           expect(find.text('Edit device information'), findsNothing);
         },
       );
@@ -742,10 +741,11 @@ void main() {
       retainedTexts: const [
         'Filesystem self-test',
         'All filesystem layers passed.',
-        'Dart file I/O · 12 ms',
+        'Dart file I/O',
+        '12 ms',
       ],
       afterRestore: (tester) async {
-        await tester.tap(find.text('Dart file I/O · 12 ms'));
+        await tester.tap(find.text('Dart file I/O'));
         await tester.pumpAndSettle();
         expect(find.text('Wrote and read a 1 MiB file.'), findsOneWidget);
         await tester.tap(find.widgetWithText(Button, 'Close'));
@@ -827,28 +827,6 @@ void main() {
         await tester.tap(find.widgetWithText(FilledButton, 'Confirm'));
         await tester.pumpAndSettle();
         expect(result, isFalse);
-      },
-    );
-  });
-
-  testWidgets('the scene delete confirmation survives the window shrinking', (
-    tester,
-  ) async {
-    await _survivesShrinking(
-      tester,
-      (context) => showDeleteSceneDialog(context, 'Aurora'),
-      hasField: false,
-      controls: [
-        find.widgetWithText(FilledButton, 'Delete'),
-        find.widgetWithText(Button, 'Cancel'),
-      ],
-      retainedTexts: const [
-        'Delete Aurora? Import its scene file again to get it back.',
-      ],
-      afterRestore: (tester) async {
-        await tester.tap(find.widgetWithText(Button, 'Cancel'));
-        await tester.pumpAndSettle();
-        expect(find.textContaining('Delete Aurora?'), findsNothing);
       },
     );
   });

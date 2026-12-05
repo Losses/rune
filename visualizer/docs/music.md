@@ -315,6 +315,7 @@ Each source has a value and, if it is an event, a count of events this frame (th
 | `low` `mid` `high` | value | A B C | The percussive onset envelopes (kick, snare, hat): they jump to an onset's strength and decay |
 | `cue_in` `section` `section_label` `section_energy` `next_energy` | value | A B | Chart signals. `section` is the chart's index of the section (0, 1, 2, ... down the song: every section has its own number), `section_label` the kind of section (the same number for every chorus) |
 | `band_low` `band_mid` `band_high` | value | A B C | The smoothed bands |
+| `local_time` | value | A B C | The hours since local midnight on the device's clock (0 to 24). It is -1 until the app tells it (`Visualizer::set_local_time`; the hub reads the device's clock). It does not come from the music: a sky that follows the listener's day reads it. A song's plan does not have it |
 | `moment.strong` `moment.medium` | event | A B, and A B C | The moments that play effects (`src/moments.rs`): a lift, and another section start or an impact |
 
 ### How

@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
@@ -119,11 +121,30 @@ void main() {
       expect(tester.getSize(find.byType(LabScenePreview)).height, 100);
     });
 
+    ui.Image makeTestImage() {
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      canvas.drawRect(
+        const Rect.fromLTWH(0, 0, 16, 9),
+        ui.Paint()..color = const Color(0xFFFF0000),
+      );
+      final picture = recorder.endRecording();
+      try {
+        return picture.toImageSync(16, 9);
+      } finally {
+        picture.dispose();
+      }
+    }
+
     testWidgets('given a width, the picture fits whole on black', (
       tester,
     ) async {
-      controller.textureId.value = 7;
-      addTearDown(() => controller.textureId.value = null);
+      final img = makeTestImage();
+      controller.previewImage.value = img;
+      addTearDown(() {
+        controller.previewImage.value = null;
+        img.dispose();
+      });
       await tester.pumpWidget(
         FluentApp(
           home: Align(
@@ -143,7 +164,7 @@ void main() {
       final shown = tester.getRect(find.byType(LabScenePreview));
       expect(shown.size, const Size(400, 160));
       // 16:9 at 160 px high, in the middle, black on both sides.
-      final picture = tester.getRect(find.byType(Texture));
+      final picture = tester.getRect(find.byType(RawImage));
       expect(picture.height, 160);
       expect(picture.width, closeTo(160 * 16 / 9, 0.01));
       expect(picture.center.dx, closeTo(shown.center.dx, 0.01));
@@ -164,21 +185,25 @@ void main() {
           ),
         ),
       );
-      expect(tester.getSize(find.byType(Texture)).width, 160);
-      expect(tester.getSize(find.byType(Texture)).height, closeTo(90, 0.01));
+      expect(tester.getSize(find.byType(RawImage)).width, 160);
+      expect(tester.getSize(find.byType(RawImage)).height, closeTo(90, 0.01));
     });
 
     testWidgets('a texture fills the picture exactly', (tester) async {
-      controller.textureId.value = 7;
-      addTearDown(() => controller.textureId.value = null);
+      final img = makeTestImage();
+      controller.previewImage.value = img;
+      addTearDown(() {
+        controller.previewImage.value = null;
+        img.dispose();
+      });
       await tester.pumpWidget(
         picture((child) => SizedBox(height: 120, child: child)),
       );
       expect(
-        tester.getSize(find.byType(Texture)),
+        tester.getSize(find.byType(RawImage)),
         tester.getSize(find.byType(LabScenePreview)),
       );
-      controller.textureId.value = null;
+      controller.previewImage.value = null;
     });
   });
 

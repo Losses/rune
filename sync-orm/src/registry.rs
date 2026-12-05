@@ -1,5 +1,7 @@
 //! Generate protocol dispatch from a single collection registration.
 
+use crate::row_policy::{EncodedRow, RowMapping, RowPolicy};
+use sea_orm::{DatabaseTransaction, DbErr, EntityTrait};
 use std::marker;
 use sync::protocol;
 use sync::protocol::SyncError;
@@ -181,6 +183,70 @@ macro_rules! row_registry {
                     $($collection::$variant => Ok($crate::row_policy::RowPolicy::<$entity, $mapping>::encode_on(db, key.id).await?.map($payload::$value)),)+
                 }
             }
+            /// Read a source value with proof of the row it was encoded from.
+            pub async fn encode_row_on<C: sea_orm::ConnectionTrait>(db: &C, key: &sync::protocol::ObjectKey<Self>) -> Result<Option<$crate::registry::EncodedSource<Self>>, sea_orm::DbErr> {
+                match key.collection {
+                    $($collection::$variant => {
+                        let Some(encoded) = $crate::row_policy::RowPolicy::<$entity, $mapping>::encode_row_on(db, key.id).await? else { return Ok(None); };
+                        Ok(Some($crate::registry::EncodedSource::<Self>::from_row::<$entity, $mapping>($collection::$variant, encoded, $payload::$value)))
+                    },)+
+                }
+            }
+            /// Run only the derived projection steps for an encoded source value.
+            pub async fn project_derived_on(db: &sea_orm::DatabaseTransaction, encoded: &$crate::registry::EncodedSource<Self>) -> Result<(), sea_orm::DbErr> {
+                encoded.project_derived_on(db).await
+            }
+            /// Read many source values with one batched encode per collection.
+            pub async fn encode_rows_on<C: sea_orm::ConnectionTrait>(db: &C, keys: &[sync::protocol::ObjectKey<Self>]) -> Result<std::collections::BTreeMap<sync::protocol::ObjectKey<Self>, $crate::registry::EncodedSource<Self>>, sea_orm::DbErr> {
+                let mut grouped: Vec<($collection, Vec<uuid::Uuid>)> = Vec::new();
+                for key in keys {
+                    if let Some((_, ids)) = grouped.iter_mut().find(|(collection, _)| *collection == key.collection) {
+                        ids.push(key.id);
+                    } else {
+                        grouped.push((key.collection, vec![key.id]));
+                    }
+                }
+                let mut result = std::collections::BTreeMap::new();
+                for (collection, ids) in grouped {
+                    match collection {
+                        $($collection::$variant => {
+                            let rows = $crate::row_policy::RowPolicy::<$entity, $mapping>::encode_rows_on(db, &ids).await?;
+                            for (id, encoded) in rows {
+                                let key = sync::protocol::ObjectKey { collection: $collection::$variant, id };
+                                result.insert(key, $crate::registry::EncodedSource::<Self>::from_row::<$entity, $mapping>($collection::$variant, encoded, $payload::$value));
+                            }
+                        })+
+                    }
+                }
+                Ok(result)
+            }
+            /// Run only the derived projection steps for a batch of encoded
+            /// source values, one batched projection per collection. Collections
+            /// are visited in first-appearance order so the caller's ordering
+            /// across collections is preserved.
+            pub async fn project_derived_batch_on(db: &sea_orm::DatabaseTransaction, encoded: &[&$crate::registry::EncodedSource<Self>]) -> Result<(), sea_orm::DbErr> {
+                let mut grouped: Vec<($collection, Vec<&$crate::registry::EncodedSource<Self>>)> = Vec::new();
+                for source in encoded {
+                    let collection = source.key().collection;
+                    if let Some((_, sources)) = grouped.iter_mut().find(|(seen, _)| *seen == collection) {
+                        sources.push(*source);
+                    } else {
+                        grouped.push((collection, vec![*source]));
+                    }
+                }
+                for (collection, sources) in grouped {
+                    match collection {
+                        $($collection::$variant => {
+                            let mut rows = Vec::with_capacity(sources.len());
+                            for source in sources {
+                                rows.push(source.encoded_row::<$entity, $mapping>().ok_or_else(|| sea_orm::DbErr::Custom("collection/encoded row mismatch".into()))?);
+                            }
+                            $crate::row_policy::RowPolicy::<$entity, $mapping>::project_derived_batch_on(db, &rows).await?;
+                        })+
+                    }
+                }
+                Ok(())
+            }
         }
     };
 }
@@ -206,6 +272,84 @@ macro_rules! row_policies {
             collections: { $( $variant => { tag: $tag, entity: $entity, mapping: $mapping, value: $value } ),+ }
         } }
     };
+}
+
+/// A registry payload read through `encode_row_on`, bound to the exact source
+/// row it was encoded from. The private projection field fixes the derived
+/// steps to that row's declaration, so callers cannot forge or redirect them.
+pub struct EncodedSource<M: protocol::SyncModel> {
+    key: protocol::ObjectKey<M>,
+    payload: M::Payload,
+    projection: Box<dyn DerivedProjection>,
+}
+
+#[async_trait::async_trait]
+trait DerivedProjection: Send + Sync {
+    async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr>;
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+struct RowProjection<E: EntityTrait, M: RowMapping<E>> {
+    encoded: EncodedRow<E, M::Payload>,
+}
+
+#[async_trait::async_trait]
+impl<E: EntityTrait + 'static, M: RowMapping<E> + 'static> DerivedProjection for RowProjection<E, M>
+where
+    M::Payload: 'static,
+{
+    async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr> {
+        RowPolicy::<E, M>::project_derived_on(tx, &self.encoded).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl<M: protocol::SyncModel> EncodedSource<M> {
+    /// Bind an unforgeable encoded row to its registry collection. The payload
+    /// wrapper is derived from the encoded value itself, never supplied apart.
+    pub fn from_row<E: EntityTrait + 'static, R: RowMapping<E> + 'static>(
+        collection: M::Collection,
+        encoded: EncodedRow<E, R::Payload>,
+        wrap: fn(R::Payload) -> M::Payload,
+    ) -> Self
+    where
+        R::Payload: 'static,
+    {
+        let key = protocol::ObjectKey {
+            collection,
+            id: encoded.id(),
+        };
+        let payload = wrap(encoded.payload().clone());
+        Self {
+            key,
+            payload,
+            projection: Box::new(RowProjection::<E, R> { encoded }),
+        }
+    }
+    pub fn key(&self) -> &protocol::ObjectKey<M> {
+        &self.key
+    }
+    pub fn payload(&self) -> &M::Payload {
+        &self.payload
+    }
+    /// Borrow the encoded row when this source was read through the given
+    /// collection mapping. Returns `None` for any other mapping.
+    pub fn encoded_row<E: EntityTrait + 'static, R: RowMapping<E> + 'static>(
+        &self,
+    ) -> Option<&EncodedRow<E, R::Payload>>
+    where
+        R::Payload: 'static,
+    {
+        self.projection
+            .as_any()
+            .downcast_ref::<RowProjection<E, R>>()
+            .map(|projection| &projection.encoded)
+    }
+    pub async fn project_derived_on(&self, tx: &DatabaseTransaction) -> Result<(), DbErr> {
+        self.projection.project_derived_on(tx).await
+    }
 }
 
 /// A generated registry can project a selected value on the caller's transaction.
