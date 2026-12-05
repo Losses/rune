@@ -146,7 +146,7 @@ Focus a field and enter text. Select 125%, then use Ctrl+0 on Windows or Linux, 
 On iPhone and iPad, select Automatic and check these cases:
 
 - Rotate the device. In portrait, an iPhone (iPhone Duo folded included) is in the zune layout. An unfolded iPhone Duo takes the iPad base and is not in zune. In landscape, every device keeps a phone layout and does not show a strip layout.
-- Change Dynamic Type from the smallest size to the largest accessibility size while the app runs. The interface grows without whole-pixel steps. The text size is the larger of `base * f` and the system text size. If the base is above 1, text at the default size is larger than the system text size. Text follows the system only when the system text size is larger than `base * f`.
+- Change Dynamic Type from the smallest size to the largest accessibility size while the app runs. The interface grows without whole-pixel steps. The text size is `max(base * min(f, s(f)), s(f))`. At the default size or smaller, text is the base times the system text size, so it is larger than the system text size when the base is above 1. Text follows the system only when the system text size is larger than `base * f`.
 - On an iPad, open Split View and change the divider. The base does not change and the layout does not fall into a strip layout.
 - Select a percentage and select Automatic again. The choice persists after a restart.
 
