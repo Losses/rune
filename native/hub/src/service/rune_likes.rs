@@ -52,6 +52,9 @@ pub(crate) struct RuneLikes {
     store: DeviceStore<StoredLike>,
     /// See `IMPORTED_EXTENSION`.
     imported_marker: PathBuf,
+    /// Runs, in a test, before a sync sets likes (see `set_many_unless_changed`).
+    #[cfg(test)]
+    before_set: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl RuneLikes {
@@ -69,7 +72,16 @@ impl RuneLikes {
         Self {
             imported_marker: path.with_extension(IMPORTED_EXTENSION),
             store: store(path),
+            #[cfg(test)]
+            before_set: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Runs `before` before each later setting of likes by a sync (see
+    /// `set_many_unless_changed`).
+    #[cfg(test)]
+    pub(crate) fn before_set(&self, before: Option<Box<dyn FnMut() + Send>>) {
+        *self.before_set.lock().unwrap() = before;
     }
 
     /// The store the likes are kept in, which a test holds to make a write wait.
@@ -151,18 +163,24 @@ impl RuneLikes {
     /// Sets each of `songs` as `set_many` does, unless what the store holds of it, under any of
     /// its keys, is no longer what `before`, a list of the store read earlier, held: a song the
     /// user decided about since keeps what the user made of it. Answers, for each song, whether
-    /// it was set.
+    /// it was set. Nothing is set once the moment `fence` stands for is not the one, which fails
+    /// (see `DeviceStore::change_fenced`).
     pub(crate) async fn set_many_unless_changed(
         &self,
         songs: Vec<(Vec<String>, bool)>,
         before: &Arc<Vec<StoredLike>>,
+        fence: WriteFence,
     ) -> Result<Vec<bool>> {
         if songs.is_empty() {
             return Ok(Vec::new());
         }
+        #[cfg(test)]
+        if let Some(run) = self.before_set.lock().unwrap().as_mut() {
+            run();
+        }
         let before = Arc::clone(before);
         self.store
-            .change(move |likes| {
+            .change_fenced(fence, move |likes| {
                 Ok(songs
                     .into_iter()
                     .map(|(keys, liked)| {
@@ -180,7 +198,8 @@ impl RuneLikes {
                     })
                     .collect())
             })
-            .await
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("The Rune likes were not written, as another signed in"))
     }
 
     /// Likes the songs `songs`, given oldest first, that the store never heard of, as older than

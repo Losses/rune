@@ -383,10 +383,7 @@ impl RunePlaylists {
     }
 
     /// Keeps a playlist imported from the service's playlist `from`, with `tracks` and what was
-    /// known of each in order, unless one imported from it is kept already or was brought in and
-    /// removed since (see `IMPORTS_EXTENSION`). The playlist is written whole, so an import cut
-    /// short keeps all of it or none. Answers whether it was made. The playlists of an import
-    /// come in one after another.
+    /// known of each in order, as `bring_in` does. Answers whether it was made.
     #[cfg(test)]
     pub(crate) async fn import(
         &self,
@@ -395,44 +392,6 @@ impl RunePlaylists {
         from: &str,
         tracks: Vec<(String, TrackAbout)>,
     ) -> Result<bool> {
-        Ok(self
-            .bring_in(name, group, from, tracks, None)
-            .await?
-            .is_some())
-    }
-
-    /// Keeps a playlist imported from the service's playlist `from` as `import` does, and
-    /// answers it, or None when it was not made; under `fence`, when told (see `change_under`).
-    pub(crate) async fn bring_in(
-        &self,
-        name: &str,
-        group: &str,
-        from: &str,
-        tracks: Vec<(String, TrackAbout)>,
-        fence: Option<WriteFence>,
-    ) -> Result<Option<StoredPlaylist>> {
-        self.bring_in_as(
-            &Uuid::new_v4().to_string(),
-            name,
-            group,
-            from,
-            tracks,
-            fence,
-        )
-        .await
-    }
-
-    /// Keeps a playlist imported from the service's playlist `from` as `bring_in` does, with
-    /// the id `id`, which a caller noted before it was made.
-    pub(crate) async fn bring_in_as(
-        &self,
-        id: &str,
-        name: &str,
-        group: &str,
-        from: &str,
-        tracks: Vec<(String, TrackAbout)>,
-        fence: Option<WriteFence>,
-    ) -> Result<Option<StoredPlaylist>> {
         let entries = tracks
             .into_iter()
             .map(|(track, about)| StoredEntry {
@@ -441,29 +400,33 @@ impl RunePlaylists {
                 about,
             })
             .collect();
-        self.bring_in_entries(id, name, group, from, entries, fence)
-            .await
-    }
-
-    /// Keeps a playlist imported from the service's playlist `from` as `bring_in_as` does, of
-    /// the entries `entries`, whose occurrences a caller may have noted before it was made.
-    pub(crate) async fn bring_in_entries(
-        &self,
-        id: &str,
-        name: &str,
-        group: &str,
-        from: &str,
-        entries: Vec<StoredEntry>,
-        fence: Option<WriteFence>,
-    ) -> Result<Option<StoredPlaylist>> {
         let playlist = StoredPlaylist {
-            id: id.to_owned(),
+            id: Uuid::new_v4().to_string(),
             name: name.to_owned(),
             group: group.to_owned(),
             entries,
             imported_from: Some(from.to_owned()),
             merged_by: None,
         };
+        Ok(self.bring_in(playlist, None).await?.is_some())
+    }
+
+    /// Keeps `playlist`, imported from the service's playlist it names (`imported_from`), whose
+    /// id and the occurrences of whose entries a caller may have noted before it was made, unless
+    /// one imported from that playlist is kept already or was brought in and removed since (see
+    /// `IMPORTS_EXTENSION`); under `fence`, when told (see `change_under`). The playlist is
+    /// written whole, so an import cut short keeps all of it or none. Answers it, or None when it
+    /// was not made. The playlists of an import come in one after another.
+    pub(crate) async fn bring_in(
+        &self,
+        playlist: StoredPlaylist,
+        fence: Option<WriteFence>,
+    ) -> Result<Option<StoredPlaylist>> {
+        let from = playlist
+            .imported_from
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("A playlist brought in names none it came from"))?;
+        let from = from.as_str();
         let mut noted = self.noted_imports().await;
         if noted.contains(from) {
             return Ok(None);

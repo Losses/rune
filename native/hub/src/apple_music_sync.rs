@@ -1533,10 +1533,13 @@ impl<'a> SyncRun<'a> {
         if wrote_rune {
             self.check()?;
             let merge = Uuid::new_v4().to_string();
-            self.note_merging(Merging {
-                id: merge.clone(),
-                base: based(0),
-            })
+            self.note_merging(
+                Merging {
+                    id: merge.clone(),
+                    base: based(0),
+                },
+                playlist.merged_by.as_deref(),
+            )
             .await?;
             // Marked by its merge in the same write, which tells the next sync it was made.
             let written = StoredPlaylist {
@@ -1686,10 +1689,14 @@ impl<'a> SyncRun<'a> {
     /// Notes on disk, beside what the state there holds, the merge `merging` of a Rune playlist
     /// about to be written, which the next sync takes as the base of the playlist if the Rune
     /// playlist is marked as written by it, as when Rune quits before this one notes the base
-    /// (see `take_merges_made`). Merges noted before of the playlist are kept: one of them may be
-    /// the one the Rune playlist was written by, until this one notes the base.
-    async fn note_merging(&mut self, merging: Merging) -> Result<(), Stop> {
+    /// (see `take_merges_made`). Of the merges noted before of the playlist, the one the Rune
+    /// playlist is marked as written by, `written`, is kept until this one notes the base; the
+    /// others were never written, and go.
+    async fn note_merging(&mut self, merging: Merging, written: Option<&str>) -> Result<(), Stop> {
         let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
+        on_disk.merging.retain(|kept| {
+            kept.base.rune_id != merging.base.rune_id || Some(kept.id.as_str()) == written
+        });
         on_disk.merging.push(merging);
         if !state::write_under(self.binding, &on_disk, self.changes).await? {
             return Err(Stop::Interrupted);
@@ -1705,10 +1712,12 @@ impl<'a> SyncRun<'a> {
     /// what it notes in their place.
     fn take_merges_made(&mut self, rune: &[StoredPlaylist]) {
         for merging in std::mem::take(&mut self.next().merging) {
-            let made = rune.iter().any(|playlist| {
-                playlist.id == merging.base.rune_id
-                    && playlist.merged_by.as_deref() == Some(merging.id.as_str())
-            });
+            // One noted by a version before merges had ids has none, and is of no write.
+            let made = !merging.id.is_empty()
+                && rune.iter().any(|playlist| {
+                    playlist.id == merging.base.rune_id
+                        && playlist.merged_by.as_deref() == Some(merging.id.as_str())
+                });
             if made {
                 self.put_base(merging.base);
             }
@@ -1737,21 +1746,60 @@ impl<'a> SyncRun<'a> {
         };
         let name = playlist_name(apple).to_owned();
         let group = Self::apple_group(seen, apple, APPLE_MUSIC_PLAYLIST_GROUP);
-        let tracks = apple_tracks
+        let entries: Vec<StoredEntry> = apple_tracks
             .iter()
-            .map(|(track, song)| (track.clone(), track_about(track, SongRef::Library(song))))
+            .map(|(track, song)| StoredEntry {
+                occurrence: Uuid::new_v4().to_string(),
+                track: track.clone(),
+                about: track_about(track, SongRef::Library(song)),
+            })
             .collect();
+        let tracks = seen.keys.of_entries(&entries);
+        let merge = Uuid::new_v4().to_string();
+        let playlist = StoredPlaylist {
+            id: Uuid::new_v4().to_string(),
+            name: name.clone(),
+            group: group.clone(),
+            entries,
+            imported_from: Some(apple.id.clone()),
+            merged_by: Some(merge.clone()),
+        };
+        let base = PlaylistBase {
+            apple_id: apple.id.clone(),
+            rune_id: playlist.id.clone(),
+            name: name.clone(),
+            group: group.clone(),
+            rune_name: name,
+            rune_group: group,
+            can_edit: apple.can_append(),
+            apple_tracks: tracks.clone(),
+            rune_tracks: tracks,
+            rune_occurrences: playlist
+                .entries
+                .iter()
+                .map(|entry| entry.occurrence.clone())
+                .collect(),
+            appended: Vec::new(),
+            appended_occurrences: Vec::new(),
+            rune_local: Vec::new(),
+            rune_local_tracks: Vec::new(),
+            pending_import: false,
+        };
         self.check()?;
+        // Noted before it is made, as a merge is (see `note_merging`): a sync that stops once it
+        // made it still knows what both sides held then.
+        self.note_merging(
+            Merging {
+                id: merge,
+                base: base.clone(),
+            },
+            None,
+        )
+        .await?;
         let Some(made) = self
             .binding
             .rune_playlists
-            .bring_in(
-                &name,
-                &group,
-                &apple.id,
-                tracks,
-                Some(self.binding.fence(self.changes)),
-            )
+            .bring_in(playlist, Some(self.binding.fence(self.changes)))
             .await?
         else {
             // Brought in before and deleted in Rune since.
@@ -1762,29 +1810,8 @@ impl<'a> SyncRun<'a> {
         self.wrote = true;
         bump(&mut self.summary.playlists_pulled, 1);
         bump(&mut self.summary.tracks_pulled, made.entries.len());
-        let tracks = seen.keys.of_entries(&made.entries);
-        let rune_occurrences = made
-            .entries
-            .iter()
-            .map(|entry| entry.occurrence.clone())
-            .collect();
-        self.put_base(PlaylistBase {
-            apple_id: apple.id.clone(),
-            rune_id: made.id,
-            name: name.clone(),
-            group: group.clone(),
-            rune_name: name,
-            rune_group: group,
-            can_edit: apple.can_append(),
-            apple_tracks: tracks.clone(),
-            rune_tracks: tracks,
-            rune_occurrences,
-            appended: Vec::new(),
-            appended_occurrences: Vec::new(),
-            rune_local: Vec::new(),
-            rune_local_tracks: Vec::new(),
-            pending_import: false,
-        });
+        self.put_base(base);
+        self.keep_on_disk(&apple.id).await?;
         Ok(())
     }
 
@@ -2222,7 +2249,7 @@ impl<'a> SyncRun<'a> {
                 .collect();
             let set = binding
                 .rune_likes
-                .set_many_unless_changed(changes, &likes)
+                .set_many_unless_changed(changes, &likes, binding.fence(self.changes))
                 .await?;
             for ((key, _, like), set) in in_rune.into_iter().zip(set) {
                 if !set {

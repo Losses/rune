@@ -15,7 +15,7 @@ use crate::apple_music_binding::{
 };
 use crate::apple_music_sync::{self, ImportSignIn, state::SyncState};
 use crate::apple_music_translate::{APPLE_MUSIC_PLAYLIST_GROUP, track_about};
-use crate::service::rune_playlists::{StoredEntry, TrackAbout};
+use crate::service::rune_playlists::{StoredEntry, StoredPlaylist, TrackAbout};
 
 /// How many songs of the library have their ratings read in one step.
 const RATING_BATCH: usize = 400;
@@ -316,12 +316,15 @@ async fn import_playlist(
         .collect();
     let made = binding
         .rune_playlists
-        .bring_in_entries(
-            &id,
-            name,
-            APPLE_MUSIC_PLAYLIST_GROUP,
-            &playlist.id,
-            entries,
+        .bring_in(
+            StoredPlaylist {
+                id: id.clone(),
+                name: name.to_owned(),
+                group: APPLE_MUSIC_PLAYLIST_GROUP.to_owned(),
+                entries,
+                imported_from: Some(playlist.id.clone()),
+                merged_by: None,
+            },
             Some(binding.fence(sign_in.changes)),
         )
         .await

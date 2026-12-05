@@ -6723,6 +6723,106 @@ async fn a_merge_is_not_written_into_rune_once_another_signs_in() {
     );
 }
 
+/// R39 review: a sync brings in a playlist Apple made since, and Rune quits after it made the
+/// Rune playlist, before it noted the base; the user then removes `i.2` from it on Apple. The
+/// next sync knows what both sides held as the playlist came in: `i.2` goes from Rune too, and
+/// is not sent back.
+#[tokio::test]
+async fn a_playlist_brought_in_before_rune_quit_merges_from_what_came_in() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    apple.songs(vec![song("i.1", Some("101")), song("i.2", Some("102"))]);
+    let listed = vec![
+        playlist("p.road", "Road", true),
+        playlist("p.new", "New", true),
+    ];
+    apple.playlists(listed.clone());
+    apple.children("p.root", listed);
+    apple.tracks(
+        "p.new",
+        vec![song("i.1", Some("101")), song("i.2", Some("102"))],
+    );
+    quit_after(&binding, notes_merging);
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(
+        failure,
+        Some(AppleMusicSyncFailure::LocalRecordsUnavailable)
+    );
+    assert_eq!(
+        tracks_of(&rune_playlist(&binding, "New").await),
+        ["i.1", "i.2"]
+    );
+    binding.rune_playlists.fail_sync_state_writes(None);
+    apple.tracks("p.new", vec![song("i.1", Some("101"))]);
+    apple.accept("POST", "/v1/me/library/playlists/p.new/tracks");
+    let mut since = apple.server.seen().len();
+    for _ in 0..3 {
+        let (failure, summary) = sync(&binding).await;
+        assert_eq!(failure, None);
+        assert_eq!(summary.failed_items, 0, "{summary:?}");
+    }
+    assert_eq!(apple.writes(&mut since), Vec::new());
+    assert_eq!(tracks_of(&rune_playlist(&binding, "New").await), ["i.1"]);
+}
+
+/// R39 review: another signs in as the sync is about to write into Rune that Apple unliked a
+/// song: nothing is written, and the sync is told as interrupted.
+#[tokio::test]
+async fn a_like_is_not_written_into_rune_once_another_signs_in() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    assert!(binding.rune_likes.is_liked(&["i.1"]).await.unwrap());
+    apple.ratings(&[], &[]);
+    let signing_in = Arc::downgrade(&binding);
+    let mut signed_in = false;
+    binding.rune_likes.before_set(Some(Box::new(move || {
+        if !signed_in && let Some(binding) = signing_in.upgrade() {
+            binding.sign_in(Tokens::new("another-developer-token", USER_TOKEN).unwrap());
+            signed_in = true;
+        }
+    })));
+    let (failure, _) = sync(&binding).await;
+    assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
+    assert!(binding.rune_likes.is_liked(&["i.1"]).await.unwrap());
+}
+
+/// R39 review: syncs that each note a merge and stop before they write it keep no more than one
+/// note of it: those never written go.
+#[tokio::test]
+async fn merges_never_written_are_not_kept_one_after_another() {
+    let (apple, _dir, binding) = one_song_synced().await;
+    apple.playlists(vec![playlist("p.road", "Highway", true)]);
+    apple.children("p.root", vec![playlist("p.road", "Highway", true)]);
+    for round in 0..3 {
+        // Another signs in, as the same account, before each writes the Rune playlist.
+        let signing_in = Arc::downgrade(&binding);
+        let mut signed_in = false;
+        binding
+            .rune_playlists
+            .before_replace(Some(Box::new(move || {
+                if !signed_in && let Some(binding) = signing_in.upgrade() {
+                    let developer = format!("developer-token-{round}");
+                    binding.sign_in(Tokens::new(&developer, USER_TOKEN).unwrap());
+                    signed_in = true;
+                }
+            })));
+        let (failure, _) = sync(&binding).await;
+        assert_eq!(failure, Some(AppleMusicSyncFailure::Interrupted));
+        rune_playlist(&binding, "Road").await;
+    }
+    let state = state::read(&binding).await.unwrap().unwrap();
+    assert_eq!(state.merging.len(), 1);
+    binding.rune_playlists.before_replace(None);
+    synced(&binding).await;
+    rune_playlist(&binding, "Highway").await;
+    assert!(
+        state::read(&binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .merging
+            .is_empty()
+    );
+}
+
 /// Invariant A: songs Apple refused to append are no longer noted as sent, and go at the next
 /// sync.
 #[tokio::test]

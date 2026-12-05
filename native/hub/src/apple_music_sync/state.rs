@@ -211,6 +211,8 @@ impl std::fmt::Debug for TokenHash {
 /// sent Apple anything.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Merging {
+    /// Empty in one noted by a version before merges had ids, which is of no write.
+    #[serde(default)]
     pub(crate) id: String,
     pub(crate) base: PlaylistBase,
 }
@@ -1058,6 +1060,39 @@ mod tests {
             ..base
         };
         assert!(!unknown.unchanged(&playlist(vec![entry("eb", "b"), entry("eold", "a")]), &keys));
+    }
+
+    /// R39 review: a merge noted by a version before merges had ids is read, as one of no write,
+    /// with all else the state holds.
+    #[test]
+    fn a_merge_noted_without_an_id_is_read_as_of_no_write() {
+        let base = PlaylistBase {
+            apple_id: "p".into(),
+            rune_id: "r".into(),
+            name: "N".into(),
+            group: "G".into(),
+            rune_name: "N".into(),
+            rune_group: "G".into(),
+            can_edit: true,
+            apple_tracks: vec!["a".into()],
+            rune_tracks: vec!["a".into()],
+            rune_occurrences: vec!["e".into()],
+            appended: Vec::new(),
+            appended_occurrences: Vec::new(),
+            rune_local: Vec::new(),
+            rune_local_tracks: Vec::new(),
+            pending_import: false,
+        };
+        let mut json = serde_json::to_value(SyncState {
+            playlists: vec![base.clone()],
+            ..SyncState::default()
+        })
+        .unwrap();
+        json["merging"] = serde_json::json!([{"base": base, "entries": ["e"]}]);
+        let state: SyncState = serde_json::from_value(json).unwrap();
+        assert_eq!(state.playlists, [base]);
+        assert_eq!(state.merging.len(), 1);
+        assert!(state.merging[0].id.is_empty());
     }
 
     #[test]
