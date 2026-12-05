@@ -330,7 +330,11 @@ pub(crate) async fn note(
             return;
         }
     };
-    if let Err(error) = binding.rune_playlists.write_account(bytes).await {
+    if let Err(error) = binding
+        .rune_playlists
+        .write_account_fenced(bytes, binding.fence(changes))
+        .await
+    {
         log::warn!("Could not keep the ids of the Apple Music account: {error:#}");
     }
 }

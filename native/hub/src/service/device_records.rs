@@ -88,6 +88,37 @@ enum State<T> {
     Closed,
 }
 
+/// What a write made for one moment, as one sign-in, waits on: whether the moment is still the
+/// one, `still`, is asked, and the write made, while `gate` is held, which whatever ends the
+/// moment holds as it does, so it never comes between the two (see
+/// `DeviceStore::change_fenced`).
+#[derive(Clone)]
+pub(crate) struct WriteFence {
+    gate: Arc<std::sync::Mutex<()>>,
+    still: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl WriteFence {
+    pub(crate) fn new(
+        gate: Arc<std::sync::Mutex<()>>,
+        still: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            gate,
+            still: Arc::new(still),
+        }
+    }
+
+    /// The gate, held, while the moment is still the one; None once it is not.
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let held = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.still)().then_some(held)
+    }
+}
+
 /// The records of one kind of one service library. The file is read when they are first asked
 /// for, and every change replaces it whole, one change at a time.
 pub(crate) struct DeviceStore<T> {
@@ -245,6 +276,72 @@ impl<T: StoredRecord> DeviceStore<T> {
         .await?
     }
 
+    /// Applies `change` as `change` does, while the moment `fence` stands for is still the one,
+    /// which it is asked as the change is written, after the changes before it: answers None,
+    /// and changes nothing, once it is not.
+    pub(crate) async fn change_fenced<A: Send + 'static>(
+        &self,
+        fence: WriteFence,
+        change: impl FnOnce(&mut Vec<T>) -> Result<A> + Send + 'static,
+    ) -> Result<Option<A>> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut state = inner.state.lock().await;
+            if matches!(*state, State::Held) {
+                return Err(closed(T::WHAT));
+            }
+            let mut records = (*inner.loaded(&mut state).await?).clone();
+            let path = inner.path.clone();
+            let made = task::spawn_blocking(move || -> Result<Option<(A, Vec<T>)>> {
+                let Some(_held) = fence.hold() else {
+                    return Ok(None);
+                };
+                let answer = change(&mut records)?;
+                let bytes = serde_json::to_vec_pretty(&StoreFileRef { records: &records })?;
+                write_atomically(&path, &bytes).with_context(|| {
+                    format!("Could not save the {} to {}", T::WHAT, path.display())
+                })?;
+                Ok(Some((answer, records)))
+            })
+            .await??;
+            Ok(made.map(|(answer, records)| {
+                *state = State::Read(Arc::new(records));
+                answer
+            }))
+        })
+        .await?
+    }
+
+    /// Writes `bytes` to the file at `path` as `write_beside` does, while the moment `fence`
+    /// stands for is still the one, which it is asked as the file is written. Answers whether it
+    /// was written.
+    pub(crate) async fn write_beside_fenced(
+        &self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let state = inner.state.lock().await;
+            if matches!(*state, State::Closed | State::Held) {
+                return Err(closed(T::WHAT));
+            }
+            let written = task::spawn_blocking(move || -> Result<bool> {
+                let Some(_held) = fence.hold() else {
+                    return Ok(false);
+                };
+                write_atomically(&path, &bytes)
+                    .with_context(|| format!("Could not write {}", path.display()))?;
+                Ok(true)
+            })
+            .await??;
+            drop(state);
+            Ok(written)
+        })
+        .await?
+    }
+
     /// Writes `bytes` to the file at `path` beside the records' file, as a note that goes with
     /// them, unless the store was closed or is held. Like a change, it runs on a task of its own,
     /// so it ends as it began even when the caller stops waiting, and `close` waits for it.
@@ -349,7 +446,11 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+
     use futures::FutureExt;
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -393,6 +494,84 @@ mod tests {
                 Ok(())
             })
             .await
+    }
+
+    /// Writes a fenced change and a fenced note to `notes` while another change holds the store,
+    /// moves the moment `moment` on, or not, while they wait, and answers what they made.
+    async fn fenced_while_held(
+        notes: Arc<DeviceStore<Note>>,
+        marker: PathBuf,
+        move_on: bool,
+    ) -> Result<(Option<()>, bool)> {
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let moment = Arc::new(AtomicU64::new(0));
+        let fence = {
+            let moment = Arc::clone(&moment);
+            WriteFence::new(Arc::clone(&gate), move || {
+                moment.load(Ordering::SeqCst) == 0
+            })
+        };
+        let (go, wait) = mpsc::channel::<()>();
+        let (held, holding) = oneshot::channel::<()>();
+        let holder = tokio::spawn({
+            let notes = Arc::clone(&notes);
+            async move {
+                notes
+                    .change(move |_| {
+                        let _ = held.send(());
+                        let _ = wait.recv();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        holding.await?;
+        let changing = tokio::spawn({
+            let (notes, fence) = (Arc::clone(&notes), fence.clone());
+            async move {
+                notes
+                    .change_fenced(fence, |notes| {
+                        notes.push(note("a", "A"));
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        let marking = tokio::spawn({
+            let notes = Arc::clone(&notes);
+            async move { notes.write_beside_fenced(marker, Vec::new(), fence).await }
+        });
+        // Both wait for the store; the moment ends meanwhile, as when another signs in.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if move_on {
+            let _gate = gate.lock().unwrap();
+            moment.fetch_add(1, Ordering::SeqCst);
+        }
+        go.send(())?;
+        holder.await??;
+        Ok((changing.await??, marking.await??))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fenced_write_waiting_for_the_store_is_made_only_while_its_moment_lasts() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (path, notes) = store(dir.path());
+        let notes = Arc::new(notes);
+        let marker = path.with_extension("marker");
+        assert_eq!(
+            fenced_while_held(Arc::clone(&notes), marker.clone(), true).await?,
+            (None, false)
+        );
+        assert!(notes.list().await?.is_empty());
+        assert!(!marker.exists());
+        assert_eq!(
+            fenced_while_held(Arc::clone(&notes), marker.clone(), false).await?,
+            (Some(()), true)
+        );
+        assert_eq!(notes.list().await?.len(), 1);
+        assert!(marker.exists());
+        Ok(())
     }
 
     #[test]

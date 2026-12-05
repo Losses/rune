@@ -92,7 +92,12 @@ pub(crate) async fn import(binding: &AppleMusicBinding) {
         match import_playlists(binding, &sign_in, read.take(), &synced, songs.as_deref()).await {
             Ok((complete, playlists)) => {
                 read = Some(playlists);
-                if complete && let Err(error) = binding.rune_playlists.mark_imported().await {
+                if complete
+                    && let Err(error) = binding
+                        .rune_playlists
+                        .mark_imported_fenced(binding.fence(changes))
+                        .await
+                {
                     log::warn!(
                         "Could not note that the Apple Music playlists were imported: {error:#}"
                     );
@@ -184,6 +189,12 @@ async fn import_playlists(
         .imported_sources()
         .await
         .context("reading imported playlist sources")?;
+    // The playlists an import made before whose note of being made was lost are noted now.
+    if !synced.synced
+        && let Err(error) = apple_music_sync::confirm_imports(binding, sign_in).await
+    {
+        log::warn!("Could not note the Apple Music playlists imported before: {error:#}");
+    }
     let total = playlists.len();
     let mut complete = true;
     for (idx, playlist) in playlists.iter().enumerate() {
@@ -289,14 +300,14 @@ async fn import_playlist(
         .is_some();
     // What was noted is done: the base tells the playlist was made.
     if made && as_base.is_some() {
-        apple_music_sync::confirm_import(binding, sign_in, &playlist.id)
+        apple_music_sync::confirm_imports(binding, sign_in)
             .await
             .context("noting that the imported playlist was made")?;
     }
     Ok(made)
 }
 
-/// Reads the songs the user likes on Apple, to import into Rune's likes (see `keep_likes`).
+/// Reads the songs the user likes on Apple, to import into Rune's likes (see `keep_imported_likes`).
 /// Apple has no list of liked songs, only a rating per song, so the ratings of the library's
 /// songs are read in steps, in the order the library lists them, which is the order they were
 /// added in. The songs are those Apple lists now, as `songs` holds them once read under the
@@ -350,20 +361,32 @@ async fn import_likes(
 }
 
 /// Keeps the songs `liked`, by track, as `import_likes` read them of `songs` under `sign_in`, in
-/// Rune's likes (see `keep_likes`), once they were noted as the base of the first sync, and notes
-/// the likes as imported once every like noted as a base, by this import or one before it or a
-/// sync, is in Rune: one Apple did not show this time waits for a sync that asks Apple about it.
-/// Nothing is written once the sign-in changed, as what was read is another account's.
+/// Rune's likes, once they were noted as the base of the first sync: as older than every song
+/// Rune's likes know, so a song liked or unliked in Rune meanwhile or before keeps what the user
+/// made of it, under either key of the song. Then notes the likes as imported once every like
+/// noted as a base, by this import or one before it or a sync, is in Rune: one Apple did not show
+/// this time waits for a sync that asks Apple about it. Each is written under the sign-in alone,
+/// as it is written: nothing is once another signed in, as what was read is another account's.
 async fn keep_imported_likes(
     binding: &AppleMusicBinding,
     sign_in: &ImportSignIn,
     songs: &AppleSongs,
     liked: &[String],
 ) -> Result<()> {
-    if binding.token_changes() != sign_in.changes {
+    // Each write is made under the sign-in alone, as it is made (see `AppleMusicBinding::fence`).
+    if !liked.is_empty()
+        && binding
+            .rune_likes
+            .import_fenced(
+                liked.iter().map(|track| binding.like_keys(track)).collect(),
+                binding.fence(sign_in.changes),
+            )
+            .await
+            .context("saving imported likes")?
+            .is_none()
+    {
         return Ok(());
     }
-    keep_likes(binding, liked).await?;
     let noted = apple_music_sync::state::read(binding)
         .await?
         .and_then(|state| state.likes)
@@ -380,30 +403,16 @@ async fn keep_imported_likes(
         log::info!("Some Apple Music likes noted are not in Rune yet; a sync brings them in");
         return Ok(());
     }
-    if binding.token_changes() != sign_in.changes {
-        return Ok(());
-    }
-    binding.rune_likes.mark_imported().await
-}
-
-/// Adds the songs `liked`, by track, as `import_likes` read them, to Rune's likes, as older than
-/// every song Rune's likes know: a song liked or unliked in Rune meanwhile or before keeps what
-/// the user made of it, and one unliked in Rune is not liked again, under either key of the song.
-async fn keep_likes(binding: &AppleMusicBinding, liked: &[String]) -> Result<()> {
-    if liked.is_empty() {
-        return Ok(());
-    }
     binding
         .rune_likes
-        .import(liked.iter().map(|track| binding.like_keys(track)).collect())
-        .await
-        .context("saving imported likes")?;
+        .mark_imported_fenced(binding.fence(sign_in.changes))
+        .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use apple_music::models::LibraryPlaylistAttributes;
@@ -411,6 +420,7 @@ mod tests {
     use apple_music::{AppleMusicClient, RetryPolicy};
     use serde_json::json;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
     use uuid::Uuid;
 
     use super::*;
@@ -474,6 +484,58 @@ mod tests {
             }),
             relationships: None,
         }
+    }
+
+    /// CodeRabbit 4809028967: likes read under a sign-in that another replaces while their write
+    /// waits for the store are not kept in Rune.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn likes_whose_write_waits_while_another_signs_in_are_not_kept() {
+        let fixtures = FixtureServer::start().await;
+        fixtures.on(
+            "GET",
+            "/v1/me/storefront",
+            Reply::fixture("storefront.json"),
+        );
+        let (_dir, binding) = signed_in_binding(&fixtures);
+        let sign_in = ImportSignIn::of(&binding);
+        // Another write holds the store of the likes.
+        let (go, wait) = mpsc::channel::<()>();
+        let (held, holding) = oneshot::channel::<()>();
+        let holder = tokio::spawn({
+            let binding = Arc::clone(&binding);
+            async move {
+                binding
+                    .rune_likes
+                    .store()
+                    .change(move |_| {
+                        let _ = held.send(());
+                        let _ = wait.recv();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        holding.await.unwrap();
+        let keeping = tokio::spawn({
+            let binding = Arc::clone(&binding);
+            async move {
+                keep_imported_likes(
+                    &binding,
+                    &sign_in,
+                    &AppleSongs::default(),
+                    &["i.1".to_owned()],
+                )
+                .await
+            }
+        });
+        // The import checked the sign-in, and waits for the store; another account signs in.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        binding.sign_in(Tokens::new("another-dev-token", "another-user-token").unwrap());
+        go.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        let _ = keeping.await.unwrap();
+        assert!(!binding.rune_likes.is_liked(&["i.1"]).await.unwrap());
+        assert!(!binding.rune_likes.imported().await);
     }
 
     /// CodeRabbit 4798947518: likes read under a sign-in that another replaced since are neither

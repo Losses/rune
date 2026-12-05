@@ -53,7 +53,7 @@ use crate::{
     service::{
         ServiceBinding, ServiceFuture,
         covers::{CoverSource, MAX_COVER_BYTES, ServiceCoverCache, cover_cache_root},
-        device_records::device_records_folder,
+        device_records::{WriteFence, device_records_folder},
         folder::prepare_service_library_folder,
         ids::RemoteIdMap,
         lists::{KeptList, ListSpec, ReadEpoch, ServiceLists, kept_value, lists_folder},
@@ -1288,7 +1288,10 @@ pub(crate) struct AppleMusicBinding {
     /// each sign-out. `AppleCatalog::generation` counts them too, but a sign-in drops nothing of
     /// what was read, which stays for new tokens; what runs for one sign-in, as the import, stops
     /// when this moves on.
-    token_changes: AtomicU64,
+    token_changes: Arc<AtomicU64>,
+    /// Held while the tokens change, and while a write made for one sign-in checks that it is
+    /// still the one and is made (see `fence`): a sign-in never comes between the two.
+    sign_in_gate: Arc<std::sync::Mutex<()>>,
     catalog: Mutex<AppleCatalog>,
     pub(crate) covers: Arc<ServiceCoverCache>,
     cover_source: Arc<AppleCovers>,
@@ -1423,7 +1426,8 @@ impl AppleMusicBinding {
                 config_dir: config_dir.to_owned(),
                 importing: AtomicBool::new(false),
                 import_again: AtomicBool::new(false),
-                token_changes: AtomicU64::new(0),
+                token_changes: Arc::new(AtomicU64::new(0)),
+                sign_in_gate: Arc::default(),
                 catalog: Mutex::default(),
                 covers: Arc::new(ServiceCoverCache::new(
                     cover_cache_root(config_dir, library_id),
@@ -1452,6 +1456,7 @@ impl AppleMusicBinding {
     /// tokens replaces. Any sign-in asks Apple again for the songs, albums and playlists it said
     /// it does not have, as an answer without them may have been a passing one.
     pub(crate) fn sign_in(&self, tokens: Tokens) {
+        let gate = lock(&self.sign_in_gate);
         let changed = self.tokens.replace(Some(tokens));
         // Counted before the songs Apple did not have are forgotten, so a read under the tokens
         // before that ends now keeps none of its own (see `read_unknown_tracks`).
@@ -1468,6 +1473,7 @@ impl AppleMusicBinding {
         } else {
             None
         };
+        drop(gate);
         let owed = {
             let mut catalog = self.catalog();
             catalog.missing.clear();
@@ -1537,6 +1543,16 @@ impl AppleMusicBinding {
         }
     }
 
+    /// What a write made for the sign-in `changes` counts (see `token_changes`) waits on: it is
+    /// made only while the tokens did not change since, and they do not change while it is made
+    /// (see `DeviceStore::change_fenced`).
+    pub(crate) fn fence(&self, changes: u64) -> WriteFence {
+        let counted = Arc::clone(&self.token_changes);
+        WriteFence::new(Arc::clone(&self.sign_in_gate), move || {
+            counted.load(Ordering::SeqCst) == changes
+        })
+    }
+
     /// How many times the tokens changed (see `token_changes`), to take before what runs for
     /// one sign-in and to compare after.
     pub(crate) fn token_changes(&self) -> u64 {
@@ -1546,10 +1562,12 @@ impl AppleMusicBinding {
     /// Forgets the tokens and everything read with them, on disk too. The ids stay, so ids the
     /// UI holds keep their meaning for this binding.
     pub(crate) fn sign_out(&self) {
+        let gate = lock(&self.sign_in_gate);
         if self.tokens.replace(None) {
             self.token_changes.fetch_add(1, Ordering::SeqCst);
             self.client.forget_storefront();
         }
+        drop(gate);
         self.held.clear();
         self.classes.clear();
         self.lists.kept.clear(None);

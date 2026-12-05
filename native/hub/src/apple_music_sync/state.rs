@@ -632,6 +632,21 @@ pub(crate) async fn read(binding: &AppleMusicBinding) -> Result<Option<SyncState
     Ok(Some(state))
 }
 
+/// Keeps `state` for the next sync as `write` does, while the sign-in `changes` counts is still
+/// the one (see `AppleMusicBinding::fence`). Answers whether it was kept.
+pub(crate) async fn write_under(
+    binding: &AppleMusicBinding,
+    state: &SyncState,
+    changes: u64,
+) -> Result<bool> {
+    let bytes = serde_json::to_vec_pretty(state)?;
+    binding
+        .rune_playlists
+        .write_sync_state_fenced(bytes, binding.fence(changes))
+        .await
+        .context("saving the Apple Music sync state")
+}
+
 /// Keeps `state` for the next sync.
 pub(crate) async fn write(binding: &AppleMusicBinding, state: &SyncState) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state)?;

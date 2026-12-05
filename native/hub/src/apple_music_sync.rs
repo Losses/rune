@@ -252,7 +252,7 @@ async fn run(binding: &AppleMusicBinding) -> Outcome {
         && let Some(next) = &mut sync.next
     {
         next.synced |= result.is_ok();
-        if let Err(error) = state::write(binding, next).await {
+        if let Err(error) = state::write_under(binding, next, sync.changes).await {
             log::warn!("Could not keep what the Apple Music sync did: {error:#}");
             if result.is_ok() {
                 sync.finish();
@@ -487,11 +487,24 @@ impl<'a> SyncRun<'a> {
         }
         self.check()?;
 
-        if !binding.rune_playlists.imported().await {
-            binding.rune_playlists.mark_imported().await?;
+        // Noted under the sign-in the sync began under alone: one noted as another signs in
+        // would skip that one's import.
+        if !binding.rune_playlists.imported().await
+            && !binding
+                .rune_playlists
+                .mark_imported_fenced(binding.fence(self.changes))
+                .await?
+        {
+            return Err(Stop::Interrupted);
         }
-        if self.likes_synced && !binding.rune_likes.imported().await {
-            binding.rune_likes.mark_imported().await?;
+        if self.likes_synced
+            && !binding.rune_likes.imported().await
+            && !binding
+                .rune_likes
+                .mark_imported_fenced(binding.fence(self.changes))
+                .await?
+        {
+            return Err(Stop::Interrupted);
         }
         Ok(())
     }
@@ -1178,7 +1191,7 @@ impl<'a> SyncRun<'a> {
                 }
                 Err((error, may_be_made)) => {
                     if !may_be_made {
-                        self.note_request(forget).await?;
+                        self.take_back(forget).await?;
                     }
                     self.item_failed(error, "make a playlist folder")?;
                     return Ok(None);
@@ -1206,13 +1219,17 @@ impl<'a> SyncRun<'a> {
         rune_id: &str,
         create: Option<PendingCreate>,
     ) -> Result<(), Stop> {
-        self.note_request(|state| {
+        let change = |state: &mut SyncState| {
             state
                 .pending_creates
                 .retain(|pending| pending.rune_id != rune_id);
             state.pending_creates.extend(create.clone());
-        })
-        .await
+        };
+        if create.is_some() {
+            self.note_request(change).await
+        } else {
+            self.take_back(change).await
+        }
     }
 
     /// Notes `change`, the note of a write about to be sent to Apple that may not be made twice,
@@ -1220,7 +1237,23 @@ impl<'a> SyncRun<'a> {
     /// sync keeps too: a sync that never hears back, as when Rune quits meanwhile, finds the
     /// write noted, and what else this sync noted is kept as the end of the sync keeps it (see
     /// `run`), if at all.
+    ///
+    /// Written under the sign-in the sync began under alone (see `AppleMusicBinding::fence`): the
+    /// sync stops as interrupted, and sends nothing, once another signed in.
     async fn note_request(&mut self, change: impl Fn(&mut SyncState)) -> Result<(), Stop> {
+        let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
+        change(&mut on_disk);
+        change(self.next());
+        if !state::write_under(self.binding, &on_disk, self.changes).await? {
+            return Err(Stop::Interrupted);
+        }
+        Ok(())
+    }
+
+    /// Takes back on disk, beside what the state there holds, and in what this sync keeps, the
+    /// note of a write Apple refused, or that was not sent (see `note_request`), whatever the
+    /// sign-in is now: it forgets nothing but what this sync noted.
+    async fn take_back(&mut self, change: impl Fn(&mut SyncState)) -> Result<(), Stop> {
         let mut on_disk = state::read(self.binding).await?.unwrap_or_default();
         change(&mut on_disk);
         change(self.next());
@@ -1567,7 +1600,9 @@ impl<'a> SyncRun<'a> {
         {
             on_disk.playlists.push(base.clone());
         }
-        state::write(self.binding, &on_disk).await?;
+        if !state::write_under(self.binding, &on_disk, self.changes).await? {
+            return Err(Stop::Interrupted);
+        }
         Ok(before)
     }
 
@@ -1577,8 +1612,10 @@ impl<'a> SyncRun<'a> {
     /// Everything noted so far was seen under the sign-in the sync began under, as it checked the
     /// sign-in before each write, so it is kept whatever the sign-in is now.
     async fn keep_progress(&mut self) -> Result<(), Stop> {
-        if let Some(next) = &self.next {
-            state::write(self.binding, next).await?;
+        if let Some(next) = &self.next
+            && !state::write_under(self.binding, next, self.changes).await?
+        {
+            return Err(Stop::Interrupted);
         }
         Ok(())
     }
@@ -2280,7 +2317,7 @@ impl<'a> SyncRun<'a> {
                     Ok(made) => made,
                     Err((error, may_be_made)) => {
                         if !may_be_made {
-                            self.note_request(|state| {
+                            self.take_back(|state| {
                                 state.holding_asked = None;
                                 state.holding_sent.retain(|key| !asked_songs.contains(key));
                             })
@@ -2447,36 +2484,47 @@ pub(crate) async fn journal_import(
         appended: Vec::new(),
         pending_import: true,
     });
-    if binding.token_changes() != sign_in.changes {
+    if !state::write_under(binding, &state, sign_in.changes).await? {
         anyhow::bail!("the sign-in changed");
     }
-    state::write(binding, &state).await
+    Ok(())
 }
 
-/// Notes that the import made the Rune playlist of the Apple playlist `apple_id` it noted as the
-/// base of the first sync (see `journal_import`): a Rune playlist missing for it from now on was
-/// deleted in Rune, also when the note of what came in could not be kept beside the playlists
-/// (see `PlaylistBase::pending_import`). Under the sign-in the import began under alone.
-pub(crate) async fn confirm_import(
+/// Notes that the import made the Rune playlists it noted as the base of the first sync (see
+/// `journal_import`): each noted as about to be made that Rune holds, as this import or one
+/// before it made it, whose own note could not be kept. A Rune playlist missing for one of them
+/// from now on was deleted in Rune, also when the note of what came in could not be kept beside
+/// the playlists either (see `PlaylistBase::pending_import`). Under the sign-in the import began
+/// under alone.
+pub(crate) async fn confirm_imports(
     binding: &AppleMusicBinding,
     sign_in: &ImportSignIn,
-    apple_id: &str,
 ) -> anyhow::Result<()> {
     let Some(mut state) = state::read(binding).await? else {
         return Ok(());
     };
-    let Some(base) = state
+    if state.synced {
+        return Ok(());
+    }
+    let rune = binding.rune_playlists.list().await?;
+    let mut confirmed = false;
+    for base in state
         .playlists
         .iter_mut()
-        .find(|base| base.apple_id == apple_id && base.pending_import)
-    else {
-        return Ok(());
-    };
-    base.pending_import = false;
-    if binding.token_changes() != sign_in.changes {
+        .filter(|base| base.pending_import)
+    {
+        if rune.iter().any(|playlist| {
+            playlist.id == base.rune_id
+                && playlist.imported_from.as_deref() == Some(base.apple_id.as_str())
+        }) {
+            base.pending_import = false;
+            confirmed = true;
+        }
+    }
+    if confirmed && !state::write_under(binding, &state, sign_in.changes).await? {
         anyhow::bail!("the sign-in changed");
     }
-    state::write(binding, &state).await
+    Ok(())
 }
 
 /// The sign-in an import runs under, taken as it begins, which what it notes is of alone.
@@ -2559,11 +2607,8 @@ pub(crate) async fn note_import(
         state.token_hash.clone_from(&sign_in.hash);
     }
     // Under the sign-in the import began under alone.
-    if binding.token_changes() != sign_in.changes {
-        return false;
-    }
-    match state::write(binding, &state).await {
-        Ok(()) => true,
+    match state::write_under(binding, &state, sign_in.changes).await {
+        Ok(written) => written,
         Err(error) => {
             log::warn!("Could not note what the Apple Music import brought in: {error:#}");
             false

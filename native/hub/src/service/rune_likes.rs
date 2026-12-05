@@ -18,7 +18,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::service::device_records::{DeviceStore, StoredRecord};
+use crate::service::device_records::{DeviceStore, StoredRecord, WriteFence};
 
 /// The file of a library's records folder that holds its liked songs.
 pub(crate) const LIKES_FILE: &str = "likes.json";
@@ -70,6 +70,12 @@ impl RuneLikes {
             imported_marker: path.with_extension(IMPORTED_EXTENSION),
             store: store(path),
         }
+    }
+
+    /// The store the likes are kept in, which a test holds to make a write wait.
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &DeviceStore<StoredLike> {
+        &self.store
     }
 
     /// Reads the file from now on (see `DeviceStore::release`).
@@ -181,29 +187,23 @@ impl RuneLikes {
     /// everything it knows: a song liked or unliked here meanwhile keeps what the user made of it.
     /// Each song is given by the keys it is known by (see `is_liked`) and is kept under the first;
     /// it is never heard of when none of its keys is known. Answers how many were added.
+    #[cfg(test)]
     pub(crate) async fn import(&self, songs: Vec<Vec<String>>) -> Result<usize> {
         self.store
-            .change(move |likes| {
-                let mut known: HashSet<String> = likes.iter().map(|like| like.id.clone()).collect();
-                let mut added = Vec::new();
-                for keys in songs {
-                    let Some(first) = keys.first().cloned() else {
-                        continue;
-                    };
-                    // Every key is noted, not only up to the first one known.
-                    let fresh: Vec<bool> =
-                        keys.iter().map(|key| known.insert(key.clone())).collect();
-                    if fresh.iter().all(|fresh| *fresh) {
-                        added.push(StoredLike {
-                            id: first,
-                            liked: true,
-                        });
-                    }
-                }
-                let count = added.len();
-                likes.splice(0..0, added);
-                Ok(count)
-            })
+            .change(move |likes| Ok(import_into(likes, songs)))
+            .await
+    }
+
+    /// Likes the songs `songs` as `import` does, while the moment `fence` stands for is still the
+    /// one (see `DeviceStore::change_fenced`): answers how many were added, or None when it is not
+    /// and nothing was.
+    pub(crate) async fn import_fenced(
+        &self,
+        songs: Vec<Vec<String>>,
+        fence: WriteFence,
+    ) -> Result<Option<usize>> {
+        self.store
+            .change_fenced(fence, move |likes| Ok(import_into(likes, songs)))
             .await
     }
 
@@ -215,9 +215,18 @@ impl RuneLikes {
     }
 
     /// Notes that the service's likes were imported, unless the store was closed or is held.
+    #[cfg(test)]
     pub(crate) async fn mark_imported(&self) -> Result<()> {
         self.store
             .write_beside(self.imported_marker.clone(), Vec::new())
+            .await
+    }
+
+    /// Notes that the service's likes were imported as `mark_imported` does, while the moment
+    /// `fence` stands for is still the one. Answers whether it was noted.
+    pub(crate) async fn mark_imported_fenced(&self, fence: WriteFence) -> Result<bool> {
+        self.store
+            .write_beside_fenced(self.imported_marker.clone(), Vec::new(), fence)
             .await
     }
 
@@ -247,6 +256,29 @@ fn set_in(likes: &mut Vec<StoredLike>, keys: &[String], liked: bool) {
             None => {}
         }
     }
+}
+
+/// Likes the songs `songs`, given oldest first, that `likes` never heard of, as older than
+/// everything they know (see `RuneLikes::import`). Answers how many were added.
+fn import_into(likes: &mut Vec<StoredLike>, songs: Vec<Vec<String>>) -> usize {
+    let mut known: HashSet<String> = likes.iter().map(|like| like.id.clone()).collect();
+    let mut added = Vec::new();
+    for keys in songs {
+        let Some(first) = keys.first().cloned() else {
+            continue;
+        };
+        // Every key is noted, not only up to the first one known.
+        let fresh: Vec<bool> = keys.iter().map(|key| known.insert(key.clone())).collect();
+        if fresh.iter().all(|fresh| *fresh) {
+            added.push(StoredLike {
+                id: first,
+                liked: true,
+            });
+        }
+    }
+    let count = added.len();
+    likes.splice(0..0, added);
+    count
 }
 
 #[cfg(test)]

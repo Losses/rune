@@ -292,7 +292,22 @@ pub(crate) fn merge_tracks(
     // song first, but for as many of the song as Rune removed itself, never below what Apple
     // holds of it, and never more than Rune still holds of what it held: both removing one of
     // two leaves one, whether at one sync or at two, and a copy Rune added since stays.
-    let rune_removed = removed_counts(&base_rune_counts, &rune_counts);
+    // The entries Rune held at the last sync that it still holds, by their occurrences where
+    // they are known, else as many of each song as both hold: a copy put in place of one Rune
+    // held is one Rune added, and the one it replaced one Rune removed.
+    let held_then = held;
+    let held_counts = held.map(|held| {
+        counts(
+            rune.iter()
+                .enumerate()
+                .filter(|(at, _)| held.get(*at).copied().unwrap_or(false))
+                .map(|(_, key)| key),
+        )
+    });
+    let rune_removed = removed_counts(
+        &base_rune_counts,
+        held_counts.as_ref().unwrap_or(&rune_counts),
+    );
     let apple_gone = removed_counts(&base_apple_counts, &apple_counts);
     let mut apple_removed = apple_gone.clone();
     for (key, left) in &mut apple_removed {
@@ -314,7 +329,13 @@ pub(crate) fn merge_tracks(
     }
     // The entries Rune held at the last sync first, where they are known, then the others.
     let mut removing = HashSet::new();
-    for held_only in [true, false] {
+    // Only those Rune held, when they are known: a copy Rune added since stays.
+    let passes: &[bool] = if held.is_some() {
+        &[true]
+    } else {
+        &[true, false]
+    };
+    for &held_only in passes {
         for (at, key) in rune.iter().enumerate() {
             let held_then = held.and_then(|held| held.get(at)).copied();
             if removing.contains(&at) || (held_only && held_then != Some(true)) {
@@ -353,9 +374,14 @@ pub(crate) fn merge_tracks(
         pulled += 1;
     }
     // What Rune added since the last sync, unless Apple holds as many of the song already.
-    let added: HashSet<usize> = added_positions(rune, &base_rune_counts)
-        .into_iter()
-        .collect();
+    let added: HashSet<usize> = match held_then {
+        Some(held) => (0..rune.len())
+            .filter(|at| !held.get(*at).copied().unwrap_or(false))
+            .collect(),
+        None => added_positions(rune, &base_rune_counts)
+            .into_iter()
+            .collect(),
+    };
     let mut on_apple = apple_counts.clone();
     let mut missing = Vec::new();
     let mut in_rune: HashMap<&str, usize> = HashMap::new();
@@ -816,6 +842,23 @@ mod tests {
             assert_eq!(merge.rune, kept.map(Merged::Kept), "{rune}");
             assert_eq!(merge.removed, 1, "{rune}");
         }
+    }
+
+    /// CodeRabbit 4809031084: Apple removed both copies of `a` it held; the user replaced the
+    /// copy Rune held by a new one of the same song: the new copy stays, and goes to Apple.
+    #[test]
+    fn a_copy_rune_put_in_place_of_one_it_held_stays() {
+        let (base_apple, base_rune) = (keys("a a b"), keys("b a"));
+        let merge = merge_tracks(
+            Some((&base_apple, &base_rune)),
+            &keys("b"),
+            &keys("b a"),
+            Some(&[true, false]),
+            true,
+        );
+        assert_eq!(merge.rune, [Merged::Kept(0), Merged::Kept(1)]);
+        assert_eq!(merge.removed, 0);
+        assert_eq!(merge.push, [1]);
     }
 
     #[test]

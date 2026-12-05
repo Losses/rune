@@ -6376,3 +6376,53 @@ async fn a_like_answered_client_not_found_after_a_server_error_stays_noted_as_se
             .contains("catalog:102")
     );
 }
+
+/// CodeRabbit 4809031458: an import whose note of what came in cannot be written, and whose
+/// confirmation of a playlist it made did not reach the state, confirms it at the next import;
+/// the playlist the user deletes before the first sync then stays deleted.
+#[tokio::test]
+async fn an_import_confirms_a_playlist_made_before_whose_confirmation_was_lost() {
+    let apple = Apple::start().await;
+    apple.songs(vec![song("i.1", Some("101"))]);
+    apple.playlists(vec![playlist("p.road", "Road", true)]);
+    apple.tracks("p.road", vec![song("i.1", Some("101"))]);
+    apple.children("p.root", vec![playlist("p.road", "Road", true)]);
+    apple.ratings(&[], &[]);
+    let (dir, binding) = signed_in(&apple);
+    // The note of the playlists brought in cannot be written.
+    let made = binding
+        .rune_playlists
+        .create("Scratch", "Mixes")
+        .await
+        .unwrap();
+    binding.rune_playlists.remove(&made.id).await.unwrap();
+    let playlists = find_file(dir.path(), "playlists.json").unwrap();
+    std::fs::create_dir_all(playlists.with_extension("imports")).unwrap();
+    // An import made Road, and its confirmation did not reach the state.
+    binding
+        .rune_playlists
+        .import(
+            "Road",
+            APPLE_MUSIC_PLAYLIST_GROUP,
+            "p.road",
+            vec![("i.1".into(), about(Some("101")))],
+        )
+        .await
+        .unwrap();
+    let road = rune_playlist(&binding, "Road").await;
+    put_state(
+        &binding,
+        json!({"format": 1, "token_hash": hash_of(USER_TOKEN), "playlists": [{
+            "apple_id": "p.road", "rune_id": road.id, "name": "Road",
+            "group": APPLE_MUSIC_PLAYLIST_GROUP, "rune_name": "Road",
+            "rune_group": APPLE_MUSIC_PLAYLIST_GROUP, "can_edit": true,
+            "apple_tracks": ["catalog:101"], "rune_tracks": ["catalog:101"],
+            "pending_import": true}]}),
+    )
+    .await;
+    apple_music_import::import(&binding).await;
+    binding.rune_playlists.remove(&road.id).await.unwrap();
+    let summary = synced(&binding).await;
+    assert_eq!(summary.playlists_pulled, 0, "{summary:?}");
+    assert_eq!(summary.local_only_deleted_playlists, 1, "{summary:?}");
+}

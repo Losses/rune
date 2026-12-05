@@ -13,7 +13,7 @@ use database::error::ExpectedError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::service::device_records::{DeviceStore, StoredRecord};
+use crate::service::device_records::{DeviceStore, StoredRecord, WriteFence};
 
 /// The file of a library's records folder that holds its playlists.
 pub(crate) const PLAYLISTS_FILE: &str = "playlists.json";
@@ -438,9 +438,18 @@ impl RunePlaylists {
 
     /// Notes that the service's own playlists were imported, unless the store was closed or is
     /// held.
+    #[cfg(test)]
     pub(crate) async fn mark_imported(&self) -> Result<()> {
         self.store
             .write_beside(self.imported_marker.clone(), Vec::new())
+            .await
+    }
+
+    /// Notes that the service's own playlists were imported as `mark_imported` does, while the
+    /// moment `fence` stands for is still the one. Answers whether it was noted.
+    pub(crate) async fn mark_imported_fenced(&self, fence: WriteFence) -> Result<bool> {
+        self.store
+            .write_beside_fenced(self.imported_marker.clone(), Vec::new(), fence)
             .await
     }
 
@@ -450,8 +459,21 @@ impl RunePlaylists {
     }
 
     /// Writes `ACCOUNT_FILE`, unless the store was closed or is held.
+    #[cfg(test)]
     pub(crate) async fn write_account(&self, bytes: Vec<u8>) -> Result<()> {
         self.store.write_beside(self.account.clone(), bytes).await
+    }
+
+    /// Writes `bytes` as `ACCOUNT_FILE` as `write_account` does, while the moment `fence` stands
+    /// for is still the one. Answers whether it was written.
+    pub(crate) async fn write_account_fenced(
+        &self,
+        bytes: Vec<u8>,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        self.store
+            .write_beside_fenced(self.account.clone(), bytes, fence)
+            .await
     }
 
     /// Replaces the playlist `expected` names with `replacement`, or removes it when that is
@@ -495,6 +517,18 @@ impl RunePlaylists {
     pub(crate) async fn write_sync_state(&self, bytes: Vec<u8>) -> Result<()> {
         self.store
             .write_beside(self.sync_state.clone(), bytes)
+            .await
+    }
+
+    /// Writes `bytes` as the sync state as `write_sync_state` does, while the moment `fence`
+    /// stands for is still the one. Answers whether it was written.
+    pub(crate) async fn write_sync_state_fenced(
+        &self,
+        bytes: Vec<u8>,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        self.store
+            .write_beside_fenced(self.sync_state.clone(), bytes, fence)
             .await
     }
 
