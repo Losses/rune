@@ -3,6 +3,9 @@ name: Build
 env:
   # Managed by ./scripts/bump_flutter.sh (single source of truth: .flutter-version)
   FLUTTER_VERSION: "3.50.1"
+  # Fetch git dependencies with the system git instead of libgit2, which can
+  # hang indefinitely on runner network failures.
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 on:
   workflow_dispatch:
