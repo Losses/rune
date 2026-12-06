@@ -125,6 +125,9 @@ void main() {
       final grin = bellamySheepBlocks(_pose(flags: 256));
       expect(_at(grin, 3, 0), 0.0);
       expect(_at(grin, 3, 1), 1.0);
+      final both = bellamySheepBlocks(_pose(flags: 16 | 256));
+      expect(_at(both, 3, 0), 0.0);
+      expect(_at(both, 3, 1), 1.0);
     });
 
     test('the ears turn into the cosines and sines the shader turns by', () {

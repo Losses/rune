@@ -143,13 +143,6 @@ const List<(int, double)> _kick = [
   (4096, 8),
 ];
 
-/// The original's fixed-point product: a 16.16 sine or cosine times [b],
-/// rounded the way the original rounds it.
-int _fixed(double a, int b) {
-  final scaled = (a * 65536.0).round();
-  return (scaled * b + 32768) >> 16;
-}
-
 double _cos512(int k) => math.cos(math.pi * 2 * (k & 511) / 512);
 double _sin512(int k) => math.sin(math.pi * 2 * (k & 511) / 512);
 
@@ -313,11 +306,14 @@ Float32List bellamySheepBlocks(
 
   set(_blkClock, tick.toDouble(), skin.wool.toDouble(), 0, 0);
   set(_blkSheep, x, y, hx, hy);
+  // The sheep cannot stick its tongue out and grin at once; the grin wins.
   // The punk and the cowboy wear spurred boots in their colour.
+  final grin = flag(256);
+  final tongue = grin > 0.5 ? 0.0 : flag(16);
   set(
     _blkFace,
-    flag(16),
-    flag(256),
+    tongue,
+    grin,
     skin.boot.toDouble(),
     skin.boots ? 1 : 0,
   );
@@ -360,8 +356,8 @@ Float32List bellamySheepBlocks(
     final a = (_woolAngle[i] + pose.spin) & 511;
     set(
       _blkWool + i,
-      _fixed(_cos512(a), 30) + x,
-      _fixed(_sin512(a), 15) + y,
+      30.0 * _cos512(a) + x,
+      15.0 * _sin512(a) + y,
       _woolRx[i],
       5,
     );

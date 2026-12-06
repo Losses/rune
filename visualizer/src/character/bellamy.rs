@@ -118,8 +118,14 @@ impl Driver for BellamyDriver {
                 match expression {
                     // The machine blinks on a window of its clock; land the next tick in it.
                     Expression::Blink => self.time = (self.time & !4095) + 45,
-                    Expression::Tongue => self.ps.t200 = spec.ticks,
-                    Expression::Grin => self.ps.t200b = spec.ticks,
+                    Expression::Tongue => {
+                        self.ps.t200b = 0;
+                        self.ps.t200 = spec.ticks;
+                    }
+                    Expression::Grin => {
+                        self.ps.t200 = 0;
+                        self.ps.t200b = spec.ticks;
+                    }
                     Expression::HatFlip => self.ps.t60 = spec.ticks,
                     Expression::LegKickPairs => self.ps.c4 = spec.ticks,
                     Expression::LegKickCycle => self.ps.c8 = spec.ticks,
@@ -327,6 +333,17 @@ mod tests {
         assert_eq!(driver.tick().flags & 16, 16);
         driver.interrupt();
         assert_eq!(driver.tick().flags & 16, 0);
+    }
+
+    #[test]
+    fn tongue_and_grin_never_show_together() {
+        let mut driver = driver();
+        driver.start(&spec("TongueOut"));
+        assert_eq!(driver.tick().flags & (16 | 256), 16);
+        driver.start(&spec("Grin"));
+        assert_eq!(driver.tick().flags & (16 | 256), 256);
+        driver.start(&spec("TongueOut"));
+        assert_eq!(driver.tick().flags & (16 | 256), 16);
     }
 
     #[test]

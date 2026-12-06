@@ -54,6 +54,15 @@ float bTrapezoid(vec2 p, float hx, float hyLeft, float hyRight) {
   return length(q) + min(max(dX, dSlope), 0.0);
 }
 
+vec3 bBallColour(float sec) {
+  if (sec > 4.5) return vec3(0.52, 0.30, 0.82);
+  if (sec > 3.5) return vec3(0.24, 0.48, 0.94);
+  if (sec > 2.5) return vec3(0.18, 0.80, 0.90);
+  if (sec > 1.5) return vec3(0.22, 0.80, 0.40);
+  if (sec > 0.5) return vec3(0.99, 0.82, 0.18);
+  return vec3(0.96, 0.28, 0.22);
+}
+
 void main() {
   // The standard uniforms stay in the layout though this pass reads few.
   float keepUniforms = (uTimeInfo.x + uAudio.x + uBeat.x + uTierInfo.x + uAccent.x) * 0.0;
@@ -300,11 +309,12 @@ void main() {
       }
     }
     float micH = walk.y;
-    if (micH > 0.5 && abs(P.x + 40.0) < 6.0 && P.y > 44.0 - micH && P.y < 51.0) {
-      float my = 50.0 - micH;
-      col = bSolid(col, bSegment(P, vec2(-40.0, my), vec2(-40.0, 50.0), 0.8), B_INK, aa);
-      // 25 degrees.
-      col = bPaint(col, bPhaseEll(P - vec2(-40.0, my), 4.8, 3.8, 0.42261826, 0.90630779), vec3(0.62, 0.65, 0.70), aa, grain);
+    if (micH > 0.05 && abs(P.x + 40.0) < 6.5 && P.y > 24.0 && P.y < 51.0) {
+      float my = 54.5 - micH * (24.5 / 20.0);
+      float dGroundClip = P.y - 50.0;
+      col = bSolid(col, max(dGroundClip, bSegment(P, vec2(-40.0, my), vec2(-40.0, 50.5), 0.8)), B_INK, aa);
+      // 25 degrees, clipped smoothly into the grass as it rises and sinks.
+      col = bPaint(col, max(dGroundClip, bPhaseEll(P - vec2(-40.0, my), 4.8, 3.8, 0.42261826, 0.90630779)), vec3(0.62, 0.65, 0.70), aa, grain);
     }
   }
 
@@ -352,15 +362,21 @@ void main() {
   for (int i = 0; i < 3; i++) {
     vec4 gull = uHead[BLK_GULLS + i];
     vec2 gp = gull.yz;
-    if (gull.x > 0.5 && abs(P.x - gp.x) < 8.0 && abs(P.y - gp.y) < 6.0) {
-      float sFlap = sin(gull.w * TAU);
-      vec2 elbL = gp + vec2(-2.6, -1.2 + 0.8 * sFlap);
-      vec2 tipL = gp + vec2(-5.8, 0.4 + 2.8 * sFlap);
-      vec2 elbR = gp + vec2(2.6, -1.2 + 0.8 * sFlap);
-      vec2 tipR = gp + vec2(5.8, 0.4 + 2.8 * sFlap);
-      float dGull = min(min(bSegment(P, gp, elbL, 0.85), bSegment(P, elbL, tipL, 0.72)),
-                        min(bSegment(P, gp, elbR, 0.85), bSegment(P, elbR, tipR, 0.72)));
-      col = bSolid(col, min(dGull, bCircle(P - gp, 1.15)), vec3(1.0), aa);
+    if (gull.x > 0.5 && abs(P.x - gp.x) < 8.0 && abs(P.y - gp.y) < 6.5) {
+      float cFlap = cos(gull.w * TAU);
+      float down = max(cFlap, 0.0);
+      float up = max(-cFlap, 0.0);
+      float elbX = 2.8 - 1.1 * down * down;
+      float elbY = -0.15 + 1.55 * cFlap;
+      float tipX = 5.5 - 2.9 * down * down - 0.5 * up;
+      float tipY = 0.2 + 3.3 * cFlap;
+      vec2 elbL = gp + vec2(-elbX, elbY);
+      vec2 tipL = gp + vec2(-tipX, tipY);
+      vec2 elbR = gp + vec2(elbX, elbY);
+      vec2 tipR = gp + vec2(tipX, tipY);
+      float dGull = min(min(bSegment(P, gp, elbL, 0.82), bSegment(P, elbL, tipL, 0.70)),
+                        min(bSegment(P, gp, elbR, 0.82), bSegment(P, elbR, tipR, 0.70)));
+      col = bSolid(col, min(dGull, bCircle(P - gp, 1.10)), vec3(1.0), aa);
     }
   }
 
@@ -369,18 +385,21 @@ void main() {
   if (ufo.x > 0.5) {
     float uy = q3;
     float bx = ufo.y + 8.0;
-    if (ufo.z > 0.5 && P.y >= uy + 3.0 && P.y <= 0.0) {
-      float tY = (P.y - uy - 3.0) / max(-uy - 3.0, 1.0);
-      float dCone = abs(P.x - bx) - mix(2.0, 16.0, tY);
+    vec2 apex = vec2(bx, uy + 1.5);
+    if (ufo.z > 0.5 && P.y >= apex.y && P.y <= 0.0) {
+      float tY = (P.y - apex.y) / max(-apex.y, 1.0);
+      float dCone = abs(P.x - bx) - 16.0 * tY;
       if (dCone < aa) {
-        col = mix(col, vec3(0.31, 0.93, 0.0), bFill(dCone, aa) * 0.62);
+        float coneFill = bFill(dCone, aa);
+        col = mix(col, vec3(0.31, 0.93, 0.0), coneFill * 0.62);
         float dx1 = mod(tick * 0.45, 32.0) - 16.0;
         float dx2 = mod(tick * 0.90 - 6.0, 32.0) - 16.0;
-        float dScan = min(abs(P.x - (bx + dx1 * tY)), abs(P.x - (bx + dx2 * tY)));
-        col = mix(col, vec3(0.87, 1.0, 0.31), (1.0 - smoothstep(0.0, 1.25, dScan)) * 0.9);
+        float dScan = min(bSegment(P, apex, vec2(bx + dx1, 0.0), 0.62),
+                          bSegment(P, apex, vec2(bx + dx2, 0.0), 0.62));
+        col = mix(col, vec3(0.87, 1.0, 0.31), bFill(dScan, aa) * coneFill * 0.90);
       }
     }
-    vec2 uc = vec2(bx, uy + 1.5);
+    vec2 uc = apex;
     if (abs(P.x - uc.x) < 11.0 && abs(P.y - uc.y) < 8.0) {
       vec3 dome = ufo.w > 0.5 ? vec3(1.0, 0.45, 0.45) : vec3(0.65, 0.85, 0.95);
       col = bPaint(col, bCircle(P - (uc + vec2(0.0, -1.5)), 4.5), dome, aa, grain);
@@ -395,7 +414,7 @@ void main() {
   vec4 disco = uHead[BLK_DISCO];
   if (disco.x > 0.5) {
     float by = disco.y;
-    if (disco.z > 0.5 && abs(P.x) < 1.0) {
+    if (disco.z > 0.5 && by - 14.0 > -halfH && abs(P.x) < 1.2) {
       col = bSolid(col, bSegment(P, vec2(0.0, -halfH), vec2(0.0, by - 14.0), 0.75), B_INK, aa);
     }
     vec2 bP = P - vec2(0.0, by);
@@ -428,36 +447,47 @@ void main() {
     vec4 ball = uHead[BLK_BALLS + i];
     vec2 q = P - ball.yz;
     if (ball.x > 0.5 && dot(q, q) < 256.0) {
-      float ang = rv_atan2(q.y, q.x) + ball.w * TAU;
-      float sec = mod(floor((ang + PI) / (PI / 3.0)), 6.0);
-      vec3 c = vec3(1.0, 0.25, 0.2);
-      if (sec > 4.5) c = vec3(0.35, 0.2, 0.72);
-      else if (sec > 3.5) c = vec3(0.2, 0.48, 0.95);
-      else if (sec > 2.5) c = vec3(0.15, 0.82, 0.92);
-      else if (sec > 1.5) c = vec3(0.2, 0.82, 0.35);
-      else if (sec > 0.5) c = vec3(1.0, 0.85, 0.15);
-      float shade = clamp(dot(normalize(q + vec2(-5.0, -5.0)), vec2(-0.6, -0.8)), 0.0, 1.0);
-      c = mix(c * 0.88, min(c * 1.18, vec3(1.0)), shade);
-      col = bPaint(col, bCircle(q, 14.0), c, aa, grain);
-      col = bSolid(col, bCircle(q, 2.6), vec3(0.98), aa);
+      float r = length(q);
+      float dBall = r - 14.0;
+      if (dBall < aa) {
+        float ang = rv_atan2(q.y, q.x) - ball.w * TAU;
+        float sectorPos = (ang + PI) / (PI / 3.0);
+        float idx = floor(sectorPos + 0.5);
+        float secA = mod(idx - 1.0, 6.0);
+        float secB = mod(idx, 6.0);
+        float seamDist = (fract(sectorPos + 0.5) - 0.5) * max(r, 0.5) * (PI / 3.0);
+        vec3 c = mix(bBallColour(secA), bBallColour(secB), smoothstep(-aa, aa, seamDist));
+
+        vec2 uv = q / 14.0;
+        float z = sqrt(max(0.0, 1.0 - dot(uv, uv)));
+        float diff = dot(vec3(uv, z), normalize(vec3(-0.45, -0.55, 0.70)));
+        float hi = smoothstep(0.55, 0.92, diff);
+        float sh = smoothstep(0.25, -0.35, diff);
+        c = mix(c, min(c * 1.18 + vec3(0.08), vec3(1.0)), hi * 0.65);
+        c = mix(c, c * 0.78, sh * (0.45 + 0.40 * grain));
+        col = bPaint(col, dBall, c, aa, grain);
+        col = bSolid(col, r - 2.8, vec3(1.0, 0.99, 0.95), aa);
+      }
     }
   }
 
   // ---- The mole's hole sits at a quarter of the width ----
-  if (tunnel.w > 0.5) {
+  if (tunnel.w > 0.01) {
+    float holeScale = clamp(tunnel.w, 0.0, 1.0);
     float tx = floor(floor(W + 0.5) / 4.0) - 0.5 * W;
     vec2 holeC = vec2(tx - 7.0, base);
     if (abs(P.x - holeC.x) < 14.0 && P.y > base - 30.0 && P.y < base + 7.0) {
-      col = bPaint(col, bEllipse(P - holeC, vec2(12.0, 6.0)), vec3(0.48, 0.25, 0.04), aa, grain);
+      col = bPaint(col, bEllipse(P - holeC, vec2(12.0, 6.0) * holeScale), vec3(0.48, 0.25, 0.04), aa, grain);
       vec4 mole = uHead[BLK_MOLE];
       float pop = mole.y;
       if (mole.x > 0.5 && pop > 0.01) {
-        float hy = (base - 11.0) + (1.0 - pop) * 18.0 + (pop > 0.85 ? mole.z * 0.65 : 0.0);
+        float torsoY = (base - 11.0) + (1.0 - pop) * 18.0;
+        float hy = torsoY + (pop > 0.85 ? mole.z : 0.0);
         // Below the hole's front lip the grass hides it.
-        float relX = clamp((P.x - holeC.x) / 11.5, -1.0, 1.0);
-        float dClip = P.y - (base + 4.2 * sqrt(max(0.0, 1.0 - relX * relX)));
+        float relX = clamp((P.x - holeC.x) / max(11.5 * holeScale, 0.5), -1.0, 1.0);
+        float dClip = P.y - (base + 4.2 * holeScale * sqrt(max(0.0, 1.0 - relX * relX)));
         vec3 orange = vec3(0.93, 0.47, 0.05);
-        col = bPaint(col, max(dClip, bRoundBox(P - vec2(tx - 7.0, hy + 7.5), vec2(7.5), 2.0)), orange, aa, grain);
+        col = bPaint(col, max(dClip, bRoundBox(P - vec2(tx - 7.0, torsoY + 7.5), vec2(7.5), 2.0)), orange, aa, grain);
         float dEars = min(bCircle(P - vec2(tx - 11.0, hy - 5.0), 4.0), bCircle(P - vec2(tx - 3.0, hy - 5.0), 4.0));
         col = bPaint(col, max(dClip, dEars), orange * 0.90, aa, grain);
         col = bPaint(col, max(dClip, bCircle(P - vec2(tx - 7.0, hy), 8.0)), orange, aa, grain);
@@ -485,7 +515,7 @@ void main() {
   if (bird.x > 0.5) {
     float ax = bird.y;
     float fy = bird.z;
-    if (abs(P.x - ax) < 13.0 && P.y > fy + 5.0 && P.y < fy + 31.0) {
+    if (abs(P.x - ax) < 14.0 && P.y > fy + 3.5 && P.y < fy + 32.0) {
       float ay = fy + 20.0;
       float dCrest = min(bSegment(P, vec2(ax, fy + 13.0), vec2(ax, fy + 8.0), 0.7),
                          bSegment(P, vec2(ax, fy + 13.0), vec2(ax + 3.0, fy + 8.0), 0.7));
@@ -493,13 +523,16 @@ void main() {
       vec2 foot = vec2(abs(P.x - ax), P.y);
       col = bSolid(col, bSegment(foot, vec2(2.0, fy + 25.0), vec2(2.0, fy + 30.0), 0.75), B_INK, aa);
       col = bPaint(col, bCircle(P - vec2(ax, ay), 6.8), vec3(1.0, 0.25, 0.0), aa, grain);
-      col = bPaint(col, bCircle(P - vec2(ax, fy + 15.0), 4.0), vec3(1.0, 0.67, 0.0), aa, grain);
-      col = bSolid(col, bCircle(vec2(abs(P.x - ax), P.y) - vec2(1.2, fy + 14.0), 1.8), vec3(1.0), aa);
+      // Wings sit behind the head so wing roots never cover the bird's face.
       vec4 wing = uHead[BLK_BIRD_WINGS];
       float wingY = mix(ay, fy + 10.0, bird.w);
       float dWings = min(bPhaseEll(P - vec2(ax + 7.0, wingY), 4.0, 5.0, wing.x, wing.y),
                          bPhaseEll(P - vec2(ax - 7.0, wingY), 4.0, 5.0, -wing.x, wing.y));
       col = bPaint(col, dWings, vec3(1.0, 0.25, 0.0), aa, grain);
+      col = bPaint(col, bCircle(P - vec2(ax, fy + 15.0), 4.0), vec3(1.0, 0.67, 0.0), aa, grain);
+      vec2 bEye = vec2(abs(P.x - ax), P.y);
+      col = bSolid(col, bCircle(bEye - vec2(1.35, fy + 14.0), 1.65), vec3(1.0), aa);
+      col = bSolid(col, bCircle(bEye - vec2(1.25, fy + 14.1), 0.75), B_INK, aa);
     }
   }
 

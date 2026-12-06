@@ -117,8 +117,9 @@ vec3 bSheepCovered(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol, out 
   float headX = x - 35.0 + body.z;
   float headY = y + body.w;
   if (P.x > headX - 30.0 && P.x < headX + 30.0 && P.y > headY - 22.0 && P.y < headY + 22.0) {
-    // The tongue lies under the head. It turns by 40/512 of a turn.
-    if (face.x > 0.5) {
+    // The tongue lies under the head and never shows together with the grin.
+    // It turns by 40/512 of a turn.
+    if (face.x > 0.5 && face.y < 0.5) {
       col = bSolidC(col, bPhaseEll(P - vec2(headX, headY + 10.0), 8.0, 10.0, 0.47139674, 0.88192126), vec3(1.0, 0.53, 0.53), aa, cover);
     }
 

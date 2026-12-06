@@ -17,9 +17,9 @@
 //!   with the screen. The shader draws everything at the positions that this file works out, and
 //!   it interpolates them between ticks.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
-use crate::scene::rv::UpdateContext;
+use crate::scene::rv::{UpdateContext, rv_hash2, rv_unit};
 
 /// Seconds a tick of the original's clock lasts.
 pub(crate) const TICK: f32 = 0.05;
@@ -28,11 +28,10 @@ const MAX_TICKS: u32 = 4;
 /// The original's clock goes round after this many ticks.
 pub(crate) const CLOCK: i32 = 24001;
 
-/// Every screen shows this part of the canvas (measured in the original's pixels): the hill, the
-/// fence at the left and the background sheep at the right. A wider screen sees more at the sides,
-/// and a taller screen sees more sky and grass.
-const STAGE_W: f32 = 200.0;
-const STAGE_H: f32 = 110.0;
+/// Length of the canvas's shorter side in the original's pixels. At 16:9 the canvas is about 391
+/// by 220; narrowing a wide window keeps the height at 220 (so the sheep keeps its size) until the
+/// width becomes the shorter side.
+const STAGE_SHORT: f32 = 220.0;
 
 // scene.toml declares the inputs in this order.
 const IN_HIT: usize = 0;
@@ -276,7 +275,8 @@ const STARS: [(f32, f32, f32, f32); 16] = [
 ];
 
 const MOON_Y: [i32; 25] = [
-    -12, -9, -3, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 32, 33, 32, 30, 28, 27, 28, 29, 30, 31, 30,
+    -18, -14, -10, -5, -1, 3, 7, 11, 15, 18, 21, 24, 27, 30, 32, 33, 32, 30, 28, 27, 28, 29, 30,
+    31, 30,
 ];
 const METEOR_X: [i32; 20] = [
     263, 183, -43, 160, 201, 45, 284, 26, -86, 164, 48, 32, -38, 121, 217, 295, 68, 10, 220, -20,
@@ -285,29 +285,8 @@ const LEAF_Y: [f32; 3] = [0.0, -10.0, 6.0];
 const EQ_BINS: [usize; 4] = [48, 64, 128, 150];
 const GULL_X: [i32; 3] = [0, -20, -37];
 const GULL_Y: [i32; 3] = [0, -8, -3];
-const GULL_BOB: [i32; 16] = [0, 0, 0, 0, 1, 1, 1, 0, -2, 0, 1, 1, 1, 0, 0, 0];
 const LIGHT_XT: [i32; 10] = [10, 126, 36, 0, 105, 64, 31, 61, 122, 9];
-
-/// The original's `L[32..=96]` holds the first colour ball's heights.
-const RING_Y: [i32; 65] = [
-    24, 26, 30, 36, 42, 49, 56, 64, 72, 81, 90, 100, 110, 121, 132, 144, 156, 169, 182, 196, 210,
-    225, 240, 256, 240, 225, 210, 196, 182, 169, 156, 144, 132, 121, 110, 100, 90, 81, 72, 64, 56,
-    49, 42, 36, 30, 26, 24, 22, 21, 19, 18, 17, 16, 15, 15, 16, 17, 18, 19, 21, 22, 24, 26, 30, 36,
-];
-
-/// The second colour ball's heights (`L[32..=96]`) and places across (`L[107..=171]`).
-const RING2_Y: [i32; 65] = [
-    24, 26, 30, 36, 42, 49, 56, 64, 72, 81, 90, 100, 110, 121, 132, 144, 156, 169, 182, 196, 210,
-    225, 240, 256, 241, 228, 218, 211, 207, 206, 207, 211, 218, 228, 241, 256, 249, 244, 241, 240,
-    241, 244, 249, 256, 252, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 246, 237, 229,
-    222, 216, 211, 207, 204, 202,
-];
-const RING2_X: [i32; 65] = [
-    290, 286, 282, 278, 274, 270, 266, 262, 258, 254, 250, 246, 242, 238, 234, 230, 226, 222, 218,
-    214, 210, 206, 202, 198, 194, 190, 186, 182, 178, 174, 170, 166, 162, 158, 154, 152, 153, 154,
-    155, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 156, 175,
-    195, 215, 235, 255, 275, 295, 295, 295,
-];
+const PROP_COUNT: usize = 11;
 
 /// At each tick the UFO is this many 512ths of the width across.
 const WORM_X: [i32; 180] = [
@@ -389,6 +368,9 @@ struct Heard {
     moment: bool,
     note: bool,
     impact: bool,
+    kick: f32,
+    treble: f32,
+    snare: f32,
 }
 
 /// The original's `PoseState`.
@@ -401,6 +383,7 @@ pub(crate) struct PoseState {
     cycle: i32,
     step: i32,
     turn: i32,
+    moves: u32,
     pub(crate) t200: i32,
     pub(crate) t200b: i32,
     pub(crate) t60: i32,
@@ -422,6 +405,7 @@ impl Default for PoseState {
             cycle: 0,
             step: 0,
             turn: 3,
+            moves: 0,
             t200: 0,
             t200b: 0,
             t60: 0,
@@ -438,15 +422,23 @@ impl Default for PoseState {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Dance {
     /// The original's bright, busy spectrum (`s1 > 1024`).
-    busy: bool,
+    pub(crate) busy: bool,
     /// Some highs (`s2 >= 513`).
-    groove: bool,
+    pub(crate) groove: bool,
     /// The bass (`s3 > 512`).
-    kick: bool,
+    pub(crate) kick: bool,
     /// A hit: a move may start.
-    hit: bool,
+    pub(crate) hit: bool,
     /// The voice value 176.
-    impact: bool,
+    pub(crate) impact: bool,
+    /// A section or phrase cue.
+    pub(crate) moment: bool,
+    /// Deterministic seed for varied choreography.
+    pub(crate) seed: u32,
+}
+
+fn dance_roll(seed: u32, moves: u32, salt: u32) -> f32 {
+    rv_unit(rv_hash2(seed ^ salt, moves.wrapping_mul(0x9e37_79b9)))
 }
 
 /// The pose of a tick: the body's and the head's offsets and the expression flags.
@@ -470,72 +462,84 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
     if selecting {
         if dance.busy {
             if dance.hit {
-                if (time & 4095) == 0 {
-                    if ps.pose != 0 {
-                        ps.prev = ps.pose;
-                    }
+                ps.moves = ps.moves.wrapping_add(1);
+                // Keep the very first unseeded move as a classic bounce, then vary richly.
+                let r = if dance.seed == 0 && ps.moves == 1 {
+                    0.95
+                } else {
+                    dance_roll(dance.seed, ps.moves, 0xa511_e9b3)
+                };
+                if ps.pose != 0 {
+                    ps.prev = ps.pose;
+                }
+                if r < 0.04 && ps.prev != 6 {
                     pose = 6;
                     ps.timer = 63;
-                    ps.pose = 6;
+                } else if r < 0.14 && ps.prev != 11 {
+                    pose = 11;
+                    ps.timer = 21;
+                    ps.c4 = 27;
+                } else if r < 0.23 && ps.prev != 7 {
+                    pose = 7;
+                    ps.timer = 21;
+                } else if r < 0.32 && ps.prev != 8 {
+                    pose = 8;
+                    ps.timer = 21;
+                } else if r < 0.45 {
+                    pose = if ps.turn == 3 { 4 } else { 3 };
+                    ps.turn = pose;
+                    ps.timer = 7;
+                } else if r < 0.62 {
+                    pose = match (ps.moves + ps.cycle as u32) % 3 {
+                        0 => 9,
+                        1 => 10,
+                        _ => 2,
+                    };
+                    ps.timer = 6;
                 } else {
-                    match time & 255 {
-                        1 => {
-                            if ps.pose != 0 {
-                                ps.prev = ps.pose;
-                            }
-                            pose = 7;
-                            ps.timer = 21;
-                            ps.pose = 7;
-                        }
-                        2 => {
-                            if ps.pose != 0 {
-                                ps.prev = ps.pose;
-                            }
-                            pose = 8;
-                            ps.timer = 21;
-                            ps.pose = 8;
-                        }
-                        3 => {
-                            pose = 11;
-                            ps.pose = 11;
-                            ps.timer = 21;
-                            ps.lock = 0;
-                            ps.c4 = 27;
-                        }
-                        _ => {
-                            if ps.pose != 0 {
-                                ps.prev = ps.pose;
-                            }
-                            pose = 1;
-                            ps.timer = 6;
-                            ps.pose = 1;
-                        }
-                    }
+                    pose = 1;
+                    ps.timer = 6;
                 }
+                ps.pose = pose;
                 ps.lock = 0;
-                if (time & 2047) == 4 {
+
+                if ps.t60 == 0 && dance_roll(dance.seed, ps.moves, 0x2f60_11c7) < 0.09 {
                     ps.t60 = 60;
                 }
-                if (time & 4111) == 5 {
-                    ps.c4 = 21;
+                if ps.c4 == 0 && ps.c8 == 0 {
+                    let rk = dance_roll(dance.seed, ps.moves, 0x7c48_9d01);
+                    if rk < 0.10 {
+                        ps.c4 = 21;
+                    } else if rk < 0.20 {
+                        ps.c8 = 21;
+                    }
                 }
-                if (time & 527) == 6 {
-                    ps.c8 = 21;
+                if ps.spin == 0 {
+                    ps.accum += ps.timer * 2 + 10;
                 }
-                ps.accum += ps.timer * 2;
             }
         } else {
             if !dance.groove {
                 if dance.kick {
                     let hold = (-5..=-2).contains(&ps.timer) && ps.prev != 3 && ps.prev != 4;
                     if dance.hit && !hold {
+                        ps.moves = ps.moves.wrapping_add(1);
                         if ps.pose != 0 {
                             ps.prev = ps.pose;
                         }
-                        pose = if ps.turn == 3 { 4 } else { 3 };
-                        ps.turn = pose;
+                        let r = dance_roll(dance.seed, ps.moves, 0x51de_57ef);
+                        if r < 0.12 && ps.prev != 8 {
+                            pose = 8;
+                            ps.timer = 21;
+                        } else if r < 0.24 {
+                            pose = 2;
+                            ps.timer = 6;
+                        } else {
+                            pose = if ps.turn == 3 { 4 } else { 3 };
+                            ps.turn = pose;
+                            ps.timer = 7;
+                        }
                         ps.pose = pose;
-                        ps.timer = 7;
                         ps.lock = 0;
                     }
                 } else if ps.timer < -1000 && ps.pose != 4 {
@@ -549,19 +553,40 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
                 }
             }
             if dance.groove && dance.hit {
-                if (time & 4415) == 4159 {
-                    ps.timer = 21;
-                    ps.pose = 11;
-                    ps.lock = 0;
+                ps.moves = ps.moves.wrapping_add(1);
+                if ps.moves.is_multiple_of(6) {
+                    ps.cycle = (ps.cycle + 1) % 4;
+                }
+                let r = dance_roll(dance.seed, ps.moves, 0x6b00_7e33);
+                if ps.pose != 0 {
+                    ps.prev = ps.pose;
+                }
+                if r < 0.06 && ps.prev != 11 {
                     pose = 11;
+                    ps.timer = 21;
+                    ps.c4 = 27;
+                } else if r < 0.14 && ps.prev != 7 {
+                    pose = 7;
+                    ps.timer = 21;
+                } else if r < 0.22 && ps.prev != 8 {
+                    pose = 8;
+                    ps.timer = 21;
+                } else if r < 0.34 {
+                    pose = 1;
+                    ps.timer = 6;
+                } else if r < 0.46 {
+                    pose = if ps.turn == 3 { 4 } else { 3 };
+                    ps.turn = pose;
+                    ps.timer = 7;
                 } else {
-                    if ps.pose != 0 {
-                        ps.prev = ps.pose;
-                    }
                     match ps.cycle {
                         0 => {
-                            pose = 2;
-                            ps.step = 0;
+                            pose = match ps.step & 3 {
+                                1 => 9,
+                                3 => 10,
+                                _ => 2,
+                            };
+                            ps.step = (ps.step + 1) & 3;
                         }
                         1 => {
                             pose = if ps.step == 0 {
@@ -571,25 +596,41 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
                             } else {
                                 10
                             };
-                            ps.step += 1;
-                            if ps.step > 3 {
-                                ps.step = 0;
-                            }
+                            ps.step = (ps.step + 1) % 4;
+                        }
+                        2 => {
+                            pose = if ps.step != 0 { 10 } else { 9 };
+                            ps.step = (ps.step + 1) % 3;
                         }
                         _ => {
-                            pose = if ps.step != 0 { 10 } else { 9 };
-                            ps.step += 1;
-                            if ps.step > 2 {
-                                ps.step = 0;
-                            }
+                            pose = match ps.step % 3 {
+                                0 => 10,
+                                1 => 2,
+                                _ => 9,
+                            };
+                            ps.step = (ps.step + 1) % 3;
                         }
                     }
-                    ps.pose = pose;
                     ps.timer = 6;
-                    ps.lock = 0;
+                }
+                ps.pose = pose;
+                ps.lock = 0;
+
+                if ps.t60 == 0 && dance_roll(dance.seed, ps.moves, 0x3b60_8841) < 0.05 {
+                    ps.t60 = 60;
+                }
+                if ps.c4 == 0 && ps.c8 == 0 && dance_roll(dance.seed, ps.moves, 0x9c88_4210) < 0.09
+                {
+                    ps.c8 = 21;
+                }
+                if ps.spin == 0 {
+                    ps.accum += 5;
                 }
             }
         }
+    }
+    if dance.moment && ps.spin == 0 {
+        ps.accum += 30;
     }
 
     let t = ps.timer;
@@ -683,13 +724,24 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
         ps.accum -= 1;
     }
 
-    if ((((time & 4352) == 4352) && ps.timer == -20) || dance.impact) && ps.t200 < 1 {
-        ps.t200 = 200;
+    // Tongue (t200) and grin (t200b) are mutually exclusive.
+    if ps.t200 < 1 && ps.t200b < 1 {
+        let want_tongue = dance.impact
+            || (dance.hit && dance_roll(dance.seed, ps.moves, 0x1616_7200) < 0.04)
+            || (((time & 4352) == 4352) && ps.timer == -20);
+        let want_grin = (dance.moment
+            && dance_roll(dance.seed, ps.moves.wrapping_add(time as u32), 0x2560_720b) < 0.45)
+            || (dance.hit && dance_roll(dance.seed, ps.moves, 0x2560_9911) < 0.04)
+            || ((time & 4353) == 4096 && ps.timer == -20);
+        if want_grin && !dance.impact {
+            ps.t200b = 140;
+        } else if want_tongue {
+            ps.t200 = 120;
+        }
     }
-    if (time & 4353) == 4096 && ps.timer == -20 && ps.t200b < 1 {
-        ps.t200b = 200;
-    }
-    if ps.accum > 80 && time > 13000 && time < 15000 && ps.spin == 0 {
+    if ps.spin > 0 {
+        ps.accum = 0;
+    } else if ps.accum > 80 {
         ps.spin = 512;
         ps.accum = 0;
     }
@@ -708,17 +760,17 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
     if matches!(blink, 46..=48 | 365..=367 | 381..=383 | 1623..=1625) {
         flags |= 3;
     }
-    if ps.t200 > 0 {
+    if ps.t200b > 0 {
+        ps.t200 = 0;
+        flags |= 256;
+        ps.t200b -= 1;
+    } else if ps.t200 > 0 {
         flags |= 16;
         ps.t200 -= 1;
     }
     if ps.t60 > 0 {
         flags |= 128;
         ps.t60 -= 1;
-    }
-    if ps.t200b > 0 {
-        flags |= 256;
-        ps.t200b -= 1;
     }
     if ps.c4 > 0 {
         let c = ps.c4;
@@ -756,16 +808,17 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
 }
 
 /// The values of one tick and how far each may move from one tick to the next and still be drawn
-/// between them. A value that moves further jumps. A prop that starts and a turn that goes round
-/// both jump.
+/// between them. A value that moves further jumps. Lanes that were not written in both ticks never
+/// interpolate, so props never flash back toward the origin when turning on or off.
 struct Out {
     values: Vec<f32>,
     jumps: Vec<f32>,
+    written: Vec<bool>,
 }
 
 /// A position: it slides between ticks unless it jumps further than this.
 const SLIDE: f32 = 24.0;
-/// A value that is on or off or that counts: frames draw it between ticks however far it moves.
+/// A value that counts continuously: frames draw it between ticks while active.
 const ANY: f32 = f32::INFINITY;
 
 impl Out {
@@ -773,12 +826,22 @@ impl Out {
         Self {
             values: vec![0.0; blocks::COUNT * 4],
             jumps: vec![ANY; blocks::COUNT * 4],
+            written: vec![false; blocks::COUNT * 4],
         }
     }
 
     fn set(&mut self, block: usize, values: [f32; 4], jump: f32) {
-        self.values[block * 4..block * 4 + 4].copy_from_slice(&values);
-        self.jumps[block * 4..block * 4 + 4].fill(jump);
+        let base = block * 4;
+        self.values[base..base + 4].copy_from_slice(&values);
+        self.jumps[base..base + 4].fill(jump);
+        self.written[base..base + 4].fill(true);
+    }
+
+    fn set_lane(&mut self, block: usize, lane: usize, value: f32, jump: f32) {
+        let idx = block * 4 + lane;
+        self.values[idx] = value;
+        self.jumps[idx] = jump;
+        self.written[idx] = true;
     }
 }
 
@@ -796,6 +859,12 @@ pub struct BellamyState {
     /// The time of day on the original's clock of the day, and how much it is night.
     day: f32,
     night: f32,
+    /// Shuffle-bag director so stage props rotate through the full cast instead of repeating one.
+    prop_bag: [u8; PROP_COUNT],
+    prop_cursor: usize,
+    prop_round: u32,
+    prop_cooldown: i32,
+    last_prop: u8,
     // The original's `SceneState`.
     walk: i32,
     walk_start: bool,
@@ -807,7 +876,6 @@ pub struct BellamyState {
     apple_start: bool,
     petal: i32,
     petal_k: i32,
-    hot: i32,
     leaf_idx: usize,
     leaf_start: [bool; 3],
     leaf_t: [i32; 3],
@@ -820,17 +888,29 @@ pub struct BellamyState {
     rain: i32,
     rain_start: bool,
     fountain: i32,
+    fountain_total: i32,
+    fountain_seed: u32,
     fountain_start: bool,
-    fy: i32,
-    fy_last: i32,
     confetti: i32,
     confetti_start: bool,
     worm: i32,
     worm_start: bool,
     ring: i32,
+    ring_turn: f32,
     ring_start: bool,
     ring2: i32,
+    ring2_turn: f32,
+    ring2_last_x: f32,
     ring2_start: bool,
+    /// Random non-repeating order in which the punk/pink crest's 3 spikes flash on 3 consecutive
+    /// beats when the wink/crest action (`pose == 7`) starts.
+    crest_order: [u8; 3],
+    /// Which of the 3 crest flashes is active (`0..3`; `3` means inactive).
+    crest_step: usize,
+    /// Ticks remaining that the current crest spike stays lit.
+    crest_lit: i32,
+    /// Ticks elapsed since the last beat during a crest sequence.
+    crest_wait: i32,
     /// The last tick's values and this tick's.
     prev: Out,
     curr: Out,
@@ -843,10 +923,15 @@ impl Default for BellamyState {
             time: 0,
             ps: PoseState::default(),
             heard: Heard::default(),
-            w: STAGE_W,
-            h: STAGE_H,
+            w: STAGE_SHORT * (16.0 / 9.0),
+            h: STAGE_SHORT,
             day: 9000.0,
             night: 0.0,
+            prop_bag: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            prop_cursor: PROP_COUNT,
+            prop_round: 0,
+            prop_cooldown: 80,
+            last_prop: u8::MAX,
             walk: 0,
             walk_start: false,
             deco: 0,
@@ -857,7 +942,6 @@ impl Default for BellamyState {
             apple_start: false,
             petal: 0,
             petal_k: 0,
-            hot: 0,
             leaf_idx: 0,
             leaf_start: [false; 3],
             leaf_t: [0; 3],
@@ -870,17 +954,24 @@ impl Default for BellamyState {
             rain: 0,
             rain_start: false,
             fountain: 0,
+            fountain_total: 1,
+            fountain_seed: 0,
             fountain_start: false,
-            fy: 0,
-            fy_last: 0,
             confetti: 0,
             confetti_start: false,
             worm: 0,
             worm_start: false,
             ring: 0,
+            ring_turn: 0.0,
             ring_start: false,
             ring2: 0,
+            ring2_turn: 0.0,
+            ring2_last_x: 0.0,
             ring2_start: false,
+            crest_order: [0, 1, 2],
+            crest_step: 3,
+            crest_lit: 0,
+            crest_wait: 0,
             prev: Out::new(),
             curr: Out::new(),
         }
@@ -899,13 +990,13 @@ impl BellamyState {
     /// Advance one frame: take the ticks of the original's clock that are due, and hand the
     /// shader this frame's values (see [`blocks`]).
     pub fn update(&mut self, ctx: &mut UpdateContext) -> Vec<f32> {
-        // The largest scale at which the stage fits the screen, and the canvas the screen is at
-        // that scale.
+        // Scale by the shorter side of the viewport so narrowing a wide window keeps the sheep the
+        // same size until width becomes the shorter side.
         let aspect = ctx.frame.aspect.max(0.1);
-        if aspect >= STAGE_W / STAGE_H {
-            (self.w, self.h) = (STAGE_H * aspect, STAGE_H);
+        if aspect >= 1.0 {
+            (self.w, self.h) = (STAGE_SHORT * aspect, STAGE_SHORT);
         } else {
-            (self.w, self.h) = (STAGE_W, STAGE_W / aspect);
+            (self.w, self.h) = (STAGE_SHORT, STAGE_SHORT / aspect);
         }
 
         self.sky(ctx);
@@ -915,11 +1006,15 @@ impl BellamyState {
         self.heard.moment |= inp(ctx, IN_MOMENT) > 0.5;
         self.heard.note |= inp(ctx, IN_NOTE) > 0.5;
         self.heard.impact |= inp(ctx, IN_IMPACT) > 0.5;
+        self.heard.kick = self.heard.kick.max(inp(ctx, IN_KICK));
+        self.heard.treble = self.heard.treble.max(inp(ctx, IN_TREBLE));
+        self.heard.snare = self.heard.snare.max(inp(ctx, IN_SNARE));
 
         if ctx.frame.first {
             self.moon_on_first();
             self.tick(ctx);
             self.prev.values.clone_from(&self.curr.values);
+            self.prev.written.clone_from(&self.curr.written);
         }
         self.acc += ctx.dt();
         let mut ticks = 0;
@@ -934,17 +1029,21 @@ impl BellamyState {
         }
         let alpha = (self.acc / TICK).clamp(0.0, 1.0);
 
-        let mut out: Vec<f32> = self
-            .prev
-            .values
-            .iter()
-            .zip(&self.curr.values)
-            .zip(&self.curr.jumps)
-            .map(|((&a, &b), &jump)| {
-                if (b - a).abs() > jump {
-                    b
+        let mut out: Vec<f32> = (0..blocks::COUNT * 4)
+            .map(|idx| {
+                if !self.curr.written[idx] {
+                    0.0
+                } else if !self.prev.written[idx] {
+                    self.curr.values[idx]
                 } else {
-                    a + (b - a) * alpha
+                    let a = self.prev.values[idx];
+                    let b = self.curr.values[idx];
+                    let jump = self.curr.jumps[idx];
+                    if (b - a).abs() > jump {
+                        b
+                    } else {
+                        a + (b - a) * alpha
+                    }
                 }
             })
             .collect();
@@ -991,103 +1090,113 @@ impl BellamyState {
         }
     }
 
+    fn sky_free(&self) -> bool {
+        self.cloud == 0
+            && !self.cloud_start
+            && self.worm == 0
+            && !self.worm_start
+            && self.rain == 0
+            && !self.rain_start
+    }
+
+    fn prop_available(&self, prop: u8) -> bool {
+        match prop {
+            0 => self.confetti == 0 && !self.confetti_start,
+            1 => self.fountain == 0 && !self.fountain_start,
+            2 => self.walk == 0 && !self.walk_start,
+            3 => self.ring == 0 && !self.ring_start,
+            4 => self.ring2 == 0 && !self.ring2_start,
+            5 => self.tree == 0 && !self.tree_start,
+            6 => self.apple == 0 && !self.apple_start,
+            7 => self.fly == 0 && !self.fly_start,
+            8..=10 => self.sky_free(),
+            _ => false,
+        }
+    }
+
+    fn refill_prop_bag(&mut self, song_seed: u32) {
+        self.prop_bag = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let base = rv_hash2(song_seed ^ 0x51a9_e701, self.prop_round);
+        self.prop_round = self.prop_round.wrapping_add(1);
+        for i in (1..PROP_COUNT).rev() {
+            let h = rv_hash2(base, i as u32);
+            let j = (h as usize) % (i + 1);
+            self.prop_bag.swap(i, j);
+        }
+        if self.prop_bag[0] == self.last_prop {
+            self.prop_bag.swap(0, PROP_COUNT - 1);
+        }
+        self.prop_cursor = 0;
+    }
+
+    fn start_next_prop(&mut self, song_seed: u32, frame_seed: u32) -> bool {
+        if self.prop_cursor >= PROP_COUNT {
+            self.refill_prop_bag(song_seed);
+        }
+        let found =
+            (self.prop_cursor..PROP_COUNT).find(|&idx| self.prop_available(self.prop_bag[idx]));
+        let idx = if let Some(idx) = found {
+            idx
+        } else {
+            self.refill_prop_bag(song_seed);
+            let Some(idx) = (0..PROP_COUNT).find(|&idx| self.prop_available(self.prop_bag[idx]))
+            else {
+                return false;
+            };
+            idx
+        };
+        self.prop_bag.swap(self.prop_cursor, idx);
+        let prop = self.prop_bag[self.prop_cursor];
+        self.prop_cursor += 1;
+        self.last_prop = prop;
+        match prop {
+            0 => self.confetti_start = true,
+            1 => {
+                self.fountain_start = true;
+                self.fountain_seed = frame_seed ^ song_seed.wrapping_mul(0x9e37_79b9);
+            }
+            2 => self.walk_start = true,
+            3 => self.ring_start = true,
+            4 => self.ring2_start = true,
+            5 => self.tree_start = true,
+            6 => self.apple_start = true,
+            7 => self.fly_start = true,
+            8 => self.worm_start = true,
+            9 => self.cloud_start = true,
+            10 => self.rain_start = true,
+            _ => return false,
+        }
+        true
+    }
+
     /// One tick of the original's `frame`.
     fn tick(&mut self, ctx: &UpdateContext) {
         let heard = std::mem::take(&mut self.heard);
         self.time = (self.time + 1) % CLOCK;
         let t = self.time;
-        // The original's voice value as a coin: what the meteors and the butterfly's path draw on.
-        self.hot = (ctx.frame.seed % 256) as i32;
-        let free = |s: &Self| {
-            s.cloud == 0
-                && !s.cloud_start
-                && s.worm == 0
-                && !s.worm_start
-                && s.rain == 0
-                && !s.rain_start
-        };
 
-        // Triggers by the clock.
-        if matches!(t, 2500 | 3000 | 5000 | 13000) && self.fountain == 0 {
-            self.fountain_start = true;
+        // Rotate through the full cast of stage props on section cues and steady intervals so no
+        // single prop monopolises a song.
+        if self.prop_cooldown > 0 {
+            self.prop_cooldown -= 1;
         }
-        if matches!(t, 500 | 1294 | 1600 | 2700 | 5300 | 9000 | 15000 | 17018) && self.confetti == 0
+        if (heard.moment && self.prop_cooldown <= 180) || self.prop_cooldown <= 0 {
+            if self.start_next_prop(ctx.frame.song_seed, ctx.frame.seed) {
+                self.prop_cooldown = 260;
+            } else {
+                self.prop_cooldown = 40;
+            }
+        }
+        if self.night >= 0.5
+            && self.snow == 0
+            && (heard.impact || (t % 720 == 360 && (ctx.frame.seed & 1) == 0))
         {
-            self.confetti_start = true;
-        }
-        if matches!(t, 4100 | 10275) && self.walk == 0 {
-            self.walk_start = true;
-        }
-        if t == 9308 && self.apple == 0 {
-            self.apple_start = true;
-        }
-        if matches!(t, 7623 | 15433) && self.fly == 0 {
-            self.fly_start = true;
-        }
-        if t == 19000 && free(self) {
-            self.worm_start = true;
-        }
-        if matches!(t, 6000 | 19800) && free(self) {
-            self.rain_start = true;
-        }
-        if t == 14058 && self.ring == 0 {
-            self.ring_start = true;
-        }
-        if t == 14358 && self.ring2 == 0 {
-            self.ring2_start = true;
-        }
-        if matches!(t, 21000 | 23000) && free(self) {
-            self.cloud_start = true;
-        }
-        if t == 16489 && self.tree == 0 {
-            self.tree_start = true;
-        }
-        // The meteors fell at one time of the original's night; they fall at that time of the
-        // original's clock when it is night outside.
-        if t == 20000 && self.night >= 0.5 && (self.hot & 1) != 0 {
             self.snow = 80;
         }
 
-        // Triggers by the voice: a cue inside each prop's times of the clock.
-        if heard.moment {
-            let between = |a: i32, b: i32| t > a && t < b;
-            if between(2000, 5000) && self.confetti == 0 {
-                self.confetti_start = true;
-            }
-            if between(4000, 7000) && self.walk == 0 {
-                self.walk_start = true;
-            }
-            if between(5000, 8000) && self.ring == 0 {
-                self.ring_start = true;
-            }
-            if between(6000, 9000) && self.ring2 == 0 {
-                self.ring2_start = true;
-            }
-            if between(7000, 10000) && self.fountain == 0 {
-                self.fountain_start = true;
-            }
-            if between(8000, 11000) && self.tree == 0 {
-                self.tree_start = true;
-            }
-            if between(10000, 13000) && self.apple == 0 {
-                self.apple_start = true;
-            }
-            if between(13000, 16000) && self.fly == 0 {
-                self.fly_start = true;
-            }
-            if between(19000, 22000) && free(self) {
-                self.worm_start = true;
-            }
-            if between(19500, 22500) && free(self) {
-                self.cloud_start = true;
-            }
-            if between(20000, 23000) && free(self) {
-                self.rain_start = true;
-            }
-        }
-
-        // Clouds have two spawn points, and both may fire in one tick.
-        if heard.note && self.leaf_t[self.leaf_idx] == 0 {
+        // Clouds have two spawn points, and both may fire in one tick; also float occasional calm
+        // clouds when notes are sparse.
+        if (heard.note || t % 220 == 90) && self.leaf_t[self.leaf_idx] == 0 {
             self.leaf_start[self.leaf_idx] = true;
             self.leaf_idx = (self.leaf_idx + 1) % 3;
         }
@@ -1097,26 +1206,71 @@ impl BellamyState {
         }
 
         let energy = inp(ctx, IN_ENERGY);
+        let dance_seed = rv_hash2(ctx.frame.song_seed ^ ctx.frame.seed, t as u32);
         let dance = Dance {
             busy: energy >= prm(ctx, PM_BUSY_AT),
             groove: energy >= prm(ctx, PM_GROOVE_AT),
-            kick: inp(ctx, IN_KICK) >= prm(ctx, PM_KICK_AT),
+            kick: heard.kick.max(inp(ctx, IN_KICK)) >= prm(ctx, PM_KICK_AT),
             hit: heard.hit,
             impact: heard.impact,
+            moment: heard.moment,
+            seed: dance_seed,
         };
+        let was_pose = self.ps.pose;
         let mut pose = step_pose(&mut self.ps, t, dance);
-        if self.worm > 30 && self.worm < 130 {
+        // When the wink/crest action (pose 7) starts, flash the three crest spikes once each in a
+        // random non-repeating order across three consecutive beats.
+        let started_pose7 = self.ps.pose == 7 && (was_pose != 7 || self.ps.timer == 20);
+        if started_pose7 && self.crest_step >= 3 {
+            const PERMS: [[u8; 3]; 6] = [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ];
+            let perm = (rv_hash2(dance_seed, 0x0c7e_5703) as usize) % PERMS.len();
+            self.crest_order = PERMS[perm];
+            self.crest_step = 0;
+            self.crest_lit = 5;
+            self.crest_wait = 0;
+        } else if self.crest_step < 3 {
+            if self.crest_lit > 0 {
+                self.crest_lit -= 1;
+            }
+            if heard.hit && self.crest_wait > 0 {
+                self.crest_step += 1;
+                if self.crest_step < 3 {
+                    self.crest_lit = 5;
+                    self.crest_wait = 0;
+                } else {
+                    self.crest_lit = 0;
+                }
+            } else if self.crest_step == 2 && self.crest_lit == 0 {
+                self.crest_step = 3;
+            } else {
+                self.crest_wait += 1;
+                if self.crest_wait > 36 {
+                    self.crest_step = 3;
+                    self.crest_lit = 0;
+                }
+            }
+        }
+        // The first colour ball bounces right off the sheep's head at c == 45: give a quick nod.
+        if self.ring == 45 && self.ps.pose == 0 {
+            self.ps.pose = 2;
+            self.ps.timer = 6;
+            pose.hy = 3;
+        }
+        if self.worm > 33 && self.worm < 133 {
             self.ps.pose = 2;
             self.ps.timer = (t % 6) + 1;
-            pose.flags |= 0xfc;
+            self.ps.t200b = 0;
+            pose.flags = (pose.flags & !256) | 0xfc;
         }
-        if t == 19000 {
-            self.worm = 180;
-        }
-        if (t & 1023) == 1023 {
-            self.ps.cycle = (self.ps.cycle + 1) % 3;
-        }
-        if (9..=11).contains(&self.rain) {
+        // Kick the right hind leg to wave the disco ball off or boot the resting second colour ball.
+        if (9..=11).contains(&self.rain) || (13..=15).contains(&self.ring2) {
             pose.flags |= 1024;
         }
 
@@ -1128,10 +1282,10 @@ impl BellamyState {
             spin,
             prm(ctx, PM_SKIN).round().clamp(0.0, 7.0) as i32,
         );
-        self.walk_spot(ctx, &mut out);
+        self.walk_spot(ctx, heard, &mut out);
         self.floor_lights(&mut out);
         self.moon(&mut out);
-        self.satellite(ctx, &mut out);
+        self.satellite(ctx, heard, &mut out);
         self.meteors(&mut out);
         self.clouds(&mut out);
         self.airship(ctx, &mut out);
@@ -1141,7 +1295,7 @@ impl BellamyState {
         self.ufo(&mut out);
         self.disco(&mut out);
         self.balls(&mut out);
-        self.mole(ctx, &mut out);
+        self.mole(heard, &mut out);
         self.bird(&mut out, pose);
         self.stars(&mut out);
         self.ps.spin = step_spin(self.ps.spin);
@@ -1164,7 +1318,9 @@ impl BellamyState {
         let (x, y) = (pose.x as f32, pose.y as f32);
         let flag = |bit: i32| if pose.flags & bit != 0 { 1.0 } else { 0.0 };
         out.set(blocks::SHEEP, [x, y, pose.hx as f32, pose.hy as f32], SLIDE);
-        // The punk and the cowboy wear spurred boots in their colour.
+        // Tongue and grin never show at the same time.
+        let grin = flag(256);
+        let tongue = if grin > 0.5 { 0.0 } else { flag(16) };
         let boots = skin == 6 || skin == 7;
         let boot = match skin {
             6 => 0xff0080,
@@ -1173,15 +1329,9 @@ impl BellamyState {
         };
         out.set(
             blocks::FACE,
-            [
-                flag(16),
-                flag(256),
-                boot as f32,
-                if boots { 1.0 } else { 0.0 },
-            ],
-            ANY,
+            [tongue, grin, boot as f32, if boots { 1.0 } else { 0.0 }],
+            0.0,
         );
-        out.jumps[blocks::FACE * 4 + 2] = 0.0;
         let ears = ears(pose.flags);
         out.set(
             blocks::EARS,
@@ -1219,11 +1369,11 @@ impl BellamyState {
         }
         out.set(blocks::FEET, feet, SLIDE);
 
-        // The wool: the spin turns 21 puffs round the body.
+        // The wool: the spin turns 21 puffs smoothly round the body's ellipse.
         for (i, (&angle, &rx)) in WOOL_ANGLE.iter().zip(&WOOL_RX).enumerate() {
             let a = (angle + spin) & 511;
-            let px = fixed(cos512(a), 30) as f32 + x;
-            let py = fixed(sin512(a), 15) as f32 + y;
+            let px = 30.0 * cos512(a) + x;
+            let py = 15.0 * sin512(a) + y;
             out.set(blocks::WOOL + i, [px, py, rx, 5.0], SLIDE);
         }
 
@@ -1291,13 +1441,27 @@ impl BellamyState {
             }
         }
 
-        // The crest of the pink and the punk outfits turns yellow where an eye is wide.
+        // The crest of the pink and the punk outfits turns yellow on UFO shock (both eyes wide),
+        // or flashes each of its 3 spikes once in random order on 3 consecutive beats during the
+        // wink/crest action (`pose == 7`).
         if skin == 3 || skin == 6 {
             let base = (head.0 + 1.0, head.1 - 12.0);
             let plus = |dx: f32, dy: f32| (base.0 + dx, base.1 + dy);
-            let right = if on(8) { YELLOW } else { accent };
-            let left = if on(4) { YELLOW } else { accent };
-            let middle = if on(4) && on(8) { YELLOW } else { accent };
+            let (right_lit, left_lit, mid_lit) = if on(4) && on(8) {
+                (true, true, true)
+            } else if self.crest_step < 3 {
+                let active = if self.crest_lit > 0 {
+                    Some(self.crest_order[self.crest_step])
+                } else {
+                    None
+                };
+                (active == Some(0), active == Some(1), active == Some(2))
+            } else {
+                (on(8), on(4), false)
+            };
+            let right = if right_lit { YELLOW } else { accent };
+            let left = if left_lit { YELLOW } else { accent };
+            let middle = if mid_lit { YELLOW } else { accent };
             marks.push(Mark::segment(base, plus(4.0, -10.0), 0.75).colour(right));
             marks.push(Mark::segment(base, plus(-3.0, -12.0), 0.75).colour(left));
             marks.push(Mark::segment(base, plus(1.0, -16.0), 0.75).colour(middle));
@@ -1453,22 +1617,17 @@ impl BellamyState {
                     lo = (lo.0.min(p.0 - reach), lo.1.min(p.1 - reach));
                     hi = (hi.0.max(p.0 + reach), hi.1.max(p.1 + reach));
                 }
+                let block = blocks::MARKS + 2 * i;
+                out.set(block, [mark.a.0, mark.a.1, mark.b.0, mark.b.1], SLIDE);
+                out.set(
+                    block + 1,
+                    [mark.r, mark.cut, mark.code(), mark.colour as f32],
+                    SLIDE,
+                );
+                // The code and the colour are words. They are never drawn between two ticks.
+                out.jumps[(block + 1) * 4 + 2] = 0.0;
+                out.jumps[(block + 1) * 4 + 3] = 0.0;
             }
-            let block = blocks::MARKS + 2 * i;
-            out.set(block, [mark.a.0, mark.a.1, mark.b.0, mark.b.1], SLIDE);
-            out.set(
-                block + 1,
-                [
-                    mark.r,
-                    mark.cut,
-                    if mark.code_on() { mark.code() } else { 0.0 },
-                    mark.colour as f32,
-                ],
-                SLIDE,
-            );
-            // The code and the colour are words. They are never drawn between two ticks.
-            out.jumps[(block + 1) * 4 + 2] = 0.0;
-            out.jumps[(block + 1) * 4 + 3] = 0.0;
         }
         if lo.0 > hi.0 {
             (lo, hi) = ((0.0, 0.0), (0.0, 0.0));
@@ -1478,7 +1637,7 @@ impl BellamyState {
 
     /// `drawWalkSpot`: the walk starts, the spot on the grass, and the background sheep's hops on
     /// the hat and the snare while they wait.
-    fn walk_spot(&mut self, ctx: &UpdateContext, out: &mut Out) {
+    fn walk_spot(&mut self, ctx: &UpdateContext, heard: Heard, out: &mut Out) {
         if self.walk_start {
             self.walk_start = false;
             self.walk = 1000;
@@ -1490,14 +1649,14 @@ impl BellamyState {
         if (70..931).contains(&c) {
             let hop_at = prm(ctx, PM_HOP_AT);
             if self.petal_k < 1 {
-                if inp(ctx, IN_TREBLE) >= hop_at {
+                if heard.treble.max(inp(ctx, IN_TREBLE)) >= hop_at {
                     self.petal_k = 6;
                 }
             } else {
                 self.petal_k -= 1;
             }
             if self.petal < 1 {
-                if inp(ctx, IN_SNARE) >= hop_at {
+                if heard.snare.max(inp(ctx, IN_SNARE)) >= hop_at {
                     self.petal = 6;
                 }
             } else {
@@ -1506,7 +1665,8 @@ impl BellamyState {
         }
         let spot = if c < 941 { c.min(60) } else { 1000 - c };
         let mic = self.walk_place().3;
-        out.set(blocks::WALK, [spot as f32, mic as f32, 1.0, 0.0], ANY);
+        out.set(blocks::WALK, [spot as f32, mic as f32, 1.0, 0.0], SLIDE);
+        out.jumps[blocks::WALK * 4 + 2] = 0.0;
     }
 
     /// `walkState`: the background sheep's x, their two hops and the microphone's height.
@@ -1581,42 +1741,40 @@ impl BellamyState {
             } else if self.deco <= 5476 {
                 self.deco = 5476;
             }
-        } else if self.deco > 15 {
-            self.deco = 15;
+        } else if self.deco > 17 {
+            self.deco = 17;
         }
         let d = self.deco;
         if d <= 0 {
             return;
         }
         let y = if d < 5476 {
-            if d < 15 { (d - 4) * 3 } else { 30 }
+            if d < 17 { (d - 7) * 3 } else { 30 }
         } else {
             MOON_Y[(5500 - d) as usize]
         };
-        out.set(blocks::MOON_SAT, [1.0, self.cy(y as f32), 0.0, 0.0], SLIDE);
+        out.set_lane(blocks::MOON_SAT, 0, 1.0, 0.0);
+        out.set_lane(blocks::MOON_SAT, 1, self.cy(y as f32), SLIDE);
         self.deco -= 1;
     }
 
-    /// `drawSatellite`: it crosses the sky, and its light blinks with the hat.
-    fn satellite(&mut self, ctx: &UpdateContext, out: &mut Out) {
+    /// `drawSatellite`: it crosses the sky from completely off-screen left to completely off-screen
+    /// right, and its light blinks with the hat.
+    fn satellite(&mut self, ctx: &UpdateContext, heard: Heard, out: &mut Out) {
         if self.cloud_start {
             self.cloud_start = false;
-            self.cloud = self.w.round() as i32 + 20;
+            self.cloud = self.w.round() as i32 + 34;
         }
         if self.cloud <= 0 {
             return;
         }
-        let x = self.w - self.cloud as f32 + 10.0;
-        let block = &mut out.values[blocks::MOON_SAT * 4..blocks::MOON_SAT * 4 + 4];
-        block[2] = 1.0;
-        block[3] = x - 0.5 * self.w;
-        out.jumps[blocks::MOON_SAT * 4 + 3] = SLIDE;
+        let x = self.w - self.cloud as f32 + 17.0;
+        out.set_lane(blocks::MOON_SAT, 2, 1.0, 0.0);
+        out.set_lane(blocks::MOON_SAT, 3, self.cx(x), SLIDE);
         let q3 = (self.h.round() as i32 >> 3) as f32;
-        out.set(
-            blocks::SAT_METEOR,
-            [self.cy(q3), inp(ctx, IN_TREBLE).clamp(0.0, 1.0), 0.0, 0.0],
-            SLIDE,
-        );
+        let beacon = heard.treble.max(inp(ctx, IN_TREBLE)).clamp(0.0, 1.0);
+        out.set_lane(blocks::SAT_METEOR, 0, self.cy(q3), SLIDE);
+        out.set_lane(blocks::SAT_METEOR, 1, beacon, ANY);
         self.cloud -= 1;
     }
 
@@ -1641,7 +1799,7 @@ impl BellamyState {
                 q4,
             ),
         };
-        out.values[blocks::SAT_METEOR * 4 + 2] = 1.0;
+        out.set_lane(blocks::SAT_METEOR, 2, 1.0, 0.0);
         out.set(
             blocks::METEOR,
             [
@@ -1655,50 +1813,47 @@ impl BellamyState {
         self.snow -= 1;
     }
 
-    /// `drawClouds`: three clouds that float across.
+    /// `drawClouds`: three clouds that float across completely from outside the right edge to
+    /// outside the left edge.
     fn clouds(&mut self, out: &mut Out) {
         let q3 = (self.h.round() as i32 >> 3) as f32;
         for (fc, &leaf_y) in LEAF_Y.iter().enumerate() {
             if self.leaf_start[fc] {
                 self.leaf_start[fc] = false;
-                self.leaf_t[fc] = self.w.round() as i32 * 2 + 120;
+                self.leaf_t[fc] = self.w.round() as i32 * 2 + 132;
             }
             if self.leaf_t[fc] > 0 {
-                // The cloud's lines run from x - 60 to x - 15 and down 10 rows. This is their
-                // middle.
-                let x = (self.leaf_t[fc] >> 1) as f32 - 37.5;
+                let x = self.leaf_t[fc] as f32 * 0.5 - 38.0;
                 let y = leaf_y + q3 + 4.5;
                 out.set(
                     blocks::CLOUDS + fc,
                     [1.0, self.cx(x), self.cy(y), 0.0],
                     SLIDE,
                 );
+                out.jumps[(blocks::CLOUDS + fc) * 4] = 0.0;
                 self.leaf_t[fc] -= 1;
             }
         }
     }
 
-    /// `drawAirship`: it flies across with an equaliser of the spectrum on its side.
+    /// `drawAirship`: it flies across from off-screen left to off-screen right with an equaliser
+    /// of the spectrum on its side.
     fn airship(&mut self, ctx: &UpdateContext, out: &mut Out) {
         if self.fly_start {
-            // The original flew it only on a canvas taller than 128 pixels; the canvas here is
-            // always about 110 high, and the airship fits.
             self.fly_start = false;
-            self.fly = self.w.round() as i32 * 2 + 80;
+            self.fly = self.w.round() as i32 * 2 + 96;
         }
         if self.fly <= 0 {
             return;
         }
         let q2 = (self.h.round() as i32 >> 2) as f32;
-        let x = self.w - (self.fly >> 1) as f32;
+        let x = (self.w + 8.0) - self.fly as f32 * 0.5;
         out.set(
             blocks::AIRSHIP,
             [1.0, self.cx(x), self.cy(q2 - 6.0), 0.0],
             SLIDE,
         );
-        // The bars fall by 10 a tick and jump to the spectrum's level. The original read these
-        // bins of a 256-bin spectrum that reached 11 kHz. The runtime's spectrum spans 30 Hz to
-        // 16 kHz on a log scale, and its levels go from 0 to 1 over the last 70 dB.
+        out.jumps[blocks::AIRSHIP * 4] = 0.0;
         let row = &ctx.spectrum[..ctx.spectrum.len().min(256)];
         for (i, &bin) in EQ_BINS.iter().enumerate() {
             if self.eq[i] > 10 {
@@ -1728,35 +1883,44 @@ impl BellamyState {
         self.fly -= 1;
     }
 
-    /// `drawButterfly`: it flutters right to left, up and down at random.
+    /// `drawButterfly`: smooth multi-harmonic gliding arc coupled with asymmetric wingbeats and
+    /// tangent pitch (ported from the refined HTML reference).
     fn butterfly(&mut self, out: &mut Out) {
         if self.fountain_start {
             self.fountain_start = false;
-            self.fountain = self.w.round() as i32;
+            self.fountain_total = (self.w.round() as i32 + 36).max(2);
+            self.fountain = self.fountain_total;
         }
         if self.fountain <= 0 {
             return;
         }
-        let x = self.fountain;
-        let y = self.fy;
-        // The wings open and close every four pixels it flies.
-        let flap: f32 = if (x & 4) == 0 { 1.0 } else { -1.0 };
-        let span = 0.84 + 0.20 * flap;
-        let sweep = 13.0 * flap;
-        // It noses up as it climbs and down as it falls.
-        let pitch = (-(y - self.fy_last) as f32 * 0.12).clamp(-0.35, 0.35);
+        let total = (self.fountain_total - 1).max(1) as f32;
+        let prog = (self.fountain_total - self.fountain) as f32 / total;
+        let p0 = rv_unit(self.fountain_seed) * TAU;
+        let p1 = rv_unit(self.fountain_seed ^ 0x77b1_3c55) * TAU;
+        let w_phase = self.time as f32 * 0.44;
+        let s_flap = w_phase.sin() + 0.22 * (2.0 * w_phase).sin();
+
+        let total_dx = self.w + 36.0;
+        let bx = (0.5 * self.w + 18.0) - prog * total_dx + 2.2 * w_phase.sin();
+        let wave = 11.0 * (prog * PI * 3.2 + p0).sin() + 4.2 * (prog * PI * 7.0 + p1).cos();
+        let by = -30.0 + wave - 1.1 * w_phase.cos();
+
+        let dy_dprog = 11.0 * 3.2 * PI * (prog * PI * 3.2 + p0).cos()
+            - 4.2 * 7.0 * PI * (prog * PI * 7.0 + p1).sin();
+        let pitch = ((-dy_dprog).atan2(total_dx) * 0.75).clamp(-0.35, 0.35);
         let tilt = -0.30 + pitch;
+
+        let span = 0.84 + 0.20 * s_flap;
+        let sweep = 13.0 * s_flap;
         let turn = |a512: f32| {
             let a = a512 * TAU / 512.0;
             (a.sin(), a.cos())
         };
         let (far_fore, far_hind) = (turn(-32.0 - sweep), turn(28.0 + sweep));
         let (near_fore, near_hind) = (turn(32.0 + sweep), turn(-28.0 - sweep));
-        out.set(
-            blocks::BUTTERFLY,
-            [1.0, self.cx(x as f32), self.cy(y as f32), span],
-            SLIDE,
-        );
+        out.set(blocks::BUTTERFLY, [1.0, bx, by, span], SLIDE);
+        out.jumps[blocks::BUTTERFLY * 4] = 0.0;
         out.set(
             blocks::BUTTERFLY_TILT,
             [tilt.cos(), tilt.sin(), far_fore.0, far_fore.1],
@@ -1772,63 +1936,66 @@ impl BellamyState {
             [near_hind.0, near_hind.1, 0.0, 0.0],
             ANY,
         );
-        self.fy_last = y;
-        let step = self
-            .hot
-            .wrapping_add(x.wrapping_mul(self.time.wrapping_mul(187)))
-            % 7;
-        self.fy = y - 3 + step;
-        let lim = (self.h.round() as i32 * 3) >> 2;
-        self.fy = self.fy.clamp(0, lim.max(0));
         self.fountain -= 1;
     }
 
-    /// `drawSeagull`: three gulls fly right to left and beat their wings through sixteen frames.
+    /// `drawSeagull`: three gulls fly right to left from completely off-screen right to completely
+    /// off-screen left, with unwrapped wing phase so sub-frame interpolation never reverses.
     fn gulls(&mut self, out: &mut Out) {
         if self.confetti_start {
             self.confetti_start = false;
-            self.confetti = self.w.round() as i32 + 50;
+            self.confetti = self.w.round() as i32 + 64;
         }
         if self.confetti <= 0 {
             return;
         }
         let dc = self.confetti;
-        let q = self.h.round() as i32 >> 2;
+        let q = (self.h.round() as i32 >> 2) as f32;
         for i in 0..3 {
-            let x0 = GULL_X[i] + dc;
-            if x0 < -8 || x0 as f32 > self.w + 8.0 {
-                continue;
-            }
-            let r = x0 & 15;
-            let row0 = (q - 3 + GULL_BOB[r as usize]) + GULL_Y[i] + 3;
+            let x0 = (GULL_X[i] + dc - 14) as f32;
+            let phase = x0 / 16.0;
+            // In the original sprite table, downstroke lifted the body by ~1px relative to glide/upstroke.
+            let body_bob = 0.5 - 0.5 * (phase * TAU).cos();
+            let row0 = q + GULL_Y[i] as f32 + body_bob;
             out.set(
                 blocks::GULLS + i,
-                [
-                    1.0,
-                    self.cx(x0 as f32),
-                    self.cy(row0 as f32),
-                    r as f32 / 16.0,
-                ],
+                [1.0, self.cx(x0), self.cy(row0), phase],
                 SLIDE,
             );
+            out.jumps[(blocks::GULLS + i) * 4] = 0.0;
         }
         self.confetti -= 1;
     }
 
-    /// `drawUfoBeam`: the UFO comes, beams the sheep up a little, and goes.
+    /// `drawUfoBeam`: the UFO enters from off-screen right, hovers with its tractor beam, and exits
+    /// completely off-screen left.
     fn ufo(&mut self, out: &mut Out) {
+        const TOTAL: i32 = 186;
         if self.worm_start {
             self.worm_start = false;
-            self.worm = 180;
+            self.worm = TOTAL;
         }
         if self.worm <= 0 {
             return;
         }
         let c = self.worm;
-        let x = (WORM_X[(180 - c) as usize] as f32 * self.w) / 512.0;
-        let beam = if c > 30 && c < 130 { 1.0 } else { 0.0 };
+        let step = (TOTAL - c) as usize;
+        let w512 = match step {
+            0 => 560,
+            1 => 540,
+            2 => 525,
+            3..=182 => WORM_X[step - 3],
+            183 => -12,
+            184 => -32,
+            _ => -52,
+        };
+        let x = (w512 as f32 * self.w) / 512.0;
+        let beam = if c > 33 && c < 133 { 1.0 } else { 0.0 };
         let light = if (self.time & 32) == 0 { 1.0 } else { 0.0 };
         out.set(blocks::UFO, [1.0, self.cx(x), beam, light], SLIDE);
+        out.jumps[blocks::UFO * 4] = 0.0;
+        out.jumps[blocks::UFO * 4 + 2] = 0.0;
+        out.jumps[blocks::UFO * 4 + 3] = 0.0;
         self.worm -= 1;
     }
 
@@ -1846,57 +2013,113 @@ impl BellamyState {
         } else {
             980 - self.rain
         };
-        let cord = if cy > 10 { 1.0 } else { 0.0 };
+        let cord = if cy > 14 { 1.0 } else { 0.0 };
         out.set(blocks::DISCO, [1.0, self.cy(cy as f32), cord, 0.0], SLIDE);
+        out.jumps[blocks::DISCO * 4] = 0.0;
+        out.jumps[blocks::DISCO * 4 + 2] = 0.0;
         self.rain -= 1;
     }
 
-    /// `drawColorBall` and `drawColorBall2`: one bounces across the sky off the sheep's head,
-    /// the other rolls in, rests on the grass, and is kicked away.
+    /// `drawColorBall` and `drawColorBall2`: Ball 1 arcs in from the left sky, bounces right off
+    /// the sheep's head, and arcs out to the right; Ball 2 bounces onto the grass behind the
+    /// sheep's heels, rolls to a stop, and gets kicked away to the right.
     fn balls(&mut self, out: &mut Out) {
-        let (w, h) = (self.w.round() as i32, self.h.round() as i32);
+        const RING1_TICKS: i32 = 72;
         if self.ring_start {
             self.ring_start = false;
-            self.ring = 65;
+            self.ring = RING1_TICKS;
+            self.ring_turn = 0.0;
         }
         if self.ring > 0 {
-            let c = self.ring;
-            let q2 = h >> 2;
-            let x = ((65 - c) * w) >> 6;
-            let y = ((RING_Y[(65 - c) as usize] * q2) >> 8) - 32 + q2;
-            let turn = ((self.time * 28) & 511) as f32 / 512.0;
-            out.set(
-                blocks::BALLS,
-                [1.0, self.cx(x as f32), self.cy(y as f32), turn],
-                SLIDE,
-            );
+            let u = (RING1_TICKS - self.ring) as f32 / (RING1_TICKS - 1) as f32;
+            let x_start = -0.5 * self.w - 18.0;
+            let x_hit = -35.0;
+            let x_end = 0.5 * self.w + 18.0;
+            let y_hit = -30.0;
+            let u_hit = 27.0 / 71.0;
+            let (bx, by) = if u <= u_hit {
+                let s = u / u_hit;
+                let y_apex = (-0.34 * self.h).min(-58.0);
+                let k = (s - 0.15) / 0.85;
+                (
+                    x_start + (x_hit - x_start) * s,
+                    y_apex + (y_hit - y_apex) * k * k,
+                )
+            } else {
+                let s = (u - u_hit) / (1.0 - u_hit);
+                let y_apex = (-0.36 * self.h).min(-62.0);
+                let k = (s - 0.52) / 0.52;
+                (
+                    x_hit + (x_end - x_hit) * s,
+                    y_apex + (y_hit - y_apex) * k * k,
+                )
+            };
+            self.ring_turn += 22.0 / 512.0;
+            out.set(blocks::BALLS, [1.0, bx, by, self.ring_turn], SLIDE);
+            out.jumps[blocks::BALLS * 4] = 0.0;
             self.ring -= 1;
         }
+
+        const RING2_TICKS: i32 = 76;
         if self.ring2_start {
             self.ring2_start = false;
-            self.ring2 = 65;
+            self.ring2 = RING2_TICKS;
+            self.ring2_turn = 0.0;
+            self.ring2_last_x = 0.5 * self.w + 18.0;
         }
         if self.ring2 > 0 {
-            let c = self.ring2;
-            let x = (RING2_X[(65 - c) as usize] * w) >> 8;
-            let y = ((RING2_Y[(65 - c) as usize] * h) >> 9) + 22;
-            let spin = if !(11..=37).contains(&c) { 28 } else { 0 };
-            let turn = ((spin * c) & 511) as f32 / 512.0;
-            out.set(
-                blocks::BALLS + 1,
-                [1.0, self.cx(x as f32), self.cy(y as f32), turn],
-                SLIDE,
-            );
+            let elapsed = RING2_TICKS - self.ring2;
+            let x_right = 0.5 * self.w + 18.0;
+            let x_rest = 37.0;
+            let ground_y = 21.0;
+            let (bx, by);
+            if elapsed <= 36 {
+                let s = elapsed as f32 / 36.0;
+                bx = if s < 0.85 {
+                    let u = s / 0.85;
+                    x_right + (x_rest + 5.0 - x_right) * u
+                } else {
+                    let u = (s - 0.85) / 0.15;
+                    let ease = 1.0 - (1.0 - u) * (1.0 - u);
+                    (x_rest + 5.0) - 5.0 * ease
+                };
+                by = if s < 0.45 {
+                    let u = s / 0.45;
+                    -32.0 + (ground_y + 32.0) * u * u
+                } else if s < 0.74 {
+                    let u = (s - 0.45) / 0.29;
+                    ground_y - 22.0 * 4.0 * u * (1.0 - u)
+                } else if s < 0.90 {
+                    let u = (s - 0.74) / 0.16;
+                    ground_y - 7.0 * 4.0 * u * (1.0 - u)
+                } else {
+                    ground_y
+                };
+                let dx = bx - self.ring2_last_x;
+                self.ring2_turn += dx / (TAU * 14.0);
+            } else if elapsed <= 61 {
+                bx = x_rest;
+                by = ground_y;
+            } else {
+                let s = (elapsed - 61) as f32 / 14.0;
+                bx = x_rest + (x_right - x_rest) * s;
+                by = ground_y - 42.0 * s + 16.0 * s * s;
+                self.ring2_turn += 0.085;
+            }
+            self.ring2_last_x = bx;
+            out.set(blocks::BALLS + 1, [1.0, bx, by, self.ring2_turn], SLIDE);
+            out.jumps[(blocks::BALLS + 1) * 4] = 0.0;
             self.ring2 -= 1;
         }
     }
 
-    /// `drawMoleTracks`: a mole tunnels in from the right, comes up out of a hole and sings
-    /// with the snare, then tunnels on to the left and the tunnel settles.
-    fn mole(&mut self, ctx: &UpdateContext, out: &mut Out) {
+    /// `drawMoleTracks`: a mole tunnels in from the right, comes up out of a hole and nods in time
+    /// with the music's hits, then sinks back into the hole before the tunnel settles.
+    fn mole(&mut self, heard: Heard, out: &mut Out) {
         if self.tree_start {
             self.tree_start = false;
             self.tree = 1000;
+            self.mouth = 0;
         }
         if self.tree <= 0 {
             return;
@@ -1905,21 +2128,21 @@ impl BellamyState {
         let tex = (w - 4000) + self.tree * 4;
         let q4 = w >> 2;
         let t4 = self.tree * 4;
-        // The arches stand on the rows x = w - 10k inside (from, to]; [from, to) while the tunnel
-        // settles from the right.
         let mut tunnel = (1.0, q4 as f32, w as f32, 0.0);
         let mut mole = false;
         if q4 < tex {
             tunnel.1 = tex as f32;
         } else if q4 - 50 < tex {
         } else if q4 - 100 < tex {
-            tunnel.3 = 1.0;
+            tunnel.3 = ((q4 - 50 - tex) as f32 / 40.0).clamp(0.0, 1.0);
         } else if t4 <= q4 * 5 {
             if t4 <= w {
                 tunnel = (1.0, -1.0, t4 as f32 - 0.5, 0.0);
             } else {
                 tunnel.1 = (t4 - w) as f32;
             }
+        } else if t4 <= q4 * 5 + 48 {
+            tunnel.3 = ((t4 - q4 * 5) as f32 / 48.0).clamp(0.0, 1.0);
         } else {
             tunnel.3 = 1.0;
             mole = true;
@@ -1929,17 +2152,17 @@ impl BellamyState {
             [tunnel.0, self.cx(tunnel.1), self.cx(tunnel.2), tunnel.3],
             ANY,
         );
+        out.jumps[blocks::TUNNEL * 4] = 0.0;
         if mole {
-            if self.mouth < 1 {
-                if inp(ctx, IN_SNARE) >= prm(ctx, PM_HOP_AT) {
-                    self.mouth = 4;
-                }
-            } else {
+            const MOLE_NOD: [f32; 6] = [0.0, 1.2, 2.8, 4.8, 3.8, 1.8];
+            if heard.hit && self.mouth <= 1 {
+                self.mouth = 5;
+            } else if self.mouth > 0 {
                 self.mouth -= 1;
             }
-            // It comes up over its first 64 ticks out and goes down over its last.
+            let nod = MOLE_NOD[(self.mouth as usize).min(5)];
             let up = ((q4 - 100 - tex) as f32 / 64.0).clamp(0.0, 1.0);
-            let down = ((t4 - q4 * 5) as f32 / 256.0).clamp(0.0, 1.0);
+            let down = ((t4 - (q4 * 5 + 48)) as f32 / 208.0).clamp(0.0, 1.0);
             let pop = up.min(down);
             let shut = matches!(self.time & 255, 1..=3 | 11..=13 | 91..=93);
             out.set(
@@ -1947,47 +2170,57 @@ impl BellamyState {
                 [
                     1.0,
                     pop * pop * (3.0 - 2.0 * pop),
-                    self.mouth as f32,
+                    nod,
                     if shut { 1.0 } else { 0.0 },
                 ],
                 ANY,
             );
+            out.jumps[blocks::MOLE * 4] = 0.0;
+            out.jumps[blocks::MOLE * 4 + 3] = 0.0;
         }
         self.tree -= 1;
     }
 
-    /// `drawSheep` calls it the apple, but it is a red bird: it flies down, sits on the sheep's
-    /// back and flies off.
+    /// `drawSheep` calls it the apple, but it is a red bird: it flies down from completely above
+    /// the top edge, perches smoothly on the sheep's back and flies off above the top edge.
     fn bird(&mut self, out: &mut Out, pose: PoseArgs) {
         if self.apple_start {
             self.apple_start = false;
             self.apple = self.h.round() as i32 + 900;
         }
-        if self.apple == 0 {
+        if self.apple <= 0 {
             return;
         }
         let h = self.h.round() as i32;
-        let (mid_y, mid_x) = (h >> 1, 0.0);
-        let (mut ax, fy);
-        ax = mid_x;
+        let mid_y = h >> 1;
+        let perch_x = pose.x as f32;
+        let perch_y = pose.y as f32 - 48.0;
+        let (ax, fy);
         if mid_y + 900 < self.apple {
-            fy = self.cy(((h - self.apple) + 852) as f32);
+            let rem = (self.apple - (mid_y + 900)) as f32;
+            let blend = (1.0 - rem / 16.0).clamp(0.0, 1.0);
+            let sky_y = self.cy(((h - self.apple) + 852) as f32);
+            ax = perch_x * blend;
+            fy = sky_y + (perch_y - sky_y) * blend;
         } else if self.apple < mid_y {
-            fy = self.cy((self.apple - 48) as f32);
+            let gone = (mid_y - self.apple) as f32;
+            let blend = (1.0 - gone / 16.0).clamp(0.0, 1.0);
+            let sky_y = self.cy((self.apple - 48) as f32);
+            ax = perch_x * blend;
+            fy = sky_y + (perch_y - sky_y) * blend;
         } else {
-            fy = pose.y as f32 - 48.0;
-            ax = pose.x as f32;
+            ax = perch_x;
+            fy = perch_y;
         }
         let sitting = self.apple <= mid_y + 900 && mid_y <= self.apple;
-        let wings_up: f32 = if (self.time & 4) == 0 || sitting {
+        let wings_up: f32 = if sitting {
             0.0
         } else {
-            1.0
+            0.5 - 0.5 * (self.time as f32 * 0.85).cos()
         };
-        // Down, the wings lie along the body (100/512 of a turn); up, they are raised the other
-        // way.
         let wing = (100.0 - 200.0 * wings_up) * TAU / 512.0;
         out.set(blocks::BIRD, [1.0, ax, fy, wings_up], SLIDE);
+        out.jumps[blocks::BIRD * 4] = 0.0;
         out.set(blocks::BIRD_WINGS, [wing.sin(), wing.cos(), 0.0, 0.0], ANY);
         self.apple -= 1;
     }
@@ -1995,17 +2228,19 @@ impl BellamyState {
     /// The stars of `drawSkyGround`: each shines between its own times of the night.
     fn stars(&self, out: &mut Out) {
         for (i, &(from, to, fy, fx)) in STARS.iter().enumerate() {
-            let on = self.day > from && self.day < to;
-            out.set(
-                blocks::STARS + i,
-                [
-                    self.cx(self.w * fx / 256.0),
-                    self.cy(self.h * fy / 256.0),
-                    if on { 1.0 } else { 0.0 },
-                    i as f32 * 1.9,
-                ],
-                SLIDE,
-            );
+            if self.day > from && self.day < to {
+                out.set(
+                    blocks::STARS + i,
+                    [
+                        self.cx(self.w * fx / 256.0),
+                        self.cy(self.h * fy / 256.0),
+                        1.0,
+                        i as f32 * 1.9,
+                    ],
+                    SLIDE,
+                );
+                out.jumps[(blocks::STARS + i) * 4 + 2] = 0.0;
+            }
         }
     }
 }
@@ -2108,7 +2343,7 @@ mod tests {
         Scene::load_from(source, 48_000).unwrap()
     }
 
-    fn step(scene: &mut Scene, time: f64, local_time: Option<f32>) -> Vec<f32> {
+    fn step_res(scene: &mut Scene, time: f64, local_time: Option<f32>, res: [f32; 2]) -> Vec<f32> {
         scene
             .step(
                 &FrameInput {
@@ -2119,7 +2354,7 @@ mod tests {
                     song_chart: None,
                     song_seed: Some(7),
                     accent: None,
-                    resolution: [1920.0, 1080.0],
+                    resolution: res,
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time,
@@ -2129,14 +2364,27 @@ mod tests {
             .state
     }
 
+    fn step(scene: &mut Scene, time: f64, local_time: Option<f32>) -> Vec<f32> {
+        step_res(scene, time, local_time, [1920.0, 1080.0])
+    }
+
     #[test]
-    fn the_state_has_every_block_and_the_canvas_keeps_the_stage() {
+    fn the_state_has_every_block_and_scales_by_the_shorter_side() {
         let mut scene = bellamy();
-        let state = step(&mut scene, 0.0, Some(12.0));
-        assert_eq!(state.len(), blocks::COUNT * 4);
-        let (w, h) = (state[0], state[1]);
-        assert!(w >= STAGE_W && h >= STAGE_H, "{w} x {h}");
-        assert!((w / h - 1920.0 / 1080.0).abs() < 1e-3);
+        let wide = step_res(&mut scene, 0.0, Some(12.0), [1920.0, 1080.0]);
+        assert_eq!(wide.len(), blocks::COUNT * 4);
+        let (w16_9, h16_9) = (wide[0], wide[1]);
+        assert!((h16_9 - STAGE_SHORT).abs() < 1e-3, "{w16_9} x {h16_9}");
+        assert!((w16_9 - STAGE_SHORT * 16.0 / 9.0).abs() < 1e-2);
+
+        // Narrowing a wide window keeps the canvas height constant so the sheep does not shrink.
+        let narrower = step_res(&mut scene, 0.05, Some(12.0), [1280.0, 1080.0]);
+        assert!((narrower[1] - STAGE_SHORT).abs() < 1e-3);
+
+        // Once width becomes the shorter side, width locks to STAGE_SHORT.
+        let portrait = step_res(&mut scene, 0.10, Some(12.0), [800.0, 1200.0]);
+        assert!((portrait[0] - STAGE_SHORT).abs() < 1e-3);
+        assert!((portrait[1] - STAGE_SHORT * 1.5).abs() < 1e-2);
     }
 
     #[test]
@@ -2222,42 +2470,223 @@ mod tests {
     }
 
     #[test]
-    fn a_cue_brings_the_prop_whose_time_it_is() {
-        let mut state = BellamyState {
-            time: 4499,
-            ..BellamyState::default()
-        };
-        let inputs = [0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+    fn cues_rotate_through_diverse_props_and_never_flash_back_on_exit() {
+        let mut state = BellamyState::default();
         let params = [0.65, 0.3, 0.5, 0.5, 0.2, 0.0, -1.0, 6.0, 18.0, 0.5];
         let music = Default::default();
-        let mut post = Vec::new();
-        let mut ctx = UpdateContext {
-            frame: FrameInfo {
-                time: 0.0,
-                dt: TICK,
-                index: 1,
-                first: false,
-                resolution: v2(1920.0, 1080.0),
-                aspect: 16.0 / 9.0,
-                seed: 0,
-                accent: Default::default(),
-                covers: 0,
-                quality: 1.0,
-                song: 0.0,
-                song_seed: 0,
-            },
-            music: &music,
-            inputs: &inputs,
-            params: &params,
-            shot: Default::default(),
-            look: Default::default(),
-            spectrum: &[],
-            waveform: &[],
-            post: &mut post,
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..8 {
+            state.prop_cooldown = 0;
+            // Clear active props between rounds so sky-exclusive props are also eligible.
+            state.cloud = 0;
+            state.worm = 0;
+            state.rain = 0;
+            let inputs = [0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+            let mut post = Vec::new();
+            let mut ctx = UpdateContext {
+                frame: FrameInfo {
+                    time: i as f32 * TICK,
+                    dt: TICK,
+                    index: i + 1,
+                    first: i == 0,
+                    resolution: v2(1920.0, 1080.0),
+                    aspect: 16.0 / 9.0,
+                    seed: i * 97 + 13,
+                    accent: Default::default(),
+                    covers: 0,
+                    quality: 1.0,
+                    song: 0.0,
+                    song_seed: 42,
+                },
+                music: &music,
+                inputs: &inputs,
+                params: &params,
+                shot: Default::default(),
+                look: Default::default(),
+                spectrum: &[],
+                waveform: &[],
+                post: &mut post,
+            };
+            state.update(&mut ctx);
+            seen.insert(state.last_prop);
+        }
+        assert_eq!(seen.len(), 8, "8 cues should launch 8 distinct props");
+    }
+
+    #[test]
+    fn dance_variety_and_wool_spin_and_mutual_exclusive_face() {
+        let mut ps = PoseState::default();
+        let mut poses = std::collections::BTreeSet::new();
+        let mut spun = false;
+        for step_idx in 0..400u32 {
+            let hit = step_idx % 8 == 0;
+            let args = step_pose(
+                &mut ps,
+                step_idx as i32,
+                Dance {
+                    busy: true,
+                    groove: true,
+                    kick: true,
+                    hit,
+                    impact: step_idx == 80,
+                    moment: step_idx == 80,
+                    seed: rv_hash2(0x1234_5678, step_idx),
+                },
+            );
+            if ps.pose != 0 {
+                poses.insert(ps.pose);
+            }
+            if ps.spin > 0 {
+                spun = true;
+                ps.spin = step_spin(ps.spin);
+            }
+            assert!(
+                !(args.flags & 16 != 0 && args.flags & 256 != 0),
+                "tongue and grin must never be active simultaneously"
+            );
+        }
+        assert!(
+            poses.len() >= 5,
+            "expected varied dance poses, got {poses:?}"
+        );
+        assert!(spun, "energetic dancing should trigger wool spin");
+    }
+
+    #[test]
+    fn exiting_props_never_flash_back_between_ticks() {
+        let mut state = BellamyState {
+            fly: 2,
+            confetti: 2,
+            worm: 2,
+            ring: 2,
+            ring2: 2,
+            prop_cooldown: 9999,
+            ..BellamyState::default()
         };
-        state.update(&mut ctx);
-        // t = 4500: the gulls' time (2000 to 5000) and the walk's (4000 to 7000).
-        assert!(state.confetti > 0 && state.walk > 0);
-        assert_eq!(state.ring, 0);
+        let inputs = [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+        let params = [0.65, 0.3, 0.5, 0.5, 0.2, 0.0, -1.0, 6.0, 18.0, 0.5];
+        let music = Default::default();
+        for frame in 0..16u32 {
+            let mut post = Vec::new();
+            let mut ctx = UpdateContext {
+                frame: FrameInfo {
+                    time: frame as f32 * 0.016,
+                    dt: 0.016,
+                    index: frame + 1,
+                    first: frame == 0,
+                    resolution: v2(1920.0, 1080.0),
+                    aspect: 16.0 / 9.0,
+                    seed: frame,
+                    accent: Default::default(),
+                    covers: 0,
+                    quality: 1.0,
+                    song: 0.0,
+                    song_seed: 7,
+                },
+                music: &music,
+                inputs: &inputs,
+                params: &params,
+                shot: Default::default(),
+                look: Default::default(),
+                spectrum: &[],
+                waveform: &[],
+                post: &mut post,
+            };
+            let out = state.update(&mut ctx);
+            let half_w = 0.5 * out[0];
+            // Whenever any of these props is still marked on, its position must remain outside
+            // the screen edge rather than interpolating toward 0.
+            if out[blocks::AIRSHIP * 4] > 0.5 {
+                assert!(out[blocks::AIRSHIP * 4 + 1] > half_w);
+            }
+            if out[blocks::GULLS * 4] > 0.5 {
+                assert!(out[blocks::GULLS * 4 + 1] < -half_w);
+            }
+            if out[blocks::UFO * 4] > 0.5 {
+                assert!(out[blocks::UFO * 4 + 1] < -half_w);
+            }
+            if out[blocks::BALLS * 4] > 0.5 {
+                assert!(out[blocks::BALLS * 4 + 1] > half_w);
+            }
+            if out[(blocks::BALLS + 1) * 4] > 0.5 {
+                assert!(out[(blocks::BALLS + 1) * 4 + 1] > half_w);
+            }
+        }
+    }
+
+    #[test]
+    fn punk_crest_flashes_all_three_spikes_in_random_order_on_beats() {
+        let mut state = BellamyState {
+            prop_cooldown: 9999,
+            ..BellamyState::default()
+        };
+        let params = [0.65, 0.3, 0.5, 0.5, 0.2, 6.0, -1.0, 6.0, 18.0, 0.5];
+        let music = Default::default();
+        // Force pose 7 to start on the first beat by seeding a sequence that enters pose 7, or
+        // advance ticks with beats until pose 7 triggers, then verify the 3-beat flash sequence.
+        let mut flashes: Vec<usize> = Vec::new();
+        let mut was_lit = false;
+        let mut started = false;
+        for step_idx in 0..400u32 {
+            let hit = if step_idx % 8 == 0 { 1.0 } else { 0.0 };
+            let inputs = [hit, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+            let mut post = Vec::new();
+            let mut ctx = UpdateContext {
+                frame: FrameInfo {
+                    time: step_idx as f32 * TICK,
+                    dt: TICK,
+                    index: step_idx + 1,
+                    first: step_idx == 0,
+                    resolution: v2(1920.0, 1080.0),
+                    aspect: 16.0 / 9.0,
+                    seed: step_idx * 31 + 7,
+                    accent: Default::default(),
+                    covers: 0,
+                    quality: 1.0,
+                    song: 0.0,
+                    song_seed: 99,
+                },
+                music: &music,
+                inputs: &inputs,
+                params: &params,
+                shot: Default::default(),
+                look: Default::default(),
+                spectrum: &[],
+                waveform: &[],
+                post: &mut post,
+            };
+            let out = state.update(&mut ctx);
+            if !started && state.crest_step < 3 {
+                started = true;
+            }
+            if started {
+                // Crest marks for skin 6 sit at mark indices 6 (right), 7 (left), 8 (middle).
+                let lit: Vec<usize> = (0..3)
+                    .filter(|&k| {
+                        let colour = out[(blocks::MARKS + 2 * (6 + k) + 1) * 4 + 3] as u32;
+                        colour == YELLOW
+                    })
+                    .collect();
+                assert!(lit.len() <= 1, "at most one spike lights per beat: {lit:?}");
+                if let Some(&idx) = lit.first() {
+                    if !was_lit {
+                        flashes.push(idx);
+                    }
+                    was_lit = true;
+                } else {
+                    was_lit = false;
+                }
+                if flashes.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(flashes.len(), 3, "expected 3 beat-synced crest flashes");
+        let unique: std::collections::BTreeSet<_> = flashes.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            3,
+            "all 3 spikes must light once without repeating: {flashes:?}"
+        );
     }
 }
