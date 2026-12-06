@@ -1,6 +1,10 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import '../widgets/playback_controller/fft_visualize.dart';
+import '../widgets/visualizer/visualizer_surface.dart';
 
 /// Lets the Linux runner give the assistant window a compositor overlay role
 /// (zwlr_layer_shell_v1) instead of a regular toplevel, so wlroots compositors
@@ -16,6 +20,35 @@ class AssistantLayerShell {
   static const MethodChannel _channel = MethodChannel(
     'ci.not.rune/assistant_layer_shell',
   );
+
+  /// Whether the Linux Wayland compositor is currently presenting frames for
+  /// the main window. Turns false while the main window is scrolled completely
+  /// off-screen or occluded, and returns to true the instant a frame callback
+  /// fires again. Always true off Linux.
+  static final ValueNotifier<bool> mainWindowVisible = ValueNotifier<bool>(true);
+
+  static bool _listening = false;
+
+  /// Starts listening for platform-to-Dart notifications on the layer-shell
+  /// channel (currently main-window Wayland occlusion changes). Safe to call
+  /// more than once.
+  static void ensureListening() {
+    if (!Platform.isLinux || _listening) return;
+    _listening = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'main_window_visibility') {
+        final args = call.arguments;
+        if (args is Map && args['visible'] is bool) {
+          final visible = args['visible'] as bool;
+          if (mainWindowVisible.value != visible) {
+            mainWindowVisible.value = visible;
+            VisualizerVisibilityCoordinator().setMainWindowVisibility(visible);
+            FFTVisualizerRegistry().setWindowVisibility(visible);
+          }
+        }
+      }
+    });
+  }
 
   /// Read every monitor's geometry, work area and scale on the GTK main thread,
   /// returned as ten doubles per monitor (see [rune_display_info]). The UI

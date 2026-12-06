@@ -277,6 +277,45 @@ void main() {
       expect(_at(right, 32 + 2 * 8 + 1, 3), 0xff70ed.toDouble());
     });
 
+    test('crest override flags light each of the three spikes independently', () {
+      const override = 1 << 13;
+      const rightBit = 1 << 14;
+      const leftBit = 1 << 15;
+      const midBit = 1 << 16;
+
+      final onlyRight = bellamySheepBlocks(
+        _pose(flags: 8 | override | rightBit),
+        skin: kBellamySkins[3],
+      );
+      expect(_at(onlyRight, 32 + 2 * 6 + 1, 3), 0xffff00.toDouble());
+      expect(_at(onlyRight, 32 + 2 * 7 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(onlyRight, 32 + 2 * 8 + 1, 3), 0xff70ed.toDouble());
+
+      final onlyLeft = bellamySheepBlocks(
+        _pose(flags: 8 | override | leftBit),
+        skin: kBellamySkins[3],
+      );
+      expect(_at(onlyLeft, 32 + 2 * 6 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(onlyLeft, 32 + 2 * 7 + 1, 3), 0xffff00.toDouble());
+      expect(_at(onlyLeft, 32 + 2 * 8 + 1, 3), 0xff70ed.toDouble());
+
+      final onlyMid = bellamySheepBlocks(
+        _pose(flags: 8 | override | midBit),
+        skin: kBellamySkins[3],
+      );
+      expect(_at(onlyMid, 32 + 2 * 6 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(onlyMid, 32 + 2 * 7 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(onlyMid, 32 + 2 * 8 + 1, 3), 0xffff00.toDouble());
+
+      final noneLit = bellamySheepBlocks(
+        _pose(flags: 8 | override),
+        skin: kBellamySkins[3],
+      );
+      expect(_at(noneLit, 32 + 2 * 6 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(noneLit, 32 + 2 * 7 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(noneLit, 32 + 2 * 8 + 1, 3), 0xff70ed.toDouble());
+    });
+
     test('the punk crest adds two spikes and keeps the earring', () {
       final blocks = bellamySheepBlocks(_pose(), skin: kBellamySkins[6]);
       for (var i = 6; i < 11; i++) {

@@ -317,6 +317,21 @@ static void layer_shell_method_call_handler(FlMethodChannel* channel,
   }
 }
 
+// Reports Wayland off-screen/occluded transitions for the main window back to
+// Dart so main-window animations can pause while the desktop assistant runs.
+static void on_main_window_visibility_changed(gboolean visible,
+                                              gpointer user_data) {
+  auto* self = MY_APPLICATION(user_data);
+  if (self == nullptr || self->layer_shell_channel == nullptr) {
+    return;
+  }
+  g_autoptr(FlValue) args = fl_value_new_map();
+  fl_value_set_string_take(args, "visible", fl_value_new_bool(visible));
+  fl_method_channel_invoke_method(self->layer_shell_channel,
+                                  "main_window_visibility", args, nullptr,
+                                  nullptr, nullptr);
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -390,6 +405,9 @@ static void my_application_activate(GApplication* application) {
                                             layer_shell_method_call_handler,
                                             self, nullptr);
 
+  rune_main_window_watch_visibility(window, on_main_window_visibility_changed,
+                                    self);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -442,6 +460,7 @@ static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   g_clear_object(&self->gpu_info_channel);
+  g_clear_object(&self->layer_shell_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

@@ -47,6 +47,7 @@ import 'utils/platform.dart';
 import 'utils/gpu_info.dart';
 import 'utils/msix_package.dart';
 import 'utils/warmup_shaders_mode.dart';
+import 'utils/assistant_layer_shell.dart';
 import 'utils/warmup_shaders_option.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
@@ -633,11 +634,20 @@ void mainLoop(
   // runApp/runWidget would replace the root and detach the main window's view,
   // blanking both windows, so the assistant joins through a ViewAnchor instead. The
   // main app widget is held constant so toggling the assistant never rebuilds it.
+  // Wrapping only the main app in TickerMode pauses main-window animations while
+  // the Wayland compositor has scrolled the main window off-screen, leaving the
+  // assistant's side view ticking freely.
+  AssistantLayerShell.ensureListening();
+  final mainAppGated = ValueListenableBuilder<bool>(
+    valueListenable: AssistantLayerShell.mainWindowVisible,
+    builder: (_, visible, child) => TickerMode(enabled: visible, child: child!),
+    child: mainApp,
+  );
   runApp(
     ListenableBuilder(
       listenable: $assistantWindowHost,
       builder: (_, __) =>
-          ViewAnchor(view: $assistantWindowHost.window, child: mainApp),
+          ViewAnchor(view: $assistantWindowHost.window, child: mainAppGated),
     ),
   );
 }

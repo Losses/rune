@@ -39,6 +39,30 @@ Offset bellamyHeadInBox(Rect box) {
   return canvas.center + kBellamyHeadAnchor * scale;
 }
 
+/// Crest spike override bits set by `BellamyDriver` during `Wink` (`pose == 7`)
+/// so the pink and punk outfits flash all three spikes in random order instead
+/// of only lighting the right spike from `flags & 8`.
+const int _crestOverrideFlag = 1 << 13;
+const int _crestRightFlag = 1 << 14;
+const int _crestLeftFlag = 1 << 15;
+const int _crestMidFlag = 1 << 16;
+
+/// The crest of the pink and the punk outfits turns yellow on shock (both eyes
+/// wide), or flashes each of its 3 spikes once in random order during `Wink`.
+(bool, bool, bool) _crestLit(int flags) {
+  if (flags & 4 != 0 && flags & 8 != 0) {
+    return (true, true, true);
+  }
+  if (flags & _crestOverrideFlag != 0) {
+    return (
+      flags & _crestRightFlag != 0,
+      flags & _crestLeftFlag != 0,
+      flags & _crestMidFlag != 0,
+    );
+  }
+  return (flags & 8 != 0, flags & 4 != 0, false);
+}
+
 /// The style's ink: the dark of the sheep's head, its lids and pupils
 /// (`INK` in `visualizer/src/scene/builtin_states/bellamy.rs`).
 const int _ink = 0x3b3047;
@@ -443,15 +467,16 @@ Float32List bellamySheepBlocks(
       }
   }
 
-  // The crest of the pink and the punk outfits turns yellow where an eye is
-  // wide.
+  // The crest of the pink and the punk outfits turns yellow on shock (both
+  // eyes wide), or flashes each of its 3 spikes in random order during Wink.
   if (skin.id == 3 || skin.id == 6) {
     final base = (headX + 1.0, headY - 12.0);
     (double, double) plus(double dx, double dy) =>
         (base.$1 + dx, base.$2 + dy);
-    final right = flags & 8 != 0 ? _yellow : skin.accent;
-    final left = flags & 4 != 0 ? _yellow : skin.accent;
-    final middle = flags & 4 != 0 && flags & 8 != 0 ? _yellow : skin.accent;
+    final (rightLit, leftLit, midLit) = _crestLit(flags);
+    final right = rightLit ? _yellow : skin.accent;
+    final left = leftLit ? _yellow : skin.accent;
+    final middle = midLit ? _yellow : skin.accent;
     marks.add(segment(base, plus(4, -10), 0.75).coloured(right));
     marks.add(segment(base, plus(-3, -12), 0.75).coloured(left));
     marks.add(segment(base, plus(1, -16), 0.75).coloured(middle));
