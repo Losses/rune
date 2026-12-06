@@ -1876,6 +1876,7 @@
   "assistantOptionDance": "Danser au rythme de la musique",
   "assistantOptionNap": "Faire une sieste",
   "assistantOptionAnnounce": "Annoncer les changements de piste",
+  "assistantOptionSkin": "Pelage : {skin}",
   "assistantAnnounceTrack": "Lecture en cours : {title} par {artist}",
   "assistantAnnounceTrackNoArtist": "Lecture en cours : {title}",
   "assistant": "Assistant",
@@ -1884,6 +1885,8 @@
   "assistantEnableSubtitle": "Une fenêtre transparente où le personnage regarde la musique.",
   "assistantCharacter": "Personnage",
   "assistantCharacterSubtitle": "Le personnage dessiné par la fenêtre de l’assistant.",
+  "assistantSkin": "Peau",
+  "assistantSkinSubtitle": "La tenue que porte le mouton de l’assistant.",
   "assistantAnnounce": "Annoncer les changements de piste",
   "assistantAnnounceSubtitle": "L’assistant annonce le titre et l’artiste de chaque nouvelle piste dans sa bulle."
 }

@@ -22,9 +22,10 @@ pub use catalog::{AnimationKind, AnimationSpec, Catalog};
 pub const TICK: f32 = 0.05;
 /// The most ticks one [`CharacterRuntime::tick`] takes after a slow frame.
 const MAX_TICKS: u32 = 4;
-/// Characters a second of speech reads (an estimate; the bubble comes in a later package).
-const CHARS_PER_SECOND: f32 = 14.0;
-const MIN_SPEAK_SECONDS: f32 = 0.5;
+/// Characters a second of speech reads. Slow enough that a track announcement
+/// stays on screen long enough to read the whole line.
+const CHARS_PER_SECOND: f32 = 7.0;
+const MIN_SPEAK_SECONDS: f32 = 4.0;
 const MAX_SPEAK_SECONDS: f32 = 30.0;
 /// Pixels a second of a `MoveTo` travels. The window package follows the place the frames carry.
 const MOVE_SPEED: f32 = 200.0;
@@ -799,7 +800,7 @@ mod tests {
         assert_eq!(rt.outcome(t1), None);
         assert_eq!(rt.running_id(), Some(a));
         assert_eq!(rt.queued_ids(), [b, t1]);
-        run(&mut rt, 120);
+        run(&mut rt, 160);
         assert_eq!(rt.outcome(a), Some(Outcome::Completed));
         assert_eq!(rt.outcome(b), Some(Outcome::Completed));
         assert_eq!(rt.outcome(t1), Some(Outcome::Completed));
@@ -960,13 +961,16 @@ mod tests {
                 text: "hello".to_string()
             }
         );
-        run(&mut rt, 10);
+        // A short line still holds for the minimum speak time (4s = 80 ticks).
+        run(&mut rt, 80);
         assert_eq!(rt.outcome(a), None);
         run(&mut rt, 1);
         assert_eq!(rt.outcome(a), Some(Outcome::Completed));
         let long = "x".repeat(1000);
         let b = rt.think(&long);
-        run(&mut rt, 601);
+        run(&mut rt, 600);
+        assert_eq!(rt.outcome(b), None);
+        run(&mut rt, 1);
         assert_eq!(rt.outcome(b), Some(Outcome::Completed));
     }
 

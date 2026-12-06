@@ -1876,6 +1876,7 @@
   "assistantOptionDance": "Ballare a ritmo di musica",
   "assistantOptionNap": "Fare un pisolino",
   "assistantOptionAnnounce": "Annunciare i cambi di brano",
+  "assistantOptionSkin": "Mantello: {skin}",
   "assistantAnnounceTrack": "In riproduzione: {title} di {artist}",
   "assistantAnnounceTrackNoArtist": "In riproduzione: {title}",
   "assistant": "Assistente",
@@ -1884,6 +1885,8 @@
   "assistantEnableSubtitle": "Una finestra trasparente con il personaggio che osserva la musica.",
   "assistantCharacter": "Personaggio",
   "assistantCharacterSubtitle": "Il personaggio disegnato dalla finestra dell’assistante.",
+  "assistantSkin": "Skin",
+  "assistantSkinSubtitle": "L’abito che indossa la pecora dell’assistente.",
   "assistantAnnounce": "Annunciare i cambi di brano",
   "assistantAnnounceSubtitle": "L’assistante dice titolo e artista di ogni nuovo brano nella sua nuvoletta."
 }

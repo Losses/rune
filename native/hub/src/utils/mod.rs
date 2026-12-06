@@ -618,6 +618,24 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    // The assistant runtime lives in this process and needs neither a node nor
+    // an open library, so it answers even on a fresh install with no library.
+    fn handle_character_command_request(
+        &self,
+        _node: &NodeSlot,
+        request: &CharacterCommandRequest,
+    ) -> impl Future<Output = Result<Option<CharacterCommandResponse>>> + Send {
+        async move { request.handle((), None, request).await }
+    }
+
+    fn handle_character_status_request(
+        &self,
+        _node: &NodeSlot,
+        request: &CharacterStatusRequest,
+    ) -> impl Future<Output = Result<Option<CharacterStatusResponse>>> + Send {
+        async move { request.handle((), None, request).await }
+    }
+
     fn handle_test_library_initialized_request(
         &self,
         node: &NodeSlot,

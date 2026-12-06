@@ -8,6 +8,7 @@ import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/screens/settings_assistant/widgets/assistant_announce_setting.dart';
 import 'package:rune/screens/settings_assistant/widgets/assistant_character_setting.dart';
 import 'package:rune/screens/settings_assistant/widgets/assistant_enable_setting.dart';
+import 'package:rune/screens/settings_assistant/widgets/assistant_skin_setting.dart';
 import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/widgets/settings/settings_box_combo_box.dart';
 import 'package:rune/widgets/settings/settings_box_toggle.dart';
@@ -43,6 +44,7 @@ Widget _app() => MultiProvider(
           AssistantEnableSetting(),
           AssistantCharacterSetting(),
           AssistantAnnounceSetting(),
+          AssistantSkinSetting(),
         ],
       ),
     ),
@@ -56,7 +58,12 @@ SettingsBoxToggle _toggle(WidgetTester tester, String title) =>
 
 SettingsBoxComboBox<String> _characterPicker(WidgetTester tester) =>
     tester.widget<SettingsBoxComboBox<String>>(
-      find.byType(SettingsBoxComboBox<String>),
+      find.widgetWithText(SettingsBoxComboBox<String>, 'Character'),
+    );
+
+SettingsBoxComboBox<String> _skinPicker(WidgetTester tester) =>
+    tester.widget<SettingsBoxComboBox<String>>(
+      find.widgetWithText(SettingsBoxComboBox<String>, 'Skin'),
     );
 
 /// Lets the controls' async loads and writes finish, then rebuilds. The
@@ -80,16 +87,17 @@ void main() {
     await $settingsManager.removeValue<bool>(kAssistantEnabledKey);
     await $settingsManager.removeValue<String>(kAssistantSkinKey);
     await $settingsManager.removeValue<bool>(kAssistantAnnounceTrackKey);
+    await $settingsManager.removeValue<String>(kAssistantSheepSkinKey);
   });
 
   group('on desktop', () {
-    testWidgets('the controls default to on, Bellamy and announcements off', (
+    testWidgets('the controls default to off, Bellamy and announcements off', (
       tester,
     ) async {
       await tester.pumpWidget(_app());
       await _settle(tester);
 
-      expect(_toggle(tester, 'Show the desktop assistant').value, isTrue);
+      expect(_toggle(tester, 'Show the desktop assistant').value, isFalse);
       final picker = _characterPicker(tester);
       expect(picker.value, 'Bellamy');
       expect(picker.items.map((item) => item.value), ['Bellamy']);
@@ -119,6 +127,16 @@ void main() {
       await _settle(tester);
       expect(await _stored<String>(tester, kAssistantSkinKey), 'Bellamy');
       expect(_characterPicker(tester).value, 'Bellamy');
+    }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('choosing a skin persists the choice', (tester) async {
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      _skinPicker(tester).onChanged!('Punk');
+      await _settle(tester);
+      expect(await _stored<String>(tester, kAssistantSheepSkinKey), 'Punk');
+      expect(_skinPicker(tester).value, 'Punk');
     }, variant: TargetPlatformVariant.desktop());
 
     testWidgets('toggling announcements persists the choice', (tester) async {
@@ -152,6 +170,16 @@ void main() {
       expect(_characterPicker(tester).value, 'Bellamy');
       expect(_toggle(tester, 'Announce track changes').value, isTrue);
     }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('the skin picker reads the stored outfit back', (tester) async {
+      await tester.runAsync(
+        () => $settingsManager.setValue(kAssistantSheepSkinKey, 'Cowboy'),
+      );
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      expect(_skinPicker(tester).value, 'Cowboy');
+    }, variant: TargetPlatformVariant.desktop());
   });
 
   group('with a retired skin stored', () {
@@ -164,6 +192,16 @@ void main() {
       await _settle(tester);
 
       expect(_characterPicker(tester).value, 'Bellamy');
+    }, variant: TargetPlatformVariant.desktop());
+
+    testWidgets('the skin picker falls back to Classic', (tester) async {
+      await tester.runAsync(
+        () => $settingsManager.setValue(kAssistantSheepSkinKey, 'RetiredSkin'),
+      );
+      await tester.pumpWidget(_app());
+      await _settle(tester);
+
+      expect(_skinPicker(tester).value, 'Classic');
     }, variant: TargetPlatformVariant.desktop());
   });
 

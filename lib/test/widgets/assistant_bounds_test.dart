@@ -1,36 +1,51 @@
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rune/widgets/assistant/assistant_bellamy.dart';
 import 'package:rune/widgets/assistant/assistant_bounds.dart';
 
 void main() {
   group('assistant window layout', () {
-    test('the character alone fills the window', () {
+    test('the character keeps the bottom of the fixed overlay', () {
       final layout = assistantWindowLayout(characterSize: const Size(240, 220));
-      expect(layout.size, const Size(240, 220));
-      expect(layout.characterBox, const Rect.fromLTWH(0, 0, 240, 220));
+      expect(layout.size, kAssistantOverlaySize);
+      expect(layout.characterBox, const Rect.fromLTWH(50, 140, 240, 220));
       expect(layout.bubbleBox, isNull);
     });
 
-    test('a wider bubble grows the window and centers both boxes', () {
+    test('a bubble does not resize the overlay or move the character', () {
+      final alone = assistantWindowLayout(characterSize: const Size(240, 220));
       final layout = assistantWindowLayout(
         characterSize: const Size(240, 220),
         bubbleSize: const Size(340, 132),
       );
-      expect(layout.size, const Size(340, 220 + 132 + kAssistantBubbleGap));
-      // The character keeps the bottom, centered under the wider bubble.
-      expect(layout.characterBox, const Rect.fromLTWH(50, 146, 240, 220));
-      expect(layout.bubbleBox, const Rect.fromLTWH(0, 0, 340, 132));
+      expect(layout.size, alone.size);
+      expect(layout.characterBox, alone.characterBox);
+      expect(layout.bubbleBox!.width, 340);
+      expect(layout.bubbleBox!.left, 0);
     });
 
-    test('a narrower bubble does not shrink the character window', () {
+    test('the tail tip rests just above the head and aims at it', () {
+      final layout = assistantWindowLayout(
+        characterSize: const Size(240, 220),
+        bubbleSize: const Size(340, 132),
+      );
+      final head = bellamyHeadInBox(layout.characterBox);
+      expect(layout.tailTipX, head.dx);
+      expect(
+        layout.bubbleBox!.bottom,
+        closeTo(head.dy - kAssistantBubbleTipGap - kAssistantTailLength, 0.001),
+      );
+    });
+
+    test('a narrower bubble stays centered over the character', () {
       final layout = assistantWindowLayout(
         characterSize: const Size(240, 220),
         bubbleSize: const Size(200, 100),
       );
-      expect(layout.size.width, 240);
-      expect(layout.characterBox.left, 0);
-      expect(layout.bubbleBox, const Rect.fromLTWH(20, 0, 200, 100));
+      expect(layout.size, kAssistantOverlaySize);
+      expect(layout.bubbleBox!.left, 70);
+      expect(layout.bubbleBox!.width, 200);
     });
   });
 
@@ -58,35 +73,6 @@ void main() {
     });
   });
 
-  group('origin for layout change', () {
-    final oldLayout = assistantWindowLayout(characterSize: const Size(240, 220));
-    final newLayout = assistantWindowLayout(
-      characterSize: const Size(240, 220),
-      bubbleSize: const Size(340, 132),
-    );
-
-    test('the character center stays on screen at scale 1', () {
-      final origin = originForLayoutChange(
-        oldOrigin: const Offset(100, 100),
-        oldLayout: oldLayout,
-        newLayout: newLayout,
-        scaleFactor: 1,
-      );
-      // Old center (220, 210); new character center (170, 256).
-      expect(origin, const Offset(50, -46));
-    });
-
-    test('the character center stays on screen at scale 2', () {
-      final origin = originForLayoutChange(
-        oldOrigin: const Offset(100, 100),
-        oldLayout: oldLayout,
-        newLayout: newLayout,
-        scaleFactor: 2,
-      );
-      expect(origin, const Offset(0, -192));
-    });
-  });
-
   group('origin for character target', () {
     final layout = assistantWindowLayout(
       characterSize: const Size(240, 220),
@@ -100,7 +86,7 @@ void main() {
         scaleFactor: 1,
         area: const Rect.fromLTWH(0, 0, 400, 400),
       );
-      // Unclamped origin (50, -46); the top shifts down to 0.
+      // Unclamped origin (50, -40); the top shifts down to 0.
       expect(origin, const Offset(50, 0));
     });
   });
@@ -120,7 +106,7 @@ void main() {
         scaleFactor: 1,
         area: area,
       );
-      expect(origin, const Offset(430, 144));
+      expect(origin, const Offset(430, 150));
     });
 
     test('a travel right clamps so the bubble stays on screen', () {
@@ -131,8 +117,8 @@ void main() {
         scaleFactor: 1,
         area: area,
       );
-      // Unclamped origin (530, 94); the right edge shifts back to 800.
-      expect(origin, const Offset(460, 94));
+      // Unclamped origin (530, 100); the right edge shifts back to 800.
+      expect(origin, const Offset(460, 100));
     });
 
     test('a travel far off the top left clamps to the area origin', () {
@@ -154,8 +140,8 @@ void main() {
         scaleFactor: 2,
         area: const Rect.fromLTWH(0, 0, 1600, 1200),
       );
-      // Target (1300, 800); unclamped origin (960, 288), right edge 1640.
-      expect(origin, const Offset(920, 288));
+      // Target (1300, 800); unclamped origin (960, 300), right edge 1640.
+      expect(origin, const Offset(920, 300));
     });
 
     test('the character alone follows the place without a bubble', () {
@@ -167,7 +153,7 @@ void main() {
         scaleFactor: 1,
         area: area,
       );
-      expect(origin, const Offset(220, 170));
+      expect(origin, const Offset(170, 30));
     });
   });
 }

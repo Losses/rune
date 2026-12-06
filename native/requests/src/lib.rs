@@ -814,7 +814,8 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::Library,
             routing: RequestRouting::OpenLibrary,
         },
-        // Character (the desktop pet runtime lives in this process)
+        // Character (the desktop assistant runtime lives in this process and is
+        // served by the always-running node loop, so it needs no open library).
         RequestResponse {
             request: "CharacterCommandRequest".to_string(),
             response: Some("CharacterCommandResponse".to_string()),
@@ -822,7 +823,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
-            receiver: RequestReceiver::Library,
+            receiver: RequestReceiver::NodeLoop,
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
@@ -832,7 +833,7 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             access: RequestAccess::NodeLocal,
             body_libraries: BodyLibraries::NoLibrary,
             introduced_minor: None,
-            receiver: RequestReceiver::Library,
+            receiver: RequestReceiver::NodeLoop,
             routing: RequestRouting::OpenLibrary,
         },
         // SFX

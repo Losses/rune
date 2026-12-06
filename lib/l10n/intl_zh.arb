@@ -1962,6 +1962,7 @@
   "assistantOptionDance": "隨著音樂跳舞",
   "assistantOptionNap": "睡個午覺",
   "assistantOptionAnnounce": "播報曲目變更",
+  "assistantOptionSkin": "皮膚：{skin}",
   "assistantAnnounceTrack": "正在播放：{artist} 的 {title}",
   "assistantAnnounceTrackNoArtist": "正在播放：{title}",
   "assistant": "助理",
@@ -1970,6 +1971,8 @@
   "assistantEnableSubtitle": "一個透明視窗，讓角色在一旁看著音樂。",
   "assistantCharacter": "角色",
   "assistantCharacterSubtitle": "助理視窗繪製的角色。",
+  "assistantSkin": "皮肤",
+  "assistantSkinSubtitle": "助手小羊穿的外观。",
   "assistantAnnounce": "播報曲目變更",
   "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。"
 }

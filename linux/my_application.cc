@@ -10,8 +10,10 @@
 #include <gdk/gdkwayland.h>
 #endif
 #include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "assistant_layer_shell.h"
 
 // Global reference to the bitsdojo window for dynamic frame control
 static GtkWindow* main_window = nullptr;
@@ -23,6 +25,9 @@ struct _MyApplication {
 
   // Reports the GPU used to render Rune.
   FlMethodChannel* gpu_info_channel;
+
+  // Places the assistant window as a compositor overlay.
+  FlMethodChannel* layer_shell_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -228,6 +233,90 @@ static void gpu_info_method_call_handler(FlMethodChannel* channel,
   }
 }
 
+// Places the assistant window as a compositor overlay instead of a toplevel.
+static void layer_shell_method_call_handler(FlMethodChannel* channel,
+                                            FlMethodCall* method_call,
+                                            gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  FlValue* args = fl_method_call_get_args(method_call);
+  if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    fl_method_call_respond_not_implemented(method_call, nullptr);
+    return;
+  }
+  // Display geometry is read here on the GTK main thread; the Dart UI isolate
+  // must never call GDK itself, or it races the platform thread's wl_display.
+  if (strcmp(method, "display_info") == 0) {
+    const std::vector<double> info = rune_display_info();
+    g_autoptr(FlValue) result = fl_value_new_list();
+    for (const double value : info) {
+      fl_value_append_take(result, fl_value_new_float(value));
+    }
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+    return;
+  }
+  FlValue* handle = fl_value_lookup_string(args, "handle");
+  if (handle == nullptr || fl_value_get_type(handle) != FL_VALUE_TYPE_INT) {
+    fl_method_call_respond_error(method_call, "bad_handle",
+                                 "Expected a window handle", nullptr, nullptr);
+    return;
+  }
+  auto* window = GTK_WINDOW(fl_value_get_int(handle));
+  if (strcmp(method, "window_show") == 0) {
+    rune_window_show(window);
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "window_move") == 0) {
+    rune_window_move(window, fl_value_get_float(fl_value_lookup_string(args, "x")),
+                     fl_value_get_float(fl_value_lookup_string(args, "y")));
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "attach") == 0) {
+    g_autoptr(FlValue) result =
+        fl_value_new_bool(rune_layer_shell_attach(window));
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "set_rect") == 0) {
+    rune_layer_shell_set_rect(window, fl_value_get_float(fl_value_lookup_string(args, "x")),
+                              fl_value_get_float(fl_value_lookup_string(args, "y")),
+                              fl_value_get_float(fl_value_lookup_string(args, "width")),
+                              fl_value_get_float(fl_value_lookup_string(args, "height")));
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "set_input") == 0) {
+    FlValue* rects = fl_value_lookup_string(args, "rects");
+    std::vector<double> flat;
+    if (rects != nullptr && fl_value_get_type(rects) == FL_VALUE_TYPE_LIST) {
+      const size_t n = fl_value_get_length(rects);
+      flat.reserve(n);
+      for (size_t i = 0; i < n; i++) {
+        flat.push_back(fl_value_get_float(fl_value_get_list_value(rects, i)));
+      }
+    }
+    rune_layer_shell_set_input(window, flat.data(), flat.size() / 4);
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else if (strcmp(method, "detach") == 0) {
+    rune_layer_shell_detach(window);
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+  } else {
+    fl_method_call_respond_not_implemented(method_call, nullptr);
+  }
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -292,6 +381,14 @@ static void my_application_activate(GApplication* application) {
   fl_method_channel_set_method_call_handler(self->gpu_info_channel,
                                             gpu_info_method_call_handler, self,
                                             nullptr);
+
+  self->layer_shell_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "ci.not.rune/assistant_layer_shell",
+      FL_METHOD_CODEC(fl_standard_method_codec_new()));
+  fl_method_channel_set_method_call_handler(self->layer_shell_channel,
+                                            layer_shell_method_call_handler,
+                                            self, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

@@ -1874,6 +1874,7 @@
   "assistantOptionDance": "Танцювати під музику",
   "assistantOptionNap": "Здрімати",
   "assistantOptionAnnounce": "Оголошувати зміну треку",
+  "assistantOptionSkin": "Шерсть: {skin}",
   "assistantAnnounceTrack": "Зараз грає: {title} — {artist}",
   "assistantAnnounceTrackNoArtist": "Зараз грає: {title}",
   "assistant": "Асистент",
@@ -1882,6 +1883,8 @@
   "assistantEnableSubtitle": "Прозоре вікно, у якому персонаж спостерігає за музикою.",
   "assistantCharacter": "Персонаж",
   "assistantCharacterSubtitle": "Персонаж, який малює вікно агента.",
+  "assistantSkin": "Скін",
+  "assistantSkinSubtitle": "Вбрання, яке носить вівця асистента.",
   "assistantAnnounce": "Оголошувати зміну треку",
   "assistantAnnounceSubtitle": "Агент називає назву й виконавця кожного нового треку у своїй бульбашці."
 }

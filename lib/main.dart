@@ -427,15 +427,39 @@ void main(List<String> arguments) async {
       await openAssistantWindow(status: playbackStatus, characterName: skin);
     }
 
-    if (await settingsManager.getValue<bool>(kAssistantEnabledKey) ?? true) {
-      unawaited(openAssistant());
+    // Rapid toggles must settle on the last switch value once the enter and
+    // exit animations finish. A debounce collapses a burst of flips into one
+    // transition, and a serialized chain keeps opens and closes from racing;
+    // each transition reads the latest desired state when its turn comes, so
+    // the window always converges to the last value the switch held.
+    var desired =
+        await settingsManager.getValue<bool>(kAssistantEnabledKey) ?? false;
+    var chain = Future<void>.value();
+    Timer? debounce;
+    void applyAssistant() {
+      chain = chain.then((_) async {
+        if (desired) {
+          await openAssistant();
+        } else {
+          await $assistantWindow?.dispose();
+        }
+      });
+    }
+
+    if (desired) {
+      // Building the second GTK window while the main view is still setting up
+      // its surface corrupts the main window's first commits and leaves it
+      // transparent; opening once the main view has presented a frame is safe.
+      unawaited(
+        WidgetsBinding.instance.waitUntilFirstFrameRasterized.then(
+          (_) => applyAssistant(),
+        ),
+      );
     }
     settingsManager.listenValue<bool>(kAssistantEnabledKey, (enabled) {
-      if (enabled ?? true) {
-        unawaited(openAssistant());
-      } else {
-        unawaited($assistantWindow?.dispose());
-      }
+      desired = enabled ?? false;
+      debounce?.cancel();
+      debounce = Timer(const Duration(milliseconds: 250), applyAssistant);
     });
   }
 

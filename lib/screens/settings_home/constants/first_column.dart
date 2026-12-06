@@ -39,7 +39,7 @@ final List<(String Function(BuildContext), String, IconData, bool)>
   (
     (context) => S.of(context).assistant,
     '/settings/assistant',
-    Symbols.smart_toy,
+    Symbols.family_star,
     false
   ),
   (
