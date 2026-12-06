@@ -564,11 +564,21 @@ jobs:
       - name: Generate message files
         run: rinf gen
 
+      - name: Add swap space
+        # Even with two parallel rustc, the thin-LTO peak plus the Gradle and
+        # Kotlin daemons exceeds the runner's 15 GiB. The host then kills the
+        # runner service itself, which also skips the cache-save post step.
+        # Swap lets the peak spill to disk instead of triggering the OOM kill.
+        run: |
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Build APK (${{ matrix.abi }})
-        # A cold rust-cache miss cross-compiles the whole workspace while the
-        # Gradle and Kotlin daemons hold several GiB; four parallel rustc
-        # processes on top exhaust the 15 GiB runner (no swap) and the host
-        # kills the runner mid-build. Two jobs keep the peak within budget.
+        # Cap cargo parallelism so the cold cross-compile leaves headroom for
+        # the Gradle and Kotlin daemons on the 15 GiB runner.
         env:
           CARGO_BUILD_JOBS: "2"
         run: bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
