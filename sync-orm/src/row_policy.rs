@@ -306,6 +306,11 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
     fn source_filter() -> sea_orm::Condition {
         Condition::all()
     }
+    /// Whether `source_filter()` restricts which rows belong to this mapping and
+    /// requires a post-write visibility check even for childless mappings.
+    fn has_source_filter() -> bool {
+        true
+    }
     fn read_ceiling() -> u64 {
         1
     }
@@ -321,6 +326,10 @@ pub trait RowMapping<E: EntityTrait>: Send + Sync {
         _value: &mut Self::Payload,
     ) -> Result<u64, DbErr> {
         Ok(0)
+    }
+    /// Whether `project_children_on` performs any work and requires reloading the row after write.
+    fn has_children() -> bool {
+        true
     }
     /// Hydrate many encoded rows, batching owned-list reads where declared.
     async fn hydrate_many_on<C: ConnectionTrait>(
@@ -912,10 +921,22 @@ impl<E: EntityTrait, M: RowMapping<E>> RowPolicy<E, M> {
             active.try_set(M::uuid_column(), id.to_string().into())?;
             E::insert(active).exec(db).await?;
         }
-        let row = Self::row_on(db, id)
-            .await?
-            .ok_or_else(|| DbErr::Custom("source row missing after projection".into()))?;
-        M::project_children_on(db, &row, Some(value)).await?;
+        if M::has_children() {
+            let row = Self::row_on(db, id)
+                .await?
+                .ok_or_else(|| DbErr::Custom("source row missing after projection".into()))?;
+            M::project_children_on(db, &row, Some(value)).await?;
+        } else if M::has_source_filter() {
+            use sea_orm::SelectExt;
+            let visible = E::find()
+                .filter(M::source_filter())
+                .filter(M::uuid_column().eq(id.to_string()))
+                .exists(db)
+                .await?;
+            if !visible {
+                return Err(DbErr::Custom("source row missing after projection".into()));
+            }
+        }
         M::after_project_on(db, id, existing.as_ref(), Some(value)).await?;
         Ok(())
     }
@@ -1083,6 +1104,12 @@ macro_rules! row_mapping {
 
             fn local_read_columns() -> Vec<<$entity as sea_orm::EntityTrait>::Column> { vec![$($($local_read),*)?] }
             $(fn source_filter() -> sea_orm::Condition { $source_filter })?
+            fn has_source_filter() -> bool {
+                #[allow(unused_mut)]
+                let mut filtered = false;
+                $( let _ = stringify!($source_filter); filtered = true; )?
+                filtered
+            }
             fn read_ceiling() -> u64 {
                 #[allow(unused_mut)]
                 let mut reads = 1;
@@ -1128,6 +1155,13 @@ macro_rules! row_mapping {
                 )*)?
                 let _ = (db, row, value);
                 Ok(reads)
+            }
+            fn has_children() -> bool {
+                #[allow(unused_mut)]
+                let mut has = false;
+                $($( let _ = stringify!($list); has = true; )*)?
+                $($( let _ = stringify!($effect); has = true; )*)?
+                has
             }
             async fn hydrate_many_on<C: sea_orm::ConnectionTrait>(
                 db: &C, rows: &mut [($crate::row_policy::RowView<$entity>, Self::Payload)],

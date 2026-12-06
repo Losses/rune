@@ -644,13 +644,21 @@ pub(crate) async fn project_synced_track(
 ) -> Result<(), sea_orm::DbErr> {
     let key = track.to_string();
     let previous = lifecycle::audio_disc(db, &key).await?;
-    recording_identity::invalidate_stale_file(db, &key)
-        .await
-        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
-    if let Some(file) = synced::project(db, track).await? {
-        lifecycle::finish_portable_projection(db, file, previous)
+    if previous.is_some() {
+        recording_identity::invalidate_stale_file(db, &key)
             .await
             .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+    }
+    if let Some(projected) = synced::project(db, track, previous.is_none()).await? {
+        lifecycle::finish_portable_projection(
+            db,
+            projected.file_id,
+            &projected.album_id,
+            &projected.disc_id,
+            previous,
+        )
+        .await
+        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
     }
     Ok(())
 }

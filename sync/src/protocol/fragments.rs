@@ -61,10 +61,10 @@ pub fn fragment_response_bytes(
         .and_then(|hex_bytes| hex_bytes.checked_add(envelope_bytes))
         .ok_or(SyncError::LogicalLimit)
 }
-fn lp(v: &mut Vec<u8>, s: &[u8]) -> Result<()> {
+fn hash_lp(hasher: &mut blake3::Hasher, s: &[u8]) -> Result<()> {
     let n = u32::try_from(s.len()).map_err(|_| SyncError::LogicalLimit)?;
-    v.extend(n.to_be_bytes());
-    v.extend(s);
+    hasher.update(&n.to_be_bytes());
+    hasher.update(s);
     Ok(())
 }
 fn kind(k: ManifestKind) -> &'static str {
@@ -76,29 +76,29 @@ fn kind(k: ManifestKind) -> &'static str {
     }
 }
 pub fn content_digest(bytes: &[u8]) -> Result<Digest> {
-    let mut v = Vec::new();
-    lp(&mut v, b"sync.manifest.content")?;
-    lp(&mut v, bytes)?;
-    Ok(*blake3::hash(&v).as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hash_lp(&mut hasher, b"sync.manifest.content")?;
+    hash_lp(&mut hasher, bytes)?;
+    Ok(*hasher.finalize().as_bytes())
 }
 pub fn manifest_digest(m: &ManifestRef) -> Result<Digest> {
-    let mut v = Vec::new();
-    lp(&mut v, b"sync.manifest")?;
-    lp(&mut v, kind(m.kind).as_bytes())?;
-    v.extend(m.encoded_bytes.to_be_bytes());
-    v.extend(m.item_count.to_be_bytes());
-    v.extend((m.fragment_count as u64).to_be_bytes());
-    v.extend(m.content_digest);
-    Ok(*blake3::hash(&v).as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hash_lp(&mut hasher, b"sync.manifest")?;
+    hash_lp(&mut hasher, kind(m.kind).as_bytes())?;
+    hasher.update(&m.encoded_bytes.to_be_bytes());
+    hasher.update(&m.item_count.to_be_bytes());
+    hasher.update(&(m.fragment_count as u64).to_be_bytes());
+    hasher.update(&m.content_digest);
+    Ok(*hasher.finalize().as_bytes())
 }
 pub fn fragment_digest(f: &Fragment) -> Result<Digest> {
-    let mut v = Vec::new();
-    lp(&mut v, b"sync.fragment")?;
-    v.extend(f.manifest.manifest_digest);
-    v.extend((f.ordinal as u64).to_be_bytes());
-    v.extend(f.offset.to_be_bytes());
-    lp(&mut v, &f.bytes)?;
-    Ok(*blake3::hash(&v).as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hash_lp(&mut hasher, b"sync.fragment")?;
+    hasher.update(&f.manifest.manifest_digest);
+    hasher.update(&(f.ordinal as u64).to_be_bytes());
+    hasher.update(&f.offset.to_be_bytes());
+    hash_lp(&mut hasher, &f.bytes)?;
+    Ok(*hasher.finalize().as_bytes())
 }
 // Collection contexts share a snapshot session slot; size limits remain per collection.
 fn same_admission<M: SyncModel>(a: &StageOrigin<M>, b: &StageOrigin<M>) -> bool {

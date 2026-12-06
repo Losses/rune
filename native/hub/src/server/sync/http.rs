@@ -33,6 +33,7 @@ use std::io::ErrorKind;
 use std::path as std_path;
 use std::sync::Arc;
 use tokio::sync as tokio_sync;
+use tokio::task;
 
 /// The application replaces a library only while its background workers are stopped.
 #[derive(Clone)]
@@ -95,7 +96,20 @@ async fn get_artwork(
         return Err(StatusCode::NOT_FOUND);
     }
     let bytes = rows.into_iter().next().unwrap().binary;
-    verify_body(id, &body.digest, body.size, &bytes).map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = if bytes.len() >= 64 * 1024 {
+        let digest = body.digest;
+        let size = body.size;
+        task::spawn_blocking(move || {
+            verify_body(id, &digest, size, &bytes)?;
+            Ok::<_, anyhow::Error>(bytes)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::NOT_FOUND)?
+    } else {
+        verify_body(id, &body.digest, body.size, &bytes).map_err(|_| StatusCode::NOT_FOUND)?;
+        bytes
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, bytes.len())

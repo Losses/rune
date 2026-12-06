@@ -5,6 +5,7 @@ use sea_orm::{
     sea_query::{Alias, Condition, Expr, Order, Query},
 };
 use std::cmp;
+use std::collections::{BTreeMap, BTreeSet};
 use sync::causal;
 use sync::causal::{Context, Dot};
 use sync::protocol;
@@ -35,6 +36,67 @@ pub async fn contains_on(tx: &DatabaseTransaction, ns: Uuid, tag: &[u8], dot: Do
         .map(|r| r.try_get_by_index::<i64>(0))
         .transpose()?
         .is_some_and(|last| last >= dot.counter as i64))
+}
+
+/// Test a batch of dots against the current collection context with work bounded by
+/// the number of requested dots rather than the counter span between them.
+pub async fn contains_batch_on(
+    tx: &DatabaseTransaction,
+    ns: Uuid,
+    tag: &[u8],
+    dots: &[Dot],
+) -> Result<BTreeSet<Dot>> {
+    let mut found = BTreeSet::new();
+    if dots.is_empty() {
+        return Ok(found);
+    }
+    let mut by_writer: BTreeMap<Uuid, BTreeSet<u64>> = BTreeMap::new();
+    for dot in dots {
+        by_writer.entry(dot.writer).or_default().insert(dot.counter);
+    }
+    for (writer, counters) in by_writer {
+        let min_counter = *counters.first().unwrap();
+        let max_counter = *counters.last().unwrap();
+        // Bound the range probe to at most the requested dot count (capped at 256)
+        // so sparse requests over fragmented history never materialize intervening rows.
+        let range_limit = cmp::min(counters.len() as u64, 256);
+        let q = Query::select()
+            .columns(["first", "last"].map(Alias::new))
+            .from(Alias::new("sync_observed"))
+            .cond_where(current(ns, tag))
+            .and_where(Expr::col(Alias::new("writer")).eq(writer.as_bytes().to_vec()))
+            .and_where(Expr::col(Alias::new("first")).lte(i64::try_from(max_counter)?))
+            .and_where(Expr::col(Alias::new("last")).gte(i64::try_from(min_counter)?))
+            .order_by(Alias::new("first"), Order::Asc)
+            .limit(range_limit + 1)
+            .to_owned();
+        let rows = tx.query_all(&q).await?;
+        if rows.is_empty() {
+            continue;
+        }
+        if rows.len() <= range_limit as usize {
+            let mut intervals = Vec::with_capacity(rows.len());
+            for row in rows {
+                let first = u64::try_from(row.try_get_by_index::<i64>(0)?)?;
+                let last = u64::try_from(row.try_get_by_index::<i64>(1)?)?;
+                intervals.push((first, last));
+            }
+            for counter in counters {
+                let idx = intervals.partition_point(|&(first, _)| first <= counter);
+                if idx > 0 && intervals[idx - 1].1 >= counter {
+                    found.insert(Dot::new(writer, counter)?);
+                }
+            }
+        } else {
+            for counter in counters {
+                let dot = Dot::new(writer, counter)?;
+                if contains_on(tx, ns, tag, dot).await? {
+                    found.insert(dot);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Union intervals, retiring old versions and charging every changed row.

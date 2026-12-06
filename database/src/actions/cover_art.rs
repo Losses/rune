@@ -924,8 +924,8 @@ mod tests {
     }
 }
 
-/// Store a verified body in the primary artwork table within the caller transaction.
-pub(crate) async fn attach_body(
+/// Store an already-verified body in the primary artwork table within the caller transaction.
+async fn attach_verified_body_on(
     tx: &sea_orm::DatabaseTransaction,
     id: Uuid,
     digest: &str,
@@ -935,7 +935,6 @@ pub(crate) async fn attach_body(
 ) -> Result<i32> {
     use crate::entities::media_cover_art;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
-    verify_body(id, digest, size, &body)?;
     let rows = media_cover_art::Entity::find()
         .filter(media_cover_art::Column::SourceUuid.eq(id.to_string()))
         .all(tx)
@@ -991,6 +990,19 @@ pub(crate) async fn attach_body(
         .await?
         .last_insert_id,
     )
+}
+
+/// Store a verified body in the primary artwork table within the caller transaction.
+pub(crate) async fn attach_body(
+    tx: &sea_orm::DatabaseTransaction,
+    id: Uuid,
+    digest: &str,
+    size: u64,
+    body: Vec<u8>,
+    primary_color: Option<i32>,
+) -> Result<i32> {
+    verify_body(id, digest, size, &body)?;
+    attach_verified_body_on(tx, id, digest, size, body, primary_color).await
 }
 
 /// Re-author the collected source rows in one batched pass, ensuring artworks
@@ -1307,7 +1319,7 @@ pub async fn attach_received_body(
             .is_some_and(|record| record.value == Some(Payload::Artwork(expected.clone()))),
         "artwork assignment changed during fetch"
     );
-    attach_body(
+    attach_verified_body_on(
         &tx,
         id,
         &body.digest,
@@ -1333,7 +1345,7 @@ pub async fn artwork_candidates(
             Collection::Artworks,
             cursor,
             sync::PageLimits {
-                max_scanned: 128,
+                max_scanned: 256,
                 max_bytes: 4 * 1024 * 1024,
             },
         )
@@ -1424,6 +1436,119 @@ mod received_body_tests {
     }
 }
 
+async fn load_local_artwork_metadata(
+    db: &DatabaseConnection,
+    records: &[(Uuid, Artwork)],
+) -> Result<HashMap<String, (bool, Option<String>, Option<i64>, i64)>> {
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Func},
+    };
+    if records.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let uuids: Vec<String> = records.iter().map(|(id, _)| id.to_string()).collect();
+    let query = Query::select()
+        .columns(
+            [
+                "source_uuid",
+                "local_available",
+                "content_hash",
+                "content_size",
+            ]
+            .map(Alias::new),
+        )
+        .expr_as(
+            Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("binary"))),
+            Alias::new("binary_len"),
+        )
+        .from(Alias::new("media_cover_art"))
+        .and_where(Expr::col(Alias::new("source_uuid")).is_in(uuids))
+        .to_owned();
+    let rows = db.query_all(&query).await?;
+    let mut local_map: HashMap<String, (bool, Option<String>, Option<i64>, i64)> =
+        HashMap::with_capacity(rows.len());
+    for row in rows {
+        let source_uuid: String = row.try_get_by_index(0)?;
+        let local_available: bool = row.try_get_by_index(1)?;
+        let content_hash: Option<String> = row.try_get_by_index(2)?;
+        let content_size: Option<i64> = row.try_get_by_index(3)?;
+        let binary_len: i64 = row.try_get_by_index(4)?;
+        local_map.insert(
+            source_uuid,
+            (local_available, content_hash, content_size, binary_len),
+        );
+    }
+    Ok(local_map)
+}
+
+async fn attach_verified_batch(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+    batch: Vec<(Uuid, Artwork, Vec<u8>)>,
+) -> Result<(usize, usize)> {
+    use crate::sync::{
+        accepted::AcceptedState,
+        model::{Collection, ObjectKey, Payload},
+    };
+    use sea_orm::TransactionTrait;
+    if batch.is_empty() {
+        return Ok((0, 0));
+    }
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let mut attached = 0usize;
+    let mut pending = 0usize;
+    for (id, expected, bytes) in batch {
+        let body = match expected.body() {
+            Ok(body) => body,
+            Err(error) => {
+                log::warn!("artwork {id} remains pending: {error:#}");
+                pending += 1;
+                continue;
+            }
+        };
+        let current = AcceptedState::new(&tx, store)
+            .get(&ObjectKey {
+                collection: Collection::Artworks,
+                id,
+            })
+            .await?;
+        if !current
+            .as_ref()
+            .is_some_and(|record| record.value == Some(Payload::Artwork(expected.clone())))
+        {
+            log::warn!("artwork {id} assignment changed during fetch");
+            pending += 1;
+            continue;
+        }
+        match attach_verified_body_on(
+            &tx,
+            id,
+            &body.digest,
+            body.size,
+            bytes,
+            expected.primary_color,
+        )
+        .await
+        {
+            Ok(_) => attached += 1,
+            Err(error) => {
+                log::warn!("artwork {id} remains pending: {error:#}");
+                pending += 1;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok((attached, pending))
+}
+
+fn fetch_item_budget(size: i64, now: tokio_time::Instant) -> tokio_time::Instant {
+    let bytes = Ord::max(size, 0) as u64;
+    let secs = Ord::max(bytes.div_ceil(1024 * 1024), 1);
+    now + std::time::Duration::from_secs(secs)
+}
+
 /// Per-artwork fetch budget, capped by the outer pass deadline.
 /// Assumes at least 1 MiB/s from a LAN or Tailscale peer; small bodies keep a 1 s floor.
 fn fetch_limit(
@@ -1431,12 +1556,12 @@ fn fetch_limit(
     now: tokio_time::Instant,
     deadline: tokio_time::Instant,
 ) -> tokio_time::Instant {
-    let bytes = Ord::max(size, 0) as u64;
-    let secs = Ord::max(bytes.div_ceil(1024 * 1024), 1);
-    deadline.min(now + std::time::Duration::from_secs(secs))
+    deadline.min(fetch_item_budget(size, now))
 }
 
-/// Fetch missing verified artwork bodies with per-item failure isolation.
+/// Fetch missing verified artwork bodies concurrently with batched commits and per-item isolation.
+/// Steady-state presence is decided from identity columns and byte length alone; full-body
+/// verification is handled in the background by [BodyIntegritySweep].
 pub async fn fetch_missing(
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
@@ -1446,50 +1571,138 @@ pub async fn fetch_missing(
     deadline: tokio_time::Instant,
 ) -> Result<(usize, usize)> {
     use crate::sync::model::Payload;
-    use std::ops::ControlFlow;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use futures::stream::{self, StreamExt};
+    use std::mem;
     use tokio::time::Instant;
-    let attached = AtomicUsize::new(0);
-    let pending = AtomicUsize::new(0);
-    http_request_sync::visit_page(
-        cursor,
-        |cursor| async move {
-            let page = artwork_candidates(db, store, cursor).await?;
-            let records = page
-                .records
-                .into_iter()
-                .filter_map(|record| match record.value {
-                    Some(Payload::Artwork(artwork)) => Some((record.key.id, artwork)),
-                    _ => None,
+
+    const CONCURRENCY: usize = 8;
+    const COMMIT_BATCH_ITEMS: usize = 32;
+    const COMMIT_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+    let mut total_attached = 0usize;
+    let mut total_pending = 0usize;
+    let server_base = server.trim_end_matches('/');
+
+    while !cursor.is_complete() && Instant::now() < deadline {
+        let previous = cursor.after();
+        let page = artwork_candidates(db, store, previous).await?;
+        let records: Vec<(Uuid, Artwork)> = page
+            .records
+            .into_iter()
+            .filter_map(|record| match record.value {
+                Some(Payload::Artwork(artwork)) => Some((record.key.id, artwork)),
+                _ => None,
+            })
+            .collect();
+        let local_map = load_local_artwork_metadata(db, &records).await?;
+        let missing: Vec<(Uuid, Artwork)> = records
+            .into_iter()
+            .filter(|(id, artwork)| {
+                let Ok(body) = artwork.body() else {
+                    return true;
+                };
+                !local_map.get(&id.to_string()).is_some_and(
+                    |(local_available, content_hash, content_size, binary_len)| {
+                        *local_available
+                            && content_hash.as_deref() == Some(body.digest.as_str())
+                            && *content_size == Some(body.size as i64)
+                            && *binary_len == body.size as i64
+                    },
+                )
+            })
+            .collect();
+        let mut stopped_early = false;
+
+        for chunk in missing.chunks(COMMIT_BATCH_ITEMS) {
+            if Instant::now() >= deadline {
+                total_pending += 1;
+                stopped_early = true;
+                break;
+            }
+            let mut results = stream::iter(chunk.iter().cloned().enumerate())
+                .map(|(pos, (id, artwork))| {
+                    let client = client.clone();
+                    let url = format!("{server_base}/sync/artworks/{id}");
+                    async move {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return (
+                                pos,
+                                id,
+                                artwork,
+                                false,
+                                Err(anyhow::anyhow!("artwork deadline reached")),
+                            );
+                        }
+                        let own_budget = fetch_item_budget(artwork.size, now);
+                        let limit = fetch_limit(artwork.size, now, deadline);
+                        let timed = tokio_time::timeout_at(limit, async {
+                            let body = artwork.body()?;
+                            let bytes =
+                                http_request_sync::fetch_bounded(&client, &url, body.size, limit)
+                                    .await?;
+                            if bytes.len() >= 64 * 1024 {
+                                let digest = body.digest.clone();
+                                let size = body.size;
+                                let bytes = task::spawn_blocking(move || {
+                                    verify_body(id, &digest, size, &bytes)?;
+                                    Ok::<_, anyhow::Error>(bytes)
+                                })
+                                .await
+                                .map_err(|error| {
+                                    anyhow::anyhow!("artwork verify task failed: {error}")
+                                })??;
+                                Ok::<_, anyhow::Error>(bytes)
+                            } else {
+                                verify_body(id, &body.digest, body.size, &bytes)?;
+                                Ok::<_, anyhow::Error>(bytes)
+                            }
+                        })
+                        .await;
+                        let (attempt_completed, outcome) = match timed {
+                            Ok(Ok(bytes)) => (true, Ok(bytes)),
+                            Ok(Err(error)) => {
+                                let cut_by_deadline =
+                                    own_budget > deadline && Instant::now() >= deadline;
+                                (!cut_by_deadline, Err(error))
+                            }
+                            Err(_) => {
+                                // Items that exhausted their own per-item budget before the outer
+                                // deadline are handled failures; items cut short by the outer
+                                // deadline remain retryable on the next pass.
+                                let cut_by_deadline = own_budget > deadline;
+                                (
+                                    !cut_by_deadline,
+                                    Err(anyhow::anyhow!("artwork request timed out")),
+                                )
+                            }
+                        };
+                        (pos, id, artwork, attempt_completed, outcome)
+                    }
                 })
-                .collect();
-            Ok((records, page.next, page.done))
-        },
-        |id, artwork| {
-            let attached = &attached;
-            let pending = &pending;
-            async move {
-                if Instant::now() >= deadline {
-                    pending.fetch_add(1, Ordering::Relaxed);
-                    return Ok(ControlFlow::Break(()));
+                .buffer_unordered(CONCURRENCY);
+
+            let mut ready = Vec::new();
+            let mut ready_bytes = 0usize;
+            let mut completed = vec![false; chunk.len()];
+            let mut any_incomplete = false;
+            while let Some((pos, id, artwork, attempt_completed, outcome)) = results.next().await {
+                if attempt_completed {
+                    completed[pos] = true;
+                } else {
+                    any_incomplete = true;
                 }
-                if !artwork_body_needed(db, id, &artwork).await? {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let limit = fetch_limit(artwork.size, Instant::now(), deadline);
-                let result = tokio_time::timeout_at(limit, async {
-                    let body = artwork.body()?;
-                    let url = format!("{}/sync/artworks/{id}", server.trim_end_matches('/'));
-                    let bytes =
-                        http_request_sync::fetch_bounded(client, &url, body.size, limit).await?;
-                    attach_received_body(db, store, id, &artwork, bytes).await?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("artwork request timed out")));
-                match result {
-                    Ok(()) => {
-                        attached.fetch_add(1, Ordering::Relaxed);
+                match outcome {
+                    Ok(bytes) => {
+                        ready_bytes += bytes.len();
+                        ready.push((id, artwork, bytes));
+                        if ready.len() >= COMMIT_BATCH_ITEMS || ready_bytes >= COMMIT_BATCH_BYTES {
+                            let (attached, pending) =
+                                attach_verified_batch(db, store, mem::take(&mut ready)).await?;
+                            total_attached += attached;
+                            total_pending += pending;
+                            ready_bytes = 0;
+                        }
                     }
                     Err(error) => {
                         if error.chain().any(|cause| {
@@ -1497,19 +1710,48 @@ pub async fn fetch_missing(
                                 error.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
                             })
                         }) {
+                            if !ready.is_empty() {
+                                let _ = attach_verified_batch(db, store, ready).await?;
+                            }
                             return Err(error);
                         }
-                        pending.fetch_add(1, Ordering::Relaxed);
+                        total_pending += 1;
                         log::warn!("artwork {id} remains pending: {error:#}");
                     }
                 }
-                Ok(ControlFlow::Continue(()))
             }
-        },
-    )
-    .await?;
-    Ok((
-        attached.load(Ordering::Relaxed),
-        pending.load(Ordering::Relaxed),
-    ))
+            if !ready.is_empty() {
+                let (attached, pending) = attach_verified_batch(db, store, ready).await?;
+                total_attached += attached;
+                total_pending += pending;
+            }
+            // Checkpoint the contiguous prefix of completed attempts (including handled
+            // per-item failures even when no body attached) so consistently failing early
+            // items cannot stall later artwork, while keeping unstarted or deadline-cutoff
+            // items retryable.
+            let contiguous_done = completed.iter().take_while(|&&done| done).count();
+            if contiguous_done > 0 {
+                cursor.advance(Some(chunk[contiguous_done - 1].0), false);
+            }
+            if any_incomplete || contiguous_done < chunk.len() || Instant::now() >= deadline {
+                stopped_early = true;
+                break;
+            }
+        }
+
+        if stopped_early {
+            break;
+        }
+        if page.done {
+            cursor.advance(page.next, true);
+        } else {
+            ensure!(
+                page.next != previous && page.next.is_some(),
+                "artwork page made no progress"
+            );
+            cursor.advance(page.next, false);
+        }
+    }
+
+    Ok((total_attached, total_pending))
 }

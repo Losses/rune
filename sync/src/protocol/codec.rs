@@ -1,8 +1,13 @@
 use super::*;
 use crate::causal::Context;
+use serde::ser::{
+    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+    SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+};
 use serde_json::{Value, json};
-use std::collections;
+use std::collections::{self, BTreeMap};
 use std::fmt;
+use std::io::Write as _;
 fn err<E: fmt::Display>(e: E) -> SyncError {
     SyncError::Storage(e.to_string())
 }
@@ -20,12 +25,24 @@ pub fn validate_model<M: SyncModel>() -> Result<()> {
     if all.is_empty() || all.len() > MAX_COLLECTIONS {
         return Err(SyncError::Invalid("invalid collection registry".into()));
     }
-    let mut tags = collections::BTreeSet::new();
-    for c in all {
-        let tag = M::collection_tag(&c);
-        valid_tag(tag)?;
-        if !tags.insert(tag) || M::collection_from_tag(tag) != Some(c) {
-            return Err(SyncError::Invalid("non-bijective collection tag".into()));
+    if all.len() <= 32 {
+        let mut seen: [&str; 32] = [""; 32];
+        for (idx, c) in all.into_iter().enumerate() {
+            let tag = M::collection_tag(&c);
+            valid_tag(tag)?;
+            if seen[..idx].contains(&tag) || M::collection_from_tag(tag) != Some(c) {
+                return Err(SyncError::Invalid("non-bijective collection tag".into()));
+            }
+            seen[idx] = tag;
+        }
+    } else {
+        let mut tags = collections::BTreeSet::new();
+        for c in all {
+            let tag = M::collection_tag(&c);
+            valid_tag(tag)?;
+            if !tags.insert(tag) || M::collection_from_tag(tag) != Some(c) {
+                return Err(SyncError::Invalid("non-bijective collection tag".into()));
+            }
         }
     }
     Ok(())
@@ -40,7 +57,7 @@ fn sorted_json(v: &Value, out: &mut Vec<u8>) -> Result<()> {
                 if i > 0 {
                     out.push(b',')
                 }
-                serde_json::to_writer(&mut *out, k).map_err(err)?;
+                write_json_str(out, k)?;
                 out.push(b':');
                 sorted_json(&m[*k], out)?;
             }
@@ -65,35 +82,491 @@ fn encode(v: &Value) -> Result<Vec<u8>> {
     sorted_json(v, &mut out)?;
     Ok(out)
 }
-fn hex(d: &Digest) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(d.len() * 2);
-    for b in d {
-        out.push(DIGITS[usize::from(b >> 4)] as char);
-        out.push(DIGITS[usize::from(b & 0x0f)] as char);
+fn write_json_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.reserve(s.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(s.as_bytes());
+        out.push(b'"');
+        Ok(())
+    } else {
+        serde_json::to_writer(out, s).map_err(err)
     }
-    out
 }
-fn lp(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+fn write_uuid_json(out: &mut Vec<u8>, id: Uuid) {
+    let mut buf = [0u8; 36];
+    let text = id.hyphenated().encode_lower(&mut buf);
+    out.reserve(38);
+    out.push(b'"');
+    out.extend_from_slice(text.as_bytes());
+    out.push(b'"');
+}
+fn write_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[idx..]);
+}
+fn write_hex_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+}
+
+#[derive(Debug)]
+struct SerError(String);
+impl fmt::Display for SerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SerError {}
+impl ser::Error for SerError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+struct CanonicalSerializer<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+struct CanonicalSeq<'a> {
+    out: &'a mut Vec<u8>,
+    first: bool,
+}
+impl SerializeSeq for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> StdResult<(), SerError> {
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.first = false;
+        value.serialize(CanonicalSerializer { out: self.out })
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        self.out.push(b']');
+        Ok(())
+    }
+}
+impl SerializeTuple for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> StdResult<(), SerError> {
+        SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        SerializeSeq::end(self)
+    }
+}
+impl SerializeTupleStruct for CanonicalSeq<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> StdResult<(), SerError> {
+        SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        SerializeSeq::end(self)
+    }
+}
+
+struct CanonicalTupleVariant<'a> {
+    out: &'a mut Vec<u8>,
+    first: bool,
+}
+impl SerializeTupleVariant for CanonicalTupleVariant<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> StdResult<(), SerError> {
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.first = false;
+        value.serialize(CanonicalSerializer { out: self.out })
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        self.out.extend_from_slice(b"]}");
+        Ok(())
+    }
+}
+
+struct CanonicalStruct<'a> {
+    out: &'a mut Vec<u8>,
+    fields: Vec<(&'static str, Vec<u8>)>,
+    close_outer: bool,
+}
+impl CanonicalStruct<'_> {
+    fn write_entries(self) -> StdResult<(), SerError> {
+        let mut fields = self.fields;
+        // Sort stably so if duplicate keys ever occurred, the last wins like serde_json::Map.
+        fields.sort_by_key(|(k, _)| *k);
+        self.out.push(b'{');
+        let mut wrote = false;
+        for i in 0..fields.len() {
+            if i + 1 < fields.len() && fields[i].0 == fields[i + 1].0 {
+                continue;
+            }
+            if wrote {
+                self.out.push(b',');
+            }
+            wrote = true;
+            write_json_str(self.out, fields[i].0).map_err(|e| SerError(e.to_string()))?;
+            self.out.push(b':');
+            self.out.extend_from_slice(&fields[i].1);
+        }
+        self.out.push(b'}');
+        if self.close_outer {
+            self.out.push(b'}');
+        }
+        Ok(())
+    }
+}
+impl SerializeStruct for CanonicalStruct<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> StdResult<(), SerError> {
+        let mut buf = Vec::new();
+        value.serialize(CanonicalSerializer { out: &mut buf })?;
+        self.fields.push((key, buf));
+        Ok(())
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        self.write_entries()
+    }
+}
+impl SerializeStructVariant for CanonicalStruct<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> StdResult<(), SerError> {
+        SerializeStruct::serialize_field(self, key, value)
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        self.write_entries()
+    }
+}
+
+struct SingleKeyMap<'a, T: ?Sized>(&'a T);
+impl<T: ?Sized + Serialize> Serialize for SingleKeyMap<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(self.0, &())?;
+        map.end()
+    }
+}
+
+struct CanonicalMap<'a> {
+    out: &'a mut Vec<u8>,
+    next_key: Option<String>,
+    entries: BTreeMap<String, Vec<u8>>,
+}
+impl SerializeMap for CanonicalMap<'_> {
+    type Ok = ();
+    type Error = SerError;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> StdResult<(), SerError> {
+        // Delegate map-key formatting to serde_json's map-key serializer so every
+        // key type (including f32/f64 wrappers) produces the exact same key string
+        // as `serde_json::to_value` without widening `f32` map keys to `f64`.
+        let Value::Object(map) =
+            serde_json::to_value(SingleKeyMap(key)).map_err(|e| SerError(e.to_string()))?
+        else {
+            return Err(SerError("map key must be a string".into()));
+        };
+        let Some((key_str, _)) = map.into_iter().next() else {
+            return Err(SerError("map key must be a string".into()));
+        };
+        self.next_key = Some(key_str);
+        Ok(())
+    }
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> StdResult<(), SerError> {
+        let key = self
+            .next_key
+            .take()
+            .ok_or_else(|| SerError("serialize_value called before serialize_key".into()))?;
+        let mut buf = Vec::new();
+        value.serialize(CanonicalSerializer { out: &mut buf })?;
+        self.entries.insert(key, buf);
+        Ok(())
+    }
+    fn end(self) -> StdResult<(), SerError> {
+        self.out.push(b'{');
+        for (i, (k, v)) in self.entries.into_iter().enumerate() {
+            if i > 0 {
+                self.out.push(b',');
+            }
+            write_json_str(self.out, &k).map_err(|e| SerError(e.to_string()))?;
+            self.out.push(b':');
+            self.out.extend_from_slice(&v);
+        }
+        self.out.push(b'}');
+        Ok(())
+    }
+}
+
+impl<'a> Serializer for CanonicalSerializer<'a> {
+    type Ok = ();
+    type Error = SerError;
+    type SerializeSeq = CanonicalSeq<'a>;
+    type SerializeTuple = CanonicalSeq<'a>;
+    type SerializeTupleStruct = CanonicalSeq<'a>;
+    type SerializeTupleVariant = CanonicalTupleVariant<'a>;
+    type SerializeMap = CanonicalMap<'a>;
+    type SerializeStruct = CanonicalStruct<'a>;
+    type SerializeStructVariant = CanonicalStruct<'a>;
+
+    fn serialize_bool(self, v: bool) -> StdResult<(), SerError> {
+        self.out
+            .extend_from_slice(if v { b"true" } else { b"false" });
+        Ok(())
+    }
+    fn serialize_i8(self, v: i8) -> StdResult<(), SerError> {
+        self.serialize_i64(i64::from(v))
+    }
+    fn serialize_i16(self, v: i16) -> StdResult<(), SerError> {
+        self.serialize_i64(i64::from(v))
+    }
+    fn serialize_i32(self, v: i32) -> StdResult<(), SerError> {
+        self.serialize_i64(i64::from(v))
+    }
+    fn serialize_i64(self, v: i64) -> StdResult<(), SerError> {
+        write!(self.out, "{v}").map_err(|e| SerError(e.to_string()))
+    }
+    fn serialize_i128(self, v: i128) -> StdResult<(), SerError> {
+        serde_json::to_writer(&mut *self.out, &v).map_err(|e| SerError(e.to_string()))
+    }
+    fn serialize_u8(self, v: u8) -> StdResult<(), SerError> {
+        write_u64(self.out, u64::from(v));
+        Ok(())
+    }
+    fn serialize_u16(self, v: u16) -> StdResult<(), SerError> {
+        write_u64(self.out, u64::from(v));
+        Ok(())
+    }
+    fn serialize_u32(self, v: u32) -> StdResult<(), SerError> {
+        write_u64(self.out, u64::from(v));
+        Ok(())
+    }
+    fn serialize_u64(self, v: u64) -> StdResult<(), SerError> {
+        write_u64(self.out, v);
+        Ok(())
+    }
+    fn serialize_u128(self, v: u128) -> StdResult<(), SerError> {
+        serde_json::to_writer(&mut *self.out, &v).map_err(|e| SerError(e.to_string()))
+    }
+    fn serialize_f32(self, v: f32) -> StdResult<(), SerError> {
+        // Preserve the canonical JSON bytes previously produced through `serde_json::Value`
+        // (which widens `f32` to `f64`) so mixed-version peers agree on candidate digests.
+        serde_json::to_writer(&mut *self.out, &(v as f64)).map_err(|e| SerError(e.to_string()))
+    }
+    fn serialize_f64(self, v: f64) -> StdResult<(), SerError> {
+        serde_json::to_writer(&mut *self.out, &v).map_err(|e| SerError(e.to_string()))
+    }
+    fn serialize_char(self, v: char) -> StdResult<(), SerError> {
+        let mut buf = [0u8; 4];
+        self.serialize_str(v.encode_utf8(&mut buf))
+    }
+    fn serialize_str(self, v: &str) -> StdResult<(), SerError> {
+        write_json_str(self.out, v).map_err(|e| SerError(e.to_string()))
+    }
+    fn serialize_bytes(self, v: &[u8]) -> StdResult<(), SerError> {
+        self.out.push(b'[');
+        for (i, &b) in v.iter().enumerate() {
+            if i > 0 {
+                self.out.push(b',');
+            }
+            write_u64(self.out, u64::from(b));
+        }
+        self.out.push(b']');
+        Ok(())
+    }
+    fn serialize_none(self) -> StdResult<(), SerError> {
+        self.out.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> StdResult<(), SerError> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> StdResult<(), SerError> {
+        self.out.extend_from_slice(b"null");
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> StdResult<(), SerError> {
+        self.serialize_unit()
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> StdResult<(), SerError> {
+        self.serialize_str(variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> StdResult<(), SerError> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> StdResult<(), SerError> {
+        self.out.push(b'{');
+        write_json_str(self.out, variant).map_err(|e| SerError(e.to_string()))?;
+        self.out.push(b':');
+        value.serialize(CanonicalSerializer { out: self.out })?;
+        self.out.push(b'}');
+        Ok(())
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> StdResult<Self::SerializeSeq, SerError> {
+        self.out.push(b'[');
+        Ok(CanonicalSeq {
+            out: self.out,
+            first: true,
+        })
+    }
+    fn serialize_tuple(self, len: usize) -> StdResult<Self::SerializeTuple, SerError> {
+        self.serialize_seq(Some(len))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        len: usize,
+    ) -> StdResult<Self::SerializeTupleStruct, SerError> {
+        self.serialize_seq(Some(len))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> StdResult<Self::SerializeTupleVariant, SerError> {
+        self.out.push(b'{');
+        write_json_str(self.out, variant).map_err(|e| SerError(e.to_string()))?;
+        self.out.extend_from_slice(b":[");
+        Ok(CanonicalTupleVariant {
+            out: self.out,
+            first: true,
+        })
+    }
+    fn serialize_map(self, _len: Option<usize>) -> StdResult<Self::SerializeMap, SerError> {
+        Ok(CanonicalMap {
+            out: self.out,
+            next_key: None,
+            entries: BTreeMap::new(),
+        })
+    }
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        len: usize,
+    ) -> StdResult<Self::SerializeStruct, SerError> {
+        Ok(CanonicalStruct {
+            out: self.out,
+            fields: Vec::with_capacity(len),
+            close_outer: false,
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> StdResult<Self::SerializeStructVariant, SerError> {
+        self.out.push(b'{');
+        write_json_str(self.out, variant).map_err(|e| SerError(e.to_string()))?;
+        self.out.push(b':');
+        Ok(CanonicalStruct {
+            out: self.out,
+            fields: Vec::with_capacity(len),
+            close_outer: true,
+        })
+    }
+}
+
+fn write_canonical_value<T: Serialize>(value: &T, out: &mut Vec<u8>) -> Result<()> {
+    value.serialize(CanonicalSerializer { out }).map_err(err)
+}
+
+/// Measure the compact JSON byte length of a value without allocating a buffer.
+pub fn json_byte_len<T: Serialize>(value: &T) -> Result<u64> {
+    struct ByteCounter(u64);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_err(err)?;
+    Ok(counter.0)
+}
+
+fn hex(d: &Digest) -> String {
+    let mut out = Vec::with_capacity(64);
+    write_hex_bytes(&mut out, d);
+    String::from_utf8(out).expect("hex is valid utf-8")
+}
+fn hash_lp_blake3(hasher: &mut blake3::Hasher, bytes: &[u8]) -> Result<()> {
     let len = u32::try_from(bytes.len()).map_err(|_| SyncError::LogicalLimit)?;
-    out.extend(len.to_be_bytes());
-    out.extend(bytes);
+    hasher.update(&len.to_be_bytes());
+    hasher.update(bytes);
     Ok(())
 }
 fn tagged(tag: &str, bytes: &[u8]) -> Result<Digest> {
-    let mut out = Vec::new();
-    lp(&mut out, tag.as_bytes())?;
-    lp(&mut out, bytes)?;
-    Ok(*blake3::hash(&out).as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hash_lp_blake3(&mut hasher, tag.as_bytes())?;
+    hash_lp_blake3(&mut hasher, bytes)?;
+    Ok(*hasher.finalize().as_bytes())
 }
-fn key_value<M: SyncModel>(k: &ObjectKey<M>) -> Value {
-    json!({"collection":M::collection_tag(&k.collection),"id":k.id})
+fn write_key<M: SyncModel>(out: &mut Vec<u8>, k: &ObjectKey<M>) -> Result<()> {
+    out.extend_from_slice(b"{\"collection\":");
+    write_json_str(out, M::collection_tag(&k.collection))?;
+    out.extend_from_slice(b",\"id\":");
+    write_uuid_json(out, k.id);
+    out.push(b'}');
+    Ok(())
 }
-fn dot_value(d: Dot) -> Value {
-    json!({"writer_incarnation":d.writer_incarnation,"counter":d.counter})
+fn write_dot(out: &mut Vec<u8>, d: Dot) {
+    out.extend_from_slice(b"{\"counter\":");
+    write_u64(out, d.counter);
+    out.extend_from_slice(b",\"writer_incarnation\":");
+    write_uuid_json(out, d.writer_incarnation);
+    out.push(b'}');
 }
-fn revision_value(r: Revision) -> Value {
-    json!({"counter":r.counter,"actor":r.actor})
+fn write_revision(out: &mut Vec<u8>, r: Revision) {
+    out.extend_from_slice(b"{\"actor\":");
+    write_uuid_json(out, r.actor);
+    out.extend_from_slice(b",\"counter\":");
+    write_u64(out, r.counter);
+    out.push(b'}');
 }
 fn valid_uuid(id: Uuid) -> bool {
     !id.is_nil()
@@ -115,9 +588,9 @@ pub fn validate_candidate<M: SyncModel>(c: &Candidate<M>) -> Result<()> {
     if c.model.model != M::model_id() || c.model.schema != M::schema_id() {
         return Err(SyncError::IncompatibleModel);
     }
-    if !M::collections().contains(&c.key.collection)
-        || M::collection_from_tag(M::collection_tag(&c.key.collection))
-            != Some(c.key.collection.clone())
+    if M::collection_from_tag(M::collection_tag(&c.key.collection))
+        != Some(c.key.collection.clone())
+        || !M::collections().contains(&c.key.collection)
     {
         return Err(SyncError::Invalid("unknown collection".into()));
     }
@@ -126,26 +599,37 @@ pub fn validate_candidate<M: SyncModel>(c: &Candidate<M>) -> Result<()> {
     M::validate_revision(&c.key, &v, &c.revision)?;
     Ok(())
 }
-fn candidate_value<M: SyncModel>(c: &Candidate<M>) -> Result<Value> {
+fn write_canonical_candidate_into<M: SyncModel>(c: &Candidate<M>, out: &mut Vec<u8>) -> Result<()> {
     validate_candidate(c)?;
-    Ok(
-        json!({"model":{"model":c.model.model,"schema":c.model.schema},"namespace":c.namespace,"key":key_value(&c.key),"dot":dot_value(c.dot),"revision":revision_value(c.revision),"payload":serde_json::to_value(&c.payload).map_err(err)?}),
-    )
-}
-/// Canonical candidate value, already checked against the encoded size limit.
-fn checked_candidate_value<M: SyncModel>(c: &Candidate<M>) -> Result<Value> {
-    let value = candidate_value(c)?;
-    if encode(&value)?.len() as u64 > MAX_CANDIDATE_BYTES {
+    let start = out.len();
+    out.extend_from_slice(b"{\"dot\":");
+    write_dot(out, c.dot);
+    out.extend_from_slice(b",\"key\":");
+    write_key(out, &c.key)?;
+    out.extend_from_slice(b",\"model\":{\"model\":");
+    write_json_str(out, &c.model.model)?;
+    out.extend_from_slice(b",\"schema\":");
+    write_json_str(out, &c.model.schema)?;
+    out.extend_from_slice(b"},\"namespace\":");
+    write_uuid_json(out, c.namespace);
+    out.extend_from_slice(b",\"payload\":");
+    write_canonical_value(&c.payload, out)?;
+    out.extend_from_slice(b",\"revision\":");
+    write_revision(out, c.revision);
+    out.push(b'}');
+    if (out.len() - start) as u64 > MAX_CANDIDATE_BYTES {
         return Err(SyncError::LogicalLimit);
     }
-    Ok(value)
+    Ok(())
 }
 pub fn canonical_candidate<M: SyncModel>(c: &Candidate<M>) -> Result<Vec<u8>> {
-    let bytes = encode(&candidate_value(c)?)?;
-    if bytes.len() as u64 > MAX_CANDIDATE_BYTES {
-        return Err(SyncError::LogicalLimit);
-    }
-    Ok(bytes)
+    let mut out = Vec::with_capacity(256);
+    write_canonical_candidate_into(c, &mut out)?;
+    Ok(out)
+}
+/// Compute the candidate digest directly from verified canonical candidate bytes.
+pub fn candidate_bytes_digest(canonical_bytes: &[u8]) -> Result<Digest> {
+    tagged("sync.candidate", canonical_bytes)
 }
 pub fn candidate_digest<M: SyncModel>(c: &Candidate<M>) -> Result<Digest> {
     candidate_digest_bytes(&canonical_candidate(c)?)
@@ -177,8 +661,62 @@ fn range<M: SyncModel>(r: &KeyRange<M>) -> Result<Value> {
     }
     Ok(json!({"collection":M::collection_tag(&r.collection),"lower":r.lower,"upper":r.upper}))
 }
+fn write_canonical_context_into(context: &ExactContext, out: &mut Vec<u8>) -> Result<u64> {
+    if context.writers.len() as u64 > MAX_LOGICAL_ITEMS {
+        return Err(SyncError::LogicalLimit);
+    }
+    let start = out.len();
+    out.extend_from_slice(b"{\"writers\":[");
+    let mut last_writer = None;
+    let mut count = 0u64;
+    for (wi, w) in context.writers.iter().enumerate() {
+        if w.writer_incarnation.is_nil()
+            || w.prefix > MAX_NUMBER
+            || last_writer.is_some_and(|last| last >= w.writer_incarnation)
+            || (w.prefix == 0 && w.exceptions.is_empty())
+        {
+            return Err(SyncError::Invalid("noncanonical context writer".into()));
+        }
+        last_writer = Some(w.writer_incarnation);
+        if wi > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"exceptions\":[");
+        let mut previous = w.prefix;
+        for (ei, interval) in w.exceptions.iter().enumerate() {
+            count = count.checked_add(1).ok_or(SyncError::LogicalLimit)?;
+            if count > MAX_LOGICAL_ITEMS
+                || interval.first <= previous + 1
+                || interval.first > interval.last_inclusive
+                || interval.last_inclusive > MAX_NUMBER
+            {
+                return Err(SyncError::Invalid("noncanonical context interval".into()));
+            }
+            previous = interval.last_inclusive;
+            if ei > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"first\":");
+            write_u64(out, interval.first);
+            out.extend_from_slice(b",\"last_inclusive\":");
+            write_u64(out, interval.last_inclusive);
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"],\"prefix\":");
+        write_u64(out, w.prefix);
+        out.extend_from_slice(b",\"writer_incarnation\":");
+        write_uuid_json(out, w.writer_incarnation);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    if (out.len() - start) as u64 > MAX_LOGICAL_BYTES {
+        return Err(SyncError::LogicalLimit);
+    }
+    Ok(count)
+}
 pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
-    let value = match e {
+    let mut out = Vec::with_capacity(512);
+    match e {
         Event::Key(k) => {
             if k.added.len() > 1 {
                 return Err(SyncError::Invalid(
@@ -205,8 +743,8 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
             {
                 return Err(SyncError::Invalid("unordered event".into()));
             }
-            let mut added = Vec::new();
-            for c in &k.added {
+            out.extend_from_slice(b"{\"added\":[");
+            for (i, c) in k.added.iter().enumerate() {
                 if c.key != k.key {
                     return Err(SyncError::Invalid("key mismatch".into()));
                 }
@@ -215,10 +753,23 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
                         "candidate revision differs from operation".into(),
                     ));
                 }
-                added.push(checked_candidate_value(c)?);
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical_candidate_into(c, &mut out)?;
             }
-            let removed: Vec<_> = k.removed.iter().copied().map(dot_value).collect();
-            json!({"kind":"key","key":key_value(&k.key),"author":revision_value(k.author),"removed":removed,"added":added})
+            out.extend_from_slice(b"],\"author\":");
+            write_revision(&mut out, k.author);
+            out.extend_from_slice(b",\"key\":");
+            write_key(&mut out, &k.key)?;
+            out.extend_from_slice(b",\"kind\":\"key\",\"removed\":[");
+            for (i, dot) in k.removed.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_dot(&mut out, *dot);
+            }
+            out.extend_from_slice(b"]}");
         }
         Event::Merge(m) => {
             validate_model::<M>()?;
@@ -226,7 +777,6 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
             if !M::collections().contains(&m.collection) {
                 return Err(SyncError::Invalid("unknown collection".into()));
             }
-            let observed_bytes = canonical_context(&m.observed)?;
             let observed = causal_context(&m.observed)?;
             if m.added.is_empty() && observed.is_empty() {
                 return Err(SyncError::Invalid("empty merge event".into()));
@@ -238,10 +788,11 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
             {
                 return Err(SyncError::LogicalLimit);
             }
+            out.reserve(m.added.len().saturating_mul(256));
+            out.extend_from_slice(b"{\"added\":[");
             let mut previous = None;
             let mut dots = BTreeSet::new();
-            let mut added = Vec::with_capacity(m.added.len());
-            for c in &m.added {
+            for (i, c) in m.added.iter().enumerate() {
                 let cursor = CandidateCursor {
                     key: c.key.clone(),
                     dot: c.dot,
@@ -256,17 +807,27 @@ pub fn canonical_event<M: SyncModel>(e: &Event<M>) -> Result<Vec<u8>> {
                 {
                     return Err(SyncError::Invalid("invalid merge additions".into()));
                 }
-                added.push(checked_candidate_value(c)?);
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical_candidate_into(c, &mut out)?;
                 previous = Some(cursor);
             }
-            json!({"kind":"merge","collection":M::collection_tag(&m.collection),"added":added,"observed":serde_json::from_slice::<Value>(&observed_bytes).map_err(err)?})
+            out.extend_from_slice(b"],\"collection\":");
+            write_json_str(&mut out, M::collection_tag(&m.collection))?;
+            out.extend_from_slice(b",\"kind\":\"merge\",\"observed\":");
+            write_canonical_context_into(&m.observed, &mut out)?;
+            out.push(b'}');
         }
-    };
-    let bytes = encode(&value)?;
-    if bytes.len() as u64 > MAX_LOGICAL_BYTES {
+    }
+    if out.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
-    Ok(bytes)
+    Ok(out)
+}
+/// Compute the event digest directly from verified canonical event bytes.
+pub fn event_bytes_digest(canonical_bytes: &[u8]) -> Result<Digest> {
+    tagged("sync.event", canonical_bytes)
 }
 pub fn event_digest<M: SyncModel>(e: &Event<M>) -> Result<Digest> {
     event_digest_bytes(&canonical_event(e)?)
@@ -279,24 +840,25 @@ pub fn scope_id<M: SyncModel>(scope: &Scope<M>) -> Result<Digest> {
     if scope.collections.is_empty() || scope.collections.len() > MAX_COLLECTIONS {
         return Err(SyncError::Invalid("invalid scope".into()));
     }
+    let all = M::collections();
     let mut tags: Vec<_> = scope.collections.iter().map(M::collection_tag).collect();
     if scope
         .collections
         .iter()
-        .any(|collection| !M::collections().contains(collection))
+        .any(|collection| !all.contains(collection))
     {
         return Err(SyncError::Invalid("unknown scoped collection".into()));
     }
     tags.sort_unstable();
-    let mut out = Vec::new();
-    lp(&mut out, b"sync.scope")?;
-    lp(&mut out, M::model_id().as_bytes())?;
-    lp(&mut out, M::schema_id().as_bytes())?;
-    out.extend((tags.len() as u64).to_be_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hash_lp_blake3(&mut hasher, b"sync.scope")?;
+    hash_lp_blake3(&mut hasher, M::model_id().as_bytes())?;
+    hash_lp_blake3(&mut hasher, M::schema_id().as_bytes())?;
+    hasher.update(&(tags.len() as u64).to_be_bytes());
     for t in tags {
-        lp(&mut out, t.as_bytes())?;
+        hash_lp_blake3(&mut hasher, t.as_bytes())?;
     }
-    Ok(*blake3::hash(&out).as_bytes())
+    Ok(*hasher.finalize().as_bytes())
 }
 pub fn initial_anchor(i: &StoreIdentity) -> Result<Digest> {
     if i.namespace.is_nil() || i.replica.is_nil() || i.generation.is_nil() {
@@ -304,14 +866,14 @@ pub fn initial_anchor(i: &StoreIdentity) -> Result<Digest> {
     }
     valid_tag(&i.model.model)?;
     valid_tag(&i.model.schema)?;
-    let mut v = Vec::new();
-    lp(&mut v, b"sync.history.initial")?;
-    v.extend(i.namespace.as_bytes());
-    v.extend(i.replica.as_bytes());
-    v.extend(i.generation.as_bytes());
-    lp(&mut v, i.model.model.as_bytes())?;
-    lp(&mut v, i.model.schema.as_bytes())?;
-    Ok(*blake3::hash(&v).as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hash_lp_blake3(&mut hasher, b"sync.history.initial")?;
+    hasher.update(i.namespace.as_bytes());
+    hasher.update(i.replica.as_bytes());
+    hasher.update(i.generation.as_bytes());
+    hash_lp_blake3(&mut hasher, i.model.model.as_bytes())?;
+    hash_lp_blake3(&mut hasher, i.model.schema.as_bytes())?;
+    Ok(*hasher.finalize().as_bytes())
 }
 pub fn next_anchor<M: SyncModel>(
     previous: Digest,
@@ -322,13 +884,13 @@ pub fn next_anchor<M: SyncModel>(
     if sequence == 0 || sequence > MAX_NUMBER {
         return Err(SyncError::Invalid("invalid sequence".into()));
     }
-    let mut v = Vec::new();
-    lp(&mut v, b"sync.history.link")?;
-    v.extend(previous);
-    v.extend(sequence.to_be_bytes());
-    lp(&mut v, M::collection_tag(collection).as_bytes())?;
-    v.extend(digest);
-    Ok(*blake3::hash(&v).as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hash_lp_blake3(&mut hasher, b"sync.history.link")?;
+    hasher.update(&previous);
+    hasher.update(&sequence.to_be_bytes());
+    hash_lp_blake3(&mut hasher, M::collection_tag(collection).as_bytes())?;
+    hasher.update(&digest);
+    Ok(*hasher.finalize().as_bytes())
 }
 fn fields<'a>(v: &'a Value, names: &[&str]) -> Result<&'a serde_json::Map<String, Value>> {
     let m = v
@@ -354,69 +916,149 @@ fn number(v: &Value) -> Result<u64> {
         .filter(|n| *n <= MAX_NUMBER)
         .ok_or(SyncError::Invalid("invalid number".into()))
 }
-fn decode_key<M: SyncModel>(v: &Value) -> Result<ObjectKey<M>> {
-    let m = fields(v, &["collection", "id"])?;
-    let tag = m["collection"]
-        .as_str()
-        .ok_or(SyncError::Invalid("invalid collection".into()))?;
-    let collection =
-        M::collection_from_tag(tag).ok_or(SyncError::Invalid("unknown collection".into()))?;
-    if M::collection_tag(&collection) != tag {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelId {
+    model: String,
+    schema: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawObjectKey {
+    collection: String,
+    id: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDot {
+    writer_incarnation: String,
+    counter: u64,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRevision {
+    counter: u64,
+    actor: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCandidate<P> {
+    model: RawModelId,
+    namespace: String,
+    key: RawObjectKey,
+    dot: RawDot,
+    revision: RawRevision,
+    payload: P,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCounterInterval {
+    first: u64,
+    last_inclusive: u64,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWriterContext {
+    writer_incarnation: String,
+    prefix: u64,
+    exceptions: Vec<RawCounterInterval>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExactContext {
+    writers: Vec<RawWriterContext>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEventEnvelope<P> {
+    kind: String,
+    added: Vec<RawCandidate<P>>,
+    key: Option<RawObjectKey>,
+    author: Option<RawRevision>,
+    removed: Option<Vec<RawDot>>,
+    collection: Option<String>,
+    observed: Option<RawExactContext>,
+}
+
+fn parse_uuid_str(s: &str) -> Result<Uuid> {
+    let id = Uuid::parse_str(s).map_err(|_| SyncError::Invalid("invalid UUID".into()))?;
+    let mut buf = [0u8; 36];
+    if id.hyphenated().encode_lower(&mut buf) != s {
+        return Err(SyncError::Invalid("noncanonical UUID".into()));
+    }
+    Ok(id)
+}
+fn check_number(n: u64) -> Result<u64> {
+    if n <= MAX_NUMBER {
+        Ok(n)
+    } else {
+        Err(SyncError::Invalid("invalid number".into()))
+    }
+}
+fn convert_raw_key<M: SyncModel>(raw: RawObjectKey) -> Result<ObjectKey<M>> {
+    let collection = M::collection_from_tag(&raw.collection)
+        .ok_or(SyncError::Invalid("unknown collection".into()))?;
+    if M::collection_tag(&collection) != raw.collection {
         return Err(SyncError::Invalid("unstable collection".into()));
     }
     Ok(ObjectKey {
         collection,
-        id: parse_uuid(&m["id"])?,
+        id: parse_uuid_str(&raw.id)?,
     })
 }
-fn decode_dot(v: &Value) -> Result<Dot> {
-    let m = fields(v, &["writer_incarnation", "counter"])?;
+fn convert_raw_dot(raw: RawDot) -> Result<Dot> {
     Ok(Dot {
-        writer_incarnation: parse_uuid(&m["writer_incarnation"])?,
-        counter: number(&m["counter"])?,
+        writer_incarnation: parse_uuid_str(&raw.writer_incarnation)?,
+        counter: check_number(raw.counter)?,
     })
 }
-fn decode_revision(v: &Value) -> Result<Revision> {
-    let m = fields(v, &["counter", "actor"])?;
+fn convert_raw_revision(raw: RawRevision) -> Result<Revision> {
     Ok(Revision {
-        counter: number(&m["counter"])?,
-        actor: parse_uuid(&m["actor"])?,
+        counter: check_number(raw.counter)?,
+        actor: parse_uuid_str(&raw.actor)?,
     })
 }
-fn candidate_from_value<M: SyncModel>(v: &Value) -> Result<Candidate<M>> {
-    let m = fields(
-        v,
-        &["model", "namespace", "key", "dot", "revision", "payload"],
-    )?;
-    let model = fields(&m["model"], &["model", "schema"])?;
-    let model = ModelId {
-        model: model["model"]
-            .as_str()
-            .ok_or(SyncError::Invalid("invalid model".into()))?
-            .into(),
-        schema: model["schema"]
-            .as_str()
-            .ok_or(SyncError::Invalid("invalid schema".into()))?
-            .into(),
-    };
+fn convert_raw_candidate<M: SyncModel>(raw: RawCandidate<M::Payload>) -> Result<Candidate<M>> {
     let candidate = Candidate {
-        model,
-        namespace: parse_uuid(&m["namespace"])?,
-        key: decode_key(&m["key"])?,
-        dot: decode_dot(&m["dot"])?,
-        revision: decode_revision(&m["revision"])?,
-        payload: serde_json::from_value(m["payload"].clone()).map_err(err)?,
+        model: ModelId {
+            model: raw.model.model,
+            schema: raw.model.schema,
+        },
+        namespace: parse_uuid_str(&raw.namespace)?,
+        key: convert_raw_key(raw.key)?,
+        dot: convert_raw_dot(raw.dot)?,
+        revision: convert_raw_revision(raw.revision)?,
+        payload: raw.payload,
     };
     validate_candidate(&candidate)?;
     Ok(candidate)
 }
+fn convert_raw_context(raw: RawExactContext) -> Result<ExactContext> {
+    let mut writers = Vec::with_capacity(raw.writers.len());
+    for w in raw.writers {
+        let mut exceptions = Vec::with_capacity(w.exceptions.len());
+        for interval in w.exceptions {
+            exceptions.push(CounterInterval {
+                first: check_number(interval.first)?,
+                last_inclusive: check_number(interval.last_inclusive)?,
+            });
+        }
+        writers.push(WriterContext {
+            writer_incarnation: parse_uuid_str(&w.writer_incarnation)?,
+            prefix: check_number(w.prefix)?,
+            exceptions,
+        });
+    }
+    Ok(ExactContext { writers })
+}
+
 /// Decode only the one canonical form; rejects alternate encoding, duplicate and unknown fields.
 pub fn decode_candidate<M: SyncModel>(bytes: &[u8]) -> Result<Candidate<M>> {
     if bytes.len() as u64 > MAX_CANDIDATE_BYTES {
         return Err(SyncError::LogicalLimit);
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(err)?;
-    let candidate = candidate_from_value(&value)?;
+    let raw: RawCandidate<M::Payload> = serde_json::from_slice(bytes).map_err(err)?;
+    let candidate = convert_raw_candidate(raw)?;
     if canonical_candidate(&candidate)? != bytes {
         return Err(SyncError::Invalid("noncanonical candidate encoding".into()));
     }
@@ -498,55 +1140,53 @@ pub fn decode_event<M: SyncModel>(bytes: &[u8]) -> Result<Event<M>> {
     if bytes.len() as u64 > MAX_LOGICAL_BYTES {
         return Err(SyncError::LogicalLimit);
     }
-    let v: Value = serde_json::from_slice(bytes).map_err(err)?;
-    let kind = v
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or(SyncError::Invalid("missing event kind".into()))?;
-    let event = match kind {
+    let raw: RawEventEnvelope<M::Payload> = serde_json::from_slice(bytes).map_err(err)?;
+    let event = match raw.kind.as_str() {
         "key" => {
-            let m = fields(&v, &["kind", "key", "author", "removed", "added"])?;
-            let removed = m["removed"]
-                .as_array()
-                .ok_or(SyncError::Invalid("invalid removals".into()))?
-                .iter()
-                .map(decode_dot)
-                .collect::<Result<Vec<_>>>()?;
-            let added = m["added"]
-                .as_array()
-                .ok_or(SyncError::Invalid("invalid additions".into()))?
-                .iter()
-                .map(candidate_from_value)
-                .collect::<Result<Vec<_>>>()?;
+            if raw.collection.is_some() || raw.observed.is_some() {
+                return Err(SyncError::Invalid("unexpected field in key event".into()));
+            }
+            let (Some(key), Some(author), Some(removed)) = (raw.key, raw.author, raw.removed)
+            else {
+                return Err(SyncError::Invalid("missing field in key event".into()));
+            };
             Event::Key(KeyDelta {
-                key: decode_key(&m["key"])?,
-                author: decode_revision(&m["author"])?,
-                removed,
-                added,
+                key: convert_raw_key(key)?,
+                author: convert_raw_revision(author)?,
+                removed: removed
+                    .into_iter()
+                    .map(convert_raw_dot)
+                    .collect::<Result<Vec<_>>>()?,
+                added: raw
+                    .added
+                    .into_iter()
+                    .map(convert_raw_candidate)
+                    .collect::<Result<Vec<_>>>()?,
             })
         }
         "merge" => {
-            let m = fields(&v, &["kind", "collection", "added", "observed"])?;
-            let tag = m["collection"]
-                .as_str()
-                .ok_or(SyncError::Invalid("invalid collection".into()))?;
-            let collection = M::collection_from_tag(tag)
-                .filter(|c| M::collection_tag(c) == tag)
+            if raw.key.is_some() || raw.author.is_some() || raw.removed.is_some() {
+                return Err(SyncError::Invalid("unexpected field in merge event".into()));
+            }
+            let (Some(collection), Some(observed)) = (raw.collection, raw.observed) else {
+                return Err(SyncError::Invalid("missing field in merge event".into()));
+            };
+            let collection = M::collection_from_tag(&collection)
+                .filter(|c| M::collection_tag(c) == collection)
                 .ok_or(SyncError::Invalid("unknown collection".into()))?;
-            let added = m["added"]
-                .as_array()
-                .ok_or(SyncError::Invalid("invalid additions".into()))?
-                .iter()
-                .map(candidate_from_value)
+            let added = raw
+                .added
+                .into_iter()
+                .map(convert_raw_candidate)
                 .collect::<Result<Vec<_>>>()?;
-            let observed = decode_context(&encode(&m["observed"])?)?;
+            let observed = convert_raw_context(observed)?;
             Event::Merge(Box::new(MergeDelta {
                 collection,
                 added,
                 observed,
             }))
         }
-        _ => return Err(SyncError::Invalid("unknown event kind".into())),
+        _ => return Err(SyncError::Invalid("invalid event kind".into())),
     };
     if canonical_event(&event)? != bytes {
         return Err(SyncError::Invalid("noncanonical event encoding".into()));
@@ -555,24 +1195,47 @@ pub fn decode_event<M: SyncModel>(bytes: &[u8]) -> Result<Event<M>> {
 }
 /// Canonical exact context; writer and exception order must already be canonical.
 pub fn canonical_context(context: &ExactContext) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(64 + context.writers.len() * 96);
+    write_canonical_context_into(context, &mut out)?;
+    Ok(out)
+}
+pub fn context_digest(context: &ExactContext) -> Result<Digest> {
+    tagged("sync.context", &canonical_context(context)?)
+}
+pub fn decode_context(bytes: &[u8]) -> Result<ExactContext> {
+    if bytes.len() as u64 > MAX_LOGICAL_BYTES {
+        return Err(SyncError::LogicalLimit);
+    }
+    let raw: RawExactContext = serde_json::from_slice(bytes).map_err(err)?;
+    let context = convert_raw_context(raw)?;
+    if canonical_context(&context)? != bytes {
+        return Err(SyncError::Invalid("noncanonical context encoding".into()));
+    }
+    Ok(context)
+}
+/// Convert verified protocol context to the exact causal primitive.
+pub fn causal_context(context: &ExactContext) -> Result<crate::causal::Context> {
     if context.writers.len() as u64 > MAX_LOGICAL_ITEMS {
         return Err(SyncError::LogicalLimit);
     }
     let mut last_writer = None;
     let mut count = 0u64;
-    let mut writers = Vec::with_capacity(context.writers.len());
-    for w in &context.writers {
-        if w.writer_incarnation.is_nil()
-            || w.prefix > MAX_NUMBER
-            || last_writer.is_some_and(|last| last >= w.writer_incarnation)
-            || (w.prefix == 0 && w.exceptions.is_empty())
+    let mut out = Context::default();
+    for writer in &context.writers {
+        if writer.writer_incarnation.is_nil()
+            || writer.prefix > MAX_NUMBER
+            || last_writer.is_some_and(|last| last >= writer.writer_incarnation)
+            || (writer.prefix == 0 && writer.exceptions.is_empty())
         {
             return Err(SyncError::Invalid("noncanonical context writer".into()));
         }
-        last_writer = Some(w.writer_incarnation);
-        let mut previous = w.prefix;
-        let mut exceptions = Vec::with_capacity(w.exceptions.len());
-        for interval in &w.exceptions {
+        last_writer = Some(writer.writer_incarnation);
+        if writer.prefix > 0 {
+            out.insert_interval(writer.writer_incarnation, 1, writer.prefix)
+                .map_err(err)?;
+        }
+        let mut previous = writer.prefix;
+        for interval in &writer.exceptions {
             count = count.checked_add(1).ok_or(SyncError::LogicalLimit)?;
             if count > MAX_LOGICAL_ITEMS
                 || interval.first <= previous + 1
@@ -582,65 +1245,6 @@ pub fn canonical_context(context: &ExactContext) -> Result<Vec<u8>> {
                 return Err(SyncError::Invalid("noncanonical context interval".into()));
             }
             previous = interval.last_inclusive;
-            exceptions
-                .push(json!({"first":interval.first,"last_inclusive":interval.last_inclusive}));
-        }
-        writers.push(json!({"writer_incarnation":w.writer_incarnation,"prefix":w.prefix,"exceptions":exceptions}));
-    }
-    let bytes = encode(&json!({"writers":writers}))?;
-    if bytes.len() as u64 > MAX_LOGICAL_BYTES {
-        return Err(SyncError::LogicalLimit);
-    }
-    Ok(bytes)
-}
-pub fn context_digest(context: &ExactContext) -> Result<Digest> {
-    tagged("sync.context", &canonical_context(context)?)
-}
-pub fn decode_context(bytes: &[u8]) -> Result<ExactContext> {
-    if bytes.len() as u64 > MAX_LOGICAL_BYTES {
-        return Err(SyncError::LogicalLimit);
-    }
-    let v: Value = serde_json::from_slice(bytes).map_err(err)?;
-    let m = fields(&v, &["writers"])?;
-    let mut writers = Vec::new();
-    for w in m["writers"]
-        .as_array()
-        .ok_or(SyncError::Invalid("invalid context".into()))?
-    {
-        let item = fields(w, &["writer_incarnation", "prefix", "exceptions"])?;
-        let mut exceptions = Vec::new();
-        for interval in item["exceptions"]
-            .as_array()
-            .ok_or(SyncError::Invalid("invalid exceptions".into()))?
-        {
-            let e = fields(interval, &["first", "last_inclusive"])?;
-            exceptions.push(CounterInterval {
-                first: number(&e["first"])?,
-                last_inclusive: number(&e["last_inclusive"])?,
-            });
-        }
-        writers.push(WriterContext {
-            writer_incarnation: parse_uuid(&item["writer_incarnation"])?,
-            prefix: number(&item["prefix"])?,
-            exceptions,
-        });
-    }
-    let context = ExactContext { writers };
-    if canonical_context(&context)? != bytes {
-        return Err(SyncError::Invalid("noncanonical context encoding".into()));
-    }
-    Ok(context)
-}
-/// Convert verified protocol context to the exact causal primitive.
-pub fn causal_context(context: &ExactContext) -> Result<crate::causal::Context> {
-    canonical_context(context)?;
-    let mut out = Context::default();
-    for writer in &context.writers {
-        if writer.prefix > 0 {
-            out.insert_interval(writer.writer_incarnation, 1, writer.prefix)
-                .map_err(err)?;
-        }
-        for interval in &writer.exceptions {
             out.insert_interval(
                 writer.writer_incarnation,
                 interval.first,
@@ -801,18 +1405,6 @@ impl<M: SyncModel> RangeHasher<M> {
             last_candidate: None,
         })
     }
-    pub fn push_candidate(&mut self, candidate: &Candidate<M>) -> Result<()> {
-        let encoded = canonical_candidate(candidate)?;
-        let digest = tagged("sync.candidate", &encoded)?;
-        self.push_candidate_digest(
-            CandidateCursor {
-                key: candidate.key.clone(),
-                dot: candidate.dot,
-            },
-            &digest,
-            encoded.len() as u64,
-        )
-    }
     /// Push the stored content digest of a candidate without decoding its body.
     /// The digest column commits to exactly the tagged canonical bytes that
     /// `push_candidate` hashes; receivers re-derive the aggregate from the
@@ -827,6 +1419,8 @@ impl<M: SyncModel> RangeHasher<M> {
             || cursor.key.collection != self.parent.collection
             || self.parent.lower.is_some_and(|x| cursor.key.id < x)
             || self.parent.upper.is_some_and(|x| cursor.key.id >= x)
+            || body_len == 0
+            || body_len > MAX_CANDIDATE_BYTES
             || digest.len() != 32
         {
             return Err(SyncError::Invalid(
@@ -854,6 +1448,27 @@ impl<M: SyncModel> RangeHasher<M> {
         self.candidates_seen += 1;
         self.last_candidate = Some(cursor);
         Ok(())
+    }
+    /// Feed a candidate whose canonical bytes and digest have already been verified.
+    pub fn push_verified_candidate(
+        &mut self,
+        cursor: CandidateCursor<M>,
+        encoded_bytes: u64,
+        digest: Digest,
+    ) -> Result<()> {
+        self.push_candidate_digest(cursor, &digest, encoded_bytes)
+    }
+    pub fn push_candidate(&mut self, candidate: &Candidate<M>) -> Result<()> {
+        let encoded = canonical_candidate(candidate)?;
+        let digest = tagged("sync.candidate", &encoded)?;
+        self.push_candidate_digest(
+            CandidateCursor {
+                key: candidate.key.clone(),
+                dot: candidate.dot,
+            },
+            &digest,
+            encoded.len() as u64,
+        )
     }
     /// Versioned portable state for durable bounded source work.
     pub fn checkpoint(&self) -> Result<Vec<u8>> {
@@ -1005,5 +1620,245 @@ fn remote_decode_error(error: SyncError) -> SyncError {
     match error {
         SyncError::Storage(message) => SyncError::Invalid(message),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod codec_compat_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct TestCollection;
+
+    #[derive(Clone, Copy, Debug)]
+    struct F32Key(f32);
+    impl PartialEq for F32Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.to_bits() == other.0.to_bits()
+        }
+    }
+    impl Eq for F32Key {}
+    impl PartialOrd for F32Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for F32Key {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.total_cmp(&other.0)
+        }
+    }
+    impl Serialize for F32Key {
+        fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+            serializer.serialize_f32(self.0)
+        }
+    }
+    impl<'de> serde::Deserialize<'de> for F32Key {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
+            f32::deserialize(deserializer).map(Self)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+    struct F32MapPayload {
+        scores: BTreeMap<F32Key, String>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct F32MapModel;
+    impl SyncModel for F32MapModel {
+        type Collection = TestCollection;
+        type Payload = F32MapPayload;
+        fn model_id() -> &'static str {
+            "test.f32_map"
+        }
+        fn schema_id() -> &'static str {
+            "v1"
+        }
+        fn collections() -> Vec<Self::Collection> {
+            vec![TestCollection]
+        }
+        fn collection_tag(_: &Self::Collection) -> &'static str {
+            "items"
+        }
+        fn collection_from_tag(tag: &str) -> Option<Self::Collection> {
+            (tag == "items").then_some(TestCollection)
+        }
+        fn validate(_key: &ObjectKey<Self>, _value: &Option<Self::Payload>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+    struct IntMapPayload {
+        labels: BTreeMap<u32, String>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct IntMapModel;
+    impl SyncModel for IntMapModel {
+        type Collection = TestCollection;
+        type Payload = IntMapPayload;
+        fn model_id() -> &'static str {
+            "test.int_map"
+        }
+        fn schema_id() -> &'static str {
+            "v1"
+        }
+        fn collections() -> Vec<Self::Collection> {
+            vec![TestCollection]
+        }
+        fn collection_tag(_: &Self::Collection) -> &'static str {
+            "items"
+        }
+        fn collection_from_tag(tag: &str) -> Option<Self::Collection> {
+            (tag == "items").then_some(TestCollection)
+        }
+        fn validate(_key: &ObjectKey<Self>, _value: &Option<Self::Payload>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn legacy_sorted_json(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Object(m) => {
+                out.push(b'{');
+                let mut keys: Vec<_> = m.keys().collect();
+                keys.sort_unstable();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).unwrap();
+                    out.push(b':');
+                    legacy_sorted_json(&m[*k], out);
+                }
+                out.push(b'}');
+            }
+            Value::Array(a) => {
+                out.push(b'[');
+                for (i, item) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    legacy_sorted_json(item, out);
+                }
+                out.push(b']');
+            }
+            _ => serde_json::to_writer(out, v).unwrap(),
+        }
+    }
+
+    #[test]
+    fn canonical_f32_matches_serde_json_value_f64_widening() {
+        #[derive(Serialize)]
+        struct Payload {
+            score: f32,
+        }
+        let sample = Payload { score: 0.1_f32 };
+        let mut out = Vec::new();
+        write_canonical_value(&sample, &mut out).unwrap();
+        let expected = serde_json::to_vec(&serde_json::to_value(&sample).unwrap()).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(out, br#"{"score":0.10000000149011612}"#);
+    }
+
+    #[test]
+    fn canonical_f32_map_key_preserves_unwidened_key_and_decodes_previous_bytes() {
+        let mut scores = BTreeMap::new();
+        scores.insert(F32Key(0.1_f32), "a".to_owned());
+        let payload = F32MapPayload { scores };
+
+        let mut out = Vec::new();
+        write_canonical_value(&payload, &mut out).unwrap();
+        assert_eq!(out, br#"{"scores":{"0.1":"a"}}"#);
+
+        let candidate = Candidate::<F32MapModel> {
+            model: ModelId {
+                model: F32MapModel::model_id().to_owned(),
+                schema: F32MapModel::schema_id().to_owned(),
+            },
+            namespace: Uuid::from_u128(1),
+            key: ObjectKey {
+                collection: TestCollection,
+                id: Uuid::from_u128(2),
+            },
+            dot: Dot {
+                writer_incarnation: Uuid::from_u128(3),
+                counter: 1,
+            },
+            revision: Revision {
+                counter: 1,
+                actor: Uuid::from_u128(4),
+            },
+            payload,
+        };
+        let legacy_value = serde_json::json!({
+            "model": {"model": F32MapModel::model_id(), "schema": F32MapModel::schema_id()},
+            "namespace": candidate.namespace,
+            "key": {"collection": "items", "id": candidate.key.id},
+            "dot": {"writer_incarnation": candidate.dot.writer_incarnation, "counter": candidate.dot.counter},
+            "revision": {"counter": candidate.revision.counter, "actor": candidate.revision.actor},
+            "payload": serde_json::to_value(&candidate.payload).unwrap(),
+        });
+        let mut legacy_bytes = Vec::new();
+        legacy_sorted_json(&legacy_value, &mut legacy_bytes);
+
+        let current_bytes = canonical_candidate(&candidate).unwrap();
+        assert_eq!(current_bytes, legacy_bytes);
+        let decoded = decode_candidate::<F32MapModel>(&legacy_bytes).unwrap();
+        assert_eq!(decoded, candidate);
+    }
+
+    #[test]
+    fn integer_keyed_map_payload_round_trips_candidate_and_events() {
+        let mut labels = BTreeMap::new();
+        labels.insert(7u32, "seven".to_owned());
+        labels.insert(42u32, "answer".to_owned());
+        let candidate = Candidate::<IntMapModel> {
+            model: ModelId {
+                model: IntMapModel::model_id().to_owned(),
+                schema: IntMapModel::schema_id().to_owned(),
+            },
+            namespace: Uuid::from_u128(10),
+            key: ObjectKey {
+                collection: TestCollection,
+                id: Uuid::from_u128(20),
+            },
+            dot: Dot {
+                writer_incarnation: Uuid::from_u128(30),
+                counter: 1,
+            },
+            revision: Revision {
+                counter: 1,
+                actor: Uuid::from_u128(40),
+            },
+            payload: IntMapPayload { labels },
+        };
+
+        let cand_bytes = canonical_candidate(&candidate).unwrap();
+        assert_eq!(
+            decode_candidate::<IntMapModel>(&cand_bytes).unwrap(),
+            candidate
+        );
+
+        let key_event = Event::Key(KeyDelta {
+            key: candidate.key.clone(),
+            author: candidate.revision,
+            removed: vec![],
+            added: vec![candidate.clone()],
+        });
+        let key_bytes = canonical_event(&key_event).unwrap();
+        assert_eq!(decode_event::<IntMapModel>(&key_bytes).unwrap(), key_event);
+
+        let merge_event = Event::Merge(Box::new(MergeDelta {
+            collection: TestCollection,
+            added: vec![candidate],
+            observed: ExactContext { writers: vec![] },
+        }));
+        let merge_bytes = canonical_event(&merge_event).unwrap();
+        assert_eq!(
+            decode_event::<IntMapModel>(&merge_bytes).unwrap(),
+            merge_event
+        );
     }
 }
