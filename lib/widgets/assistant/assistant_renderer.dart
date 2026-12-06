@@ -205,6 +205,64 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
   }
 }
 
+Future<ui.FragmentProgram>? _maskProgram;
+
+/// The sheep's silhouette as horizontal runs of [cell]-sized cells, in
+/// [canvas]-local logical pixels, read from the shader's own alpha: the same
+/// program the window draws with, rendered once into a tiny offscreen picture
+/// per refresh. Reading the render keeps the mask exact instead of mirroring
+/// the shader's distance math on the CPU, where the two could drift apart.
+/// [mirrored] flips it the way the view flips a right-facing character.
+Future<List<Rect>> bellamySheepInputRects(
+  Float32List blocks,
+  Rect canvas, {
+  bool mirrored = false,
+  double cell = 4,
+}) async {
+  if (blocks.isEmpty) return const [];
+  final program = await (_maskProgram ??= ui.FragmentProgram.fromAsset(
+    kAssistantSheepShaderAsset,
+  ));
+  final shader = program.fragmentShader();
+  final scale = canvas.width / kBellamyCanvasWidth;
+  final cols = (canvas.width / cell).ceil();
+  final rows = (canvas.height / cell).ceil();
+  shader.setFloat(0, cols.toDouble());
+  shader.setFloat(1, rows.toDouble());
+  for (var i = 0; i < blocks.length; i++) {
+    shader.setFloat(2 + i, blocks[i]);
+  }
+  // One pixel per cell: the shader's own anti-aliasing then averages the cell.
+  shader.setFloat(2 + blocks.length, scale / cell);
+  final recorder = ui.PictureRecorder();
+  Canvas(recorder).drawRect(
+    Rect.fromLTWH(0, 0, cols.toDouble(), rows.toDouble()),
+    Paint()..shader = shader,
+  );
+  final image = await recorder.endRecording().toImage(cols, rows);
+  final data = await image.toByteData();
+  image.dispose();
+  shader.dispose();
+  if (data == null) return const [];
+  final rects = <Rect>[];
+  for (var r = 0; r < rows; r++) {
+    var run = -1;
+    for (var c = 0; c <= cols; c++) {
+      var covered = false;
+      if (c < cols) {
+        final src = mirrored ? cols - 1 - c : c;
+        covered = data.getUint8((r * cols + src) * 4 + 3) > 127;
+      }
+      if (covered && run < 0) run = c;
+      if (!covered && run >= 0) {
+        rects.add(Rect.fromLTWH(run * cell, r * cell, (c - run) * cell, cell));
+        run = -1;
+      }
+    }
+  }
+  return rects;
+}
+
 class _AssistantSheepPainter extends CustomPainter {
   final ui.FragmentShader? shader;
   final ValueNotifier<Float32List> blocks;

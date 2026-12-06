@@ -108,6 +108,11 @@ class AssistantWindow {
 
   final AssistantBubbleController _bubble = AssistantBubbleController();
   final ValueNotifier<BellamySkin> _skin = ValueNotifier(kBellamyClassicSkin);
+  List<Rect> _sheepInput = const [];
+  CharacterFrameSignal? _maskPose;
+  int _maskTick = 0;
+  int _maskAt = 0;
+  int _maskGeneration = 0;
   AssistantGroove? _groove;
   AssistantAnnouncer? _announcer;
   StreamSubscription? _announceSetting;
@@ -203,7 +208,11 @@ class AssistantWindow {
     );
     _skinSetting = $settingsManager.listenValue<String>(
       kAssistantSheepSkinKey,
-      (value) => _skin.value = bellamySkinNamed(value),
+      (value) {
+        _skin.value = bellamySkinNamed(value);
+        final pose = _maskPose;
+        if (pose != null) _refreshSheepInput(pose, force: true);
+      },
     );
 
     _layout = assistantWindowLayout(characterSize: kAssistantWindowSize);
@@ -413,7 +422,15 @@ class AssistantWindow {
   /// the character rested, and the whole window — the assistant and its bubble —
   /// clamps to the display work area, the same as the drag path.
   void _onCommandFrame(CharacterFrameSignal frame) {
-    if (_disposed || !frame.visible) return;
+    if (_disposed) return;
+    if (!frame.visible) {
+      if (_sheepInput.isNotEmpty) {
+        _sheepInput = const [];
+        _syncInput();
+      }
+      return;
+    }
+    _refreshSheepInput(frame);
     final place = (frame.left, frame.top);
     if (place == _lastPlace) return;
     final restCenter = _restCenter;
@@ -441,19 +458,44 @@ class AssistantWindow {
   }
 
   /// Tell the compositor which parts of the overlay accept pointer input: the
-  /// character body (click and drag) and, while open, the bubble (pure
+  /// sheep's own silhouette (click and drag) and, while open, the bubble (pure
   /// interaction). Everything else stays transparent and clicks through.
   void _syncInput() {
     if (!_layerShell) return;
-    // Only the letterboxed canvas carries the sheep; the bars around it stay
-    // click-through, as does the rest of the fixed overlay.
     final canvas = bellamyCanvasInBox(_layout.characterBox);
     final bubble = _layout.bubbleBox;
     unawaited(
       AssistantLayerShell.setInput(_layerHandle, [
-        canvas,
+        for (final run in _sheepInput) run.shift(canvas.topLeft),
         if (bubble != null) bubble,
       ]),
+    );
+  }
+
+  /// Rasterize the sheep's silhouette into input runs, a few times a second:
+  /// the pose breathes every tick, but the silhouette barely moves between
+  /// quarter seconds, and the compositor need not churn its region every frame.
+  void _refreshSheepInput(CharacterFrameSignal frame, {bool force = false}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && now - _maskAt < 250) return;
+    _maskAt = now;
+    _maskPose = frame;
+    _maskTick += 1;
+    final generation = ++_maskGeneration;
+    final blocks = bellamySheepBlocks(
+      frame,
+      tick: _maskTick,
+      skin: _skin.value,
+    );
+    final canvas = bellamyCanvasInBox(_layout.characterBox);
+    unawaited(
+      bellamySheepInputRects(blocks, canvas, mirrored: frame.facing > 0).then((
+        runs,
+      ) {
+        if (_disposed || generation != _maskGeneration) return;
+        _sheepInput = runs;
+        _syncInput();
+      }),
     );
   }
 

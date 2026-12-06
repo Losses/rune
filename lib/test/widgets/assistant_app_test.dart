@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kMiddleMouseButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
@@ -89,13 +91,33 @@ void main() {
     expect(bubble.isOpen, isFalse);
   });
 
-  testWidgets('a double click opens the options bubble', (tester) async {
+  testWidgets('the middle button opens the options bubble', (tester) async {
     await pumpApp(tester);
-    await tester.tap(characterDetector());
-    await tester.pump(const Duration(milliseconds: 40));
-    await tester.tap(characterDetector());
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
     await tester.pump(const Duration(milliseconds: 350));
     expect(bubble.content, isA<AssistantOptionsBubble>());
+  });
+
+  testWidgets('hovering the label lights the row marker', (tester) async {
+    await pumpApp(tester);
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
+    await tester.pump(const Duration(milliseconds: 350));
+    bool lit() => tester.widgetList<DecoratedBox>(find.byType(DecoratedBox)).any(
+      (w) {
+        final d = w.decoration;
+        if (d is! BoxDecoration) return false;
+        final g = d.gradient;
+        return g is RadialGradient && g.colors.contains(const Color(0xFF0055BB));
+      },
+    );
+    expect(lit(), isFalse);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await tester.pump();
+    await mouse.moveTo(tester.getCenter(find.text('Dance along to the music')));
+    await tester.pump();
+    expect(lit(), isTrue);
   });
 
   testWidgets('the options announce checkbox writes the setting', (
@@ -111,9 +133,7 @@ void main() {
         enabled = value;
       },
     );
-    await tester.tap(characterDetector());
-    await tester.pump(const Duration(milliseconds: 40));
-    await tester.tap(characterDetector());
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
     await tester.pump(const Duration(milliseconds: 350));
 
     await tester.tap(find.text('Announce track changes'));
@@ -131,9 +151,7 @@ void main() {
         skin.value = bellamySkinNamed(name);
       },
     );
-    await tester.tap(characterDetector());
-    await tester.pump(const Duration(milliseconds: 40));
-    await tester.tap(characterDetector());
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
     await tester.pump(const Duration(milliseconds: 350));
 
     await tester.tap(find.text('Skin: Classic'));
@@ -147,8 +165,7 @@ void main() {
     final deltas = <Offset>[];
     await pumpApp(tester, onDrag: deltas.add);
     await tester.drag(characterDetector(), const Offset(40, 30));
-    // Let the double-tap recognizer's timeout lapse so no timer outlives the
-    // widget tree.
+    // Let the cancelled bubble's frame land before the tree tears down.
     await tester.pump(const Duration(milliseconds: 400));
     expect(deltas, isNotEmpty);
     final total = deltas.fold<Offset>(Offset.zero, (a, b) => a + b);

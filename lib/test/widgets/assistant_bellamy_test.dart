@@ -1,8 +1,10 @@
 import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/widgets/assistant/assistant_bellamy.dart';
+import 'package:rune/widgets/assistant/assistant_renderer.dart';
 
 CharacterFrameSignal _pose({
   double x = 0,
@@ -463,6 +465,42 @@ void main() {
           }
         }
       }
+    });
+  });
+
+  group('bellamy silhouette input', () {
+    test('the canvas reaches as far as the sheep can', () {
+      // The head reaches 68 left of the body and the tail 46 right; a bounce
+      // lifts 52 and a sleep lies 68 below. The canvas must hold all of it.
+      expect(kBellamyCanvasWidth / 2, greaterThanOrEqualTo(68));
+      expect(kBellamyCanvasWidth / 2, greaterThanOrEqualTo(46));
+      expect(kBellamyCanvasHeight / 2, greaterThanOrEqualTo(68));
+      expect(kBellamyCanvasHeight / 2, greaterThanOrEqualTo(52));
+    });
+
+    test('the input runs hug the sheep and leave the corners free', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final blocks = bellamySheepBlocks(_pose());
+      const canvas = Rect.fromLTWH(0, 0, 220, 220);
+      final runs = await bellamySheepInputRects(blocks, canvas);
+      expect(runs, isNotEmpty);
+      bool covered(double x, double y) => runs.any(
+        (r) => r.contains(Offset(x, y)),
+      );
+      // Body centre and head take the pointer; the empty corners do not.
+      expect(covered(110, 110), isTrue);
+      expect(covered(110 - 35 * (220 / 140), 110), isTrue);
+      expect(covered(4, 4), isFalse);
+      expect(covered(216, 4), isFalse);
+      expect(covered(216, 216), isFalse);
+      // A right-facing sheep mirrors its silhouette.
+      final flipped = await bellamySheepInputRects(
+        blocks,
+        canvas,
+        mirrored: true,
+      );
+      final headX = 110 - 35 * (220 / 140);
+      expect(flipped.any((r) => r.contains(Offset(220 - headX, 110))), isTrue);
     });
   });
 }

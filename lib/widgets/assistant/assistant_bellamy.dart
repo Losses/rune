@@ -10,7 +10,7 @@ const int kBellamySheepBlockFloats = 256;
 
 /// The sheep's canvas in the original's pixels, as the assistant shader draws it:
 /// wide enough for the head and tail, tall enough for a bounce and a sleep.
-const double kBellamyCanvasWidth = 124;
+const double kBellamyCanvasWidth = 140;
 const double kBellamyCanvasHeight = 140;
 
 /// The top of the sheep's head in canvas coordinates, relative to the canvas
