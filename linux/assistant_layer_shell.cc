@@ -447,7 +447,7 @@ namespace {
 
 constexpr char kMainVisibilityKey[] = "rune-main-window-visibility";
 constexpr guint kMainFrameTimeoutMs = 120;
-constexpr guint kMainOccludedFlushMs = 100;
+constexpr guint kMainOccludedFlushMs = 250;
 
 struct MainVisibilityState {
   GtkWindow* window;
