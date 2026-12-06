@@ -173,3 +173,4 @@ upgrade.txt
 # GPU benchmark downloaded raw data & generated training outputs
 gpu-benchmark/data/raw/
 gpu-benchmark/output/
+unlock.sh
