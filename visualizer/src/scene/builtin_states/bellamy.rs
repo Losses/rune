@@ -1536,6 +1536,8 @@ impl BellamyState {
                     None
                 };
                 (active == Some(0), active == Some(1), active == Some(2))
+            } else if self.ps.pose == 7 {
+                (false, false, false)
             } else {
                 (on(8), on(4), false)
             };

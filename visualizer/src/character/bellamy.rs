@@ -47,6 +47,22 @@ enum Started {
     Expression(Expression),
 }
 
+/// Bit flags extending the pose machine's lower 13 bits (`0x0001..0x1000`) to drive the three
+/// crest spikes of the pink and punk outfits independently during `Wink` (`pose == 7`).
+const CREST_OVERRIDE_FLAG: i32 = 1 << 13;
+const CREST_RIGHT_FLAG: i32 = 1 << 14;
+const CREST_LEFT_FLAG: i32 = 1 << 15;
+const CREST_MID_FLAG: i32 = 1 << 16;
+
+const CREST_PERMS: [[u8; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
 /// Bellamy's pose machine driven by requests instead of music.
 #[derive(Default)]
 pub struct BellamyDriver {
@@ -54,6 +70,10 @@ pub struct BellamyDriver {
     time: i32,
     frame: Frame,
     started: Option<Started>,
+    crest_order: [u8; 3],
+    crest_elapsed: u8,
+    crest_active: bool,
+    crest_runs: u32,
 }
 
 impl BellamyDriver {
@@ -62,6 +82,7 @@ impl BellamyDriver {
         self.ps.pose = 0;
         self.ps.timer = 0;
         self.ps.lock = 0;
+        self.crest_active = false;
     }
 
     /// A request keeps the sheep awake: the sleep of a long quiet must not start under it.
@@ -111,6 +132,20 @@ impl Driver for BellamyDriver {
                 self.ps.pose = pose;
                 self.ps.timer = spec.ticks;
                 self.ps.lock = 0;
+                if pose == 7 {
+                    let seed = (self.time as u32)
+                        .wrapping_mul(0x9e37_79b1)
+                        .wrapping_add(self.crest_runs.wrapping_mul(0x85eb_ca6b))
+                        ^ 0x0c7e_5703;
+                    let mixed = (seed ^ (seed >> 16)).wrapping_mul(0x7feb_352d);
+                    let perm = ((mixed ^ (mixed >> 15)) as usize) % CREST_PERMS.len();
+                    self.crest_order = CREST_PERMS[perm];
+                    self.crest_elapsed = 0;
+                    self.crest_active = true;
+                    self.crest_runs = self.crest_runs.wrapping_add(1);
+                } else {
+                    self.crest_active = false;
+                }
                 self.started = Some(Started::Pose);
             }
             AnimationKind::Expression => {
@@ -138,7 +173,28 @@ impl Driver for BellamyDriver {
 
     fn tick(&mut self) -> Frame {
         self.time = (self.time + 1) % CLOCK;
-        let args = step_pose(&mut self.ps, self.time, Dance::default());
+        let pose_before = self.ps.pose;
+        let mut args = step_pose(&mut self.ps, self.time, Dance::default());
+        if self.crest_active {
+            if pose_before == 7 && self.crest_elapsed < 21 {
+                let slot = (self.crest_elapsed / 7) as usize;
+                let in_slot = self.crest_elapsed % 7;
+                args.flags |= CREST_OVERRIDE_FLAG;
+                if in_slot < 5 {
+                    args.flags |= match self.crest_order[slot] {
+                        0 => CREST_RIGHT_FLAG,
+                        1 => CREST_LEFT_FLAG,
+                        _ => CREST_MID_FLAG,
+                    };
+                }
+                self.crest_elapsed += 1;
+                if self.crest_elapsed >= 21 {
+                    self.crest_active = false;
+                }
+            } else {
+                self.crest_active = false;
+            }
+        }
         let spin = self.ps.spin;
         self.ps.spin = step_spin(spin);
         self.frame = frame_of(args, spin);
@@ -356,6 +412,47 @@ mod tests {
         // A request wakes it.
         driver.start(&spec("Bounce"));
         assert!(!driver.sleeping());
+    }
+
+    #[test]
+    fn wink_flashes_all_three_crest_spikes_in_random_non_repeating_order() {
+        let mut driver = driver();
+        let mut orders = std::collections::BTreeSet::new();
+        for _ in 0..12 {
+            driver.start(&spec("Wink"));
+            let mut order = Vec::new();
+            let mut last_spike = None;
+            for _ in 0..21 {
+                let flags = driver.tick().flags;
+                assert_ne!(flags & CREST_OVERRIDE_FLAG, 0);
+                let spike = match (
+                    flags & CREST_RIGHT_FLAG != 0,
+                    flags & CREST_LEFT_FLAG != 0,
+                    flags & CREST_MID_FLAG != 0,
+                ) {
+                    (true, false, false) => Some(0u8),
+                    (false, true, false) => Some(1u8),
+                    (false, false, true) => Some(2u8),
+                    (false, false, false) => None,
+                    other => panic!("expected at most one crest spike lit, got {other:?}"),
+                };
+                if let Some(s) = spike
+                    && last_spike != Some(s)
+                {
+                    order.push(s);
+                }
+                last_spike = spike;
+            }
+            assert_eq!(order.len(), 3, "expected 3 crest flashes: {order:?}");
+            let unique: std::collections::BTreeSet<_> = order.iter().copied().collect();
+            assert_eq!(unique.len(), 3, "all 3 spikes must light once: {order:?}");
+            orders.insert(order);
+            driver.finish();
+        }
+        assert!(
+            orders.len() > 1,
+            "expected varied random crest orders across runs, got {orders:?}"
+        );
     }
 
     #[test]
