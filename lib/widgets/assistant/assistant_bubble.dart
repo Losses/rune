@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:fluent_ui/fluent_ui.dart' show FluentTheme;
 import 'package:flutter/widgets.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
@@ -34,11 +33,13 @@ sealed class AssistantBubbleContent {
 
 /// The now-playing card: the cover, the title and artist, the position and the
 /// transport controls, inside the same speech shell as the other bubbles.
+/// The box hugs its content: cover plus gap plus the control panel, and the
+/// stacked rows' own heights, so no padding ever hangs outside the shell.
 class AssistantMediaBubble extends AssistantBubbleContent {
   const AssistantMediaBubble();
 
   @override
-  Size get boxSize => const Size(340, 132);
+  Size get boxSize => const Size(316, 144);
 }
 
 /// A line of speech, as an announcement or a greeting.
@@ -48,7 +49,7 @@ class AssistantDialogueBubble extends AssistantBubbleContent {
   const AssistantDialogueBubble(this.text);
 
   @override
-  Size get boxSize => const Size(260, 110);
+  Size get boxSize => const Size(260, 122);
 }
 
 /// One choice in the options bubble. A checkbox carries a square marker and
@@ -75,7 +76,7 @@ class AssistantOptionsBubble extends AssistantBubbleContent {
   const AssistantOptionsBubble({required this.prompt, required this.options});
 
   @override
-  Size get boxSize => const Size(280, 190);
+  Size get boxSize => const Size(240, 202);
 }
 
 /// Holds the bubble the assistant shows, if any. The window watches it to sync
@@ -146,13 +147,15 @@ class _SpeechBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AxReveal0(
-      child: CustomPaint(
-        painter: _BubblePainter(tailX: tailX),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-          child: child,
-        ),
+    // The reveal highlight belongs to each control, never to the speech shell:
+    // a glow around the whole bubble reads as a selected box, not as paper.
+    // The bottom padding also reserves the tail lane, so content never reaches
+    // the shell's bottom edge.
+    return CustomPaint(
+      painter: _BubblePainter(tailX: tailX),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12 + kAssistantTailLength),
+        child: child,
       ),
     );
   }
@@ -183,14 +186,15 @@ class _BubblePainter extends CustomPainter {
       oldDelegate.tailX != tailX;
 }
 
-/// One closed outline: a box with a vertical left edge, rounded right corners
-/// and the comic tail merged into its bottom edge.
+/// One closed outline: a box with all four corners rounded and the comic tail
+/// merged into its bottom edge. The tail's right edge is vertical and its left
+/// edge slants, as the reference letter draws it, with the tip under [tailX].
 Path _bubblePath(double width, double height, double tailX) {
-  const radius = 10.0;
-  final mouthLeft = tailX - 9;
-  final mouthRight = tailX + 8;
+  const radius = 8.0;
+  final mouthLeft = tailX - 10;
   return Path()
-    ..moveTo(0, 0)
+    ..moveTo(0, radius)
+    ..arcToPoint(const Offset(radius, 0), radius: const Radius.circular(radius))
     ..lineTo(width - radius, 0)
     ..arcToPoint(Offset(width, radius), radius: const Radius.circular(radius))
     ..lineTo(width, height - radius)
@@ -198,10 +202,11 @@ Path _bubblePath(double width, double height, double tailX) {
       Offset(width - radius, height),
       radius: const Radius.circular(radius),
     )
-    ..lineTo(mouthRight, height)
-    ..lineTo(tailX - 1, height + kAssistantTailLength)
+    ..lineTo(tailX, height)
+    ..lineTo(tailX, height + kAssistantTailLength)
     ..lineTo(mouthLeft, height)
-    ..lineTo(0, height)
+    ..lineTo(radius, height)
+    ..arcToPoint(Offset(0, height - radius), radius: const Radius.circular(radius))
     ..close();
 }
 
@@ -313,35 +318,55 @@ class _CrystalBallMarkerState extends State<_CrystalBallMarker> {
         : _hover || widget.selected
         ? const Color(0xFF2A5CB8)
         : const Color(0xFF173E8C);
+    // The ball is glass, not a flat disc: a white specular catch at the top
+    // left, a deep rim at the bottom right, and a soft halo outside the ink
+    // rim so it reads as lit from within.
+    final glow = _press
+        ? 0.15
+        : widget.selected
+        ? 0.75
+        : _hover
+        ? 0.55
+        : 0.3;
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() {
         _hover = false;
         _press = false;
       }),
-      child: GestureDetector(
-        onTapDown: (_) => setState(() => _press = true),
-        onTapUp: (_) => setState(() => _press = false),
-        onTapCancel: () => setState(() => _press = false),
+      // A Listener, not a GestureDetector: a tap recognizer here would win the
+      // arena against the row's own tap and swallow every press on the ball.
+      child: Listener(
+        onPointerDown: (_) => setState(() => _press = true),
+        onPointerUp: (_) => setState(() => _press = false),
+        onPointerCancel: (_) => setState(() => _press = false),
         child: Container(
-          width: 14,
-          height: 14,
+          width: 12,
+          height: 12,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             border: Border.all(color: _ink, width: 1),
             gradient: RadialGradient(
-              center: const Alignment(-0.4, -0.5),
-              radius: 0.9,
-              colors: [light, dark],
+              center: const Alignment(-0.45, -0.5),
+              radius: 1.05,
+              colors: [const Color(0xFFCFE2FF), light, dark],
+              stops: const [0.0, 0.45, 1.0],
             ),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF6FA8FF).withValues(alpha: glow),
+                blurRadius: 4,
+                spreadRadius: 0,
+              ),
+            ],
           ),
           child: Align(
-            alignment: const Alignment(-0.35, -0.45),
+            alignment: const Alignment(-0.4, -0.45),
             child: Container(
-              width: 4,
-              height: 3,
+              width: 3.5,
+              height: 2.5,
               decoration: BoxDecoration(
-                color: const Color(0xE6FFFFFF),
+                color: const Color(0xF2FFFFFF),
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
@@ -384,7 +409,6 @@ class _MediaCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = FluentTheme.of(context);
     final status = context.watch<PlaybackStatusProvider>().playbackStatus;
     final title = status.title;
     return Row(
@@ -392,7 +416,8 @@ class _MediaCard extends StatelessWidget {
       children: [
         SizedBox(width: 108, child: _Cover(path: status.coverArtPath)),
         const SizedBox(width: 12),
-        Expanded(
+        SizedBox(
+          width: 168,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -400,7 +425,7 @@ class _MediaCard extends StatelessWidget {
                 title ?? S.of(context).assistantNothingPlaying,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
+                style: const TextStyle(
                   color: _ink,
                   fontSize: 14,
                   fontWeight: FontWeight.w700,
@@ -411,10 +436,7 @@ class _MediaCard extends StatelessWidget {
                 status.artist ?? '',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: theme.resources.textFillColorSecondary,
-                  fontSize: 12,
-                ),
+                style: const TextStyle(color: _ink, fontSize: 12),
               ),
               const Spacer(),
               Row(
@@ -425,10 +447,7 @@ class _MediaCard extends StatelessWidget {
                   const SizedBox(width: 8),
                   Text(
                     _clock(status.progressSeconds),
-                    style: TextStyle(
-                      color: theme.resources.textFillColorSecondary,
-                      fontSize: 10,
-                    ),
+                    style: const TextStyle(color: _ink, fontSize: 10),
                   ),
                 ],
               ),
@@ -515,15 +534,16 @@ class _PositionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = FluentTheme.of(context);
+    // The paper is always pale, so the bar reads in ink and the reference's
+    // red progress, never in theme tokens that turn light in dark mode.
     return SizedBox(
       height: 3,
       child: Stack(
         children: [
-          Container(color: theme.resources.controlStrokeColorSecondary),
+          Container(color: _ink.withValues(alpha: 0.18)),
           FractionallySizedBox(
             widthFactor: fraction.clamp(0.0, 1.0),
-            child: Container(color: theme.accentColor),
+            child: Container(color: const Color(0xFFC4483D)),
           ),
         ],
       ),
@@ -566,8 +586,15 @@ class _TransportRow extends StatelessWidget {
 class _CardButton extends StatefulWidget {
   final IconData icon;
   final void Function()? onPressed;
+  final double size;
+  final double fill;
 
-  const _CardButton({required this.icon, required this.onPressed});
+  const _CardButton({
+    required this.icon,
+    required this.onPressed,
+    this.size = 16,
+    this.fill = 0,
+  });
 
   @override
   State<_CardButton> createState() => _CardButtonState();
@@ -592,7 +619,8 @@ class _CardButtonState extends State<_CardButton> {
             padding: const EdgeInsets.all(3),
             child: Icon(
               widget.icon,
-              size: 16,
+              size: widget.size,
+              fill: widget.fill,
               color: _hover ? _ink : const Color(0xFF333333),
             ),
           ),
@@ -673,6 +701,10 @@ class _AssistantLikeButtonState extends State<AssistantLikeButton> {
   Widget build(BuildContext context) {
     return _CardButton(
       icon: Symbols.favorite,
+      // The heart glyph fills more of its box than the transport glyphs, so a
+      // smaller nominal size keeps it the same visual height as its neighbours.
+      size: 14,
+      fill: _liked ? 1 : 0,
       onPressed: widget.item == null ? null : () => unawaited(_toggle()),
     );
   }

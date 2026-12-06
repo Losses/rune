@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/widgets/assistant/assistant_bellamy.dart';
@@ -164,23 +166,303 @@ void main() {
       expect(_at(blocks, 3, 2), kBellamyClassicSkin.ink.toDouble());
     });
 
-    test('another skin recolours the wool and the ink', () {
-      const cocoa = BellamySkin(
-        name: 'Cocoa',
-        wool: 0xc99a76,
-        ink: 0x4a3228,
-        fleece: 0xfff6ec,
-      );
-      final blocks = bellamySheepBlocks(_pose(), skin: cocoa);
-      expect(_at(blocks, 1, 1), cocoa.wool.toDouble());
-      expect(_at(blocks, 3, 2), cocoa.ink.toDouble());
-      expect(_at(blocks, 1, 1), isNot(kBellamyClassicSkin.wool.toDouble()));
+    test('the skin list carries the scene\'s eight outfits', () {
+      expect(kBellamySkins.map((skin) => skin.name), [
+        'Classic',
+        'Pink bow',
+        'Top hat',
+        'Pink with sunglasses',
+        'Red cap',
+        'Peace badge',
+        'Punk',
+        'Cowboy',
+      ]);
+      expect(kBellamySkins.map((skin) => skin.id), [0, 1, 2, 3, 4, 5, 6, 7]);
     });
 
     test('an unknown name falls back to the classic skin', () {
       expect(bellamySkinNamed('Retired').name, kBellamyClassicSkin.name);
       expect(bellamySkinNamed(null).name, kBellamyClassicSkin.name);
-      expect(bellamySkinNamed('Cocoa').wool, kBellamySkins[1].wool);
+      expect(bellamySkinNamed('Cocoa').name, kBellamyClassicSkin.name);
+      expect(bellamySkinNamed('Punk').id, 6);
+    });
+
+    test('only the punk and the cowboy wear spurred boots', () {
+      for (final skin in kBellamySkins) {
+        final blocks = bellamySheepBlocks(_pose(), skin: skin);
+        final boots = skin.id == 6 || skin.id == 7;
+        expect(_at(blocks, 3, 3), boots ? 1.0 : 0.0, reason: skin.name);
+        final boot = switch (skin.id) {
+          6 => 0xff0080,
+          7 => 0x804000,
+          _ => 0x3b3047,
+        };
+        expect(_at(blocks, 3, 2), boot.toDouble(), reason: skin.name);
+      }
+    });
+
+    test('the pink and the punk outfits recolour the wool', () {
+      expect(
+        _at(bellamySheepBlocks(_pose(), skin: kBellamySkins[3]), 1, 1),
+        0xff70ed.toDouble(),
+      );
+      expect(
+        _at(bellamySheepBlocks(_pose(), skin: kBellamySkins[6]), 1, 1),
+        0xff80ff.toDouble(),
+      );
+      for (final id in [0, 1, 2, 4, 5, 7]) {
+        expect(
+          _at(bellamySheepBlocks(_pose(), skin: kBellamySkins[id]), 1, 1),
+          0xfffaeb.toDouble(),
+        );
+      }
+    });
+
+    test('the pink outfit draws sunglasses instead of eyes', () {
+      final blocks = bellamySheepBlocks(_pose(), skin: kBellamySkins[3]);
+      // Two flat-topped lenses (ellipse below, kind 5) and their bar.
+      expect(_at(blocks, 33, 2), 5.0); // start, later
+      expect(_at(blocks, 33, 1), closeTo(-6.2, 1e-4)); // the cut at headY - 6.2
+      expect(_at(blocks, 32, 2), closeTo(5.8, 1e-4)); // the lens radii
+      expect(_at(blocks, 32, 3), closeTo(5.8, 1e-4));
+      expect(_at(blocks, 35, 2), 5 + 8 + 32.0); // union, flat
+      expect(_at(blocks, 35, 3), 0x858a94.toDouble());
+      expect(_at(blocks, 37, 2), 34.0); // the bar, a flat segment
+      expect(_at(blocks, 37, 3), 0x858a94.toDouble());
+      expect(_at(blocks, 36, 0), -46.0);
+      expect(_at(blocks, 36, 2), -22.0);
+      // The three marks the second eye would use stay off.
+      for (var i = 3; i < 6; i++) {
+        expect(_at(blocks, 32 + 2 * i + 1, 2), 0.0);
+      }
+    });
+
+    test('the pink outfit crests and hangs an earring', () {
+      final blocks = bellamySheepBlocks(_pose(), skin: kBellamySkins[3]);
+      // Three crest spikes rise from (headX + 1, headY - 12).
+      for (var i = 6; i < 9; i++) {
+        expect(_at(blocks, 32 + 2 * i + 1, 2), 34.0);
+        expect(_at(blocks, 32 + 2 * i + 1, 3), 0xff70ed.toDouble());
+        expect(_at(blocks, 32 + 2 * i, 0), -35 + 1);
+        expect(_at(blocks, 32 + 2 * i, 1), -12);
+      }
+      expect(_at(blocks, 32 + 12, 2), -35 + 1 + 4);
+      expect(_at(blocks, 32 + 12, 3), -12 - 10);
+      // The earring: a white bar and a gold foot.
+      expect(_at(blocks, 32 + 2 * 9 + 1, 2), 2.0); // segment, start, later
+      expect(_at(blocks, 32 + 2 * 10 + 1, 2), 2 + 8 + 32.0);
+      expect(_at(blocks, 32 + 2 * 10 + 1, 3), 0xffeb0d.toDouble());
+      // With the ear down the earring hangs straight from its attach.
+      expect(_at(blocks, 32 + 18, 0), closeTo(-35 - 18.8, 1e-4));
+      expect(_at(blocks, 32 + 18, 1), closeTo(-7.5, 1e-4));
+      expect(_at(blocks, 32 + 18, 3), closeTo(-7.5 + 5.8, 1e-4));
+    });
+
+    test('the crest turns yellow where an eye is wide', () {
+      final blocks = bellamySheepBlocks(
+        _pose(flags: 4 | 8),
+        skin: kBellamySkins[3],
+      );
+      for (var i = 6; i < 9; i++) {
+        expect(_at(blocks, 32 + 2 * i + 1, 3), 0xffff00.toDouble());
+      }
+      final right = bellamySheepBlocks(_pose(flags: 8), skin: kBellamySkins[3]);
+      expect(_at(right, 32 + 2 * 6 + 1, 3), 0xffff00.toDouble());
+      expect(_at(right, 32 + 2 * 7 + 1, 3), 0xff70ed.toDouble());
+      expect(_at(right, 32 + 2 * 8 + 1, 3), 0xff70ed.toDouble());
+    });
+
+    test('the punk crest adds two spikes and keeps the earring', () {
+      final blocks = bellamySheepBlocks(_pose(), skin: kBellamySkins[6]);
+      for (var i = 6; i < 11; i++) {
+        expect(_at(blocks, 32 + 2 * i + 1, 2), 34.0);
+        expect(_at(blocks, 32 + 2 * i + 1, 3), 0xff0080.toDouble());
+      }
+      // The two extra spikes bend the first two outward.
+      expect(_at(blocks, 32 + 2 * 9, 0), -35 + 1 + 4);
+      expect(_at(blocks, 32 + 2 * 9, 2), -35 + 1 + 8);
+      expect(_at(blocks, 32 + 2 * 10, 2), -35 + 1 - 6);
+      expect(_at(blocks, 32 + 2 * 11 + 1, 2), 2.0);
+      expect(_at(blocks, 32 + 2 * 12 + 1, 3), 0xffeb0d.toDouble());
+      for (var i = 13; i < 16; i++) {
+        expect(_at(blocks, 32 + 2 * i + 1, 2), 0.0);
+      }
+    });
+
+    test('the earring swings back against the ear\'s turn', () {
+      // The left ear turns up by 1.05; the earring swings by -0.35 of its own
+      // and both turns carry its bars back into the canvas.
+      final blocks = bellamySheepBlocks(
+        _pose(ears: [0, 1.05]),
+        skin: kBellamySkins[3],
+      );
+      (double, double) turn(
+        (double, double) p,
+        (double, double) pivot,
+        double angle,
+      ) {
+        final c = math.cos(angle);
+        final s = math.sin(angle);
+        final dx = p.$1 - pivot.$1;
+        final dy = p.$2 - pivot.$2;
+        return (pivot.$1 + dx * c - dy * s, pivot.$2 + dx * s + dy * c);
+      }
+
+      const earPivot = (-38.5, -11.2);
+      const attach = (-53.8, -7.5);
+      (double, double) place((double, double) p) =>
+          turn(turn(p, attach, -0.35), earPivot, 1.05);
+      final top = place(attach);
+      final bottom = place((attach.$1, attach.$2 + 5.8));
+      expect(_at(blocks, 32 + 18, 0), closeTo(top.$1, 1e-3));
+      expect(_at(blocks, 32 + 18, 1), closeTo(top.$2, 1e-3));
+      expect(_at(blocks, 32 + 18, 2), closeTo(bottom.$1, 1e-3));
+      expect(_at(blocks, 32 + 18, 3), closeTo(bottom.$2, 1e-3));
+      // The swung earring differs from the still one.
+      final still = bellamySheepBlocks(_pose(), skin: kBellamySkins[3]);
+      expect(_at(blocks, 32 + 18, 0), isNot(closeTo(_at(still, 32 + 18, 0), 1)));
+    });
+
+    test('the bow flips on the flip flag every other two ticks', () {
+      // Without the flip flag the wings lie horizontal at every tick.
+      for (final tick in [0, 2]) {
+        final blocks = bellamySheepBlocks(
+          _pose(),
+          tick: tick,
+          skin: kBellamySkins[1],
+        );
+        expect(_at(blocks, 32 + 12, 2), -34 - 9.0);
+        expect(_at(blocks, 32 + 12, 3), -16.0);
+        expect(_at(blocks, 32 + 14, 2), -34 + 9.0);
+      }
+      // On the flip flag the bow turns vertical on tick & 2 == 0.
+      final turned = bellamySheepBlocks(
+        _pose(flags: 128),
+        tick: 0,
+        skin: kBellamySkins[1],
+      );
+      expect(_at(turned, 32 + 12, 2), -34.0);
+      expect(_at(turned, 32 + 12, 3), -16 - 9.0);
+      expect(_at(turned, 32 + 14, 3), -16 + 9.0);
+      final flat = bellamySheepBlocks(
+        _pose(flags: 128),
+        tick: 2,
+        skin: kBellamySkins[1],
+      );
+      expect(_at(flat, 32 + 12, 2), -34 - 9.0);
+      expect(_at(flat, 32 + 12, 3), -16.0);
+      // Two triangles (kind 6) and a grain-painted knot.
+      expect(_at(turned, 33 + 12, 2), 6.0);
+      expect(_at(turned, 33 + 14, 2), 6 + 8.0);
+      expect(_at(turned, 33 + 16, 2), 1 + 8 + 64.0);
+      expect(_at(turned, 33 + 16, 3), 0xff99a8.toDouble());
+    });
+
+    test('the top hat stacks three boxes', () {
+      final blocks = bellamySheepBlocks(_pose(), skin: kBellamySkins[2]);
+      // The crown, the brim and the red band, all boxes (kind 3).
+      expect(_at(blocks, 33 + 12, 2), 3.0);
+      expect(_at(blocks, 33 + 14, 2), 3 + 8 + 32.0);
+      expect(_at(blocks, 33 + 14, 3), 0x3b3047.toDouble());
+      expect(_at(blocks, 33 + 16, 2), 3 + 32.0);
+      expect(_at(blocks, 33 + 16, 3), 0xe03d33.toDouble());
+      expect(_at(blocks, 32 + 12, 1), -23.0);
+      expect(_at(blocks, 32 + 12, 2), 8.5);
+      expect(_at(blocks, 32 + 12, 3), 9.0);
+      expect(_at(blocks, 32 + 14, 1), -13.5);
+      expect(_at(blocks, 32 + 14, 2), 17.0);
+      expect(_at(blocks, 32 + 16, 1), closeTo(-15.8, 1e-4));
+      for (var i = 9; i < 16; i++) {
+        expect(_at(blocks, 32 + 2 * i + 1, 2), 0.0);
+      }
+    });
+
+    test('the red cap turns its visor with the flip flag', () {
+      final left = bellamySheepBlocks(_pose(), skin: kBellamySkins[4]);
+      // The dome is an ellipse above its cut (kind 4).
+      expect(_at(left, 33 + 12, 2), 4.0);
+      expect(_at(left, 33 + 12, 1), closeTo(-12.2, 1e-4));
+      expect(_at(left, 32 + 12, 2), closeTo(11.2, 1e-4));
+      expect(_at(left, 32 + 12, 3), 7.5);
+      // The visor points left, and right on the flip flag.
+      expect(_at(left, 33 + 14, 2), 2 + 8 + 64.0);
+      expect(_at(left, 33 + 14, 3), 0xf02929.toDouble());
+      expect(_at(left, 32 + 14, 2), -53.5);
+      final right = bellamySheepBlocks(
+        _pose(flags: 128),
+        skin: kBellamySkins[4],
+      );
+      expect(_at(right, 32 + 14, 0), -30.0);
+      expect(_at(right, 32 + 14, 2), -13.5);
+    });
+
+    test('the peace badge outfit draws round glasses and a badge', () {
+      final blocks = bellamySheepBlocks(
+        _pose(x: 4, y: -2),
+        skin: kBellamySkins[5],
+      );
+      // Round glasses: two rims and their bar.
+      expect(_at(blocks, 33, 2), 1.0); // circle, start, later
+      expect(_at(blocks, 33, 0), closeTo(4.8, 1e-4));
+      expect(_at(blocks, 35, 2), 1 + 8 + 32.0);
+      expect(_at(blocks, 35, 3), 0xcccccc.toDouble());
+      expect(_at(blocks, 37, 2), 34.0);
+      // The badge sits on the body at (x + 20, y - 3).
+      expect(_at(blocks, 32 + 12, 0), 24.0);
+      expect(_at(blocks, 32 + 12, 1), -5.0);
+      expect(_at(blocks, 33 + 12, 2), 33.0);
+      expect(_at(blocks, 33 + 14, 2), 2.0);
+      expect(_at(blocks, 33 + 16, 2), 2 + 8.0);
+      expect(_at(blocks, 33 + 18, 2), 2 + 8 + 32.0);
+      expect(_at(blocks, 33 + 18, 3), 0x3b3047.toDouble());
+      expect(_at(blocks, 32 + 16, 2), closeTo(24 + 3.8, 1e-4));
+      expect(_at(blocks, 32 + 18, 2), closeTo(24 - 3.8, 1e-4));
+    });
+
+    test('the cowboy hat dents its dome and tips its brim', () {
+      final blocks = bellamySheepBlocks(_pose(), skin: kBellamySkins[7]);
+      // Nine marks: dome, dent, two brim tips, the brim, the band's two bars,
+      // the dome again within, and the dent cut flat.
+      final codes = [
+        4.0, // dome: ellipse above, start, later
+        1 + 16.0, // dent: circle, cut, later
+        2 + 8.0, // left tip: segment, union, later
+        2 + 8.0, // right tip
+        2 + 8 + 64.0, // brim: segment, union, grain
+        2.0, // band: segment, start, later
+        2 + 8.0, // band's fold: segment, union, later
+        4 + 24.0, // dome: ellipse above, within, later
+        1 + 16 + 32.0, // dent: circle, cut, flat
+      ];
+      for (var i = 0; i < codes.length; i++) {
+        expect(_at(blocks, 33 + 12 + 2 * i, 2), codes[i]);
+      }
+      expect(_at(blocks, 33 + 12, 1), -12.5); // the dome's cut
+      expect(_at(blocks, 33 + 20, 3), 0x8c470a.toDouble()); // the brim
+      expect(_at(blocks, 33 + 28, 3), 0x522400.toDouble()); // the dent
+      // The brim tips down without the flip flag and up with it.
+      expect(_at(blocks, 32 + 16, 3), -13.5 - 3.0);
+      final flipped = bellamySheepBlocks(
+        _pose(flags: 128),
+        skin: kBellamySkins[7],
+      );
+      expect(_at(flipped, 32 + 16, 3), -13.5 + 3.0);
+      // The last mark slot stays off.
+      expect(_at(blocks, 33 + 30, 2), 0.0);
+    });
+
+    test('every skin keeps its marks inside a sane box', () {
+      for (final skin in kBellamySkins) {
+        final blocks = bellamySheepBlocks(_pose(flags: 128), skin: skin);
+        expect(_at(blocks, 31, 0), lessThan(_at(blocks, 31, 2)));
+        expect(_at(blocks, 31, 1), lessThan(_at(blocks, 31, 3)));
+        for (var i = 0; i < 16; i++) {
+          if (_at(blocks, 33 + 2 * i, 2) > 0.5) {
+            expect(_at(blocks, 32 + 2 * i, 0), greaterThan(_at(blocks, 31, 0)));
+            expect(_at(blocks, 32 + 2 * i, 0), lessThan(_at(blocks, 31, 2)));
+          }
+        }
+      }
     });
   });
 }
