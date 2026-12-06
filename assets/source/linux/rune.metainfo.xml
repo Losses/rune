@@ -57,6 +57,25 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.21" date="2026-12-06">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add a desktop assistant overlay character with bubble announcements, skins, gestures, and a settings page.</li>
+          <li>Add the Bellamy visualizer scene with a character runtime for desktop pets.</li>
+          <li>Sync likes and playlists with the Apple Music account by @XMLHexagram in https://github.com/Losses/rune/pull/1047.</li>
+          <li>Size the interface to the device on iPhone and iPad by @XMLHexagram in https://github.com/Losses/rune/pull/1057.</li>
+          <li>Make peer synchronization an order of magnitude faster by @ChestnutLUO in https://github.com/Losses/rune/pull/1058.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Fix the window failing to initialize.</li>
+          <li>Fix Bellamy&apos;s shuffling and related visualization bugs.</li>
+          <li>Link libgcc_s ahead of the Flutter engine unwinder on Linux.</li>
+          <li>Run the Apple Music queue insert task concurrently for Swift 6.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.20" date="2026-12-04">
       <description>
         <p>Features</p>

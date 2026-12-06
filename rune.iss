@@ -2,7 +2,7 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "Rune"
-#define MyAppVersion "2.0.0-alpha.20"
+#define MyAppVersion "2.0.0-alpha.21"
 #define MyAppPublisher "Rune Developers"
 #define MyAppURL "https://rune.not.ci"
 #define MyAppExeName "rune.exe"
