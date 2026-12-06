@@ -391,6 +391,14 @@ pub(crate) struct PoseState {
     pub(crate) spin: i32,
     pub(crate) c4: i32,
     pub(crate) c8: i32,
+    /// Cooldown (ticks) between special dance poses (head circle, wink, ear twist, big hop).
+    special_cd: i32,
+    /// Cooldown (ticks) between overlay flourishes (hat flip, leg kicks).
+    overlay_cd: i32,
+    /// Cooldown (ticks) before another tongue or grin expression may start.
+    face_cd: i32,
+    /// Cooldown (ticks) after a wool spin before accum can build toward the next one.
+    spin_cd: i32,
     /// Where the gesture pose (12) reaches: the head's offset at the far end of the reach.
     pub(crate) point: (i32, i32),
 }
@@ -413,6 +421,10 @@ impl Default for PoseState {
             spin: 0,
             c4: 0,
             c8: 0,
+            special_cd: 0,
+            overlay_cd: 0,
+            face_cd: 0,
+            spin_cd: 0,
             point: (0, 0),
         }
     }
@@ -463,7 +475,7 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
         if dance.busy {
             if dance.hit {
                 ps.moves = ps.moves.wrapping_add(1);
-                // Keep the very first unseeded move as a classic bounce, then vary richly.
+                // Keep the very first unseeded move as a classic bounce, then vary with restraint.
                 let r = if dance.seed == 0 && ps.moves == 1 {
                     0.95
                 } else {
@@ -472,24 +484,28 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
                 if ps.pose != 0 {
                     ps.prev = ps.pose;
                 }
-                if r < 0.04 && ps.prev != 6 {
+                if ps.special_cd == 0 && r < 0.015 && ps.prev != 6 {
                     pose = 6;
                     ps.timer = 63;
-                } else if r < 0.14 && ps.prev != 11 {
+                    ps.special_cd = 140;
+                } else if ps.special_cd == 0 && r < 0.045 && ps.prev != 11 {
                     pose = 11;
                     ps.timer = 21;
                     ps.c4 = 27;
-                } else if r < 0.23 && ps.prev != 7 {
+                    ps.special_cd = 100;
+                } else if ps.special_cd == 0 && r < 0.075 && ps.prev != 7 {
                     pose = 7;
                     ps.timer = 21;
-                } else if r < 0.32 && ps.prev != 8 {
+                    ps.special_cd = 100;
+                } else if ps.special_cd == 0 && r < 0.105 && ps.prev != 8 {
                     pose = 8;
                     ps.timer = 21;
-                } else if r < 0.45 {
+                    ps.special_cd = 100;
+                } else if r < 0.22 {
                     pose = if ps.turn == 3 { 4 } else { 3 };
                     ps.turn = pose;
                     ps.timer = 7;
-                } else if r < 0.62 {
+                } else if r < 0.36 {
                     pose = match (ps.moves + ps.cycle as u32) % 3 {
                         0 => 9,
                         1 => 10,
@@ -503,19 +519,23 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
                 ps.pose = pose;
                 ps.lock = 0;
 
-                if ps.t60 == 0 && dance_roll(dance.seed, ps.moves, 0x2f60_11c7) < 0.09 {
-                    ps.t60 = 60;
-                }
-                if ps.c4 == 0 && ps.c8 == 0 {
-                    let rk = dance_roll(dance.seed, ps.moves, 0x7c48_9d01);
-                    if rk < 0.10 {
-                        ps.c4 = 21;
-                    } else if rk < 0.20 {
-                        ps.c8 = 21;
+                if ps.overlay_cd == 0 {
+                    if ps.t60 == 0 && dance_roll(dance.seed, ps.moves, 0x2f60_11c7) < 0.03 {
+                        ps.t60 = 60;
+                        ps.overlay_cd = 120;
+                    } else if ps.c4 == 0 && ps.c8 == 0 {
+                        let rk = dance_roll(dance.seed, ps.moves, 0x7c48_9d01);
+                        if rk < 0.03 {
+                            ps.c4 = 21;
+                            ps.overlay_cd = 120;
+                        } else if rk < 0.06 {
+                            ps.c8 = 21;
+                            ps.overlay_cd = 120;
+                        }
                     }
                 }
-                if ps.spin == 0 {
-                    ps.accum += ps.timer * 2 + 10;
+                if ps.spin == 0 && ps.spin_cd == 0 {
+                    ps.accum += ps.timer * 2;
                 }
             }
         } else {
@@ -528,10 +548,11 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
                             ps.prev = ps.pose;
                         }
                         let r = dance_roll(dance.seed, ps.moves, 0x51de_57ef);
-                        if r < 0.12 && ps.prev != 8 {
+                        if ps.special_cd == 0 && r < 0.04 && ps.prev != 8 {
                             pose = 8;
                             ps.timer = 21;
-                        } else if r < 0.24 {
+                            ps.special_cd = 100;
+                        } else if r < 0.14 {
                             pose = 2;
                             ps.timer = 6;
                         } else {
@@ -554,27 +575,30 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
             }
             if dance.groove && dance.hit {
                 ps.moves = ps.moves.wrapping_add(1);
-                if ps.moves.is_multiple_of(6) {
+                if ps.moves.is_multiple_of(8) {
                     ps.cycle = (ps.cycle + 1) % 4;
                 }
                 let r = dance_roll(dance.seed, ps.moves, 0x6b00_7e33);
                 if ps.pose != 0 {
                     ps.prev = ps.pose;
                 }
-                if r < 0.06 && ps.prev != 11 {
+                if ps.special_cd == 0 && r < 0.02 && ps.prev != 11 {
                     pose = 11;
                     ps.timer = 21;
                     ps.c4 = 27;
-                } else if r < 0.14 && ps.prev != 7 {
+                    ps.special_cd = 100;
+                } else if ps.special_cd == 0 && r < 0.045 && ps.prev != 7 {
                     pose = 7;
                     ps.timer = 21;
-                } else if r < 0.22 && ps.prev != 8 {
+                    ps.special_cd = 100;
+                } else if ps.special_cd == 0 && r < 0.07 && ps.prev != 8 {
                     pose = 8;
                     ps.timer = 21;
-                } else if r < 0.34 {
+                    ps.special_cd = 100;
+                } else if r < 0.15 {
                     pose = 1;
                     ps.timer = 6;
-                } else if r < 0.46 {
+                } else if r < 0.25 {
                     pose = if ps.turn == 3 { 4 } else { 3 };
                     ps.turn = pose;
                     ps.timer = 7;
@@ -616,21 +640,26 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
                 ps.pose = pose;
                 ps.lock = 0;
 
-                if ps.t60 == 0 && dance_roll(dance.seed, ps.moves, 0x3b60_8841) < 0.05 {
-                    ps.t60 = 60;
+                if ps.overlay_cd == 0 {
+                    if ps.t60 == 0 && dance_roll(dance.seed, ps.moves, 0x3b60_8841) < 0.02 {
+                        ps.t60 = 60;
+                        ps.overlay_cd = 120;
+                    } else if ps.c4 == 0
+                        && ps.c8 == 0
+                        && dance_roll(dance.seed, ps.moves, 0x9c88_4210) < 0.03
+                    {
+                        ps.c8 = 21;
+                        ps.overlay_cd = 120;
+                    }
                 }
-                if ps.c4 == 0 && ps.c8 == 0 && dance_roll(dance.seed, ps.moves, 0x9c88_4210) < 0.09
-                {
-                    ps.c8 = 21;
-                }
-                if ps.spin == 0 {
-                    ps.accum += 5;
+                if ps.spin == 0 && ps.spin_cd == 0 {
+                    ps.accum += 2;
                 }
             }
         }
     }
-    if dance.moment && ps.spin == 0 {
-        ps.accum += 30;
+    if dance.moment && ps.spin == 0 && ps.spin_cd == 0 {
+        ps.accum += 12;
     }
 
     let t = ps.timer;
@@ -723,27 +752,43 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
     if ps.accum > 0 {
         ps.accum -= 1;
     }
+    if ps.special_cd > 0 {
+        ps.special_cd -= 1;
+    }
+    if ps.overlay_cd > 0 {
+        ps.overlay_cd -= 1;
+    }
+    if ps.face_cd > 0 {
+        ps.face_cd -= 1;
+    }
+    if ps.spin_cd > 0 {
+        ps.spin_cd -= 1;
+    }
 
-    // Tongue (t200) and grin (t200b) are mutually exclusive.
-    if ps.t200 < 1 && ps.t200b < 1 {
-        let want_tongue = dance.impact
-            || (dance.hit && dance_roll(dance.seed, ps.moves, 0x1616_7200) < 0.04)
+    // Tongue (t200) and grin (t200b) are mutually exclusive, with a breather between expressions.
+    if ps.t200 < 1 && ps.t200b < 1 && ps.face_cd == 0 {
+        let want_tongue = (dance.impact
+            && dance_roll(dance.seed, ps.moves.wrapping_add(time as u32), 0x1616_55aa) < 0.45)
+            || (dance.hit && dance_roll(dance.seed, ps.moves, 0x1616_7200) < 0.01)
             || (((time & 4352) == 4352) && ps.timer == -20);
         let want_grin = (dance.moment
-            && dance_roll(dance.seed, ps.moves.wrapping_add(time as u32), 0x2560_720b) < 0.45)
-            || (dance.hit && dance_roll(dance.seed, ps.moves, 0x2560_9911) < 0.04)
+            && dance_roll(dance.seed, ps.moves.wrapping_add(time as u32), 0x2560_720b) < 0.20)
+            || (dance.hit && dance_roll(dance.seed, ps.moves, 0x2560_9911) < 0.01)
             || ((time & 4353) == 4096 && ps.timer == -20);
         if want_grin && !dance.impact {
-            ps.t200b = 140;
+            ps.t200b = 110;
+            ps.face_cd = 320;
         } else if want_tongue {
-            ps.t200 = 120;
+            ps.t200 = 100;
+            ps.face_cd = 320;
         }
     }
-    if ps.spin > 0 {
+    if ps.spin > 0 || ps.spin_cd > 0 {
         ps.accum = 0;
-    } else if ps.accum > 80 {
+    } else if ps.accum > 120 {
         ps.spin = 512;
         ps.accum = 0;
+        ps.spin_cd = 900;
     }
     if ps.timer < 1 {
         if pose != 0 {
@@ -865,6 +910,10 @@ pub struct BellamyState {
     prop_round: u32,
     prop_cooldown: i32,
     last_prop: u8,
+    /// Cooldown (ticks) between night meteor showers.
+    meteor_cooldown: i32,
+    /// Cooldown (ticks) between background cloud spawns.
+    cloud_cooldown: i32,
     // The original's `SceneState`.
     walk: i32,
     walk_start: bool,
@@ -930,8 +979,10 @@ impl Default for BellamyState {
             prop_bag: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             prop_cursor: PROP_COUNT,
             prop_round: 0,
-            prop_cooldown: 80,
+            prop_cooldown: 360,
             last_prop: u8::MAX,
+            meteor_cooldown: 600,
+            cloud_cooldown: 120,
             walk: 0,
             walk_start: false,
             deco: 0,
@@ -1090,6 +1141,26 @@ impl BellamyState {
         }
     }
 
+    fn any_prop_active(&self) -> bool {
+        self.confetti > 0
+            || self.confetti_start
+            || self.fountain > 0
+            || self.fountain_start
+            || self.walk > 0
+            || self.walk_start
+            || self.ring > 0
+            || self.ring_start
+            || self.ring2 > 0
+            || self.ring2_start
+            || self.tree > 0
+            || self.tree_start
+            || self.apple > 0
+            || self.apple_start
+            || self.fly > 0
+            || self.fly_start
+            || !self.sky_free()
+    }
+
     fn sky_free(&self) -> bool {
         self.cloud == 0
             && !self.cloud_start
@@ -1175,34 +1246,43 @@ impl BellamyState {
         self.time = (self.time + 1) % CLOCK;
         let t = self.time;
 
-        // Rotate through the full cast of stage props on section cues and steady intervals so no
-        // single prop monopolises a song.
-        if self.prop_cooldown > 0 {
-            self.prop_cooldown -= 1;
-        }
-        if (heard.moment && self.prop_cooldown <= 180) || self.prop_cooldown <= 0 {
-            if self.start_next_prop(ctx.frame.song_seed, ctx.frame.seed) {
-                self.prop_cooldown = 260;
-            } else {
-                self.prop_cooldown = 40;
+        // Rotate through the full cast of stage props one at a time, leaving a calm breather
+        // between props so the stage stays clean while still showing variety across a song.
+        if !self.any_prop_active() {
+            if self.prop_cooldown > 0 {
+                self.prop_cooldown -= 1;
             }
+            if (heard.moment && self.prop_cooldown <= 260) || self.prop_cooldown <= 0 {
+                if self.start_next_prop(ctx.frame.song_seed, ctx.frame.seed) {
+                    self.prop_cooldown = 500;
+                } else {
+                    self.prop_cooldown = 80;
+                }
+            }
+        }
+        if self.meteor_cooldown > 0 {
+            self.meteor_cooldown -= 1;
         }
         if self.night >= 0.5
             && self.snow == 0
-            && (heard.impact || (t % 720 == 360 && (ctx.frame.seed & 1) == 0))
+            && self.meteor_cooldown == 0
+            && (heard.impact || (t % 1800 == 900 && (ctx.frame.seed & 1) == 0))
         {
             self.snow = 80;
+            self.meteor_cooldown = 1800;
         }
 
-        // Clouds have two spawn points, and both may fire in one tick; also float occasional calm
-        // clouds when notes are sparse.
-        if (heard.note || t % 220 == 90) && self.leaf_t[self.leaf_idx] == 0 {
-            self.leaf_start[self.leaf_idx] = true;
-            self.leaf_idx = (self.leaf_idx + 1) % 3;
+        // Float occasional calm clouds with spacing so the sky never fills up all at once.
+        if self.cloud_cooldown > 0 {
+            self.cloud_cooldown -= 1;
         }
-        if heard.note && (t & 2048) != 0 && self.leaf_t[self.leaf_idx] == 0 {
+        if self.cloud_cooldown == 0
+            && (heard.note || t % 500 == 200)
+            && self.leaf_t[self.leaf_idx] == 0
+        {
             self.leaf_start[self.leaf_idx] = true;
             self.leaf_idx = (self.leaf_idx + 1) % 3;
+            self.cloud_cooldown = 260;
         }
 
         let energy = inp(ctx, IN_ENERGY);
@@ -2477,7 +2557,15 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for i in 0..8 {
             state.prop_cooldown = 0;
-            // Clear active props between rounds so sky-exclusive props are also eligible.
+            // Clear active props between rounds so the next shuffle-bag entry is eligible.
+            state.confetti = 0;
+            state.fountain = 0;
+            state.walk = 0;
+            state.ring = 0;
+            state.ring2 = 0;
+            state.tree = 0;
+            state.apple = 0;
+            state.fly = 0;
             state.cloud = 0;
             state.worm = 0;
             state.rain = 0;
@@ -2518,7 +2606,7 @@ mod tests {
         let mut ps = PoseState::default();
         let mut poses = std::collections::BTreeSet::new();
         let mut spun = false;
-        for step_idx in 0..400u32 {
+        for step_idx in 0..1600u32 {
             let hit = step_idx % 8 == 0;
             let args = step_pose(
                 &mut ps,
@@ -2627,7 +2715,7 @@ mod tests {
         let mut flashes: Vec<usize> = Vec::new();
         let mut was_lit = false;
         let mut started = false;
-        for step_idx in 0..400u32 {
+        for step_idx in 0..1600u32 {
             let hit = if step_idx % 8 == 0 { 1.0 } else { 0.0 };
             let inputs = [hit, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
             let mut post = Vec::new();
@@ -2688,5 +2776,66 @@ mod tests {
             3,
             "all 3 spikes must light once without repeating: {flashes:?}"
         );
+    }
+
+    #[test]
+    fn stage_props_never_overlap_under_frequent_cues() {
+        let mut state = BellamyState::default();
+        let params = [0.65, 0.3, 0.5, 0.5, 0.4, 0.0, -1.0, 6.0, 18.0, 0.5];
+        let music = Default::default();
+        let mut saw_prop = false;
+        for step_idx in 0..1200u32 {
+            let inputs = [1.0, 0.85, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 12.0];
+            let mut post = Vec::new();
+            let mut ctx = UpdateContext {
+                frame: FrameInfo {
+                    time: step_idx as f32 * TICK,
+                    dt: TICK,
+                    index: step_idx + 1,
+                    first: step_idx == 0,
+                    resolution: v2(1920.0, 1080.0),
+                    aspect: 16.0 / 9.0,
+                    seed: step_idx * 17 + 3,
+                    accent: Default::default(),
+                    covers: 0,
+                    quality: 1.0,
+                    song: 0.0,
+                    song_seed: 123,
+                },
+                music: &music,
+                inputs: &inputs,
+                params: &params,
+                shot: Default::default(),
+                look: Default::default(),
+                spectrum: &[],
+                waveform: &[],
+                post: &mut post,
+            };
+            state.update(&mut ctx);
+            let active = [
+                state.confetti > 0,
+                state.fountain > 0,
+                state.walk > 0,
+                state.ring > 0,
+                state.ring2 > 0,
+                state.tree > 0,
+                state.apple > 0,
+                state.fly > 0,
+                state.worm > 0,
+                state.cloud > 0,
+                state.rain > 0,
+            ]
+            .into_iter()
+            .filter(|&on| on)
+            .count();
+            assert!(
+                active <= 1,
+                "at most 1 stage prop active at a time: {active}"
+            );
+            if active == 1 {
+                saw_prop = true;
+            }
+        }
+        assert!(saw_prop, "expected at least one stage prop to appear");
     }
 }
