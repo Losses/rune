@@ -8,6 +8,12 @@ on:
   pull_request:
     branches:
       - master
+  # Caches are ref-scoped: a PR can only restore from itself, the default
+  # branch or its base. Running on master writes the one cache every future
+  # PR and tag run can read; without it each PR's first lint builds cold.
+  push:
+    branches:
+      - master
   workflow_dispatch:
 
 permissions:

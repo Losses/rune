@@ -41,6 +41,18 @@ on:
   push:
     tags:
       - v*
+    # Warm-up builds on master seed default-branch-scoped caches that every
+    # tag run restores, so releases stop starting cold and stop leaving
+    # per-tag orphan caches behind. Release uploads stay gated on refs/tags/v
+    # and paths filters are not evaluated for tag pushes, so the release
+    # trigger is unaffected.
+    branches:
+      - master
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain*"
+      - ".cargo/config.toml"
 
 jobs:
   # `flutter build` only warns when a shader fails to compile for one runtime
