@@ -135,6 +135,9 @@ class AssistantBubble extends StatelessWidget {
 const Color _paper = Color(0xFFFFF9C9);
 const Color _ink = Color(0xFF1A1A1A);
 
+/// One label line in the options bubble; markers centre on it.
+const double _optionLineHeight = 13 * 1.25;
+
 /// The pale-yellow speech box with the black border and the tail that points
 /// down at the character's head, as the reference letter draws it. The left edge
 /// stays vertical and the outline is one continuous path, so the tail and the
@@ -249,7 +252,7 @@ class _Options extends StatelessWidget {
         const SizedBox(height: 8),
         for (final option in options)
           Padding(
-            padding: const EdgeInsets.only(bottom: 7),
+            padding: EdgeInsets.only(bottom: option == options.last ? 0 : 7),
             child: _OptionRow(option: option),
           ),
       ],
@@ -257,120 +260,212 @@ class _Options extends StatelessWidget {
   }
 }
 
-class _OptionRow extends StatelessWidget {
+class _OptionRow extends StatefulWidget {
   final AssistantOption option;
 
   const _OptionRow({required this.option});
 
   @override
+  State<_OptionRow> createState() => _OptionRowState();
+}
+
+class _OptionRowState extends State<_OptionRow> {
+  bool _hover = false;
+
+  @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => option.onChanged?.call(!option.selected),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: option.checkbox
-                ? _SquareMarker(checked: option.selected)
-                : _CrystalBallMarker(selected: option.selected),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              option.label,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: _ink, fontSize: 13, height: 1.25),
+    final option = widget.option;
+    // The pointer lights the marker from anywhere on the row, label included.
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => option.onChanged?.call(!option.selected),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Centre the marker on the label's first line, whatever its size.
+            SizedBox(
+              height: _optionLineHeight,
+              child: Center(
+                child: option.checkbox
+                    ? _SquareMarker(checked: option.selected)
+                    : _CrystalBallMarker(
+                        selected: option.selected,
+                        hovered: _hover,
+                      ),
+              ),
             ),
-          ),
-        ],
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                option.label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: _ink, fontSize: 13, height: 1.25),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// The crystal ball: a glossy blue sphere. It brightens under the pointer and
-/// darkens while pressed; the selected one carries the brighter gloss.
+/// The crystal ball: a lit glass sphere, as the reference letter draws it. No
+/// ink rim: the body is a deep-blue gradient with a small white catch at the top
+/// left and a large cyan catch at the bottom right, so it reads as transparent
+/// glass rather than plastic. The whole row lights it under the pointer.
 class _CrystalBallMarker extends StatefulWidget {
   final bool selected;
+  final bool hovered;
 
-  const _CrystalBallMarker({required this.selected});
+  const _CrystalBallMarker({required this.selected, required this.hovered});
 
   @override
   State<_CrystalBallMarker> createState() => _CrystalBallMarkerState();
 }
 
 class _CrystalBallMarkerState extends State<_CrystalBallMarker> {
-  bool _hover = false;
   bool _press = false;
 
   @override
   Widget build(BuildContext context) {
-    final light = _press
-        ? const Color(0xFF1D4FA8)
-        : _hover || widget.selected
-        ? const Color(0xFF6FA8FF)
-        : const Color(0xFF3F76D8);
-    final dark = _press
-        ? const Color(0xFF0A2450)
-        : _hover || widget.selected
-        ? const Color(0xFF2A5CB8)
-        : const Color(0xFF173E8C);
-    // The ball is glass, not a flat disc: a white specular catch at the top
-    // left, a deep rim at the bottom right, and a soft halo outside the ink
-    // rim so it reads as lit from within.
+    final lit = widget.hovered || widget.selected;
+    final top = _press
+        ? const Color(0xFF224466)
+        : lit
+        ? const Color(0xFF66AACC)
+        : const Color(0xFF336699);
+    final body = _press
+        ? const Color(0xFF002266)
+        : lit
+        ? const Color(0xFF0055BB)
+        : const Color(0xFF003399);
+    final mid = _press
+        ? const Color(0xFF2222AA)
+        : lit
+        ? const Color(0xFF4444DD)
+        : const Color(0xFF3333CC);
+    final rim = _press
+        ? const Color(0xFF001A33)
+        : lit
+        ? const Color(0xFF003366)
+        : const Color(0xFF003366);
+    final catchTop = _press
+        ? const Color(0xFF2277AA)
+        : lit
+        ? const Color(0xFF66CCE8)
+        : const Color(0xFF3399CC);
+    final catchCore = _press
+        ? const Color(0xFF33CCCC)
+        : lit
+        ? const Color(0xFFCCFFFF)
+        : const Color(0xFF99FFFF);
+    final catchEdge = _press
+        ? const Color(0xFF0099CC)
+        : lit
+        ? const Color(0xFF66E8FF)
+        : const Color(0xFF33CCCC);
     final glow = _press
-        ? 0.15
+        ? 0.12
         : widget.selected
-        ? 0.75
-        : _hover
+        ? 0.7
+        : widget.hovered
         ? 0.55
-        : 0.3;
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() {
-        _hover = false;
-        _press = false;
-      }),
-      // A Listener, not a GestureDetector: a tap recognizer here would win the
-      // arena against the row's own tap and swallow every press on the ball.
-      child: Listener(
-        onPointerDown: (_) => setState(() => _press = true),
-        onPointerUp: (_) => setState(() => _press = false),
-        onPointerCancel: (_) => setState(() => _press = false),
-        child: Container(
-          width: 12,
-          height: 12,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(color: _ink, width: 1),
-            gradient: RadialGradient(
-              center: const Alignment(-0.45, -0.5),
-              radius: 1.05,
-              colors: [const Color(0xFFCFE2FF), light, dark],
-              stops: const [0.0, 0.45, 1.0],
+        : 0.25;
+    // A Listener, not a GestureDetector: a tap recognizer here would win the
+    // arena against the row's own tap and swallow every press on the ball.
+    return Listener(
+      onPointerDown: (_) => setState(() => _press = true),
+      onPointerUp: (_) => setState(() => _press = false),
+      onPointerCancel: (_) => setState(() => _press = false),
+      child: Container(
+        width: 12,
+        height: 12,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          boxShadow: [
+            BoxShadow(
+              color: const Color(0xFF6FA8FF).withValues(alpha: glow),
+              blurRadius: 4,
+              spreadRadius: 0,
             ),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFF6FA8FF).withValues(alpha: glow),
-                blurRadius: 4,
-                spreadRadius: 0,
-              ),
-            ],
-          ),
-          child: Align(
-            alignment: const Alignment(-0.4, -0.45),
-            child: Container(
-              width: 3.5,
-              height: 2.5,
-              decoration: BoxDecoration(
-                color: const Color(0xF2FFFFFF),
-                borderRadius: BorderRadius.circular(2),
+          ],
+        ),
+        // The reference ball's rim is a grey lip at the top left and a white
+        // crescent at the bottom right: two offset discs behind the glass body.
+        child: Stack(
+          children: [
+            Align(
+              alignment: const Alignment(0.3, 0.3),
+              child: Container(
+                width: 11.5,
+                height: 11.5,
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Color(0xFFFFFFFF),
+                ),
               ),
             ),
-          ),
+            Align(
+              alignment: const Alignment(-0.25, -0.25),
+              child: Container(
+                width: 11.5,
+                height: 11.5,
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Color(0xFF868686),
+                ),
+              ),
+            ),
+            Align(
+              alignment: const Alignment(-0.05, -0.05),
+              child: Container(
+                width: 10.5,
+                height: 10.5,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    center: const Alignment(-0.4, -0.45),
+                    radius: 1.2,
+                    colors: [top, body, mid, rim],
+                    stops: const [0.0, 0.45, 0.72, 1.0],
+                  ),
+                ),
+                child: Stack(
+                  children: [
+                    Align(
+                      alignment: const Alignment(0.3, 0.4),
+                      child: Container(
+                        width: 6,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(3),
+                          gradient: RadialGradient(
+                            colors: [catchCore, catchEdge, const Color(0x0033CCCC)],
+                            stops: const [0.0, 0.5, 1.0],
+                          ),
+                        ),
+                      ),
+                    ),
+                    Align(
+                      alignment: const Alignment(-0.35, -0.45),
+                      child: Container(
+                        width: 3,
+                        height: 2.2,
+                        decoration: BoxDecoration(
+                          color: catchTop,
+                          borderRadius: BorderRadius.circular(1.5),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
