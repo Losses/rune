@@ -56,9 +56,16 @@ vec3 bSheepCovered(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol, out 
   vec4 body = uHead[BLK_SHEEP];
   float x = body.x;
   float y = body.y;
-  // The sheep's box: its head reaches 68 to the left of its body, its tail 46 to
-  // the right, and its shadow lies 35 below the ground.
-  if (P.x < x - 68.0 || P.x > x + 46.0 || P.y < min(y, 0.0) - 44.0 || P.y > max(y, 0.0) + 44.0) {
+  float headX = x - 35.0 + body.z;
+  float headY = y + body.w;
+  // The sheep's box: the body reaches 46 to the right and its shadow lies 35 below
+  // the ground, while the head (with ears and hats) can orbit the body during
+  // HeadCircle (hx up to 70, hy in [-17, 17]) or reach out during Point.
+  float loX = min(x - 68.0, headX - 33.0);
+  float hiX = max(x + 46.0, headX + 33.0);
+  float loY = min(min(y, 0.0) - 44.0, headY - 36.0);
+  float hiY = max(max(y, 0.0) + 44.0, headY + 24.0);
+  if (P.x < loX || P.x > hiX || P.y < loY || P.y > hiY) {
     return col;
   }
 
@@ -114,8 +121,6 @@ vec3 bSheepCovered(vec3 col, vec2 P, float aa, float grain, vec3 shadowCol, out 
     col = bSolidC(col, bEllipse(P - vec2(x, y), vec2(29.4, 14.4)), shadedWool, aa, cover);
   }
 
-  float headX = x - 35.0 + body.z;
-  float headY = y + body.w;
   if (P.x > headX - 30.0 && P.x < headX + 30.0 && P.y > headY - 22.0 && P.y < headY + 22.0) {
     // The tongue lies under the head and never shows together with the grin.
     // It turns by 40/512 of a turn.

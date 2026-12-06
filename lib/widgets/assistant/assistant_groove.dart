@@ -4,6 +4,7 @@ import '../../bindings/bindings.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/character.dart';
 import '../../utils/rune_log.dart';
+import '../playback_controller/fft_visualize.dart';
 import '../visualizer/visualizer_surface.dart';
 
 /// The energy above which the assistant bounces, nods or steps, over the span the
@@ -78,15 +79,18 @@ class AssistantGroove {
   final void Function(int fps) _startEngine;
   final void Function() _stopEngine;
   final int Function() _activeSurfaces;
+  final void Function(bool visible) _onVisibilityChanged;
 
   final GroovePicker _picker = GroovePicker();
   StreamSubscription<VisualizerFrameSignal>? _frames;
   StreamSubscription<CharacterEvent>? _events;
+  StreamSubscription<CharacterFrameSignal>? _characterFrames;
   Timer? _statusTimer;
   int? _pending;
   int _pendingAge = 0;
   bool _queuing = false;
   bool _startedEngine = false;
+  bool _visible = false;
   bool _disposed = false;
 
   /// Start watching the music for [character]. The injected readers and
@@ -95,10 +99,12 @@ class AssistantGroove {
     required Character character,
     Stream<VisualizerFrameSignal>? frames,
     Stream<CharacterEvent>? events,
+    Stream<CharacterFrameSignal>? characterFrames,
     Future<VisualizerStatusResponse> Function()? readStatus,
     void Function(int fps)? startEngine,
     void Function()? stopEngine,
     int Function()? activeSurfaces,
+    void Function(bool visible)? onVisibilityChanged,
     Duration pollEvery = const Duration(milliseconds: 500),
   }) : _character = character,
        _readStatus = readStatus ?? _fetchStatus,
@@ -107,11 +113,17 @@ class AssistantGroove {
            ((fps) => StartVisualizerRequest(fps: fps).sendSignalToRust()),
        _stopEngine =
            stopEngine ?? (() => StopVisualizerRequest().sendSignalToRust()),
-       _activeSurfaces = activeSurfaces ?? (() => VisualizerSurface.active) {
+       _activeSurfaces = activeSurfaces ?? (() => VisualizerSurface.active),
+       _onVisibilityChanged =
+           onVisibilityChanged ?? _defaultVisibilityChanged {
+    _setVisible(true);
     _frames = (frames ?? VisualizerFrameSignal.rustSignalStream.map(
       (signal) => signal.message,
     )).listen(_onFrame);
     _events = (events ?? character.events).listen(_onEvent);
+    _characterFrames = (characterFrames ?? character.frames).listen(
+      _onCharacterFrame,
+    );
     _statusTimer = Timer.periodic(pollEvery, (_) => _pollStatus());
   }
 
@@ -121,11 +133,29 @@ class AssistantGroove {
     _disposed = true;
     _frames?.cancel();
     _events?.cancel();
+    _characterFrames?.cancel();
     _statusTimer?.cancel();
+    _setVisible(false);
     if (_startedEngine && _activeSurfaces() == 0) {
       _stopEngine();
     }
     _startedEngine = false;
+  }
+
+  void _setVisible(bool visible) {
+    if (_visible == visible) return;
+    _visible = visible;
+    _onVisibilityChanged(visible);
+  }
+
+  void _onCharacterFrame(CharacterFrameSignal frame) {
+    if (_disposed) return;
+    _setVisible(frame.visible);
+  }
+
+  static void _defaultVisibilityChanged(bool visible) {
+    FFTVisualizerRegistry().setAssistantVisibility(visible);
+    VisualizerVisibilityCoordinator().setAssistantVisibility(visible);
   }
 
   void _onFrame(VisualizerFrameSignal frame) {
@@ -159,7 +189,11 @@ class AssistantGroove {
 
   void _onEvent(CharacterEvent event) {
     if (_disposed) return;
-    if (event is CharacterEventRequestComplete &&
+    if (event is CharacterEventShow) {
+      _setVisible(true);
+    } else if (event is CharacterEventHide) {
+      _setVisible(false);
+    } else if (event is CharacterEventRequestComplete &&
         event.id.toInt() == _pending) {
       _pending = null;
     }

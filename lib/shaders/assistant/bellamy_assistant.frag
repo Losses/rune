@@ -18,8 +18,9 @@ uniform float uScale;
 #include "../visualizer/bellamy_sheep.glsl"
 
 void main() {
-  // The sheep's canvas in the original's pixels: its box reaches 68 left of the
-  // body, 46 right, 52 above a bounce and 68 below a sleeping sheep.
+  // The sheep's canvas in the original's pixels: wide enough for HeadCircle
+  // (headX up to +35 with right ear reaching ~+65) and tall enough for a bounce
+  // or a sleep.
   vec2 P = (FlutterFragCoord().xy - 0.5 * uSize) / uScale;
   float aa = 1.0 / max(uScale, 0.001);
   float grain = bGrain(P);

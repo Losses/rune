@@ -36,7 +36,17 @@ sealed class AssistantBubbleContent {
 /// The box hugs its content: cover plus gap plus the control panel, and the
 /// stacked rows' own heights, so no padding ever hangs outside the shell.
 class AssistantMediaBubble extends AssistantBubbleContent {
-  const AssistantMediaBubble();
+  final VoidCallback? onPlayPause;
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
+  final void Function(PlaybackMode next)? onMode;
+
+  const AssistantMediaBubble({
+    this.onPlayPause,
+    this.onPrevious,
+    this.onNext,
+    this.onMode,
+  });
 
   @override
   Size get boxSize => const Size(316, 144);
@@ -115,17 +125,30 @@ class AssistantBubble extends StatelessWidget {
   final AssistantBubbleContent content;
   final double tailX;
 
-  const AssistantBubble({super.key, required this.content, required this.tailX});
+  /// Called when an action inside the bubble (a single-select option or a media
+  /// control button) should dismiss the bubble.
+  final VoidCallback? onDismiss;
+
+  const AssistantBubble({
+    super.key,
+    required this.content,
+    required this.tailX,
+    this.onDismiss,
+  });
 
   @override
   Widget build(BuildContext context) {
     final content = this.content;
     final child = switch (content) {
-      AssistantMediaBubble() => const _MediaCard(),
+      AssistantMediaBubble() => _MediaCard(
+        media: content,
+        onDismiss: onDismiss,
+      ),
       AssistantDialogueBubble() => _Dialogue(text: content.text),
       AssistantOptionsBubble() => _Options(
         prompt: content.prompt,
         options: content.options,
+        onDismiss: onDismiss,
       ),
     };
     return _SpeechBox(tailX: tailX, child: child);
@@ -235,8 +258,13 @@ class _Dialogue extends StatelessWidget {
 class _Options extends StatelessWidget {
   final String prompt;
   final List<AssistantOption> options;
+  final VoidCallback? onDismiss;
 
-  const _Options({required this.prompt, required this.options});
+  const _Options({
+    required this.prompt,
+    required this.options,
+    this.onDismiss,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -253,7 +281,7 @@ class _Options extends StatelessWidget {
         for (final option in options)
           Padding(
             padding: EdgeInsets.only(bottom: option == options.last ? 0 : 7),
-            child: _OptionRow(option: option),
+            child: _OptionRow(option: option, onDismiss: onDismiss),
           ),
       ],
     );
@@ -262,8 +290,9 @@ class _Options extends StatelessWidget {
 
 class _OptionRow extends StatefulWidget {
   final AssistantOption option;
+  final VoidCallback? onDismiss;
 
-  const _OptionRow({required this.option});
+  const _OptionRow({required this.option, this.onDismiss});
 
   @override
   State<_OptionRow> createState() => _OptionRowState();
@@ -281,7 +310,10 @@ class _OptionRowState extends State<_OptionRow> {
       onExit: (_) => setState(() => _hover = false),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => option.onChanged?.call(!option.selected),
+        onTap: () {
+          option.onChanged?.call(!option.selected);
+          if (!option.checkbox) widget.onDismiss?.call();
+        },
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -500,7 +532,10 @@ class _SquareMarker extends StatelessWidget {
 /// the title and artist, the position bar and the transport row at the right.
 /// Text and accents read the Fluent theme so the card matches the app.
 class _MediaCard extends StatelessWidget {
-  const _MediaCard();
+  final AssistantMediaBubble media;
+  final VoidCallback? onDismiss;
+
+  const _MediaCard({required this.media, this.onDismiss});
 
   @override
   Widget build(BuildContext context) {
@@ -547,7 +582,11 @@ class _MediaCard extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 6),
-              _TransportRow(status: status),
+              _TransportRow(
+                status: status,
+                media: media,
+                onDismiss: onDismiss,
+              ),
             ],
           ),
         ),
@@ -648,8 +687,14 @@ class _PositionBar extends StatelessWidget {
 
 class _TransportRow extends StatelessWidget {
   final PlaybackStatusState status;
+  final AssistantMediaBubble media;
+  final VoidCallback? onDismiss;
 
-  const _TransportRow({required this.status});
+  const _TransportRow({
+    required this.status,
+    required this.media,
+    this.onDismiss,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -660,16 +705,29 @@ class _TransportRow extends StatelessWidget {
       children: [
         _CardButton(
           icon: mode == null ? Symbols.repeat : modeToIcon(mode),
-          onPressed: mode == null ? null : () => playMode(nextMode(mode)),
+          onPressed: mode == null
+              ? null
+              : () => (media.onMode ?? playMode)(nextMode(mode)),
+          onDismiss: onDismiss,
         ),
-        _CardButton(icon: Symbols.skip_previous, onPressed: playPrevious),
+        _CardButton(
+          icon: Symbols.skip_previous,
+          onPressed: media.onPrevious ?? playPrevious,
+          onDismiss: onDismiss,
+        ),
         _CardButton(
           icon: playing ? Symbols.pause : Symbols.play_arrow,
-          onPressed: playing ? playPause : playPlay,
+          onPressed: media.onPlayPause ?? (playing ? playPause : playPlay),
+          onDismiss: onDismiss,
         ),
-        _CardButton(icon: Symbols.skip_next, onPressed: playNext),
+        _CardButton(
+          icon: Symbols.skip_next,
+          onPressed: media.onNext ?? playNext,
+          onDismiss: onDismiss,
+        ),
         AssistantLikeButton(
           item: context.watch<PlaybackStatusProvider>().playingItem,
+          onDismiss: onDismiss,
         ),
       ],
     );
@@ -681,12 +739,14 @@ class _TransportRow extends StatelessWidget {
 class _CardButton extends StatefulWidget {
   final IconData icon;
   final void Function()? onPressed;
+  final VoidCallback? onDismiss;
   final double size;
   final double fill;
 
   const _CardButton({
     required this.icon,
     required this.onPressed,
+    this.onDismiss,
     this.size = 16,
     this.fill = 0,
   });
@@ -708,7 +768,12 @@ class _CardButtonState extends State<_CardButton> {
           : SystemMouseCursors.click,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: widget.onPressed,
+        onTap: widget.onPressed == null
+            ? null
+            : () {
+                widget.onPressed!();
+                widget.onDismiss?.call();
+              },
         child: AxReveal0(
           child: Padding(
             padding: const EdgeInsets.all(3),
@@ -732,12 +797,14 @@ class AssistantLikeButton extends StatefulWidget {
   final PlayingItem? item;
   final Future<bool> Function(PlayingItem item)? fetchLiked;
   final Future<bool> Function(PlayingItem item, bool liked)? writeLiked;
+  final VoidCallback? onDismiss;
 
   const AssistantLikeButton({
     super.key,
     required this.item,
     this.fetchLiked,
     this.writeLiked,
+    this.onDismiss,
   });
 
   @override
@@ -801,6 +868,7 @@ class _AssistantLikeButtonState extends State<AssistantLikeButton> {
       size: 14,
       fill: _liked ? 1 : 0,
       onPressed: widget.item == null ? null : () => unawaited(_toggle()),
+      onDismiss: widget.onDismiss,
     );
   }
 }

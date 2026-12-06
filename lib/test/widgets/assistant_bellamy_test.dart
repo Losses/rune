@@ -505,5 +505,17 @@ void main() {
       final headX = 110 - 35 * (220 / 140);
       expect(flipped.any((r) => r.contains(Offset(220 - headX, 110))), isTrue);
     });
+
+    test('head circle keeps the right ear unclipped past the tail edge', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      // At the rightmost point of HeadCircle, hx = 70 puts headX at +35 and the
+      // right ear around +50.8 (past the body's +46 right bound).
+      final blocks = bellamySheepBlocks(_pose(hx: 70));
+      const canvas = Rect.fromLTWH(0, 0, 220, 220);
+      final runs = await bellamySheepInputRects(blocks, canvas);
+      final scale = 220 / kBellamyCanvasWidth;
+      final rightEarCenter = Offset(110 + 51 * scale, 110 - 3.5 * scale);
+      expect(runs.any((r) => r.contains(rightEarCenter)), isTrue);
+    });
   });
 }

@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kMiddleMouseButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_symbols_icons/symbols.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/providers/status.dart';
 import 'package:rune/utils/character.dart';
@@ -140,9 +141,42 @@ void main() {
     await tester.pump();
     expect(written, isTrue);
     expect(enabled, isTrue);
+    expect(bubble.content, isA<AssistantOptionsBubble>());
   });
 
-  testWidgets('the options skin choice cycles to the next skin', (tester) async {
+  testWidgets('tapping a single-select option dismisses the bubble', (
+    tester,
+  ) async {
+    await pumpApp(tester);
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(bubble.content, isA<AssistantOptionsBubble>());
+
+    await tester.tap(find.text('Dance along to the music'));
+    await tester.pump();
+    expect(bubble.isOpen, isFalse);
+  });
+
+  testWidgets('tapping a media control button dismisses the bubble', (
+    tester,
+  ) async {
+    var toggledPlay = false;
+    await pumpApp(tester);
+    bubble.show(
+      AssistantMediaBubble(onPlayPause: () => toggledPlay = true),
+    );
+    await tester.pump();
+    expect(bubble.content, isA<AssistantMediaBubble>());
+
+    await tester.tap(find.byIcon(Symbols.play_arrow));
+    await tester.pump();
+    expect(toggledPlay, isTrue);
+    expect(bubble.isOpen, isFalse);
+  });
+
+  testWidgets('the options skin choice cycles to the next skin and dismisses', (
+    tester,
+  ) async {
     String? written;
     await pumpApp(
       tester,
@@ -157,16 +191,27 @@ void main() {
     await tester.tap(find.text('Skin: Classic'));
     await tester.pump();
     expect(written, kBellamySkins[1].name);
-    // Re-opened so the label shows the new skin at once.
+    expect(bubble.isOpen, isFalse);
+
+    // Re-opening shows the new skin label.
+    await tester.tap(characterDetector(), buttons: kMiddleMouseButton);
+    await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('Skin: ${kBellamySkins[1].name}'), findsOneWidget);
   });
 
-  testWidgets('a drag moves the window', (tester) async {
+  testWidgets('a drag moves the window without flashing the media bubble', (
+    tester,
+  ) async {
     final deltas = <Offset>[];
+    var bubbleEverOpened = false;
+    bubble.addListener(() {
+      if (bubble.isOpen) bubbleEverOpened = true;
+    });
     await pumpApp(tester, onDrag: deltas.add);
     await tester.drag(characterDetector(), const Offset(40, 30));
-    // Let the cancelled bubble's frame land before the tree tears down.
     await tester.pump(const Duration(milliseconds: 400));
+    expect(bubbleEverOpened, isFalse);
+    expect(bubble.isOpen, isFalse);
     expect(deltas, isNotEmpty);
     final total = deltas.fold<Offset>(Offset.zero, (a, b) => a + b);
     expect(total.dx, greaterThan(0));

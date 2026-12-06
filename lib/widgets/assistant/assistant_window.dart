@@ -397,25 +397,11 @@ class AssistantWindow {
   void _onBubbleChanged() {
     if (_disposed) return;
     if (_controller == null) return;
-    final hadBubble = _layout.bubbleBox != null;
     _layout = assistantWindowLayout(
       characterSize: kAssistantWindowSize,
       bubbleSize: _bubble.content?.boxSize,
     );
     _syncInput();
-    // The character acknowledges its own speech: without a gesture it stands
-    // still while the bubble is up and reads as frozen.
-    if (!hadBubble && _layout.bubbleBox != null) {
-      unawaited(_acknowledgeBubble());
-    }
-  }
-
-  Future<void> _acknowledgeBubble() async {
-    try {
-      await _character?.play('Point');
-    } on Object catch (error) {
-      warn$('Could not queue the assistant bubble gesture: $error');
-    }
   }
 
   /// Follow a command-driven travel: the runtime's place is measured from where

@@ -17,6 +17,71 @@ import 'visualizer_controller.dart';
 
 const int _engineTickFps = 60;
 
+/// Coordinates whether the Rust visualizer engine should run
+/// (`SetVisualizerVisibleRequest`) across both main-window [VisualizerSurface]s
+/// and the desktop assistant.
+///
+/// The engine stays visible whenever either at least one [VisualizerSurface] is
+/// mounted while the main window is visible, or the desktop assistant is open
+/// and visible.
+class VisualizerVisibilityCoordinator {
+  static final VisualizerVisibilityCoordinator _instance =
+      VisualizerVisibilityCoordinator._internal();
+  factory VisualizerVisibilityCoordinator() => _instance;
+
+  final void Function(bool visible) _sendVisible;
+  int _activeSurfaces = 0;
+  bool _isMainWindowVisible = true;
+  bool _isAssistantVisible = false;
+  bool? _lastSent;
+
+  VisualizerVisibilityCoordinator._internal()
+    : _sendVisible = _sendVisualizerVisible;
+
+  @visibleForTesting
+  VisualizerVisibilityCoordinator.forTesting({
+    required void Function(bool visible) onVisibleChanged,
+  }) : _sendVisible = onVisibleChanged;
+
+  /// Whether the Rust visualizer engine should currently emit frames.
+  bool get isEngineVisible =>
+      (_activeSurfaces > 0 && _isMainWindowVisible) || _isAssistantVisible;
+
+  void registerSurface({required bool windowVisible}) {
+    _activeSurfaces += 1;
+    _isMainWindowVisible = windowVisible;
+    _sync();
+  }
+
+  void unregisterSurface() {
+    if (_activeSurfaces > 0) _activeSurfaces -= 1;
+    _sync();
+  }
+
+  void setMainWindowVisibility(bool isVisible) {
+    if (_isMainWindowVisible == isVisible) return;
+    _isMainWindowVisible = isVisible;
+    _sync();
+  }
+
+  void setAssistantVisibility(bool isVisible) {
+    if (_isAssistantVisible == isVisible) return;
+    _isAssistantVisible = isVisible;
+    _sync();
+  }
+
+  void _sync() {
+    final visible = isEngineVisible;
+    if (_lastSent == visible) return;
+    _lastSent = visible;
+    _sendVisible(visible);
+  }
+
+  static void _sendVisualizerVisible(bool visible) {
+    SetVisualizerVisibleRequest(visible: visible).sendSignalToRust();
+  }
+}
+
 /// The visualizer surface, executing declarative GLSL scene graphs via
 /// Flutter's [FragmentProgram] pipeline inside the active [VisualizerTier].
 class VisualizerSurface extends StatefulWidget {
@@ -118,7 +183,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     });
 
     WidgetsBinding.instance.addObserver(this);
-    _syncVisible(WidgetsBinding.instance.lifecycleState);
+    final windowVisible = _isLifecycleVisible(
+      WidgetsBinding.instance.lifecycleState,
+    );
+    _visible = windowVisible;
+    VisualizerVisibilityCoordinator().registerSurface(
+      windowVisible: windowVisible,
+    );
     _statusTimer = Timer.periodic(
       const Duration(milliseconds: 250),
       (_) => _pollStatus(),
@@ -208,23 +279,26 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void didChangeAppLifecycleState(AppLifecycleState state) =>
       _syncVisible(state);
 
+  static bool _isLifecycleVisible(AppLifecycleState? state) => switch (state) {
+    AppLifecycleState.hidden ||
+    AppLifecycleState.paused ||
+    AppLifecycleState.detached =>
+      false,
+    _ => true,
+  };
+
   void _syncVisible(AppLifecycleState? state) {
-    final visible = switch (state) {
-      AppLifecycleState.hidden ||
-      AppLifecycleState.paused ||
-      AppLifecycleState.detached =>
-        false,
-      _ => true,
-    };
+    final visible = _isLifecycleVisible(state);
     if (_visible == visible) return;
     _visible = visible;
-    SetVisualizerVisibleRequest(visible: visible).sendSignalToRust();
+    VisualizerVisibilityCoordinator().setMainWindowVisibility(visible);
   }
 
   @override
   void dispose() {
     _disposed = true;
     VisualizerSurface.active -= 1;
+    VisualizerVisibilityCoordinator().unregisterSurface();
     WidgetsBinding.instance.removeObserver(this);
     _sleep.cancel();
     _ticker.stop();
