@@ -548,6 +548,12 @@ jobs:
         run: rinf gen
 
       - name: Build APK (${{ matrix.abi }})
+        # A cold rust-cache miss cross-compiles the whole workspace while the
+        # Gradle and Kotlin daemons hold several GiB; four parallel rustc
+        # processes on top exhaust the 15 GiB runner (no swap) and the host
+        # kills the runner mid-build. Two jobs keep the peak within budget.
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
 
       - name: Verify permissions in release APK
