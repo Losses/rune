@@ -416,6 +416,39 @@ void main(List<String> arguments) async {
     appWindow.show();
   }
 
+  bool? storedFullScreen = await settingsManager.getValue<bool>(
+    'fullscreen_state',
+  );
+
+  final mainWindowReady = Completer<void>();
+  if (isDesktop) {
+    doWhenWindowReady(() {
+      if (Platform.isMacOS) {
+        MacOSWindowControlButtonManager.shared.setVertical();
+      }
+
+      appWindow.size = windowSize;
+      appWindow.alignment = Alignment.center;
+      appWindow.show();
+
+      if (storedFullScreen != null && !isHeadlessLinux) {
+        FullScreen.setFullScreen(storedFullScreen);
+      }
+
+      // Initialize Linux custom window controls with the current window state
+      if (Platform.isLinux) {
+        // The window is now ready, we can configure any Linux-specific settings here
+        // Note: Actual frameless window configuration may require platform-specific integration
+      }
+
+      if (!mainWindowReady.isCompleted) {
+        mainWindowReady.complete();
+      }
+    });
+  } else {
+    mainWindowReady.complete();
+  }
+
   // The desktop assistant watches the music from its own transparent window beside
   // the main one. It opens after the main window so it never takes the focus.
   // The Assistant settings page drives the enable setting live from here,
@@ -449,44 +482,31 @@ void main(List<String> arguments) async {
 
     if (desired) {
       // Building the second GTK window while the main view is still setting up
-      // its surface corrupts the main window's first commits and leaves it
-      // transparent; opening once the main view has presented a frame is safe.
+      // its surface (including Linux's set_custom_frame decoration toggle and
+      // doWhenWindowReady's initial resize) corrupts the main window's first
+      // Wayland subsurface commits and leaves it transparent. Wait until the
+      // main window configuration has settled and a frame after that has been
+      // presented before opening the assistant.
       unawaited(
-        WidgetsBinding.instance.waitUntilFirstFrameRasterized.then(
-          (_) => applyAssistant(),
-        ),
+        Future<void>(() async {
+          await Future.wait<void>([
+            mainWindowReady.future,
+            if (Platform.isLinux)
+              LinuxCustomWindowControlsProvider().initialFrameApplied,
+            WidgetsBinding.instance.waitUntilFirstFrameRasterized,
+          ]);
+          for (var i = 0; i < 2; i++) {
+            WidgetsBinding.instance.scheduleFrame();
+            await WidgetsBinding.instance.endOfFrame;
+          }
+          applyAssistant();
+        }),
       );
     }
     settingsManager.listenValue<bool>(kAssistantEnabledKey, (enabled) {
       desired = enabled ?? false;
       debounce?.cancel();
       debounce = Timer(const Duration(milliseconds: 250), applyAssistant);
-    });
-  }
-
-  bool? storedFullScreen = await settingsManager.getValue<bool>(
-    'fullscreen_state',
-  );
-
-  if (isDesktop) {
-    doWhenWindowReady(() {
-      if (Platform.isMacOS) {
-        MacOSWindowControlButtonManager.shared.setVertical();
-      }
-
-      appWindow.size = windowSize;
-      appWindow.alignment = Alignment.center;
-      appWindow.show();
-
-      if (storedFullScreen != null && !isHeadlessLinux) {
-        FullScreen.setFullScreen(storedFullScreen);
-      }
-
-      // Initialize Linux custom window controls with the current window state
-      if (Platform.isLinux) {
-        // The window is now ready, we can configure any Linux-specific settings here
-        // Note: Actual frameless window configuration may require platform-specific integration
-      }
     });
   }
 }
