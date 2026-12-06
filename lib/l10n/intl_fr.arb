@@ -1885,6 +1885,8 @@
   "assistantEnableSubtitle": "Une fenêtre transparente où le personnage regarde la musique.",
   "assistantCharacter": "Personnage",
   "assistantCharacterSubtitle": "Le personnage dessiné par la fenêtre de l’assistant.",
+  "assistantSkin": "Peau",
+  "assistantSkinSubtitle": "La tenue que porte le mouton de l’assistant.",
   "assistantAnnounce": "Annoncer les changements de piste",
   "assistantAnnounceSubtitle": "L’assistant annonce le titre et l’artiste de chaque nouvelle piste dans sa bulle."
 }

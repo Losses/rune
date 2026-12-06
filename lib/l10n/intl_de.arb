@@ -1883,6 +1883,8 @@
   "assistantEnableSubtitle": "Ein transparentes Fenster, in dem die Figur die Musik beobachtet.",
   "assistantCharacter": "Figur",
   "assistantCharacterSubtitle": "Die Figur, die das Agent-Fenster zeichnet.",
+  "assistantSkin": "Skin",
+  "assistantSkinSubtitle": "Das Outfit, das das Schaf des Assistenten trägt.",
   "assistantAnnounce": "Titelwechsel ankündigen",
   "assistantAnnounceSubtitle": "Der Agent nennt Titel und Interpret jedes neuen Stücks in seiner Sprechblase."
 }

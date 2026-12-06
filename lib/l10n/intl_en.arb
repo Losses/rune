@@ -2379,6 +2379,14 @@
   "@assistantCharacterSubtitle": {
     "description": "Settings picker subtitle: the assistant character."
   },
+  "assistantSkin": "Skin",
+  "@assistantSkin": {
+    "description": "Title of the setting that picks the outfit of the assistant sheep."
+  },
+  "assistantSkinSubtitle": "The outfit the assistant's sheep wears.",
+  "@assistantSkinSubtitle": {
+    "description": "Subtitle of the setting that picks the outfit of the assistant sheep."
+  },
   "assistantAnnounce": "Announce track changes",
   "@assistantAnnounce": {
     "description": "Settings toggle: announce track changes."

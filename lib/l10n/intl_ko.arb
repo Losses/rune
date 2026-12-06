@@ -1885,6 +1885,8 @@
   "assistantEnableSubtitle": "캐릭터가 음악을 지켜보는 투명 창.",
   "assistantCharacter": "캐릭터",
   "assistantCharacterSubtitle": "에이전트 창이 그리는 캐릭터.",
+  "assistantSkin": "스킨",
+  "assistantSkinSubtitle": "어시스턴트 양이 입는 옷차림.",
   "assistantAnnounce": "곡 변경 알리기",
   "assistantAnnounceSubtitle": "새 곡의 제목과 아티스트를 말풍선으로 알립니다."
 }

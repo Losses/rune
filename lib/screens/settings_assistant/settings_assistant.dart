@@ -6,11 +6,11 @@ import '../../widgets/navigation_bar/page_content_frame.dart';
 
 import 'widgets/assistant_enable_setting.dart';
 import 'widgets/assistant_announce_setting.dart';
+import 'widgets/assistant_skin_setting.dart';
 
-/// The Assistant settings page: the desktop assistant's enable toggle and
-/// track-announcement toggle. The sheep's skin is chosen from the assistant's
-/// own options bubble; the character picker stays hidden while only one
-/// character catalog exists.
+/// The Assistant settings page: the desktop assistant's enable toggle, its
+/// track-announcement toggle and the sheep's outfit. The character picker stays
+/// hidden while only one character catalog exists.
 class SettingsAssistantPage extends StatelessWidget {
   const SettingsAssistantPage({super.key});
 
@@ -25,6 +25,7 @@ class SettingsAssistantPage extends StatelessWidget {
               children: [
                 AssistantEnableSetting(),
                 AssistantAnnounceSetting(),
+                AssistantSkinSetting(),
               ],
             ),
           ),

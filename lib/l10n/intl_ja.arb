@@ -1944,6 +1944,8 @@
   "assistantEnableSubtitle": "キャラクターが音楽を見守る透明なウィンドウ。",
   "assistantCharacter": "キャラクター",
   "assistantCharacterSubtitle": "エージェントのウィンドウが描くキャラクター。",
+  "assistantSkin": "スキン",
+  "assistantSkinSubtitle": "アシスタントの羊がまとう見た目。",
   "assistantAnnounce": "曲の切り替えを知らせる",
   "assistantAnnounceSubtitle": "新しい曲のタイトルとアーティストを吹き出しで知らせます。"
 }
