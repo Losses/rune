@@ -11,7 +11,7 @@ use ::visualizer::{
     Inspect, LabCommand, LabEvent, LabEventKind, LabTransition, Level, Location, PcmInput,
     SceneInputs,
 };
-use rinf::RustSignal;
+use rinf::{RustSignal, RustSignalBinary};
 
 use crate::{
     Session, Signal,
