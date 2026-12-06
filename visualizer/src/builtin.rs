@@ -80,6 +80,7 @@ mod tests {
                 "Growth",
                 "Neon Street",
                 "Paperclip",
+                "Pixel City",
                 "Torii Sea"
             ]
         );

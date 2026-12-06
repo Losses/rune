@@ -589,6 +589,18 @@ impl LookInfo {
     }
 }
 
+/// Optional CPU-rasterized RGBA8 texture emitted by a built-in scene for GPU
+/// post-processing (`PassInput.cpuSurface()` in Flutter).
+///
+/// The `rgba` buffer must contain `width * height * 4` bytes with `A = 255` on
+/// any data texels so Skia's premultiplication does not alter RGB payload bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuSurface {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Shared CPU update context passed to each built-in scene's 1:1 `update()`.
 pub struct UpdateContext<'a> {
     pub frame: FrameInfo,
@@ -600,6 +612,10 @@ pub struct UpdateContext<'a> {
     pub spectrum: &'a [f32],
     pub waveform: &'a [[f32; 2]],
     pub post: &'a mut [f32],
+    /// Offline song chart for lookahead event queries, when available.
+    pub chart: Option<&'a crate::chart::Chart>,
+    /// Optional CPU-rendered RGBA8 surface emitted by the scene for this frame.
+    pub surface: Option<CpuSurface>,
 }
 
 impl UpdateContext<'_> {

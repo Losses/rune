@@ -23,6 +23,10 @@ sealed class PassInput {
   /// The shared tiling noise texture ([kNoiseTextureAsset]), sampled with
   /// bilinear filtering (`uNoise`, read through `noise_tex.glsl`).
   const factory PassInput.noise() = PassInputNoise;
+
+  /// Optional CPU-rasterized RGBA8 texture emitted by Rust for this frame,
+  /// uploaded atomically alongside `uState` and `SceneUniforms`.
+  const factory PassInput.cpuSurface() = PassInputCpuSurface;
 }
 
 final class PassInputState extends PassInput {
@@ -50,6 +54,10 @@ final class PassInputCoverAtlas extends PassInput {
 
 final class PassInputNoise extends PassInput {
   const PassInputNoise();
+}
+
+final class PassInputCpuSurface extends PassInput {
+  const PassInputCpuSurface();
 }
 
 /// Gradient noise tile behind [PassInput.noise], written by

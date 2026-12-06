@@ -124,6 +124,7 @@ typedef _DrawnKey = ({
   int frameIndex,
   String sceneId,
   ui.Image? stateImage,
+  ui.Image? surfaceImage,
   int width,
   int height,
   VisualizerTier tier,
@@ -427,6 +428,132 @@ class ShaderGraphRenderer {
     return _offscreenShaders.putIfAbsent(shaderKey, program.fragmentShader);
   }
 
+  /// Begins packing and asynchronously decoding [frame]'s state and optional
+  /// CPU surface textures immediately upon receipt from Rust (before the next
+  /// Flutter VSync), so GPU images are already ready when [renderFrame] runs.
+  void prefetchFrame({
+    required SceneSpec spec,
+    required VisualizerFrameSignal frame,
+    Uint8List? surfaceBytes,
+    required ui.Size size,
+    required double devicePixelRatio,
+    required TierProfile profile,
+  }) {
+    if (_disposed || size.width < 2 || size.height < 2) return;
+    final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
+    if (width <= 0 || height <= 0) return;
+    _packAndUploadIfNew(
+      spec: spec,
+      frame: frame,
+      surfaceBytes: surfaceBytes,
+      profile: profile,
+      scale: profile.renderScale.clamp(0.25, 1.0),
+      aspect: width / height,
+    );
+  }
+
+  void _packAndUploadIfNew({
+    required SceneSpec spec,
+    required VisualizerFrameSignal frame,
+    Uint8List? surfaceBytes,
+    required TierProfile profile,
+    required double scale,
+    required double aspect,
+  }) {
+    final frameIsNew =
+        frame.frameIndex != _packedFrameIndex || spec.id != _packedSceneId;
+    if (!frameIsNew) return;
+    final rawPost = frame.post;
+    final normalizedPost = <double>[
+      rawPost.isNotEmpty ? rawPost[0] : 0.0,
+      rawPost.length > 1 ? rawPost[1] : 0.25,
+      rawPost.length > 2 ? rawPost[2] : 0.72,
+      rawPost.length > 3 ? rawPost[3] : 0.0,
+      rawPost.length > 4 ? rawPost[4] : 0.0,
+      rawPost.length > 5 ? rawPost[5] : 0.22,
+      rawPost.length > 6 ? rawPost[6] : 0.0,
+      rawPost.length > 7 ? rawPost[7] : 1.0,
+      rawPost.length > 8 ? rawPost[8] : 1.0,
+      rawPost.length > 9 ? rawPost[9] : 0.0,
+      rawPost.length > 10 ? rawPost[10] : 0.0,
+      rawPost.length > 11 ? rawPost[11] : 0.0,
+      rawPost.length > 12 ? rawPost[12] : 0.0,
+      rawPost.length > 13 ? rawPost[13] : 0.5,
+      rawPost.length > 14 ? rawPost[14] : 0.5,
+      rawPost.length > 15 ? rawPost[15] : 0.0,
+    ];
+    final seedNorm = (frame.seed & 0xFFFF) / 65535.0;
+    final songSeedNorm = (frame.songSeed & 0xFFFF) / 65535.0;
+    final customState = frame.state.isNotEmpty
+        ? frame.state
+        : (spec.stateUpdater != null
+              ? spec.stateUpdater!(
+                  time: frame.time,
+                  dt: frame.dt,
+                  energy: frame.energy,
+                  bass: frame.bass,
+                  mid: frame.mid,
+                  treble: frame.treble,
+                  beat: frame.beat,
+                  phase: frame.phase,
+                  onset: frame.onset,
+                  tier: profile.tier,
+                  inputs: frame.inputs,
+                  params: frame.params,
+                )
+              : const <double>[]);
+    _sceneUniforms.write(
+      params: frame.params,
+      inputs: frame.inputs,
+      shot: frame.shot,
+      look: frame.look,
+      post: normalizedPost,
+      core: [
+        frame.time,
+        frame.dt,
+        frame.songTime,
+        seedNorm,
+        frame.accentR,
+        frame.accentG,
+        frame.accentB,
+        frame.hasAccent ? 1.0 : 0.0,
+        frame.energy,
+        frame.bass,
+        frame.mid,
+        frame.treble,
+        frame.beat,
+        frame.phase,
+        frame.bpm,
+        frame.onset,
+        profile.tier.number.toDouble(),
+        profile.maxRaymarchSteps.toDouble(),
+        scale,
+        aspect,
+        frame.frameIndex.toDouble(),
+        frame.firstFrame ? 1.0 : 0.0,
+        songSeedNorm,
+        frame.coversCount.toDouble(),
+        frame.quality,
+      ],
+      state: customState,
+    );
+    _statePacker.writeFrame(
+      spectrum: frame.spectrum,
+      waveform: frame.waveform,
+      music: frame.musicFloats,
+      customState: customState,
+    );
+    _statePacker.scheduleUpload(
+      () {},
+      uniforms: _sceneUniforms.values,
+      surfaceBytes: surfaceBytes,
+      surfaceWidth: frame.surfaceWidth,
+      surfaceHeight: frame.surfaceHeight,
+    );
+    _packedFrameIndex = frame.frameIndex;
+    _packedSceneId = spec.id;
+  }
+
   /// Render one frame for [spec] and [frame] at logical viewport [size] and
   /// [devicePixelRatio] under [profile]. T0 and T1 draw only on the frames
   /// [frameTime] (its vsync time, `SchedulerBinding.currentFrameTimeStamp`)
@@ -436,6 +563,7 @@ class ShaderGraphRenderer {
   void renderFrame({
     required SceneSpec spec,
     required VisualizerFrameSignal frame,
+    Uint8List? surfaceBytes,
     required ui.Size size,
     required double devicePixelRatio,
     required TierProfile profile,
@@ -474,6 +602,7 @@ class ShaderGraphRenderer {
       frameIndex: frame.frameIndex,
       sceneId: spec.id,
       stateImage: _statePacker.image,
+      surfaceImage: _statePacker.surfaceImage,
       width: width,
       height: height,
       tier: profile.tier,
@@ -603,83 +732,35 @@ class ShaderGraphRenderer {
       rawPost.length > 14 ? rawPost[14] : 0.5,
       rawPost.length > 15 ? rawPost[15] : 0.0,
     ];
-
     final seedNorm = (frame.seed & 0xFFFF) / 65535.0;
-    final songSeedNorm = (frame.songSeed & 0xFFFF) / 65535.0;
-    // Pack and upload only a frame the engine has not sent before: a frame
-    // presented again on a later tick (a clock beat, a high-refresh screen)
-    // already sits in the packer, and re-packing it would queue a redundant
-    // upload of the same bytes.
-    final frameIsNew =
-        frame.frameIndex != _packedFrameIndex || spec.id != _packedSceneId;
-    if (frameIsNew) {
-      final customState = frame.state.isNotEmpty
-          ? frame.state
-          : (spec.stateUpdater != null
-                ? spec.stateUpdater!(
-                    time: frame.time,
-                    dt: frame.dt,
-                    energy: frame.energy,
-                    bass: frame.bass,
-                    mid: frame.mid,
-                    treble: frame.treble,
-                    beat: frame.beat,
-                    phase: frame.phase,
-                    onset: frame.onset,
-                    tier: profile.tier,
-                    inputs: frame.inputs,
-                    params: frame.params,
-                  )
-                : const <double>[]);
-      _sceneUniforms.write(
-        params: frame.params,
-        inputs: frame.inputs,
-        shot: frame.shot,
-        look: frame.look,
-        post: normalizedPost,
-        core: [
-          frame.time,
-          frame.dt,
-          frame.songTime,
-          seedNorm,
-          frame.accentR,
-          frame.accentG,
-          frame.accentB,
-          frame.hasAccent ? 1.0 : 0.0,
-          frame.energy,
-          frame.bass,
-          frame.mid,
-          frame.treble,
-          frame.beat,
-          frame.phase,
-          frame.bpm,
-          frame.onset,
-          profile.tier.number.toDouble(),
-          profile.maxRaymarchSteps.toDouble(),
-          scale,
-          aspect,
-          frame.frameIndex.toDouble(),
-          frame.firstFrame ? 1.0 : 0.0,
-          songSeedNorm,
-          frame.coversCount.toDouble(),
-          frame.quality,
-        ],
-        state: customState,
-      );
-      _statePacker.writeFrame(
-        spectrum: frame.spectrum,
-        waveform: frame.waveform,
-        music: frame.musicFloats,
-        customState: customState,
-      );
-      _statePacker.scheduleUpload(() {}, uniforms: _sceneUniforms.values);
-      _packedFrameIndex = frame.frameIndex;
-      _packedSceneId = spec.id;
-    }
+
+    // Pack and upload only a frame the engine has not sent before (skipped if
+    // `prefetchFrame` already kicked off the async upload on signal arrival).
+    _packAndUploadIfNew(
+      spec: spec,
+      frame: frame,
+      surfaceBytes: surfaceBytes,
+      profile: profile,
+      scale: scale,
+      aspect: aspect,
+    );
     // The texture and the uniform block that went with it: the same frame.
     final stateImage = _statePacker.image;
     final stateUniforms = _statePacker.uniforms;
-    if (stateImage == null || stateUniforms == null) {
+    final surfaceImage = _statePacker.surfaceImage;
+    final needsCpuSurface = spec.passes.any(
+      (p) =>
+          p.minTier.number <= profile.tier.number &&
+          p.inputs.any((input) => input is PassInputCpuSurface),
+    );
+    final frameHasSurface =
+        surfaceBytes != null &&
+        frame.surfaceWidth > 0 &&
+        frame.surfaceHeight > 0 &&
+        surfaceBytes.length == frame.surfaceWidth * frame.surfaceHeight * 4;
+    if (stateImage == null ||
+        stateUniforms == null ||
+        (needsCpuSurface && frameHasSurface && surfaceImage == null)) {
       // Wait for initial RGBA8 upload rather than feeding 0x000000 (-16.0) state.
       return;
     }
@@ -761,6 +842,7 @@ class ShaderGraphRenderer {
                 : fallback,
           PassInputCoverAtlas() => _coverAtlas.atlasImage ?? fallback,
           PassInputNoise() => _assets[kNoiseTextureAsset] ?? fallback,
+          PassInputCpuSurface() => surfaceImage ?? fallback,
         };
         bindings?.add(bound);
         // The noise texture is read between texels; everything else is

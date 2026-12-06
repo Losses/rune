@@ -143,7 +143,8 @@ impl Signal for StartVisualizerRequest {
             on_consumer_abandoned: Box::new(on_consumer_abandoned),
         };
         visualizer.set_frame_listener(Some(Arc::new(|snapshot| {
-            VisualizerFrameSignal::from(snapshot).send_signal_to_dart();
+            let (signal, surface_rgba) = VisualizerFrameSignal::from_snapshot(snapshot);
+            signal.send_signal_to_dart(surface_rgba);
         })));
         visualizer.set_covers_listener(Some(Arc::new(|payload| {
             VisualizerCoversSignal::from(payload).send_signal_to_dart();

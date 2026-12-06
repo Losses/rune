@@ -54,6 +54,8 @@ VisualizerFrameSignal _frame({
   transitionColor: const [],
   transitionCutin: const [],
   transitionExtra: const [],
+  surfaceWidth: 0,
+  surfaceHeight: 0,
 );
 
 VisualizerStatusResponse _status({required bool running}) =>

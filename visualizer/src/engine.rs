@@ -14,6 +14,7 @@ use crate::inspect::{InspectInput, LabEvent, LabLens, LabOverrides, LabPace, Lab
 use crate::lab::LabScene;
 use crate::moments::Chances;
 use crate::rhythm::Rhythm;
+use crate::scene::rv::CpuSurface;
 use crate::scene::{
     Decider, DeciderSettings, DirectorView, Effects, FrameInput, LensView, LooksView, MusicValues,
     Scene, SongChart, Source, argb_to_linear,
@@ -77,6 +78,7 @@ pub struct FrameSnapshot {
     pub spectrum: Vec<f32>,
     pub waveform: Vec<f32>,
     pub state: Vec<f32>,
+    pub surface: Option<CpuSurface>,
     pub transition: Option<TransitionUniforms>,
     pub is_cover_wall: bool,
     pub wants_covers: bool,
@@ -108,6 +110,7 @@ impl FrameSnapshot {
             spectrum: Vec::new(),
             waveform: Vec::new(),
             state: Vec::new(),
+            surface: None,
             transition: None,
             is_cover_wall: true,
             wants_covers: false,
@@ -370,6 +373,7 @@ impl Engine {
             spectrum: step_data.spectrum64,
             waveform: step_data.waveform64,
             state: step_data.state,
+            surface: step_data.surface,
             transition,
             is_cover_wall: self.cover_wall,
             wants_covers: step_data.wants_covers,

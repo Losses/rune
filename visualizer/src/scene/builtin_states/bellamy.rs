@@ -2688,6 +2688,8 @@ mod tests {
                 spectrum: &[],
                 waveform: &[],
                 post: &mut post,
+                chart: None,
+                surface: None,
             };
             state.update(&mut ctx);
             seen.insert(state.last_prop);
@@ -2773,6 +2775,8 @@ mod tests {
                 spectrum: &[],
                 waveform: &[],
                 post: &mut post,
+                chart: None,
+                surface: None,
             };
             let out = state.update(&mut ctx);
             let half_w = 0.5 * out[0];
@@ -2836,6 +2840,8 @@ mod tests {
                 spectrum: &[],
                 waveform: &[],
                 post: &mut post,
+                chart: None,
+                surface: None,
             };
             let out = state.update(&mut ctx);
             if !started && state.crest_step < 3 {
@@ -2904,6 +2910,8 @@ mod tests {
                 spectrum: &[],
                 waveform: &[],
                 post: &mut post,
+                chart: None,
+                surface: None,
             };
             state.update(&mut ctx);
             let active = [

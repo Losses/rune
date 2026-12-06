@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/scheduler.dart';
@@ -109,6 +110,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   StreamSubscription<dynamic>? _frameSub;
   StreamSubscription<dynamic>? _coversSub;
   VisualizerFrameSignal? _latestFrame;
+  Uint8List? _latestSurfaceBytes;
 
   Size _viewportSize = Size.zero;
   double _pixelRatio = 1.0;
@@ -163,6 +165,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         return;
       }
       _latestFrame = signal.message;
+      _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
@@ -171,6 +174,18 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           _controller.scenePath.value ?? 'builtin:${spec.displayName}',
         );
         unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
+      }
+      if (_visible == true &&
+          _viewportSize.width >= 2 &&
+          _viewportSize.height >= 2) {
+        _renderer.prefetchFrame(
+          spec: spec,
+          frame: signal.message,
+          surfaceBytes: _latestSurfaceBytes,
+          size: _viewportSize,
+          devicePixelRatio: _pixelRatio,
+          profile: TierProfile.forTier(_tierProvider.effectiveTier),
+        );
       }
     });
     _coversSub = VisualizerCoversSignal.rustSignalStream.listen((signal) {
@@ -198,6 +213,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   void _clearToCoverWall() {
     _latestFrame = null;
+    _latestSurfaceBytes = null;
     _preparedSceneId = null;
     _sceneRendered = false;
     _renderer.clearVisualState();
@@ -231,6 +247,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _renderer.renderFrame(
       spec: spec,
       frame: frame,
+      surfaceBytes: _latestSurfaceBytes,
       size: _viewportSize,
       devicePixelRatio: _pixelRatio,
       profile: profile,

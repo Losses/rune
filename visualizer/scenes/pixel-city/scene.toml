@@ -1,0 +1,145 @@
+format = 1
+name = "Pixel City"
+inputs_required = "spectrum_and_chart"
+license = "MPL-2.0"
+description = "An infinite isometric pixel-art city where kicks drop towers, snares place houses, hats sprout trees, and the sky follows local time"
+
+[state]
+file = "state.wgsl"
+update = "update.wgsl"
+
+[[pass]]
+shader = "view.wgsl"
+target = "out"
+
+[post]
+exposure = 0.0
+bloom = { intensity = 0.0, threshold = 1.0, radius = 0.5 }
+tonemap = "none"
+grain = 0.0
+chromatic = 0.0
+vignette = 0.0
+contrast = 1.0
+saturation = 1.0
+
+# ---- Music & clock inputs ----
+
+[[input]]
+id = "energy"
+label = "Overall musical energy"
+rest = 0.5
+
+[[input]]
+id = "low"
+label = "Kick / low-end pulse"
+
+[[input]]
+id = "mid"
+label = "Snare / mid-range pulse"
+
+[[input]]
+id = "high"
+label = "Hi-hat / high-end shimmer"
+
+[[input]]
+id = "impact"
+label = "Strong accent that drops a wonder"
+
+[[input]]
+id = "local_time"
+label = "The time of day on the device's clock (hours)"
+range = [-1.0, 24.0]
+
+[[bind]]
+target = "energy"
+source = "intensity"
+how = "follow"
+when = { from = [0.2, 0.85], smooth = 0.5 }
+
+[[bind]]
+target = "low"
+source = "low"
+how = "follow"
+
+[[bind]]
+target = "mid"
+source = "mid"
+how = "follow"
+
+[[bind]]
+target = "high"
+source = "high"
+how = "follow"
+
+[[bind]]
+target = "impact"
+source = "impacts"
+how = "trigger"
+when = { scale = false, release = 0.0 }
+
+[[bind]]
+target = "local_time"
+source = "local_time"
+how = "follow"
+when = { clamp = false, to = [0.0, 1.0] }
+
+# ---- City ----
+
+[[param]]
+id = "style"
+type = "choice"
+group = "City"
+label = "District style (Mixed uses terrain noise)"
+default = 0
+options = ["Mixed", "Modern", "Tokyo", "Japanese Rural", "Ancient China", "European", "Persian", "Christmas", "African", "Cyber"]
+
+[[param]]
+id = "build_speed"
+group = "City"
+label = "Build front speed"
+default = 1.0
+min = 0.4
+max = 2.0
+step = 0.1
+
+# ---- Sky (matching Bellamy) ----
+
+[[param]]
+id = "hour"
+group = "Sky"
+label = "Hold the time of day (-1: the device's clock)"
+unit = "h"
+default = -1.0
+min = -1.0
+max = 24.0
+step = 0.25
+
+[[param]]
+id = "sunrise"
+group = "Sky"
+label = "Sunrise"
+unit = "h"
+default = 6.0
+min = 0.0
+max = 12.0
+step = 0.25
+
+[[param]]
+id = "sunset"
+group = "Sky"
+label = "Sunset"
+unit = "h"
+default = 18.0
+min = 12.0
+max = 24.0
+step = 0.25
+
+[[param]]
+id = "twilight"
+group = "Sky"
+label = "How long dusk and dawn last"
+unit = "h"
+default = 0.5
+min = 0.1
+max = 2.0
+step = 0.05

@@ -128,6 +128,27 @@ pub struct Chart {
     song_feel: f64,
 }
 
+/// Musical event category returned by [`Chart::events_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartEventKind {
+    Beat,
+    Low,
+    Mid,
+    High,
+    Accent,
+}
+
+/// A single timestamped musical event from an offline [`Chart`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChartEvent {
+    /// Song time in seconds.
+    pub time: f32,
+    /// Normalized event strength (`0..=1`).
+    pub strength: f32,
+    /// Event category.
+    pub kind: ChartEventKind,
+}
+
 /// The latest onset of a stream at one moment: how many there have been and the last one.
 ///
 /// Comparing the counts of two frames tells exactly how many onsets lay between them, which the
@@ -303,6 +324,61 @@ impl Chart {
                 energy: s.energy as f32,
             })
             .collect()
+    }
+
+    /// Collect musical events whose song time lies in `[start, end]`, sorted by time.
+    ///
+    /// Used by rhythm-lookahead scenes (e.g. falling buildings that land on the beat).
+    pub fn events_in(&self, start: f64, end: f64, out: &mut Vec<ChartEvent>) {
+        out.clear();
+        if end < start {
+            return;
+        }
+        // Beats (primary pulse / kick grid).
+        let b0 = self.beats.partition_point(|b| b.t < start);
+        for b in &self.beats[b0..] {
+            if b.t > end {
+                break;
+            }
+            out.push(ChartEvent {
+                time: b.t as f32,
+                strength: b.strength.clamp(0.1, 1.0) as f32,
+                kind: ChartEventKind::Beat,
+            });
+        }
+        // Percussive onset streams: 0 = low (kick), 1 = mid (snare), 2 = high (hat).
+        const STREAM_KINDS: [(usize, ChartEventKind); 3] = [
+            (0, ChartEventKind::Low),
+            (1, ChartEventKind::Mid),
+            (2, ChartEventKind::High),
+        ];
+        for (idx, kind) in STREAM_KINDS {
+            let stream = &self.streams[idx];
+            let i0 = stream.partition_point(|&(t, _)| t < start);
+            for &(t, s) in &stream[i0..] {
+                if t > end {
+                    break;
+                }
+                out.push(ChartEvent {
+                    time: t as f32,
+                    strength: s.clamp(0.05, 1.0) as f32,
+                    kind,
+                });
+            }
+        }
+        // Section starts act as major accents / landmarks.
+        let s0 = self.sections.partition_point(|s| s.start < start);
+        for sec in &self.sections[s0..] {
+            if sec.start > end {
+                break;
+            }
+            out.push(ChartEvent {
+                time: sec.start as f32,
+                strength: sec.energy.clamp(0.5, 1.0) as f32,
+                kind: ChartEventKind::Accent,
+            });
+        }
+        out.sort_by(|a, b| a.time.total_cmp(&b.time));
     }
 
     /// How long the song is as the chart knows it, in seconds: where its last section ends, else

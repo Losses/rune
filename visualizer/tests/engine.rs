@@ -181,6 +181,7 @@ fn every_builtin_scene_steps_cleanly() {
         "Growth",
         "Neon Street",
         "Paperclip",
+        "Pixel City",
         "Torii Sea",
     ];
     for name in names {
