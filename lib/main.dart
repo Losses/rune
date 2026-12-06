@@ -446,7 +446,16 @@ void main(List<String> arguments) async {
       });
     }
 
-    if (desired) applyAssistant();
+    if (desired) {
+      // Building the second GTK window while the main view is still setting up
+      // its surface corrupts the main window's first commits and leaves it
+      // transparent; opening once the main view has presented a frame is safe.
+      unawaited(
+        WidgetsBinding.instance.waitUntilFirstFrameRasterized.then(
+          (_) => applyAssistant(),
+        ),
+      );
+    }
     settingsManager.listenValue<bool>(kAssistantEnabledKey, (enabled) {
       desired = enabled ?? false;
       debounce?.cancel();
