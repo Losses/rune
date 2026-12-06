@@ -1421,7 +1421,7 @@
   "interfaceScale": "介面縮放",
   "interfaceScaleSubtitle": "調整 Rune 中文字與內容的大小。",
   "interfaceScaleSaveError": "無法保存界面缩放",
-  "interfaceScaleFollowTextSize": "跟隨文字大小",
+  "interfaceScaleAutomatic": "自動",
   "linuxCustomWindowControls": "自定义窗口控件",
   "@linuxCustomWindowControls": {
     "description": "Title for the Linux custom window controls setting option."
@@ -1718,8 +1718,8 @@
   "@visualizerLabSubtitle": {
     "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
   },
-  "@interfaceScaleFollowTextSize": {
-    "description": "Option that sizes the interface to match the system text size."
+  "@interfaceScaleAutomatic": {
+    "description": "Option that sizes the interface by the screen and the system text size, and is the default where it is offered."
   },
   "autoShareSync": "自動同步共享媒體庫",
   "@autoShareSync": {

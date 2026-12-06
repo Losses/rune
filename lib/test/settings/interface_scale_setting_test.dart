@@ -108,7 +108,7 @@ void main() {
     scale.dispose();
   });
 
-  testWidgets('the follow item appears only where it is supported', (
+  testWidgets('the automatic item appears only where it is supported', (
     tester,
   ) async {
     for (final supported in [true, false]) {
@@ -118,7 +118,7 @@ void main() {
         write: (value) async {
           saved = value;
         },
-        supportsFollowTextSize: supported,
+        supportsAutomatic: supported,
       );
       await scale.initialize();
       await tester.pumpWidget(_app(scale));
@@ -126,18 +126,18 @@ void main() {
         find.byType(SettingsBoxComboBox<int>),
       );
       expect(setting.items.map((item) => item.value), [
-        if (supported) AppScaleProvider.followTextSize,
+        if (supported) AppScaleProvider.automatic,
         ...AppScaleProvider.supportedPercentages,
       ]);
       expect(setting.value, scale.defaultPercentage);
       if (supported) {
-        expect(setting.items.first.title, 'Follow Text Size');
+        expect(setting.items.first.title, 'Automatic');
         setting.onChanged!(125);
         await tester.pumpAndSettle();
-        setting.onChanged!(AppScaleProvider.followTextSize);
+        setting.onChanged!(AppScaleProvider.automatic);
         await tester.pumpAndSettle();
-        expect(saved, AppScaleProvider.followTextSize);
-        expect(scale.followingTextSize, isTrue);
+        expect(saved, AppScaleProvider.automatic);
+        expect(scale.isAutomatic, isTrue);
       }
       await tester.pumpWidget(const SizedBox());
       scale.dispose();

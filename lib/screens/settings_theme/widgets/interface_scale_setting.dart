@@ -31,10 +31,10 @@ class InterfaceScaleSetting extends StatelessWidget {
       subtitle: s.interfaceScaleSubtitle,
       value: scale.percentage,
       items: [
-        if (scale.supportsFollowTextSize)
+        if (scale.supportsAutomatic)
           SettingsBoxComboBoxItem(
-            value: AppScaleProvider.followTextSize,
-            title: s.interfaceScaleFollowTextSize,
+            value: AppScaleProvider.automatic,
+            title: s.interfaceScaleAutomatic,
           ),
         for (final value in AppScaleProvider.supportedPercentages)
           SettingsBoxComboBoxItem(value: value, title: '$value%'),

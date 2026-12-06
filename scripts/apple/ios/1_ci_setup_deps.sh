@@ -2,7 +2,7 @@
 
 set -e
 
-sudo xcode-select -s /Applications/Xcode_27.0.app
+sudo xcode-select -s /Applications/Xcode_27.2.app
 
 cd "$(dirname "$0")"
 cd ../../..

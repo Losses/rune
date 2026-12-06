@@ -1435,9 +1435,9 @@
   "interfaceScale": "画面拡大率",
   "interfaceScaleSubtitle": "Rune 文字及内容寸法調整。",
   "interfaceScaleSaveError": "拡大率保存不可",
-  "interfaceScaleFollowTextSize": "文字寸法追従",
-  "@interfaceScaleFollowTextSize": {
-    "description": "Option that sizes the interface to match the system text size."
+  "interfaceScaleAutomatic": "自動",
+  "@interfaceScaleAutomatic": {
+    "description": "Option that sizes the interface by the screen and the system text size, and is the default where it is offered."
   },
   "offlineAvailability": "離線利用",
   "@offlineAvailability": {
