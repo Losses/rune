@@ -1435,9 +1435,9 @@
   "interfaceScale": "画面の拡大率",
   "interfaceScaleSubtitle": "Rune の文字や内容の大きさを調整します。",
   "interfaceScaleSaveError": "拡大率を保存できませんでした",
-  "interfaceScaleFollowTextSize": "文字の大きさに合わせる",
-  "@interfaceScaleFollowTextSize": {
-    "description": "Option that sizes the interface to match the system text size."
+  "interfaceScaleAutomatic": "自動",
+  "@interfaceScaleAutomatic": {
+    "description": "Option that sizes the interface by the screen and the system text size, and is the default where it is offered."
   },
   "offlineAvailability": "離線利用",
   "@offlineAvailability": {

@@ -169,6 +169,12 @@ class LibraryManagerProvider with ChangeNotifier {
   final Map<String, bool> _peerSyncInitializeUsesLibraryNavigator = {};
   final Map<int, _PendingLibraryTaskCall> _pendingTaskCalls = {};
   final Map<String, Future<ShareSyncFailure?>> _shareSyncs = {};
+  final Map<String, Future<SyncAppleMusicLibraryResponse>> _appleMusicSyncs =
+      {};
+  final Map<String, Future<void>> _appleMusicSyncFlows = {};
+  final Map<String, bool> _appleMusicSyncMixesSaving = {};
+  final Map<String, ({bool chosen, bool? recorded})>
+  _appleMusicSyncMixesChosen = {};
   final Map<String, _PeerSyncStatus> _peerSyncStatuses = {};
   final Map<String, PeerSyncProgress> _peerSyncProgresses = {};
   PeerInitialSyncProgress? _initialPeerSync;
@@ -178,6 +184,10 @@ class LibraryManagerProvider with ChangeNotifier {
   final void Function(ScanAudioLibraryRequest)? _sendScanRequest;
   final void Function(String)? _navigate;
   final Future<ShareSyncFailure?> Function(String libraryId) _syncShareLibrary;
+  final Future<SyncAppleMusicLibraryResponse> Function(String libraryId)
+  _syncAppleMusicLibrary;
+  final Future<void> Function(String libraryId, bool enabled)
+  _setAppleMusicSyncMixes;
   final Stream<LibraryTaskStateChanged> _libraryTaskStates;
   final Stream<RequestFailedResponse> _requestFailures;
   final Stream<LibraryContentChanged> _libraryContentChanges;
@@ -188,6 +198,10 @@ class LibraryManagerProvider with ChangeNotifier {
     void Function(ScanAudioLibraryRequest)? sendScanRequest,
     void Function(String)? navigate,
     Future<ShareSyncFailure?> Function(String libraryId)? syncShareLibrary,
+    Future<SyncAppleMusicLibraryResponse> Function(String libraryId)?
+    syncAppleMusicLibrary,
+    Future<void> Function(String libraryId, bool enabled)?
+    setAppleMusicSyncMixes,
     Stream<LibraryTaskStateChanged>? libraryTaskStates,
     Stream<RequestFailedResponse>? requestFailures,
     Stream<LibraryContentChanged>? libraryContentChanges,
@@ -196,6 +210,10 @@ class LibraryManagerProvider with ChangeNotifier {
   }) : _sendScanRequest = sendScanRequest,
        _navigate = navigate,
        _syncShareLibrary = syncShareLibrary ?? library_api.syncShareLibrary,
+       _syncAppleMusicLibrary =
+           syncAppleMusicLibrary ?? library_api.syncAppleMusicLibrary,
+       _setAppleMusicSyncMixes =
+           setAppleMusicSyncMixes ?? library_api.setAppleMusicSyncMixes,
        _libraryTaskStates =
            libraryTaskStates ??
            LibraryTaskStateChanged.rustSignalStream.map(
@@ -809,6 +827,78 @@ class LibraryManagerProvider with ChangeNotifier {
   /// not ended yet.
   bool isShareSyncing(String libraryId) => _shareSyncs.containsKey(libraryId);
 
+  /// Whether a sync of the Apple Music library of the record [libraryId] with
+  /// the user's Apple Music account, started here, has not ended yet: the
+  /// whole of it, from the sign-in it may need to what it tells at its end
+  /// (see [runAppleMusicSync]).
+  bool isAppleMusicSyncing(String libraryId) =>
+      _appleMusicSyncs.containsKey(libraryId) ||
+      _appleMusicSyncFlows.containsKey(libraryId);
+
+  /// Whether the choice of whether the Apple Music library of the record
+  /// [libraryId] syncs Rune's mixes is being saved.
+  bool isSavingAppleMusicSyncMixes(String libraryId) =>
+      _appleMusicSyncMixesSaving.containsKey(libraryId);
+
+  /// Whether the Apple Music library of the record [libraryId] syncs Rune's
+  /// mixes: as being saved, or as saved here last until its record, which says
+  /// [recorded], changes, as it does once the hub tells the saved choice or
+  /// records taken over with their own; else as its record tells; off when
+  /// nothing tells.
+  bool appleMusicSyncMixes(String libraryId, bool? recorded) {
+    final saving = _appleMusicSyncMixesSaving[libraryId];
+    if (saving != null) return saving;
+    final saved = _appleMusicSyncMixesChosen[libraryId];
+    if (saved != null) {
+      if (saved.recorded == recorded) return saved.chosen;
+      // The record changed since: it tells from now on.
+      _appleMusicSyncMixesChosen.remove(libraryId);
+    }
+    return recorded ?? false;
+  }
+
+  /// Saves whether the Apple Music library of the record [libraryId], whose
+  /// record says [recorded], syncs Rune's mixes. A save that fails throws, and
+  /// what is shown goes back to what it was. One while another is saved is not
+  /// made.
+  Future<void> setAppleMusicSyncMixes(
+    String libraryId,
+    bool enabled, {
+    bool? recorded,
+  }) async {
+    if (_appleMusicSyncMixesSaving.containsKey(libraryId)) return;
+    _appleMusicSyncMixesSaving[libraryId] = enabled;
+    notifyListeners();
+    try {
+      await _setAppleMusicSyncMixes(libraryId, enabled);
+      _appleMusicSyncMixesChosen[libraryId] = (
+        chosen: enabled,
+        recorded: recorded,
+      );
+    } finally {
+      _appleMusicSyncMixesSaving.remove(libraryId);
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Runs [flow], a sync of the Apple Music library of the record [libraryId]
+  /// with all it takes, as a page runs it from a click: the library counts as
+  /// syncing from its start to its end, and a call while one runs joins it.
+  Future<void> runAppleMusicSync(
+    String libraryId,
+    Future<void> Function() flow,
+  ) {
+    final running = _appleMusicSyncFlows[libraryId];
+    if (running != null) return running;
+    final run = Future<void>.sync(flow).whenComplete(() {
+      _appleMusicSyncFlows.remove(libraryId);
+      if (!_disposed) notifyListeners();
+    });
+    _appleMusicSyncFlows[libraryId] = run;
+    notifyListeners();
+    return run;
+  }
+
   /// Whether the replica library [libraryId] is having a metadata sync pass
   /// fail and retried right now.
   bool isPeerRetrying(String libraryId) =>
@@ -908,6 +998,24 @@ class LibraryManagerProvider with ChangeNotifier {
       if (!_disposed) notifyListeners();
     });
     _shareSyncs[libraryId] = sync;
+    notifyListeners();
+    return sync;
+  }
+
+  /// Syncs the Apple Music library of the record [libraryId] with the user's
+  /// Apple Music account now, and returns why the sync failed, if it did, and
+  /// what it changed. It is tracked here as [syncShareLibrary] tracks its
+  /// syncs, and a call for a library whose sync has not ended joins that sync.
+  Future<SyncAppleMusicLibraryResponse> syncAppleMusicLibrary(
+    String libraryId,
+  ) {
+    final running = _appleMusicSyncs[libraryId];
+    if (running != null) return running;
+    final sync = _syncAppleMusicLibrary(libraryId).whenComplete(() {
+      _appleMusicSyncs.remove(libraryId);
+      if (!_disposed) notifyListeners();
+    });
+    _appleMusicSyncs[libraryId] = sync;
     notifyListeners();
     return sync;
   }

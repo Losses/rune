@@ -207,3 +207,141 @@ async fn unrelated_local_body_does_not_satisfy_missing_artwork_reference() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn early_timeouts_checkpoint_and_allow_later_artwork_to_succeed() -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::Instant;
+
+    let local = SqlLibrary::new(Uuid::new_v4(), Uuid::new_v4()).await?;
+    let mut artworks = Vec::new();
+    for index in 0..20usize {
+        let body = format!("artwork payload #{index:02}").into_bytes();
+        let digest = blake3::hash(&body).to_hex().to_string();
+        let id = catalog_identity::artwork(&digest);
+        let assignment = Artwork {
+            digest,
+            size: body.len() as i64,
+            primary_color: None,
+        };
+        local
+            .peer
+            .write_local(
+                key(Collection::Artworks, id),
+                Some(Payload::Artwork(assignment)),
+            )
+            .await?;
+        artworks.push((id, body));
+    }
+    artworks.sort_by_key(|(id, _)| *id);
+
+    let stalled: Arc<HashSet<Uuid>> = Arc::new(artworks[..16].iter().map(|(id, _)| *id).collect());
+    let healthy: Arc<HashMap<Uuid, Vec<u8>>> = Arc::new(artworks[16..].iter().cloned().collect());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn({
+        let stalled = stalled.clone();
+        let healthy = healthy.clone();
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let stalled = stalled.clone();
+                let healthy = healthy.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(read) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or_default();
+                    let id = path
+                        .strip_prefix("/sync/artworks/")
+                        .and_then(|raw| Uuid::parse_str(raw).ok());
+                    if let Some(id) = id {
+                        if stalled.contains(&id) {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            return;
+                        }
+                        if let Some(body) = healthy.get(&id) {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let client = http_request::reqwest::Client::builder()
+        .no_proxy()
+        .build()?;
+    let store = local.sync_store.record_store();
+    let mut cursor = http_request::sync::PageCursor::default();
+
+    // Pass 1: A1..A8 exhaust their 1s per-item budget and complete as handled failures,
+    // while A9..A16 are cut short by the 1.6s outer deadline and A17..A20 never start.
+    // Even though no body attaches, the cursor must checkpoint past A1..A8.
+    let (attached_1, pending_1) = artwork::fetch_missing(
+        &local.db,
+        &store,
+        &server_url,
+        &client,
+        &mut cursor,
+        Instant::now() + Duration::from_millis(1600),
+    )
+    .await?;
+    assert_eq!(attached_1, 0);
+    assert!(pending_1 >= 8);
+    assert!(!cursor.is_complete());
+    assert_eq!(
+        cursor.after(),
+        Some(artworks[7].0),
+        "cursor must advance past the contiguous completed failures (A1..A8)"
+    );
+
+    // Pass 2: resumes at A9; A9..A16 exhaust their 1s per-item budget, and then
+    // A17..A20 immediately succeed and attach.
+    let (attached_2, _) = artwork::fetch_missing(
+        &local.db,
+        &store,
+        &server_url,
+        &client,
+        &mut cursor,
+        Instant::now() + Duration::from_millis(2500),
+    )
+    .await?;
+    assert_eq!(attached_2, 4);
+    assert!(cursor.is_complete());
+
+    for (id, expected_body) in &artworks[16..] {
+        let row = media_cover_art::Entity::find()
+            .filter(media_cover_art::Column::SourceUuid.eq(id.to_string()))
+            .one(&local.db)
+            .await?
+            .expect("healthy later artwork must be attached");
+        assert!(row.local_available);
+        assert_eq!(row.binary, *expected_body);
+    }
+
+    server_task.abort();
+    Ok(())
+}

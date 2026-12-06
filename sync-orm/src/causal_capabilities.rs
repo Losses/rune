@@ -257,13 +257,95 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
             let limits = source_work(limits)?;
             let result: Result<p::WorkOutcome<p::RangeSummary<M>>> = async {
                 let tx = self.inner.store.connection().begin().await?;
-                lock_on(&tx, self.inner.store.namespace()).await?;
-                let transaction_started = Instant::now();
                 let ns = self.inner.store.namespace();
+                lock_on(&tx, ns).await?;
+                let transaction_started = Instant::now();
                 causal_snapshot::renew_on::<M>(&tx, ns, snapshot, now() as i64).await?;
+                if resume.is_none()
+                    && range.lower.is_none()
+                    && range.upper.is_none()
+                    && let Ok(summary) = crate::causal_source::summary_ready_on(
+                        &tx,
+                        ns,
+                        snapshot,
+                        &range,
+                        now() as i64,
+                    )
+                    .await
+                {
+                    tx.commit().await?;
+                    if let Some(observer) = &self.lock_holder_observer {
+                        observer("summarize_on", transaction_started.elapsed());
+                    }
+                    return Ok(p::WorkOutcome::Ready(summary));
+                }
+                let max_steps = if limits.max_rows_scanned > 1 && limits.max_requests > 1 {
+                    cmp::min(limits.max_requests, 64)
+                } else {
+                    1
+                };
+                let mut remaining = limits;
+                let mut cursor = resume;
+                let mut value = None;
+                for step in 0..max_steps {
+                    if step > 0
+                        && (transaction_started.elapsed() >= Duration::from_millis(200)
+                            || remaining.max_requests == 0
+                            || remaining.max_rows_scanned == 0
+                            || remaining.max_mutations < 4
+                            || remaining.max_bytes == 0)
+                    {
+                        break;
+                    }
+                    let outcome = match summarize_locked_on(
+                        &tx,
+                        ns,
+                        snapshot,
+                        range.clone(),
+                        now() as i64,
+                        limits,
+                        remaining,
+                        cursor.take(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(err)
+                            if step > 0
+                                && matches!(
+                                    err.downcast_ref::<p::SyncError>(),
+                                    Some(
+                                        p::SyncError::WorkLimit
+                                            | p::SyncError::LimitTooSmall { .. }
+                                    )
+                                ) =>
+                        {
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let (outcome, used) = outcome;
+                    remaining.max_requests =
+                        remaining.max_requests.saturating_sub(used.max_requests);
+                    remaining.max_rows_scanned = remaining
+                        .max_rows_scanned
+                        .saturating_sub(used.max_rows_scanned);
+                    remaining.max_bytes = remaining.max_bytes.saturating_sub(used.max_bytes);
+                    remaining.max_mutations =
+                        remaining.max_mutations.saturating_sub(used.max_mutations);
+                    match outcome {
+                        p::WorkOutcome::Ready(summary) => {
+                            value = Some(p::WorkOutcome::Ready(summary));
+                            break;
+                        }
+                        p::WorkOutcome::Incomplete { cursor: next } => {
+                            cursor = Some(next.clone());
+                            value = Some(p::WorkOutcome::Incomplete { cursor: next });
+                        }
+                    }
+                }
                 let value =
-                    summarize_locked_on(&tx, ns, snapshot, range, now() as i64, limits, resume)
-                        .await?;
+                    value.ok_or_else(|| anyhow::anyhow!("summarize produced no outcome"))?;
                 tx.commit().await?;
                 if let Some(observer) = &self.lock_holder_observer {
                     observer("summarize_on", transaction_started.elapsed());
@@ -289,8 +371,72 @@ impl<M: p::SyncModel> p::SnapshotSource<M> for CausalEndpoint<M> {
                 let transaction_started = Instant::now();
                 let ns = self.inner.store.namespace();
                 causal_snapshot::renew_on::<M>(&tx, ns, snapshot, now() as i64).await?;
-                let value =
-                    split_locked_on(&tx, ns, snapshot, range, now() as i64, limits, resume).await?;
+                let max_steps = if limits.max_rows_scanned > 1 && limits.max_requests > 1 {
+                    cmp::min(limits.max_requests, 64)
+                } else {
+                    1
+                };
+                let mut remaining = limits;
+                let mut cursor = resume;
+                let mut value = None;
+                for step in 0..max_steps {
+                    if step > 0
+                        && (transaction_started.elapsed() >= Duration::from_millis(200)
+                            || remaining.max_requests == 0
+                            || remaining.max_rows_scanned == 0
+                            || remaining.max_mutations < 4
+                            || remaining.max_bytes == 0)
+                    {
+                        break;
+                    }
+                    let outcome = match split_locked_on(
+                        &tx,
+                        ns,
+                        snapshot,
+                        range.clone(),
+                        now() as i64,
+                        limits,
+                        remaining,
+                        cursor.take(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(err)
+                            if step > 0
+                                && matches!(
+                                    err.downcast_ref::<p::SyncError>(),
+                                    Some(
+                                        p::SyncError::WorkLimit
+                                            | p::SyncError::LimitTooSmall { .. }
+                                    )
+                                ) =>
+                        {
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let (outcome, used) = outcome;
+                    remaining.max_requests =
+                        remaining.max_requests.saturating_sub(used.max_requests);
+                    remaining.max_rows_scanned = remaining
+                        .max_rows_scanned
+                        .saturating_sub(used.max_rows_scanned);
+                    remaining.max_bytes = remaining.max_bytes.saturating_sub(used.max_bytes);
+                    remaining.max_mutations =
+                        remaining.max_mutations.saturating_sub(used.max_mutations);
+                    match outcome {
+                        p::WorkOutcome::Ready(ranges) => {
+                            value = Some(p::WorkOutcome::Ready(ranges));
+                            break;
+                        }
+                        p::WorkOutcome::Incomplete { cursor: next } => {
+                            cursor = Some(next.clone());
+                            value = Some(p::WorkOutcome::Incomplete { cursor: next });
+                        }
+                    }
+                }
+                let value = value.ok_or_else(|| anyhow::anyhow!("split produced no outcome"))?;
                 tx.commit().await?;
                 if let Some(observer) = &self.lock_holder_observer {
                     observer("split_on", transaction_started.elapsed());
@@ -376,7 +522,7 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                     "invalid snapshot lease duration".into(),
                 ));
             }
-            let limits = source_work(limits)?;
+            let mut limits = source_work(limits)?;
             let result: Result<p::WorkOutcome<p::SnapshotDescriptor<M>>> = async {
                 let mut budget = SourceRequestBudget::new(limits);
                 let started = Instant::now();
@@ -385,13 +531,13 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                 let mut plan: Option<SnapshotStepPlan> = None;
                 loop {
                     if let Some(cursor) = &committed
-                        && (!budget.has_work() || started.elapsed() >= Duration::from_millis(200))
+                        && (!budget.has_work() || started.elapsed() >= Duration::from_millis(500))
                     {
                         return Ok(p::WorkOutcome::Incomplete {
                             cursor: cursor.clone(),
                         });
                     }
-                    let reserved = plan.as_ref().map_or(limits, |step| step.admitted);
+                    let mut reserved = plan.as_ref().map_or(limits, |step| step.admitted);
                     if !budget.reserve(reserved) {
                         return committed
                             .map(|cursor| p::WorkOutcome::Incomplete { cursor })
@@ -400,19 +546,62 @@ impl<M: p::SyncModel> CausalEndpoint<M> {
                     let tx = self.inner.store.connection().begin().await?;
                     lock_on(&tx, self.inner.store.namespace()).await?;
                     let transaction_started = Instant::now();
-                    let step = open_batch_step_locked_on(
+                    let identity = self.inner.store.identity_on(&tx).await?;
+                    let timing = SnapshotTiming {
+                        now_ms: now() as i64,
+                        ttl_ms: ttl_ms as i64,
+                    };
+                    let step = match open_batch_step_locked_on(
                         &tx,
-                        self.inner.store.identity_on(&tx).await?,
+                        identity.clone(),
                         request_id,
                         scope.clone(),
-                        SnapshotTiming {
-                            now_ms: now() as i64,
-                            ttl_ms: ttl_ms as i64,
+                        timing,
+                        SnapshotBatchLimits {
+                            full: limits,
+                            plan: plan.clone(),
                         },
-                        SnapshotBatchLimits { full: limits, plan },
-                        resume,
+                        resume.clone(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(step) => step,
+                        Err(err)
+                            if committed.is_none()
+                                && plan.is_none()
+                                && limits.max_rows_scanned > 1024
+                                && matches!(
+                                    err.downcast_ref::<p::SyncError>(),
+                                    Some(p::SyncError::Invalid(msg)) if msg == "snapshot request changed"
+                                ) =>
+                        {
+                            // Preserve resumability and lost-reply retries for snapshot leases
+                            // persisted under the previous 1,024-row `source_work` clamp.
+                            let legacy_limits = p::WorkLimits {
+                                max_rows_scanned: 1024,
+                                ..limits
+                            };
+                            let step = open_batch_step_locked_on(
+                                &tx,
+                                identity,
+                                request_id,
+                                scope.clone(),
+                                timing,
+                                SnapshotBatchLimits {
+                                    full: legacy_limits,
+                                    plan: None,
+                                },
+                                resume.clone(),
+                            )
+                            .await?;
+                            budget = SourceRequestBudget::new(legacy_limits);
+                            budget.reserve(legacy_limits);
+                            limits = legacy_limits;
+                            reserved = legacy_limits;
+                            step
+                        }
+                        Err(err) => return Err(err),
+                    };
                     SourceRequestBudget::validate_charge(reserved, step.charged)?;
                     tx.commit().await?;
                     if let Some(observer) = &self.lock_holder_observer {
@@ -1127,25 +1316,30 @@ impl<M: p::SyncModel> p::SnapshotSink<M> for CausalEndpoint<M> {
                                 && i64::try_from(candidate.dot.counter)? == row.counter
                                 && candidate.revision.actor.as_bytes() == row.author.as_slice()
                                 && i64::try_from(candidate.revision.counter)? == row.revision
-                                && p::candidate_digest(&candidate)?.as_slice() == row.digest,
+                                && p::candidate_bytes_digest(&row.body)?.as_slice() == row.digest,
                             "stored candidate identity mismatch"
                         );
                         Ok(candidate)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let mut observed = BTreeSet::new();
-                for c in &input.candidates {
-                    if crate::causal_observed::contains_on(
-                        &tx,
-                        self.inner.store.namespace(),
-                        M::collection_tag(&range.collection).as_bytes(),
-                        Dot::new(c.dot.writer_incarnation, c.dot.counter)?,
-                    )
-                    .await?
-                    {
-                        observed.insert(c.dot);
-                    }
-                }
+                let candidate_dots: Vec<Dot> = input
+                    .candidates
+                    .iter()
+                    .map(|c| Dot::new(c.dot.writer_incarnation, c.dot.counter))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let observed: BTreeSet<p::Dot> = crate::causal_observed::contains_batch_on(
+                    &tx,
+                    self.inner.store.namespace(),
+                    M::collection_tag(&range.collection).as_bytes(),
+                    &candidate_dots,
+                )
+                .await?
+                .into_iter()
+                .map(|dot| p::Dot {
+                    writer_incarnation: dot.writer,
+                    counter: dot.counter,
+                })
+                .collect();
                 let mut budget = limits.max_mutations;
                 let projection = match p::plan_leaf_merge(
                     &range.collection,

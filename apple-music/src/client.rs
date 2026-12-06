@@ -30,6 +30,9 @@ struct Attempts {
     sent: u32,
     /// Time spent waiting before a retry.
     waited: Duration,
+    /// The first failure of a write that Apple may have made all the same, as a server error or a
+    /// lost answer leaves it, after which the write was sent again.
+    unsure: Option<Error>,
 }
 
 const USER_TOKEN_HEADER: &str = "Music-User-Token";
@@ -120,6 +123,7 @@ struct Inner {
     configured_storefront: Option<String>,
     storefront: Mutex<StorefrontCache>,
     permits: Semaphore,
+    max_concurrent: usize,
     retry: RetryPolicy,
 }
 
@@ -206,6 +210,7 @@ impl ClientBuilder {
                     id: self.storefront,
                 }),
                 permits: Semaphore::new(self.max_concurrent),
+                max_concurrent: self.max_concurrent,
                 retry: self.retry,
             }),
         }
@@ -248,6 +253,30 @@ impl AppleMusicClient {
             max_concurrent: 4,
             retry: RetryPolicy::default(),
             http: None,
+        }
+    }
+
+    /// A client like this one, to the same host with the same HTTP client and retry policy,
+    /// that asks `tokens` for its tokens; the storefront is looked up anew unless one was set on
+    /// the builder. A request that must carry the tokens of one sign-in, and no later one, is sent
+    /// with a client of a source that holds them alone.
+    pub fn with_tokens(&self, tokens: Arc<dyn TokenSource>) -> Self {
+        let inner = &*self.inner;
+        AppleMusicClient {
+            inner: Arc::new(Inner {
+                base_url: inner.base_url.clone(),
+                secure: inner.secure,
+                http: inner.http.clone(),
+                tokens,
+                configured_storefront: inner.configured_storefront.clone(),
+                storefront: Mutex::new(StorefrontCache {
+                    epoch: 0,
+                    id: inner.configured_storefront.clone(),
+                }),
+                permits: Semaphore::new(inner.max_concurrent),
+                max_concurrent: inner.max_concurrent,
+                retry: inner.retry.clone(),
+            }),
         }
     }
 
@@ -312,6 +341,22 @@ impl AppleMusicClient {
         let result = self
             .execute_counted(method.clone(), target, body, auth, &mut attempts)
             .await;
+        // A write that Apple may have made at an earlier attempt fails as that attempt did,
+        // however a later one failed: a refusal of the retry, or no retry at all, does not tell
+        // that the first one was not made. A 404 for the resource still tells what is there: a
+        // rating to remove that is gone, or a song to rate that never was. A 404 that tells the
+        // developer client is not registered tells nothing of the resource.
+        let result = match result {
+            Err(error)
+                if !matches!(
+                    error,
+                    Error::Server { .. } | Error::Http(_) | Error::Decode(_) | Error::NotFound(_)
+                ) =>
+            {
+                Err(attempts.unsure.take().unwrap_or(error))
+            }
+            result => result,
+        };
         let total = started.elapsed();
         if total > SLOW_REQUEST {
             // Only the sanitized path is logged: queries and ids may be private.
@@ -430,6 +475,9 @@ impl AppleMusicClient {
                     if method == Method::POST || failures >= policy.max_attempts {
                         return Err(Error::Http(e.without_url()));
                     }
+                    if method != Method::GET && attempts.unsure.is_none() {
+                        attempts.unsure = Some(Error::Http(e.without_url()));
+                    }
                     let delay = policy.backoff(failures);
                     attempts.waited += delay;
                     time::sleep(delay).await;
@@ -483,6 +531,12 @@ impl AppleMusicClient {
                                 status: s.as_u16(),
                                 errors: parse_errors(&bytes),
                             }
+                        });
+                    }
+                    if s.is_server_error() && method != Method::GET && attempts.unsure.is_none() {
+                        attempts.unsure = Some(Error::Server {
+                            status: s.as_u16(),
+                            errors: parse_errors(&bytes),
                         });
                     }
                     let delay = match retry_after {
@@ -683,5 +737,46 @@ mod tests {
             sanitize_path("/v1/catalog/us/playlists/pl.secret/sub/987654"),
             "/v1/catalog/us/playlists/{id}/sub/{id}"
         );
+    }
+
+    #[test]
+    fn sanitize_path_redacts_the_ids_of_the_write_and_folder_endpoints() {
+        for (target, logged) in [
+            (
+                "/v1/me/ratings/songs/1440818839",
+                "/v1/me/ratings/songs/{id}",
+            ),
+            (
+                "/v1/me/ratings/songs/secretCatalogId",
+                "/v1/me/ratings/songs/{id}",
+            ),
+            (
+                "/v1/me/ratings/library-songs/i.secretSong",
+                "/v1/me/ratings/library-songs/{id}",
+            ),
+            (
+                "/v1/me/library/playlist-folders?filter[identity]=playlistsroot",
+                "/v1/me/library/playlist-folders",
+            ),
+            (
+                "/v1/me/library/playlist-folders/p.secretFolder/children?offset=100",
+                "/v1/me/library/playlist-folders/{id}/children",
+            ),
+            (
+                "/v1/me/library/playlist-folders/secretFolder/children",
+                "/v1/me/library/playlist-folders/{id}/children",
+            ),
+            (
+                "/v1/me/library/playlist-folders",
+                "/v1/me/library/playlist-folders",
+            ),
+            ("/v1/me/library/playlists", "/v1/me/library/playlists"),
+            (
+                "/v1/me/library/playlists/p.secretList/tracks",
+                "/v1/me/library/playlists/{id}/tracks",
+            ),
+        ] {
+            assert_eq!(sanitize_path(target), logged, "{target}");
+        }
     }
 }

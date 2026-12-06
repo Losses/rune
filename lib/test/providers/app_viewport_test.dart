@@ -182,29 +182,27 @@ void main() {
     screen.dispose();
     scale.dispose();
   });
-  testWidgets('following the text size replaces the system text scaler', (
-    tester,
-  ) async {
+  testWidgets('Automatic replaces the system text scaler', (tester) async {
     tester.view.devicePixelRatio = 3;
     tester.view.physicalSize = const Size(1206, 2622);
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.reset);
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    // A text size that zooms the interface is not applied to text again.
-    // Where the nearest zoom is 1, smaller or slightly larger, text scales.
-    for (final (textScale, following, replaced) in [
-      (21 / 17, true, true),
-      (23 / 17, true, true),
-      (19 / 17, true, false),
-      (15 / 17, true, false),
-      (21 / 17, false, false),
+    // An iPhone 17: the base is 402 / 340.
+    const base = 402 / 340;
+    for (final (textScale, automatic) in [
+      (14 / 17, true),
+      (1.0, true),
+      (19 / 17, true),
+      (21 / 17, true),
+      (47 / 17, true),
+      (21 / 17, false),
     ]) {
       tester.platformDispatcher.textScaleFactorTestValue = textScale;
       final scaler = TextScaler.linear(textScale);
       final scale = AppScaleProvider(
-        read: () async => following ? AppScaleProvider.followTextSize : 125,
+        read: () async => automatic ? AppScaleProvider.automatic : 125,
         write: (_) async {},
-        supportsFollowTextSize: true,
+        supportsAutomatic: true,
       );
       await scale.initialize();
       late MediaQueryData media;
@@ -224,14 +222,15 @@ void main() {
           ),
         ),
       );
-      final reason = 'text scale $textScale, following $following';
-      if (replaced) {
-        // Both zoom by 4/3. The rest of the larger size is the text's, and
-        // the smaller one, rounded up, is not taken back from the text.
-        expect(scale.scaleFactor, closeTo(4 / 3, 1e-9), reason: reason);
+      final reason = 'text scale $textScale, automatic $automatic';
+      if (automatic) {
+        // Small text is the base times the system's, text larger than the
+        // base follows the system's, whatever the zoom is.
+        expect(scale.scaleFactor, closeTo(math.max(base, textScale), 1e-9));
+        final system = 17 * textScale;
         expect(
           media.textScaler.scale(17) * scale.scaleFactor,
-          closeTo(math.max(17 * textScale, 17 * 4 / 3), 1e-9),
+          closeTo(math.max(base * math.min(17, system), system), 1e-9),
           reason: reason,
         );
       } else {
@@ -241,4 +240,79 @@ void main() {
       scale.dispose();
     }
   });
+
+  Future<(double, double, double)> openAutomatic(
+    WidgetTester tester,
+    TextScaler system,
+  ) async {
+    // An iPhone SE-like window on its side, 341.5 pt high: its base is a
+    // little over 1, and nothing above 1 keeps a layout, so the floor holds
+    // the zoom at 1.
+    tester.view.devicePixelRatio = 2;
+    tester.view.physicalSize = const Size(1400, 683);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.0;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final scale = AppScaleProvider(
+      read: () async => null,
+      write: (_) async {},
+      supportsAutomatic: true,
+    );
+    addTearDown(scale.dispose);
+    await scale.initialize();
+    late MediaQueryData media;
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: scale,
+        child: MediaQuery(
+          data: MediaQueryData(textScaler: system),
+          child: AppViewport(
+            child: Builder(
+              builder: (context) {
+                media = MediaQuery.of(context);
+                return const SizedBox.expand();
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    return (
+      scale.automaticBase,
+      scale.scaleFactor,
+      media.textScaler.scale(17) * scale.scaleFactor,
+    );
+  }
+
+  testWidgets('text reaches its size while the floor holds the zoom at 1', (
+    tester,
+  ) async {
+    final (base, zoom, font) = await openAutomatic(
+      tester,
+      TextScaler.linear(1.0),
+    );
+    expect(base, closeTo(341.5 / 340, 1e-12));
+    expect(zoom, 1.0);
+    expect(font, closeTo(17 * base, 1e-9));
+  });
+
+  testWidgets('Automatic sizes text by a system scaler that is not linear', (
+    tester,
+  ) async {
+    final (base, zoom, font) = await openAutomatic(tester, _Stepped());
+    expect(zoom, 1.0);
+    // The system makes 17 into 27.5, which is more than the base makes it.
+    expect(font, closeTo(math.max(base * math.min(17, 27.5), 27.5), 1e-9));
+  });
+}
+
+/// A system text scaler that is not a factor: 1.5 times and 2 more.
+class _Stepped extends TextScaler {
+  @override
+  double scale(double fontSize) => fontSize * 1.5 + 2;
+
+  @override
+  // Required by TextScaler, which deprecates it.
+  // ignore: deprecated_member_use
+  double get textScaleFactor => 1.5;
 }

@@ -766,9 +766,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
         self.progress(session)
     }
     pub fn stage_leaf_page(&mut self, session: Uuid, page: LeafPage<M>) -> Result<LeafProgress<M>> {
-        let page_bytes = serde_json::to_vec(&page)
-            .map_err(|e| SyncError::Storage(e.to_string()))?
-            .len() as u64;
+        let page_bytes = json_byte_len(&page)?;
         if page_bytes > MAX_PAGE_BYTES {
             return Err(SyncError::LogicalLimit);
         }
@@ -919,6 +917,7 @@ impl<M: SyncModel> ReceiverLedger<M> {
             .context;
         let mut dots = BTreeSet::new();
         let mut candidate_bytes = 0u64;
+        let mut verified = Vec::with_capacity(pending.candidates.len());
         for candidate in &pending.candidates {
             if candidate.namespace != active.remote.source.namespace {
                 return Err(SyncError::Invalid("candidate namespace mismatch".into()));
@@ -926,9 +925,13 @@ impl<M: SyncModel> ReceiverLedger<M> {
             if !dots.insert(candidate.dot) {
                 return Err(SyncError::ConflictingDot);
             }
+            let encoded = canonical_candidate(candidate)?;
+            let len = encoded.len() as u64;
+            let digest = candidate_bytes_digest(&encoded)?;
             candidate_bytes = candidate_bytes
-                .checked_add(canonical_candidate(candidate)?.len() as u64)
+                .checked_add(len)
                 .ok_or(SyncError::LogicalLimit)?;
+            verified.push((len, digest));
         }
         // Bound resident expansion before decoding the staged context.
         if candidate_bytes
@@ -955,8 +958,15 @@ impl<M: SyncModel> ReceiverLedger<M> {
             pending.candidates.len() as u64,
             candidate_bytes,
         )?;
-        for c in &pending.candidates {
-            hash.push_candidate(c)?;
+        for (c, (len, digest)) in pending.candidates.iter().zip(verified) {
+            hash.push_verified_candidate(
+                CandidateCursor {
+                    key: c.key.clone(),
+                    dot: c.dot,
+                },
+                len,
+                digest,
+            )?;
         }
         if hash.finish()? != pending.summary.aggregate
             || pending.summary.candidate_count != pending.candidates.len() as u64
@@ -1071,40 +1081,65 @@ impl<M: SyncModel> ReceiverLedger<M> {
         if active.promotion.done {
             return Ok(None);
         }
-        let collection = active.remote.contexts[active.promotion.index]
-            .collection
-            .clone();
-        let source_context = self.source_context(session, &collection)?;
         let mut next = active.promotion.clone();
-        let step = if next.context_done {
-            let source_live = active
-                .source_live
-                .iter()
-                .find(|(c, _)| *c == collection)
-                .ok_or(SyncError::StaleWork)?
-                .1
-                .clone();
-            next = Promotion {
-                index: next.index + 1,
-                context_done: false,
-                after: None,
-                done: next.index + 1 == active.remote.contexts.len(),
-            };
-            PromotionStep::Arrivals {
-                collection,
-                source_context,
-                source_live,
+        while next.index < active.remote.contexts.len() {
+            let collection = active.remote.contexts[next.index].collection.clone();
+            let source_context = self.source_context(session, &collection)?;
+            if source_context.is_empty() {
+                next.index += 1;
+                next.context_done = false;
+                next.after = None;
+                continue;
             }
-        } else {
-            let (chunk, after) = source_context.chunk(next.after, max_intervals);
-            next.after = after;
-            next.context_done = after.is_none();
-            PromotionStep::Chunk { collection, chunk }
-        };
+            let step = if next.context_done {
+                let source_live = active
+                    .source_live
+                    .iter()
+                    .find(|(c, _)| *c == collection)
+                    .ok_or(SyncError::StaleWork)?
+                    .1
+                    .clone();
+                let mut next_index = next.index + 1;
+                while next_index < active.remote.contexts.len() {
+                    let upcoming = &active.remote.contexts[next_index].collection;
+                    if !self.source_context(session, upcoming)?.is_empty() {
+                        break;
+                    }
+                    next_index += 1;
+                }
+                next = Promotion {
+                    index: next_index,
+                    context_done: false,
+                    after: None,
+                    done: next_index == active.remote.contexts.len(),
+                };
+                PromotionStep::Arrivals {
+                    collection,
+                    source_context,
+                    source_live,
+                }
+            } else {
+                let (chunk, after) = source_context.chunk(next.after, max_intervals);
+                next.after = after;
+                next.context_done = after.is_none();
+                PromotionStep::Chunk { collection, chunk }
+            };
+            return Ok(Some(PromotionAdmission {
+                session,
+                ledger_revision: active.revision,
+                step,
+                next,
+            }));
+        }
+        let fallback_collection = active.remote.contexts[0].collection.clone();
+        next.done = true;
         Ok(Some(PromotionAdmission {
             session,
             ledger_revision: active.revision,
-            step,
+            step: PromotionStep::Chunk {
+                collection: fallback_collection,
+                chunk: crate::causal::Context::default(),
+            },
             next,
         }))
     }

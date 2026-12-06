@@ -2897,6 +2897,7 @@ impl TestPeerSession {
                 PassOptions {
                     credentials: &credentials,
                     metadata,
+                    outer_deadline: None,
                     replica: false,
                     locks: &self.locks,
                     cancel: &params.node.token,

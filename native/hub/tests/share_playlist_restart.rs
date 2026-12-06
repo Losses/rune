@@ -54,15 +54,18 @@ async fn pause_after_first_playlist_step(
         let mut remaining = gate.steps_to_playlists.lock().unwrap();
         match operation["operation"].as_str() {
             Some("begin_reconciliation") if remaining.is_none() => {
-                let empty_collections_before_playlists = operation["remote"]["contexts"]
+                // Promotion skips collections whose source context is empty.
+                let non_empty_before_playlists = operation["remote"]["contexts"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .position(|context| context["collection"] == "playlists")
-                    .unwrap();
-                let steps_per_empty_collection = 2;
-                *remaining =
-                    Some(empty_collections_before_playlists * steps_per_empty_collection + 1);
+                    .take_while(|context| context["collection"] != "playlists")
+                    .filter(|context| {
+                        context["context"]["manifest"]["item_count"].as_u64() != Some(0)
+                    })
+                    .count();
+                let steps_per_collection = 2;
+                *remaining = Some(non_empty_before_playlists * steps_per_collection + 1);
                 false
             }
             Some("promote_step") => remaining.as_mut().is_some_and(|steps| {

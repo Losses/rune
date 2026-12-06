@@ -196,13 +196,17 @@ fn library_page_reads(fixtures: &FixtureServer) -> usize {
         .count()
 }
 
-/// Waits until `condition` holds.
-async fn until(condition: impl Fn() -> bool) {
-    wait_until("the condition to hold", || async {
-        Ok(condition().then_some(()))
-    })
-    .await
-    .unwrap();
+/// Waits until `condition` holds; a wait that times out names where it was asked for.
+#[track_caller]
+fn until(condition: impl Fn() -> bool) -> impl Future<Output = ()> {
+    let at = std::panic::Location::caller();
+    async move {
+        wait_until("the condition to hold", || async {
+            Ok(condition().then_some(()))
+        })
+        .await
+        .unwrap_or_else(|error| panic!("waiting at {at}: {error:#}"));
+    }
 }
 
 fn waits_for_sign_in<T: fmt::Debug>(result: Result<T>, binding: &AppleMusicBinding) {
@@ -1414,6 +1418,50 @@ async fn a_failed_read_again_keeps_the_old_list_and_is_not_tried_again_at_once()
     assert_eq!(binding.albums().await.unwrap().len(), 3);
     until(|| reads() > failed).await;
     assert_eq!(told.told(), 0);
+}
+
+#[test]
+fn a_sign_in_read_again_that_runs_after_a_first_read_does_not_read_again() {
+    // One blocking thread holds `read_again`'s restore of the other lists until the caller's first
+    // read of albums has finished, reproducing a loaded runner without timing luck.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixtures = FixtureServer::start().await;
+        serve_albums(&fixtures);
+        let dir = tempfile::tempdir().unwrap();
+        let Bound { binding, clock, .. } = bound_in(&fixtures, dir.path(), Uuid::new_v4());
+        // Prime albums and held records while signed out so `binding.albums()` needs no blocking
+        // thread while the test holds the single one.
+        assert!(binding.lists.albums.kept(clock.now()).await.is_none());
+        let _ = apple_music_held::held(&binding).await;
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let blocker = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::task::spawn_blocking(move || {
+                entered.wait();
+                release.wait();
+            })
+        };
+        entered.wait();
+
+        binding.sign_in(tokens());
+        let reads = || fixtures.seen_for("GET", "/v1/me/library/albums").len();
+        assert_eq!(binding.albums().await.unwrap().len(), 3);
+        assert_eq!(reads(), 1);
+
+        // Let `read_again` proceed now that albums were already read under this sign-in.
+        release.wait();
+        blocker.await.unwrap();
+        tokio_time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reads(), 1);
+    });
 }
 
 #[tokio::test]

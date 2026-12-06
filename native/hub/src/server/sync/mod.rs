@@ -14,9 +14,9 @@ pub mod http;
 
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Request, State},
-    http::StatusCode,
+    http::{StatusCode, header::CONTENT_ENCODING},
     response::{IntoResponse, Response},
 };
 use database::sync::model::RuneModel;
@@ -104,16 +104,32 @@ async fn serve_library(
         }
     }
     let write = if request.uri().path() == "/sync/metadata" {
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         let bytes = match to_bytes(body, 9 * 1024 * 1024).await {
             Ok(bytes) => bytes,
             Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         };
-        let write = match metadata_requires_write::<RuneModel>(&bytes) {
+        let is_gzip = parts
+            .headers
+            .get(CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("gzip"));
+        let decoded = if is_gzip {
+            match http_request_sync::decompress_metadata_request(&bytes) {
+                Ok(decoded) => {
+                    parts.headers.remove(CONTENT_ENCODING);
+                    Bytes::from(decoded)
+                }
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            }
+        } else {
+            bytes
+        };
+        let write = match metadata_requires_write::<RuneModel>(&decoded) {
             Ok(write) => write,
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
-        request = Request::from_parts(parts, Body::from(bytes));
+        request = Request::from_parts(parts, Body::from(decoded));
         write
     } else {
         // The blob router exposes only artwork GET and blob GET/HEAD; it has no upload route.
