@@ -13,7 +13,7 @@ import '../visualizer/engine/tier_frame_pace.dart';
 import 'assistant_bellamy.dart';
 
 /// The asset of the shader that draws the assistant's sheep alone, on transparency.
-const String kAssistantSheepShaderAsset = 'lib/shaders/assistant/bellamy_assistant.frag';
+const String kAssistantSheepShaderAsset = 'lib/shaders/visualizer/bellamy_assistant.frag';
 
 /// How long the character's enter and exit envelopes play, and how far the
 /// character slides while they do, as a fraction of its box. The window waits

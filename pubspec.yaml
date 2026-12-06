@@ -148,7 +148,7 @@ flutter:
     - lib/shaders/visualizer/armillary.frag
     - lib/shaders/visualizer/armillary_lite.frag
     - lib/shaders/visualizer/bellamy.frag
-    - lib/shaders/assistant/bellamy_assistant.frag
+    - lib/shaders/visualizer/bellamy_assistant.frag
     - lib/shaders/visualizer/crt_wall_scope.frag
     - lib/shaders/visualizer/crt_wall_view.frag
     - lib/shaders/visualizer/crt_wall_view_lite.frag
