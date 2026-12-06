@@ -852,6 +852,402 @@ pub(crate) fn step_pose(ps: &mut PoseState, time: i32, dance: Dance) -> PoseArgs
     }
 }
 
+/// Number of `vec4` blocks the sheep occupies at the front of `uHead` (`bellamy_sheep.glsl`).
+pub(crate) const SHEEP_BLOCKS: usize = blocks::MARKS + 2 * MARKS;
+/// Number of `f32` lanes the sheep occupies at the front of `uHead`.
+pub(crate) const SHEEP_FLOATS: usize = SHEEP_BLOCKS * 4;
+
+/// All six non-repeating orders in which the pink/punk crest's 3 spikes can flash.
+pub(crate) const CREST_PERMS: [[u8; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// Maps an outfit name (from `scene.toml` / assistant settings) to its numeric skin id (`0..=7`).
+pub(crate) fn skin_id_named(name: &str) -> i32 {
+    match name {
+        "Pink bow" => 1,
+        "Top hat" => 2,
+        "Pink with sunglasses" => 3,
+        "Red cap" => 4,
+        "Peace badge" => 5,
+        "Punk" => 6,
+        "Cowboy" => 7,
+        _ => 0,
+    }
+}
+
+/// The sheep's wool colour for `skin` (`0..=7`).
+pub(crate) fn wool_colour(skin: i32) -> u32 {
+    match skin {
+        3 => 0xff70ed,
+        6 => 0xff80ff,
+        _ => WOOL,
+    }
+}
+
+/// Everything needed to lay out Bellamy's sheep into the leading [`SHEEP_BLOCKS`] of `uHead`.
+/// Shared between the main visualizer scene and the desktop assistant character driver so both
+/// render the exact same sheep geometry, outfits, and crest flashes.
+#[derive(Clone, Copy)]
+pub(crate) struct SheepFrameInput {
+    pub pose: PoseArgs,
+    pub spin: i32,
+    pub tick: i32,
+    pub skin: i32,
+    pub crest_lit: [bool; 3],
+}
+
+/// Packs Bellamy's sheep (clock/wool, body, face, ears, legs, feet, 21 wool puffs, and up to
+/// [`MARKS`] outfit/face marks) into the leading [`SHEEP_FLOATS`] lanes of `values` and `jumps`.
+pub(crate) fn pack_sheep_into(
+    input: &SheepFrameInput,
+    values: &mut [f32],
+    jumps: &mut [f32],
+    mut written: Option<&mut [bool]>,
+) {
+    debug_assert!(values.len() >= SHEEP_FLOATS);
+    debug_assert!(jumps.len() >= SHEEP_FLOATS);
+
+    let mut set_lanes = |block: usize, v: [f32; 4], j: [f32; 4]| {
+        let base = block * 4;
+        values[base..base + 4].copy_from_slice(&v);
+        jumps[base..base + 4].copy_from_slice(&j);
+        if let Some(w) = written.as_deref_mut() {
+            w[base..base + 4].fill(true);
+        }
+    };
+    macro_rules! set {
+        ($block:expr, $v:expr, $jump:expr) => {
+            set_lanes($block, $v, [$jump; 4])
+        };
+    }
+
+    let pose = input.pose;
+    let skin = input.skin;
+    let (x, y) = (pose.x as f32, pose.y as f32);
+    let flag = |bit: i32| if pose.flags & bit != 0 { 1.0 } else { 0.0 };
+
+    set!(
+        blocks::CLOCK,
+        [input.tick as f32, wool_colour(skin) as f32, 0.0, 0.0],
+        0.0
+    );
+    set!(blocks::SHEEP, [x, y, pose.hx as f32, pose.hy as f32], SLIDE);
+    // Tongue and grin never show at the same time.
+    let grin = flag(256);
+    let tongue = if grin > 0.5 { 0.0 } else { flag(16) };
+    let boots = skin == 6 || skin == 7;
+    let boot = match skin {
+        6 => 0xff0080,
+        7 => 0x804000,
+        _ => INK,
+    };
+    set!(
+        blocks::FACE,
+        [tongue, grin, boot as f32, if boots { 1.0 } else { 0.0 }],
+        0.0
+    );
+    let ear_turns = ears(pose.flags);
+    set!(
+        blocks::EARS,
+        [
+            ear_turns[0].cos(),
+            ear_turns[0].sin(),
+            ear_turns[1].cos(),
+            ear_turns[1].sin(),
+        ],
+        ANY
+    );
+
+    // The legs: hip, knee, foot. A leg kicks out on its flag. Otherwise it hangs straight down
+    // while the sheep is in the air and stays planted where it stands while the sheep is on the
+    // ground.
+    const HIP: [f32; 4] = [-15.0, -10.0, 15.0, 10.0];
+    const STAND: [f32; 4] = [-17.0, -10.0, 15.0, 8.0];
+    const KICK: [(i32, f32); 4] = [(512, -8.0), (2048, -8.0), (1024, 8.0), (4096, 8.0)];
+    let mut feet = [0.0; 4];
+    for leg in 0..4 {
+        let top_x = x + HIP[leg];
+        let (knee_x, foot_x, foot_y);
+        if pose.flags & KICK[leg].0 != 0 {
+            knee_x = top_x + KICK[leg].1;
+            foot_x = knee_x;
+            foot_y = y + 30.0;
+        } else if y < 0.0 {
+            knee_x = top_x;
+            foot_x = top_x;
+            foot_y = y + 35.0;
+        } else {
+            foot_x = STAND[leg];
+            foot_y = 35.0;
+            knee_x = ((foot_x + top_x) * 0.5).floor() - (y * 0.5).floor();
+        }
+        let top_y = y + 15.0;
+        let knee_y = ((foot_y + top_y) * 0.5).floor();
+        set!(blocks::LEGS + leg, [top_x, knee_x, knee_y, foot_x], SLIDE);
+        feet[leg] = foot_y;
+    }
+    set!(blocks::FEET, feet, SLIDE);
+
+    // The wool: the spin turns 21 puffs smoothly round the body's ellipse.
+    for (i, (&angle, &rx)) in WOOL_ANGLE.iter().zip(&WOOL_RX).enumerate() {
+        let a = (angle + input.spin) & 511;
+        let px = 30.0 * cos512(a) + x;
+        let py = 15.0 * sin512(a) + y;
+        set!(blocks::WOOL + i, [px, py, rx, 5.0], SLIDE);
+    }
+
+    // The marks of the sheep's face and outfit (see `Mark`). The shader draws them in this
+    // order: the eyes (or the outfit's glasses), the crest and the earring, the hat, bow or badge.
+    let (hx, hy) = (pose.hx as f32, pose.hy as f32);
+    let head = (x - 35.0 + hx, y + hy);
+    let on = |bit: i32| pose.flags & bit != 0;
+    let accent = match skin {
+        3 => 0xff70ed,
+        6 => 0xff0080,
+        7 => 0x804000,
+        _ => INK,
+    };
+    let at = |dx: f32, dy: f32| (x + dx + hx, head.1 + dy);
+    let mut marks: Vec<Mark> = Vec::with_capacity(MARKS);
+    let none = Mark::circle((0.0, 0.0), 0.0);
+
+    // The eyes always take six marks, so that a mark moves between ticks as the same mark.
+    match skin {
+        3 => {
+            // Sunglasses: two flat-topped lenses and their bar.
+            let lens = |dx: f32| Mark {
+                cut: head.1 - 6.2,
+                ..Mark::new(MarkKind::EllipseBelow, at(dx, -4.0), (5.8, 5.8), 0.0)
+            };
+            let grey = 0x858a94;
+            marks.push(lens(-30.0).joined(Join::Start, Paint::Later));
+            marks.push(lens(-40.0).joined(Join::Union, Paint::Flat).colour(grey));
+            marks.push(Mark::segment(at(-46.0, -6.2), at(-22.0, -6.2), 0.65).colour(grey));
+            marks.extend([none; 3].map(Mark::off));
+        }
+        5 => {
+            let grey = 0xcccccc;
+            marks.push(Mark::circle(at(-30.0, -4.0), 4.8).joined(Join::Start, Paint::Later));
+            marks.push(
+                Mark::circle(at(-40.0, -4.0), 4.8)
+                    .joined(Join::Union, Paint::Flat)
+                    .colour(grey),
+            );
+            marks.push(Mark::segment(at(-46.0, -6.0), at(-22.0, -6.0), 0.55).colour(grey));
+            marks.extend([none; 3].map(Mark::off));
+        }
+        _ => {
+            // Each eye: its white, its lid (while half shut), its pupil. A shut eye shows none.
+            for (shut, wide, (half, open), (lid_from, lid_to)) in [
+                (on(1), on(4), (-30.0, -27.0), (-35.0, -24.0)),
+                (on(2), on(8), (-40.0, -43.0), (-45.5, -34.5)),
+            ] {
+                let ex = if wide { open } else { half };
+                let white = Mark::circle(at(ex, -4.0), if wide { 8.5 } else { 5.6 });
+                let lid = Mark::segment(at(lid_from, -6.5), at(lid_to, -6.5), 0.65).colour(INK);
+                let pupil = Mark::circle(at(ex + 0.3, -3.6), 1.1).colour(INK);
+                if shut {
+                    marks.extend([white.off(), lid.off(), pupil.off()]);
+                } else {
+                    marks.extend([white, if wide { lid.off() } else { lid }, pupil]);
+                }
+            }
+        }
+    }
+
+    // The crest and earring of the pink and the punk outfits.
+    if skin == 3 || skin == 6 {
+        let base = (head.0 + 1.0, head.1 - 12.0);
+        let plus = |dx: f32, dy: f32| (base.0 + dx, base.1 + dy);
+        let right = if input.crest_lit[0] { YELLOW } else { accent };
+        let left = if input.crest_lit[1] { YELLOW } else { accent };
+        let middle = if input.crest_lit[2] { YELLOW } else { accent };
+        marks.push(Mark::segment(base, plus(4.0, -10.0), 0.75).colour(right));
+        marks.push(Mark::segment(base, plus(-3.0, -12.0), 0.75).colour(left));
+        marks.push(Mark::segment(base, plus(1.0, -16.0), 0.75).colour(middle));
+        if skin == 6 {
+            marks.push(Mark::segment(plus(4.0, -10.0), plus(8.0, -6.0), 0.75).colour(right));
+            marks.push(Mark::segment(plus(-3.0, -12.0), plus(-6.0, -7.0), 0.75).colour(left));
+        }
+        // The earring hangs from the left ear and swings back by a third of its turn. Its two
+        // bars are turned back into the canvas through the ear's turn and its own.
+        let ear = ear_turns[1];
+        let ear_pivot = (head.0 - 3.5, head.1 - 11.2);
+        let attach = (head.0 - 18.8, head.1 - 7.5);
+        let swing = -ear / 1.05 * 0.35;
+        let place = |p: (f32, f32)| unturn(unturn(p, attach, swing), ear_pivot, ear);
+        let gold = 0xffeb0d;
+        let rel = |dx: f32, dy: f32| place((attach.0 + dx, attach.1 + dy));
+        marks.push(
+            Mark::segment(rel(0.0, 0.0), rel(0.0, 5.8), 0.85).joined(Join::Start, Paint::Later),
+        );
+        marks.push(
+            Mark::segment(rel(-1.2, 5.5), rel(1.5, 5.5), 0.85)
+                .joined(Join::Union, Paint::Flat)
+                .colour(gold),
+        );
+    }
+
+    // The hat, the bow or the badge.
+    let crown = x - 34.0 + hx;
+    let flip = on(128);
+    match skin {
+        1 => {
+            // The bow turns on the flip flag every other two ticks.
+            let c = (crown, head.1 - 16.0);
+            let turned = flip && (input.tick & 2) == 0;
+            let wings = if turned {
+                [(c.0, c.1 - 9.0), (c.0, c.1 + 9.0)]
+            } else {
+                [(c.0 - 9.0, c.1), (c.0 + 9.0, c.1)]
+            };
+            let bow = |b: (f32, f32)| Mark::new(MarkKind::Triangle, c, b, 3.0);
+            marks.push(bow(wings[0]).joined(Join::Start, Paint::Later));
+            marks.push(bow(wings[1]).joined(Join::Union, Paint::Later));
+            marks.push(
+                Mark::circle(c, 2.2)
+                    .joined(Join::Union, Paint::Grain)
+                    .colour(0xff99a8),
+            );
+        }
+        2 => {
+            let hat = |cy: f32, half: (f32, f32)| {
+                Mark::new(MarkKind::Box, (crown, head.1 + cy), half, 0.0)
+            };
+            marks.push(hat(-23.0, (8.5, 9.0)).joined(Join::Start, Paint::Later));
+            marks.push(
+                hat(-13.5, (17.0, 1.2))
+                    .joined(Join::Union, Paint::Flat)
+                    .colour(INK),
+            );
+            marks.push(hat(-15.8, (8.5, 1.25)).colour(0xe03d33));
+        }
+        4 => {
+            let dome = Mark {
+                cut: head.1 - 12.2,
+                ..Mark::new(MarkKind::EllipseAbove, at(-33.5, -13.0), (11.2, 7.5), 0.0)
+            };
+            let visor = if flip {
+                Mark::segment(at(-30.0, -13.2), at(-13.5, -11.0), 1.4)
+            } else {
+                Mark::segment(at(-37.0, -13.2), at(-53.5, -11.0), 1.4)
+            };
+            marks.push(dome.joined(Join::Start, Paint::Later));
+            marks.push(visor.joined(Join::Union, Paint::Grain).colour(0xf02929));
+        }
+        5 => {
+            let c = (x + 20.0, y - 3.0);
+            let plus = |dx: f32, dy: f32| (c.0 + dx, c.1 + dy);
+            marks.push(Mark::circle(c, 5.6));
+            marks.push(
+                Mark::segment(plus(0.0, -5.2), plus(0.0, 5.2), 0.65)
+                    .joined(Join::Start, Paint::Later),
+            );
+            marks.push(
+                Mark::segment(plus(0.0, -1.0), plus(3.8, 3.5), 0.65)
+                    .joined(Join::Union, Paint::Later),
+            );
+            marks.push(
+                Mark::segment(plus(0.0, -1.0), plus(-3.8, 3.5), 0.65)
+                    .joined(Join::Union, Paint::Flat)
+                    .colour(INK),
+            );
+        }
+        7 => {
+            let c = (crown, head.1 - 13.0);
+            let dome = Mark {
+                cut: head.1 - 12.5,
+                ..Mark::new(MarkKind::EllipseAbove, c, (11.2, 14.5), 0.0)
+            };
+            let dent = Mark::circle((crown, head.1 - 28.0), 2.8);
+            let tip = if flip { 3.0 } else { -3.0 };
+            let brim = |from: f32, to: f32, rise: f32| {
+                Mark::segment(
+                    (crown + from, c.1 - 0.5),
+                    (crown + to, c.1 - 0.5 + rise),
+                    1.3,
+                )
+            };
+            let brown = 0x8c470a;
+            marks.push(dome.joined(Join::Start, Paint::Later));
+            marks.push(dent.joined(Join::Cut, Paint::Later));
+            marks.push(brim(-10.0, -25.0, tip).joined(Join::Union, Paint::Later));
+            marks.push(brim(10.0, 25.0, tip).joined(Join::Union, Paint::Later));
+            marks.push(
+                brim(-10.5, 10.5, 0.0)
+                    .joined(Join::Union, Paint::Grain)
+                    .colour(brown),
+            );
+            // The band stays within the dome.
+            marks.push(
+                Mark::segment(
+                    (crown - 10.5, head.1 - 14.8),
+                    (crown + 10.5, head.1 - 14.8),
+                    0.8,
+                )
+                .joined(Join::Start, Paint::Later),
+            );
+            marks.push(
+                Mark::segment(
+                    (crown - 4.5, head.1 - 24.0),
+                    (crown - 6.5, head.1 - 20.0),
+                    0.75,
+                )
+                .joined(Join::Union, Paint::Later),
+            );
+            marks.push(dome.joined(Join::Within, Paint::Later));
+            marks.push(dent.joined(Join::Cut, Paint::Flat).colour(0x522400));
+        }
+        _ => {}
+    }
+    assert!(marks.len() <= MARKS, "{} marks", marks.len());
+
+    // The box they are all in.
+    let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+    for (i, mark) in marks.iter().take(MARKS).enumerate() {
+        let reach = match mark.kind {
+            MarkKind::Box | MarkKind::EllipseAbove | MarkKind::EllipseBelow => {
+                mark.b.0.max(mark.b.1) + mark.r
+            }
+            MarkKind::Triangle => (mark.b.0 - mark.a.0).hypot(mark.b.1 - mark.a.1) + mark.r,
+            _ => mark.r,
+        } + 1.0;
+        if mark.code_on() {
+            for p in [mark.a, mark.b] {
+                lo = (lo.0.min(p.0 - reach), lo.1.min(p.1 - reach));
+                hi = (hi.0.max(p.0 + reach), hi.1.max(p.1 + reach));
+            }
+            let block = blocks::MARKS + 2 * i;
+            set!(block, [mark.a.0, mark.a.1, mark.b.0, mark.b.1], SLIDE);
+            // The code and the colour are words. They are never drawn between two ticks.
+            set_lanes(
+                block + 1,
+                [mark.r, mark.cut, mark.code(), mark.colour as f32],
+                [SLIDE, SLIDE, 0.0, 0.0],
+            );
+        }
+    }
+    if lo.0 > hi.0 {
+        (lo, hi) = ((0.0, 0.0), (0.0, 0.0));
+    }
+    set!(blocks::MARKS_BOX, [lo.0, lo.1, hi.0, hi.1], ANY);
+}
+
+/// Allocates and packs the [`SHEEP_FLOATS`] uniform blocks and jump thresholds for a standalone
+/// sheep pass (used by the desktop assistant's `BellamyDriver`).
+pub(crate) fn pack_sheep_blocks(input: &SheepFrameInput) -> (Vec<f32>, Vec<f32>) {
+    let mut values = vec![0.0; SHEEP_FLOATS];
+    let mut jumps = vec![0.0; SHEEP_FLOATS];
+    pack_sheep_into(input, &mut values, &mut jumps, None);
+    (values, jumps)
+}
+
 /// The values of one tick and how far each may move from one tick to the next and still be drawn
 /// between them. A value that moves further jumps. Lanes that were not written in both ticks never
 /// interpolate, so props never flash back toward the origin when turning on or off.
@@ -1103,11 +1499,7 @@ impl BellamyState {
         out[blocks::CANVAS * 4..blocks::CANVAS * 4 + 4]
             .copy_from_slice(&[self.w, self.h, self.night, dusk]);
         out[blocks::CLOCK * 4] = self.time as f32 + alpha;
-        out[blocks::CLOCK * 4 + 1] = match prm(ctx, PM_SKIN).round() as i32 {
-            3 => 0xff70ed,
-            6 => 0xff80ff,
-            _ => WOOL,
-        } as f32;
+        out[blocks::CLOCK * 4 + 1] = wool_colour(prm(ctx, PM_SKIN).round() as i32) as f32;
         out
     }
 
@@ -1302,16 +1694,8 @@ impl BellamyState {
         // random non-repeating order across three consecutive beats.
         let started_pose7 = self.ps.pose == 7 && (was_pose != 7 || self.ps.timer == 20);
         if started_pose7 && self.crest_step >= 3 {
-            const PERMS: [[u8; 3]; 6] = [
-                [0, 1, 2],
-                [0, 2, 1],
-                [1, 0, 2],
-                [1, 2, 0],
-                [2, 0, 1],
-                [2, 1, 0],
-            ];
-            let perm = (rv_hash2(dance_seed, 0x0c7e_5703) as usize) % PERMS.len();
-            self.crest_order = PERMS[perm];
+            let perm = (rv_hash2(dance_seed, 0x0c7e_5703) as usize) % CREST_PERMS.len();
+            self.crest_order = CREST_PERMS[perm];
             self.crest_step = 0;
             self.crest_lit = 5;
             self.crest_wait = 0;
@@ -1395,326 +1779,34 @@ impl BellamyState {
 
     /// `drawSheep`: the legs, the wool, the head's offsets and the expression.
     fn sheep(&self, out: &mut Out, pose: PoseArgs, spin: i32, skin: i32) {
-        let (x, y) = (pose.x as f32, pose.y as f32);
-        let flag = |bit: i32| if pose.flags & bit != 0 { 1.0 } else { 0.0 };
-        out.set(blocks::SHEEP, [x, y, pose.hx as f32, pose.hy as f32], SLIDE);
-        // Tongue and grin never show at the same time.
-        let grin = flag(256);
-        let tongue = if grin > 0.5 { 0.0 } else { flag(16) };
-        let boots = skin == 6 || skin == 7;
-        let boot = match skin {
-            6 => 0xff0080,
-            7 => 0x804000,
-            _ => INK,
-        };
-        out.set(
-            blocks::FACE,
-            [tongue, grin, boot as f32, if boots { 1.0 } else { 0.0 }],
-            0.0,
-        );
-        let ears = ears(pose.flags);
-        out.set(
-            blocks::EARS,
-            [ears[0].cos(), ears[0].sin(), ears[1].cos(), ears[1].sin()],
-            ANY,
-        );
-
-        // The legs: hip, knee, foot. A leg kicks out on its flag. Otherwise it hangs straight down
-        // while the sheep is in the air and stays planted where it stands while the sheep is on the
-        // ground.
-        const HIP: [f32; 4] = [-15.0, -10.0, 15.0, 10.0];
-        const STAND: [f32; 4] = [-17.0, -10.0, 15.0, 8.0];
-        const KICK: [(i32, f32); 4] = [(512, -8.0), (2048, -8.0), (1024, 8.0), (4096, 8.0)];
-        let mut feet = [0.0; 4];
-        for leg in 0..4 {
-            let top_x = x + HIP[leg];
-            let (knee_x, foot_x, foot_y);
-            if pose.flags & KICK[leg].0 != 0 {
-                knee_x = top_x + KICK[leg].1;
-                foot_x = knee_x;
-                foot_y = y + 30.0;
-            } else if y < 0.0 {
-                knee_x = top_x;
-                foot_x = top_x;
-                foot_y = y + 35.0;
-            } else {
-                foot_x = STAND[leg];
-                foot_y = 35.0;
-                knee_x = ((foot_x + top_x) * 0.5).floor() - (y * 0.5).floor();
-            }
-            let top_y = y + 15.0;
-            let knee_y = ((foot_y + top_y) * 0.5).floor();
-            out.set(blocks::LEGS + leg, [top_x, knee_x, knee_y, foot_x], SLIDE);
-            feet[leg] = foot_y;
-        }
-        out.set(blocks::FEET, feet, SLIDE);
-
-        // The wool: the spin turns 21 puffs smoothly round the body's ellipse.
-        for (i, (&angle, &rx)) in WOOL_ANGLE.iter().zip(&WOOL_RX).enumerate() {
-            let a = (angle + spin) & 511;
-            let px = 30.0 * cos512(a) + x;
-            let py = 15.0 * sin512(a) + y;
-            out.set(blocks::WOOL + i, [px, py, rx, 5.0], SLIDE);
-        }
-
-        self.marks(out, pose, skin);
-    }
-
-    /// The marks of the sheep's face and outfit (see [`Mark`]). The shader draws them in this
-    /// order: the eyes (or the outfit's glasses), the crest and the earring, the hat, bow or badge.
-    fn marks(&self, out: &mut Out, pose: PoseArgs, skin: i32) {
-        let (x, y) = (pose.x as f32, pose.y as f32);
-        let (hx, hy) = (pose.hx as f32, pose.hy as f32);
-        let head = (x - 35.0 + hx, y + hy);
         let on = |bit: i32| pose.flags & bit != 0;
-        let accent = match skin {
-            3 => 0xff70ed,
-            6 => 0xff0080,
-            7 => 0x804000,
-            _ => INK,
-        };
-        let at = |dx: f32, dy: f32| (x + dx + hx, head.1 + dy);
-        let mut marks: Vec<Mark> = Vec::with_capacity(MARKS);
-        let none = Mark::circle((0.0, 0.0), 0.0);
-
-        // The eyes always take six marks, so that a mark moves between ticks as the same mark.
-        match skin {
-            3 => {
-                // Sunglasses: two flat-topped lenses and their bar.
-                let lens = |dx: f32| Mark {
-                    cut: head.1 - 6.2,
-                    ..Mark::new(MarkKind::EllipseBelow, at(dx, -4.0), (5.8, 5.8), 0.0)
-                };
-                let grey = 0x858a94;
-                marks.push(lens(-30.0).joined(Join::Start, Paint::Later));
-                marks.push(lens(-40.0).joined(Join::Union, Paint::Flat).colour(grey));
-                marks.push(Mark::segment(at(-46.0, -6.2), at(-22.0, -6.2), 0.65).colour(grey));
-                marks.extend([none; 3].map(Mark::off));
-            }
-            5 => {
-                let grey = 0xcccccc;
-                marks.push(Mark::circle(at(-30.0, -4.0), 4.8).joined(Join::Start, Paint::Later));
-                marks.push(
-                    Mark::circle(at(-40.0, -4.0), 4.8)
-                        .joined(Join::Union, Paint::Flat)
-                        .colour(grey),
-                );
-                marks.push(Mark::segment(at(-46.0, -6.0), at(-22.0, -6.0), 0.55).colour(grey));
-                marks.extend([none; 3].map(Mark::off));
-            }
-            _ => {
-                // Each eye: its white, its lid (while half shut), its pupil. A shut eye shows none.
-                for (shut, wide, (half, open), (lid_from, lid_to)) in [
-                    (on(1), on(4), (-30.0, -27.0), (-35.0, -24.0)),
-                    (on(2), on(8), (-40.0, -43.0), (-45.5, -34.5)),
-                ] {
-                    let ex = if wide { open } else { half };
-                    let white = Mark::circle(at(ex, -4.0), if wide { 8.5 } else { 5.6 });
-                    let lid = Mark::segment(at(lid_from, -6.5), at(lid_to, -6.5), 0.65).colour(INK);
-                    let pupil = Mark::circle(at(ex + 0.3, -3.6), 1.1).colour(INK);
-                    if shut {
-                        marks.extend([white.off(), lid.off(), pupil.off()]);
-                    } else {
-                        marks.extend([white, if wide { lid.off() } else { lid }, pupil]);
-                    }
-                }
-            }
-        }
-
-        // The crest of the pink and the punk outfits turns yellow on UFO shock (both eyes wide),
-        // or flashes each of its 3 spikes once in random order on 3 consecutive beats during the
-        // wink/crest action (`pose == 7`).
-        if skin == 3 || skin == 6 {
-            let base = (head.0 + 1.0, head.1 - 12.0);
-            let plus = |dx: f32, dy: f32| (base.0 + dx, base.1 + dy);
-            let (right_lit, left_lit, mid_lit) = if on(4) && on(8) {
-                (true, true, true)
-            } else if self.crest_step < 3 {
-                let active = if self.crest_lit > 0 {
-                    Some(self.crest_order[self.crest_step])
-                } else {
-                    None
-                };
-                (active == Some(0), active == Some(1), active == Some(2))
-            } else if self.ps.pose == 7 {
-                (false, false, false)
+        let crest_lit = if on(4) && on(8) {
+            [true, true, true]
+        } else if self.crest_step < 3 {
+            let active = if self.crest_lit > 0 {
+                Some(self.crest_order[self.crest_step])
             } else {
-                (on(8), on(4), false)
+                None
             };
-            let right = if right_lit { YELLOW } else { accent };
-            let left = if left_lit { YELLOW } else { accent };
-            let middle = if mid_lit { YELLOW } else { accent };
-            marks.push(Mark::segment(base, plus(4.0, -10.0), 0.75).colour(right));
-            marks.push(Mark::segment(base, plus(-3.0, -12.0), 0.75).colour(left));
-            marks.push(Mark::segment(base, plus(1.0, -16.0), 0.75).colour(middle));
-            if skin == 6 {
-                marks.push(Mark::segment(plus(4.0, -10.0), plus(8.0, -6.0), 0.75).colour(right));
-                marks.push(Mark::segment(plus(-3.0, -12.0), plus(-6.0, -7.0), 0.75).colour(left));
-            }
-            // The earring hangs from the left ear and swings back by a third of its turn. Its two
-            // bars are turned back into the canvas through the ear's turn and its own.
-            let ear = ears(pose.flags)[1];
-            let ear_pivot = (head.0 - 3.5, head.1 - 11.2);
-            let attach = (head.0 - 18.8, head.1 - 7.5);
-            let swing = -ear / 1.05 * 0.35;
-            let place = |p: (f32, f32)| unturn(unturn(p, attach, swing), ear_pivot, ear);
-            let gold = 0xffeb0d;
-            let rel = |dx: f32, dy: f32| place((attach.0 + dx, attach.1 + dy));
-            marks.push(
-                Mark::segment(rel(0.0, 0.0), rel(0.0, 5.8), 0.85).joined(Join::Start, Paint::Later),
-            );
-            marks.push(
-                Mark::segment(rel(-1.2, 5.5), rel(1.5, 5.5), 0.85)
-                    .joined(Join::Union, Paint::Flat)
-                    .colour(gold),
-            );
-        }
-
-        // The hat, the bow or the badge.
-        let crown = x - 34.0 + hx;
-        let flip = on(128);
-        match skin {
-            1 => {
-                // The bow turns on the flip flag every other two ticks.
-                let c = (crown, head.1 - 16.0);
-                let turned = flip && (self.time & 2) == 0;
-                let wings = if turned {
-                    [(c.0, c.1 - 9.0), (c.0, c.1 + 9.0)]
-                } else {
-                    [(c.0 - 9.0, c.1), (c.0 + 9.0, c.1)]
-                };
-                let bow = |b: (f32, f32)| Mark::new(MarkKind::Triangle, c, b, 3.0);
-                marks.push(bow(wings[0]).joined(Join::Start, Paint::Later));
-                marks.push(bow(wings[1]).joined(Join::Union, Paint::Later));
-                marks.push(
-                    Mark::circle(c, 2.2)
-                        .joined(Join::Union, Paint::Grain)
-                        .colour(0xff99a8),
-                );
-            }
-            2 => {
-                let hat = |cy: f32, half: (f32, f32)| {
-                    Mark::new(MarkKind::Box, (crown, head.1 + cy), half, 0.0)
-                };
-                marks.push(hat(-23.0, (8.5, 9.0)).joined(Join::Start, Paint::Later));
-                marks.push(
-                    hat(-13.5, (17.0, 1.2))
-                        .joined(Join::Union, Paint::Flat)
-                        .colour(INK),
-                );
-                marks.push(hat(-15.8, (8.5, 1.25)).colour(0xe03d33));
-            }
-            4 => {
-                let dome = Mark {
-                    cut: head.1 - 12.2,
-                    ..Mark::new(MarkKind::EllipseAbove, at(-33.5, -13.0), (11.2, 7.5), 0.0)
-                };
-                let visor = if flip {
-                    Mark::segment(at(-30.0, -13.2), at(-13.5, -11.0), 1.4)
-                } else {
-                    Mark::segment(at(-37.0, -13.2), at(-53.5, -11.0), 1.4)
-                };
-                marks.push(dome.joined(Join::Start, Paint::Later));
-                marks.push(visor.joined(Join::Union, Paint::Grain).colour(0xf02929));
-            }
-            5 => {
-                let c = (x + 20.0, y - 3.0);
-                let plus = |dx: f32, dy: f32| (c.0 + dx, c.1 + dy);
-                marks.push(Mark::circle(c, 5.6));
-                marks.push(
-                    Mark::segment(plus(0.0, -5.2), plus(0.0, 5.2), 0.65)
-                        .joined(Join::Start, Paint::Later),
-                );
-                marks.push(
-                    Mark::segment(plus(0.0, -1.0), plus(3.8, 3.5), 0.65)
-                        .joined(Join::Union, Paint::Later),
-                );
-                marks.push(
-                    Mark::segment(plus(0.0, -1.0), plus(-3.8, 3.5), 0.65)
-                        .joined(Join::Union, Paint::Flat)
-                        .colour(INK),
-                );
-            }
-            7 => {
-                let c = (crown, head.1 - 13.0);
-                let dome = Mark {
-                    cut: head.1 - 12.5,
-                    ..Mark::new(MarkKind::EllipseAbove, c, (11.2, 14.5), 0.0)
-                };
-                let dent = Mark::circle((crown, head.1 - 28.0), 2.8);
-                let tip = if flip { 3.0 } else { -3.0 };
-                let brim = |from: f32, to: f32, rise: f32| {
-                    Mark::segment(
-                        (crown + from, c.1 - 0.5),
-                        (crown + to, c.1 - 0.5 + rise),
-                        1.3,
-                    )
-                };
-                let brown = 0x8c470a;
-                marks.push(dome.joined(Join::Start, Paint::Later));
-                marks.push(dent.joined(Join::Cut, Paint::Later));
-                marks.push(brim(-10.0, -25.0, tip).joined(Join::Union, Paint::Later));
-                marks.push(brim(10.0, 25.0, tip).joined(Join::Union, Paint::Later));
-                marks.push(
-                    brim(-10.5, 10.5, 0.0)
-                        .joined(Join::Union, Paint::Grain)
-                        .colour(brown),
-                );
-                // The band stays within the dome.
-                marks.push(
-                    Mark::segment(
-                        (crown - 10.5, head.1 - 14.8),
-                        (crown + 10.5, head.1 - 14.8),
-                        0.8,
-                    )
-                    .joined(Join::Start, Paint::Later),
-                );
-                marks.push(
-                    Mark::segment(
-                        (crown - 4.5, head.1 - 24.0),
-                        (crown - 6.5, head.1 - 20.0),
-                        0.75,
-                    )
-                    .joined(Join::Union, Paint::Later),
-                );
-                marks.push(dome.joined(Join::Within, Paint::Later));
-                marks.push(dent.joined(Join::Cut, Paint::Flat).colour(0x522400));
-            }
-            _ => {}
-        }
-        assert!(marks.len() <= MARKS, "{} marks", marks.len());
-
-        // The box they are all in.
-        let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
-        for (i, mark) in marks.iter().take(MARKS).enumerate() {
-            let reach = match mark.kind {
-                MarkKind::Box | MarkKind::EllipseAbove | MarkKind::EllipseBelow => {
-                    mark.b.0.max(mark.b.1) + mark.r
-                }
-                MarkKind::Triangle => (mark.b.0 - mark.a.0).hypot(mark.b.1 - mark.a.1) + mark.r,
-                _ => mark.r,
-            } + 1.0;
-            if mark.code_on() {
-                for p in [mark.a, mark.b] {
-                    lo = (lo.0.min(p.0 - reach), lo.1.min(p.1 - reach));
-                    hi = (hi.0.max(p.0 + reach), hi.1.max(p.1 + reach));
-                }
-                let block = blocks::MARKS + 2 * i;
-                out.set(block, [mark.a.0, mark.a.1, mark.b.0, mark.b.1], SLIDE);
-                out.set(
-                    block + 1,
-                    [mark.r, mark.cut, mark.code(), mark.colour as f32],
-                    SLIDE,
-                );
-                // The code and the colour are words. They are never drawn between two ticks.
-                out.jumps[(block + 1) * 4 + 2] = 0.0;
-                out.jumps[(block + 1) * 4 + 3] = 0.0;
-            }
-        }
-        if lo.0 > hi.0 {
-            (lo, hi) = ((0.0, 0.0), (0.0, 0.0));
-        }
-        out.set(blocks::MARKS_BOX, [lo.0, lo.1, hi.0, hi.1], ANY);
+            [active == Some(0), active == Some(1), active == Some(2)]
+        } else if self.ps.pose == 7 {
+            [false, false, false]
+        } else {
+            [on(8), on(4), false]
+        };
+        let input = SheepFrameInput {
+            pose,
+            spin,
+            tick: self.time,
+            skin,
+            crest_lit,
+        };
+        pack_sheep_into(
+            &input,
+            &mut out.values[..SHEEP_FLOATS],
+            &mut out.jumps[..SHEEP_FLOATS],
+            Some(&mut out.written[..SHEEP_FLOATS]),
+        );
     }
 
     /// `drawWalkSpot`: the walk starts, the spot on the grass, and the background sheep's hops on
@@ -2400,7 +2492,7 @@ mod tests {
                     flags,
                     ..PoseArgs::default()
                 };
-                state.marks(&mut out, pose, skin);
+                state.sheep(&mut out, pose, 0, skin);
                 let box_ = &out.values[blocks::MARKS_BOX * 4..blocks::MARKS_BOX * 4 + 4];
                 assert!(box_[0] <= box_[2] && box_[1] <= box_[3], "skin {skin}");
             }

@@ -106,6 +106,10 @@ class Character {
   Future<void> setIdleOn(bool on) =>
       _command(CharacterCommandSetIdleOn(on: on));
 
+  /// Switch the character's outfit/skin by name.
+  Future<void> setSkin(String skin) =>
+      _command(CharacterCommandSetSkin(skin: skin));
+
   /// Make the character visible.
   Future<void> show() => _command(const CharacterCommandShow());
 

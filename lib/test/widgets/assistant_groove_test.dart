@@ -374,6 +374,8 @@ void main() {
             state: CharacterState.idle,
             visible: false,
             idleOn: true,
+            blocks: const [],
+            jumps: const [],
           ),
         );
         expect(reported, [true, false, true, false]);
@@ -394,6 +396,8 @@ void main() {
             state: CharacterState.idle,
             visible: true,
             idleOn: true,
+            blocks: const [],
+            jumps: const [],
           ),
         );
         expect(reported, [true, false, true, false, true]);

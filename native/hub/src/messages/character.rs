@@ -98,6 +98,8 @@ pub enum CharacterCommand {
     },
     /// Whether the character lives its idle life when the queue is empty.
     SetIdleOn { on: bool },
+    /// Switch the character's outfit/skin by name.
+    SetSkin { skin: String },
     /// Make the character visible.
     Show,
     /// Hide the character.
@@ -210,4 +212,6 @@ pub struct CharacterFrameSignal {
     pub state: CharacterState,
     pub visible: bool,
     pub idle_on: bool,
+    pub blocks: Vec<f32>,
+    pub jumps: Vec<f32>,
 }

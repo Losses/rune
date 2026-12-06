@@ -7,7 +7,8 @@
 use anyhow::{Result, bail, ensure};
 
 use crate::scene::builtin_states::bellamy::{
-    CLOCK, Dance, PoseArgs, PoseState, ears, step_pose, step_spin,
+    CLOCK, CREST_PERMS, Dance, PoseArgs, PoseState, SheepFrameInput, ears, pack_sheep_blocks,
+    skin_id_named, step_pose, step_spin,
 };
 
 use super::catalog::{AnimationKind, AnimationSpec};
@@ -47,27 +48,15 @@ enum Started {
     Expression(Expression),
 }
 
-/// Bit flags extending the pose machine's lower 13 bits (`0x0001..0x1000`) to drive the three
-/// crest spikes of the pink and punk outfits independently during `Wink` (`pose == 7`).
-const CREST_OVERRIDE_FLAG: i32 = 1 << 13;
-const CREST_RIGHT_FLAG: i32 = 1 << 14;
-const CREST_LEFT_FLAG: i32 = 1 << 15;
-const CREST_MID_FLAG: i32 = 1 << 16;
-
-const CREST_PERMS: [[u8; 3]; 6] = [
-    [0, 1, 2],
-    [0, 2, 1],
-    [1, 0, 2],
-    [1, 2, 0],
-    [2, 0, 1],
-    [2, 1, 0],
-];
-
 /// Bellamy's pose machine driven by requests instead of music.
 #[derive(Default)]
 pub struct BellamyDriver {
     ps: PoseState,
     time: i32,
+    skin: i32,
+    last_args: PoseArgs,
+    last_spin: i32,
+    last_crest_lit: [bool; 3],
     frame: Frame,
     started: Option<Started>,
     crest_order: [u8; 3],
@@ -174,31 +163,37 @@ impl Driver for BellamyDriver {
     fn tick(&mut self) -> Frame {
         self.time = (self.time + 1) % CLOCK;
         let pose_before = self.ps.pose;
-        let mut args = step_pose(&mut self.ps, self.time, Dance::default());
-        if self.crest_active {
-            if pose_before == 7 && self.crest_elapsed < 21 {
-                let slot = (self.crest_elapsed / 7) as usize;
-                let in_slot = self.crest_elapsed % 7;
-                args.flags |= CREST_OVERRIDE_FLAG;
-                if in_slot < 5 {
-                    args.flags |= match self.crest_order[slot] {
-                        0 => CREST_RIGHT_FLAG,
-                        1 => CREST_LEFT_FLAG,
-                        _ => CREST_MID_FLAG,
-                    };
-                }
-                self.crest_elapsed += 1;
-                if self.crest_elapsed >= 21 {
-                    self.crest_active = false;
-                }
+        let args = step_pose(&mut self.ps, self.time, Dance::default());
+        let crest_lit = if args.flags & 4 != 0 && args.flags & 8 != 0 {
+            [true, true, true]
+        } else if self.crest_active && pose_before == 7 && self.crest_elapsed < 21 {
+            let slot = (self.crest_elapsed / 7) as usize;
+            let in_slot = self.crest_elapsed % 7;
+            let active = if in_slot < 5 {
+                Some(self.crest_order[slot])
             } else {
+                None
+            };
+            self.crest_elapsed += 1;
+            if self.crest_elapsed >= 21 {
                 self.crest_active = false;
             }
-        }
+            [active == Some(0), active == Some(1), active == Some(2)]
+        } else {
+            self.crest_active = false;
+            if pose_before == 7 {
+                [false, false, false]
+            } else {
+                [args.flags & 8 != 0, args.flags & 4 != 0, false]
+            }
+        };
         let spin = self.ps.spin;
         self.ps.spin = step_spin(spin);
-        self.frame = frame_of(args, spin);
-        self.frame
+        self.last_args = args;
+        self.last_spin = spin;
+        self.last_crest_lit = crest_lit;
+        self.frame = frame_of(args, spin, self.time, self.skin, crest_lit);
+        self.frame.clone()
     }
 
     fn walk(&mut self) {
@@ -255,9 +250,28 @@ impl Driver for BellamyDriver {
     fn sleeping(&self) -> bool {
         self.ps.pose == 5
     }
+
+    fn set_skin(&mut self, skin: &str) -> Option<Frame> {
+        self.skin = skin_id_named(skin);
+        self.frame = frame_of(
+            self.last_args,
+            self.last_spin,
+            self.time,
+            self.skin,
+            self.last_crest_lit,
+        );
+        Some(self.frame.clone())
+    }
 }
 
-fn frame_of(args: PoseArgs, spin: i32) -> Frame {
+fn frame_of(args: PoseArgs, spin: i32, tick: i32, skin: i32, crest_lit: [bool; 3]) -> Frame {
+    let (blocks, jumps) = pack_sheep_blocks(&SheepFrameInput {
+        pose: args,
+        spin,
+        tick,
+        skin,
+        crest_lit,
+    });
     Frame {
         x: args.x as f32,
         y: args.y as f32,
@@ -266,6 +280,8 @@ fn frame_of(args: PoseArgs, spin: i32) -> Frame {
         flags: args.flags,
         ears: ears(args.flags),
         spin,
+        blocks,
+        jumps,
     }
 }
 
@@ -417,19 +433,19 @@ mod tests {
     #[test]
     fn wink_flashes_all_three_crest_spikes_in_random_non_repeating_order() {
         let mut driver = driver();
+        driver.set_skin("Pink with sunglasses");
         let mut orders = std::collections::BTreeSet::new();
         for _ in 0..12 {
             driver.start(&spec("Wink"));
             let mut order = Vec::new();
             let mut last_spike = None;
             for _ in 0..21 {
-                let flags = driver.tick().flags;
-                assert_ne!(flags & CREST_OVERRIDE_FLAG, 0);
-                let spike = match (
-                    flags & CREST_RIGHT_FLAG != 0,
-                    flags & CREST_LEFT_FLAG != 0,
-                    flags & CREST_MID_FLAG != 0,
-                ) {
+                let frame = driver.tick();
+                // Marks 6, 7, 8 are the right, left, and middle crest spikes; lane 3 of each
+                // mark's second vec4 holds its packed RGB colour (0xffff00 when lit).
+                let lit =
+                    |mark: usize| frame.blocks[(32 + 2 * mark + 1) * 4 + 3] == 0xffff00 as f32;
+                let spike = match (lit(6), lit(7), lit(8)) {
                     (true, false, false) => Some(0u8),
                     (false, true, false) => Some(1u8),
                     (false, false, true) => Some(2u8),
@@ -453,6 +469,18 @@ mod tests {
             orders.len() > 1,
             "expected varied random crest orders across runs, got {orders:?}"
         );
+    }
+
+    #[test]
+    fn set_skin_repacks_the_wool_and_marks_immediately() {
+        let mut driver = driver();
+        let classic = driver.tick();
+        assert_eq!(classic.blocks[4 + 1], 0xfffaeb as f32);
+        let punk = driver.set_skin("Punk").unwrap();
+        assert_eq!(punk.blocks[4 + 1], 0xff80ff as f32);
+        // Punk wears spurred magenta boots.
+        assert_eq!(punk.blocks[3 * 4 + 2], 0xff0080 as f32);
+        assert_eq!(punk.blocks[3 * 4 + 3], 1.0);
     }
 
     #[test]

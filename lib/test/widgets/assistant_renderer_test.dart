@@ -23,6 +23,8 @@ CharacterFrameSignal _frame({int facing = -1, bool visible = true}) =>
       state: CharacterState.idle,
       visible: visible,
       idleOn: true,
+      blocks: const [],
+      jumps: const [],
     );
 
 Character _character({
