@@ -1,7 +1,8 @@
 //! The songs liked in a streaming service's library, kept on this device in the library's records
 //! folder (see `device_records`), as Rune's playlists and mixes are. Liking and unliking in Rune
-//! change this store only: nothing Rune does writes to the service's account. What the service
-//! has liked comes in once (see `RuneLikes::imported`).
+//! change this store only: nothing is written to the service's account but by a sync the user
+//! asks for (see `apple_music_sync`). What the service has liked comes in once (see
+//! `RuneLikes::imported`).
 //!
 //! A song is named by the service's key of it, never by the id the UI knows it by: those are
 //! given afresh each time the app runs. A like belongs to the song, not to one copy of it: a song
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::service::device_records::{DeviceStore, StoredRecord};
+use crate::service::device_records::{DeviceStore, StoredRecord, WriteFence};
 
 /// The file of a library's records folder that holds its liked songs.
 pub(crate) const LIKES_FILE: &str = "likes.json";
@@ -51,6 +52,9 @@ pub(crate) struct RuneLikes {
     store: DeviceStore<StoredLike>,
     /// See `IMPORTED_EXTENSION`.
     imported_marker: PathBuf,
+    /// Runs, in a test, before a sync sets likes (see `set_many_unless_changed`).
+    #[cfg(test)]
+    before_set: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl RuneLikes {
@@ -68,7 +72,22 @@ impl RuneLikes {
         Self {
             imported_marker: path.with_extension(IMPORTED_EXTENSION),
             store: store(path),
+            #[cfg(test)]
+            before_set: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Runs `before` before each later setting of likes by a sync (see
+    /// `set_many_unless_changed`).
+    #[cfg(test)]
+    pub(crate) fn before_set(&self, before: Option<Box<dyn FnMut() + Send>>) {
+        *self.before_set.lock().unwrap() = before;
+    }
+
+    /// The store the likes are kept in, which a test holds to make a write wait.
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &DeviceStore<StoredLike> {
+        &self.store
     }
 
     /// Reads the file from now on (see `DeviceStore::release`).
@@ -122,57 +141,88 @@ impl RuneLikes {
     /// counts once its song is known by more keys; one that is so already stays where it is.
     pub(crate) async fn set_liked<K: AsRef<str>>(&self, keys: &[K], liked: bool) -> Result<()> {
         let keys: Vec<String> = keys.iter().map(|key| key.as_ref().to_owned()).collect();
+        self.set_many(vec![(keys, liked)]).await
+    }
+
+    /// Likes or unlikes each song of `songs`, given by its keys, as `set_liked` does, in order,
+    /// in one write.
+    pub(crate) async fn set_many(&self, songs: Vec<(Vec<String>, bool)>) -> Result<()> {
+        if songs.is_empty() {
+            return Ok(());
+        }
         self.store
             .change(move |likes| {
-                for (at, key) in keys.iter().enumerate() {
-                    match likes.iter().position(|like| like.id == *key) {
-                        Some(index) if likes[index].liked == liked => {}
-                        Some(index) => {
-                            likes.remove(index);
-                            likes.push(StoredLike {
-                                id: key.clone(),
-                                liked,
-                            });
-                        }
-                        None if at == 0 => likes.push(StoredLike {
-                            id: key.clone(),
-                            liked,
-                        }),
-                        None => {}
-                    }
+                for (keys, liked) in songs {
+                    set_in(likes, &keys, liked);
                 }
                 Ok(())
             })
             .await
     }
 
+    /// Sets each of `songs` as `set_many` does, unless what the store holds of it, under any of
+    /// its keys, is no longer what `before`, a list of the store read earlier, held: a song the
+    /// user decided about since keeps what the user made of it. Answers, for each song, whether
+    /// it was set. Nothing is set once the moment `fence` stands for is not the one, which fails
+    /// (see `DeviceStore::change_fenced`).
+    pub(crate) async fn set_many_unless_changed(
+        &self,
+        songs: Vec<(Vec<String>, bool)>,
+        before: &Arc<Vec<StoredLike>>,
+        fence: WriteFence,
+    ) -> Result<Vec<bool>> {
+        if songs.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if let Some(run) = self.before_set.lock().unwrap().as_mut() {
+            run();
+        }
+        let before = Arc::clone(before);
+        self.store
+            .change_fenced(fence, move |likes| {
+                Ok(songs
+                    .into_iter()
+                    .map(|(keys, liked)| {
+                        let of = |list: &[StoredLike]| -> Vec<StoredLike> {
+                            list.iter()
+                                .filter(|like| keys.contains(&like.id))
+                                .cloned()
+                                .collect()
+                        };
+                        let unchanged = of(&before) == of(likes);
+                        if unchanged {
+                            set_in(likes, &keys, liked);
+                        }
+                        unchanged
+                    })
+                    .collect())
+            })
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("The Rune likes were not written, as another signed in"))
+    }
+
     /// Likes the songs `songs`, given oldest first, that the store never heard of, as older than
     /// everything it knows: a song liked or unliked here meanwhile keeps what the user made of it.
     /// Each song is given by the keys it is known by (see `is_liked`) and is kept under the first;
     /// it is never heard of when none of its keys is known. Answers how many were added.
+    #[cfg(test)]
     pub(crate) async fn import(&self, songs: Vec<Vec<String>>) -> Result<usize> {
         self.store
-            .change(move |likes| {
-                let mut known: HashSet<String> = likes.iter().map(|like| like.id.clone()).collect();
-                let mut added = Vec::new();
-                for keys in songs {
-                    let Some(first) = keys.first().cloned() else {
-                        continue;
-                    };
-                    // Every key is noted, not only up to the first one known.
-                    let fresh: Vec<bool> =
-                        keys.iter().map(|key| known.insert(key.clone())).collect();
-                    if fresh.iter().all(|fresh| *fresh) {
-                        added.push(StoredLike {
-                            id: first,
-                            liked: true,
-                        });
-                    }
-                }
-                let count = added.len();
-                likes.splice(0..0, added);
-                Ok(count)
-            })
+            .change(move |likes| Ok(import_into(likes, songs)))
+            .await
+    }
+
+    /// Likes the songs `songs` as `import` does, while the moment `fence` stands for is still the
+    /// one (see `DeviceStore::change_fenced`): answers how many were added, or None when it is not
+    /// and nothing was.
+    pub(crate) async fn import_fenced(
+        &self,
+        songs: Vec<Vec<String>>,
+        fence: WriteFence,
+    ) -> Result<Option<usize>> {
+        self.store
+            .change_fenced(fence, move |likes| Ok(import_into(likes, songs)))
             .await
     }
 
@@ -184,9 +234,18 @@ impl RuneLikes {
     }
 
     /// Notes that the service's likes were imported, unless the store was closed or is held.
+    #[cfg(test)]
     pub(crate) async fn mark_imported(&self) -> Result<()> {
         self.store
             .write_beside(self.imported_marker.clone(), Vec::new())
+            .await
+    }
+
+    /// Notes that the service's likes were imported as `mark_imported` does, while the moment
+    /// `fence` stands for is still the one. Answers whether it was noted.
+    pub(crate) async fn mark_imported_fenced(&self, fence: WriteFence) -> Result<bool> {
+        self.store
+            .write_beside_fenced(self.imported_marker.clone(), Vec::new(), fence)
             .await
     }
 
@@ -195,6 +254,50 @@ impl RuneLikes {
     pub(crate) async fn close(&self) {
         self.store.close().await;
     }
+}
+
+/// Likes or unlikes in `likes` the song `keys` name (see `RuneLikes::set_liked`).
+fn set_in(likes: &mut Vec<StoredLike>, keys: &[String], liked: bool) {
+    for (at, key) in keys.iter().enumerate() {
+        match likes.iter().position(|like| like.id == *key) {
+            Some(index) if likes[index].liked == liked => {}
+            Some(index) => {
+                likes.remove(index);
+                likes.push(StoredLike {
+                    id: key.clone(),
+                    liked,
+                });
+            }
+            None if at == 0 => likes.push(StoredLike {
+                id: key.clone(),
+                liked,
+            }),
+            None => {}
+        }
+    }
+}
+
+/// Likes the songs `songs`, given oldest first, that `likes` never heard of, as older than
+/// everything they know (see `RuneLikes::import`). Answers how many were added.
+fn import_into(likes: &mut Vec<StoredLike>, songs: Vec<Vec<String>>) -> usize {
+    let mut known: HashSet<String> = likes.iter().map(|like| like.id.clone()).collect();
+    let mut added = Vec::new();
+    for keys in songs {
+        let Some(first) = keys.first().cloned() else {
+            continue;
+        };
+        // Every key is noted, not only up to the first one known.
+        let fresh: Vec<bool> = keys.iter().map(|key| known.insert(key.clone())).collect();
+        if fresh.iter().all(|fresh| *fresh) {
+            added.push(StoredLike {
+                id: first,
+                liked: true,
+            });
+        }
+    }
+    let count = added.len();
+    likes.splice(0..0, added);
+    count
 }
 
 #[cfg(test)]
@@ -351,5 +454,26 @@ mod tests {
         // Once both keys are known, the unlike made last decides.
         assert!(!likes.is_liked(&["i.1", "catalog:1"]).await.unwrap());
         assert!(!likes.is_liked(&["catalog:1", "i.1"]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn many_songs_set_at_once_end_as_set_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one_folder, one) = store(dir.path());
+        let (many_folder, many) = store(dir.path());
+        let songs = vec![
+            (vec!["i.1".to_owned(), "catalog:1".to_owned()], true),
+            (vec!["catalog:2".to_owned()], true),
+            (vec!["catalog:1".to_owned(), "i.1".to_owned()], false),
+            (vec!["i.3".to_owned()], false),
+        ];
+        for (keys, liked) in &songs {
+            one.set_liked(keys, *liked).await.unwrap();
+        }
+        many.set_many(songs).await.unwrap();
+        many.set_many(Vec::new()).await.unwrap();
+        assert_eq!(written(&many_folder), written(&one_folder));
+        assert!(!many.is_liked(&["i.1", "catalog:1"]).await.unwrap());
+        assert!(many.is_liked(&["catalog:2"]).await.unwrap());
     }
 }

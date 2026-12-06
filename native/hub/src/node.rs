@@ -1,5 +1,6 @@
 mod handoff;
 mod reconnect;
+use crate::handlers::local_libraries::publish_library_records_changed;
 use anyhow::Error as AnyhowError;
 pub(crate) use handoff::{HandoffRun, HandoffTickets};
 pub(crate) use reconnect::ReconnectConfig;
@@ -690,6 +691,22 @@ impl NodeContext {
         });
         let policy = node.access_policy.clone();
         let revoked_tokens = node.sync_tokens.clone();
+        // A binding that took over the records a removed library left has the list of records
+        // told again, as it shows what they hold.
+        let records_node = Arc::downgrade(&node);
+        node.services.set_records_changed(Arc::new(move || {
+            let Some(node) = records_node.upgrade() else {
+                return;
+            };
+            if tokio::runtime::Handle::try_current().is_err() {
+                return;
+            }
+            tokio::spawn(async move {
+                if let Err(error) = publish_library_records_changed(&node).await {
+                    log::warn!("Could not publish library record change: {error:#}");
+                }
+            });
+        }));
         let weak_node = Arc::downgrade(&node);
         node.permission_manager
             .write()

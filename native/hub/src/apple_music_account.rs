@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use apple_music::models::LibraryPlaylist;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::apple_music_binding::{
-    AppleError, AppleMusicBinding, is_library_song, is_library_song_id,
+    AppleError, AppleMusicBinding, AppleSongs, is_library_song, is_library_song_id,
 };
 use crate::service::device_records::{device_records_folder, read_records};
 use crate::service::folder::{has_device_records, left_device_records, take_over_device_records};
@@ -66,6 +67,12 @@ impl AccountIds {
 
     fn is_empty(&self) -> bool {
         self.songs.is_empty() && self.playlists.is_empty()
+    }
+
+    /// Whether any of these ids is among `songs` and `playlists`.
+    fn shares_any(&self, songs: &HashSet<String>, playlists: &HashSet<String>) -> bool {
+        self.songs.iter().any(|id| songs.contains(id))
+            || self.playlists.iter().any(|id| playlists.contains(id))
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
@@ -194,6 +201,19 @@ async fn owner_of(
     Ok((None, playlists))
 }
 
+/// What runs, in a test, before a binding whose config folder it names takes over the records a
+/// removed library left (see `attach`).
+#[cfg(test)]
+pub(crate) type BeforeTakeOver = (
+    std::path::PathBuf,
+    Box<dyn FnMut(&AppleMusicBinding) + Send>,
+);
+
+/// The `BeforeTakeOver` a test set.
+#[cfg(test)]
+pub(crate) static BEFORE_TAKE_OVER: std::sync::Mutex<Vec<BeforeTakeOver>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Tells whose the Rune playlists, mixes and likes removed Apple Music libraries left are, when
 /// the binding's records wait for that (see `prepare`), and takes over those of the account the
 /// binding signs in to: of several, those written to last. Without any, the library starts with
@@ -235,24 +255,49 @@ pub(crate) async fn attach(binding: &AppleMusicBinding) -> (bool, Option<Vec<Lib
         log::info!("Stopped telling whose the Rune records left are: the sign-in changed");
         return (false, None);
     }
-    if let Some(removed) = owner {
-        let config_dir = binding.config_dir.clone();
-        let moved = tokio::task::spawn_blocking(move || {
-            take_over_device_records(&config_dir, library_id, removed)
-        })
-        .await;
-        match moved {
-            Ok(Ok(())) => log::info!(
-                "Took over the Rune records of the removed Apple Music library {removed} for {library_id}, of the same account"
-            ),
-            Ok(Err(error)) => {
-                log::warn!("Could not take over the Rune records of {removed}: {error}");
-                return (false, None);
+    #[cfg(test)]
+    for (config_dir, before) in BEFORE_TAKE_OVER.lock().unwrap().iter_mut() {
+        if *config_dir == binding.config_dir {
+            before(binding);
+        }
+    }
+    // The records the account left are taken over, and the wait ends, under the sign-in they
+    // were told under alone: once another signs in, nothing is moved, and the records keep
+    // waiting for the next sign-in to tell whose they are.
+    let config_dir = binding.config_dir.clone();
+    let fence = binding.fence(changes);
+    let held = Arc::clone(&binding.records_held);
+    let ended = tokio::task::spawn_blocking(move || {
+        fence
+            .run(|| {
+                if let Some(removed) = owner {
+                    take_over_device_records(&config_dir, library_id, removed)?;
+                }
+                held.store(false, Ordering::SeqCst);
+                Ok::<(), std::io::Error>(())
+            })
+            .transpose()
+    })
+    .await;
+    match ended {
+        Ok(Ok(Some(()))) => {
+            if let Some(removed) = owner {
+                log::info!(
+                    "Took over the Rune records of the removed Apple Music library {removed} for {library_id}, of the same account"
+                );
             }
-            Err(error) => {
-                log::warn!("Could not take over the Rune records of {removed}: {error}");
-                return (false, None);
-            }
+        }
+        Ok(Ok(None)) => {
+            log::info!("Kept the Rune records waiting: the sign-in changed");
+            return (false, None);
+        }
+        Ok(Err(error)) => {
+            log::warn!("Could not take over the Rune records left: {error}");
+            return (false, None);
+        }
+        Err(error) => {
+            log::warn!("Could not take over the Rune records left: {error}");
+            return (false, None);
         }
     }
     release(binding, owner.is_some()).await;
@@ -260,59 +305,61 @@ pub(crate) async fn attach(binding: &AppleMusicBinding) -> (bool, Option<Vec<Lib
 }
 
 /// Lets the binding's records be read, which are what was `taken` over or else the library's
-/// own; the lists that show them reload when they were taken over.
+/// own, once the wait for them ended (see `attach`); the lists that show them reload when they
+/// were taken over.
 async fn release(binding: &AppleMusicBinding, taken: bool) {
     binding.rune_playlists.release().await;
     binding.rune_mixes.release().await;
     binding.rune_likes.release().await;
-    binding.records_held.store(false, Ordering::SeqCst);
     if taken {
         binding.content_changed();
+        // The list of records shows what the records taken over hold, as their sync settings.
+        binding.tell_records_changed();
     }
 }
 
-/// Keeps beside the records the ids of the account the binding signs in to that are known without
-/// asking Apple: those of the song list as last read and of `playlists` when Apple's playlists
-/// were read, or else those kept before, and those the records hold. Nothing is written when none
-/// are known or they did not change.
-pub(crate) async fn note(binding: &AppleMusicBinding, playlists: Option<&[LibraryPlaylist]>) {
-    // Read in place, so the stores are read only once something asks for them.
-    let folder = device_records_folder(&binding.config_dir, binding.library_id);
-    let Ok(held) = tokio::task::spawn_blocking(move || AccountIds::held_in(&folder)).await else {
+/// The ids of the library songs Apple listed in `songs`, which tell the account (see `note`),
+/// not those Rune holds in the library, which its records name.
+pub(crate) fn library_song_ids(songs: &AppleSongs) -> impl Iterator<Item = String> + '_ {
+    songs
+        .own_songs()
+        .iter()
+        .filter(|song| is_library_song(song))
+        .map(|song| song.id.clone())
+}
+
+/// Keeps beside the records the ids of the account that uses them now: `songs` and `playlists`,
+/// the library songs and the playlists the binding read under the sign-in whose changes are
+/// `changes` (see `AppleMusicBinding::token_changes`). Ids read under another sign-in, the song
+/// list kept from before, and the ids the records hold are no evidence, as any of them may be of
+/// an account signed in before. Ids that share any with those kept are of the same account, and
+/// are kept with them; others replace them, as the records are used by another account now.
+/// Nothing is written when nothing was read, the sign-in changed, or the ids did not change.
+pub(crate) async fn note(
+    binding: &AppleMusicBinding,
+    changes: u64,
+    songs: impl IntoIterator<Item = String>,
+    playlists: impl IntoIterator<Item = String>,
+) {
+    let songs: HashSet<String> = songs.into_iter().collect();
+    let playlists: HashSet<String> = playlists.into_iter().collect();
+    let read = AccountIds::new(songs.iter().cloned(), playlists.iter().cloned());
+    if read.is_empty() || binding.token_changes() != changes {
         return;
-    };
+    }
     let kept = binding
         .rune_playlists
         .account()
         .await
         .and_then(|bytes| AccountIds::parse(&bytes));
-    let songs = match binding.known_songs() {
-        Some(list) => list
-            .songs()
-            .iter()
-            .filter(|song| is_library_song(song))
-            .map(|song| song.id.clone())
-            .collect(),
-        None => kept
-            .as_ref()
-            .map(|kept| kept.songs.clone())
-            .unwrap_or_default(),
+    let ids = match &kept {
+        Some(kept) if kept.shares_any(&songs, &playlists) => AccountIds::new(
+            kept.songs.iter().chain(&read.songs).cloned(),
+            kept.playlists.iter().chain(&read.playlists).cloned(),
+        ),
+        _ => read,
     };
-    let playlist_ids = match playlists {
-        Some(playlists) => playlists
-            .iter()
-            .map(|playlist| playlist.id.clone())
-            .collect(),
-        None => kept
-            .as_ref()
-            .map(|kept| kept.playlists.clone())
-            .unwrap_or_default(),
-    };
-    let ids = AccountIds::new(
-        songs.into_iter().chain(held.songs),
-        playlist_ids.into_iter().chain(held.playlists),
-    );
-    if ids.is_empty() || kept.as_ref() == Some(&ids) {
+    if kept.as_ref() == Some(&ids) || binding.token_changes() != changes {
         return;
     }
     let bytes = match serde_json::to_vec_pretty(&ids) {
@@ -322,7 +369,11 @@ pub(crate) async fn note(binding: &AppleMusicBinding, playlists: Option<&[Librar
             return;
         }
     };
-    if let Err(error) = binding.rune_playlists.write_account(bytes).await {
+    if let Err(error) = binding
+        .rune_playlists
+        .write_account_fenced(bytes, binding.fence(changes))
+        .await
+    {
         log::warn!("Could not keep the ids of the Apple Music account: {error:#}");
     }
 }

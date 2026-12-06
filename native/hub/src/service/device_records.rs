@@ -41,6 +41,13 @@ pub(crate) trait StoredRecord:
     const FORMAT: u32;
     /// What the records are, as a failure names them.
     const WHAT: &'static str;
+    /// The field of the file that holds the ids the records' store notes as removed, written in
+    /// the same write as the records, so a removal and its note are kept together or not at all
+    /// (see `DeviceStore::change_removing`); None for a store that notes none. The field is
+    /// optional, so `FORMAT` stays: a file without it reads as one that notes none, and a version
+    /// that does not know it reads the records as ever, and writes them back without it, which
+    /// loses the notes alone.
+    const REMOVED_FIELD: Option<&'static str> = None;
 
     /// Names the record for good. The ids the UI knows it by are the binding's.
     fn id(&self) -> &str;
@@ -54,16 +61,22 @@ struct StoreFile {
     fields: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The file as it is written: its format, then the records under their field.
+/// The file as it is written: its format, then the records under their field, then the ids
+/// noted as removed under theirs, for a store that notes them (see `StoredRecord::REMOVED_FIELD`).
 struct StoreFileRef<'a, T> {
     records: &'a [T],
+    removed: &'a [String],
 }
 
 impl<T: StoredRecord> Serialize for StoreFileRef<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut file = serializer.serialize_map(Some(2))?;
+        let removed = T::REMOVED_FIELD.filter(|_| !self.removed.is_empty());
+        let mut file = serializer.serialize_map(Some(2 + usize::from(removed.is_some())))?;
         file.serialize_entry("format", &T::FORMAT)?;
         file.serialize_entry(T::FIELD, self.records)?;
+        if let Some(field) = removed {
+            file.serialize_entry(field, self.removed)?;
+        }
         file.end()
     }
 }
@@ -88,6 +101,46 @@ enum State<T> {
     Closed,
 }
 
+/// What a write made for one moment, as one sign-in, waits on: whether the moment is still the
+/// one, `still`, is asked, and the write made, while `gate` is held, which whatever ends the
+/// moment holds as it does, so it never comes between the two (see
+/// `DeviceStore::change_fenced`).
+#[derive(Clone)]
+pub(crate) struct WriteFence {
+    gate: Arc<std::sync::Mutex<()>>,
+    still: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl WriteFence {
+    pub(crate) fn new(
+        gate: Arc<std::sync::Mutex<()>>,
+        still: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            gate,
+            still: Arc::new(still),
+        }
+    }
+
+    /// Does `work` while the moment is still the one, holding the gate meanwhile, and answers
+    /// what it did; None, and nothing done, once the moment is not. Asked on a thread of its own,
+    /// as the gate is held while the work is done.
+    pub(crate) fn run<A>(&self, work: impl FnOnce() -> A) -> Option<A> {
+        let _held = self.hold()?;
+        Some(work())
+    }
+
+    /// The gate, held, while the moment is still the one; None once it is not. Asked on a thread
+    /// of its own, as the gate is held while a file is written.
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let held = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.still)().then_some(held)
+    }
+}
+
 /// The records of one kind of one service library. The file is read when they are first asked
 /// for, and every change replaces it whole, one change at a time.
 pub(crate) struct DeviceStore<T> {
@@ -97,6 +150,9 @@ pub(crate) struct DeviceStore<T> {
 struct Inner<T> {
     path: PathBuf,
     state: Mutex<State<T>>,
+    /// The ids noted as removed (see `StoredRecord::REMOVED_FIELD`), as the file holds them once
+    /// read; changed only while `state` is held, as the records are.
+    removed: std::sync::Mutex<Arc<Vec<String>>>,
     /// Whether `listed` logged that the file cannot be read, which it does once until the file
     /// can be read again.
     unreadable_logged: AtomicBool,
@@ -116,12 +172,15 @@ impl<T: StoredRecord> Inner<T> {
         .into()
     }
 
-    /// The records the file holds; none when there is no file yet.
-    async fn read_file(&self) -> Result<Vec<T>> {
+    /// The records the file holds, and the ids it notes as removed; none when there is no file
+    /// yet.
+    async fn read_file(&self) -> Result<(Vec<T>, Vec<String>)> {
         let path = self.path.clone();
         let bytes = match task::spawn_blocking(move || std::fs::read(path)).await? {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok((Vec::new(), Vec::new()));
+            }
             Err(error) => return Err(self.unreadable(error)),
         };
         let mut file: StoreFile =
@@ -139,7 +198,31 @@ impl<T: StoredRecord> Inner<T> {
         if let Some(record) = records.iter().find(|record| !ids.insert(record.id())) {
             return Err(self.unreadable(format_args!("two records have the id {}", record.id())));
         }
-        Ok(records)
+        let removed = match T::REMOVED_FIELD.and_then(|field| file.fields.remove(field)) {
+            Some(removed) => {
+                serde_json::from_value(removed).map_err(|error| self.unreadable(error))?
+            }
+            None => Vec::new(),
+        };
+        Ok((records, removed))
+    }
+
+    /// The ids noted as removed, as they are now.
+    fn removed(&self) -> Arc<Vec<String>> {
+        Arc::clone(
+            &self
+                .removed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Notes `removed` as the ids removed from now on.
+    fn set_removed(&self, removed: Vec<String>) {
+        *self
+            .removed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(removed);
     }
 
     /// The records as they are, read from the file the first time.
@@ -149,7 +232,9 @@ impl<T: StoredRecord> Inner<T> {
             State::Held => Ok(Arc::default()),
             State::Closed => Err(closed(T::WHAT)),
             State::Unread => {
-                let records = Arc::new(self.read_file().await?);
+                let (records, removed) = self.read_file().await?;
+                let records = Arc::new(records);
+                self.set_removed(removed);
                 // A write cut short, as when the app quit during it, left its new file behind.
                 let path = self.path.clone();
                 task::spawn_blocking(move || remove_leftovers(&path)).await?;
@@ -177,6 +262,7 @@ impl<T: StoredRecord> DeviceStore<T> {
             inner: Arc::new(Inner {
                 path,
                 state: Mutex::new(state),
+                removed: std::sync::Mutex::default(),
                 unreadable_logged: AtomicBool::new(false),
             }),
         }
@@ -232,7 +318,11 @@ impl<T: StoredRecord> DeviceStore<T> {
             }
             let mut records = (*inner.loaded(&mut state).await?).clone();
             let answer = change(&mut records)?;
-            let bytes = serde_json::to_vec_pretty(&StoreFileRef { records: &records })?;
+            let removed = inner.removed();
+            let bytes = serde_json::to_vec_pretty(&StoreFileRef {
+                records: &records,
+                removed: &removed,
+            })?;
             let path = inner.path.clone();
             task::spawn_blocking(move || write_atomically(&path, &bytes))
                 .await?
@@ -241,6 +331,119 @@ impl<T: StoredRecord> DeviceStore<T> {
                 })?;
             *state = State::Read(Arc::new(records));
             Ok(answer)
+        })
+        .await?
+    }
+
+    /// Applies `change` to a copy of the records and of the ids noted as removed (see
+    /// `StoredRecord::REMOVED_FIELD`), and writes both in one write, as `change` does: a removal
+    /// and its note are kept together, or neither is.
+    pub(crate) async fn change_removing<A: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut Vec<T>, &mut Vec<String>) -> Result<A> + Send + 'static,
+    ) -> Result<A> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut state = inner.state.lock().await;
+            if matches!(*state, State::Held) {
+                return Err(closed(T::WHAT));
+            }
+            let mut records = (*inner.loaded(&mut state).await?).clone();
+            let mut removed = (*inner.removed()).clone();
+            let answer = change(&mut records, &mut removed)?;
+            let bytes = serde_json::to_vec_pretty(&StoreFileRef {
+                records: &records,
+                removed: &removed,
+            })?;
+            let path = inner.path.clone();
+            task::spawn_blocking(move || write_atomically(&path, &bytes))
+                .await?
+                .with_context(|| {
+                    format!("Could not save the {} to {}", T::WHAT, inner.path.display())
+                })?;
+            *state = State::Read(Arc::new(records));
+            inner.set_removed(removed);
+            Ok(answer)
+        })
+        .await?
+    }
+
+    /// The ids the store notes as removed (see `StoredRecord::REMOVED_FIELD`), read from the
+    /// file the first time.
+    pub(crate) async fn removed(&self) -> Result<Arc<Vec<String>>> {
+        let mut state = self.inner.state.lock().await;
+        self.inner.loaded(&mut state).await?;
+        Ok(self.inner.removed())
+    }
+
+    /// Applies `change` as `change` does, while the moment `fence` stands for is still the one,
+    /// which it is asked as the change is written, after the changes before it: answers None,
+    /// and changes nothing, once it is not.
+    pub(crate) async fn change_fenced<A: Send + 'static>(
+        &self,
+        fence: WriteFence,
+        change: impl FnOnce(&mut Vec<T>) -> Result<A> + Send + 'static,
+    ) -> Result<Option<A>> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut state = inner.state.lock().await;
+            if matches!(*state, State::Held) {
+                return Err(closed(T::WHAT));
+            }
+            let mut records = (*inner.loaded(&mut state).await?).clone();
+            let answer = change(&mut records)?;
+            let removed = inner.removed();
+            let bytes = serde_json::to_vec_pretty(&StoreFileRef {
+                records: &records,
+                removed: &removed,
+            })?;
+            let path = inner.path.clone();
+            // The fence is held for the write of the file alone.
+            let written = task::spawn_blocking(move || -> Result<bool> {
+                let Some(_held) = fence.hold() else {
+                    return Ok(false);
+                };
+                write_atomically(&path, &bytes).with_context(|| {
+                    format!("Could not save the {} to {}", T::WHAT, path.display())
+                })?;
+                Ok(true)
+            })
+            .await??;
+            if !written {
+                return Ok(None);
+            }
+            *state = State::Read(Arc::new(records));
+            Ok(Some(answer))
+        })
+        .await?
+    }
+
+    /// Writes `bytes` to the file at `path` as `write_beside` does, while the moment `fence`
+    /// stands for is still the one, which it is asked as the file is written. Answers whether it
+    /// was written.
+    pub(crate) async fn write_beside_fenced(
+        &self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let state = inner.state.lock().await;
+            if matches!(*state, State::Closed | State::Held) {
+                return Err(closed(T::WHAT));
+            }
+            let written = task::spawn_blocking(move || -> Result<bool> {
+                let Some(_held) = fence.hold() else {
+                    return Ok(false);
+                };
+                write_atomically(&path, &bytes)
+                    .with_context(|| format!("Could not write {}", path.display()))?;
+                Ok(true)
+            })
+            .await??;
+            drop(state);
+            Ok(written)
         })
         .await?
     }
@@ -349,7 +552,11 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+
     use futures::FutureExt;
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -370,6 +577,80 @@ mod tests {
         }
     }
 
+    /// A record of a kind whose store notes ids as removed.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Crossed {
+        id: String,
+    }
+
+    impl StoredRecord for Crossed {
+        const FIELD: &'static str = "crossed";
+        const FORMAT: u32 = 1;
+        const WHAT: &'static str = "crossed";
+        const REMOVED_FIELD: Option<&'static str> = Some("removed");
+
+        fn id(&self) -> &str {
+            &self.id
+        }
+    }
+
+    /// The JSON the file at `path` holds.
+    fn file(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Owner R5 #3: the ids a store notes as removed are written with its records in one write;
+    /// a file written before it noted any reads as one that notes none, a plain change keeps the
+    /// ids as they are, and a store whose records note none writes no such field.
+    #[tokio::test]
+    async fn ids_noted_as_removed_go_with_the_records_and_are_kept_by_every_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = service_library_folder(dir.path(), Uuid::new_v4());
+        std::fs::create_dir_all(&library)?;
+        let path = library.join("rune").join("crossed.json");
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        // A file of before: the records alone.
+        std::fs::write(
+            &path,
+            br#"{"format": 1, "crossed": [{"id": "a"}, {"id": "b"}]}"#,
+        )?;
+        let store = DeviceStore::<Crossed>::new(path.clone());
+        assert_eq!(store.list().await?.len(), 2);
+        assert!(store.removed().await?.is_empty());
+        store
+            .change_removing(|records, removed| {
+                records.retain(|record| record.id != "a");
+                removed.push("a".to_owned());
+                Ok(())
+            })
+            .await?;
+        assert_eq!(file(&path)["removed"], serde_json::json!(["a"]));
+        // A plain change keeps them.
+        store
+            .change(|records| {
+                records.push(Crossed { id: "c".into() });
+                Ok(())
+            })
+            .await?;
+        let again = DeviceStore::<Crossed>::new(path.clone());
+        assert_eq!(*again.removed().await?, ["a".to_owned()]);
+        assert_eq!(
+            again
+                .list()
+                .await?
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        // A store that notes none writes no such field.
+        let (notes_path, notes) = store_of_notes(dir.path());
+        add(&notes, note("n", "N")).await?;
+        let written = file(&notes_path);
+        assert_eq!(written.as_object().unwrap().len(), 2, "{written}");
+        Ok(())
+    }
+
     fn note(id: &str, text: &str) -> Note {
         Note {
             id: id.to_owned(),
@@ -385,6 +666,11 @@ mod tests {
         (path.clone(), DeviceStore::new(path))
     }
 
+    /// The notes of a new library in `config_dir`, as `store` makes them.
+    fn store_of_notes(config_dir: &Path) -> (PathBuf, DeviceStore<Note>) {
+        store(config_dir)
+    }
+
     /// Keeps `note` after the others.
     async fn add(store: &DeviceStore<Note>, note: Note) -> Result<()> {
         store
@@ -393,6 +679,84 @@ mod tests {
                 Ok(())
             })
             .await
+    }
+
+    /// Writes a fenced change and a fenced note to `notes` while another change holds the store,
+    /// moves the moment `moment` on, or not, while they wait, and answers what they made.
+    async fn fenced_while_held(
+        notes: Arc<DeviceStore<Note>>,
+        marker: PathBuf,
+        move_on: bool,
+    ) -> Result<(Option<()>, bool)> {
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let moment = Arc::new(AtomicU64::new(0));
+        let fence = {
+            let moment = Arc::clone(&moment);
+            WriteFence::new(Arc::clone(&gate), move || {
+                moment.load(Ordering::SeqCst) == 0
+            })
+        };
+        let (go, wait) = mpsc::channel::<()>();
+        let (held, holding) = oneshot::channel::<()>();
+        let holder = tokio::spawn({
+            let notes = Arc::clone(&notes);
+            async move {
+                notes
+                    .change(move |_| {
+                        let _ = held.send(());
+                        let _ = wait.recv();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        holding.await?;
+        let changing = tokio::spawn({
+            let (notes, fence) = (Arc::clone(&notes), fence.clone());
+            async move {
+                notes
+                    .change_fenced(fence, |notes| {
+                        notes.push(note("a", "A"));
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        let marking = tokio::spawn({
+            let notes = Arc::clone(&notes);
+            async move { notes.write_beside_fenced(marker, Vec::new(), fence).await }
+        });
+        // Both wait for the store; the moment ends meanwhile, as when another signs in.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if move_on {
+            let _gate = gate.lock().unwrap();
+            moment.fetch_add(1, Ordering::SeqCst);
+        }
+        go.send(())?;
+        holder.await??;
+        Ok((changing.await??, marking.await??))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fenced_write_waiting_for_the_store_is_made_only_while_its_moment_lasts() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (path, notes) = store(dir.path());
+        let notes = Arc::new(notes);
+        let marker = path.with_extension("marker");
+        assert_eq!(
+            fenced_while_held(Arc::clone(&notes), marker.clone(), true).await?,
+            (None, false)
+        );
+        assert!(notes.list().await?.is_empty());
+        assert!(!marker.exists());
+        assert_eq!(
+            fenced_while_held(Arc::clone(&notes), marker.clone(), false).await?,
+            (Some(()), true)
+        );
+        assert_eq!(notes.list().await?.len(), 1);
+        assert!(marker.exists());
+        Ok(())
     }
 
     #[test]

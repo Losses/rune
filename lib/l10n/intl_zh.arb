@@ -1882,6 +1882,84 @@
   "appleMusicAccountUnavailableIOS": "這台設備上的 Apple 帳戶無法使用 Apple Music。請在「音樂」App 中檢查帳戶，然後重試。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 中的 Apple 帳戶無法使用 Apple Music。請在 Apple Music App 中檢查帳戶，然後重試。",
   "appleMusicPrivacyNotice": "請先打開一次「音樂」App 並同意其隱私聲明，然後重試。",
+  "appleMusicSyncSignInRequired": "Apple Music 需要重新登入。請切換到此媒體庫以登入，然後重試。",
+  "appleMusicSyncRefused": "Apple Music 拒絕了 Rune 請求的更改，請稍後重試。",
+  "appleMusicSyncInterrupted": "此媒體庫的登入已變更或媒體庫已被移除，同步已停止。請重試。",
+  "appleMusicSyncLocalRecordsUnavailable": "Rune 無法讀取或儲存此設備上的媒體庫資料。請重試。",
+  "appleMusicSyncFinished": "同步完成",
+  "appleMusicSyncLocalOnlyIntro": "Apple Music 不允許應用從播放列表中移除歌曲，也不允許重新排序、重命名、移動或刪除播放列表，因此這些更改只保留在 Rune 中。",
+  "appleMusicSyncLocalOnlyRemovals": "{count, plural, other{您在 Rune 中從播放列表移除的 {count} 首歌曲仍在 Apple Music 中。}}",
+  "@appleMusicSyncLocalOnlyRemovals": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyReorders": "{count, plural, other{您在 Rune 中重新排序的 {count} 個播放列表在 Apple Music 中仍保持原來的順序。}}",
+  "@appleMusicSyncLocalOnlyReorders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRenames": "{count, plural, other{您在 Rune 中重命名的 {count} 個播放列表在 Apple Music 中仍使用原來的名稱。}}",
+  "@appleMusicSyncLocalOnlyRenames": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRegroups": "{count, plural, other{您在 Rune 中移到其他分組的 {count} 個播放列表在 Apple Music 中仍在原來的資料夾。}}",
+  "@appleMusicSyncLocalOnlyRegroups": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyDeletedPlaylists": "{count, plural, other{您在 Rune 中刪除的 {count} 個播放列表仍在 Apple Music 中。}}",
+  "@appleMusicSyncLocalOnlyDeletedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyKeptPlaylists": "{count, plural, other{有 {count} 個播放列表已在 Apple Music 中刪除，因為您修改過，已保留在 Rune 中。}}",
+  "@appleMusicSyncLocalOnlyKeptPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncReadOnlyPlaylistEdits": "{count, plural, other{您在 Rune 中添加到 Apple Music 不允許修改的播放列表的 {count} 首歌曲只保留在 Rune 中。}}",
+  "@appleMusicSyncReadOnlyPlaylistEdits": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncUnsyncedTracks": "{count, plural, other{有 {count} 首歌曲不在 Apple Music 目錄中，無法添加到 Apple Music。}}",
+  "@appleMusicSyncUnsyncedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncFailedItems": "{count, plural, other{有 {count} 個項目未能同步，將在下次同步時重試。}}",
+  "@appleMusicSyncFailedItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "recentlyPlayed": "最近播放",
   "forYou": "為您推薦",
   "mixesLibraryHomeSubtitle": "發現為您推薦的 Mix 和您保存的 Mix",
@@ -1957,6 +2035,60 @@
   "@syncInterruptedTimeout": {
     "description": "Android 依資料同步時間上限結束同步服務時顯示的說明。"
   },
+  "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
+  "appleMusicSyncMixesDescription": "同步時，將 Rune Mix 播放的目錄歌曲加入 Apple Music 中名為 Rune Mixes 的播放列表。",
+  "appleMusicSyncLocalOnlyLikes": "{count, plural, other{有 {count} 首歌曲您在 Rune 中喜歡，但在 Apple Music 中標記為不喜歡，因此喜歡只保留在 Rune 中。}}",
+  "@appleMusicSyncLocalOnlyLikes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncAccountChanged": "此媒體庫登入的 Apple Music 帳號與上次同步時不同，因此已按首次同步合併雙方，未從 Rune 移除任何內容。",
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, other{有 {count} 首歌曲已發送到 Apple Music，但 Apple Music 未顯示，因此只保留在 Rune 中。}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 已請求 Apple Music 建立以下播放列表，但 Apple Music 尚未顯示，因此暫未同步：{names}。Apple Music 顯示後即會同步。如不想再等，可在 Rune 中為播放列表改名或移到其他分組，Rune 會重新建立；之後如果 Apple Music 顯示出原來的播放列表，它會作為單獨的播放列表導入。}}",
+  "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{Apple Music 上已有與以下播放列表同名的播放列表，但 Rune 無法確認其中的歌曲與請求建立的完全一致，因此暫未同步：{names}。Apple Music 顯示出歌曲完全一致的同名播放列表後即會同步。如不想再等，可在 Rune 中為播放列表改名或移到其他分組，Rune 會重新建立，Apple Music 上的那張會作為單獨的播放列表導入。}}",
+  "@appleMusicSyncMismatchedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingFolders": "{count, plural, other{Rune 已請求 Apple Music 建立以下資料夾，但 Apple Music 尚未顯示，因此其中的播放列表暫未在 Apple Music 上建立：{names}。Apple Music 顯示後即會建立。如不想再等，可在 Rune 中把這些播放列表移到其他分組。}}",
+  "@appleMusicSyncWaitingFolders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingMixesPlaylist": "Rune 已請求 Apple Music 建立 Rune Mixes 播放列表，但 Apple Music 尚未顯示，因此 Mix 中的歌曲暫未同步。Apple Music 顯示後即會同步。如不想再等，可關閉「同步 Mix 到 Apple Music」。",
+  "@appleMusicSyncWaitingMixesPlaylist": {},
   "assistantNothingPlaying": "現在沒有播放任何曲目。",
   "assistantOptionsPrompt": "你想讓我做什麼？",
   "assistantOptionDance": "隨著音樂跳舞",
