@@ -2719,18 +2719,20 @@ impl<M: SyncModel> CausalReplica<M> {
                         .map_or(0, |(_, l)| *l as u64);
                     (w, len)
                 });
-                transitions.insert(
-                    id,
-                    KeyTransition {
-                        before: before_winner,
-                        after: after_winner,
-                    },
-                );
+                if before_winner != after_winner {
+                    transitions.insert(
+                        id,
+                        KeyTransition {
+                            before: before_winner,
+                            after: after_winner,
+                        },
+                    );
+                }
             }
         }
         // Handle keys with no pre-existing live candidates directly from `opened_by_key`.
         for id in &keys {
-            if transitions.contains_key(id) {
+            if existing_key_bytes.contains_key(id) {
                 continue;
             }
             let current = opened_by_key.remove(id).unwrap_or_default();
@@ -2840,13 +2842,14 @@ impl<M: SyncModel> CausalReplica<M> {
                 collection: delta.collection.clone(),
                 id,
             };
-            let transition = transitions.remove(&id);
-            let (previous, previous_len) = match transition.as_ref().and_then(|t| t.before.as_ref())
-            {
-                Some((c, len)) => (Some(c.clone()), *len),
+            let Some(transition) = transitions.remove(&id) else {
+                continue;
+            };
+            let (previous, previous_len) = match transition.before {
+                Some((c, len)) => (Some(c), len),
                 None => (None, 0),
             };
-            let (after, after_len) = match transition.and_then(|t| t.after) {
+            let (after, after_len) = match transition.after {
                 Some((c, len)) => (Some(c), len),
                 None => (None, 0),
             };
