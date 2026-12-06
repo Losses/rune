@@ -263,6 +263,7 @@ jobs:
           workspaces: ". -> target"
           key: ${{ matrix.arch }}
           cache-targets: "true"
+          cache-on-failure: true
 
       # 7. Build rinf CLI from Nix store (source-build via hash-verified .crate)
       #    Replaces the previous `cargo install rinf_cli` so the binary is
@@ -408,6 +409,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -537,6 +539,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-${{ matrix.abi }}
+          # A failed build must still save what it compiled; otherwise every
+          # retry starts cold and re-exhausts the runner that killed the last one.
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -665,6 +670,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rust_target }}-bookworm
+          cache-on-failure: true
 
       - name: Build Embedded Package
         run: |
@@ -779,6 +785,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: steam-rt4-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -870,6 +877,10 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both macOS jobs build the same targets; one cache serves both.
+          shared-key: macos-darwin
+          cache-on-failure: true
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1018,6 +1029,10 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both macOS jobs build the same targets; one cache serves both.
+          shared-key: macos-darwin
+          cache-on-failure: true
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1126,6 +1141,10 @@ jobs:
           targets: aarch64-apple-ios,x86_64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both iOS jobs build the same targets; one cache serves both.
+          shared-key: ios
+          cache-on-failure: true
 
       - name: Install certificates
         env:
@@ -1221,6 +1240,10 @@ jobs:
           targets: aarch64-apple-ios,x86_64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both iOS jobs build the same targets; one cache serves both.
+          shared-key: ios
+          cache-on-failure: true
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
