@@ -8,12 +8,15 @@ use std::f32::consts::TAU;
 use crate::scene::rv::CpuSurface;
 
 use super::composite::{CompositeParams, CompositeScratch, Planes, SceneBuffers, composite_frame};
-use super::ground::{LotPhase, ground_color, lot_phase, water_animate};
+use super::glow::Glow;
+use super::ground::{ground_color, lot_phase, lot_window, water_animate};
 use super::palette::*;
 use super::picture::{Finish, Picture, Placement};
 use super::schedule::{SkyObj, Timeline, eval_anim};
 use super::sprites_bld::draw_p1;
-use super::sprites_core::{DrawCtx, FLAG_ANIM_GND, FLAG_WATER_GND, TR, WaterCacheCell, bayer4};
+use super::sprites_core::{
+    DrawCtx, FLAG_ANIM_GND, FLAG_WATER_GND, TR, Twinkle, TwinkleSeen, WaterCacheCell, bayer4,
+};
 use super::sprites_land::draw_p2;
 use super::sprites_nature::{
     draw_cemetery, draw_field, draw_paddy, draw_park, draw_playground, draw_reeds, draw_sports,
@@ -123,6 +126,67 @@ fn water_store(
     }
 }
 
+/// Cached ground flags kept from `ground_color`: reflective water, drawn
+/// again every frame, re-animated water.
+const GND_MASK: u8 = (1 | FLAG_ANIM_GND | FLAG_WATER_GND) as u8;
+/// Cached ground flag: the pixel blinks between the two colours kept for it
+/// in `gnd_twinkle`.
+const GND_TWINKLE: u8 = 32;
+
+/// Both colours of a blinking ground pixel.
+#[derive(Clone, Copy)]
+struct CachedTwinkle {
+    twinkle: Twinkle,
+    off: i32,
+    on: i32,
+}
+
+impl Default for CachedTwinkle {
+    fn default() -> Self {
+        Self {
+            twinkle: Twinkle::Puddle,
+            off: 0,
+            on: 0,
+        }
+    }
+}
+
+/// Draw one ground pixel from scratch: its colour, its cache flags and, if it
+/// blinks, both of its colours.
+fn draw_ground(ctx: &mut DrawCtx<'_>, sx: i32, sy: i32) -> (i32, u8, Option<CachedTwinkle>) {
+    ctx.g_flag = 0;
+    ctx.g_beam = 0;
+    ctx.g_twinkle.set(TwinkleSeen::None);
+    let col = ground_color(ctx, sx, sy, (sx, sy));
+    let mut fl = (ctx.g_flag as u8) & GND_MASK;
+    let mut twinkle = None;
+    match ctx.g_twinkle.get() {
+        TwinkleSeen::None => {}
+        TwinkleSeen::One(tw) => {
+            let kept = (ctx.g_flag, ctx.g_beam, ctx.g_water);
+            ctx.twinkle_flip = true;
+            let other = ground_color(ctx, sx, sy, (sx, sy));
+            ctx.twinkle_flip = false;
+            (ctx.g_flag, ctx.g_beam, ctx.g_water) = kept;
+            let (on, off) = if tw.lit(ctx, (sx, sy)) {
+                (col, other)
+            } else {
+                (other, col)
+            };
+            if on != off {
+                fl |= GND_TWINKLE;
+                twinkle = Some(CachedTwinkle {
+                    twinkle: tw,
+                    off,
+                    on,
+                });
+            }
+        }
+        TwinkleSeen::Several => fl |= FLAG_ANIM_GND as u8,
+    }
+    (col, fl, twinkle)
+}
+
 /// Reusable scratch buffers of the pixel-art renderer and its finishing stage.
 pub struct IsoCanvas {
     pub w: usize,
@@ -136,6 +200,10 @@ pub struct IsoCanvas {
     /// Cached static ground pixels (`w * h`) shifted incrementally as camera pans.
     gnd_col: Vec<i32>,
     gnd_flags: Vec<u8>,
+    /// Both colours of each blinking cached ground pixel (`GND_TWINKLE`).
+    gnd_twinkle: Vec<CachedTwinkle>,
+    /// `gnd_twinkle` of the frame being drawn.
+    twinkle_next: Vec<CachedTwinkle>,
     gnd_valid: bool,
     gnd_cam: (i32, i32),
     gnd_key: (u32, i32, u8, bool),
@@ -167,6 +235,7 @@ pub struct IsoCanvas {
     /// Composited colour and light map of the current frame.
     rgb: Planes,
     light: Planes,
+    glow: Glow,
     picture: Picture,
 }
 
@@ -180,6 +249,8 @@ impl IsoCanvas {
             flags: Vec::new(),
             gnd_col: Vec::new(),
             gnd_flags: Vec::new(),
+            gnd_twinkle: Vec::new(),
+            twinkle_next: Vec::new(),
             gnd_valid: false,
             gnd_cam: (0, 0),
             gnd_key: (0, -1, 255, false),
@@ -199,6 +270,7 @@ impl IsoCanvas {
             composite: CompositeScratch::default(),
             rgb: Planes::default(),
             light: Planes::default(),
+            glow: Glow::default(),
             picture: Picture::default(),
         }
     }
@@ -215,6 +287,8 @@ impl IsoCanvas {
         self.flags.resize(len, 0);
         self.gnd_col.resize(len, 0);
         self.gnd_flags.resize(len, 0);
+        self.gnd_twinkle.resize(len, CachedTwinkle::default());
+        self.twinkle_next.resize(len, CachedTwinkle::default());
         self.anchor.resize(len, [0, 0]);
         // Toroidal water ring: power-of-two width for masked indexing, height
         // rounded to 32 rows. Both >= the viewport so visible water pixels
@@ -240,10 +314,26 @@ impl IsoCanvas {
         &self.gnd_col
     }
 
+    /// Blinking pixels in the cached ground: snow, puddles, runway flashers.
+    #[cfg(test)]
+    pub fn twinkle_counts(&self) -> [usize; 3] {
+        let mut n = [0; 3];
+        for (fl, t) in self.gnd_flags.iter().zip(&self.gnd_twinkle) {
+            if fl & GND_TWINKLE != 0 {
+                n[match t.twinkle {
+                    Twinkle::Snow { .. } => 0,
+                    Twinkle::Puddle => 1,
+                    Twinkle::Flasher { .. } => 2,
+                }] += 1;
+            }
+        }
+        n
+    }
+
     /// Finish the frame rendered by [`render_city`] and pack it as one RGBA8
     /// texel per art pixel (`A = 255`).
     pub fn finish(&mut self, place: &Placement, fin: &Finish) -> CpuSurface {
-        self.picture.finish(&self.rgb, &mut self.light, place, fin)
+        self.picture.finish(&self.rgb, &self.glow, place, fin)
     }
 }
 
@@ -406,10 +496,11 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             let impact_t = rp.timeline.schedule_cell(ci).0;
             let drawn_t = canvas.sched_t[row + tx];
             canvas.sched_t[row + tx] = impact_t;
-            // A lot's ground changes while it is being built: redraw its cached
-            // pixels then, and whenever its phase moved since they were drawn.
-            let now = lot_phase(impact_t, rp.time);
-            if now == LotPhase::Building || lot_phase(drawn_t, canvas.gnd_time) != now {
+            // While a lot is being built, the ground pass marks its pixels to
+            // be drawn again every frame. Redraw a lot's cached pixels when its
+            // phase moved since they were drawn (its build has just started).
+            let window = lot_window(ci);
+            if lot_phase(drawn_t, canvas.gnd_time, window) != lot_phase(impact_t, rp.time, window) {
                 let (x, y) = (16 * (i - j), -8 * (i + j));
                 // The cell's diamond spans x in [x - 16, x + 15] and y in
                 // [y - 16, y - 1]; ground pixels sample up to 2 px around it.
@@ -478,6 +569,8 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         g_flag: 0,
         g_beam: 0,
         g_water: WaterCacheCell::default(),
+        g_twinkle: Default::default(),
+        twinkle_flip: false,
         g_style: 0,
         g_tree_style: 0,
     };
@@ -485,7 +578,12 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     canvas.frame_tick = canvas.frame_tick.wrapping_add(1);
     let night_bucket = (rp.night * 8.0).round() as u8;
     // The ground lights its runways and lamps from `night > 0.3` on.
-    let gnd_key = (rp.cfg.seed, rp.cfg.forced_style, night_bucket, rp.night > 0.3);
+    let gnd_key = (
+        rp.cfg.seed,
+        rp.cfg.forced_style,
+        night_bucket,
+        rp.night > 0.3,
+    );
     if canvas.sprite_cache_key != (rp.cfg.seed, rp.cfg.forced_style) {
         canvas.sprite_cache.clear();
         canvas.road_cache.clear();
@@ -513,7 +611,6 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     let (ww, wh) = (canvas.water_w, canvas.water_h);
     let wmask = ww - 1;
     let ring_len = ww * wh;
-    let gnd_mask = (1 | FLAG_ANIM_GND | FLAG_WATER_GND) as u8;
     let anim_bit = FLAG_ANIM_GND as u8;
     let water_bit = FLAG_WATER_GND as u8;
     if full_gnd {
@@ -525,12 +622,12 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             let row = y * w;
             for x in 0..w {
                 let sx = rp.cam_x + x as i32;
-                ctx.g_flag = 0;
-                ctx.g_beam = 0;
-                let col = ground_color(&mut ctx, sx, sy, (sx, sy));
-                let fl = (ctx.g_flag as u8) & gnd_mask;
+                let (col, fl, twinkle) = draw_ground(&mut ctx, sx, sy);
                 canvas.gnd_col[row + x] = col;
                 canvas.gnd_flags[row + x] = fl;
+                if let Some(t) = twinkle {
+                    canvas.gnd_twinkle[row + x] = t;
+                }
                 if fl & water_bit != 0 {
                     water_store(
                         &mut canvas.water_cache,
@@ -574,12 +671,12 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             if src_y < 0 || src_y >= hi {
                 for x in 0..w {
                     let sx = rp.cam_x + x as i32;
-                    ctx.g_flag = 0;
-                    ctx.g_beam = 0;
-                    let col = ground_color(&mut ctx, sx, sy, (sx, sy));
-                    let fl = (ctx.g_flag as u8) & gnd_mask;
+                    let (col, fl, twinkle) = draw_ground(&mut ctx, sx, sy);
                     canvas.raw_col[dst_row + x] = col;
                     canvas.flags[dst_row + x] = fl;
+                    if let Some(t) = twinkle {
+                        canvas.twinkle_next[dst_row + x] = t;
+                    }
                     if fl & water_bit != 0 {
                         water_store(
                             &mut canvas.water_cache,
@@ -612,10 +709,11 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                                 col = water_animate(&ctx, &e.cell, (sx, sy));
                                 fl = (fl & !1) | u8::from(col / 5 == R_WATER as i32);
                             } else {
-                                ctx.g_flag = 0;
-                                ctx.g_beam = 0;
-                                col = ground_color(&mut ctx, sx, sy, (sx, sy));
-                                fl = (ctx.g_flag as u8) & gnd_mask;
+                                let twinkle;
+                                (col, fl, twinkle) = draw_ground(&mut ctx, sx, sy);
+                                if let Some(t) = twinkle {
+                                    canvas.twinkle_next[di] = t;
+                                }
                                 if fl & water_bit != 0 {
                                     water_store(
                                         &mut canvas.water_cache,
@@ -627,12 +725,21 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                                     );
                                 }
                             }
+                        } else if fl & GND_TWINKLE != 0 {
+                            let t = canvas.gnd_twinkle[si];
+                            col = if t.twinkle.lit(&ctx, (sx, sy)) {
+                                t.on
+                            } else {
+                                t.off
+                            };
+                            canvas.twinkle_next[di] = t;
                         }
                     } else {
-                        ctx.g_flag = 0;
-                        ctx.g_beam = 0;
-                        col = ground_color(&mut ctx, sx, sy, (sx, sy));
-                        fl = (ctx.g_flag as u8) & gnd_mask;
+                        let twinkle;
+                        (col, fl, twinkle) = draw_ground(&mut ctx, sx, sy);
+                        if let Some(t) = twinkle {
+                            canvas.twinkle_next[di] = t;
+                        }
                         if fl & water_bit != 0 {
                             water_store(
                                 &mut canvas.water_cache,
@@ -655,6 +762,7 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         }
         canvas.gnd_col.copy_from_slice(&canvas.raw_col);
         canvas.gnd_flags.copy_from_slice(&canvas.flags);
+        std::mem::swap(&mut canvas.gnd_twinkle, &mut canvas.twinkle_next);
     }
     if full_gnd {
         canvas.raw_col.copy_from_slice(&canvas.gnd_col);
@@ -1063,10 +1171,12 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                 0.0
             },
             reflections: rp.budget.reflections,
+            glow: ((rp.night - 0.25) / 0.5).clamp(0.0, 1.0),
             palette: rp.palette,
             row_up: rp.row_up,
         },
         &mut canvas.composite,
+        &mut canvas.glow,
         &mut canvas.rgb,
         &mut canvas.light,
     );

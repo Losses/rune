@@ -4,6 +4,8 @@
 //! All sprite functions return a raw `i32` palette index (`ramp * 5 + shade`,
 //! `0..315`) or `TR = -1` for transparent.
 
+use std::cell::Cell;
+
 use super::palette::*;
 use super::schedule::Timeline;
 use super::world::*;
@@ -59,6 +61,48 @@ pub struct WaterCacheCell {
     pub flags_dir: u8,
 }
 
+/// A ground pixel that blinks between two colours. The ground cache keeps
+/// both colours and asks [`Twinkle::lit`] every frame instead of drawing the
+/// pixel again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Twinkle {
+    /// Snow glinting: on the beat where the pixel's hash `h` is low, and now
+    /// and then anywhere.
+    Snow { h: f32 },
+    /// A mud puddle catching the light now and then.
+    Puddle,
+    /// A runway approach light racing toward the threshold; `phase` is its
+    /// place along the row.
+    Flasher { phase: f32 },
+}
+
+impl Twinkle {
+    /// Whether the pixel at world pixel `sp` shows its lit colour this frame.
+    pub fn lit(self, ctx: &DrawCtx<'_>, sp: (i32, i32)) -> bool {
+        match self {
+            Twinkle::Snow { h } => {
+                let w2 = (ctx.wall * 2.0) as i32;
+                h < 0.006 + 0.004 * ctx.beat || pr(sp.0 + w2, sp.1 + w2, 435) < 0.003
+            }
+            Twinkle::Puddle => pr(sp.0 + (ctx.wall * 3.0) as i32, sp.1, 438) < 0.02,
+            Twinkle::Flasher { phase } => {
+                let x = ctx.wall * 1.6 + phase;
+                x - x.floor() > 0.82
+            }
+        }
+    }
+}
+
+/// The twinkles `ground_color` met while drawing one pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum TwinkleSeen {
+    #[default]
+    None,
+    One(Twinkle),
+    /// More than one: the pixel is drawn again every frame.
+    Several,
+}
+
 /// Shared per-frame uniform & mutable draw state passed to every sprite and
 /// ground function.
 #[allow(dead_code)]
@@ -82,6 +126,11 @@ pub struct DrawCtx<'a> {
     pub g_flag: i32,
     pub g_beam: i32,
     pub g_water: WaterCacheCell,
+    /// The twinkles met while drawing the current ground pixel.
+    pub g_twinkle: Cell<TwinkleSeen>,
+    /// Draw ground twinkles in their other colour (the ground cache's second
+    /// look at a blinking pixel).
+    pub twinkle_flip: bool,
     pub g_style: u8,
     pub g_tree_style: u8,
 }
@@ -111,6 +160,19 @@ impl<'a> DrawCtx<'a> {
         } else {
             t
         }
+    }
+
+    /// Whether the blinking ground pixel `tw` at world pixel `sp` is lit this
+    /// frame (the other way round on the ground cache's second look).
+    #[inline]
+    pub fn twinkle(&self, tw: Twinkle, sp: (i32, i32)) -> bool {
+        let seen = match self.g_twinkle.get() {
+            TwinkleSeen::None => TwinkleSeen::One(tw),
+            TwinkleSeen::One(t) if t == tw => TwinkleSeen::One(tw),
+            _ => TwinkleSeen::Several,
+        };
+        self.g_twinkle.set(seen);
+        tw.lit(self, sp) != self.twinkle_flip
     }
 
     #[inline]
@@ -165,10 +227,8 @@ pub fn win_col(s: u32, face: i32, id: i32, sh: i32) -> i32 {
             .wrapping_add(77)) as u32));
     if r < 0.20 {
         p_col(R_LED, sh)
-    } else if r < 0.33 {
+    } else if r < 0.34 {
         p_col(R_LIGHT, (sh - 1).max(1))
-    } else if r < 0.37 {
-        p_col(R_NEONC, 2)
     } else {
         p_col(R_LIGHT, sh)
     }

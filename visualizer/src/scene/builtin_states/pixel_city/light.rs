@@ -1,12 +1,12 @@
-//! Night light: lamp pools on the ground (with the shop-front strips), the
-//! soft halo round every lamp head, and the short halo round every lit pixel.
+//! Night light: lamp pools on the ground (with the shop-front strips) and the
+//! soft halo round every lamp head.
 //!
-//! Each lamp and each lit pixel writes into the pixels it reaches, under the
+//! Each lamp writes into the pixels it reaches, under the
 //! conditions the receiving pixel sets (its cell, its depth, the object it
 //! shows). Everything is anchored to world pixels, so a camera step moves the
 //! light with the city and never changes it.
 
-use super::composite::{SceneBuffers, emissive_ramp, lamp_colour, lamp_of, park_lamp_of};
+use super::composite::{SceneBuffers, lamp_colour, lamp_of, park_lamp_of};
 use super::sprites_core::{DrawCtx, bayer4};
 use super::world::*;
 
@@ -133,7 +133,11 @@ fn stamp_shop_front(
     h: usize,
     pool: &mut [PoolLight],
 ) {
-    let c0 = if n == 0 { (c.0, c.1 + 1) } else { (c.0 + 1, c.1) };
+    let c0 = if n == 0 {
+        (c.0, c.1 + 1)
+    } else {
+        (c.0 + 1, c.1)
+    };
     // The cell's pixels: K in [32 i + 1, 32 i + 32], M in [32 j + 2, 32 j + 33].
     let (k0, k1) = (32 * c0.0 + 1, 32 * c0.0 + 32);
     let (m0, m1) = (32 * c0.1 + 2, 32 * c0.1 + 33);
@@ -157,7 +161,12 @@ fn stamp_shop_front(
             } else {
                 (wp.0 - c0.0 as f32, wp.1 - wp.1.floor())
             };
-            let intensity = (1.0 - d / 0.5) * if !(0.14..=0.86).contains(&a) { 0.35 } else { 0.9 };
+            let intensity = (1.0 - d / 0.5)
+                * if !(0.14..=0.86).contains(&a) {
+                    0.35
+                } else {
+                    0.9
+                };
             let slot = &mut pool[row + px as usize];
             if intensity > slot.best {
                 *slot = PoolLight {
@@ -314,9 +323,15 @@ pub fn build_lamp_halos(
                     continue;
                 };
                 let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
-                let Some((px0, px1, py0, py1)) =
-                    clip_box(hs.0 - 20.0, hs.0 + 20.0, hs.1 - 18.2, hs.1 + 18.2, cam, w, h)
-                else {
+                let Some((px0, px1, py0, py1)) = clip_box(
+                    hs.0 - 20.0,
+                    hs.0 + 20.0,
+                    hs.1 - 18.2,
+                    hs.1 + 18.2,
+                    cam,
+                    w,
+                    h,
+                ) else {
                     continue;
                 };
                 let lamp_diag = lp.0 + lp.1 + 0.6;
@@ -355,107 +370,6 @@ pub fn build_lamp_halos(
                     }
                 }
             }
-        }
-    }
-}
-
-/// The 12 neighbours a lit pixel's short halo reaches.
-const HALO_TAPS: [(i32, i32); 12] = [
-    (1, 0),
-    (-1, 0),
-    (0, 1),
-    (0, -1),
-    (1, 1),
-    (-1, 1),
-    (1, -1),
-    (-1, -1),
-    (2, 0),
-    (-2, 0),
-    (0, 2),
-    (0, -2),
-];
-
-/// What a lit scene pixel throws into its neighbours' short halo: its ramp's
-/// shade-3 colour times `0.045 + 0.035 * shade`, or nothing.
-#[inline]
-fn halo_source(col: i32, palette: &[[f32; 3]]) -> Option<[f32; 3]> {
-    if col < 0 {
-        return None;
-    }
-    let ramp = (col / 5) as usize;
-    let sh = col - ramp as i32 * 5;
-    if !emissive_ramp(ramp) || sh < 2 {
-        return None;
-    }
-    let base = palette[ramp * 5 + 3];
-    let k = 0.045 + 0.035 * sh as f32;
-    Some([base[0] * k, base[1] * k, base[2] * k])
-}
-
-/// The short halo of every pixel, read from the scene buffer's colours (before
-/// the composite changes them), clamped to `0.32` per channel.
-pub fn build_light_halos(bufs: &SceneBuffers<'_>, palette: &[[f32; 3]], acc: &mut [[f32; 3]]) {
-    let (w, h) = (bufs.w, bufs.h);
-    acc.fill([0.0; 3]);
-    if w < 5 || h < 5 {
-        gather_light_halos(bufs, palette, acc, |_, _| true);
-        return;
-    }
-    let falloff = HALO_TAPS.map(|(ox, oy)| (-((ox * ox + oy * oy) as f32) / 1.5).exp());
-    // Interior targets (every tap in range): each lit pixel adds into the
-    // pixels that read it.
-    for sy in 0..h {
-        for sx in 0..w {
-            let Some(src) = halo_source(bufs.col[sy * w + sx], palette) else {
-                continue;
-            };
-            for (&(ox, oy), &f) in HALO_TAPS.iter().zip(falloff.iter()) {
-                let tx = sx as i32 - ox;
-                let ty = sy as i32 - oy;
-                if tx < 2 || ty < 2 || tx >= w as i32 - 2 || ty >= h as i32 - 2 {
-                    continue;
-                }
-                let a = &mut acc[ty as usize * w + tx as usize];
-                a[0] += src[0] * f;
-                a[1] += src[1] * f;
-                a[2] += src[2] * f;
-            }
-        }
-    }
-    // Border targets read clamped neighbours.
-    gather_light_halos(bufs, palette, acc, |x, y| {
-        x < 2 || y < 2 || x >= w - 2 || y >= h - 2
-    });
-    for a in acc.iter_mut() {
-        *a = a.map(|c| c.min(0.32));
-    }
-}
-
-/// The short halo of the targets `pick` selects, gathered from clamped neighbours.
-fn gather_light_halos(
-    bufs: &SceneBuffers<'_>,
-    palette: &[[f32; 3]],
-    acc: &mut [[f32; 3]],
-    pick: impl Fn(usize, usize) -> bool,
-) {
-    let (w, h) = (bufs.w, bufs.h);
-    for ty in 0..h {
-        for tx in 0..w {
-            if !pick(tx, ty) {
-                continue;
-            }
-            let mut sum = [0.0f32; 3];
-            for &(ox, oy) in &HALO_TAPS {
-                let qx = (tx as i32 + ox).clamp(0, w as i32 - 1) as usize;
-                let qy = (ty as i32 + oy).clamp(0, h as i32 - 1) as usize;
-                if let Some(src) = halo_source(bufs.col[qy * w + qx], palette) {
-                    let f = (-((ox * ox + oy * oy) as f32) / 1.5).exp();
-                    sum[0] += src[0] * f;
-                    sum[1] += src[1] * f;
-                    sum[2] += src[2] * f;
-                }
-            }
-            acc[ty * w + tx] = sum.map(|c| c.min(0.32));
         }
     }
 }

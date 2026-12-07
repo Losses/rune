@@ -152,11 +152,7 @@ fn nat_tex(ctx: &DrawCtx<'_>, n: Nat, w: (f32, f32), sp: (i32, i32), bloom: f32)
             ctx.cfg.seed,
         );
         let mut sh = if drift < 0.27 { 2 } else { 3 };
-        if h < 0.006 + 0.004 * ctx.beat {
-            sh = 4;
-        }
-        let w2 = (ctx.wall * 2.0) as i32;
-        if pr(sp.0 + w2, sp.1 + w2, 435) < 0.003 {
+        if ctx.twinkle(Twinkle::Snow { h }, sp) {
             sh = 4;
         }
         return p_col(r, sh);
@@ -187,7 +183,7 @@ fn nat_tex(ctx: &DrawCtx<'_>, n: Nat, w: (f32, f32), sp: (i32, i32), bloom: f32)
         if pud_up <= 0.72 {
             return p_col(R_MUD, 1);
         }
-        let sh = if pr(sp.0 + (ctx.wall * 3.0) as i32, sp.1, 438) < 0.02 {
+        let sh = if ctx.twinkle(Twinkle::Puddle, sp) {
             4
         } else if vnoise(w.0 * 6.0, w.1 * 6.0, 439, ctx.cfg.seed) > 0.6 {
             2
@@ -895,19 +891,33 @@ fn walk_surface(g: Gs, sp: (i32, i32), nat: Nat, edge: bool) -> i32 {
 
 /// Seconds a lot takes to bloom after it is built.
 const BLOOM_S: f32 = 0.6;
-/// The ground of a lot changes from this many seconds before impact (the
-/// shadow of a falling wonder) ...
-const BUILD_FROM: f32 = -0.75;
-/// ... until this many seconds after (the ring round a landed wonder; dust and
-/// flowers settle sooner).
-const BUILD_UNTIL: f32 = 0.9;
+
+/// Seconds before and after its impact between which a lot's ground changes:
+/// the shadow of what falls onto it, the dust and the ring round what landed,
+/// and its flowers opening.
+pub fn lot_window(ci: &CellData) -> (f32, f32) {
+    let stands = ci.arch != A_NONE && ci.arch != A_FIELD && ci.kind != K_ROAD;
+    let from = if stands && (ci.cat == CAT_BUILD || ci.cat == CAT_WONDER) {
+        if ci.arch == A_WONDER { -0.75 } else { -0.42 }
+    } else {
+        0.0
+    };
+    let until = if stands && ci.cat == CAT_WONDER {
+        0.9
+    } else if stands && ci.cat != CAT_NONE {
+        0.75
+    } else {
+        BLOOM_S
+    };
+    (from, until)
+}
 
 /// What a lot's ground shows at a given time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LotPhase {
     /// Nothing falls on it yet.
     Bare,
-    /// A shadow falling onto it, dust settling, flowers opening.
+    /// Changing every frame (see [`lot_window`]).
     Building,
     /// Built and in full bloom.
     Settled,
@@ -915,15 +925,16 @@ pub enum LotPhase {
     Unknown,
 }
 
-/// The phase of a lot built at `impact_t`, at song time `now`. The ground of a
-/// lot only changes while it is [`LotPhase::Building`] and between phases.
-pub fn lot_phase(impact_t: f32, now: f32) -> LotPhase {
+/// The phase of a lot built at `impact_t` with change window `window`, at
+/// song time `now`. The ground of a lot only changes while it is
+/// [`LotPhase::Building`] and between phases.
+pub fn lot_phase(impact_t: f32, now: f32, window: (f32, f32)) -> LotPhase {
     let age = now - impact_t;
     if age.is_nan() {
         LotPhase::Unknown
-    } else if age < BUILD_FROM {
+    } else if age < window.0 {
         LotPhase::Bare
-    } else if age < BUILD_UNTIL {
+    } else if age < window.1 {
         LotPhase::Building
     } else {
         LotPhase::Settled
@@ -1277,9 +1288,9 @@ fn air_surface(ctx: &DrawCtx<'_>, g: Gs, sp: (i32, i32), nat: Nat) -> i32 {
         && (fract(fa * 3.0) - 0.5).abs() < 0.2
     {
         // sequenced flashers race toward the threshold at night
-        let seq = fract(ctx.wall * 1.6 + (if lx == 0 { fa } else { 1.0 - fa }) * 0.33);
+        let phase = (if lx == 0 { fa } else { 1.0 - fa }) * 0.33;
         return if lit {
-            if seq > 0.82 {
+            if ctx.twinkle(Twinkle::Flasher { phase }, sp) {
                 p_col(R_LED, 4)
             } else {
                 p_col(R_LED, 2)
@@ -1394,6 +1405,11 @@ pub fn ground_color(ctx: &mut DrawCtx<'_>, sx: i32, sy: i32, sp: (i32, i32)) -> 
     } else if g.zone == Z_AIR {
         air_surface(ctx, g, sp, nat)
     } else {
+        // The ground of a lot being built is drawn again every frame.
+        let window = lot_window(&g.ci);
+        if lot_phase(ctx.cell_impact_t(&g.ci), ctx.time, window) == LotPhase::Building {
+            ctx.g_flag |= FLAG_ANIM_GND;
+        }
         lot_surface(ctx, g, sp, nat, edge)
     };
     // cast shadows

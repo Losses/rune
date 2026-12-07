@@ -1,6 +1,6 @@
 //! The finished frame at art resolution: tilt-shift depth of field, a little
-//! more colour and contrast, the vignette, and the soft glow tail of every
-//! light, packed as one RGBA8 texel per art pixel.
+//! more colour and contrast, the vignette, and the soft glow of the lights in
+//! the air, packed as one RGBA8 texel per art pixel.
 //!
 //! Every effect is computed per art pixel, so the GPU only scales the art up.
 //! The blurs run on the art grid, which is anchored to world pixels; effects
@@ -8,22 +8,19 @@
 //! art pixel's centre lands on screen this frame, so they follow a scrolling
 //! pixel smoothly.
 
+use fearless_simd::{Level, dispatch, prelude::*};
+
 use crate::scene::rv::CpuSurface;
 
 use super::composite::Planes;
 use super::filters::BoxBlur;
+use super::glow::Glow;
 use super::world::smoothstep;
 
 /// Box widths of the first tilt-shift level (σ ≈ 1.4 art px).
 const NEAR_BOXES: [usize; 3] = [3, 3, 3];
 /// Further boxes from the first level to the second (σ ≈ 3.1 art px).
 const FAR_BOXES: [usize; 2] = [9, 3];
-/// Box widths of the glow tail (σ ≈ 6.5 art px).
-const GLOW_BOXES: [usize; 3] = [13, 13, 13];
-
-/// Entries of the `1 - exp(-5 L)` table over `L` in `[0, GLOW_LUT_MAX]`.
-const GLOW_LUT_LEN: usize = 2048;
-const GLOW_LUT_MAX: f32 = 2.5;
 
 /// Where the art lands on screen this frame.
 #[derive(Clone, Copy, Debug)]
@@ -56,54 +53,57 @@ pub struct Finish {
     pub night: f32,
     /// Tilt-shift, contrast and vignette (T2 and T3).
     pub tilt_shift: bool,
-    /// Strength of the glow tail (`0` = none).
-    pub glow: f32,
 }
 
 /// Reusable buffers of the finishing stage.
 pub struct Picture {
+    level: Level,
     blur: BoxBlur,
     near: Planes,
     far: Planes,
-    glow_lut: Vec<f32>,
     vignette_x: Vec<f32>,
+    /// Finished channels of one row, scaled to `0..=255`.
+    out: [Vec<f32>; 3],
 }
 
 impl Default for Picture {
     fn default() -> Self {
-        let glow_lut = (0..GLOW_LUT_LEN)
-            .map(|i| 1.0 - (-5.0 * GLOW_LUT_MAX * i as f32 / (GLOW_LUT_LEN - 1) as f32).exp())
-            .collect();
+        let level = Level::new();
         Self {
-            blur: BoxBlur::default(),
+            level,
+            blur: BoxBlur::with_level(level),
             near: Planes::default(),
             far: Planes::default(),
-            glow_lut,
             vignette_x: Vec::new(),
+            out: Default::default(),
         }
     }
 }
 
-impl Picture {
-    /// `1 - exp(-5 L)`: a lone window still gets a visible halo, while a whole
-    /// lit district levels off instead of washing out.
-    #[inline]
-    fn glow_curve(&self, l: f32) -> f32 {
-        let t = (l.max(0.0) * ((GLOW_LUT_LEN - 1) as f32 / GLOW_LUT_MAX)).min((GLOW_LUT_LEN - 1) as f32);
-        let i = (t as usize).min(GLOW_LUT_LEN - 2);
-        let f = t - i as f32;
-        self.glow_lut[i] + (self.glow_lut[i + 1] - self.glow_lut[i]) * f
-    }
+/// One row of [`finish_row`]: the colour is `a + (b - a) * mix`.
+struct Row<'a> {
+    a: [&'a [f32]; 3],
+    b: [&'a [f32]; 3],
+    mix: f32,
+    /// Contrast and vignette.
+    grade: bool,
+    vignette_x: &'a [f32],
+    vignette_y: f32,
+    /// The glow in the air, if any.
+    air: Option<[&'a [f32]; 3]>,
+}
 
-    /// Finish `rgb` and pack it. `light` is the light map; it is blurred in place.
+impl Picture {
+    /// Finish `rgb`, light the air with `glow`, and pack it.
     pub fn finish(
         &mut self,
         rgb: &Planes,
-        light: &mut Planes,
+        glow: &Glow,
         place: &Placement,
         fin: &Finish,
     ) -> CpuSurface {
         let (w, h) = (rgb.w, rgb.h);
+        let vig = 0.30 * (1.0 + 0.4 * fin.night);
         if fin.tilt_shift {
             self.near.copy_from(rgb);
             for ch in &mut self.near.c {
@@ -113,51 +113,47 @@ impl Picture {
             for ch in &mut self.far.c {
                 self.blur.blur(ch, w, h, &FAR_BOXES);
             }
-            let vig = 0.30 * (1.0 + 0.4 * fin.night);
             self.vignette_x.clear();
             self.vignette_x
                 .extend((0..w).map(|x| (place.col_x(x) - 0.5).powi(2) * vig));
         }
-        let glow = fin.glow > 0.0;
-        if glow {
-            for ch in &mut light.c {
-                self.blur.blur(ch, w, h, &GLOW_BOXES);
-            }
+        for ch in &mut self.out {
+            ch.resize(w, 0.0);
         }
-        let glow_k = 0.42 * fin.glow;
 
         let mut rgba = vec![255u8; w * h * 4];
         for y in 0..h {
+            let span = y * w..(y + 1) * w;
             let up = place.row_up(y);
             // sharp band across the middle, softening toward the top and bottom
             let t = smoothstep(0.12, 0.47, (up - 0.52).abs());
-            let vig_y = (up - 0.5).powi(2) * 0.30 * (1.0 + 0.4 * fin.night);
-            for x in 0..w {
-                let i = y * w + x;
-                let mut c = rgb.get(i);
-                if fin.tilt_shift {
-                    let near = self.near.get(i);
-                    c = if t < 0.5 {
-                        mix(c, near, t * 2.0)
-                    } else {
-                        mix(near, self.far.get(i), t * 2.0 - 1.0)
-                    };
-                    let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-                    let fade = 1.0 - (self.vignette_x[x] + vig_y);
-                    c = c.map(|v| ((lum + (v - lum) * 1.12) * 1.03 - 0.015).clamp(0.0, 1.0) * fade);
-                }
-                if glow {
-                    let l = light.get(i);
-                    c = [
-                        c[0] + self.glow_curve(l[0]) * glow_k,
-                        c[1] + self.glow_curve(l[1]) * glow_k,
-                        c[2] + self.glow_curve(l[2]) * glow_k,
-                    ];
-                }
-                let o = i * 4;
-                for (k, v) in c.into_iter().enumerate() {
-                    rgba[o + k] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                }
+            let (a, b, mix) = if !fin.tilt_shift {
+                (rows(rgb, &span), rows(rgb, &span), 0.0)
+            } else if t < 0.5 {
+                (rows(rgb, &span), rows(&self.near, &span), t * 2.0)
+            } else {
+                (
+                    rows(&self.near, &span),
+                    rows(&self.far, &span),
+                    t * 2.0 - 1.0,
+                )
+            };
+            let row = Row {
+                a,
+                b,
+                mix,
+                grade: fin.tilt_shift,
+                vignette_x: &self.vignette_x,
+                vignette_y: (up - 0.5).powi(2) * vig,
+                air: glow.on.then(|| rows(&glow.air, &span)),
+            };
+            let out = &mut self.out;
+            dispatch!(self.level, simd => finish_row(simd, &row, out));
+            let dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
+            for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = self.out[0][x] as u8;
+                px[1] = self.out[1][x] as u8;
+                px[2] = self.out[2][x] as u8;
             }
         }
         CpuSurface {
@@ -168,11 +164,144 @@ impl Picture {
     }
 }
 
-#[inline]
-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
+/// Row `span` of each channel of `p`.
+fn rows<'a>(p: &'a Planes, span: &std::ops::Range<usize>) -> [&'a [f32]; 3] {
+    [0, 1, 2].map(|k| &p.c[k][span.clone()])
+}
+
+/// Finish one row into `out` (each channel scaled to `0..=255` and floored).
+/// The last vector overlaps the one before it instead of leaving a scalar
+/// tail, so every pixel goes through the same instructions wherever the row
+/// starts.
+#[inline(always)]
+fn finish_row<S: Simd>(simd: S, row: &Row<'_>, out: &mut [Vec<f32>; 3]) {
+    let n = S::f32s::LEN;
+    let w = out[0].len();
+    assert!(w >= n, "rows are at least one vector wide");
+    let v = |x: f32| S::f32s::splat(simd, x);
+    let (zero, one) = (v(0.0), v(1.0));
+    let mix = v(row.mix);
+    let mut x = 0;
+    loop {
+        let i = x.min(w - n);
+        let ld = |s: &[f32]| S::f32s::from_slice(simd, &s[i..i + n]);
+        let mut c = rgb!(k => {
+            let a = ld(row.a[k]);
+            a + (ld(row.b[k]) - a) * mix
+        });
+        if row.grade {
+            let lum = c[0] * v(0.299) + c[1] * v(0.587) + c[2] * v(0.114);
+            let fade = one - (ld(row.vignette_x) + v(row.vignette_y));
+            c = rgb!(k => {
+                ((lum + (c[k] - lum) * v(1.12)) * v(1.03) - v(0.015))
+                    .max(zero)
+                    .min(one)
+                    * fade
+            });
+        }
+        if let Some(air) = row.air {
+            // light the surfaces (multiply keeps their texture) plus a little air glow
+            c = rgb!(k => {
+                let g = ld(air[k]);
+                c[k] * (one + g * v(0.30)) + g * v(0.16)
+            });
+        }
+        for k in 0..3 {
+            let q = (c[k].max(zero).min(one) * v(255.0) + v(0.5)).floor();
+            q.store_slice(&mut out[k][i..i + n]);
+        }
+        if i + n >= w {
+            break;
+        }
+        x += n;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn planes(w: usize, h: usize, salt: u32, scale: f32) -> Planes {
+        let mut p = Planes::default();
+        p.resize(w, h);
+        for (k, ch) in p.c.iter_mut().enumerate() {
+            for (i, v) in ch.iter_mut().enumerate() {
+                let r = (i as u32 ^ (k as u32 * 7919 + salt)).wrapping_mul(2_654_435_761) >> 8;
+                *v = (r % 1000) as f32 / 1000.0 * scale;
+            }
+        }
+        p
+    }
+
+    /// The vector kernel matches the plain formulas to within one 8-bit step,
+    /// on every tier's path.
+    #[test]
+    fn finish_matches_the_plain_formulas() {
+        let (w, h) = (101, 37);
+        let rgb = planes(w, h, 1, 1.0);
+        let place = Placement {
+            screen: (303.0, 111.0),
+            px_scale: 3.0,
+            offset: (1.0, 2.0),
+        };
+        for (tilt_shift, air_on) in [(true, true), (false, true), (true, false)] {
+            let fin = Finish {
+                night: 0.8,
+                tilt_shift,
+            };
+            let mut glow = Glow::default();
+            glow.on = air_on;
+            glow.air = planes(w, h, 2, 0.9);
+            let surf = Picture::default().finish(&rgb, &glow, &place, &fin);
+
+            // reference: the same blurs, then the formulas per pixel
+            let mut blur = BoxBlur::default();
+            let mut near = Planes::default();
+            near.copy_from(&rgb);
+            let mut far = Planes::default();
+            for ch in &mut near.c {
+                blur.blur(ch, w, h, &NEAR_BOXES);
+            }
+            far.copy_from(&near);
+            for ch in &mut far.c {
+                blur.blur(ch, w, h, &FAR_BOXES);
+            }
+            let vig = 0.30 * (1.0 + 0.4 * fin.night as f64);
+            let mut worst = 0i32;
+            for y in 0..h {
+                let up = place.row_up(y) as f64;
+                let t = smoothstep(0.12, 0.47, (up as f32 - 0.52).abs()) as f64;
+                for x in 0..w {
+                    let i = y * w + x;
+                    let at = |p: &Planes| [0, 1, 2].map(|k| p.c[k][i] as f64);
+                    let mut c = at(&rgb);
+                    if tilt_shift {
+                        let (a, b, m) = if t < 0.5 {
+                            (at(&rgb), at(&near), t * 2.0)
+                        } else {
+                            (at(&near), at(&far), t * 2.0 - 1.0)
+                        };
+                        c = [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * m);
+                        let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+                        let fade = 1.0
+                            - ((place.col_x(x) as f64 - 0.5).powi(2) + (up - 0.5).powi(2)) * vig;
+                        c = c.map(|v| {
+                            ((lum + (v - lum) * 1.12) * 1.03 - 0.015).clamp(0.0, 1.0) * fade
+                        });
+                    }
+                    if air_on {
+                        let g = at(&glow.air);
+                        c = [0, 1, 2].map(|k| c[k] * (1.0 + g[k] * 0.30) + g[k] * 0.16);
+                    }
+                    for (k, ch) in c.into_iter().enumerate() {
+                        let want = (ch.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32;
+                        let got = surf.rgba[i * 4 + k] as i32;
+                        worst = worst.max((want - got).abs());
+                    }
+                    assert_eq!(surf.rgba[i * 4 + 3], 255);
+                }
+            }
+            assert!(worst <= 1, "tilt {tilt_shift} air {air_on}: off by {worst}");
+        }
+    }
 }

@@ -439,12 +439,19 @@ mod tests {
         let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
         for r in [R_LIGHT, R_NEON, R_NEONC, R_NEONG, R_SIGR, R_LED] {
             let i = r * 5 + 4;
-            assert!(luma(night[i]) >= luma(day[i]), "emissive ramp {r} must stay lit");
+            assert!(
+                luma(night[i]) >= luma(day[i]),
+                "emissive ramp {r} must stay lit"
+            );
         }
         let grass = R_GRASS * 5 + 2;
         assert!(luma(night[grass]) < luma(day[grass]) * 0.7);
         // Every graded channel is an 8-bit value.
-        assert!(day.iter().flatten().all(|&c| (c * 255.0 - (c * 255.0).round()).abs() < 1e-4));
+        assert!(
+            day.iter()
+                .flatten()
+                .all(|&c| (c * 255.0 - (c * 255.0).round()).abs() < 1e-4)
+        );
     }
 
     #[test]

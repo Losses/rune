@@ -48,10 +48,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/crt_wall_scope.frag',
         scale: 0.3,
         persistent: true,
-        inputs: [
-          PassInput.state(),
-          PassInput.prev('scope_buf'),
-        ],
+        inputs: [PassInput.state(), PassInput.prev('scope_buf')],
       ),
       PassSpec(
         id: 'out',
@@ -109,11 +106,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/growth_view.frag',
         liteShaderAsset: 'lib/shaders/visualizer/growth_view_lite.frag',
         scale: 0.67,
-        inputs: [
-          PassInput.state(),
-          PassInput.asset(0),
-          PassInput.asset(1),
-        ],
+        inputs: [PassInput.state(), PassInput.asset(0), PassInput.asset(1)],
       ),
       PassSpec(
         id: 'depth',
@@ -149,11 +142,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/neon_street_arch.frag',
         scale: 0.75,
         minTier: VisualizerTier.t1,
-        inputs: [
-          PassInput.state(),
-          PassInput.asset(0),
-          PassInput.asset(1),
-        ],
+        inputs: [PassInput.state(), PassInput.asset(0), PassInput.asset(1)],
       ),
       PassSpec(
         id: 'street',
@@ -225,10 +214,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/paperclip_pixel.frag',
         scale: 0.25,
         scaleOfScreen: true,
-        inputs: [
-          PassInput.state(),
-          PassInput.buffer('lo'),
-        ],
+        inputs: [PassInput.state(), PassInput.buffer('lo')],
       ),
     ],
   );
@@ -240,48 +226,12 @@ class SceneRegistry {
     bypassToneMap: true,
     pixelArt: true,
     passes: [
-      PassSpec(
-        id: 'blur1',
-        shaderAsset: 'lib/shaders/visualizer/pixel_city_blur1.frag',
-        scale: 0.25,
-        minTier: VisualizerTier.t2,
-        inputs: [
-          PassInput.state(),
-          PassInput.cpuSurface(),
-        ],
-      ),
-      PassSpec(
-        id: 'blur2',
-        shaderAsset: 'lib/shaders/visualizer/pixel_city_blur2.frag',
-        scale: 0.125,
-        minTier: VisualizerTier.t2,
-        inputs: [
-          PassInput.state(),
-          PassInput.buffer('blur1', linear: true),
-        ],
-      ),
-      PassSpec(
-        id: 'glow1',
-        shaderAsset: 'lib/shaders/visualizer/pixel_city_glow.frag',
-        scale: 0.125,
-        minTier: VisualizerTier.t2,
-        inputs: [
-          PassInput.state(),
-          PassInput.cpuSurface(),
-        ],
-      ),
+      // The CPU finishes the frame at art resolution; this pass scales it up.
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
-        liteShaderAsset: 'lib/shaders/visualizer/pixel_city_post_lite.frag',
         scale: 1.0,
-        inputs: [
-          PassInput.state(),
-          PassInput.cpuSurface(),
-          PassInput.buffer('blur1', linear: true),
-          PassInput.buffer('blur2', linear: true),
-          PassInput.buffer('glow1', linear: true),
-        ],
+        inputs: [PassInput.state(), PassInput.cpuSurface()],
       ),
     ],
   );
@@ -317,11 +267,16 @@ class SceneRegistry {
   static SceneSpec get defaultScene => armillary;
 
   static SceneSpec byName(String nameOrId) {
-    final norm = nameOrId.trim().toLowerCase().replaceAll(RegExp(r'[\s_-]+'), '');
+    final norm = nameOrId.trim().toLowerCase().replaceAll(
+      RegExp(r'[\s_-]+'),
+      '',
+    );
     for (final spec in all) {
       final idNorm = spec.id.toLowerCase().replaceAll('_', '');
-      final nameNorm =
-          spec.displayName.toLowerCase().replaceAll(RegExp(r'[\s_-]+'), '');
+      final nameNorm = spec.displayName.toLowerCase().replaceAll(
+        RegExp(r'[\s_-]+'),
+        '',
+      );
       if (norm == idNorm || norm == nameNorm || norm.endsWith(idNorm)) {
         return spec;
       }

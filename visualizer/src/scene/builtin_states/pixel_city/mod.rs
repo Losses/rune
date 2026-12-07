@@ -6,8 +6,31 @@
 //! finished frame as a `CpuSurface` with one RGBA8 texel (`A = 255`) per art
 //! pixel. The GPU only scales it up with the sub-pixel scroll offset.
 
+/// `[e(0), e(1), e(2)]` for the three colour channels, written out instead of
+/// `array::map`: a closure handed to `map` runs outside the vector kernel's
+/// target features and turns every vector operation into a call.
+macro_rules! rgb {
+    ($k:ident => $e:expr) => {
+        [
+            {
+                let $k = 0;
+                $e
+            },
+            {
+                let $k = 1;
+                $e
+            },
+            {
+                let $k = 2;
+                $e
+            },
+        ]
+    };
+}
+
 mod composite;
 mod filters;
+mod glow;
 mod ground;
 mod light;
 mod palette;
@@ -71,7 +94,7 @@ fn session_seed() -> u32 {
         // Deterministic city for unit tests / benchmarks.
         #[cfg(test)]
         {
-            return 1337;
+            1337
         }
         #[cfg(not(test))]
         {
@@ -366,7 +389,6 @@ impl PixelCityState {
             &Finish {
                 night: tod.night,
                 tilt_shift: budget.tilt_shift,
-                glow: ((tod.night - 0.25) / 0.5).clamp(0.0, 1.0),
             },
         ));
 
@@ -451,10 +473,13 @@ mod tests {
         let mut st = PixelCityState::default();
         let (floats, surf) = run.frame(&mut st, 0, 1.0 / 60.0);
         assert_eq!(floats.len(), 5);
-        assert_eq!((surf.width, surf.height), (floats[0] as u32, floats[1] as u32));
+        assert_eq!(
+            (surf.width, surf.height),
+            (floats[0] as u32, floats[1] as u32)
+        );
         assert_eq!(surf.rgba.len(), (surf.width * surf.height * 4) as usize);
         // Every texel must keep A = 255 to prevent Skia premultiplication corruption.
-        assert!(surf.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(surf.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         let t0 = Instant::now();
         for i in 1..=30u32 {
@@ -485,6 +510,47 @@ mod tests {
         );
     }
 
+    /// Draw the city at full night from `st`'s layout and timeline, with the
+    /// art buffer's bottom-left pixel at world pixel `cam`.
+    fn draw_night(
+        st: &PixelCityState,
+        canvas: &mut IsoCanvas,
+        cam: (i32, i32),
+        wall: f32,
+        beat: f32,
+        quality: f32,
+    ) {
+        let row_up = vec![0.5f32; canvas.h];
+        render_city(
+            canvas,
+            &RenderParams {
+                cam_x: cam.0,
+                cam_y: cam.1,
+                time: st.last_eval_t,
+                wall,
+                night: 1.0,
+                dusk: 0.0,
+                dawn: 0.0,
+                beat,
+                bass: 0.5,
+                hat: 0.2,
+                shadow: 0.3,
+                cloud: 0.55,
+                budget: DetailBudget::for_quality(quality),
+                cfg: WorldConfig {
+                    seed: st.seed,
+                    forced_style: -1,
+                },
+                layout: &st.layout,
+                timeline: &st.timeline,
+                spec: &[0.3f32; 64],
+                sky: &st.sky.objs,
+                palette: &st.palette,
+                row_up: &row_up,
+            },
+        );
+    }
+
     /// The scrolling ground cache must never show a frame other than what a
     /// fresh ground pass draws: fields and flower beds bloom while on screen.
     #[test]
@@ -502,15 +568,6 @@ mod tests {
                 let b = fresh.canvas.ground();
                 assert_eq!(a.len(), b.len());
                 let bad = a.iter().zip(b).filter(|(x, y)| x != y).count();
-                if bad > 0 && std::env::var("PC_DEBUG").is_ok() {
-                    let mut hist = std::collections::BTreeMap::new();
-                    for (x, y) in a.iter().zip(b) {
-                        if x != y {
-                            *hist.entry((x / 5, y / 5)).or_insert(0) += 1;
-                        }
-                    }
-                    eprintln!("hour {hour} frame {i}: {bad} {hist:?}");
-                }
                 if bad > worst.0 {
                     worst = (bad, i);
                 }
@@ -519,6 +576,130 @@ mod tests {
                 worst.0, 0,
                 "hour {hour}: {} stale ground pixels at frame {}",
                 worst.0, worst.1
+            );
+        }
+    }
+
+    /// Snow glints, puddles catch the light and runway flashers race while
+    /// the cached ground scrolls, exactly as a fresh ground pass draws them.
+    #[test]
+    fn cached_ground_blinks_like_a_fresh_ground_pass() {
+        let run = Run::new(21.5, (640.0, 480.0), 0.15);
+        let mut st = PixelCityState::default();
+        run.frame(&mut st, 0, 1.0 / 30.0);
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        // snow with puddles nearby, and the approach lights of a runway
+        for (base, kinds) in [
+            ((-4500, -18000), [true, true, false]),
+            ((-10500, 12000), [false, false, true]),
+        ] {
+            let mid = (
+                base.0 as f32 + w as f32 / 2.0,
+                base.1 as f32 + h as f32 / 2.0,
+            );
+            let cfg = WorldConfig {
+                seed: st.seed,
+                forced_style: -1,
+            };
+            st.layout.update(
+                ((mid.0 - 2.0 * mid.1) / 32.0).floor() as i32 - 128,
+                ((-mid.0 - 2.0 * mid.1) / 32.0).floor() as i32 - 128,
+                cfg,
+            );
+            let mut cached = IsoCanvas::new();
+            let mut fresh = IsoCanvas::new();
+            cached.resize(w, h);
+            fresh.resize(w, h);
+            let (mut stale, mut blinks) = (0usize, 0usize);
+            let mut last: Vec<i32> = Vec::new();
+            for i in 0..60 {
+                // a little pan back and forth, so cached pixels are reused shifted
+                let cam = (base.0 + [0, 1, 2, 1][i % 4], base.1 + [0, 0, 1, 1][i % 4]);
+                let wall = 3.0 + i as f32 / 30.0;
+                let beat = if i % 15 < 3 { 1.0 } else { 0.0 };
+                fresh.invalidate_ground();
+                draw_night(&st, &mut cached, cam, wall, beat, 0.15);
+                draw_night(&st, &mut fresh, cam, wall, beat, 0.15);
+                let (a, b) = (cached.ground(), fresh.ground());
+                stale = stale.max(a.iter().zip(b).filter(|(x, y)| x != y).count());
+                if i % 4 == 0 {
+                    // same camera as four frames ago: count what blinked
+                    if !last.is_empty() {
+                        blinks += a.iter().zip(&last).filter(|(x, y)| x != y).count();
+                    }
+                    last = a.to_vec();
+                }
+                if i == 0 {
+                    let n = cached.twinkle_counts();
+                    for (k, want) in kinds.iter().enumerate() {
+                        assert_eq!(n[k] > 0, *want, "{base:?}: twinkles {n:?}");
+                    }
+                }
+            }
+            assert_eq!(stale, 0, "{base:?}: {stale} stale ground pixels");
+            assert!(blinks > 0, "{base:?}: nothing blinked");
+        }
+    }
+
+    /// Lights, halos, shadows and the glow tail belong to the world: drawing
+    /// the same moment from a camera moved by whole pixels gives the same
+    /// picture moved by those pixels, away from the borders.
+    #[test]
+    fn night_frame_moves_with_the_camera_and_never_changes() {
+        let run = Run::new(21.5, (1920.0, 1080.0), 1.0);
+        let mut st = PixelCityState::default();
+        for i in 0..=40u32 {
+            run.frame(&mut st, i, 1.0 / 30.0);
+        }
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        let place = Placement {
+            screen: (1920.0, 1080.0),
+            px_scale: 4.0,
+            offset: (0.0, 0.0),
+        };
+        let draw = |cam: (i32, i32)| {
+            let mut canvas = IsoCanvas::new();
+            canvas.resize(w, h);
+            draw_night(&st, &mut canvas, cam, st.wall, 0.4, 1.0);
+            canvas.finish(
+                &place,
+                &Finish {
+                    night: 1.0,
+                    tilt_shift: false,
+                },
+            )
+        };
+        let base = (
+            st.cam_x.floor() as i32 - w as i32 / 2,
+            st.cam_y.floor() as i32 - h as i32 / 2,
+        );
+        let a = draw(base);
+        // The glow reaches 21 art px and a reflection reads up to 55 rows
+        // above its water: keep clear of the borders.
+        const M: usize = 24;
+        const TOP: usize = 60;
+        for shift in [(1, 0), (0, 1), (5, 3), (-7, 2)] {
+            let b = draw((base.0 + shift.0, base.1 + shift.1));
+            let (mut bad, mut first) = (0usize, None);
+            // Pixels clear of the borders in both frames.
+            let (sx, sy) = (
+                shift.0.unsigned_abs() as usize,
+                shift.1.unsigned_abs() as usize,
+            );
+            for y in M + sy..h - TOP - sy {
+                for x in M + sx..w - M - sx {
+                    let (ax, ay) = (x as i32 + shift.0, y as i32 + shift.1);
+                    let ia = (ay as usize * w + ax as usize) * 4;
+                    let ib = (y * w + x) * 4;
+                    if a.rgba[ia..ia + 3] != b.rgba[ib..ib + 3] {
+                        bad += 1;
+                        first.get_or_insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(
+                bad, 0,
+                "shift {shift:?}: {bad} pixels changed, first at {first:?}"
             );
         }
     }
