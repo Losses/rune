@@ -298,6 +298,9 @@ pub struct LibraryRecordSummary {
     /// Whether the library is signed in now, for a library whose sign-in lives on this device
     /// rather than in a credential its record keeps. None for every other library.
     pub signed_in: Option<bool>,
+    /// Whether a sync of the library appends the catalog songs of Rune's mixes to the user's
+    /// Apple Music, for an Apple Music library. None for every other library.
+    pub sync_mixes: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, SignalPiece, Clone, Debug, PartialEq, Eq)]
@@ -410,6 +413,7 @@ impl From<&LibraryRecord> for LibraryRecordSummary {
             connection_access: record.connection_access().map(Into::into),
             sync_access: record.access_level().map(Into::into),
             signed_in: None,
+            sync_mixes: None,
         }
     }
 }

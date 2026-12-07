@@ -14,10 +14,15 @@ class LinuxCustomWindowControlsProvider extends ChangeNotifier {
 
   bool _enabled = false;
   bool _initialized = false;
+  Future<void> _initialFrameApplied = Future<void>.value();
   StreamSubscription? _subscription;
 
   bool get enabled => _enabled;
   bool get initialized => _initialized;
+
+  /// Completes once the initial Linux custom-frame MethodChannel call has
+  /// returned from the GTK runner.
+  Future<void> get initialFrameApplied => _initialFrameApplied;
 
   // Allow synchronous initialization with preloaded value
   void initializeWithValue(bool value) {
@@ -26,7 +31,7 @@ class LinuxCustomWindowControlsProvider extends ChangeNotifier {
       _initialized = true;
 
       // Apply the frame setting immediately
-      _applyFrameSetting(value);
+      _initialFrameApplied = _applyFrameSetting(value);
     }
   }
 
@@ -67,14 +72,14 @@ class LinuxCustomWindowControlsProvider extends ChangeNotifier {
       notifyListeners();
 
       // Apply the frame setting when changed
-      _applyFrameSetting(value);
+      await _applyFrameSetting(value);
     }
   }
 
-  void _applyFrameSetting(bool enabled) {
+  Future<void> _applyFrameSetting(bool enabled) async {
     if (Platform.isLinux) {
       try {
-        LinuxWindowFrameManager.shared.setCustomFrame(enabled);
+        await LinuxWindowFrameManager.shared.setCustomFrame(enabled);
       } catch (e) {
         if (kDebugMode) {
           print('Failed to apply frame setting: $e');

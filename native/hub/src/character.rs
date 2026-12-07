@@ -37,6 +37,7 @@ pub(crate) enum Action {
     Stop(u64),
     StopAll(Option<RequestType>),
     SetIdleOn(bool),
+    SetSkin(String),
     Show,
     Hide,
     Load,
@@ -55,6 +56,7 @@ impl From<CharacterCommand> for Action {
             CharacterCommand::Stop { id } => Self::Stop(id),
             CharacterCommand::StopAll { filter } => Self::StopAll(filter.map(request_type)),
             CharacterCommand::SetIdleOn { on } => Self::SetIdleOn(on),
+            CharacterCommand::SetSkin { skin } => Self::SetSkin(skin),
             CharacterCommand::Show => Self::Show,
             CharacterCommand::Hide => Self::Hide,
             CharacterCommand::Load => Self::Load,
@@ -137,6 +139,13 @@ impl CharacterStore {
                     }
                     Action::SetIdleOn(on) => {
                         loaded.runtime.set_idle_on(on);
+                        None
+                    }
+                    Action::SetSkin(skin) => {
+                        loaded.runtime.set_skin(&skin);
+                        if loaded.visible {
+                            outputs.push(Output::Frame(frame_signal(character, loaded)));
+                        }
                         None
                     }
                     Action::Show => {
@@ -287,6 +296,8 @@ fn frame_signal(character: &str, loaded: &Loaded) -> CharacterFrameSignal {
         state: loaded.runtime.state().into(),
         visible: loaded.visible,
         idle_on: loaded.runtime.idle_on(),
+        blocks: frame.blocks.clone(),
+        jumps: frame.jumps.clone(),
     }
 }
 

@@ -115,10 +115,13 @@ impl<E: EntityTrait> OwnedListPlan<E> {
             }
         }
         if !new_rows.is_empty() {
-            for chunk in new_rows.chunks(64) {
-                E::insert_many(chunk.to_vec())
-                    .exec_without_returning(tx)
-                    .await?;
+            const INSERT_CHUNK: usize = 64;
+            let mut remaining = new_rows;
+            while !remaining.is_empty() {
+                let split_at = remaining.len().min(INSERT_CHUNK);
+                let tail = remaining.split_off(split_at);
+                E::insert_many(remaining).exec_without_returning(tx).await?;
+                remaining = tail;
             }
         }
         Ok(self.work)

@@ -522,8 +522,8 @@ impl LibrarySyncStore {
         let endpoint = CausalEndpoint::with_projection(
             inner.clone(),
             Arc::new(RegistryProjection::<RuneModel>::new(ProjectionBudget {
-                max_reads: 65536,
-                max_mutations: 65536,
+                max_reads: 524_288,
+                max_mutations: 524_288,
             })?),
         );
         let library = Self {

@@ -60,6 +60,8 @@ VisualizerFrameSignal _frame(double time) {
     transitionColor: const [0.0, 0.0, 0.0, 1.0],
     transitionCutin: const [0.0, 0.0, 0.0, 0.0],
     transitionExtra: const [0.0, 0.0, 0.0, 0.0],
+    surfaceWidth: 0,
+    surfaceHeight: 0,
   );
 }
 

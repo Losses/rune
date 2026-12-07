@@ -1652,6 +1652,8 @@ mod tests {
             spectrum: &[],
             waveform: &[],
             post: &mut post,
+            chart: None,
+            surface: None,
         };
         look_block(&ctx, 0.0)
     }

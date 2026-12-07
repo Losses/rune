@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/scheduler.dart';
@@ -16,6 +17,71 @@ import 'engine/tier_frame_pace.dart';
 import 'visualizer_controller.dart';
 
 const int _engineTickFps = 60;
+
+/// Coordinates whether the Rust visualizer engine should run
+/// (`SetVisualizerVisibleRequest`) across both main-window [VisualizerSurface]s
+/// and the desktop assistant.
+///
+/// The engine stays visible whenever either at least one [VisualizerSurface] is
+/// mounted while the main window is visible, or the desktop assistant is open
+/// and visible.
+class VisualizerVisibilityCoordinator {
+  static final VisualizerVisibilityCoordinator _instance =
+      VisualizerVisibilityCoordinator._internal();
+  factory VisualizerVisibilityCoordinator() => _instance;
+
+  final void Function(bool visible) _sendVisible;
+  int _activeSurfaces = 0;
+  bool _isMainWindowVisible = true;
+  bool _isAssistantVisible = false;
+  bool? _lastSent;
+
+  VisualizerVisibilityCoordinator._internal()
+    : _sendVisible = _sendVisualizerVisible;
+
+  @visibleForTesting
+  VisualizerVisibilityCoordinator.forTesting({
+    required void Function(bool visible) onVisibleChanged,
+  }) : _sendVisible = onVisibleChanged;
+
+  /// Whether the Rust visualizer engine should currently emit frames.
+  bool get isEngineVisible =>
+      (_activeSurfaces > 0 && _isMainWindowVisible) || _isAssistantVisible;
+
+  void registerSurface({required bool windowVisible}) {
+    _activeSurfaces += 1;
+    _isMainWindowVisible = windowVisible;
+    _sync();
+  }
+
+  void unregisterSurface() {
+    if (_activeSurfaces > 0) _activeSurfaces -= 1;
+    _sync();
+  }
+
+  void setMainWindowVisibility(bool isVisible) {
+    if (_isMainWindowVisible == isVisible) return;
+    _isMainWindowVisible = isVisible;
+    _sync();
+  }
+
+  void setAssistantVisibility(bool isVisible) {
+    if (_isAssistantVisible == isVisible) return;
+    _isAssistantVisible = isVisible;
+    _sync();
+  }
+
+  void _sync() {
+    final visible = isEngineVisible;
+    if (_lastSent == visible) return;
+    _lastSent = visible;
+    _sendVisible(visible);
+  }
+
+  static void _sendVisualizerVisible(bool visible) {
+    SetVisualizerVisibleRequest(visible: visible).sendSignalToRust();
+  }
+}
 
 /// The visualizer surface, executing declarative GLSL scene graphs via
 /// Flutter's [FragmentProgram] pipeline inside the active [VisualizerTier].
@@ -44,6 +110,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   StreamSubscription<dynamic>? _frameSub;
   StreamSubscription<dynamic>? _coversSub;
   VisualizerFrameSignal? _latestFrame;
+  Uint8List? _latestSurfaceBytes;
 
   Size _viewportSize = Size.zero;
   double _pixelRatio = 1.0;
@@ -98,6 +165,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         return;
       }
       _latestFrame = signal.message;
+      _latestSurfaceBytes = signal.binary.isNotEmpty ? signal.binary : null;
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
@@ -106,6 +174,18 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           _controller.scenePath.value ?? 'builtin:${spec.displayName}',
         );
         unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
+      }
+      if (_visible == true &&
+          _viewportSize.width >= 2 &&
+          _viewportSize.height >= 2) {
+        _renderer.prefetchFrame(
+          spec: spec,
+          frame: signal.message,
+          surfaceBytes: _latestSurfaceBytes,
+          size: _viewportSize,
+          devicePixelRatio: _pixelRatio,
+          profile: TierProfile.forTier(_tierProvider.effectiveTier),
+        );
       }
     });
     _coversSub = VisualizerCoversSignal.rustSignalStream.listen((signal) {
@@ -118,7 +198,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     });
 
     WidgetsBinding.instance.addObserver(this);
-    _syncVisible(WidgetsBinding.instance.lifecycleState);
+    final windowVisible = _isLifecycleVisible(
+      WidgetsBinding.instance.lifecycleState,
+    );
+    _visible = windowVisible;
+    VisualizerVisibilityCoordinator().registerSurface(
+      windowVisible: windowVisible,
+    );
     _statusTimer = Timer.periodic(
       const Duration(milliseconds: 250),
       (_) => _pollStatus(),
@@ -127,6 +213,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
 
   void _clearToCoverWall() {
     _latestFrame = null;
+    _latestSurfaceBytes = null;
     _preparedSceneId = null;
     _sceneRendered = false;
     _renderer.clearVisualState();
@@ -160,6 +247,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _renderer.renderFrame(
       spec: spec,
       frame: frame,
+      surfaceBytes: _latestSurfaceBytes,
       size: _viewportSize,
       devicePixelRatio: _pixelRatio,
       profile: profile,
@@ -208,23 +296,26 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   void didChangeAppLifecycleState(AppLifecycleState state) =>
       _syncVisible(state);
 
+  static bool _isLifecycleVisible(AppLifecycleState? state) => switch (state) {
+    AppLifecycleState.hidden ||
+    AppLifecycleState.paused ||
+    AppLifecycleState.detached =>
+      false,
+    _ => true,
+  };
+
   void _syncVisible(AppLifecycleState? state) {
-    final visible = switch (state) {
-      AppLifecycleState.hidden ||
-      AppLifecycleState.paused ||
-      AppLifecycleState.detached =>
-        false,
-      _ => true,
-    };
+    final visible = _isLifecycleVisible(state);
     if (_visible == visible) return;
     _visible = visible;
-    SetVisualizerVisibleRequest(visible: visible).sendSignalToRust();
+    VisualizerVisibilityCoordinator().setMainWindowVisibility(visible);
   }
 
   @override
   void dispose() {
     _disposed = true;
     VisualizerSurface.active -= 1;
+    VisualizerVisibilityCoordinator().unregisterSurface();
     WidgetsBinding.instance.removeObserver(this);
     _sleep.cancel();
     _ticker.stop();

@@ -13,7 +13,7 @@ import '../visualizer/engine/tier_frame_pace.dart';
 import 'assistant_bellamy.dart';
 
 /// The asset of the shader that draws the assistant's sheep alone, on transparency.
-const String kAssistantSheepShaderAsset = 'lib/shaders/assistant/bellamy_assistant.frag';
+const String kAssistantSheepShaderAsset = 'lib/shaders/visualizer/bellamy_assistant.frag';
 
 /// How long the character's enter and exit envelopes play, and how far the
 /// character slides while they do, as a fraction of its box. The window waits
@@ -73,7 +73,6 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
   CharacterFrameSignal? _previous;
   CharacterFrameSignal? _current;
   int _currentAt = 0;
-  int _ticks = 0;
   bool _disposed = false;
 
   @override
@@ -100,23 +99,11 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
         _blocks.value = Float32List(0);
       }
     });
-    widget.skin.addListener(_onSkinChanged);
     _ticker = createTicker(_onTick)..start();
     unawaited(_loadShader());
     // The window shows the character as it opens; the enter plays from the
     // first mount even if the Show event lands before this subscription.
     _presence.animateTo(1, curve: Curves.easeOut);
-  }
-
-  void _onSkinChanged() {
-    if (_disposed) return;
-    final current = _current;
-    if (current == null || !current.visible) return;
-    _blocks.value = bellamySheepBlocks(
-      current,
-      tick: _ticks,
-      skin: widget.skin.value,
-    );
   }
 
   Future<void> _loadShader() async {
@@ -140,7 +127,7 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
       return;
     }
     final current = _current;
-    if (current == null || !current.visible) {
+    if (current == null || !current.visible || current.blocks.isEmpty) {
       // The exit keeps the last pose drawn while the envelope fades it out;
       // the status listener clears the blocks once it lands at zero.
       return;
@@ -150,14 +137,11 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
       0.0,
       1.0,
     );
-    final pose = alpha >= 1
-        ? current
-        : lerpCharacterFrame(previous, current, alpha);
-    _ticks += 1;
-    _blocks.value = bellamySheepBlocks(
-      pose,
-      tick: _ticks,
-      skin: widget.skin.value,
+    _blocks.value = lerpShaderBlocks(
+      previous.blocks,
+      current.blocks,
+      current.jumps,
+      alpha,
     );
   }
 
@@ -166,7 +150,6 @@ class _AssistantCharacterViewState extends State<AssistantCharacterView>
     _disposed = true;
     _frames?.cancel();
     _events?.cancel();
-    widget.skin.removeListener(_onSkinChanged);
     _ticker?.dispose();
     _presence.dispose();
     _shader?.dispose();

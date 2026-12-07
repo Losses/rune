@@ -33,8 +33,8 @@ pub fn session_limits() -> sync::SessionLimits {
             max_mutations: 65536,
         },
         work: sync::WorkLimits {
-            max_requests: 128,
-            max_bytes: 16 * 1024 * 1024,
+            max_requests: 1024,
+            max_bytes: 64 * 1024 * 1024,
             max_depth: sync::MAX_DEPTH,
             max_rows_scanned: sync::MAX_SOURCE_STEP_ROWS,
             max_mutations: 65536,

@@ -79,7 +79,21 @@ rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/bin" "$BUNDLE_DIR/lib" "$BUNDLE_DIR/data"
 
 WORK_DIR="$(mktemp -d /tmp/rune-embedded-build.XXXXXX)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+cp pubspec.yaml "$WORK_DIR/pubspec.yaml.orig"
+trap 'cp "$WORK_DIR/pubspec.yaml.orig" pubspec.yaml; rm -rf "$WORK_DIR"' EXIT
+
+# The kiosk never calls nativeapi's symbols (the app guards on the missing
+# display server), and cnativeapi's build hook cannot cross-compile for the
+# device. Skip its Linux code assets for this build only; the pubspec is
+# restored on exit.
+cat >> pubspec.yaml <<'EOF'
+
+hooks:
+  user_defines:
+    cnativeapi:
+      skip_platforms:
+        - linux
+EOF
 
 echo ">> 1. Generating Rinf bindings..."
 cargo install rinf_cli --version 8.11.0 --locked 2>/dev/null || true
@@ -137,10 +151,9 @@ echo ">> 4. Building the Flutter assets and the AOT snapshot..."
 # Assets and the kernel are the same for every CPU. Flutter has no 32-bit ARM
 # Linux target, so the kernel is built for linux-arm64 either way; assemble
 # also generates the registrant of the Dart plugins (path_provider and others).
-# Native assets are off: the kiosk never calls nativeapi's symbols (the app
-# guards on the missing display server), and the host cannot cross-compile
-# cnativeapi's C++ build hook for the device.
-export FLUTTER_NATIVE_ASSETS=false
+# Flutter 3.50 requires the native assets feature (the stable default) whenever
+# a dependency ships build hooks, so it cannot be switched off here; the
+# pubspec injection above keeps cnativeapi's hook from cross-compiling.
 flutter build bundle --release --target-platform linux-arm64 --asset-dir "$BUNDLE_DIR/data"
 rm -f "$BUNDLE_DIR/data/kernel_blob.bin"
 flutter assemble \

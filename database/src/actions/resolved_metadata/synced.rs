@@ -38,7 +38,17 @@ const GENRE_LIMIT: usize = (LIST_BYTES + 2 * TAG_LIMIT) / 3;
 pub(crate) const MUTATION_LIMIT: u64 =
     17 + (TAG_LIMIT.div_ceil(CHUNK) + GENRE_LIMIT.div_ceil(CHUNK)) as u64;
 
-pub(super) async fn project(db: &impl ConnectionTrait, track: Uuid) -> Result<Option<i32>, DbErr> {
+pub(super) struct ProjectedAudio {
+    pub file_id: i32,
+    pub album_id: String,
+    pub disc_id: String,
+}
+
+pub(super) async fn project(
+    db: &impl ConnectionTrait,
+    track: Uuid,
+    is_new: bool,
+) -> Result<Option<ProjectedAudio>, DbErr> {
     use media_files::Column as F;
     let native = Query::select()
         .expr(Expr::val(1))
@@ -156,7 +166,7 @@ pub(super) async fn project(db: &impl ConnectionTrait, track: Uuid) -> Result<Op
     .await?;
     discs::Entity::insert(discs::ActiveModel {
         id: Set(disc.clone()),
-        album_id: Set(edition),
+        album_id: Set(edition.clone()),
         disc_number: Set(medium),
     })
     .on_conflict_do_nothing()
@@ -174,7 +184,7 @@ pub(super) async fn project(db: &impl ConnectionTrait, track: Uuid) -> Result<Op
     audio::Entity::insert(audio::ActiveModel {
         file_id: Set(file.id),
         id: Set(file.source_uuid),
-        disc_id: Set(disc),
+        disc_id: Set(disc.clone()),
         recording_id: Set(recording),
         recording_mbid: Set(None),
         recording_isrc: Set(None),
@@ -215,7 +225,9 @@ pub(super) async fn project(db: &impl ConnectionTrait, track: Uuid) -> Result<Op
     )
     .exec_without_returning(db)
     .await?;
-    native_audio::Entity::delete_by_id(file.id).exec(db).await?;
+    if !is_new {
+        native_audio::Entity::delete_by_id(file.id).exec(db).await?;
+    }
 
     // Retain native evidence only while its content identity still matches.
     use album_evidence::Column as E;
@@ -248,29 +260,36 @@ pub(super) async fn project(db: &impl ConnectionTrait, track: Uuid) -> Result<Op
     )
     .exec_without_returning(db)
     .await?;
-    replace_lists(db, file.id, &fields).await?;
-    Ok(Some(file.id))
+    replace_lists(db, file.id, &fields, is_new).await?;
+    Ok(Some(ProjectedAudio {
+        file_id: file.id,
+        album_id: edition,
+        disc_id: disc,
+    }))
 }
 
 async fn replace_lists(
     db: &impl ConnectionTrait,
     file: i32,
     tags: &BTreeMap<&str, Vec<&str>>,
+    is_new: bool,
 ) -> Result<(), DbErr> {
     use credits::Column as C;
     use values::Column as V;
     let audio = CreditScope::Audio as i32;
-    credits::Entity::delete_many()
-        .filter(C::FileId.eq(file))
-        .filter(C::SourceKind.eq("audio_tag"))
-        .exec(db)
-        .await?;
-    values::Entity::delete_many()
-        .filter(V::FileId.eq(file))
-        .filter(V::Scope.eq(audio))
-        .filter(V::Field.eq("genres"))
-        .exec(db)
-        .await?;
+    if !is_new {
+        credits::Entity::delete_many()
+            .filter(C::FileId.eq(file))
+            .filter(C::SourceKind.eq("audio_tag"))
+            .exec(db)
+            .await?;
+        values::Entity::delete_many()
+            .filter(V::FileId.eq(file))
+            .filter(V::Scope.eq(audio))
+            .filter(V::Field.eq("genres"))
+            .exec(db)
+            .await?;
+    }
 
     // Independent provider credits are retained across repeated source projections.
     let names: Vec<_> = [

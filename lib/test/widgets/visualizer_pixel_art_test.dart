@@ -53,6 +53,8 @@ VisualizerFrameSignal _frame(double time) => VisualizerFrameSignal(
   transitionColor: const [0.0, 0.0, 0.0, 1.0],
   transitionCutin: const [0.0, 0.0, 0.0, 0.0],
   transitionExtra: const [0.0, 0.0, 0.0, 0.0],
+  surfaceWidth: 0,
+  surfaceHeight: 0,
 );
 
 /// Paperclip drawn on [tier] and painted over the whole screen, as RGBA.

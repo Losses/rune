@@ -240,6 +240,7 @@ pub struct SceneStep {
     pub spectrum64: Vec<f32>,
     pub waveform64: Vec<f32>,
     pub state: Vec<f32>,
+    pub surface: Option<rv::CpuSurface>,
     pub wants_covers: bool,
     pub cut_just_happened: bool,
 }
@@ -792,11 +793,14 @@ impl Scene {
             spectrum: &self.analyzer.spectrum,
             waveform: &self.analyzer.waveform,
             post: &mut post,
+            chart: input.song_chart.map(|sc| sc.chart.as_ref()),
+            surface: None,
         };
         let state = self
             .builtin_state
             .as_mut()
             .map_or_else(Vec::new, |st| st.update(&mut ctx));
+        let surface = ctx.surface;
         let music_floats = music.to_floats();
 
         self.index = self.index.wrapping_add(1);
@@ -825,6 +829,7 @@ impl Scene {
             spectrum64,
             waveform64,
             state,
+            surface,
             wants_covers: self.files.manifest.covers,
             cut_just_happened: cut,
         }

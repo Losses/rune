@@ -10283,6 +10283,148 @@ async fn a_removed_library_comes_back_for_its_own_account_only() -> Result<()> {
     apple.finish().await
 }
 
+/// R40 review: another signs in just as a library added again is about to take over the records
+/// a removed library of the account it signed in to first left: they stay where they are, and
+/// the library's records keep waiting for the next sign-in to tell whose they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_left_are_not_taken_over_once_another_signs_in() -> Result<()> {
+    use crate::apple_music_account::BEFORE_TAKE_OVER;
+    use crate::messages::{RegisterServiceLibraryRequest, ServiceSignIn, StreamingService};
+    use crate::utils::register_service_library_on_node;
+
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple_with(dir.path(), with_playlists()).await?;
+    let first = apple.record;
+    remove_apple(&apple, first, false).await?;
+    let kept = rune_file_bytes(&apple, first);
+    let config_dir = std::path::PathBuf::from(&*apple.node.config_path);
+    let signed_in = Arc::new(AtomicBool::new(false));
+    BEFORE_TAKE_OVER.lock().unwrap().push((
+        config_dir.clone(),
+        Box::new({
+            let signed_in = Arc::clone(&signed_in);
+            // Each time, as the sign-in starts another import that tries again.
+            let mut times = 0;
+            move |binding: &AppleMusicBinding| {
+                times += 1;
+                let developer = format!("another-developer-token-{times}");
+                binding.sign_in(Tokens::new(&developer, USER_TOKEN).unwrap());
+                signed_in.store(true, Ordering::SeqCst);
+            }
+        }),
+    ));
+    let registered = register_service_library_on_node(
+        &RegisterServiceLibraryRequest {
+            service: StreamingService::AppleMusic,
+            alias: "Apple Music".into(),
+            sign_in: ServiceSignIn::Platform {
+                user_token: USER_TOKEN.into(),
+                developer_token: Some(DEVELOPER_TOKEN.into()),
+            },
+            call_id: None,
+        },
+        &apple.node,
+    )
+    .await?;
+    let record = LibraryRecordId(
+        registered
+            .record
+            .context("registered record")?
+            .record_id
+            .parse()?,
+    );
+    let binding = apple
+        .node
+        .services
+        .apple_music_binding(record)
+        .context("the binding of the library added again")?;
+    wait_until("the records left to be about to be taken over", || async {
+        Ok(signed_in.load(Ordering::SeqCst).then_some(()))
+    })
+    .await?;
+    // What a move would have done by now.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    BEFORE_TAKE_OVER
+        .lock()
+        .unwrap()
+        .retain(|(dir, _)| *dir != config_dir);
+    assert_eq!(rune_file_bytes(&apple, first), kept);
+    assert!(rune_file_bytes(&apple, record).iter().all(Option::is_none));
+    assert!(binding.records_held.load(Ordering::SeqCst));
+    apple.finish().await
+}
+
+/// R41 review: a library added again under another account finds none of the records left its
+/// own, and another signs in just as it is about to end the wait for them: the wait goes on, so
+/// the next sign-in tells whose they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_for_records_left_goes_on_once_another_signs_in() -> Result<()> {
+    use crate::apple_music_account::BEFORE_TAKE_OVER;
+    use crate::messages::{RegisterServiceLibraryRequest, ServiceSignIn, StreamingService};
+    use crate::utils::register_service_library_on_node;
+
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple_with(dir.path(), with_playlists()).await?;
+    let first = apple.record;
+    remove_apple(&apple, first, false).await?;
+    let kept = rune_file_bytes(&apple, first);
+    apple.fake.other_account.store(true, Ordering::SeqCst);
+    let config_dir = std::path::PathBuf::from(&*apple.node.config_path);
+    let signed_in = Arc::new(AtomicBool::new(false));
+    BEFORE_TAKE_OVER.lock().unwrap().push((
+        config_dir.clone(),
+        Box::new({
+            let signed_in = Arc::clone(&signed_in);
+            // Each time, as the sign-in starts another import that tries again.
+            let mut times = 0;
+            move |binding: &AppleMusicBinding| {
+                times += 1;
+                let developer = format!("another-developer-token-{times}");
+                binding.sign_in(Tokens::new(&developer, USER_TOKEN).unwrap());
+                signed_in.store(true, Ordering::SeqCst);
+            }
+        }),
+    ));
+    let registered = register_service_library_on_node(
+        &RegisterServiceLibraryRequest {
+            service: StreamingService::AppleMusic,
+            alias: "Apple Music".into(),
+            sign_in: ServiceSignIn::Platform {
+                user_token: USER_TOKEN.into(),
+                developer_token: Some(DEVELOPER_TOKEN.into()),
+            },
+            call_id: None,
+        },
+        &apple.node,
+    )
+    .await?;
+    let record = LibraryRecordId(
+        registered
+            .record
+            .context("registered record")?
+            .record_id
+            .parse()?,
+    );
+    let binding = apple
+        .node
+        .services
+        .apple_music_binding(record)
+        .context("the binding of the library added again")?;
+    wait_until("the wait for the records left to be about to end", || async {
+        Ok(signed_in.load(Ordering::SeqCst).then_some(()))
+    })
+    .await?;
+    // What ending the wait would have done by now.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    BEFORE_TAKE_OVER
+        .lock()
+        .unwrap()
+        .retain(|(dir, _)| *dir != config_dir);
+    assert!(binding.records_held.load(Ordering::SeqCst));
+    assert_eq!(rune_file_bytes(&apple, first), kept);
+    apple.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whose_songs_records_name_is_asked_of_the_account_signed_in_now() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -11034,4 +11176,65 @@ mod lyrics {
 mod artist_page {
     use super::*;
     include!("apple_music_artist_tests.rs");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_of_an_apple_music_library_is_asked_by_its_record() -> Result<()> {
+    use crate::messages::{AppleMusicSyncFailure, SyncAppleMusicLibraryRequest};
+    use crate::utils::sync_apple_music_library_on_node;
+    use database::library_registry::LibraryRegistry;
+
+    let dir = tempfile::tempdir()?;
+    let apple = open_apple(dir.path()).await?;
+    let failure = |library_id: String| {
+        let node = apple.node.clone();
+        async move {
+            sync_apple_music_library_on_node(
+                &SyncAppleMusicLibraryRequest {
+                    library_id,
+                    call_id: None,
+                },
+                &node,
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(
+        failure("not a record".into()).await,
+        Some(AppleMusicSyncFailure::NotFound)
+    );
+    assert_eq!(
+        failure(Uuid::new_v4().to_string()).await,
+        Some(AppleMusicSyncFailure::NotFound)
+    );
+    let local = LibraryRegistry::load(Path::new(&*apple.node.config_path))?
+        .libraries
+        .iter()
+        .find(|record| record.protocol.service().is_none())
+        .map(|record| record.record_id.0.to_string())
+        .context("the fixture's local library")?;
+    assert_eq!(
+        failure(local).await,
+        Some(AppleMusicSyncFailure::NotAppleMusic)
+    );
+    // Signed in, the library's binding syncs.
+    let synced = failure(apple.record.0.to_string()).await;
+    assert!(
+        !matches!(
+            synced,
+            Some(
+                AppleMusicSyncFailure::NotFound
+                    | AppleMusicSyncFailure::NotAppleMusic
+                    | AppleMusicSyncFailure::SignInRequired
+            )
+        ),
+        "{synced:?}"
+    );
+    apple.node.services.sign_out(apple.record);
+    assert_eq!(
+        failure(apple.record.0.to_string()).await,
+        Some(AppleMusicSyncFailure::SignInRequired)
+    );
+    apple.finish().await
 }

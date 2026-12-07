@@ -1,4 +1,4 @@
-use rinf::{DartSignal, RustSignal, SignalPiece};
+use rinf::{DartSignal, RustSignal, RustSignalBinary, SignalPiece};
 use serde::{Deserialize, Serialize};
 use visualizer::Transport;
 use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, ShotSize, Strength, Tier};
@@ -692,7 +692,11 @@ pub struct VisualizerPlanResponse {
 }
 
 /// Per-frame evaluated visualizer state pushed to Flutter's shader graph renderer.
-#[derive(Serialize, Deserialize, RustSignal, Clone, Debug, PartialEq)]
+///
+/// Optional CPU-rendered pixel-art surfaces travel in the zero-copy `rinf`
+/// binary payload (`RustSignalBinary`) instead of `bincode` `Vec<u8>`, avoiding
+/// per-byte Dart `List.generate` deserialization on the UI thread.
+#[derive(Serialize, Deserialize, RustSignalBinary, Clone, Debug, PartialEq)]
 pub struct VisualizerFrameSignal {
     pub scene_name: String,
     pub time: f32,
@@ -733,10 +737,12 @@ pub struct VisualizerFrameSignal {
     pub transition_color: Vec<f32>,
     pub transition_cutin: Vec<f32>,
     pub transition_extra: Vec<f32>,
+    pub surface_width: u32,
+    pub surface_height: u32,
 }
 
-impl From<visualizer::FrameSnapshot> for VisualizerFrameSignal {
-    fn from(s: visualizer::FrameSnapshot) -> Self {
+impl VisualizerFrameSignal {
+    pub fn from_snapshot(s: visualizer::FrameSnapshot) -> (Self, Vec<u8>) {
         let (
             transition_kind,
             transition_progress,
@@ -755,47 +761,56 @@ impl From<visualizer::FrameSnapshot> for VisualizerFrameSignal {
             ),
             None => (-1, 0.0, 0, Vec::new(), Vec::new(), Vec::new()),
         };
-        Self {
-            scene_name: s.scene_name,
-            time: s.time,
-            dt: s.dt,
-            song_time: s.song_time,
-            seed: s.seed,
-            song_seed: s.song_seed,
-            frame_index: s.frame_index,
-            first_frame: s.first_frame,
-            covers_count: s.covers_count,
-            quality: s.quality,
-            accent_r: s.accent[0],
-            accent_g: s.accent[1],
-            accent_b: s.accent[2],
-            has_accent: s.has_accent,
-            energy: s.music.energy,
-            bass: s.music.bass,
-            mid: s.music.mids,
-            treble: s.music.treble,
-            beat: s.music.pulse,
-            phase: s.music.beat,
-            bpm: s.music.tempo,
-            onset: s.music.hit,
-            is_cover_wall: s.is_cover_wall,
-            wants_covers: s.wants_covers,
-            music_floats: s.music_floats,
-            inputs: s.inputs,
-            params: s.params,
-            shot: s.shot,
-            look: s.look,
-            post: s.post,
-            spectrum: s.spectrum,
-            waveform: s.waveform,
-            state: s.state,
-            transition_kind,
-            transition_progress,
-            transition_seed,
-            transition_color,
-            transition_cutin,
-            transition_extra,
-        }
+        let (surface_width, surface_height, surface_rgba) = match s.surface {
+            Some(surf) => (surf.width, surf.height, surf.rgba),
+            None => (0, 0, Vec::new()),
+        };
+        (
+            Self {
+                scene_name: s.scene_name,
+                time: s.time,
+                dt: s.dt,
+                song_time: s.song_time,
+                seed: s.seed,
+                song_seed: s.song_seed,
+                frame_index: s.frame_index,
+                first_frame: s.first_frame,
+                covers_count: s.covers_count,
+                quality: s.quality,
+                accent_r: s.accent[0],
+                accent_g: s.accent[1],
+                accent_b: s.accent[2],
+                has_accent: s.has_accent,
+                energy: s.music.energy,
+                bass: s.music.bass,
+                mid: s.music.mids,
+                treble: s.music.treble,
+                beat: s.music.pulse,
+                phase: s.music.beat,
+                bpm: s.music.tempo,
+                onset: s.music.hit,
+                is_cover_wall: s.is_cover_wall,
+                wants_covers: s.wants_covers,
+                music_floats: s.music_floats,
+                inputs: s.inputs,
+                params: s.params,
+                shot: s.shot,
+                look: s.look,
+                post: s.post,
+                spectrum: s.spectrum,
+                waveform: s.waveform,
+                state: s.state,
+                transition_kind,
+                transition_progress,
+                transition_seed,
+                transition_color,
+                transition_cutin,
+                transition_extra,
+                surface_width,
+                surface_height,
+            },
+            surface_rgba,
+        )
     }
 }
 

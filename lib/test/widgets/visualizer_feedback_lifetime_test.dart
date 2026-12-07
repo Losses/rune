@@ -50,6 +50,8 @@ VisualizerFrameSignal _frame(String scene, double time) =>
       transitionColor: const [0.0, 0.0, 0.0, 1.0],
       transitionCutin: const [0.0, 0.0, 0.0, 0.0],
       transitionExtra: const [0.0, 0.0, 0.0, 0.0],
+      surfaceWidth: 0,
+      surfaceHeight: 0,
     );
 
 /// Draws [frames] frames of [spec] on [tier] and returns, for each pass that

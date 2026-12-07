@@ -1261,9 +1261,12 @@ async fn run_loop(
                         Err(anyhow::anyhow!("peer permission revoked"))
                     },
                     result = async {
+                        let outer_deadline =
+                            metadata.then(|| tokio_time::Instant::now() + Duration::from_secs(60));
                         let options = PassOptions {
                             credentials: &credentials,
                             metadata,
+                            outer_deadline,
                             replica: replica_metadata,
                             locks: &locks,
                             cancel: &cancel,
@@ -1605,6 +1608,7 @@ async fn metadata_pass_bounded(
 struct PassOptions<'a> {
     credentials: &'a LocalCredentials,
     metadata: bool,
+    outer_deadline: Option<tokio_time::Instant>,
     replica: bool,
     locks: &'a ReplicaLocks,
     cancel: &'a tokio_util_sync::CancellationToken,
@@ -1621,6 +1625,7 @@ async fn sync_one(
     let PassOptions {
         credentials,
         metadata,
+        outer_deadline,
         replica,
         locks,
         cancel,
@@ -1698,6 +1703,9 @@ async fn sync_one(
                 fingerprint: &endpoint.fingerprint,
                 may_receive,
                 may_send,
+                replica,
+                outer_deadline: outer_deadline
+                    .unwrap_or_else(|| tokio_time::Instant::now() + Duration::from_secs(60)),
                 cancel,
             };
             let operation = metadata_pass(target, library, notify, &mut state, &base, &client);
@@ -1807,6 +1815,8 @@ struct MetadataTarget<'a> {
     fingerprint: &'a str,
     may_receive: bool,
     may_send: bool,
+    replica: bool,
+    outer_deadline: tokio_time::Instant,
     cancel: &'a tokio_util_sync::CancellationToken,
 }
 
@@ -1823,6 +1833,8 @@ async fn metadata_pass(
         fingerprint,
         may_receive,
         may_send,
+        replica,
+        outer_deadline,
         cancel,
     } = target;
     let local = library.library_sync.identity().await?;
@@ -1925,7 +1937,9 @@ async fn metadata_pass(
     }
 
     let base = library_base(base, local.namespace);
-    let peer = http_request_sync::MetadataPeer::<RuneModel>::new(&base, client.clone());
+    let peer = http_request_sync::MetadataPeer::<RuneModel>::new(&base, client.clone())
+        .with_response_compression(true)
+        .with_request_compression(true);
     let remote = peer.identity().await?;
     ensure!(
         local.namespace == remote.namespace,
@@ -1943,64 +1957,103 @@ async fn metadata_pass(
         state.session = Some(session);
         state.library = Some(library.clone());
     }
-    let result = state
-        .session
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("missing metadata session"))?
-        .advance_cancellable(&peer, notify.clone(), cancel)
-        .await;
-    let complete = match result {
-        Ok(complete) => complete,
-        Err(error)
-            if error
-                .downcast_ref::<SyncError>()
-                .is_some_and(|error| matches!(error, SyncError::Forbidden))
-                && direction != SessionDirection::Pull =>
-        {
-            state.push_forbidden = true;
-            if LibraryRegistry::set_access_level(
-                Path::new(&*global.config_path),
-                local.namespace,
-                fingerprint,
-                LibraryAccess::Read,
-            )
-            .await?
+    const OUTER_MARGIN: Duration = Duration::from_secs(5);
+    const MIN_ARTWORK_WINDOW: Duration = Duration::from_secs(2);
+    let safe_outer = outer_deadline
+        .checked_sub(OUTER_MARGIN)
+        .unwrap_or(outer_deadline);
+    let pass_deadline = (tokio_time::Instant::now() + Duration::from_secs(20)).min(safe_outer);
+    let mut complete = false;
+    loop {
+        let result = state
+            .session
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing metadata session"))?
+            .advance_cancellable(&peer, notify.clone(), cancel)
+            .await;
+        match result {
+            Ok(true) => {
+                if replica && let Some(session) = state.session.as_ref() {
+                    publish_peer_metadata_progress(
+                        global,
+                        &(fingerprint.to_owned(), library.library_id),
+                        session.receive_work(),
+                    );
+                }
+                complete = true;
+                break;
+            }
+            Ok(false) => {
+                if replica && let Some(session) = state.session.as_ref() {
+                    publish_peer_metadata_progress(
+                        global,
+                        &(fingerprint.to_owned(), library.library_id),
+                        session.receive_work(),
+                    );
+                }
+                if cancel.is_cancelled() || tokio_time::Instant::now() >= pass_deadline {
+                    break;
+                }
+                task::yield_now().await;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<SyncError>()
+                    .is_some_and(|error| matches!(error, SyncError::Forbidden))
+                    && direction != SessionDirection::Pull =>
             {
-                notify();
+                state.push_forbidden = true;
+                if LibraryRegistry::set_access_level(
+                    Path::new(&*global.config_path),
+                    local.namespace,
+                    fingerprint,
+                    LibraryAccess::Read,
+                )
+                .await?
+                {
+                    notify();
+                }
+                state.session = None;
+                state.library = None;
+                if !state.read_only_logged {
+                    log::info!(
+                        "Library {} refused push; synchronization is pull-only",
+                        local.namespace
+                    );
+                    state.read_only_logged = true;
+                }
+                return Ok(false);
             }
-            state.session = None;
-            state.library = None;
-            if !state.read_only_logged {
-                log::info!(
-                    "Library {} refused push; synchronization is pull-only",
-                    local.namespace
-                );
-                state.read_only_logged = true;
-            }
-            return Ok(false);
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
-    };
-    if complete {
-        state.session = None;
-        state.library = None;
-        let deadline = tokio_time::Instant::now() + Duration::from_secs(10);
-        let (attached, _) = fetch_missing(
-            &library.main_db,
-            &library.library_sync.record_store(),
-            &base,
-            client,
-            &mut state.artwork_cursor,
-            deadline,
-        )
-        .await?;
-        if attached > 0 {
-            notify();
-        }
-        if state.artwork_cursor.is_complete() {
-            state.artwork_cursor = PageCursor::default();
-            return Ok(true);
-        }
+    }
+    if !complete {
+        return Ok(false);
+    }
+    state.session = None;
+    state.library = None;
+    let now = tokio_time::Instant::now();
+    if safe_outer.saturating_duration_since(now) < MIN_ARTWORK_WINDOW {
+        // Leave enough margin before the outer sync_one timeout to avoid aborting a
+        // pass mid-chunk; resume artwork fetching on the next pass with a fresh budget.
+        return Ok(false);
+    }
+    let deadline = (now + Duration::from_secs(30)).min(safe_outer);
+    let (attached, _) = fetch_missing(
+        &library.main_db,
+        &library.library_sync.record_store(),
+        &base,
+        client,
+        &mut state.artwork_cursor,
+        deadline,
+    )
+    .await?;
+    if attached > 0 {
+        notify();
+    }
+    if state.artwork_cursor.is_complete() {
+        state.artwork_cursor = PageCursor::default();
+        return Ok(true);
     }
     Ok(false)
 }
@@ -2027,6 +2080,7 @@ pub(super) async fn authenticated_client(
     let base = peer_base(host, peer_port)?;
     let client = Client::builder()
         .use_preconfigured_tls(tls)
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .redirect(Policy::none())
@@ -2045,6 +2099,7 @@ pub(super) async fn authenticated_client(
     let validator = global.cert_validator.read().await.clone();
     let client = Client::builder()
         .use_preconfigured_tls(tls_config(validator, fingerprint))
+        .tcp_nodelay(true)
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))

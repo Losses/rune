@@ -5,6 +5,9 @@
 
 uniform sampler2D uGlyphs;
 uniform sampler2D uGlyphsA;
+#ifndef NS_PASS_ARCH
+uniform sampler2D uArch;
+#endif
 
 const float KONBINI = 0.0;
 const float IZAKAYA = 1.0;
@@ -114,29 +117,25 @@ vec3 nsHsv(float h, float s, float v) {
 }
 
 vec3 nsPalette(float i) {
-  if (i < 1.0) return vec3(1.0, 0.07, 0.05);
-  if (i < 2.0) return vec3(1.0, 0.68, 0.08);
-  if (i < 3.0) return vec3(1.0, 0.84, 0.6);
-  if (i < 4.0) return vec3(0.84, 0.93, 1.0);
-  if (i < 5.0) return vec3(1.0, 0.33, 0.06);
-  if (i < 6.0) return vec3(0.1, 0.78, 0.3);
-  if (i < 7.0) return vec3(0.12, 0.33, 1.0);
-  return vec3(1.0, 0.15, 0.42);
+  // The same eight entries as one nested select instead of a seven-deep
+  // else-if ladder. The ladder's boundaries are exact integers, so `>=`
+  // reproduces each branch bit for bit; the inliner would otherwise emit the
+  // whole ladder once per call site.
+  vec3 c22 = (i < 7.0) ? vec3(0.12, 0.33, 1.0) : vec3(1.0, 0.15, 0.42);
+  vec3 c6 = (i < 6.0) ? vec3(0.1, 0.78, 0.3) : c22;
+  vec3 c5 = (i < 5.0) ? vec3(1.0, 0.33, 0.06) : c6;
+  vec3 c4 = (i < 4.0) ? vec3(0.84, 0.93, 1.0) : c5;
+  vec3 c3 = (i < 3.0) ? vec3(1.0, 0.84, 0.6) : c4;
+  vec3 c2 = (i < 2.0) ? vec3(1.0, 0.68, 0.08) : c3;
+  return (i < 1.0) ? vec3(1.0, 0.07, 0.05) : c2;
 }
 
 vec3 nsNeon(float k, float stDistrict) {
   float r = fract(k);
-  float i;
-  if (fract(r * 7.31) < 0.3) {
-    i = (stDistrict < 0.25) ? 0.0 : ((stDistrict < 0.5) ? 1.0 : ((stDistrict < 0.75) ? 2.0 : 4.0));
-  } else if (r < 0.3) i = 0.0;
-  else if (r < 0.46) i = 1.0;
-  else if (r < 0.62) i = 2.0;
-  else if (r < 0.72) i = 3.0;
-  else if (r < 0.82) i = 4.0;
-  else if (r < 0.9) i = 5.0;
-  else if (r < 0.97) i = 6.0;
-  else i = 7.0;
+  // The district's slot, or else the ring the hash falls in: eight bands as
+  // one nested select so the inliner emits selects instead of a branch ladder.
+  float ring = (r < 0.9) ? ((r < 0.82) ? ((r < 0.72) ? ((r < 0.62) ? ((r < 0.46) ? ((r < 0.3) ? 0.0 : 1.0) : 2.0) : 3.0) : 4.0) : 5.0) : ((r < 0.97) ? 6.0 : 7.0);
+  float i = (fract(r * 7.31) < 0.3) ? ((stDistrict < 0.25) ? 0.0 : ((stDistrict < 0.5) ? 1.0 : ((stDistrict < 0.75) ? 2.0 : 4.0))) : ring;
   vec3 c = nsPalette(i);
   return mix(vec3(rv_luma(c)), c, rvReadParam(28.0));
 }
@@ -206,14 +205,16 @@ vec3 nsShopColour(float n, float s, float stDistrict) {
   if (nsCrossing(n)) return vec3(0.0);
   vec2 id = vec2(n, s);
   float kind = nsShopKind(n, s);
+  // GAMES and BAR share the same neon pick.
+  vec3 neon = nsNeon(nsH21(id + 5.5), stDistrict);
   vec3 c = vec3(0.0);
   if (kind == KONBINI) c = vec3(0.85, 0.95, 1.0) * 1.1;
   else if (kind == IZAKAYA) c = vec3(1.0, 0.5, 0.2) * 0.8;
-  else if (kind == GAMES) c = mix(nsNeon(nsH21(id + 5.5), stDistrict), vec3(1.0), 0.5) * 1.2;
+  else if (kind == GAMES) c = mix(neon, vec3(1.0), 0.5) * 1.2;
   else if (kind == BOUTIQUE) c = vec3(1.0, 0.85, 0.7) * 0.3;
   else if (kind == DRUGSTORE) c = vec3(1.0, 0.95, 0.7) * 1.2;
   else if (kind == CAFE) c = vec3(1.0, 0.65, 0.35) * 0.55;
-  else if (kind == BAR) c = nsNeon(nsH21(id + 5.5), stDistrict) * 0.25;
+  else if (kind == BAR) c = neon * 0.25;
   else if (kind == VENDING) c = mix(vec3(0.9, 0.95, 1.0), vec3(1.0, 0.25, 0.2), step(0.5, nsH21(id + 2.2))) * 0.5;
   return c;
 }
@@ -353,14 +354,18 @@ float nsBigWord(vec2 id, bool pair) {
 }
 
 // Word `w` centred along a run of `span` in square cells of `cell`: `along`
-// runs with the text and `across` across it.
-float nsWord(float face, float w, float along, float across, float span, float cell, bool vertical, float aa, float outline) {
-  float len = stWordLen(w);
+// runs with the text and `across` across it. `len` is `stWordLen(w)`, passed in
+// so a caller that already has it does not re-read the state texel.
+float nsWordLen(float face, float w, float len, float along, float across, float span, float cell, bool vertical, float aa, float outline) {
   float start = 0.5 * (span - len * cell);
   float ci = floor((along - start) / cell);
   float t = (along - start) / cell - ci;
   vec2 g = vertical ? vec2(across / cell, t) : vec2(t, across / cell);
   return nsGlyphInk(face, w, ci, g, vertical, aa / cell, outline) * step(0.0, ci) * step(ci, len - 1.0);
+}
+
+float nsWord(float face, float w, float along, float across, float span, float cell, bool vertical, float aa, float outline) {
+  return nsWordLen(face, w, stWordLen(w), along, across, span, cell, vertical, aa, outline);
 }
 
 float nsVerticalWord(float face, float w, float x, float v, float width, float height, float aa, float outline) {
@@ -371,8 +376,10 @@ float nsHorizontalWord(float face, float w, float x, float y, float width, float
   return nsWord(face, w, x, y, width, height, false, aa, outline);
 }
 
-vec3 nsLettered(vec2 id, float w, float face, bool vertical, float x, float y, float width, float height, float style, float frameMode, float inset, float aa, float stDistrict) {
-  vec3 bg = nsNeon(nsH21(id + 4.7), stDistrict);
+// `bg` is `nsNeon(nsH21(id + 4.7), stDistrict)`: callers that have already
+// picked the sign's neon (nsPanel, nsBoard, nsBoardFace) pass it in instead of
+// the inliner evaluating that hash and palette again.
+vec3 nsLettered(vec2 id, vec3 bg, float w, float face, bool vertical, float x, float y, float width, float height, float style, float frameMode, float inset, float aa) {
   float small = min(width, height);
   float rim = (frameMode > 0.5) ? (0.05 * small) : 0.0;
   float bulbs = (frameMode > 1.5) ? 0.11 : 0.0;
@@ -394,7 +401,7 @@ vec3 nsLettered(vec2 id, float w, float face, bool vertical, float x, float y, f
     float shift = (pass == 1) ? off * cell : 0.0;
     float wx = x - x0 - shift;
     float wy = y - y0 - shift;
-    float v = nsWord(face, w, vertical ? wy : wx, vertical ? wx : wy, span, cell, vertical, aa, 0.0);
+    float v = nsWordLen(face, w, len, vertical ? wy : wx, vertical ? wx : wy, span, cell, vertical, aa, 0.0);
     if (pass == 0) {
       ink = v;
     } else {
@@ -449,7 +456,9 @@ vec3 nsSignFace(float n, float s, vec3 p, float aa, float stRow0, float stChange
     float lh = h;
     float word;
     float fr;
-    if (style < 0.5) {
+    // Only the single-word branch keeps lid == id, so only it can reuse `bg`.
+    bool reuseBg = style < 0.5;
+    if (reuseBg) {
       word = (nsH21(id + 9.9) < 0.4) ? nsBigWord(id, nsH21(id + 9.7) < 0.5) : nsWordFor(id, 4.0);
       fr = (nsH21(id + 13.1) < 0.2) ? 2.0 : 1.0;
     } else {
@@ -463,7 +472,11 @@ vec3 nsSignFace(float n, float s, vec3 p, float aa, float stRow0, float stChange
       face = nsFaceOf(lid);
       fr = 1.0;
     }
-    col = nsLettered(lid, word, face, true, x, lv, w, lh, floor(nsH21(lid + 3.6) * 4.0), fr, 0.0, aa, stDistrict) * glow;
+    vec3 lidBg = bg;
+    if (!reuseBg) {
+      lidBg = nsNeon(nsH21(lid + 4.7), stDistrict);
+    }
+    col = nsLettered(lid, lidBg, word, face, true, x, lv, w, lh, floor(nsH21(lid + 3.6) * 4.0), fr, 0.0, aa) * glow;
     if (style >= 0.5) {
       col *= 0.85 + 0.3 * nsH21(lid + 1.0);
     }
@@ -521,7 +534,7 @@ vec3 nsPanel(vec2 id, float x, float y, float w, float h, float aa, float stDist
   } else {
     float word = (nsH21(id + 9.9) < 0.5) ? nsBigWord(id, nsH21(id + 9.7) < 0.6) : nsWordFor(id, floor(w / (h * 0.6)));
     float fr = (nsH21(id + 13.1) < 0.25) ? 2.0 : 1.0;
-    col = nsLettered(id, word, nsFaceOf(id), false, x, y, w, h, floor(nsH21(id + 3.6) * 4.0), fr, 0.0, aa, stDistrict) * glow * (0.75 + 0.4 * nsH21(id + 2.8)) * nsFlicker(id);
+    col = nsLettered(id, nsNeon(nsH21(id + 4.7), stDistrict), word, nsFaceOf(id), false, x, y, w, h, floor(nsH21(id + 3.6) * 4.0), fr, 0.0, aa) * glow * (0.75 + 0.4 * nsH21(id + 2.8)) * nsFlicker(id);
   }
   return mix(col * 0.03 + vec3(0.01), col, nsSignLit(id, stDark));
 }
@@ -629,6 +642,9 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
   vec3 shop = nsShopLight(n, s, stDistrict);
   vec3 wall = nsAlbedoOf(id) * light;
   float glow = nsGlowNow();
+  // The sign's own neon and lit state, shared by every branch below.
+  vec3 neon = nsNeon(nsH21(id + 4.7), stDistrict);
+  float lit = nsSignLit(id, stDark);
   if (y >= 2.45) {
     float t = (y - 2.45) / 0.65;
     if (kind == KONBINI) {
@@ -645,7 +661,7 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
       float on = step(0.6, fract((k + floor(uTimeInfo.z * 10.0)) / 3.0));
       float bulb = smoothstep(0.35, 0.15, length(f)) * (1.0 - rv_band(t, 0.2, 0.8, 0.0));
       float ink = nsHorizontalWord(FACE_DELA, 10.0, fx, fy - 0.12, UNIT - 0.3, 0.32, aa, 0.0);
-      return nsNeon(nsH21(id + 4.7), stDistrict) * 0.2 * glow + vec3(3.0, 2.6, 1.8) * bulb * (0.15 + 0.85 * on) * glow + vec3(1.6) * ink * glow;
+      return neon * 0.2 * glow + vec3(3.0, 2.6, 1.8) * bulb * (0.15 + 0.85 * on) * glow + vec3(1.6) * ink * glow;
     }
     if (kind == DRUGSTORE) {
       float ink = nsHorizontalWord(FACE_DELA, 5.0, fx, fy - 0.03, UNIT - 0.3, 0.5, aa, 0.0);
@@ -676,12 +692,12 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
       }
       vec3 board = nsBoard(id, w, face, style, fx, fy, UNIT - 0.3, 0.55, boardLight, aa, stDistrict);
       if (kind == BAR) {
-        return wall * 0.5 + board * nsSignLit(id, stDark);
+        return wall * 0.5 + board * lit;
       }
       return board;
     }
     if (kind == BOUTIQUE) {
-      return wall * 0.5 + nsNeon(nsH21(id + 4.7), stDistrict) * 2.5 * rv_band(y, 2.74, 2.78, aa) * glow * nsSignLit(id, stDark);
+      return wall * 0.5 + neon * 2.5 * rv_band(y, 2.74, 2.78, aa) * glow * lit;
     }
     if (kind == SHUTTER || kind == VENDING) {
       return wall;
@@ -705,10 +721,11 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
     float window = rv_band(u, 0.25, 1.2, aa) * rv_band(y, 0.5, 2.1, aa);
     float slat = rv_band(fract(u / 0.09), 0.25, 0.75, aa / 0.09);
     c = mix(c, mix(shop * 0.9, vec3(0.08, 0.04, 0.02), slat), window);
-    float doorway = rv_band(u, 1.8, 3.4, aa) * rv_band(y, 0.0, 2.3, aa);
-    c = mix(c, shop * 0.6, doorway);
+    // The doorway and the noren share one band of the front.
+    float doorwayBand = rv_band(u, 1.8, 3.4, aa);
+    c = mix(c, shop * 0.6, doorwayBand * rv_band(y, 0.0, 2.3, aa));
     float pf = fract((u - 1.8) / 0.533);
-    float noren = rv_band(u, 1.8, 3.4, aa) * rv_band(y, 1.55, 2.3, aa) * rv_band(pf, 0.04, 0.96, aa / 0.533);
+    float noren = doorwayBand * rv_band(y, 1.55, 2.3, aa) * rv_band(pf, 0.04, 0.96, aa / 0.533);
     vec3 cloth = (nsH21(id + 3.7) < 0.5) ? vec3(0.5, 0.05, 0.04) : vec3(0.05, 0.08, 0.3);
     float emblem = smoothstep(0.17 + aa, 0.17 - aa, length(vec2(u - 2.6, y - 1.95)));
     c = mix(c, mix(cloth, vec3(0.85), emblem) * (light * 3.0 + shop * 0.5), noren);
@@ -762,11 +779,10 @@ vec3 nsShopFront(float n, float s, float u, float along, float y, vec3 light, fl
   }
   if (kind == BAR) {
     vec3 c = vec3(0.02, 0.018, 0.022) + wall * 0.3;
-    vec3 nc = nsNeon(nsH21(id + 4.7), stDistrict);
-    c = mix(c, shop * 0.8 + nc * 0.1, rv_band(u, 0.5, 1.3, aa) * rv_band(y, 1.2, 1.9, aa));
+    c = mix(c, shop * 0.8 + neon * 0.1, rv_band(u, 0.5, 1.3, aa) * rv_band(y, 1.2, 1.9, aa));
     float d = rv_sd_box(vec2(u - 2.6, y - 1.1), vec2(0.5, 1.1));
     c = mix(c, shop * 0.15, smoothstep(aa, -aa, d));
-    return c + nc * 3.0 * smoothstep(0.035 + aa, 0.0, abs(d - 0.06)) * glow * nsSignLit(id, stDark);
+    return c + neon * 3.0 * smoothstep(0.035 + aa, 0.0, abs(d - 0.06)) * glow * lit;
   }
   if (kind == VENDING) {
     float mu = fract(u / 0.95);
@@ -788,7 +804,7 @@ vec3 nsStackFace(float b, float s, float x, float y, float width, float height, 
   vec2 tid = vec2(b * 5.0 + k, s * 3.0 + 41.0);
   float word = (nsH21(tid + 9.9) < 0.3) ? nsBigWord(tid, nsH21(tid + 9.7) < 0.4) : nsWordFor(tid, 4.0);
   float fr = (nsH21(tid + 13.1) < 0.15) ? 2.0 : 1.0;
-  vec3 col = nsLettered(tid, word, nsFaceOf(tid), true, x, v - 0.05, width, seg - 0.1, floor(nsH21(tid + 3.6) * 4.0), fr, 0.0, aa, stDistrict);
+  vec3 col = nsLettered(tid, nsNeon(nsH21(tid + 4.7), stDistrict), word, nsFaceOf(tid), true, x, v - 0.05, width, seg - 0.1, floor(nsH21(tid + 3.6) * 4.0), fr, 0.0, aa);
   col *= nsGlowNow() * (0.75 + 0.4 * nsH21(tid + 2.8)) * nsFlicker(tid);
   col = mix(col * 0.03 + vec3(0.01), col, nsSignLit(tid, stDark));
   return mix(col, vec3(0.03), 1.0 - rv_band(v, 0.05, seg - 0.05, aa));
@@ -805,7 +821,7 @@ vec4 nsBigFace(vec2 id, float x, float y, vec2 sz, float aa, float stDistrict, f
   bool disc = shape < 1.5;
   float fr = boxed ? ((nsH21(id + 13.1) < 0.3) ? 2.0 : 1.0) : 0.0;
   float inset = boxed ? 0.0 : (disc ? 0.15 : 0.25) * sz.x;
-  vec3 col = nsLettered(id, nsBigWord(id, shape > 2.5), nsFaceOf(id), true, x, y, sz.x, sz.y, style, fr, inset, aa, stDistrict) * glow;
+  vec3 col = nsLettered(id, nsNeon(nsH21(id + 4.7), stDistrict), nsBigWord(id, shape > 2.5), nsFaceOf(id), true, x, y, sz.x, sz.y, style, fr, inset, aa) * glow;
   if (!boxed) {
     vec2 q = vec2(x, y) - 0.5 * sz;
     float r = 0.5 * sz.x;
@@ -828,10 +844,10 @@ vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float 
     float foot = 0.7 + 0.3 * smoothstep(0.0, 0.35, y);
     return nsShopFront(n, s, u, along, y, light, aa, stDistrict, stDark) * (0.3 + 0.7 * rv_band(u, 0.08, UNIT - 0.08, aa)) * foot;
   }
-  float b = nsFirstRow(n, s);
-  vec2 bid = vec2(b, s);
-  float width = nsRowsOf(n, s) * UNIT;
-  float ub = n * UNIT + u - b * UNIT;
+  vec2 span = nsRowSpan(n, s);
+  vec2 bid = vec2(span.x, s);
+  float width = span.y * UNIT;
+  float ub = n * UNIT + u - span.x * UNIT;
   float ab = (s > 0.0) ? (width - ub) : ub;
   float kind = nsFrontKind(n, s);
   vec3 c = vec3(0.0);
@@ -872,7 +888,7 @@ vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float 
       float k = floor(ub / 0.75);
       float x = fract(ub / 0.75) - 0.5;
       float tube = smoothstep(0.06 + aa, 0.0, abs(x)) * rv_band(y, 3.3, hb - 0.8, aa) * step(0.5, k) * step(k, width / 0.75 - 1.5);
-      c += nsNeon(nsH21(vec2(k, b) + 5.5), stDistrict) * 3.0 * tube * nsSignLit(bid, stDark);
+      c += nsNeon(nsH21(vec2(k, span.x) + 5.5), stDistrict) * 3.0 * tube * nsSignLit(bid, stDark);
     } else if (kind >= 0.47 && kind < 0.6) {
       float fy = fract((y - 0.1) / STOREY);
       float ac = rv_band(fract(ub / 1.5), 0.55, 0.85, aa / 1.5) * rv_band(fy, 0.24, 0.4, aa / STOREY)
@@ -893,7 +909,7 @@ vec3 nsFacade(float n, float s, float u, float y, float aa, float stRow0, float 
     c = mix(c, sign.rgb, sign.a);
   }
   if (st.y > 0.0 && ab > st.x && ab < st.x + st.y && y > st.z && y < st.w) {
-    c = nsStackFace(b, s, ab - st.x, st.w - y, st.y, st.w - st.z, aa, stDistrict, stDark);
+    c = nsStackFace(span.x, s, ab - st.x, st.w - y, st.y, st.w - st.z, aa, stDistrict, stDark);
   }
 #endif
   return c;
@@ -1039,7 +1055,8 @@ vec3 nsAwningFace(float n, float s, vec3 p, float axis, vec3 d, float stDistrict
 vec3 nsFrontPartFace(float n, float s, float part, vec3 p, vec3 dn, float aa, float stDistrict, float stDark) {
   float piece = floor(part + 1e-3);
   float face = floor(fract(part) * 10.0 + 0.5);
-  vec2 bid = vec2(nsFirstRow(n, s), s);
+  vec2 span = nsRowSpan(n, s);
+  vec2 bid = vec2(span.x, s);
   vec3 below = nsShopColour(n, s, stDistrict) * 0.12 * exp(-max(p.y - 2.5, 0.0) * 0.45);
   vec3 ambient = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1);
   vec3 skyCol = rvReadParam(30.0) * vec3(0.75, 0.85, 1.25) * 3.0;
@@ -1054,7 +1071,7 @@ vec3 nsFrontPartFace(float n, float s, float part, vec3 p, vec3 dn, float aa, fl
     if (!(abs(face - (big ? 6.0 : 1.0)) < 0.5 && abs(s * p.x - (w - depth)) < 0.02)) {
       return vec3(0.03) * light;
     }
-    float width = nsRowsOf(n, s) * UNIT;
+    float width = span.y * UNIT;
     float ub = p.z - bid.x * UNIT;
     float ab = (s > 0.0) ? (width - ub) : ub;
     vec4 st = nsStackOf(n, s);
@@ -1186,7 +1203,7 @@ vec3 nsBoardFace(float n, float s, vec3 p, float aa, float stDistrict, float stD
   if (!front) return nsNeon(nsH21(id + 4.7), stDistrict) * 0.35 * glow;
   float word = (nsH21(id + 9.9) < 0.45) ? nsBigWord(id, nsH21(id + 9.7) < 0.5) : nsWordFor(id, 4.0);
   float fr = (nsH21(id + 13.1) < 0.2) ? 2.0 : 1.0;
-  vec3 col = nsLettered(id, word, nsFaceOf(id), true, x, b.w - p.y, 2.0 * b.z, b.w - 0.1, floor(nsH21(id + 3.6) * 4.0), fr, 0.0, aa, stDistrict) * glow;
+  vec3 col = nsLettered(id, nsNeon(nsH21(id + 4.7), stDistrict), word, nsFaceOf(id), true, x, b.w - p.y, 2.0 * b.z, b.w - 0.1, floor(nsH21(id + 3.6) * 4.0), fr, 0.0, aa) * glow;
   return mix(col * 0.03 + vec3(0.01), col, nsSignLit(id, stDark));
 }
 
@@ -1233,7 +1250,10 @@ float nsWires(vec3 o, vec3 d, float tmax, float pix) {
     float t = dot(vec2(x0, y0) - o.xy, dxy) / dd;
     vec3 p = o + d * t;
     float f = fract((p.z - 0.35) / (2.0 * UNIT));
-    float y = y0 - 0.5 * (1.0 - pow(2.0 * f - 1.0, 2.0));
+    // The catenary's sag: `w * w` rather than `pow(x, 2.0)`, whose base is
+    // negative for f < 0.5, where pow is undefined.
+    float w = 2.0 * f - 1.0;
+    float y = y0 - 0.5 * (1.0 - w * w);
     t = dot(vec2(x0, y) - o.xy, dxy) / dd;
     p = o + d * t;
     if (t <= 0.0 || t > tmax) continue;
@@ -1533,6 +1553,9 @@ vec3 nsSceneShade(
   if (things.y > 3.5) {
     return nsSignFace(things.z, things.w, p, dist * pix / max(abs(dn.z), 0.2), stRow0, stChanges, stScroll, stDistrict, stDark, stHero);
   }
+#ifdef NS_PASS_PROPS
+  return vec3(0.0);
+#else
   if (hit.part > 1.5) {
     vec4 r = nsToriiOf(hit.i, hit.n);
     float up = (p.y - r.w) / max(r.z, 1e-4);
@@ -1545,10 +1568,50 @@ vec3 nsSceneShade(
     float s = float(hit.i);
     if (hit.kind < 1.5 && ((s > 0.0) == (d.x > 0.0))) {
       vec2 bb = nsBillboardOf(hit.n, s);
-      float z0 = nsFirstRow(hit.n, s) * UNIT + 0.4;
-      float w = nsRowsOf(hit.n, s) * UNIT - 0.8;
+      vec2 span = nsRowSpan(hit.n, s);
+      float z0 = span.x * UNIT + 0.4;
+      float w = span.y * UNIT - 0.8;
       float along = (s > 0.0) ? (w - (p.z - z0)) : (p.z - z0);
-      return nsBigScreen(vec2(nsFirstRow(hit.n, s), s) + 0.71, along, bb.y - p.y, w, bb.y - bb.x, dist * pix / max(abs(dn.x), 0.08), stChanges, stRingTime, stRingGap, stScroll, stDistrict, stDark);
+      return nsBigScreen(vec2(span.x, s) + 0.71, along, bb.y - p.y, w, bb.y - bb.x, dist * pix / max(abs(dn.x), 0.08), stChanges, stRingTime, stRingGap, stScroll, stDistrict, stDark);
+    }
+    return vec3(0.015, 0.015, 0.018);
+  }
+  if (hit.kind > 2.5) {
+    vec2 sp = nsColumnSpan(hit.i);
+    vec2 xz = vec2(p.x - sp.x, p.z - hit.n * UNIT);
+    return nsRoof(hit.i, hit.n, xz, vec2(COL, UNIT), dist * pix / max(abs(dn.y), 0.1));
+  }
+  bool facesStreet = hit.kind < 1.5 && (hit.i == 1 || hit.i == -1) && ((hit.i > 0) == (d.x > 0.0));
+  float grazing = (hit.kind < 1.5) ? abs(dn.x) : abs(dn.z);
+  float aa = dist * pix / max(grazing, 0.08);
+  if (facesStreet) {
+    return nsFacade(hit.n, float(hit.i), p.z - hit.n * UNIT, p.y, aa, stRow0, stChanges, stRingTime, stRingGap, stScroll, stDistrict, stDark, stHero);
+  }
+  return nsCityWall(hit.i, hit.n, p, hit.kind, aa);
+#endif
+}
+
+vec3 nsArchShade(
+  vec3 d, vec3 dn, vec3 p, float dist, float pix, Hit hit,
+  float stRow0, float stChanges, float stRingTime, float stRingGap, float stScroll, float stDistrict, float stDark, vec4 stHero
+) {
+  if (hit.part > 1.5) {
+    vec4 r = nsToriiOf(hit.i, hit.n);
+    float up = (p.y - r.w) / max(r.z, 1e-4);
+    vec3 albedo = (hit.part > 3.5 && hit.kind > 2.5) ? vec3(0.02) : vec3(0.55, 0.06, 0.025);
+    float face = (hit.kind > 2.5) ? 0.6 : ((hit.kind < 1.5) ? 1.0 : 0.8);
+    vec3 light = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) * 4.0 + vec3(0.45, 0.24, 0.12) * exp(-up * 0.9);
+    return albedo * light * face;
+  }
+  if (hit.part > 0.5) {
+    float s = float(hit.i);
+    if (hit.kind < 1.5 && ((s > 0.0) == (d.x > 0.0))) {
+      vec2 bb = nsBillboardOf(hit.n, s);
+      vec2 span = nsRowSpan(hit.n, s);
+      float z0 = span.x * UNIT + 0.4;
+      float w = span.y * UNIT - 0.8;
+      float along = (s > 0.0) ? (w - (p.z - z0)) : (p.z - z0);
+      return nsBigScreen(vec2(span.x, s) + 0.71, along, bb.y - p.y, w, bb.y - bb.x, dist * pix / max(abs(dn.x), 0.08), stChanges, stRingTime, stRingGap, stScroll, stDistrict, stDark);
     }
     return vec3(0.015, 0.015, 0.018);
   }
@@ -1625,11 +1688,77 @@ void main() {
   float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
   float gridSteps = floor(mix(40.0, 72.0, quality) + 0.5);
   float streetSteps = floor(mix(16.0, 28.0, quality) + 0.5);
-  vec4 met = nsFind(o, d, pix, gridSteps, streetSteps, min(tg, FAR), dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
-  vec4 hit = nsScene(o, d, pix, min(tg, FAR), met, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
+  float len = length(d);
+  vec3 dn = d / len;
+  float archMax = min(tg, FAR);
+
+#ifdef NS_PASS_ARCH
+  // Pass 1 (buildings, sky, billboards, roofs, ground & wet sheen).
+  // Leaves out nsHitStreet, prop shaders, lanterns, and wires so the Vulkan
+  // SPIR-V stays half-sized and avoids Mali's quadratic compile-time cliff.
+  Hit archHit = nsTrace(o, d, gridSteps, archMax);
+  vec3 col;
+  float hitW = (archHit.kind > 0.5) ? archHit.t : ((archMax < FAR) ? archMax : FAR);
+  if (d.y < 0.0 && tg <= hitW) {
+    vec3 p = o + d * tg;
+    float dist = tg * len;
+    float down = -d.y / len;
+    vec3 gAlb;
+    vec3 gInfo;
+    nsGround(p, dist * pix / max(down, 0.04), stHero, gAlb, gInfo);
+    float puddle = smoothstep(0.4, 0.8, gInfo.z);
+    vec3 gloss = vec3(0.0);
+    if (puddle > 0.0) {
+      float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
+      vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
+      gloss = nsStreetSheen(p, -dn, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
+    }
+    col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
+    col = nsFogged(col, dist, dn);
+  } else if (archHit.kind > 0.5) {
+    vec3 p = o + d * archHit.t;
+    float dist = archHit.t * len;
+    col = nsArchShade(d, dn, p, dist, pix, archHit, s4.z, s3.z, s2.x, s2.y, s2.w, s3.w, s3.y, stHero);
+    col = nsFogged(col, dist, dn);
+  } else {
+    col = nsSky(dn, quality);
+  }
+  fragColor = rvEncodeHdr(col + keepUniforms);
+#elif defined(NS_PASS_PROPS)
+  // Pass 2 (street props, overhead lanterns, and wires composited over uArch).
+  Hit archHit = nsTrace(o, d, gridSteps, archMax);
+  vec4 things = nsHitStreet(o, d, archHit.t, streetSteps, pix, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
+  vec3 col;
+  float tmax;
+  bool propHit = things.y > 0.5 && !(d.y < 0.0 && tg <= things.x);
+  if (propHit) {
+    tmax = things.x;
+    vec3 p = o + d * tmax;
+    float dist = tmax * len;
+    Hit emptyHit;
+    emptyHit.t = tmax;
+    emptyHit.kind = 0.0;
+    emptyHit.i = 0;
+    emptyHit.n = 0.0;
+    emptyHit.part = 0.0;
+    col = nsSceneShade(d, dn, p, dist, pix, things, emptyHit, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
+    col = nsFogged(col, dist, dn);
+  } else {
+    float archW = (archHit.kind > 0.5) ? archHit.t : ((archMax < FAR) ? archMax : FAR);
+    tmax = (d.y < 0.0 && tg <= archW) ? tg : archW;
+    col = rvDecodeHdr(texture(uArch, uv));
+  }
+  vec4 lanterns = nsStrings(o, d, tmax, pix, s2.z);
+  col = mix(col, lanterns.rgb + vec3(0.01, 0.008, 0.012), lanterns.a);
+  col *= 1.0 - 0.9 * nsWires(o, d, tmax, pix);
+  fragColor = rvEncodeHdr(col + keepUniforms);
+#else
+  // Single-pass T0 path (keeps T0 within its 2-pass budget).
+  keepUniforms += texture(uArch, vec2(0.0)).r * 0.0;
+  vec4 met = nsFind(o, d, pix, gridSteps, streetSteps, archMax, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
+  vec4 hit = nsScene(o, d, pix, archMax, met, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
   vec3 col = hit.rgb;
   float tmax = hit.w;
-  float len = length(d);
 
   if (d.y < 0.0 && tg <= hit.w) {
     tmax = tg;
@@ -1644,10 +1773,10 @@ void main() {
     if (puddle > 0.0) {
       float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
       vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
-      gloss = nsStreetSheen(p, -d / len, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
+      gloss = nsStreetSheen(p, -dn, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
     }
     col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
-    col = nsFogged(col, dist, d / len);
+    col = nsFogged(col, dist, dn);
   }
 
   vec4 lanterns = nsStrings(o, d, tmax, pix, s2.z);
@@ -1658,4 +1787,5 @@ void main() {
   col *= 1.0 - 0.9 * nsWires(o, d, tmax, pix);
 #endif
   fragColor = rvEncodeHdr(col + keepUniforms);
+#endif
 }

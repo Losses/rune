@@ -17,40 +17,75 @@ class FFTVisualizerRegistry {
       FFTVisualizerRegistry._internal();
   factory FFTVisualizerRegistry() => _instance;
 
-  late final _windowObserver = _WindowVisibilityObserver(this);
+  late final _WindowVisibilityObserver _windowObserver =
+      _WindowVisibilityObserver(this);
+  final void Function(bool enabled) _sendEnabled;
+  final bool _observesLifecycle;
 
-  FFTVisualizerRegistry._internal() {
+  FFTVisualizerRegistry._internal()
+    : _sendEnabled = _sendRealtimeFftEnabled,
+      _observesLifecycle = true {
+    final state = WidgetsBinding.instance.lifecycleState;
+    _isWindowVisible = state == null || state == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(_windowObserver);
   }
 
-  final Set<FFTVisualizeState> _visualizers = {};
-  bool _isWindowVisible = true;
+  @visibleForTesting
+  FFTVisualizerRegistry.forTesting({
+    required void Function(bool enabled) onEnabledChanged,
+    bool initialWindowVisible = true,
+  }) : _sendEnabled = onEnabledChanged,
+       _observesLifecycle = false,
+       _isWindowVisible = initialWindowVisible;
 
-  void register(FFTVisualizeState visualizer) {
+  final Set<Object> _visualizers = {};
+  bool _isWindowVisible = true;
+  bool _isAssistantVisible = false;
+  bool? _lastSentEnabled;
+
+  /// Whether realtime FFT should be computed and broadcast: whenever either
+  /// a main-window spectrum widget is mounted while the main window is visible,
+  /// or the desktop assistant is open and visible.
+  bool get shouldCalculateFFT =>
+      (_visualizers.isNotEmpty && _isWindowVisible) || _isAssistantVisible;
+
+  void register(Object visualizer) {
     _visualizers.add(visualizer);
     _updateFFTCalculation();
   }
 
-  void unregister(FFTVisualizeState visualizer) {
+  void unregister(Object visualizer) {
     _visualizers.remove(visualizer);
     _updateFFTCalculation();
   }
 
   void setWindowVisibility(bool isVisible) {
+    if (_isWindowVisible == isVisible) return;
     _isWindowVisible = isVisible;
     _updateFFTCalculation();
   }
 
-  void _updateFFTCalculation() {
-    final shouldCalculateFFT = _visualizers.isNotEmpty && _isWindowVisible;
+  void setAssistantVisibility(bool isVisible) {
+    if (_isAssistantVisible == isVisible) return;
+    _isAssistantVisible = isVisible;
+    _updateFFTCalculation();
+  }
 
-    SetRealtimeFFTEnabledRequest(
-      enabled: shouldCalculateFFT,
-    ).sendSignalToRust();
+  void _updateFFTCalculation() {
+    final enabled = shouldCalculateFFT;
+    if (_lastSentEnabled == enabled) return;
+    _lastSentEnabled = enabled;
+    _sendEnabled(enabled);
   }
 
   void dispose() {
-    WidgetsBinding.instance.removeObserver(_windowObserver);
+    if (_observesLifecycle) {
+      WidgetsBinding.instance.removeObserver(_windowObserver);
+    }
+  }
+
+  static void _sendRealtimeFftEnabled(bool enabled) {
+    SetRealtimeFFTEnabledRequest(enabled: enabled).sendSignalToRust();
   }
 }
 
@@ -250,7 +285,6 @@ class FFTVisualizeState extends State<FFTVisualize>
     _ticker.dispose();
     _bars.dispose();
     _registry.unregister(this);
-    _registry.dispose();
     super.dispose();
   }
 

@@ -8,6 +8,7 @@ mod emoji_tunnel;
 mod growth;
 mod neon_street;
 mod paperclip;
+mod pixel_city;
 mod torii_sea;
 
 use crate::scene::rv::UpdateContext;
@@ -21,6 +22,7 @@ pub enum BuiltinSceneState {
     ToriiSea(Box<torii_sea::ToriiSeaState>),
     CrtWall(Box<crt_wall::CrtWallState>),
     NeonStreet(Box<neon_street::NeonStreetState>),
+    PixelCity(Box<pixel_city::PixelCityState>),
 }
 
 impl BuiltinSceneState {
@@ -35,6 +37,7 @@ impl BuiltinSceneState {
             "Torii Sea" => Some(Self::ToriiSea(Box::default())),
             "CRT Wall" => Some(Self::CrtWall(Box::default())),
             "Neon Street" => Some(Self::NeonStreet(Box::default())),
+            "Pixel City" => Some(Self::PixelCity(Box::default())),
             _ => None,
         }
     }
@@ -50,6 +53,7 @@ impl BuiltinSceneState {
             Self::ToriiSea(st) => st.update(ctx),
             Self::CrtWall(st) => st.update(ctx),
             Self::NeonStreet(st) => st.update(ctx),
+            Self::PixelCity(st) => st.update(ctx),
         }
     }
 }

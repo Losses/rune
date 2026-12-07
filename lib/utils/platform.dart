@@ -29,6 +29,11 @@ IosDevice? get iosDevice => _iosDevice;
 @visibleForTesting
 set debugIosDevice(IosDevice? device) => _iosDevice = device;
 
+/// Whether the interface scale can be Automatic on [device]: on an iPhone and
+/// an iPad, not on an iOS app running on a Mac or off iOS.
+bool supportsAutomaticScale(IosDevice? device) =>
+    device == IosDevice.iPhone || device == IosDevice.iPad;
+
 /// Reads the device kind once at startup. Does nothing off iOS.
 Future<void> detectIosDevice() async {
   if (!Platform.isIOS) return;

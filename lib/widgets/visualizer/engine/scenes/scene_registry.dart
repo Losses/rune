@@ -1,7 +1,7 @@
 import '../../../../providers/visualizer_tier.dart';
 import '../scene_spec.dart';
 
-/// Declarative catalogue of all 8 built-in GLSL scenes matching the Rust
+/// Declarative catalogue of all 9 built-in GLSL scenes matching the Rust
 /// `visualizer` crate preset names and `assets/visualizer/` textures.
 class SceneRegistry {
   static const SceneSpec armillary = SceneSpec(
@@ -145,6 +145,17 @@ class SceneRegistry {
     ],
     passes: [
       PassSpec(
+        id: 'street_arch',
+        shaderAsset: 'lib/shaders/visualizer/neon_street_arch.frag',
+        scale: 0.75,
+        minTier: VisualizerTier.t1,
+        inputs: [
+          PassInput.state(),
+          PassInput.asset(0),
+          PassInput.asset(1),
+        ],
+      ),
+      PassSpec(
         id: 'street',
         shaderAsset: 'lib/shaders/visualizer/neon_street_street.frag',
         liteShaderAsset: 'lib/shaders/visualizer/neon_street_street_lite.frag',
@@ -154,6 +165,7 @@ class SceneRegistry {
           PassInput.state(),
           PassInput.asset(0),
           PassInput.asset(1),
+          PassInput.buffer('street_arch'),
         ],
       ),
       PassSpec(
@@ -221,6 +233,59 @@ class SceneRegistry {
     ],
   );
 
+  static const SceneSpec pixelCity = SceneSpec(
+    id: 'pixel_city',
+    displayName: 'Pixel City',
+    bloomScale: 0.0,
+    bypassToneMap: true,
+    pixelArt: true,
+    passes: [
+      PassSpec(
+        id: 'blur1',
+        shaderAsset: 'lib/shaders/visualizer/pixel_city_blur1.frag',
+        scale: 0.25,
+        minTier: VisualizerTier.t2,
+        inputs: [
+          PassInput.state(),
+          PassInput.cpuSurface(),
+        ],
+      ),
+      PassSpec(
+        id: 'blur2',
+        shaderAsset: 'lib/shaders/visualizer/pixel_city_blur2.frag',
+        scale: 0.125,
+        minTier: VisualizerTier.t2,
+        inputs: [
+          PassInput.state(),
+          PassInput.buffer('blur1', linear: true),
+        ],
+      ),
+      PassSpec(
+        id: 'glow1',
+        shaderAsset: 'lib/shaders/visualizer/pixel_city_glow.frag',
+        scale: 0.125,
+        minTier: VisualizerTier.t2,
+        inputs: [
+          PassInput.state(),
+          PassInput.cpuSurface(),
+        ],
+      ),
+      PassSpec(
+        id: 'out',
+        shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
+        liteShaderAsset: 'lib/shaders/visualizer/pixel_city_post_lite.frag',
+        scale: 1.0,
+        inputs: [
+          PassInput.state(),
+          PassInput.cpuSurface(),
+          PassInput.buffer('blur1', linear: true),
+          PassInput.buffer('blur2', linear: true),
+          PassInput.buffer('glow1', linear: true),
+        ],
+      ),
+    ],
+  );
+
   static const SceneSpec toriiSea = SceneSpec(
     id: 'torii_sea',
     displayName: 'Torii Sea',
@@ -245,6 +310,7 @@ class SceneRegistry {
     growth,
     neonStreet,
     paperclip,
+    pixelCity,
     toriiSea,
   ];
 

@@ -71,7 +71,7 @@ void main() {
       bubble: bubble,
       enabled: () => enabled,
       l10n: () => lookupAppLocalizations(const Locale('en')),
-      events: events.stream,
+      durationFor: (_) => const Duration(seconds: 4),
     );
   });
 
@@ -83,37 +83,28 @@ void main() {
     await events.close();
   });
 
-  List<String> spoken() => [
-    for (final command in sent)
-      if (command is CharacterCommandSpeak) command.text,
-  ];
+  testWidgets(
+    'a new track is shown in a bubble without blocking the character queue, then hidden after the delay',
+    (tester) async {
+      messages.add(
+        RustSignalPack(
+          _track(item: 'a', title: 'Song', artist: 'Artist'),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(bubble.content, isA<AssistantDialogueBubble>());
+      expect(
+        (bubble.content! as AssistantDialogueBubble).text,
+        'Now playing: Song by Artist',
+      );
+      // Announcing must not queue a blocking Speak command on the character.
+      expect(sent, isEmpty);
 
-  testWidgets('a new track is spoken and shown, then hidden on completion', (
-    tester,
-  ) async {
-    messages.add(
-      RustSignalPack(
-        _track(item: 'a', title: 'Song', artist: 'Artist'),
-        Uint8List(0),
-      ),
-    );
-    await tester.pump();
-    expect(bubble.content, isA<AssistantDialogueBubble>());
-    expect(
-      (bubble.content! as AssistantDialogueBubble).text,
-      'Now playing: Song by Artist',
-    );
-    expect(spoken(), ['Now playing: Song by Artist']);
-
-    events.add(
-      CharacterEventRequestComplete(
-        id: Uint64.fromBigInt(BigInt.from(1)),
-        outcome: CharacterOutcome.completed,
-      ),
-    );
-    await tester.pump();
-    expect(bubble.isOpen, isFalse);
-  });
+      await tester.pump(const Duration(seconds: 4));
+      expect(bubble.isOpen, isFalse);
+    },
+  );
 
   testWidgets('a track without an artist uses the no-artist line', (
     tester,
@@ -122,7 +113,13 @@ void main() {
       RustSignalPack(_track(item: 'a', title: 'Song'), Uint8List(0)),
     );
     await tester.pump();
-    expect(spoken(), ['Now playing: Song']);
+    expect(
+      (bubble.content! as AssistantDialogueBubble).text,
+      'Now playing: Song',
+    );
+    expect(sent, isEmpty);
+    await tester.pump(const Duration(seconds: 4));
+    expect(bubble.isOpen, isFalse);
   });
 
   testWidgets('the announce setting gates the announcement', (tester) async {
@@ -135,7 +132,7 @@ void main() {
     );
     await tester.pump();
     expect(bubble.isOpen, isFalse);
-    expect(spoken(), isEmpty);
+    expect(sent, isEmpty);
   });
 
   testWidgets('a position update on the same track does not re-announce', (
@@ -148,7 +145,8 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(spoken(), hasLength(1));
+    expect(bubble.content, isA<AssistantDialogueBubble>());
+    bubble.hide();
 
     messages.add(
       RustSignalPack(
@@ -157,6 +155,6 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(spoken(), hasLength(1));
+    expect(bubble.isOpen, isFalse);
   });
 }

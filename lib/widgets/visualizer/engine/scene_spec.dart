@@ -12,7 +12,8 @@ sealed class PassInput {
   const factory PassInput.prev(String targetId) = PassInputPrev;
 
   /// Output image of a preceding pass (`<id>`).
-  const factory PassInput.buffer(String targetId) = PassInputBuffer;
+  const factory PassInput.buffer(String targetId, {bool linear}) =
+      PassInputBuffer;
 
   /// Static PNG asset index in [SceneSpec.assets].
   const factory PassInput.asset(int assetIndex) = PassInputAsset;
@@ -23,6 +24,10 @@ sealed class PassInput {
   /// The shared tiling noise texture ([kNoiseTextureAsset]), sampled with
   /// bilinear filtering (`uNoise`, read through `noise_tex.glsl`).
   const factory PassInput.noise() = PassInputNoise;
+
+  /// Optional CPU-rasterized RGBA8 texture emitted by Rust for this frame,
+  /// uploaded atomically alongside `uState` and `SceneUniforms`.
+  const factory PassInput.cpuSurface() = PassInputCpuSurface;
 }
 
 final class PassInputState extends PassInput {
@@ -35,8 +40,9 @@ final class PassInputPrev extends PassInput {
 }
 
 final class PassInputBuffer extends PassInput {
-  const PassInputBuffer(this.targetId);
+  const PassInputBuffer(this.targetId, {this.linear = false});
   final String targetId;
+  final bool linear;
 }
 
 final class PassInputAsset extends PassInput {
@@ -50,6 +56,10 @@ final class PassInputCoverAtlas extends PassInput {
 
 final class PassInputNoise extends PassInput {
   const PassInputNoise();
+}
+
+final class PassInputCpuSurface extends PassInput {
+  const PassInputCpuSurface();
 }
 
 /// Gradient noise tile behind [PassInput.noise], written by

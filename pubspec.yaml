@@ -16,7 +16,7 @@ publish_to: "none" # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 2.0.1020
+version: 2.0.1021
 
 environment:
   sdk: ">=3.8.1 <4.0.0"
@@ -148,7 +148,7 @@ flutter:
     - lib/shaders/visualizer/armillary.frag
     - lib/shaders/visualizer/armillary_lite.frag
     - lib/shaders/visualizer/bellamy.frag
-    - lib/shaders/assistant/bellamy_assistant.frag
+    - lib/shaders/visualizer/bellamy_assistant.frag
     - lib/shaders/visualizer/crt_wall_scope.frag
     - lib/shaders/visualizer/crt_wall_view.frag
     - lib/shaders/visualizer/crt_wall_view_lite.frag
@@ -159,6 +159,7 @@ flutter:
     - lib/shaders/visualizer/growth_view_lite.frag
     - lib/shaders/visualizer/growth_depth.frag
     - lib/shaders/visualizer/growth_dof.frag
+    - lib/shaders/visualizer/neon_street_arch.frag
     - lib/shaders/visualizer/neon_street_street.frag
     - lib/shaders/visualizer/neon_street_street_lite.frag
     - lib/shaders/visualizer/neon_street_street_t0.frag
@@ -167,6 +168,11 @@ flutter:
     - lib/shaders/visualizer/neon_street_grade.frag
     - lib/shaders/visualizer/paperclip_view.frag
     - lib/shaders/visualizer/paperclip_pixel.frag
+    - lib/shaders/visualizer/pixel_city_blur1.frag
+    - lib/shaders/visualizer/pixel_city_blur2.frag
+    - lib/shaders/visualizer/pixel_city_glow.frag
+    - lib/shaders/visualizer/pixel_city_post.frag
+    - lib/shaders/visualizer/pixel_city_post_lite.frag
     - lib/shaders/visualizer/torii_sea.frag
     - lib/shaders/visualizer/torii_sea_lite.frag
     - lib/shaders/visualizer/torii_sea_t0.frag
@@ -284,7 +290,7 @@ msix_config:
   publisher_display_name: Losses Don
   identity_name: 23662LossesDon.RunePlayer
   publisher: CN=16FBEDB1-15BD-44BA-B4B4-FF0448A66E6C
-  msix_version: 2.0.1020.0
+  msix_version: 2.0.1021.0
   store: true
   capabilities: removableStorage
   logo_path: ./assets/source/microsoft_store/installer_icon.png

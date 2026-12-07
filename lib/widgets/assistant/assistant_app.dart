@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart' show FluentTheme;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart' show kMiddleMouseButton, kPrimaryMouseButton;
+import 'package:flutter/gestures.dart' show kMiddleMouseButton;
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 
@@ -66,30 +66,17 @@ class AssistantApp extends StatefulWidget {
 }
 
 class _AssistantAppState extends State<AssistantApp> {
-  /// A press answers at once: waiting for a tap recognizer's timeout before
-  /// toggling made the bubble feel a beat late. The middle button opens the
-  /// options, and a drag cancels the bubble the press opened.
-  bool _pressOpenedBubble = false;
-
   void _onCharacterDown(PointerDownEvent event, BuildContext context) {
     if (event.buttons == kMiddleMouseButton) {
-      _pressOpenedBubble = false;
       _showOptions(context);
-      return;
     }
-    if (event.buttons != kPrimaryMouseButton) return;
-    final had = widget.bubble.isOpen;
+  }
+
+  void _onCharacterTap() {
     widget.bubble.toggle(const AssistantMediaBubble());
-    _pressOpenedBubble = !had && widget.bubble.isOpen;
   }
 
   void _onPanUpdate(DragUpdateDetails details) {
-    // The first real movement turns the press into a drag: drop the bubble the
-    // press opened, then move the window.
-    if (_pressOpenedBubble) {
-      _pressOpenedBubble = false;
-      widget.bubble.toggle(const AssistantMediaBubble());
-    }
     widget.onDrag(details.delta);
   }
 
@@ -126,6 +113,7 @@ class _AssistantAppState extends State<AssistantApp> {
                             rect: layout.characterBox,
                             child: GestureDetector(
                               behavior: HitTestBehavior.opaque,
+                              onTap: _onCharacterTap,
                               onPanUpdate: _onPanUpdate,
                               child: Listener(
                                 onPointerDown: (event) =>
@@ -144,6 +132,7 @@ class _AssistantAppState extends State<AssistantApp> {
                                 content: content,
                                 tailX:
                                     layout.tailTipX - layout.bubbleBox!.left,
+                                onDismiss: widget.bubble.hide,
                               ),
                             ),
                         ],
@@ -187,8 +176,6 @@ class _AssistantAppState extends State<AssistantApp> {
               final at = skins.indexWhere((entry) => entry.name == widget.skin.value.name);
               final next = skins[(at + 1) % skins.length];
               widget.onSkinChanged(next.name);
-              // Re-open so the label shows the new skin at once.
-              _showOptions(context);
             },
           ),
         ],

@@ -8,6 +8,12 @@ on:
   pull_request:
     branches:
       - master
+  # Caches are ref-scoped: a PR can only restore from itself, the default
+  # branch or its base. Running on master writes the one cache every future
+  # PR and tag run can read; without it each PR's first lint builds cold.
+  push:
+    branches:
+      - master
   workflow_dispatch:
 
 permissions:
@@ -43,6 +49,8 @@ jobs:
           sudo apt-get install -y jq alsa-base alsa-source librust-alsa-sys-dev libasound2-dev clang cmake ninja-build pkg-config libgtk-3-dev dpkg-dev libayatana-appindicator3-dev libnotify-dev
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -118,6 +126,8 @@ jobs:
           sudo apt-get install -y jq alsa-base alsa-source librust-alsa-sys-dev libasound2-dev clang cmake ninja-build pkg-config libgtk-3-dev libx11-dev libxi-dev dpkg-dev libayatana-appindicator3-dev libnotify-dev
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install native dependencies
         run: |

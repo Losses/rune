@@ -125,7 +125,7 @@ class TierProfile {
     enableDoF: false,
     enableHdrPipeline: false,
     rcasStrength: 0.20,
-    maxPassCount: 4,
+    maxPassCount: 5,
   );
 
   static const TierProfile t2Profile = TierProfile(

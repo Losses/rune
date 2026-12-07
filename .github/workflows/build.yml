@@ -3,6 +3,9 @@ name: Build
 env:
   # Managed by ./scripts/bump_flutter.sh (single source of truth: .flutter-version)
   FLUTTER_VERSION: "3.50.1"
+  # Fetch git dependencies with the system git instead of libgit2, which can
+  # hang indefinitely on runner network failures.
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 on:
   workflow_dispatch:
@@ -38,6 +41,18 @@ on:
   push:
     tags:
       - v*
+    # Warm-up builds on master seed default-branch-scoped caches that every
+    # tag run restores, so releases stop starting cold and stop leaving
+    # per-tag orphan caches behind. Release uploads stay gated on refs/tags/v
+    # and paths filters are not evaluated for tag pushes, so the release
+    # trigger is unaffected.
+    branches:
+      - master
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain*"
+      - ".cargo/config.toml"
 
 jobs:
   # `flutter build` only warns when a shader fails to compile for one runtime
@@ -56,6 +71,14 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
+
+      - name: Install native dependencies
+        # `flutter test` builds the cnativeapi native asset (pulled in by
+        # window_manager 0.7.2), whose hook runs `pkg-config --cflags gtk+-3.0
+        # x11 xi`. Without these the Linux runner fails to build native assets.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-3-dev libx11-dev libxi-dev
 
       - name: Compile every bundled shader for every runtime stage
         run: flutter test lib/test/shader_runtime_stages_test.dart
@@ -252,6 +275,7 @@ jobs:
           workspaces: ". -> target"
           key: ${{ matrix.arch }}
           cache-targets: "true"
+          cache-on-failure: true
 
       # 7. Build rinf CLI from Nix store (source-build via hash-verified .crate)
       #    Replaces the previous `cargo install rinf_cli` so the binary is
@@ -397,6 +421,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -526,6 +551,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-${{ matrix.abi }}
+          # A failed build must still save what it compiled; otherwise every
+          # retry starts cold and re-exhausts the runner that killed the last one.
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -536,7 +564,23 @@ jobs:
       - name: Generate message files
         run: rinf gen
 
+      - name: Add swap space
+        # Even with two parallel rustc, the thin-LTO peak plus the Gradle and
+        # Kotlin daemons exceeds the runner's 15 GiB. The host then kills the
+        # runner service itself, which also skips the cache-save post step.
+        # Swap lets the peak spill to disk instead of triggering the OOM kill.
+        run: |
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Build APK (${{ matrix.abi }})
+        # Cap cargo parallelism so the cold cross-compile leaves headroom for
+        # the Gradle and Kotlin daemons on the 15 GiB runner.
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: bash ./android/build.sh --target-platform ${{ matrix.flutter_platform }}
 
       - name: Verify permissions in release APK
@@ -648,6 +692,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rust_target }}-bookworm
+          cache-on-failure: true
 
       - name: Build Embedded Package
         run: |
@@ -762,6 +807,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: steam-rt4-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Install the Rust dependencies
         run: cargo install rinf_cli --version 8.11.0 --locked
@@ -831,7 +877,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     permissions:
       contents: write
@@ -853,6 +899,10 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both macOS jobs build the same targets; one cache serves both.
+          shared-key: macos-darwin
+          cache-on-failure: true
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -979,7 +1029,7 @@ jobs:
     needs: check-shaders
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     # A workflow_dispatch run from a branch is a rehearsal: built and signed as for a release, validated, not uploaded.
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'mac-app-store'
@@ -1001,6 +1051,10 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both macOS jobs build the same targets; one cache serves both.
+          shared-key: macos-darwin
+          cache-on-failure: true
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha
@@ -1087,7 +1141,7 @@ jobs:
     needs: check-shaders
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     # A workflow_dispatch run from a branch is a rehearsal: built and signed as for a release, validated, not uploaded.
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-app-store'
@@ -1109,6 +1163,10 @@ jobs:
           targets: aarch64-apple-ios,x86_64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both iOS jobs build the same targets; one cache serves both.
+          shared-key: ios
+          cache-on-failure: true
 
       - name: Install certificates
         env:
@@ -1182,7 +1240,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios-unsigned'
     runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     permissions:
       contents: write
@@ -1204,6 +1262,10 @@ jobs:
           targets: aarch64-apple-ios,x86_64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both iOS jobs build the same targets; one cache serves both.
+          shared-key: ios
+          cache-on-failure: true
 
       - uses: benjlevesque/short-sha@v3.0
         id: short-sha

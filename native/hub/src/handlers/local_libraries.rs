@@ -1,3 +1,4 @@
+use crate::apple_music_sync::settings::sync_mixes_of;
 use crate::request_error::ExpectedRequestError;
 use std::{
     collections::{HashMap, HashSet},
@@ -80,6 +81,10 @@ async fn record_summaries(
                     .held(record.record_id)
                     .is_some_and(|binding| binding.signed_in()),
             );
+        }
+        if record.protocol.service() == Some(ServiceKind::AppleMusic) {
+            summary.sync_mixes =
+                Some(sync_mixes_of(Path::new(&*node.config_path), record.record_id.0).await);
         }
         match &mut summary.kind {
             LibraryRecordKindSummary::Replica {

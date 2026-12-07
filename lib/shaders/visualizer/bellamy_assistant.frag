@@ -1,5 +1,5 @@
 #version 460 core
-#include "../visualizer/prelude.glsl"
+#include "prelude.glsl"
 
 // The agent window draws Bellamy alone on a transparent background: the same
 // sheep the visualizer scene draws (bellamy_sheep.glsl), with the coverage of
@@ -13,13 +13,14 @@ uniform vec2 uSize;
 uniform vec4 uHead[64];
 uniform float uScale;
 
-#include "../visualizer/bellamy_blocks.glsl"
-#include "../visualizer/bellamy_shapes.glsl"
-#include "../visualizer/bellamy_sheep.glsl"
+#include "bellamy_blocks.glsl"
+#include "bellamy_shapes.glsl"
+#include "bellamy_sheep.glsl"
 
 void main() {
-  // The sheep's canvas in the original's pixels: its box reaches 68 left of the
-  // body, 46 right, 52 above a bounce and 68 below a sleeping sheep.
+  // The sheep's canvas in the original's pixels: wide enough for HeadCircle
+  // (headX up to +35 with right ear reaching ~+65) and tall enough for a bounce
+  // or a sleep.
   vec2 P = (FlutterFragCoord().xy - 0.5 * uSize) / uScale;
   float aa = 1.0 / max(uScale, 0.001);
   float grain = bGrain(P);

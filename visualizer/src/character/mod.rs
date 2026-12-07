@@ -161,8 +161,10 @@ impl fmt::Display for CharacterError {
 impl std::error::Error for CharacterError {}
 
 /// One tick's pose for the renderer: the body's and the head's offsets in the original's pixels,
-/// the expression flags, the ears' turns and the wool's spin.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// the expression flags, the ears' turns and the wool's spin, together with the packed shader
+/// uniform blocks (`blocks`) and per-lane interpolation thresholds (`jumps`) produced by the
+/// character's driver.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frame {
     pub x: f32,
     pub y: f32,
@@ -171,6 +173,8 @@ pub struct Frame {
     pub flags: i32,
     pub ears: [f32; 2],
     pub spin: i32,
+    pub blocks: Vec<f32>,
+    pub jumps: Vec<f32>,
 }
 
 /// What a character's pose machine owes the runtime. Bellamy's runs the scene's pose code; a
@@ -196,6 +200,11 @@ pub trait Driver {
     fn interrupt(&mut self);
     /// Whether the character sleeps.
     fn sleeping(&self) -> bool;
+    /// Switch the character's outfit/skin by name, returning an updated frame when the driver
+    /// repacks its current pose immediately. Drivers without skins ignore this.
+    fn set_skin(&mut self, _skin: &str) -> Option<Frame> {
+        None
+    }
 }
 
 /// The animation holding the stage.
@@ -392,6 +401,13 @@ impl CharacterRuntime {
         self.refresh_state();
     }
 
+    /// Switch the character's outfit/skin by name and repack the current frame if supported.
+    pub fn set_skin(&mut self, skin: &str) {
+        if let Some(frame) = self.driver.set_skin(skin) {
+            self.frame = frame;
+        }
+    }
+
     /// Drive the character clock by `dt` seconds. The caller decides when to call this; it does
     /// not depend on the music playing or the window being visible.
     pub fn tick(&mut self, dt: f32) {
@@ -409,8 +425,8 @@ impl CharacterRuntime {
     }
 
     /// The latest frame for the renderer.
-    pub fn frame(&self) -> Frame {
-        self.frame
+    pub fn frame(&self) -> &Frame {
+        &self.frame
     }
 
     pub fn state(&self) -> CharacterState {
@@ -631,7 +647,7 @@ impl CharacterRuntime {
         if self.idle_on {
             self.driver.tick()
         } else {
-            self.frame
+            self.frame.clone()
         }
     }
 
@@ -918,9 +934,9 @@ mod tests {
         let (mut rt, _events) = runtime();
         rt.set_idle_on(false);
         assert_eq!(rt.state(), CharacterState::Still);
-        let before = rt.frame();
+        let before = rt.frame().clone();
         run(&mut rt, 2000);
-        assert_eq!(rt.frame(), before);
+        assert_eq!(rt.frame(), &before);
         assert_eq!(rt.state(), CharacterState::Still);
         // Requests still run with the idle life off.
         let a = rt.play("Bounce").unwrap();
@@ -932,9 +948,9 @@ mod tests {
         run(&mut rt, 1010);
         assert_eq!(rt.state(), CharacterState::Sleeping);
         rt.set_idle_on(false);
-        let asleep = rt.frame();
+        let asleep = rt.frame().clone();
         run(&mut rt, 100);
-        assert_eq!(rt.frame(), asleep);
+        assert_eq!(rt.frame(), &asleep);
     }
 
     #[test]

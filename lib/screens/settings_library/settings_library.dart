@@ -5,6 +5,9 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../utils/apple_music_sign_in.dart';
+import '../../utils/apple_music_sync_messages.dart';
+import '../../utils/device_sign_in.dart';
+import '../../utils/dialogs/device_sign_in/device_sign_in_dialog.dart';
 import '../../utils/dialogs/failed_to_initialize_library.dart';
 import '../../utils/library_sign_in.dart';
 import '../../utils/l10n.dart';
@@ -30,8 +33,11 @@ import '../../utils/api/request_failure.dart';
 import '../../utils/share_sync_messages.dart';
 import '../../utils/library_ui/library_ui_state.dart';
 import '../../utils/dialogs/information/error.dart';
+import '../../utils/dialogs/information/information.dart';
 
 import 'utils/show_reset_library_dialog.dart';
+import 'widgets/apple_music_sync_button.dart';
+import 'widgets/apple_music_sync_mixes_toggle.dart';
 import 'widgets/peer_sync_button.dart';
 import 'widgets/share_sync_button.dart';
 
@@ -166,6 +172,143 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
       title: S.of(context).syncNow,
       errorMessage: message,
     );
+  }
+
+  /// Syncs the Apple Music library of [recordId] with the user's Apple Music
+  /// account, and tells here how it went: the hub announces nothing about a
+  /// sync it was asked for but the content it changed, which reloads the page.
+  /// The library counts as syncing from the click until the sync, with the
+  /// sign-ins it takes, has ended, so it cannot be started twice; what it tells
+  /// comes after.
+  ///
+  /// A library that says it is not signed in signs in first, and a sync that
+  /// finds its sign-in rejected signs in again and runs once more. A sign-in
+  /// that needs the user tells them why itself, so the sync then ends without
+  /// a word; one that failed for another reason, as without a network, is told
+  /// and the sync is not asked for. A sync that failed shows why. One that
+  /// ended shows only what it could not make the same on Apple Music, if
+  /// anything.
+  Future<void> _syncAppleMusicLibrary(String recordId) async {
+    final libraryManager = context.read<LibraryManagerProvider>();
+    _AppleMusicSyncNotice? notice;
+    await libraryManager.runAppleMusicSync(recordId, () async {
+      notice = await _runAppleMusicSync(libraryManager, recordId);
+    });
+    final told = notice;
+    if (told == null || !mounted) return;
+    if (told.error) {
+      await showErrorDialog(
+        context: context,
+        title: told.title,
+        errorMessage: told.message,
+      );
+    } else {
+      await showInformationDialog(
+        context: context,
+        title: told.title,
+        subtitle: told.message,
+      );
+    }
+  }
+
+  /// Signs the Apple Music library of [recordId] in when it needs it and syncs
+  /// it, and answers what to tell of it, if anything.
+  Future<_AppleMusicSyncNotice?> _runAppleMusicSync(
+    LibraryManagerProvider libraryManager,
+    String recordId,
+  ) async {
+    final s = S.of(context);
+    final signedIn = context
+        .read<LibraryRegistryProvider>()
+        .records
+        .where((record) => record.recordId == recordId)
+        .firstOrNull
+        ?.signedIn;
+    if (signedIn == false) {
+      final (signedIn, notice) = await _signInAppleMusicLibrary(recordId);
+      if (!signedIn) return notice;
+    }
+    if (!mounted) return null;
+
+    SyncAppleMusicLibraryResponse response;
+    try {
+      response = await libraryManager.syncAppleMusicLibrary(recordId);
+      if (!mounted) return null;
+      if (response.failure == AppleMusicSyncFailure.signInRequired &&
+          context.read<DeviceSignIns>().canSignIn(recordId)) {
+        final (signedIn, notice) = await _signInAppleMusicLibrary(recordId);
+        if (!signedIn) return notice;
+        if (!mounted) return null;
+        response = await libraryManager.syncAppleMusicLibrary(recordId);
+      }
+    } catch (error) {
+      return _AppleMusicSyncNotice.error(s.syncNow, requestErrorText(s, error));
+    }
+    if (response.failure case final failure?) {
+      return _AppleMusicSyncNotice.error(
+        s.syncNow,
+        appleMusicSyncFailureMessage(s, failure),
+      );
+    }
+    final report = appleMusicSyncReport(s, response.summary);
+    if (report == null) return null;
+    return _AppleMusicSyncNotice(s.appleMusicSyncFinished, report);
+  }
+
+  /// Signs the Apple Music library of [recordId] in on this device, and answers
+  /// whether its sync can go on, with what to tell when it cannot. A device
+  /// that cannot sign it in leaves the sync to say what it finds. A sign-in
+  /// only the user can mend is told by the sign-in's own dialog, which can
+  /// retry it; any other failure, as without a network, is to be told, as the
+  /// sync cannot work without the sign-in.
+  Future<(bool, _AppleMusicSyncNotice?)> _signInAppleMusicLibrary(
+    String recordId,
+  ) async {
+    final device = context.read<DeviceSignIns>();
+    if (!device.canSignIn(recordId)) return (true, null);
+    _AppleMusicSyncNotice? notice;
+    final signedIn = await device.shared(recordId, () async {
+      final failure = await device.signIn(recordId);
+      if (failure == null) return true;
+      if (!mounted) return false;
+      if (failure.userMustAct) {
+        return showDeviceSignInFailure(context, device, recordId, failure);
+      }
+      final s = S.of(context);
+      final method = device.methodOf(recordId);
+      notice = _AppleMusicSyncNotice.error(
+        s.syncNow,
+        method == null
+            ? requestErrorText(s, failure)
+            : method.message(s, failure),
+      );
+      return false;
+    });
+    return (signedIn, notice);
+  }
+
+  /// Saves whether the Apple Music library of [recordId], whose record says
+  /// [recorded], syncs Rune's mixes, and tells here when that fails, as while
+  /// the library waits to be told whose its records are.
+  Future<void> _setAppleMusicSyncMixes(
+    String recordId,
+    bool enabled,
+    bool? recorded,
+  ) async {
+    try {
+      await context.read<LibraryManagerProvider>().setAppleMusicSyncMixes(
+        recordId,
+        enabled,
+        recorded: recorded,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      await showErrorDialog(
+        context: context,
+        title: S.of(context).appleMusicSyncMixes,
+        errorMessage: requestErrorText(S.of(context), error),
+      );
+    }
   }
 
   @override
@@ -495,6 +638,24 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
                                     onPressed: () =>
                                         _syncShareLibrary(libraryId),
                                   ),
+                                if (record.kind
+                                    is LibraryRecordKindSummaryAppleMusic) ...[
+                                  AppleMusicSyncButton(
+                                    libraryId: record.recordId,
+                                    onPressed: () =>
+                                        _syncAppleMusicLibrary(record.recordId),
+                                  ),
+                                  AppleMusicSyncMixesToggle(
+                                    libraryId: record.recordId,
+                                    recorded: record.syncMixes,
+                                    onChanged: (enabled) =>
+                                        _setAppleMusicSyncMixes(
+                                          record.recordId,
+                                          enabled,
+                                          record.syncMixes,
+                                        ),
+                                  ),
+                                ],
                                 if (isCurrentLibrary) ...[
                                   const ScanLibraryButton(),
                                   const AnalyzeLibraryButton(),
@@ -518,4 +679,16 @@ class _SettingsLibraryPageState extends State<SettingsLibraryPage> {
       ),
     );
   }
+}
+
+/// What a sync of an Apple Music library tells once it ended: why it failed,
+/// or what it could not make the same on both sides.
+class _AppleMusicSyncNotice {
+  const _AppleMusicSyncNotice(this.title, this.message) : error = false;
+
+  const _AppleMusicSyncNotice.error(this.title, this.message) : error = true;
+
+  final String title;
+  final String message;
+  final bool error;
 }

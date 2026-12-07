@@ -268,3 +268,93 @@ async fn api_error_and_unparseable_unauthorized_log_without_leaking_body_or_quer
     );
     assert!(!line_empty.contains("(codes:"), "{line_empty}");
 }
+
+#[tokio::test]
+async fn failed_writes_and_folder_reads_log_sanitized_paths_only() {
+    let server = FixtureServer::start().await;
+    let refused = || {
+        Reply::json_status(
+            400,
+            serde_json::json!({"errors": [{"code": "BAD_REQUEST", "detail": "raw-write-detail"}]}),
+        )
+    };
+    server
+        .on("PUT", "/v1/me/ratings/songs/1440818839", refused())
+        .on(
+            "DELETE",
+            "/v1/me/ratings/library-songs/i.secretLiked",
+            refused(),
+        )
+        .on("POST", "/v1/me/library/playlists", refused())
+        .on(
+            "POST",
+            "/v1/me/library/playlists/p.secretMine/tracks",
+            refused(),
+        )
+        .on("POST", "/v1/me/library/playlist-folders", refused())
+        .on(
+            "GET",
+            "/v1/me/library/playlist-folders/p.secretFolder/children",
+            refused(),
+        );
+    let c = client(&server, TestTokens::new());
+
+    let (_, warnings) = capture_warnings(|| async {
+        assert!(c.set_catalog_song_rating("1440818839", 1).await.is_err());
+        assert!(c.delete_library_song_rating("i.secretLiked").await.is_err());
+        assert!(
+            c.create_library_playlist(
+                "My Secret Playlist",
+                Some("secret description"),
+                Some("p.secretParent"),
+                &[apple_music::models::TrackRef::library("i.secretTrack")],
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            c.add_library_playlist_tracks(
+                "p.secretMine",
+                &[apple_music::models::TrackRef::catalog("1440818839")],
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            c.create_library_playlist_folder("Secret Folder", Some("p.secretParent"))
+                .await
+                .is_err()
+        );
+        assert!(
+            c.library_playlist_folder_children("p.secretFolder")
+                .await
+                .is_err()
+        );
+    })
+    .await;
+
+    let failures = failure_warnings(&warnings);
+    let expected = [
+        "PUT /v1/me/ratings/songs/{id} returned HTTP 400",
+        "DELETE /v1/me/ratings/library-songs/{id} returned HTTP 400",
+        "POST /v1/me/library/playlists returned HTTP 400",
+        "POST /v1/me/library/playlists/{id}/tracks returned HTTP 400",
+        "POST /v1/me/library/playlist-folders returned HTTP 400",
+        "GET /v1/me/library/playlist-folders/{id}/children returned HTTP 400",
+    ];
+    assert_eq!(failures.len(), expected.len(), "{warnings:?}");
+    for (line, expected) in failures.iter().zip(expected) {
+        assert!(line.contains(expected), "{line}");
+        for secret in [
+            "1440818839",
+            "secret",
+            "Secret",
+            "raw-write-detail",
+            "?",
+            "dev-0",
+            "user-0",
+        ] {
+            assert!(!line.contains(secret), "leaked {secret:?}: {line}");
+        }
+    }
+}

@@ -109,8 +109,6 @@ class AssistantWindow {
   final AssistantBubbleController _bubble = AssistantBubbleController();
   final ValueNotifier<BellamySkin> _skin = ValueNotifier(kBellamyClassicSkin);
   List<Rect> _sheepInput = const [];
-  CharacterFrameSignal? _maskPose;
-  int _maskTick = 0;
   int _maskAt = 0;
   int _maskGeneration = 0;
   AssistantGroove? _groove;
@@ -206,12 +204,14 @@ class AssistantWindow {
     _skin.value = bellamySkinNamed(
       await $settingsManager.getValue<String>(kAssistantSheepSkinKey),
     );
+    await character.setSkin(_skin.value.name);
     _skinSetting = $settingsManager.listenValue<String>(
       kAssistantSheepSkinKey,
       (value) {
-        _skin.value = bellamySkinNamed(value);
-        final pose = _maskPose;
-        if (pose != null) _refreshSheepInput(pose, force: true);
+        final next = bellamySkinNamed(value);
+        _skin.value = next;
+        _maskAt = 0;
+        unawaited(_character?.setSkin(next.name));
       },
     );
 
@@ -397,25 +397,11 @@ class AssistantWindow {
   void _onBubbleChanged() {
     if (_disposed) return;
     if (_controller == null) return;
-    final hadBubble = _layout.bubbleBox != null;
     _layout = assistantWindowLayout(
       characterSize: kAssistantWindowSize,
       bubbleSize: _bubble.content?.boxSize,
     );
     _syncInput();
-    // The character acknowledges its own speech: without a gesture it stands
-    // still while the bubble is up and reads as frozen.
-    if (!hadBubble && _layout.bubbleBox != null) {
-      unawaited(_acknowledgeBubble());
-    }
-  }
-
-  Future<void> _acknowledgeBubble() async {
-    try {
-      await _character?.play('Point');
-    } on Object catch (error) {
-      warn$('Could not queue the assistant bubble gesture: $error');
-    }
   }
 
   /// Follow a command-driven travel: the runtime's place is measured from where
@@ -476,17 +462,12 @@ class AssistantWindow {
   /// the pose breathes every tick, but the silhouette barely moves between
   /// quarter seconds, and the compositor need not churn its region every frame.
   void _refreshSheepInput(CharacterFrameSignal frame, {bool force = false}) {
+    if (frame.blocks.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!force && now - _maskAt < 250) return;
     _maskAt = now;
-    _maskPose = frame;
-    _maskTick += 1;
     final generation = ++_maskGeneration;
-    final blocks = bellamySheepBlocks(
-      frame,
-      tick: _maskTick,
-      skin: _skin.value,
-    );
+    final blocks = Float32List.fromList(frame.blocks);
     final canvas = bellamyCanvasInBox(_layout.characterBox);
     unawaited(
       bellamySheepInputRects(blocks, canvas, mirrored: frame.facing > 0).then((
@@ -578,7 +559,10 @@ class AssistantWindow {
   }
 
   void _setSkin(String name) {
-    _skin.value = bellamySkinNamed(name);
+    final next = bellamySkinNamed(name);
+    _skin.value = next;
+    _maskAt = 0;
+    unawaited(_character?.setSkin(next.name));
     unawaited($settingsManager.setValue(kAssistantSheepSkinKey, name));
   }
 

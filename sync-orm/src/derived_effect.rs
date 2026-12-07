@@ -39,7 +39,14 @@ impl<E: EntityTrait> EffectPlan<E> {
             }
         }
         if !self.rows.is_empty() {
-            E::insert_many(self.rows).exec_without_returning(tx).await?;
+            const INSERT_CHUNK: usize = 64;
+            let mut remaining = self.rows;
+            while !remaining.is_empty() {
+                let split_at = remaining.len().min(INSERT_CHUNK);
+                let tail = remaining.split_off(split_at);
+                E::insert_many(remaining).exec_without_returning(tx).await?;
+                remaining = tail;
+            }
         }
         Ok(self.work)
     }

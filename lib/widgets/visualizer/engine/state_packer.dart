@@ -32,6 +32,7 @@ class StatePacker {
 
   final Uint8List _bytes;
   ui.Image? _currentImage;
+  ui.Image? _currentSurface;
   int _activeHeight = 32;
   bool _uploading = false;
   bool _disposed = false;
@@ -43,10 +44,17 @@ class StatePacker {
   Uint8List? _pendingBytes;
   Float32List? _pendingUniforms;
   int _pendingHeight = 0;
+  Uint8List? _pendingSurfaceBytes;
+  int _pendingSurfaceWidth = 0;
+  int _pendingSurfaceHeight = 0;
   void Function()? _pendingOnUploaded;
 
   /// Latest uploaded `256xH` RGBA8 image ready for `setImageSampler`.
   ui.Image? get image => _currentImage;
+
+  /// Latest uploaded CPU-rasterized surface paired atomically with [image] and
+  /// [uniforms], or `null` when the active scene emits no CPU surface.
+  ui.Image? get surfaceImage => _currentSurface;
 
   /// The scene uniform block (`SceneUniforms.values`) of the frame whose
   /// state [image] holds. The image reaches the GPU a frame or more after its
@@ -200,75 +208,145 @@ class StatePacker {
   void scheduleUpload(
     void Function() onUploaded, {
     required Float32List uniforms,
+    Uint8List? surfaceBytes,
+    int surfaceWidth = 0,
+    int surfaceHeight = 0,
   }) {
     if (_disposed) return;
     final uploadHeight = _activeHeight;
     final byteLen = kStateTextureWidth * uploadHeight * 4;
     final copy = Uint8List.fromList(Uint8List.sublistView(_bytes, 0, byteLen));
     final uniformsCopy = Float32List.fromList(uniforms);
+    final hasSurface =
+        surfaceBytes != null &&
+        surfaceWidth > 0 &&
+        surfaceHeight > 0 &&
+        surfaceBytes.length == surfaceWidth * surfaceHeight * 4;
+    final surfacePayload = hasSurface ? surfaceBytes : null;
+    final sW = hasSurface ? surfaceWidth : 0;
+    final sH = hasSurface ? surfaceHeight : 0;
     if (_uploading) {
       _pendingBytes = copy;
       _pendingUniforms = uniformsCopy;
       _pendingHeight = uploadHeight;
+      _pendingSurfaceBytes = surfacePayload;
+      _pendingSurfaceWidth = sW;
+      _pendingSurfaceHeight = sH;
       _pendingOnUploaded = onUploaded;
       return;
     }
-    _beginUpload(copy, uniformsCopy, uploadHeight, onUploaded);
+    _beginUpload(copy, uniformsCopy, uploadHeight, surfacePayload, sW, sH, onUploaded);
   }
 
   void _beginUpload(
     Uint8List bytes,
     Float32List uniforms,
     int height,
+    Uint8List? surfaceBytes,
+    int surfaceWidth,
+    int surfaceHeight,
     void Function() onUploaded,
   ) {
     _uploading = true;
-    unawaited(_uploadAsync(bytes, uniforms, height, onUploaded));
+    unawaited(
+      _uploadAsync(
+        bytes,
+        uniforms,
+        height,
+        surfaceBytes,
+        surfaceWidth,
+        surfaceHeight,
+        onUploaded,
+      ),
+    );
+  }
+
+  static Future<ui.Image> _decodeRgba8(Uint8List bytes, int width, int height) async {
+    ui.ImmutableBuffer? immutable;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      immutable = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = ui.ImageDescriptor.raw(
+        immutable,
+        width: width,
+        height: height,
+        pixelFormat: ui.PixelFormat.rgba8888,
+      );
+      codec = await descriptor.instantiateCodec();
+      final frame = await codec.getNextFrame();
+      return frame.image;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      immutable?.dispose();
+    }
   }
 
   Future<void> _uploadAsync(
     Uint8List snapshotBytes,
     Float32List snapshotUniforms,
     int uploadHeight,
+    Uint8List? surfaceBytes,
+    int surfaceWidth,
+    int surfaceHeight,
     void Function() onUploaded,
   ) async {
-    ui.ImmutableBuffer? immutable;
-    ui.ImageDescriptor? descriptor;
-    ui.Codec? codec;
+    ui.Image? nextState;
+    ui.Image? nextSurface;
     try {
-      immutable = await ui.ImmutableBuffer.fromUint8List(snapshotBytes);
-      descriptor = ui.ImageDescriptor.raw(
-        immutable,
-        width: kStateTextureWidth,
-        height: uploadHeight,
-        pixelFormat: ui.PixelFormat.rgba8888,
-      );
-      codec = await descriptor.instantiateCodec();
-      final frame = await codec.getNextFrame();
-      final next = frame.image;
+      if (surfaceBytes != null && surfaceWidth > 0 && surfaceHeight > 0) {
+        final images = await Future.wait([
+          _decodeRgba8(snapshotBytes, kStateTextureWidth, uploadHeight),
+          _decodeRgba8(surfaceBytes, surfaceWidth, surfaceHeight),
+        ]);
+        nextState = images[0];
+        nextSurface = images[1];
+      } else {
+        nextState = await _decodeRgba8(
+          snapshotBytes,
+          kStateTextureWidth,
+          uploadHeight,
+        );
+      }
       if (_disposed) {
-        next.dispose();
+        nextState.dispose();
+        nextSurface?.dispose();
         return;
       }
-      final prev = _currentImage;
-      _currentImage = next;
+      final prevState = _currentImage;
+      final prevSurface = _currentSurface;
+      _currentImage = nextState;
+      _currentSurface = nextSurface;
       _currentUniforms = snapshotUniforms;
-      prev?.dispose();
+      prevState?.dispose();
+      prevSurface?.dispose();
       onUploaded();
     } finally {
-      codec?.dispose();
-      descriptor?.dispose();
-      immutable?.dispose();
       _uploading = false;
       final pendingBytes = _pendingBytes;
       final pendingUniforms = _pendingUniforms;
       if (!_disposed && pendingBytes != null && pendingUniforms != null) {
         final height = _pendingHeight;
+        final pendingSurf = _pendingSurfaceBytes;
+        final pendingSW = _pendingSurfaceWidth;
+        final pendingSH = _pendingSurfaceHeight;
         final onPending = _pendingOnUploaded ?? () {};
         _pendingBytes = null;
         _pendingUniforms = null;
+        _pendingSurfaceBytes = null;
+        _pendingSurfaceWidth = 0;
+        _pendingSurfaceHeight = 0;
         _pendingOnUploaded = null;
-        _beginUpload(pendingBytes, pendingUniforms, height, onPending);
+        _beginUpload(
+          pendingBytes,
+          pendingUniforms,
+          height,
+          pendingSurf,
+          pendingSW,
+          pendingSH,
+          onPending,
+        );
       }
     }
   }
@@ -277,8 +355,11 @@ class StatePacker {
     _disposed = true;
     _pendingBytes = null;
     _pendingUniforms = null;
+    _pendingSurfaceBytes = null;
     _pendingOnUploaded = null;
     _currentImage?.dispose();
     _currentImage = null;
+    _currentSurface?.dispose();
+    _currentSurface = null;
   }
 }

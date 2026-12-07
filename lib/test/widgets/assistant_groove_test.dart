@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/utils/character.dart';
 import 'package:rune/widgets/assistant/assistant_groove.dart';
+import 'package:rune/widgets/playback_controller/fft_visualize.dart';
+import 'package:rune/widgets/visualizer/visualizer_surface.dart';
 
 VisualizerFrameSignal _frame({
   double energy = 0,
@@ -52,6 +54,8 @@ VisualizerFrameSignal _frame({
   transitionColor: const [],
   transitionCutin: const [],
   transitionExtra: const [],
+  surfaceWidth: 0,
+  surfaceHeight: 0,
 );
 
 VisualizerStatusResponse _status({required bool running}) =>
@@ -182,6 +186,7 @@ void main() {
       startEngine: (_) {},
       stopEngine: () {},
       activeSurfaces: () => 0,
+      onVisibilityChanged: (_) {},
     );
 
     List<String> plays() => [
@@ -248,10 +253,12 @@ void main() {
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
+          characterFrames: const Stream.empty(),
           readStatus: () async => _status(running: false),
           startEngine: starts.add,
           stopEngine: () => stops.add(1),
           activeSurfaces: () => 0,
+          onVisibilityChanged: (_) {},
         );
         async.elapse(const Duration(milliseconds: 600));
         expect(starts, [20]);
@@ -273,10 +280,12 @@ void main() {
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
+          characterFrames: const Stream.empty(),
           readStatus: () async => _status(running: false),
           startEngine: starts.add,
           stopEngine: () => stops.add(1),
           activeSurfaces: () => surfaces,
+          onVisibilityChanged: (_) {},
         );
         async.elapse(const Duration(milliseconds: 600));
         expect(starts, isEmpty);
@@ -290,10 +299,12 @@ void main() {
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
+          characterFrames: const Stream.empty(),
           readStatus: () async => _status(running: false),
           startEngine: starts.add,
           stopEngine: () => stops.add(1),
           activeSurfaces: () => surfaces,
+          onVisibilityChanged: (_) {},
         );
         async.elapse(const Duration(milliseconds: 600));
         expect(starts, [20]);
@@ -311,15 +322,182 @@ void main() {
           character: Character('Bellamy'),
           frames: const Stream.empty(),
           events: const Stream.empty(),
+          characterFrames: const Stream.empty(),
           readStatus: () async => _status(running: true),
           startEngine: starts.add,
           stopEngine: () {},
           activeSurfaces: () => 0,
+          onVisibilityChanged: (_) {},
         );
         async.elapse(const Duration(milliseconds: 600));
         expect(starts, isEmpty);
         groove.dispose();
       });
+    });
+
+    test('reports assistant visibility across show, hide, frames and dispose', () {
+      fakeAsync((async) {
+        final events = StreamController<CharacterEvent>.broadcast(sync: true);
+        final characterFrames =
+            StreamController<CharacterFrameSignal>.broadcast(sync: true);
+        final reported = <bool>[];
+        final groove = AssistantGroove(
+          character: Character('Bellamy'),
+          frames: const Stream.empty(),
+          events: events.stream,
+          characterFrames: characterFrames.stream,
+          readStatus: () async => _status(running: true),
+          startEngine: (_) {},
+          stopEngine: () {},
+          activeSurfaces: () => 0,
+          onVisibilityChanged: reported.add,
+        );
+        expect(reported, [true]);
+
+        events.add(const CharacterEventHide());
+        expect(reported, [true, false]);
+
+        events.add(const CharacterEventShow());
+        expect(reported, [true, false, true]);
+
+        characterFrames.add(
+          CharacterFrameSignal(
+            character: 'Bellamy',
+            x: 0,
+            y: 0,
+            hx: 0,
+            hy: 0,
+            flags: 0,
+            ears: const [0, 0],
+            spin: 0,
+            left: 0,
+            top: 0,
+            facing: -1,
+            state: CharacterState.idle,
+            visible: false,
+            idleOn: true,
+            blocks: const [],
+            jumps: const [],
+          ),
+        );
+        expect(reported, [true, false, true, false]);
+
+        characterFrames.add(
+          CharacterFrameSignal(
+            character: 'Bellamy',
+            x: 0,
+            y: 0,
+            hx: 0,
+            hy: 0,
+            flags: 0,
+            ears: const [0, 0],
+            spin: 0,
+            left: 0,
+            top: 0,
+            facing: -1,
+            state: CharacterState.idle,
+            visible: true,
+            idleOn: true,
+            blocks: const [],
+            jumps: const [],
+          ),
+        );
+        expect(reported, [true, false, true, false, true]);
+
+        groove.dispose();
+        expect(reported, [true, false, true, false, true, false]);
+
+        events.close();
+        characterFrames.close();
+      });
+    });
+  });
+
+  group('FFT and visualizer visibility combinations', () {
+    test('FFTVisualizerRegistry combines main window and assistant visibility', () {
+      final sent = <bool>[];
+      final registry = FFTVisualizerRegistry.forTesting(
+        onEnabledChanged: sent.add,
+      );
+      final token = Object();
+
+      // Main visualizer mounted while window visible -> enabled.
+      registry.register(token);
+      expect(registry.shouldCalculateFFT, isTrue);
+      expect(sent, [true]);
+
+      // Main window hides without assistant -> disabled.
+      registry.setWindowVisibility(false);
+      expect(registry.shouldCalculateFFT, isFalse);
+      expect(sent, [true, false]);
+
+      // Assistant opens while main window is hidden -> enabled.
+      registry.setAssistantVisibility(true);
+      expect(registry.shouldCalculateFFT, isTrue);
+      expect(sent, [true, false, true]);
+
+      // Main visualizer unmounts while assistant is still visible -> stays enabled.
+      registry.unregister(token);
+      expect(registry.shouldCalculateFFT, isTrue);
+      expect(sent, [true, false, true]);
+
+      // Main window becomes visible -> still enabled, no duplicate signal.
+      registry.setWindowVisibility(true);
+      expect(registry.shouldCalculateFFT, isTrue);
+      expect(sent, [true, false, true]);
+
+      // Assistant hides with no main visualizer -> disabled.
+      registry.setAssistantVisibility(false);
+      expect(registry.shouldCalculateFFT, isFalse);
+      expect(sent, [true, false, true, false]);
+
+      // Re-register main visualizer while window visible -> enabled.
+      registry.register(token);
+      expect(registry.shouldCalculateFFT, isTrue);
+      expect(sent, [true, false, true, false, true]);
+
+      // Assistant opens then closes while main window & visualizer stay visible -> stays enabled.
+      registry.setAssistantVisibility(true);
+      registry.setAssistantVisibility(false);
+      expect(registry.shouldCalculateFFT, isTrue);
+      expect(sent, [true, false, true, false, true]);
+    });
+
+    test('VisualizerVisibilityCoordinator keeps engine visible for assistant', () {
+      final sent = <bool>[];
+      final coordinator = VisualizerVisibilityCoordinator.forTesting(
+        onVisibleChanged: sent.add,
+      );
+
+      // Surface mounts while main window visible -> visible.
+      coordinator.registerSurface(windowVisible: true);
+      expect(coordinator.isEngineVisible, isTrue);
+      expect(sent, [true]);
+
+      // Main window hides without assistant -> hidden.
+      coordinator.setMainWindowVisibility(false);
+      expect(coordinator.isEngineVisible, isFalse);
+      expect(sent, [true, false]);
+
+      // Assistant becomes visible while main window is hidden -> visible.
+      coordinator.setAssistantVisibility(true);
+      expect(coordinator.isEngineVisible, isTrue);
+      expect(sent, [true, false, true]);
+
+      // Surface unmounts while assistant is visible -> stays visible.
+      coordinator.unregisterSurface();
+      expect(coordinator.isEngineVisible, isTrue);
+      expect(sent, [true, false, true]);
+
+      // Assistant hides with no surface -> hidden.
+      coordinator.setAssistantVisibility(false);
+      expect(coordinator.isEngineVisible, isFalse);
+      expect(sent, [true, false, true, false]);
+
+      // Assistant opens alone (no surface) -> visible.
+      coordinator.setAssistantVisibility(true);
+      expect(coordinator.isEngineVisible, isTrue);
+      expect(sent, [true, false, true, false, true]);
     });
   });
 }
