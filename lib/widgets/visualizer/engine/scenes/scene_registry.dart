@@ -145,6 +145,17 @@ class SceneRegistry {
     ],
     passes: [
       PassSpec(
+        id: 'street_arch',
+        shaderAsset: 'lib/shaders/visualizer/neon_street_arch.frag',
+        scale: 0.75,
+        minTier: VisualizerTier.t1,
+        inputs: [
+          PassInput.state(),
+          PassInput.asset(0),
+          PassInput.asset(1),
+        ],
+      ),
+      PassSpec(
         id: 'street',
         shaderAsset: 'lib/shaders/visualizer/neon_street_street.frag',
         liteShaderAsset: 'lib/shaders/visualizer/neon_street_street_lite.frag',
@@ -154,6 +165,7 @@ class SceneRegistry {
           PassInput.state(),
           PassInput.asset(0),
           PassInput.asset(1),
+          PassInput.buffer('street_arch'),
         ],
       ),
       PassSpec(

@@ -180,18 +180,20 @@ float fresnel(float cosv, float f0) {
   return f0 + (1.0 - f0) * pow(1.0 - sat(cosv), 5.0);
 }
 
-float glintSpec(vec3 n, vec3 d, float sharp) {
-  return pow(max(dot(reflect(d, n), normalize(KEY)), 0.0), sharp);
-}
-
-vec3 lacquer(vec3 col, vec3 n, vec3 d) {
+// The two materials (lacquer, leaf) share one body: the environment reflection
+// and the key-reflection term are evaluated once and `leaf` selects the
+// coefficients. That leaves a single envMap call site; the sharpness stays a
+// literal so each pow keeps its original constant exponent.
+vec3 shadeMaterial(vec3 col, vec3 n, vec3 d, float leaf) {
+  vec3 refl = reflect(d, n);
+  vec3 env = envMap(refl);
+  float keyRefl = max(dot(refl, normalize(KEY)), 0.0);
+  if (leaf > 0.5) {
+    return col * env * 0.9 + col * pow(keyRefl, 12.0) * 1.2 + col * 0.3;
+  }
   float cosv = max(dot(n, -d), 0.0);
   float lit = 0.35 + 0.65 * max(dot(n, normalize(KEY)), 0.0);
-  return col * lit + envMap(reflect(d, n)) * fresnel(cosv, 0.045) + stCol(23) * glintSpec(n, d, 300.0) * 1.5;
-}
-
-vec3 leafMetal(vec3 col, vec3 n, vec3 d) {
-  return col * envMap(reflect(d, n)) * 0.9 + col * glintSpec(n, d, 12.0) * 1.2 + col * 0.3;
+  return col * lit + env * fresnel(cosv, 0.045) + stCol(23) * pow(keyRefl, 300.0) * 1.5;
 }
 
 float crestTurn(int k) {
@@ -219,7 +221,7 @@ vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel, float turn
   if (abs(nl.z) < 0.5) {
     float z = q.z / THICK;
     float bend = sign(z) * smoothstep(0.4, 1.0, abs(z)) * 1.2;
-    return lacquer(body, normalize(toWorld * normalize(nl + vec3(0.0, 0.0, bend))), d);
+    return shadeMaterial(body, normalize(toWorld * normalize(nl + vec3(0.0, 0.0, bend))), d, 0.0);
   }
   vec3 reach = faceReach(q.xy, 6.0);
   float edge = smoothstep(0.93, 1.0, reach.x);
@@ -242,7 +244,7 @@ vec3 shadeBadge(int i, vec3 d, float t, vec3 nl, vec3 q, float pixel, float turn
     float v = texture(uCrests, (cell + uv) / 4.0).r;
     cover = max(cover, smoothstep(-0.5 * px, 0.5 * px, (v - 0.5) * 32.0));
   }
-  return mix(lacquer(body, n, d), leafMetal(gold, n, d), cover);
+  return mix(shadeMaterial(body, n, d, 0.0), shadeMaterial(gold, n, d, 1.0), cover);
 }
 
 vec4 flakeHit(vec3 ro, vec3 rd) {
@@ -254,7 +256,7 @@ vec3 shadeFlake(int i, vec3 d, vec3 nl) {
   vec4 ry = stRy(i);
   vec4 rz = stRz(i);
   vec3 n = normalize(mat3(rx.xyz, ry.xyz, rz.xyz) * nl);
-  return leafMetal(leafColour(floor(ry.w / 8.0)), n, d);
+  return shadeMaterial(leafColour(floor(ry.w / 8.0)), n, d, 1.0);
 }
 
 vec4 emojiTexel(vec2 q, float k) {
@@ -271,17 +273,31 @@ float emojiFoot(float z, float pixel, float size) {
 }
 
 vec4 emojiTexelFiltered(vec2 q, float k, float foot) {
-  if (foot <= 0.008) {
-    return emojiTexel(q, k);
-  }
+  // One emojiTexel call site serves both paths: the narrow path takes only the
+  // zero offset (equal to emojiTexel(q, k)) and the wide path the four rotated
+  // taps. The taps are summed pairwise, (a+b)+(c+d), to keep the result
+  // bit-identical to the unrolled version.
+  bool wide = foot > 0.008;
   vec2 o1 = vec2(0.35, 0.15) * foot;
   vec2 o2 = vec2(-0.15, 0.35) * foot;
-  return (
-    emojiTexel(q + o1, k) +
-    emojiTexel(q - o1, k) +
-    emojiTexel(q + o2, k) +
-    emojiTexel(q - o2, k)
-  ) * 0.25;
+  vec4 lo = vec4(0.0);
+  vec4 hi = vec4(0.0);
+  for (int ti = 0; ti < 4; ti++) {
+    if (!wide && ti > 0) {
+      break;
+    }
+    vec2 off = !wide ? vec2(0.0)
+             : ((ti == 0) ? o1
+             : ((ti == 1) ? -o1
+             : ((ti == 2) ? o2 : -o2)));
+    vec4 t = emojiTexel(q + off, k);
+    if (ti < 2) {
+      lo += t;
+    } else {
+      hi += t;
+    }
+  }
+  return wide ? (lo + hi) * 0.25 : lo;
 }
 
 bool insideEmoji(vec2 q, float k, float foot) {

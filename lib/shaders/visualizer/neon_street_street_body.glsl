@@ -5,6 +5,9 @@
 
 uniform sampler2D uGlyphs;
 uniform sampler2D uGlyphsA;
+#ifndef NS_PASS_ARCH
+uniform sampler2D uArch;
+#endif
 
 const float KONBINI = 0.0;
 const float IZAKAYA = 1.0;
@@ -1247,7 +1250,10 @@ float nsWires(vec3 o, vec3 d, float tmax, float pix) {
     float t = dot(vec2(x0, y0) - o.xy, dxy) / dd;
     vec3 p = o + d * t;
     float f = fract((p.z - 0.35) / (2.0 * UNIT));
-    float y = y0 - 0.5 * (1.0 - pow(2.0 * f - 1.0, 2.0));
+    // The catenary's sag: `w * w` rather than `pow(x, 2.0)`, whose base is
+    // negative for f < 0.5, where pow is undefined.
+    float w = 2.0 * f - 1.0;
+    float y = y0 - 0.5 * (1.0 - w * w);
     t = dot(vec2(x0, y) - o.xy, dxy) / dd;
     p = o + d * t;
     if (t <= 0.0 || t > tmax) continue;
@@ -1547,6 +1553,48 @@ vec3 nsSceneShade(
   if (things.y > 3.5) {
     return nsSignFace(things.z, things.w, p, dist * pix / max(abs(dn.z), 0.2), stRow0, stChanges, stScroll, stDistrict, stDark, stHero);
   }
+#ifdef NS_PASS_PROPS
+  return vec3(0.0);
+#else
+  if (hit.part > 1.5) {
+    vec4 r = nsToriiOf(hit.i, hit.n);
+    float up = (p.y - r.w) / max(r.z, 1e-4);
+    vec3 albedo = (hit.part > 3.5 && hit.kind > 2.5) ? vec3(0.02) : vec3(0.55, 0.06, 0.025);
+    float face = (hit.kind > 2.5) ? 0.6 : ((hit.kind < 1.5) ? 1.0 : 0.8);
+    vec3 light = rvReadParam(30.0) * vec3(0.9, 0.95, 1.1) * 4.0 + vec3(0.45, 0.24, 0.12) * exp(-up * 0.9);
+    return albedo * light * face;
+  }
+  if (hit.part > 0.5) {
+    float s = float(hit.i);
+    if (hit.kind < 1.5 && ((s > 0.0) == (d.x > 0.0))) {
+      vec2 bb = nsBillboardOf(hit.n, s);
+      vec2 span = nsRowSpan(hit.n, s);
+      float z0 = span.x * UNIT + 0.4;
+      float w = span.y * UNIT - 0.8;
+      float along = (s > 0.0) ? (w - (p.z - z0)) : (p.z - z0);
+      return nsBigScreen(vec2(span.x, s) + 0.71, along, bb.y - p.y, w, bb.y - bb.x, dist * pix / max(abs(dn.x), 0.08), stChanges, stRingTime, stRingGap, stScroll, stDistrict, stDark);
+    }
+    return vec3(0.015, 0.015, 0.018);
+  }
+  if (hit.kind > 2.5) {
+    vec2 sp = nsColumnSpan(hit.i);
+    vec2 xz = vec2(p.x - sp.x, p.z - hit.n * UNIT);
+    return nsRoof(hit.i, hit.n, xz, vec2(COL, UNIT), dist * pix / max(abs(dn.y), 0.1));
+  }
+  bool facesStreet = hit.kind < 1.5 && (hit.i == 1 || hit.i == -1) && ((hit.i > 0) == (d.x > 0.0));
+  float grazing = (hit.kind < 1.5) ? abs(dn.x) : abs(dn.z);
+  float aa = dist * pix / max(grazing, 0.08);
+  if (facesStreet) {
+    return nsFacade(hit.n, float(hit.i), p.z - hit.n * UNIT, p.y, aa, stRow0, stChanges, stRingTime, stRingGap, stScroll, stDistrict, stDark, stHero);
+  }
+  return nsCityWall(hit.i, hit.n, p, hit.kind, aa);
+#endif
+}
+
+vec3 nsArchShade(
+  vec3 d, vec3 dn, vec3 p, float dist, float pix, Hit hit,
+  float stRow0, float stChanges, float stRingTime, float stRingGap, float stScroll, float stDistrict, float stDark, vec4 stHero
+) {
   if (hit.part > 1.5) {
     vec4 r = nsToriiOf(hit.i, hit.n);
     float up = (p.y - r.w) / max(r.z, 1e-4);
@@ -1640,11 +1688,77 @@ void main() {
   float tg = (d.y < 0.0) ? (-o.y / d.y) : FAR;
   float gridSteps = floor(mix(40.0, 72.0, quality) + 0.5);
   float streetSteps = floor(mix(16.0, 28.0, quality) + 0.5);
-  vec4 met = nsFind(o, d, pix, gridSteps, streetSteps, min(tg, FAR), dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
-  vec4 hit = nsScene(o, d, pix, min(tg, FAR), met, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
+  float len = length(d);
+  vec3 dn = d / len;
+  float archMax = min(tg, FAR);
+
+#ifdef NS_PASS_ARCH
+  // Pass 1 (buildings, sky, billboards, roofs, ground & wet sheen).
+  // Leaves out nsHitStreet, prop shaders, lanterns, and wires so the Vulkan
+  // SPIR-V stays half-sized and avoids Mali's quadratic compile-time cliff.
+  Hit archHit = nsTrace(o, d, gridSteps, archMax);
+  vec3 col;
+  float hitW = (archHit.kind > 0.5) ? archHit.t : ((archMax < FAR) ? archMax : FAR);
+  if (d.y < 0.0 && tg <= hitW) {
+    vec3 p = o + d * tg;
+    float dist = tg * len;
+    float down = -d.y / len;
+    vec3 gAlb;
+    vec3 gInfo;
+    nsGround(p, dist * pix / max(down, 0.04), stHero, gAlb, gInfo);
+    float puddle = smoothstep(0.4, 0.8, gInfo.z);
+    vec3 gloss = vec3(0.0);
+    if (puddle > 0.0) {
+      float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
+      vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
+      gloss = nsStreetSheen(p, -dn, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
+    }
+    col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
+    col = nsFogged(col, dist, dn);
+  } else if (archHit.kind > 0.5) {
+    vec3 p = o + d * archHit.t;
+    float dist = archHit.t * len;
+    col = nsArchShade(d, dn, p, dist, pix, archHit, s4.z, s3.z, s2.x, s2.y, s2.w, s3.w, s3.y, stHero);
+    col = nsFogged(col, dist, dn);
+  } else {
+    col = nsSky(dn, quality);
+  }
+  fragColor = rvEncodeHdr(col + keepUniforms);
+#elif defined(NS_PASS_PROPS)
+  // Pass 2 (street props, overhead lanterns, and wires composited over uArch).
+  Hit archHit = nsTrace(o, d, gridSteps, archMax);
+  vec4 things = nsHitStreet(o, d, archHit.t, streetSteps, pix, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
+  vec3 col;
+  float tmax;
+  bool propHit = things.y > 0.5 && !(d.y < 0.0 && tg <= things.x);
+  if (propHit) {
+    tmax = things.x;
+    vec3 p = o + d * tmax;
+    float dist = tmax * len;
+    Hit emptyHit;
+    emptyHit.t = tmax;
+    emptyHit.kind = 0.0;
+    emptyHit.i = 0;
+    emptyHit.n = 0.0;
+    emptyHit.part = 0.0;
+    col = nsSceneShade(d, dn, p, dist, pix, things, emptyHit, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
+    col = nsFogged(col, dist, dn);
+  } else {
+    float archW = (archHit.kind > 0.5) ? archHit.t : ((archMax < FAR) ? archMax : FAR);
+    tmax = (d.y < 0.0 && tg <= archW) ? tg : archW;
+    col = rvDecodeHdr(texture(uArch, uv));
+  }
+  vec4 lanterns = nsStrings(o, d, tmax, pix, s2.z);
+  col = mix(col, lanterns.rgb + vec3(0.01, 0.008, 0.012), lanterns.a);
+  col *= 1.0 - 0.9 * nsWires(o, d, tmax, pix);
+  fragColor = rvEncodeHdr(col + keepUniforms);
+#else
+  // Single-pass T0 path (keeps T0 within its 2-pass budget).
+  keepUniforms += texture(uArch, vec2(0.0)).r * 0.0;
+  vec4 met = nsFind(o, d, pix, gridSteps, streetSteps, archMax, dither, s4.z, s2.z, stHero, quality, uTimeInfo.z);
+  vec4 hit = nsScene(o, d, pix, archMax, met, s4.z, s3.z, s2.x, s2.y, s2.z, s2.w, s3.w, s3.y, s4.x, stHero, quality);
   vec3 col = hit.rgb;
   float tmax = hit.w;
-  float len = length(d);
 
   if (d.y < 0.0 && tg <= hit.w) {
     tmax = tg;
@@ -1659,10 +1773,10 @@ void main() {
     if (puddle > 0.0) {
       float rough = rvReadParam(39.0) * (1.0 - 0.6 * puddle);
       vec3 normal = normalize(vec3(gInfo.x, 1.0, gInfo.y));
-      gloss = nsStreetSheen(p, -d / len, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
+      gloss = nsStreetSheen(p, -dn, normal, rough, s3.w, s3.y, stHero) * puddle * gInfo.z * rvReadParam(36.0);
     }
     col = gAlb * nsGroundLight(p, s3.w, stHero) * (1.0 - rvReadParam(38.0) * gInfo.z) + gloss;
-    col = nsFogged(col, dist, d / len);
+    col = nsFogged(col, dist, dn);
   }
 
   vec4 lanterns = nsStrings(o, d, tmax, pix, s2.z);
@@ -1673,4 +1787,5 @@ void main() {
   col *= 1.0 - 0.9 * nsWires(o, d, tmax, pix);
 #endif
   fragColor = rvEncodeHdr(col + keepUniforms);
+#endif
 }

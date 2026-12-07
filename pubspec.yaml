@@ -159,6 +159,7 @@ flutter:
     - lib/shaders/visualizer/growth_view_lite.frag
     - lib/shaders/visualizer/growth_depth.frag
     - lib/shaders/visualizer/growth_dof.frag
+    - lib/shaders/visualizer/neon_street_arch.frag
     - lib/shaders/visualizer/neon_street_street.frag
     - lib/shaders/visualizer/neon_street_street_lite.frag
     - lib/shaders/visualizer/neon_street_street_t0.frag

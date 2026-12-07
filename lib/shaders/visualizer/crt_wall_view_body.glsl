@@ -192,8 +192,15 @@ Column columnIn(Bay bay, float b, float kb, float x) {
   float g4 = (4 < cnt && x >= bay.xB.x) ? 1.0 : 0.0;
   int j = int(dot(gA, vec4(1.0)) + g4);
   Column c;
-  c.x0 = bayX(bay, j);
-  c.x1 = bayX(bay, j + 1);
+  // The column's two boundaries are the same selector read one index apart.
+  for (int gk = 0; gk < 2; gk++) {
+    float bx = bayX(bay, j + gk);
+    if (gk == 0) {
+      c.x0 = bx;
+    } else {
+      c.x1 = bx;
+    }
+  }
   c.widest = bayWidest(bay, j);
   c.j = j;
   c.id = b * 8.0 + float(j) + kb * 1009.0;
@@ -349,18 +356,25 @@ Bay plannedBay(float b, float kb, float lift, vec2 corner, out int rowOut) {
   int r = planRow(b, kb, lift, corner);
   if (r >= 0) {
     float rBase = 676.0 + float(r) * PLAN_STRIDE;
-    vec2 key = rvStateV2(rBase);
+    vec4 key = rvStateV4(rBase);
     if (abs(key.x - b) < 0.25 && abs(key.y - kb) < 0.25) {
       rowOut = r;
-      vec4 xA = rvStateV4(rBase + 2.0);
-      // Boundaries 4 and 5 and the two packed widest words are four consecutive
-      // floats, so one vector read covers all of them.
-      vec4 tail = rvStateV4(rBase + 6.0);
-      vec2 w = floor(tail.zw + 0.5);
       Bay bay;
-      bay.xA = xA;
-      bay.xB = tail.xy;
-      bay.w = w.x + 32768.0 * w.y;
+      bay.xA = vec4(0.0);
+      bay.xB = vec2(0.0);
+      bay.w = 0.0;
+      // Boundaries 0..5 and the two packed widest words are two vectors back to
+      // back, so they share one call site.
+      for (int gk = 0; gk < 2; gk++) {
+        vec4 v4 = rvStateV4(rBase + 2.0 + float(gk) * 4.0);
+        if (gk == 0) {
+          bay.xA = v4;
+        } else {
+          bay.xB = v4.xy;
+          vec2 w = floor(v4.zw + 0.5);
+          bay.w = w.x + 32768.0 * w.y;
+        }
+      }
       return bay;
     }
   }
@@ -386,13 +400,21 @@ Pile plannedPile(int row, Column c) {
     return p;
   }
   float pBase = 676.0 + float(row) * PLAN_STRIDE + 10.0 + float(c.j) * PILE_STRIDE;
-  p.yA = rvStateV4(pBase);
-  p.yB = rvStateV4(pBase + 4.0);
-  // Models 0..3, then 4..6 with the set count, three bits each, then plinth.
-  vec4 tail = rvStateV4(pBase + 8.0);
-  vec2 m = floor(tail.xy + 0.5);
-  p.m = m.x + 4096.0 * m.y;
-  p.plinth = tail.z;
+  // The pile's two boundary words and its model/plinth tail are three
+  // consecutive vector reads, so they share one call site.
+  for (int gk = 0; gk < 3; gk++) {
+    vec4 v4 = rvStateV4(pBase + float(gk) * 4.0);
+    if (gk == 0) {
+      p.yA = v4;
+    } else if (gk == 1) {
+      p.yB = v4;
+    } else {
+      // Models 0..3, then 4..6 with the set count, three bits each, then plinth.
+      vec2 m = floor(v4.xy + 0.5);
+      p.m = m.x + 4096.0 * m.y;
+      p.plinth = v4.z;
+    }
+  }
   return p;
 }
 
@@ -610,9 +632,15 @@ float screensLight() {
 }
 
 vec3 screenGlow(Screen sc, vec3 stPhosphor, float coversCount) {
-  vec3 c = channelGlow(sc.chan, sc.seed, stPhosphor, coversCount);
-  if (sc.roll < 1.0) {
-    c = mix(channelGlow(sc.old_chan, sc.old_seed, stPhosphor, coversCount), c, rollEase(sc.roll));
+  // The new picture and the one it rolls over are the same lookup twice; a
+  // roll that has finished has no old picture, so the loop stops after one.
+  vec3 c = vec3(0.0);
+  for (int gk = 0; gk < 2; gk++) {
+    if (gk == 1 && sc.roll >= 1.0) {
+      break;
+    }
+    vec3 g = channelGlow((gk == 0) ? sc.chan : sc.old_chan, (gk == 0) ? sc.seed : sc.old_seed, stPhosphor, coversCount);
+    c = (gk == 0) ? g : mix(g, c, rollEase(sc.roll));
   }
   return c * screensLight();
 }

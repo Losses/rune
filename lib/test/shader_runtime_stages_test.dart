@@ -38,9 +38,19 @@ File _impellerc() {
   return impellerc;
 }
 
-/// Compiles [shader] for every stage; returns impellerc's output when it fails.
+/// Maximum allowed Vulkan SPIR-V size (bytes) for any bundled fragment shader.
+/// Mobile Vulkan compilers (e.g. Mali-G715) scale super-linearly with SPIR-V
+/// size; crossing ~750 KB caused 34-75 s cold-compile stalls on Android.
+const _maxVulkanSpirvBytes = 720 * 1024;
+
+/// Compiles [shader] for every stage and checks its standalone Vulkan SPIR-V
+/// size against [_maxVulkanSpirvBytes]; returns an error message when it fails.
 Future<String?> _compile(File impellerc, String shader, Directory out) async {
   final name = shader.split('/').last;
+  final includes = [
+    '--include=${File(shader).parent.path}',
+    '--include=${impellerc.parent.path}/shader_lib',
+  ];
   final result = await Process.run(impellerc.path, [
     ..._stages,
     '--iplr',
@@ -48,11 +58,28 @@ Future<String?> _compile(File impellerc, String shader, Directory out) async {
     '--spirv=${out.path}/$name.spirv',
     '--input=$shader',
     '--input-type=frag',
-    '--include=${File(shader).parent.path}',
-    '--include=${impellerc.parent.path}/shader_lib',
+    ...includes,
   ]);
-  if (result.exitCode == 0) return null;
-  return '${result.stdout}\n${result.stderr}';
+  if (result.exitCode != 0) return '${result.stdout}\n${result.stderr}';
+
+  final vkSpirv = File('${out.path}/$name.vk.spirv');
+  final vkResult = await Process.run(impellerc.path, [
+    '--runtime-stage-vulkan',
+    '--sl=${out.path}/$name.vk.sl',
+    '--spirv=${vkSpirv.path}',
+    '--input=$shader',
+    '--input-type=frag',
+    ...includes,
+  ]);
+  if (vkResult.exitCode != 0) return '${vkResult.stdout}\n${vkResult.stderr}';
+  final bytes = vkSpirv.lengthSync();
+  if (bytes > _maxVulkanSpirvBytes) {
+    final kb = (bytes / 1024).toStringAsFixed(1);
+    final limitKb = (_maxVulkanSpirvBytes / 1024).toStringAsFixed(0);
+    return 'Vulkan SPIR-V is $kb KB (limit $limitKb KB); split passes or '
+        'reduce multi-call-site inlining to avoid Android cold-compile stalls.';
+  }
+  return null;
 }
 
 void main() {

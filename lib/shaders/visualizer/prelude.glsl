@@ -201,7 +201,7 @@ vec2 rv_rotate(vec2 p, float a) {
 
 vec3 srgbToLinear(vec3 c) {
   vec3 low = c / 12.92;
-  vec3 high = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+  vec3 high = pow(max((c + 0.055) / 1.055, vec3(1e-12)), vec3(2.4));
   return mix(low, high, step(vec3(0.04045), c));
 }
 
@@ -228,7 +228,7 @@ vec3 rv_linear_to_oklab(vec3 c) {
   float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
   float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
   float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
-  vec3 lms = pow(max(vec3(l, m, s), vec3(0.0)), vec3(1.0 / 3.0));
+  vec3 lms = pow(max(vec3(l, m, s), vec3(1e-12)), vec3(1.0 / 3.0));
   return vec3(
     0.2104542553 * lms.x + 0.7936177850 * lms.y - 0.0040720468 * lms.z,
     1.9779984951 * lms.x - 2.4285922050 * lms.y + 0.4505937099 * lms.z,
@@ -274,7 +274,7 @@ vec3 rv_agx(vec3 c, float contrast, float saturation) {
   vec3 x4 = x2 * x2;
   x = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
   float l = rv_luma(x);
-  x = pow(max(x, vec3(0.0)), vec3(contrast));
+  x = pow(max(x, vec3(1e-12)), vec3(contrast));
   x = vec3(l) + saturation * (x - vec3(l));
   return clamp(outset * x, vec3(0.0), vec3(1.0));
 }

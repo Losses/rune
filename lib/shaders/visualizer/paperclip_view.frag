@@ -187,8 +187,6 @@ Hit traceScene(vec3 ro, vec3 rd, int steps, float chorusParam, float waveParam) 
   hit.at = vec3(0.0);
   hit.eye = 0;
 
-  dancerHit(ro, rd, 0, vec3(0.0), hit, true);
-
   float top = 2.3;
   float t0 = 0.0;
   float t1 = 1e9;
@@ -201,29 +199,46 @@ Hit traceScene(vec3 ro, vec3 rd, int steps, float chorusParam, float waveParam) 
     t1 = -1.0;
   }
 
-  if (t1 > t0) {
+  bool marching = t1 > t0;
+  vec2 c = vec2(0.0);
+  vec2 stp = vec2(0.0);
+  vec2 delta = vec2(0.0);
+  vec2 next = vec2(0.0);
+  if (marching) {
     vec2 d = vec2(abs(rd.x) < 1e-6 ? 1e-6 : rd.x, abs(rd.z) < 1e-6 ? 1e-6 : rd.z);
     vec2 p = ro.xz + d * (t0 + 1e-4);
-    vec2 c = floor(p / CELL);
-    vec2 stp = sign(d);
-    vec2 delta = abs(CELL / d);
-    vec2 next = ((c + max(stp, vec2(0.0))) * CELL - ro.xz) / d;
-    for (int k = 0; k < 28; k++) {
-      if (k >= steps) break;
-      if (inChorus(c, chorusParam)) {
-        dancerHit(ro, rd, groupOf(c, waveParam), cellAt(c), hit, false);
+    c = floor(p / CELL);
+    stp = sign(d);
+    delta = abs(CELL / d);
+    next = ((c + max(stp, vec2(0.0))) * CELL - ro.xz) / d;
+  }
+
+  for (int k = -1; k < 28; k++) {
+    if (k >= 0 && (k >= steps || !marching)) {
+      break;
+    }
+    if (k < 0 || inChorus(c, chorusParam)) {
+      int g = 0;
+      vec3 at = vec3(0.0);
+      if (k >= 0) {
+        g = groupOf(c, waveParam);
+        at = cellAt(c);
       }
-      float tn = min(next.x, next.y);
-      if (hit.t < tn || tn > t1) {
-        break;
-      }
-      if (next.x < next.y) {
-        c.x += stp.x;
-        next.x += delta.x;
-      } else {
-        c.y += stp.y;
-        next.y += delta.y;
-      }
+      dancerHit(ro, rd, g, at, hit, k < 0);
+    }
+    if (k < 0) {
+      continue;
+    }
+    float tn = min(next.x, next.y);
+    if (hit.t < tn || tn > t1) {
+      break;
+    }
+    if (next.x < next.y) {
+      c.x += stp.x;
+      next.x += delta.x;
+    } else {
+      c.y += stp.y;
+      next.y += delta.y;
     }
   }
 
@@ -370,20 +385,19 @@ float shadeBy(vec2 pf, int g, vec3 at, float quality) {
   }
   float near = 1e9;
   vec3 prev = pointAt(g, 0) + at;
-  if (quality > 0.5) {
-    for (int i = 0; i < 25; i += 2) {
-      int nextIdx = (i + 2 < 25) ? (i + 2) : 25;
-      vec3 nextPt = pointAt(g, nextIdx) + at;
-      near = min(near, shadowEdge(pf, prev, nextPt, WIRE_R));
-      prev = nextPt;
+  // Both quality levels share this one loop body: the stride is the only
+  // difference, so the high path is the step of 2 and the low path the step of 4.
+  // SkSL needs a constant increment, so the stride multiplies the counter.
+  int stride = (quality > 0.5) ? 2 : 4;
+  for (int i = 0; i < 13; i++) {
+    int cur = i * stride;
+    if (cur >= 25) {
+      break;
     }
-  } else {
-    for (int i = 0; i < 25; i += 4) {
-      int nextIdx = (i + 4 < 25) ? (i + 4) : 25;
-      vec3 nextPt = pointAt(g, nextIdx) + at;
-      near = min(near, shadowEdge(pf, prev, nextPt, WIRE_R));
-      prev = nextPt;
-    }
+    int nextIdx = (cur + stride < 25) ? (cur + stride) : 25;
+    vec3 nextPt = pointAt(g, nextIdx) + at;
+    near = min(near, shadowEdge(pf, prev, nextPt, WIRE_R));
+    prev = nextPt;
   }
   for (int e = 0; e < 2; e++) {
     vec3 c = pointAt(g, 26 + e) + at;
@@ -397,16 +411,25 @@ float shadeBy(vec2 pf, int g, vec3 at, float quality) {
 
 float litAt(vec3 p, vec2 c, float shadowParam, float chorusParam, float waveParam, float quality) {
   vec2 pf = squash(p.xz);
-  float taken = shadeBy(pf, 0, vec3(0.0), quality);
   vec2 up = sign(LIGHT.xz);
-  for (int k = 0; k < 4; k++) {
-    vec2 off = (k == 0) ? vec2(0.0, 0.0)
-             : ((k == 1) ? vec2(up.x, 0.0)
-             : ((k == 2) ? vec2(0.0, up.y) : up));
+  float taken = 0.0;
+  // The origin dancer and the four chorus neighbours share one call site. k=0
+  // is the origin dancer; the rest are the cell at c plus its three neighbours.
+  for (int k = 0; k < 5; k++) {
+    vec2 off = (k < 2) ? vec2(0.0)
+             : ((k == 2) ? vec2(up.x, 0.0)
+             : ((k == 3) ? vec2(0.0, up.y) : up));
     vec2 cc = c + off;
-    if (inChorus(cc, chorusParam)) {
-      taken = max(taken, shadeBy(pf, groupOf(cc, waveParam), cellAt(cc), quality));
+    int g = 0;
+    vec3 at = vec3(0.0);
+    if (k > 0) {
+      if (!inChorus(cc, chorusParam)) {
+        continue;
+      }
+      g = groupOf(cc, waveParam);
+      at = cellAt(cc);
     }
+    taken = max(taken, shadeBy(pf, g, at, quality));
   }
   return 1.0 - shadowParam * taken;
 }
@@ -473,25 +496,21 @@ void main() {
   vec3 rd = normalize(fwd + (right * pxP.x + up * pxP.y) * 2.0 * lens);
 
   Hit h = traceScene(cam, rd, steps, chorusParam, waveParam);
-  if (h.kind == 0) {
-    fragColor = rvEncodeHdr(bgRgb + keepUniforms);
-    return;
-  }
-
-  vec3 hitPos = cam + rd * h.t;
-  vec3 c;
-  if (h.kind == 1) {
-    c = chrome(h.n, rd, metalRgb);
-  } else if (h.kind == 2) {
-    c = shadeEye(h.n, rd, h, cam, metalRgb, songTime);
-  } else if (h.kind == 3) {
-    c = vec3(0.02) + vec3(0.3) * pow(max(dot(reflect(rd, h.n), normalize(LIGHT)), 0.0), 30.0);
-  } else {
-    c = shadeFloor(hitPos, h.t, bgRgb, paperCol, shadowParam, fadeParam, chorusParam, waveParam, quality);
-  }
-
-  if (h.kind != 4) {
-    c = mix(bgRgb, c, exp(-max(h.t - 4.0, 0.0) * fadeParam));
+  vec3 c = bgRgb;
+  if (h.kind != 0) {
+    vec3 hitPos = cam + rd * h.t;
+    if (h.kind == 1) {
+      c = chrome(h.n, rd, metalRgb);
+    } else if (h.kind == 2) {
+      c = shadeEye(h.n, rd, h, cam, metalRgb, songTime);
+    } else if (h.kind == 3) {
+      c = vec3(0.02) + vec3(0.3) * pow(max(dot(reflect(rd, h.n), normalize(LIGHT)), 0.0), 30.0);
+    } else {
+      c = shadeFloor(hitPos, h.t, bgRgb, paperCol, shadowParam, fadeParam, chorusParam, waveParam, quality);
+    }
+    if (h.kind != 4) {
+      c = mix(bgRgb, c, exp(-max(h.t - 4.0, 0.0) * fadeParam));
+    }
   }
 
   fragColor = rvEncodeHdr(c + keepUniforms);

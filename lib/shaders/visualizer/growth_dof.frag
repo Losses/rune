@@ -39,35 +39,31 @@ void main() {
   float focus = max(uHead[2].z, 2.0);
   float quality = rvReadCore(24.0);
 
-  if (uTierInfo.x < 1.5 || pDof <= 0.0 || depthSample < 0.001) {
-    fragColor = rvEncodeHdr(centreCol + keepUniforms);
-    return;
+  vec3 result = centreCol;
+  if (uTierInfo.x >= 1.5 && pDof > 0.0 && depthSample >= 0.001) {
+    float own = blurOf(depthSample, focus, pDof);
+    if (own >= 0.5) {
+      vec3 sum = centreCol;
+      float weight = 1.0;
+      int taps = (quality >= 1.0) ? 24 : ((quality >= 0.75) ? 16 : ((quality >= 0.5) ? 12 : 8));
+      float ftaps = float(taps);
+      vec2 turn = vec2(cos(2.39996), sin(2.39996));
+      vec2 dir = vec2(1.0, 0.0);
+
+      for (int i = 0; i < 24; i++) {
+        if (i >= taps) break;
+        float r = sqrt((float(i) + 0.5) / ftaps) * own;
+        vec2 at = sat2(uv + dir * r * invSize);
+        vec3 sCol = rvDecodeHdr(texture(uLit, at));
+        float sDepth = decodeDepth(texture(uDepth, at));
+        float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), own * 0.5));
+        sum += sCol * w;
+        weight += w;
+        dir = vec2(dir.x * turn.x - dir.y * turn.y, dir.x * turn.y + dir.y * turn.x);
+      }
+      result = sum / weight;
+    }
   }
 
-  float own = blurOf(depthSample, focus, pDof);
-  if (own < 0.5) {
-    fragColor = rvEncodeHdr(centreCol + keepUniforms);
-    return;
-  }
-
-  vec3 sum = centreCol;
-  float weight = 1.0;
-  int taps = (quality >= 1.0) ? 24 : ((quality >= 0.75) ? 16 : ((quality >= 0.5) ? 12 : 8));
-  float ftaps = float(taps);
-  vec2 turn = vec2(cos(2.39996), sin(2.39996));
-  vec2 dir = vec2(1.0, 0.0);
-
-  for (int i = 0; i < 24; i++) {
-    if (i >= taps) break;
-    float r = sqrt((float(i) + 0.5) / ftaps) * own;
-    vec2 at = sat2(uv + dir * r * invSize);
-    vec3 sCol = rvDecodeHdr(texture(uLit, at));
-    float sDepth = decodeDepth(texture(uDepth, at));
-    float w = smoothstep(r - 1.5, r, max(blurOf(sDepth, focus, pDof), own * 0.5));
-    sum += sCol * w;
-    weight += w;
-    dir = vec2(dir.x * turn.x - dir.y * turn.y, dir.x * turn.y + dir.y * turn.x);
-  }
-
-  fragColor = rvEncodeHdr(sum / weight + keepUniforms);
+  fragColor = rvEncodeHdr(result + keepUniforms);
 }

@@ -32,14 +32,68 @@ const vec3 LANTERN = vec3(1.0, 0.52, 0.2);
 #define stSpirit(h) uHead[5 + (h)]
 #define stBounds(h) uHead[10 + (h)]
 #define stChunk(k) uHead[15 + (k)]
-vec4 stRibbon(int idx) { return rvReadStateV4(260.0 + float(idx) * 4.0); }
-vec4 stRibbonZ(int idx) { return rvReadStateV4(1060.0 + float(idx) * 4.0); }
-vec3 stRibbonN(int idx) { return rvReadStateV3(1860.0 + float(idx) * 3.0); }
-vec4 stFlake(int idx) { return rvReadStateV4(3060.0 + float(idx) * 4.0); }
-vec4 stFlakeN(int idx) { return rvReadStateV4(3860.0 + float(idx) * 4.0); }
-vec4 stToriiA(int id) { return rvReadStateV4(4660.0 + float(id) * 4.0); }
-vec4 stToriiB(int id) { return rvReadStateV4(6196.0 + float(id) * 4.0); }
-vec4 stToriiC(int id) { return rvReadStateV4(7732.0 + float(id) * 4.0); }
+// Consecutive state floats share their address math and their Float24 decode.
+// Every lane runs exactly the operations rvReadStateF runs on its own, in the
+// same order, so the decoded values are unchanged.
+vec4 tsStateDecode(vec4 t0, vec4 t1, vec4 t2, vec4 t3) {
+  vec4 r = floor(vec4(t0.r, t1.r, t2.r, t3.r) * 255.0 + 0.5);
+  vec4 g = floor(vec4(t0.g, t1.g, t2.g, t3.g) * 255.0 + 0.5);
+  vec4 b = floor(vec4(t0.b, t1.b, t2.b, t3.b) * 255.0 + 0.5);
+  vec4 neg = step(vec4(128.0), r);
+  vec4 expBiased = r - 128.0 * neg;
+  vec4 nz = step(vec4(0.5), expBiased);
+  vec4 mant = (g * 256.0 + b) * (1.0 / 65536.0);
+  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec4(1.0)) - 63.0);
+}
+
+vec4 tsStateV4(float idx) {
+  vec4 k = floor(vec4(idx) + vec4(0.0, 1.0, 2.0, 3.0) + 0.001);
+  vec4 r = floor(k / 256.0);
+  vec4 col = k - r * 256.0;
+  vec4 row = 4.0 + r;
+  vec4 ux = (floor(col + 0.001) + 0.5) / 256.0;
+  vec4 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
+  return tsStateDecode(
+    texture(uState, vec2(ux.x, uy.x)),
+    texture(uState, vec2(ux.y, uy.y)),
+    texture(uState, vec2(ux.z, uy.z)),
+    texture(uState, vec2(ux.w, uy.w)));
+}
+
+vec3 tsStateV3(float idx) {
+  vec3 k = floor(vec3(idx) + vec3(0.0, 1.0, 2.0) + 0.001);
+  vec3 r = floor(k / 256.0);
+  vec3 col = k - r * 256.0;
+  vec3 row = 4.0 + r;
+  vec3 ux = (floor(col + 0.001) + 0.5) / 256.0;
+  vec3 uy = (floor(row + 0.001) + 0.5) / max(uTierInfo.w, 32.0);
+  vec3 rr = floor(vec3(
+    texture(uState, vec2(ux.x, uy.x)).r,
+    texture(uState, vec2(ux.y, uy.y)).r,
+    texture(uState, vec2(ux.z, uy.z)).r) * 255.0 + 0.5);
+  vec3 gg = floor(vec3(
+    texture(uState, vec2(ux.x, uy.x)).g,
+    texture(uState, vec2(ux.y, uy.y)).g,
+    texture(uState, vec2(ux.z, uy.z)).g) * 255.0 + 0.5);
+  vec3 bb = floor(vec3(
+    texture(uState, vec2(ux.x, uy.x)).b,
+    texture(uState, vec2(ux.y, uy.y)).b,
+    texture(uState, vec2(ux.z, uy.z)).b) * 255.0 + 0.5);
+  vec3 neg = step(vec3(128.0), rr);
+  vec3 expBiased = rr - 128.0 * neg;
+  vec3 nz = step(vec3(0.5), expBiased);
+  vec3 mant = (gg * 256.0 + bb) * (1.0 / 65536.0);
+  return nz * (1.0 - 2.0 * neg) * (1.0 + mant) * exp2(max(expBiased, vec3(1.0)) - 63.0);
+}
+
+vec4 stRibbon(int idx) { return tsStateV4(260.0 + float(idx) * 4.0); }
+vec4 stRibbonZ(int idx) { return tsStateV4(1060.0 + float(idx) * 4.0); }
+vec3 stRibbonN(int idx) { return tsStateV3(1860.0 + float(idx) * 3.0); }
+vec4 stFlake(int idx) { return tsStateV4(3060.0 + float(idx) * 4.0); }
+vec4 stFlakeN(int idx) { return tsStateV4(3860.0 + float(idx) * 4.0); }
+vec4 stToriiA(int id) { return tsStateV4(4660.0 + float(id) * 4.0); }
+vec4 stToriiB(int id) { return tsStateV4(6196.0 + float(id) * 4.0); }
+vec4 stToriiC(int id) { return tsStateV4(7732.0 + float(id) * 4.0); }
 vec2 stTileMeta(int k) { return rvReadStateV2(9268.0 + float(k) * 2.0); }
 int stTileItem(float csrOff, int j) { return int(floor(rvReadStateF(10420.0 + csrOff + float(j)) + 0.5)); }
 
@@ -411,11 +465,14 @@ void partHits(vec3 ro, vec3 rd, Gate g, float i, inout vec4 best, inout float pa
     }
   }
   if (g.lod > 0.5 || rvLowOnly) {
-    keepHit(best, part, boxHit(ro, rd, vec3(-2.0, 0.5 * (topL - 3.0), 0.0), vec3(0.27, 0.5 * (topL + 3.0), 0.27)), 0.0);
-    keepHit(best, part, boxHit(ro, rd, vec3(2.0, 0.5 * (topR - 3.0), 0.0), vec3(0.27, 0.5 * (topR + 3.0), 0.27)), 0.0);
+    for (int pk = 0; pk < 2; pk++) {
+      float tp = (pk == 0) ? topL : topR;
+      keepHit(best, part, boxHit(ro, rd, vec3((pk == 0) ? -2.0 : 2.0, 0.5 * (tp - 3.0), 0.0), vec3(0.27, 0.5 * (tp + 3.0), 0.27)), 0.0);
+    }
     if (b < 1.5) {
-      keepHit(best, part, boxHit(ro, rd, vec3(0.0, 4.45, 0.0), vec3(2.75, 0.17, 0.11)), 1.0);
-      keepHit(best, part, boxHit(ro, rd, vec3(0.0, 5.75, 0.0), vec3(3.3, 0.3, 0.3)), 1.0);
+      for (int pk = 0; pk < 2; pk++) {
+        keepHit(best, part, boxHit(ro, rd, vec3(0.0, (pk == 0) ? 4.45 : 5.75, 0.0), (pk == 0) ? vec3(2.75, 0.17, 0.11) : vec3(3.3, 0.3, 0.3)), 1.0);
+      }
       if (g.lod < 0.9 && part == 1.0 && best.z > 0.6 && ro.y + rd.y * best.x > 5.9) {
         part = 2.0;
       }
@@ -426,17 +483,21 @@ void partHits(vec3 ro, vec3 rd, Gate g, float i, inout vec4 best, inout float pa
   float upR = topR + 0.35 * (abs(cutR.x) + abs(cutR.y)) + 0.05;
   bool nearL = meetsBox(ro, rd, vec3(-2.0, 0.5 * (upL - 3.05), 0.0), vec3(0.62, 0.5 * (upL + 3.05), 0.62));
   bool nearR = meetsBox(ro, rd, vec3(2.0, 0.5 * (upR - 3.05), 0.0), vec3(0.62, 0.5 * (upR + 3.05), 0.62));
-  if (nearL) {
-    keepHit(best, part, taperedPillar(ro, rd, -2.0, 0.29, 0.23, -3.0, topL, cutL), 0.0);
-  }
-  if (nearR) {
-    keepHit(best, part, taperedPillar(ro, rd, 2.0, 0.29, 0.23, -3.0, topR, cutR), 0.0);
-  }
-  if (nearL) {
-    keepHit(best, part, taperedPillar(ro, rd, -2.0, 0.5, 0.36, -3.0, 0.45, vec2(0.0)), 3.0);
-  }
-  if (nearR) {
-    keepHit(best, part, taperedPillar(ro, rd, 2.0, 0.5, 0.36, -3.0, 0.45, vec2(0.0)), 3.0);
+  // The four tapered pillars differ only in which side they stand on and in
+  // whether they are the shaft or its base, so one call site draws them all.
+  for (int pk = 0; pk < 4; pk++) {
+    bool lft = (pk == 0 || pk == 2);
+    bool base = pk >= 2;
+    if (lft ? nearL : nearR) {
+      keepHit(best, part, taperedPillar(
+        ro, rd,
+        lft ? -2.0 : 2.0,
+        base ? 0.5 : 0.29,
+        base ? 0.36 : 0.23,
+        -3.0,
+        base ? 0.45 : (lft ? topL : topR),
+        base ? vec2(0.0) : (lft ? cutL : cutR)), base ? 3.0 : 0.0);
+    }
   }
   if (b < 1.5) {
     keepHit(best, part, boxHit(ro, rd, vec3(0.0, 4.45, 0.0), vec3(2.75, 0.17, 0.11)), 1.0);
@@ -446,14 +507,20 @@ void partHits(vec3 ro, vec3 rd, Gate g, float i, inout vec4 best, inout float pa
   }
   if (b < 1.5) {
     if (b > 0.5) {
-      keepHit(best, part, boxHit(ro, rd, vec3(side * 1.45, 5.5, 0.0), vec3(1.5, 0.13, 0.17)), 1.0);
-      keepHit(best, part, boxHit(ro, rd, vec3(side * 0.55, 5.86, 0.0), vec3(0.55, 0.2, 0.3)), 1.0);
-      keepHit(best, part, tippedBox(ro, rd, vec3(1.83 * side, 5.9, 0.0), vec3(0.76, 0.2, 0.3), 0.06 * side), 1.0);
-      keepHit(best, part, tippedBox(ro, rd, vec3(2.95 * side, 6.04, 0.0), vec3(0.42, 0.21, 0.31), 0.2 * side), 1.0);
-      keepHit(best, part, tippedBox(ro, rd, vec3(-side * 0.3, 5.55, 0.02), vec3(0.34, 0.18, 0.27), side * 0.95), 1.0);
+      for (int pk = 0; pk < 2; pk++) {
+        keepHit(best, part, boxHit(ro, rd, vec3(side * ((pk == 0) ? 1.45 : 0.55), (pk == 0) ? 5.5 : 5.86, 0.0), (pk == 0) ? vec3(1.5, 0.13, 0.17) : vec3(0.55, 0.2, 0.3)), 1.0);
+      }
+      for (int pk = 0; pk < 3; pk++) {
+        keepHit(best, part, tippedBox(
+          ro, rd,
+          (pk == 0) ? vec3(1.83 * side, 5.9, 0.0) : ((pk == 1) ? vec3(2.95 * side, 6.04, 0.0) : vec3(-side * 0.3, 5.55, 0.02)),
+          (pk == 0) ? vec3(0.76, 0.2, 0.3) : ((pk == 1) ? vec3(0.42, 0.21, 0.31) : vec3(0.34, 0.18, 0.27)),
+          (pk == 0) ? 0.06 * side : ((pk == 1) ? 0.2 * side : side * 0.95)), 1.0);
+      }
     } else {
-      keepHit(best, part, boxHit(ro, rd, vec3(0.0, 5.5, 0.0), vec3(2.95, 0.13, 0.17)), 1.0);
-      keepHit(best, part, boxHit(ro, rd, vec3(0.0, 4.98, 0.0), vec3(0.16, 0.38, 0.08)), 1.0);
+      for (int pk = 0; pk < 2; pk++) {
+        keepHit(best, part, boxHit(ro, rd, vec3(0.0, (pk == 0) ? 5.5 : 4.98, 0.0), (pk == 0) ? vec3(2.95, 0.13, 0.17) : vec3(0.16, 0.38, 0.08)), 1.0);
+      }
       float sk = g.askew;
       float csk = cos(sk);
       float ssk = sin(sk);
@@ -794,8 +861,23 @@ SeaHit seaHit(vec3 o, vec3 d, float tStop, float facetSize, float seaGen, float 
 }
 
 vec3 swellNormal(vec2 xz, float e, float seaGen, float seaAmp) {
-  float hx = seaH(xz + vec2(e, 0.0), seaGen, seaAmp) - seaH(xz - vec2(e, 0.0), seaGen, seaAmp);
-  float hz = seaH(xz + vec2(0.0, e), seaGen, seaAmp) - seaH(xz - vec2(0.0, e), seaGen, seaAmp);
+  // The finite-difference stencil is four samples of the same function, so they
+  // share one call site.
+  float hx = 0.0;
+  float hz = 0.0;
+  for (int k = 0; k < 4; k++) {
+    vec2 off = (k == 0) ? vec2(e, 0.0) : ((k == 1) ? vec2(-e, 0.0) : ((k == 2) ? vec2(0.0, e) : vec2(0.0, -e)));
+    float hh = seaH(xz + off, seaGen, seaAmp);
+    if (k == 0) {
+      hx += hh;
+    } else if (k == 1) {
+      hx -= hh;
+    } else if (k == 2) {
+      hz += hh;
+    } else {
+      hz -= hh;
+    }
+  }
   return normalize(vec3(-hx / (2.0 * e), 1.0, -hz / (2.0 * e)));
 }
 

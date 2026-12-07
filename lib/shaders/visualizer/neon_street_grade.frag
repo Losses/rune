@@ -84,50 +84,48 @@ void main() {
   float accentP = rvReadParam(50.0);
   float coolShadows = rvReadParam(41.0);
 
+  vec3 outCol;
   if (paletteP == 0) {
     float shadows = 1.0 - smoothstep(0.0, 0.15, l);
-    c *= mix(vec3(1.0), vec3(0.85, 0.9, 1.2), shadows * 0.5 * coolShadows);
-    fragColor = rvFinishScene(c + keepUniforms, uv);
-    return;
-  }
-
-  float t = l / (l + paletteKey);
-  if (posterizeP >= 2.0) {
-    float n = posterizeP;
-    float rise = smoothstep(0.42, 0.58, fract(t * n));
-    if (halftoneP > 0.0) {
-      float cover = smoothstep(0.3, 0.7, fract(t * n));
-      vec2 g = mat2(0.7071, -0.7071, 0.7071, 0.7071) * coord / halftoneP;
-      float r = length(fract(g) - 0.5);
-      rise = 1.0 - smoothstep(-0.7, 0.7, (r - 0.71 * sqrt(cover)) * halftoneP);
-    }
-    t = (floor(t * n) + rise) / n;
-  }
-  float lt = t * paletteKey / max(1.0 - t, 0.02);
-
-  float stColour = uHead[4].y;
-  vec3 r0 = uHead[6].xyz;
-  vec3 r1 = uHead[7].xyz;
-  vec3 r2 = uHead[8].xyz;
-  vec3 r3 = uHead[9].xyz;
-
-  vec3 outCol;
-  if (paletteP == 1) {
-    outCol = mappedGrade(REDS, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
-  } else if (paletteP == 2) {
-    outCol = mappedGrade(INK, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
-  } else if (paletteP == 3) {
-    outCol = mappedGrade(THEME, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
-  } else if (stColour < 0.001) {
-    outCol = mappedGrade(GREY, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
-  } else if (stColour > 0.999) {
-    outCol = mappedGrade(THEME, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
+    outCol = c * mix(vec3(1.0), vec3(0.85, 0.9, 1.2), shadows * 0.5 * coolShadows);
   } else {
-    outCol = mix(
-      mappedGrade(GREY, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP),
-      mappedGrade(THEME, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP),
-      stColour
-    );
+    float t = l / (l + paletteKey);
+    if (posterizeP >= 2.0) {
+      float n = posterizeP;
+      float rise = smoothstep(0.42, 0.58, fract(t * n));
+      if (halftoneP > 0.0) {
+        float cover = smoothstep(0.3, 0.7, fract(t * n));
+        vec2 g = mat2(0.7071, -0.7071, 0.7071, 0.7071) * coord / halftoneP;
+        float r = length(fract(g) - 0.5);
+        rise = 1.0 - smoothstep(-0.7, 0.7, (r - 0.71 * sqrt(cover)) * halftoneP);
+      }
+      t = (floor(t * n) + rise) / n;
+    }
+    float lt = t * paletteKey / max(1.0 - t, 0.02);
+
+    float stColour = uHead[4].y;
+    vec3 r0 = uHead[6].xyz;
+    vec3 r1 = uHead[7].xyz;
+    vec3 r2 = uHead[8].xyz;
+    vec3 r3 = uHead[9].xyz;
+
+    if (paletteP == 1) {
+      outCol = mappedGrade(REDS, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
+    } else if (paletteP == 2) {
+      outCol = mappedGrade(INK, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
+    } else if (paletteP == 3) {
+      outCol = mappedGrade(THEME, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
+    } else if (stColour < 0.001) {
+      outCol = mappedGrade(GREY, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
+    } else if (stColour > 0.999) {
+      outCol = mappedGrade(THEME, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP);
+    } else {
+      outCol = mix(
+        mappedGrade(GREY, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP),
+        mappedGrade(THEME, c, l, t, lt, r0, r1, r2, r3, posterizeP, crushP, accentP),
+        stColour
+      );
+    }
   }
 
   fragColor = rvFinishScene(outCol + keepUniforms, uv);
