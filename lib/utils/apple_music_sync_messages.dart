@@ -52,21 +52,17 @@ String? appleMusicSyncReport(
     if (summary.waitingPlaylists.isNotEmpty)
       s.appleMusicSyncWaitingPlaylists(
         summary.waitingPlaylists.length,
-        summary.waitingPlaylists.join(
-          s.localeName.startsWith('zh') ? '、' : ', ',
-        ),
+        summary.waitingPlaylists.join(_nameSeparator(s)),
       ),
     if (summary.mismatchedPlaylists.isNotEmpty)
       s.appleMusicSyncMismatchedPlaylists(
         summary.mismatchedPlaylists.length,
-        summary.mismatchedPlaylists.join(
-          s.localeName.startsWith('zh') ? '、' : ', ',
-        ),
+        summary.mismatchedPlaylists.join(_nameSeparator(s)),
       ),
     if (summary.waitingFolders.isNotEmpty)
       s.appleMusicSyncWaitingFolders(
         summary.waitingFolders.length,
-        summary.waitingFolders.join(s.localeName.startsWith('zh') ? '、' : ', '),
+        summary.waitingFolders.join(_nameSeparator(s)),
       ),
     if (summary.waitingMixesPlaylist) s.appleMusicSyncWaitingMixesPlaylist,
     if (summary.unsyncedTracks > 0)
@@ -84,3 +80,10 @@ String? appleMusicSyncReport(
       [...localOnly, ...notSynced].join('\n'),
   ].join('\n\n');
 }
+
+/// The separator that joins playlist and folder names inside a report line:
+/// the ideographic comma in Chinese and Japanese, a comma elsewhere.
+String _nameSeparator(AppLocalizations s) =>
+    s.localeName.startsWith('zh') || s.localeName.startsWith('ja')
+        ? '、'
+        : ', ';
