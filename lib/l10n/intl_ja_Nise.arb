@@ -262,7 +262,7 @@
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
-  "tracksIndexedReconciling": "曲索引完了、媒体庫整合中",
+  "tracksIndexedReconciling": "曲索引完了、資料集整合中",
   "@tracksIndexedReconciling": {
     "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
   },
@@ -1306,6 +1306,18 @@
   "@removeTrustSubtitle": {
     "description": "Explains that deletion removes all historical statuses and requires fresh registration. Use terms like 'erase' or 'clear history' if more natural, but maintain consistency with 'removeTrust' action."
   },
+  "storagePermissionTitle": "権限必要",
+  "@storagePermissionTitle": {
+    "description": "Title of the dialog shown when Android will not prompt for a storage permission and the user must grant it in the app settings."
+  },
+  "storagePermissionMedia": "本機資料集構築及再生為、Rune 本機音声資料読取権限必要。設定内許可後、再試行下。",
+  "@storagePermissionMedia": {
+    "description": "Explains why the audio media read permission is required and that it must be granted in the app settings."
+  },
+  "storagePermissionAllFiles": "本機資料集格納場所読取為、Rune「全資料利用権限」必要。設定内許可後、再試行下。",
+  "@storagePermissionAllFiles": {
+    "description": "Explains why the all-files access permission is required and that it must be granted in the app settings."
+  },
   "pairingTitle": "連携中",
   "@pairingTitle": {
     "description": "Title for secure device pairing dialog. Should emphasize mutual authentication process."
@@ -1635,7 +1647,7 @@
   "requestPublicKeyMismatch": "装置鍵識別情報不一致",
   "requestRegistrationConflict": "此識別情報装置既登録済",
   "peerMetadataSyncRetrying": "資料集同期中断。再試行中…",
-  "peerMetadataSyncProgress": "{applied} / {total} 件を同期中",
+  "peerMetadataSyncProgress": "{applied} / {total} 件同期中",
   "@peerMetadataSyncProgress": {
     "placeholders": {
       "applied": {
@@ -1646,7 +1658,7 @@
       }
     }
   },
-  "peerMetadataSyncApplied": "{applied} 件を同期中",
+  "peerMetadataSyncApplied": "{applied} 件同期中",
   "@peerMetadataSyncApplied": {
     "placeholders": {
       "applied": {
@@ -1860,6 +1872,102 @@
   "appleMusicAccountUnavailableIOS": "本機上 Apple Account、Apple Music 利用不可。音楽 App 内 Apple Account 確認後、再試行下。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 内 Apple Account、Apple Music 利用不可。Apple Music App 内 Apple Account 確認後、再試行下。",
   "appleMusicPrivacyNotice": "音楽 App 一度開、個人情報通知同意後、再試行下。",
+  "appleMusicSyncSignInRequired": "Apple Music 再認証必要。此資料集切替後認証、再試行下。",
+  "@appleMusicSyncSignInRequired": {
+    "description": "Shown when Sync Now of an Apple Music library failed because Apple Music needs the user to sign in again."
+  },
+  "appleMusicSyncRefused": "Apple Music、Rune 要求変更拒否。後刻再試行下。",
+  "@appleMusicSyncRefused": {
+    "description": "Shown when Sync Now of an Apple Music library failed because Apple Music refused a request though the sign-in works."
+  },
+  "appleMusicSyncInterrupted": "資料集認証変更又資料集削除為、同期停止。再試行下。",
+  "@appleMusicSyncInterrupted": {
+    "description": "Shown when Sync Now of an Apple Music library stopped because the sign-in changed or the library was removed while it ran."
+  },
+  "appleMusicSyncLocalRecordsUnavailable": "Rune 本機内此資料集情報読取又保存不可。再試行下。",
+  "@appleMusicSyncLocalRecordsUnavailable": {
+    "description": "Shown when Sync Now of an Apple Music library failed because what Rune keeps of the library on this device could not be read or written."
+  },
+  "appleMusicSyncFinished": "同期完了",
+  "@appleMusicSyncFinished": {
+    "description": "Title of the dialog that tells what a finished Apple Music sync could not change on Apple Music."
+  },
+  "appleMusicSyncLocalOnlyIntro": "Apple Music、応用程式寄再生一覧表内曲削除、及再生一覧表並替、改名、移動、削除不許可為、此等変更 Rune 内而已残存。",
+  "@appleMusicSyncLocalOnlyIntro": {
+    "description": "First paragraph of the dialog after an Apple Music sync, before the lines that count the changes that stay in Rune only."
+  },
+  "appleMusicSyncLocalOnlyRemovals": "{count, plural, other{Rune 内再生一覧表寄削除済 {count} 曲、Apple Music 上尚残存。}}",
+  "@appleMusicSyncLocalOnlyRemovals": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyReorders": "{count, plural, other{Rune 内並替済再生一覧表 {count} 件、Apple Music 上旧順序維持。}}",
+  "@appleMusicSyncLocalOnlyReorders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRenames": "{count, plural, other{Rune 内改名済再生一覧表 {count} 件、Apple Music 上旧名称維持。}}",
+  "@appleMusicSyncLocalOnlyRenames": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRegroups": "{count, plural, other{Rune 内別組移動済再生一覧表 {count} 件、Apple Music 上旧格納場所残存。}}",
+  "@appleMusicSyncLocalOnlyRegroups": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyDeletedPlaylists": "{count, plural, other{Rune 内削除済再生一覧表 {count} 件、Apple Music 上尚残存。}}",
+  "@appleMusicSyncLocalOnlyDeletedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyKeptPlaylists": "{count, plural, other{Apple Music 上削除済再生一覧表 {count} 件、Rune 内変更有為 Rune 内保持。}}",
+  "@appleMusicSyncLocalOnlyKeptPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncReadOnlyPlaylistEdits": "{count, plural, other{Apple Music 上変更不可再生一覧表 Rune 内追加済 {count} 曲、Rune 内而已保持。}}",
+  "@appleMusicSyncReadOnlyPlaylistEdits": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncUnsyncedTracks": "{count, plural, other{{count} 曲 Apple Music 目録内無為、Apple Music 追加不可。}}",
+  "@appleMusicSyncUnsyncedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncFailedItems": "{count, plural, other{{count} 件同期不可、次回同期時再試行。}}",
+  "@appleMusicSyncFailedItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "recentlyPlayed": "最近再生",
   "forYou": "貴方向",
   "mixesLibraryHomeSubtitle": "貴方向作成調和構成及保存済調和構成発見。",
@@ -1888,13 +1996,11 @@
   "mediaServerStartFailed": "媒体通信管理機起動不可。通信網設定確認後、再試行下。",
   "broadcastPortInUse": "通信口 {port} 他応用程式使用中為、本機局地通信網広報不可。他装置接続識別番号経由接続可能。其応用程式閉後、広報再度有効化下。",
   "broadcastStartFailed": "本機局地通信網広報不可。通信網接続確認後、再試行下。",
-  "allowAccess": "接続許可",
-  "allowAccessSubtitle": "此装置再生制御共楽曲保存接続許可。",
   "databaseMaintenance": "資料庫整備",
   "@databaseMaintenance": {
     "description": "音楽庫資料庫ヲ圧縮清掃スル実験室設定カードノ題名。"
   },
-  "databaseMaintenanceDescription": "過大ノ表紙画像縮小、旧式メタデータ来歴簡略化、資料庫未使用領域回収。再実行何時デモ可、今後ノ清掃モ此処デ実行。",
+  "databaseMaintenanceDescription": "過大表紙画像縮小、旧式付帯情報来歴簡略化、資料庫未使用領域回収。何時再実行可、今後整理亦此処実行。",
   "@databaseMaintenanceDescription": {
     "description": "実験室設定ノ資料庫整備カードノ説明。"
   },
@@ -1902,11 +2008,11 @@
   "@databaseMaintenanceRun": {
     "description": "資料庫整備処理ヲ開始スルボタン。"
   },
-  "databaseMaintenanceRunning": "整備中",
+  "databaseMaintenanceRunning": "整備実行中…",
   "@databaseMaintenanceRunning": {
     "description": "資料庫整備実行中ノ表示文。"
   },
-  "databaseMaintenanceResult": "表紙最適化: {covers}\nメタデータ行簡略化: {provenance}\n資料庫容量: {before} → {after}",
+  "databaseMaintenanceResult": "表紙画像最適化: {covers}\n付帯情報行簡略化: {provenance}\n資料庫容量: {before} → {after}",
   "@databaseMaintenanceResult": {
     "description": "整備完了後ノ概要: 表紙数、簡略化メタデータ行数、前後ノ資料庫容量。",
     "placeholders": {
@@ -1924,12 +2030,189 @@
       }
     }
   },
-  "databaseMaintenanceVacuumed": "VACUUMニテ未使用領域回収済。",
+  "databaseMaintenanceVacuumed": "VACUUM 寄未使用領域回収済。",
   "@databaseMaintenanceVacuumed": {
     "description": "VACUUM実行時ニ整備結果ヘ追加スル行。"
   },
-  "databaseMaintenanceVacuumSkipped": "VACUUM省略、未使用領域残存ノ可能性。",
+  "databaseMaintenanceVacuumSkipped": "VACUUM 省略、未使用領域残存可能性有。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "VACUUM未実行時ニ整備結果ヘ追加スル行。"
+  },
+  "syncBatteryOptimizationTitle": "裏同期継続",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Title of the dialog offering the battery optimization exemption on Android while a library scan or replica sync runs."
+  },
+  "syncBatteryOptimizationMessage": "Rune 前面離脱後、Android 資料集検査及複製同期停止可能性有。画面消灯中継続為、Rune 電池最適化対象外設定下。",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Explanation in the dialog offering the battery optimization exemption on Android."
+  },
+  "syncBatteryOptimizationAllow": "許可",
+  "@syncBatteryOptimizationAllow": {
+    "description": "Button that opens the system screen asking to exempt Rune from battery optimizations."
+  },
+  "syncInterruptedTitle": "裏同期停止",
+  "@syncInterruptedTitle": {
+    "description": "Title of the dialog shown when Android refused or ended the background sync service."
+  },
+  "syncInterruptedRefused": "Android、Rune 裏同期継続不許可。再開為 Rune 前面表示、又 Rune 電池最適化対象外設定下。",
+  "@syncInterruptedRefused": {
+    "description": "Explanation shown when Android refused to run the sync service in the foreground."
+  },
+  "syncInterruptedTimeout": "Android、資料同期一日時間上限到達為裏同期終了。Rune 前面表示時上限初期化。",
+  "@syncInterruptedTimeout": {
+    "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
+  },
+  "appleMusicSyncMixes": "調和構成 Apple Music 同期",
+  "@appleMusicSyncMixes": {
+    "description": "Switch beside Sync Now of an Apple Music library: whether a sync adds the catalog songs of Rune mixes to a Rune Mixes playlist on Apple Music."
+  },
+  "appleMusicSyncMixesDescription": "同期時、Rune 調和構成再生目録曲、Apple Music 上「Rune Mixes」再生一覧表追加。",
+  "@appleMusicSyncMixesDescription": {
+    "description": "Tooltip of the Sync Mixes to Apple Music switch."
+  },
+  "appleMusicSyncLocalOnlyLikes": "{count, plural, other{Rune 内良済 {count} 曲、Apple Music 上低評価為、其良 Rune 内而已残存。}}",
+  "@appleMusicSyncLocalOnlyLikes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncAccountChanged": "此資料集前回同期時別 Apple Account 認証中為、初回同期同様両者統合、Rune 内一切削除無。",
+  "@appleMusicSyncAccountChanged": {
+    "description": "First paragraph of the dialog after an Apple Music sync that found another Apple Music account signed in than at the last sync."
+  },
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, other{{count} 曲 Apple Music 送信済、但 Apple Music 上非表示為、Rune 内而已残存。}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 寄 Apple Music 再生一覧表作成依頼済、但 Apple Music 上未表示為、以下再生一覧表未同期：{names}。Apple Music 上表示時同期。待機中止為、Rune 内改名又別組移動下。Rune 再作成後、初回分後刻 Apple Music 上表示時、別再生一覧表 Rune 内取込。}}",
+  "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{Rune 寄作成依頼済再生一覧表同名再生一覧表 Apple Music 上有、但依頼曲完全一致確認不可為、以下再生一覧表未同期：{names}。此名称及完全同曲再生一覧表 Apple Music 上表示時同期。待機中止為、Rune 内改名又別組移動下。Rune 再作成後、Apple Music 上再生一覧表別再生一覧表 Rune 内取込。}}",
+  "@appleMusicSyncMismatchedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingFolders": "{count, plural, other{Rune 寄 Apple Music 格納場所作成依頼済、但 Apple Music 上未表示為、其内再生一覧表 Apple Music 上未作成：{names}。Apple Music 上表示時作成。待機中止為、Rune 内別組移動下。}}",
+  "@appleMusicSyncWaitingFolders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingMixesPlaylist": "Rune 寄 Apple Music「Rune Mixes」再生一覧表作成依頼済、但 Apple Music 上未表示為、調和構成曲未同期。Apple Music 上表示時同期。待機中止為、「調和構成 Apple Music 同期」無効化下。",
+  "@appleMusicSyncWaitingMixesPlaylist": {},
+  "assistantNothingPlaying": "現在再生中曲無。",
+  "@assistantNothingPlaying": {
+    "description": "The assistant media card when no track is playing."
+  },
+  "assistantOptionsPrompt": "御用件何？",
+  "@assistantOptionsPrompt": {
+    "description": "The prompt at the top of the assistant options bubble."
+  },
+  "assistantOptionDance": "音楽合舞踊",
+  "@assistantOptionDance": {
+    "description": "Agent option: keep dancing to the music."
+  },
+  "assistantOptionNap": "昼寝",
+  "@assistantOptionNap": {
+    "description": "Agent option: play the sleep animation."
+  },
+  "assistantOptionAnnounce": "曲切替告知",
+  "assistantOptionSkin": "毛色：{skin}",
+  "@assistantOptionSkin": {
+    "description": "Agent option: cycle the sheep's skin.",
+    "placeholders": {
+      "skin": {
+        "type": "String"
+      }
+    }
+  },
+  "@assistantOptionAnnounce": {
+    "description": "Agent option checkbox: announce track changes."
+  },
+  "assistantAnnounceTrack": "再生中：{artist} 作「{title}」",
+  "@assistantAnnounceTrack": {
+    "description": "The assistant announcement of a new track with its artist.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      },
+      "artist": {
+        "type": "String"
+      }
+    }
+  },
+  "assistantAnnounceTrackNoArtist": "再生中：「{title}」",
+  "@assistantAnnounceTrackNoArtist": {
+    "description": "The assistant announcement of a new track without an artist.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "assistant": "助手",
+  "@assistant": {
+    "description": "Settings page and navigation title of the desktop assistant."
+  },
+  "assistantSubtitle": "再生機傍卓上助手。",
+  "@assistantSubtitle": {
+    "description": "Settings navigation subtitle of the desktop assistant page."
+  },
+  "assistantEnable": "卓上助手表示",
+  "@assistantEnable": {
+    "description": "Settings toggle: open the desktop assistant window."
+  },
+  "assistantEnableSubtitle": "相棒音楽見守透明窓。",
+  "@assistantEnableSubtitle": {
+    "description": "Settings toggle subtitle: open the desktop assistant window."
+  },
+  "assistantCharacter": "相棒",
+  "@assistantCharacter": {
+    "description": "Settings picker: the assistant character."
+  },
+  "assistantCharacterSubtitle": "助手窓描画相棒。",
+  "@assistantCharacterSubtitle": {
+    "description": "Settings picker subtitle: the assistant character."
+  },
+  "assistantSkin": "毛色",
+  "@assistantSkin": {
+    "description": "Title of the setting that picks the outfit of the assistant sheep."
+  },
+  "assistantSkinSubtitle": "助手羊装束。",
+  "@assistantSkinSubtitle": {
+    "description": "Subtitle of the setting that picks the outfit of the assistant sheep."
+  },
+  "assistantAnnounce": "曲切替告知",
+  "@assistantAnnounce": {
+    "description": "Settings toggle: announce track changes."
+  },
+  "assistantAnnounceSubtitle": "助手、新曲曲名及音楽家吹出内告知。",
+  "@assistantAnnounceSubtitle": {
+    "description": "Settings toggle subtitle: announce track changes."
   }
 }

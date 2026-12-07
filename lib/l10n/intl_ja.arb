@@ -262,7 +262,7 @@
   "@albumCoversCollected": {
     "description": "Prompt text on the scanning wait screen, informing users how many album covers have been scanned."
   },
-  "tracksIndexedReconciling": "曲の索引が完了し、ライブラリを整合しています",
+  "tracksIndexedReconciling": "曲の索引が完了し、資料集を整合しています",
   "@tracksIndexedReconciling": {
     "description": "Prompt text on the scanning wait screen, informing users that track indexing finished and the library is being reconciled."
   },
@@ -1306,6 +1306,18 @@
   "@removeTrustSubtitle": {
     "description": "Explains that deletion removes all historical statuses and requires fresh registration. Use terms like 'erase' or 'clear history' if more natural, but maintain consistency with 'removeTrust' action."
   },
+  "storagePermissionTitle": "権限が必要です",
+  "@storagePermissionTitle": {
+    "description": "Title of the dialog shown when Android will not prompt for a storage permission and the user must grant it in the app settings."
+  },
+  "storagePermissionMedia": "本機の資料集を構築して再生するには、Rune が本機の音声資料を読み取る権限が必要です。設定で許可してから、再度お試しください。",
+  "@storagePermissionMedia": {
+    "description": "Explains why the audio media read permission is required and that it must be granted in the app settings."
+  },
+  "storagePermissionAllFiles": "本機の資料集の格納場所を読み取るには、Rune に「全資料への利用権限」が必要です。設定で許可してから、再度お試しください。",
+  "@storagePermissionAllFiles": {
+    "description": "Explains why the all-files access permission is required and that it must be granted in the app settings."
+  },
   "pairingTitle": "連携中",
   "@pairingTitle": {
     "description": "Title for secure device pairing dialog. Should emphasize mutual authentication process."
@@ -1860,6 +1872,102 @@
   "appleMusicAccountUnavailableIOS": "本機の Apple Account では Apple Music を利用できません。「ミュージック」App で Apple Account を確認してから、再度お試しください。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App の Apple Account では Apple Music を利用できません。Apple Music App で Apple Account を確認してから、再度お試しください。",
   "appleMusicPrivacyNotice": "「ミュージック」App を一度開いて個人情報に関する通知に同意してから、再度お試しください。",
+  "appleMusicSyncSignInRequired": "Apple Music で再度認証が必要です。この資料集に切り替えて認証してから、再度お試しください。",
+  "@appleMusicSyncSignInRequired": {
+    "description": "Shown when Sync Now of an Apple Music library failed because Apple Music needs the user to sign in again."
+  },
+  "appleMusicSyncRefused": "Apple Music が Rune の要求した変更を拒否しました。しばらくしてから再度お試しください。",
+  "@appleMusicSyncRefused": {
+    "description": "Shown when Sync Now of an Apple Music library failed because Apple Music refused a request though the sign-in works."
+  },
+  "appleMusicSyncInterrupted": "資料集の認証が変わったか、資料集が削除されたため、同期が停止しました。再度お試しください。",
+  "@appleMusicSyncInterrupted": {
+    "description": "Shown when Sync Now of an Apple Music library stopped because the sign-in changed or the library was removed while it ran."
+  },
+  "appleMusicSyncLocalRecordsUnavailable": "Rune は本機にあるこの資料集の情報を読み取れないか、保存できませんでした。再度お試しください。",
+  "@appleMusicSyncLocalRecordsUnavailable": {
+    "description": "Shown when Sync Now of an Apple Music library failed because what Rune keeps of the library on this device could not be read or written."
+  },
+  "appleMusicSyncFinished": "同期完了",
+  "@appleMusicSyncFinished": {
+    "description": "Title of the dialog that tells what a finished Apple Music sync could not change on Apple Music."
+  },
+  "appleMusicSyncLocalOnlyIntro": "Apple Music では、応用程式が再生一覧表から曲を削除したり、再生一覧表を並べ替え、改名、移動、削除したりすることができないため、これらの変更は Rune 内にのみ残ります。",
+  "@appleMusicSyncLocalOnlyIntro": {
+    "description": "First paragraph of the dialog after an Apple Music sync, before the lines that count the changes that stay in Rune only."
+  },
+  "appleMusicSyncLocalOnlyRemovals": "{count, plural, other{Rune で再生一覧表から削除した {count} 曲は、Apple Music にまだ残っています。}}",
+  "@appleMusicSyncLocalOnlyRemovals": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyReorders": "{count, plural, other{Rune で並べ替えた {count} 件の再生一覧表は、Apple Music では元の順序のままです。}}",
+  "@appleMusicSyncLocalOnlyReorders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRenames": "{count, plural, other{Rune で改名した {count} 件の再生一覧表は、Apple Music では元の名称のままです。}}",
+  "@appleMusicSyncLocalOnlyRenames": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyRegroups": "{count, plural, other{Rune で別の組に移動した {count} 件の再生一覧表は、Apple Music では元の格納場所に残っています。}}",
+  "@appleMusicSyncLocalOnlyRegroups": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyDeletedPlaylists": "{count, plural, other{Rune で削除した {count} 件の再生一覧表は、Apple Music にまだ残っています。}}",
+  "@appleMusicSyncLocalOnlyDeletedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncLocalOnlyKeptPlaylists": "{count, plural, other{Apple Music で削除された {count} 件の再生一覧表は、Rune で変更されていたため Rune に残しました。}}",
+  "@appleMusicSyncLocalOnlyKeptPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncReadOnlyPlaylistEdits": "{count, plural, other{Apple Music で変更できない再生一覧表に Rune で追加した {count} 曲は、Rune 内にのみ残しました。}}",
+  "@appleMusicSyncReadOnlyPlaylistEdits": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncUnsyncedTracks": "{count, plural, other{{count} 曲は Apple Music の目録にないため、Apple Music に追加できませんでした。}}",
+  "@appleMusicSyncUnsyncedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncFailedItems": "{count, plural, other{{count} 件の項目を同期できなかったため、次回の同期で再試行します。}}",
+  "@appleMusicSyncFailedItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "recentlyPlayed": "最近再生した項目",
   "forYou": "あなたへ",
   "mixesLibraryHomeSubtitle": "あなたのために作られた調和構成と、保存した調和構成を見つけましょう",
@@ -1888,23 +1996,23 @@
   "mediaServerStartFailed": "媒体通信管理機を開始できませんでした。通信網の設定を確認して、再度お試しください。",
   "broadcastPortInUse": "通信口 {port} は別の応用程式で使用されているため、本機を局地通信網に広報できません。他の装置は接続識別番号で接続できます。その応用程式を閉じてから、広報を再度有効にしてください。",
   "broadcastStartFailed": "本機を局地通信網に広報できませんでした。通信網の接続を確認して、再度お試しください。",
-  "databaseMaintenance": "データベースメンテナンス",
+  "databaseMaintenance": "資料庫の保守",
   "@databaseMaintenance": {
     "description": "ライブラリデータベースを圧縮・清掃するラボ設定カードのタイトル。"
   },
-  "databaseMaintenanceDescription": "大きすぎるカバーアートを縮小し、古いメタデータ来歴情報を簡略化して、データベースの未使用領域を回収します。いつでも再実行でき、今後のクリーンアップ処理もここで実行されます。",
+  "databaseMaintenanceDescription": "大きすぎる表紙画像を縮小し、旧式の付帯情報の来歴を簡略化して、資料庫の未使用領域を回収します。いつでも再実行でき、今後の整理処理もここで実行されます。",
   "@databaseMaintenanceDescription": {
     "description": "ラボ設定のデータベースメンテナンスカードの説明。"
   },
-  "databaseMaintenanceRun": "メンテナンスを実行",
+  "databaseMaintenanceRun": "保守を実行",
   "@databaseMaintenanceRun": {
     "description": "データベースメンテナンス処理を開始するボタン。"
   },
-  "databaseMaintenanceRunning": "メンテナンスを実行中...",
+  "databaseMaintenanceRunning": "保守を実行中…",
   "@databaseMaintenanceRunning": {
     "description": "データベースメンテナンス実行中に表示される進行テキスト。"
   },
-  "databaseMaintenanceResult": "最適化したカバー: {covers}\n簡略化したメタデータ行: {provenance}\nデータベースサイズ: {before} → {after}",
+  "databaseMaintenanceResult": "最適化した表紙画像: {covers}\n簡略化した付帯情報の行: {provenance}\n資料庫の容量: {before} → {after}",
   "@databaseMaintenanceResult": {
     "description": "メンテナンス完了後に表示される概要: カバー数、簡略化したメタデータ行数、前後のデータベースサイズ。",
     "placeholders": {
@@ -1926,10 +2034,97 @@
   "@databaseMaintenanceVacuumed": {
     "description": "VACUUM が実行された場合にメンテナンス結果へ追加される行。"
   },
-  "databaseMaintenanceVacuumSkipped": "VACUUM はスキップされたため、未使用領域が残っている可能性があります。",
+  "databaseMaintenanceVacuumSkipped": "VACUUM は省略されたため、未使用領域が残っている可能性があります。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "VACUUM が実行されなかった場合にメンテナンス結果へ追加される行。"
   },
+  "syncBatteryOptimizationTitle": "裏での同期を継続",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Title of the dialog offering the battery optimization exemption on Android while a library scan or replica sync runs."
+  },
+  "syncBatteryOptimizationMessage": "Rune が前面から外れると、Android が資料集の検査や複製の同期を停止することがあります。画面が消えていても継続できるよう、Rune を電池最適化の対象外にしてください。",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Explanation in the dialog offering the battery optimization exemption on Android."
+  },
+  "syncBatteryOptimizationAllow": "許可",
+  "@syncBatteryOptimizationAllow": {
+    "description": "Button that opens the system screen asking to exempt Rune from battery optimizations."
+  },
+  "syncInterruptedTitle": "裏での同期が停止しました",
+  "@syncInterruptedTitle": {
+    "description": "Title of the dialog shown when Android refused or ended the background sync service."
+  },
+  "syncInterruptedRefused": "Android が Rune の裏での同期の継続を許可しませんでした。再開するには Rune を前面に表示するか、Rune を電池最適化の対象外にしてください。",
+  "@syncInterruptedRefused": {
+    "description": "Explanation shown when Android refused to run the sync service in the foreground."
+  },
+  "syncInterruptedTimeout": "Android が資料同期の一日の時間上限に達したため、裏での同期を終了しました。Rune を前面に表示すると上限が初期化されます。",
+  "@syncInterruptedTimeout": {
+    "description": "Explanation shown when Android ended the sync service at the dataSync time limit."
+  },
+  "appleMusicSyncMixes": "調和構成を Apple Music に同期",
+  "@appleMusicSyncMixes": {
+    "description": "Switch beside Sync Now of an Apple Music library: whether a sync adds the catalog songs of Rune mixes to a Rune Mixes playlist on Apple Music."
+  },
+  "appleMusicSyncMixesDescription": "同期すると、Rune の調和構成が再生する目録の曲が、Apple Music の「Rune Mixes」という再生一覧表に追加されます。",
+  "@appleMusicSyncMixesDescription": {
+    "description": "Tooltip of the Sync Mixes to Apple Music switch."
+  },
+  "appleMusicSyncLocalOnlyLikes": "{count, plural, other{Rune で良とした {count} 曲は Apple Music で低評価になっているため、その良は Rune 内にのみ残ります。}}",
+  "@appleMusicSyncLocalOnlyLikes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncAccountChanged": "この資料集は前回の同期とは別の Apple Account で認証されているため、初回の同期と同様に両者を統合し、Rune からは何も削除しませんでした。",
+  "@appleMusicSyncAccountChanged": {
+    "description": "First paragraph of the dialog after an Apple Music sync that found another Apple Music account signed in than at the last sync."
+  },
+  "appleMusicSyncUnconfirmedTracks": "{count, plural, other{{count} 曲を Apple Music に送信しましたが、Apple Music に表示されないため、Rune 内にのみ残ります。}}",
+  "@appleMusicSyncUnconfirmedTracks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune は Apple Music に再生一覧表の作成を依頼しましたが、Apple Music にまだ表示されないため、次の再生一覧表は同期されていません：{names}。Apple Music に表示されると同期されます。待つのをやめるには、Rune で改名するか別の組に移動してください。Rune が改めて作成し、最初の分が後で Apple Music に表示された場合は、別の再生一覧表として Rune に取り込まれます。}}",
+  "@appleMusicSyncWaitingPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{Rune が Apple Music に作成を依頼した再生一覧表と同じ名称の再生一覧表が Apple Music にありますが、Rune が依頼した曲と完全に一致するか確認できないため、次の再生一覧表は同期されていません：{names}。この名称でちょうどその曲を含む再生一覧表が Apple Music に表示されると同期されます。待つのをやめるには、Rune で改名するか別の組に移動してください。Rune が改めて作成し、Apple Music 上の再生一覧表は別の再生一覧表として Rune に取り込まれます。}}",
+  "@appleMusicSyncMismatchedPlaylists": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingFolders": "{count, plural, other{Rune は Apple Music に格納場所の作成を依頼しましたが、Apple Music にまだ表示されないため、その中の再生一覧表は Apple Music に作成されていません：{names}。Apple Music に表示されると作成されます。待つのをやめるには、Rune で別の組に移動してください。}}",
+  "@appleMusicSyncWaitingFolders": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "appleMusicSyncWaitingMixesPlaylist": "Rune は Apple Music に「Rune Mixes」再生一覧表の作成を依頼しましたが、Apple Music にまだ表示されないため、調和構成の曲は同期されていません。Apple Music に表示されると同期されます。待つのをやめるには、「調和構成を Apple Music に同期」を無効にしてください。",
+  "@appleMusicSyncWaitingMixesPlaylist": {},
   "assistantNothingPlaying": "現在再生中の曲はありません。",
   "assistantOptionsPrompt": "何をしましょうか？",
   "assistantOptionDance": "音楽に合わせて踊る",
@@ -1938,14 +2133,41 @@
   "assistantOptionSkin": "毛色：{skin}",
   "assistantAnnounceTrack": "再生中：{artist} の {title}",
   "assistantAnnounceTrackNoArtist": "再生中：{title}",
-  "assistant": "アシスタント",
-  "assistantSubtitle": "プレイヤーの傍らにいるデスクトップエージェント。",
-  "assistantEnable": "デスクトップエージェントを表示",
-  "assistantEnableSubtitle": "キャラクターが音楽を見守る透明なウィンドウ。",
-  "assistantCharacter": "キャラクター",
-  "assistantCharacterSubtitle": "エージェントのウィンドウが描くキャラクター。",
-  "assistantSkin": "スキン",
-  "assistantSkinSubtitle": "アシスタントの羊がまとう見た目。",
+  "assistant": "助手",
+  "@assistant": {
+    "description": "Settings page and navigation title of the desktop assistant."
+  },
+  "assistantSubtitle": "再生機の傍らにいる卓上助手。",
+  "@assistantSubtitle": {
+    "description": "Settings navigation subtitle of the desktop assistant page."
+  },
+  "assistantEnable": "卓上助手を表示",
+  "@assistantEnable": {
+    "description": "Settings toggle: open the desktop assistant window."
+  },
+  "assistantEnableSubtitle": "相棒が音楽を見守る透明な窓。",
+  "@assistantEnableSubtitle": {
+    "description": "Settings toggle subtitle: open the desktop assistant window."
+  },
+  "assistantCharacter": "相棒",
+  "@assistantCharacter": {
+    "description": "Settings picker: the assistant character."
+  },
+  "assistantCharacterSubtitle": "助手の窓に描かれる相棒。",
+  "@assistantCharacterSubtitle": {
+    "description": "Settings picker subtitle: the assistant character."
+  },
+  "assistantSkin": "毛色",
+  "@assistantSkin": {
+    "description": "Title of the setting that picks the outfit of the assistant sheep."
+  },
+  "assistantSkinSubtitle": "助手の羊がまとう装い。",
+  "@assistantSkinSubtitle": {
+    "description": "Subtitle of the setting that picks the outfit of the assistant sheep."
+  },
   "assistantAnnounce": "曲の切り替えを知らせる",
-  "assistantAnnounceSubtitle": "新しい曲のタイトルとアーティストを吹き出しで知らせます。"
+  "assistantAnnounceSubtitle": "新しい曲の曲名と音楽家を吹き出しで知らせます。",
+  "@assistantAnnounceSubtitle": {
+    "description": "Settings toggle subtitle: announce track changes."
+  }
 }

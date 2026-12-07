@@ -247,6 +247,27 @@ void main() {
       );
     });
 
+    test('lists names with the ideographic comma in Japanese', () {
+      for (final locale in const [
+        Locale('ja'),
+        Locale.fromSubtags(languageCode: 'ja', scriptCode: 'Kana'),
+        Locale.fromSubtags(languageCode: 'ja', scriptCode: 'Nise'),
+      ]) {
+        final ja = lookupAppLocalizations(locale);
+        for (final summary in [
+          _summary(waitingPlaylists: ['公路', '健身']),
+          _summary(mismatchedPlaylists: ['公路', '健身']),
+          _summary(waitingFolders: ['公路', '健身']),
+        ]) {
+          expect(
+            appleMusicSyncReport(ja, summary),
+            contains('公路、健身'),
+            reason: '$locale',
+          );
+        }
+      }
+    });
+
     test('tells of the playlist of mixes asked of Apple that it does not '
         'show yet, and how to stop waiting', () {
       expect(
