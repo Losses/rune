@@ -36,14 +36,11 @@ void main() {
   float texW = max(h0.z, 1.0);
   float texH = max(h0.w, 1.0);
   float palRows = max(h1.x, 1.0);
-  float fracX = h1.y;
-  float fracY = h1.z;
-  float pxScale = max(h1.w, 1.0);
 
-  vec2 frag = FlutterFragCoord().xy;
-  vec2 p = vec2(frag.x, max(uSize.y - frag.y, 0.0)) * 4.0;
-  vec2 off = floor(vec2(fracX, fracY) * pxScale);
-  vec2 ac = (p + off) / pxScale;
+  // Blur in unshifted art-pixel space so sub-pixel camera scroll is applied
+  // smoothly via bilinear sampling in `post` (zero tap-snapping jitter).
+  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
+  vec2 ac = vec2(uv.x * artW, (1.0 - uv.y) * artH);
 
   // 1:1 9-tap tent blur (weights 4, 2, 2, 2, 2, 1, 1, 1, 1 / 16) at 1.5 art-px radius.
   vec2 o = vec2(1.5, 1.5);

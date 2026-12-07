@@ -48,6 +48,14 @@ pub fn emissive_ramp(r: usize) -> bool {
     r == R_LIGHT || r == R_NEON || r == R_NEONC || r == R_NEONG || r == R_SIGR || r == R_LED
 }
 
+/// Emissive ramps occupy raw indices `[235, 245) ∪ [255, 275)`; `darker` /
+/// `lighter` never leave their ramp, so testing the current color is equivalent
+/// to testing `col / 5` without the per-pixel integer division.
+#[inline]
+fn emissive_col(col: i32) -> bool {
+    (col as u32).wrapping_sub(235) < 10 || (col as u32).wrapping_sub(255) < 20
+}
+
 #[inline]
 pub fn iso_v(w: (f32, f32)) -> (f32, f32) {
     (16.0 * (w.0 - w.1), -8.0 * (w.0 + w.1))
@@ -1060,8 +1068,19 @@ fn build_lamp_lv_buffer(
         min_j = min_j.min(j);
         max_j = max_j.max(j);
     }
+    // Diamond-cull to cells whose lamp pool (max reach ±34 px in x, ±26 px
+    // below / ±10 px above the cell) can overlap the viewport.
+    let s_lo = fdiv(-2 * (cam.1 + hi), 16) - 4;
+    let s_hi = fdiv(-2 * cam.1, 16) + 2;
+    let d_lo = fdiv(cam.0, 16) - 3;
+    let d_hi = fdiv(cam.0 + wi, 16) + 3;
     for j in (min_j - 2)..=(max_j + 2) {
         for i in (min_i - 2)..=(max_i + 2) {
+            let s = i + j;
+            let d = i - j;
+            if s < s_lo || s > s_hi || d < d_lo || d > d_hi {
+                continue;
+            }
             let ci = ctx.cell_info(i, j);
             if ci.kind == K_ROAD && ci.sidewalk {
                 let dir = ci.road_dir;
@@ -1158,7 +1177,7 @@ fn sample_cloud_grid(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn shade_base_pixel(
+fn shade_base_pixel<const HAS_SKY_SH: bool>(
     ctx: &DrawCtx<'_>,
     bufs: &SceneBuffers<'_>,
     px: usize,
@@ -1179,23 +1198,20 @@ fn shade_base_pixel(
     let mut col = bufs.col[idx];
     let depth = bufs.depth[idx];
     let flags = bufs.flags[idx];
-    let ramp = (col.max(0) / 5) as usize;
+    let emissive = emissive_col(col);
     let water = (flags & FLAG_WATER) != 0 && depth == 1;
 
-    if cloud > 0.01
-        && !emissive_ramp(ramp)
-        && sample_cloud_grid(cloud_grid, cloud_gw, px, py, sx, sy, cloud)
-    {
+    if cloud > 0.01 && !emissive && sample_cloud_grid(cloud_grid, cloud_gw, px, py, sx, sy, cloud) {
         col = darker(col);
     }
-    if sky_sh > 0 && !emissive_ramp(ramp) {
+    if HAS_SKY_SH && sky_sh > 0 && !emissive {
         for n in 0..2 {
             if n < sky_sh {
                 col = darker(col);
             }
         }
     }
-    if ctx.night > 0.3 && !emissive_ramp(ramp) {
+    if ctx.night > 0.3 && !emissive {
         let mut lamp_lv = lamp_lv_buf[idx] as i32;
         if (flags & FLAG_BEAM_LV1) != 0 && depth == 1 {
             let bl = if (flags & FLAG_BEAM_LV2) != 0 { 2 } else { 1 };
@@ -1292,7 +1308,7 @@ pub fn composite_frame_indexed(
             let row = py * w;
             for px in 0..w {
                 let sx = px as i32 + cam.0;
-                let col = shade_base_pixel(
+                let col = shade_base_pixel::<false>(
                     ctx,
                     bufs,
                     px,
@@ -1330,7 +1346,7 @@ pub fn composite_frame_indexed(
                     let p = (sx as f32 + 0.5, sy as f32 + 0.5);
                     let sh = sky_shadow(sky_slice, ctx.shadow, p, (sx, sy));
                     if sh > 0 {
-                        let col = shade_base_pixel(
+                        let col = shade_base_pixel::<true>(
                             ctx,
                             bufs,
                             px as usize,

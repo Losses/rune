@@ -18,8 +18,14 @@ mod sprites_road;
 mod world;
 
 use std::f32::consts::TAU;
+use std::sync::OnceLock;
+#[cfg(not(test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::scene::rv::UpdateContext;
+
+#[cfg(not(test))]
+use self::world::pcg;
 
 use self::palette::{PaletteTables, TimeOfDay, time_of_day_from_clock};
 use self::raster::{DetailBudget, IsoCanvas, RenderParams, render_city};
@@ -52,6 +58,28 @@ fn prm(ctx: &UpdateContext, idx: usize, default: f32) -> f32 {
     ctx.params.get(idx).copied().unwrap_or(default)
 }
 
+/// Process-lifetime city seed: fresh map per app launch, identical across
+/// scene re-entries and song switches within the same process.
+fn session_seed() -> u32 {
+    static SEED: OnceLock<u32> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        // Deterministic city for unit tests / benchmarks.
+        #[cfg(test)]
+        {
+            return 1337;
+        }
+        #[cfg(not(test))]
+        {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let s = pcg((nanos as u32) ^ pcg((nanos >> 32) as u32));
+            if s == 0 { 1337 } else { s }
+        }
+    })
+}
+
 pub struct PixelCityState {
     layout: LayoutCache,
     timeline: Timeline,
@@ -64,6 +92,9 @@ pub struct PixelCityState {
     cam_init: bool,
     wall: f32,
     seed: u32,
+    last_song_seed: u32,
+    last_eval_t: f32,
+    last_had_chart: bool,
 }
 
 impl Default for PixelCityState {
@@ -73,7 +104,7 @@ impl Default for PixelCityState {
         Self {
             layout: LayoutCache::new(),
             timeline: Timeline::new(),
-            sky: SkyState::new(1337),
+            sky: SkyState::new(session_seed()),
             canvas: IsoCanvas::new(),
             palette_rgba: pal,
             last_tod_key: (u16::MAX, u16::MAX, u16::MAX),
@@ -81,7 +112,10 @@ impl Default for PixelCityState {
             cam_y: 0.0,
             cam_init: false,
             wall: 0.0,
-            seed: 1337,
+            seed: session_seed(),
+            last_song_seed: 0,
+            last_eval_t: -1.0,
+            last_had_chart: false,
         }
     }
 }
@@ -118,15 +152,16 @@ impl PixelCityState {
         self.wall += dt;
 
         if ctx.frame.first {
-            self.seed = if ctx.frame.song_seed != 0 {
-                ctx.frame.song_seed
-            } else {
-                1337
-            };
+            // Keep the process-lifetime city seed across scene re-entries and
+            // track changes so the city never randomly flashes to another map.
+            self.seed = session_seed();
             self.layout.invalidate();
             self.timeline.reset(0.0, ctx.frame.song);
             self.sky = SkyState::new(self.seed);
             self.cam_init = false;
+            self.last_song_seed = ctx.frame.song_seed;
+            self.last_eval_t = -1.0;
+            self.last_had_chart = ctx.chart.is_some();
         }
 
         // Params
@@ -170,6 +205,27 @@ impl PixelCityState {
             self.wall
         };
 
+        // Re-anchor the timeline cleanly on track switches, backward seeks/loops,
+        // or when offline chart analysis arrives mid-song — keeping `q_now` intact
+        // so already-built blocks stay standing and building never stalls.
+        let has_chart = ctx.chart.is_some();
+        let song_switched = ctx.frame.song_seed != 0
+            && self.last_song_seed != 0
+            && ctx.frame.song_seed != self.last_song_seed;
+        let jumped_back = self.last_eval_t >= 0.0 && eval_t < self.last_eval_t - 0.35;
+        let chart_arrived = has_chart && !self.last_had_chart;
+        if !ctx.frame.first && (song_switched || jumped_back || chart_arrived) {
+            let q_now = self.timeline.q_at(self.last_eval_t.max(0.0));
+            self.timeline.reset(q_now, eval_t);
+            // Impact times may jump: rebuild cached ground shadows from scratch.
+            self.canvas.invalidate_ground();
+        }
+        if ctx.frame.song_seed != 0 {
+            self.last_song_seed = ctx.frame.song_seed;
+        }
+        self.last_eval_t = eval_t;
+        self.last_had_chart = has_chart;
+
         // Pump musical events (chart lookahead or live beat fallback).
         self.timeline.pump(
             eval_t,
@@ -194,11 +250,15 @@ impl PixelCityState {
 
         let (kick_age, kick_s, hat_age, acc_age) = self.timeline.recent_pulses(eval_t);
         let mut shake = 0.0f32;
-        if (0.0..0.25).contains(&kick_age) {
-            shake += (1.6 * kick_s * (-kick_age / 0.06).exp() * (kick_age * 60.0).cos()).round();
+        if kick_s > 0.75 && (0.0..0.18).contains(&kick_age) {
+            shake += (0.85
+                * ((kick_s - 0.75) / 0.25).clamp(0.0, 1.0)
+                * (-kick_age / 0.05).exp()
+                * (kick_age * 45.0).cos())
+            .round();
         }
-        if (0.0..0.5).contains(&acc_age) {
-            shake += (3.0 * (-acc_age / 0.1).exp() * (acc_age * 50.0).cos()).round();
+        if (0.0..0.38).contains(&acc_age) {
+            shake += (1.8 * (-acc_age / 0.09).exp() * (acc_age * 42.0).cos()).round();
         }
         let beat = if kick_age >= 0.0 {
             (-kick_age / 0.14).exp()

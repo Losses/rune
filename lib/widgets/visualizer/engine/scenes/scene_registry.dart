@@ -245,7 +245,7 @@ class SceneRegistry {
         minTier: VisualizerTier.t2,
         inputs: [
           PassInput.state(),
-          PassInput.buffer('blur1'),
+          PassInput.buffer('blur1', linear: true),
         ],
       ),
       PassSpec(
@@ -266,9 +266,9 @@ class SceneRegistry {
         inputs: [
           PassInput.state(),
           PassInput.cpuSurface(),
-          PassInput.buffer('blur1'),
-          PassInput.buffer('blur2'),
-          PassInput.buffer('glow1'),
+          PassInput.buffer('blur1', linear: true),
+          PassInput.buffer('blur2', linear: true),
+          PassInput.buffer('glow1', linear: true),
         ],
       ),
     ],

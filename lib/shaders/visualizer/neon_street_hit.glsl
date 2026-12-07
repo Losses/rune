@@ -76,6 +76,15 @@ float nsRowsOf(float n, float s) {
   return nsMerged(floor(n * 0.5), s) ? 2.0 : 1.0;
 }
 
+// Both halves of the merge test in one call: `x` is the row the pair starts
+// at and `y` how many rows it spans, so a caller that needs both does not run
+// nsMerged (and its hash and crossings) twice.
+vec2 nsRowSpan(float n, float s) {
+  float k = floor(n * 0.5);
+  bool merged = nsMerged(k, s);
+  return merged ? vec2(2.0 * k, 2.0) : vec2(n, 1.0);
+}
+
 float nsInsetOf(float n, float s) {
   float h = nsH21(vec2(nsFirstRow(n, s), s * 2.1 + 21.1));
   return (h < 0.4) ? (0.5 + 1.6 * fract(h * 7.3)) : 0.0;
@@ -181,14 +190,14 @@ vec4 nsToriiOf(int i, float n) {
     if (nsBillboardOf(n, s).y > 0.0) {
       return vec4(0.0);
     }
-    float b = nsFirstRow(n, s);
+    vec2 span = nsRowSpan(n, s);
     float w = nsWallX(n, s);
     vec2 sp = nsColumnSpan(i);
     x0 = (s > 0.0) ? w : sp.x;
     x1 = (s > 0.0) ? sp.y : -w;
-    z0 = b * UNIT;
-    z1 = z0 + nsRowsOf(n, s) * UNIT;
-    id = vec2(b, s);
+    z0 = span.x * UNIT;
+    z1 = z0 + span.y * UNIT;
+    id = vec2(span.x, s);
   } else {
     vec4 box = nsCellBox(i, n);
     float k = floor(n * 0.5);
@@ -208,11 +217,11 @@ vec4 nsToriiOf(int i, float n) {
 }
 
 vec3 nsSafeInv(vec3 d) {
-  return vec3(
-    abs(d.x) < 1e-6 ? 1e6 : 1.0 / d.x,
-    abs(d.y) < 1e-6 ? 1e6 : 1.0 / d.y,
-    abs(d.z) < 1e-6 ? 1e6 : 1.0 / d.z
-  );
+  // Component-wise select instead of three scalar ternaries: same values, but
+  // the reciprocal is computed once for the vector and the guard folds into an
+  // OpSelect rather than three OpSelectionMerge blocks per inlined copy.
+  vec3 inv = 1.0 / d;
+  return mix(inv, vec3(1e6), vec3(lessThan(abs(d), vec3(1e-6))));
 }
 
 vec2 nsBoxHit(vec3 o, vec3 inv, vec3 lo, vec3 hi) {
@@ -222,11 +231,13 @@ vec2 nsBoxHit(vec3 o, vec3 inv, vec3 lo, vec3 hi) {
   vec3 tf = max(t0, t1);
   float nearT = max(max(tn.x, tn.y), tn.z);
   float farT = min(min(tf.x, tf.y), tf.z);
-  if (nearT > farT || nearT < 1e-4) {
-    return vec2(-1.0, 0.0);
-  }
+  // Branchless miss. `farT >= nearT && nearT >= 1e-4` is the exact complement
+  // of the old early-out; `hit * nearT + (hit - 1.0)` and `hit * face` are
+  // exact in both cases, so callers see the identical vec2 without paying an
+  // OpSelectionMerge here on every one of the 18 inlined call sites.
   float face = (nearT == tn.x) ? 1.0 : ((nearT == tn.y) ? 3.0 : 2.0);
-  return vec2(nearT, face);
+  float hit = (farT >= nearT && nearT >= 1e-4) ? 1.0 : 0.0;
+  return vec2(hit * nearT + (hit - 1.0), hit * face);
 }
 
 bool nsInBox(vec3 o, vec3 inv, vec3 lo, vec3 hi) {
@@ -359,8 +370,9 @@ Hit nsTrace(vec3 o, vec3 d, float steps, float tmax) {
         vec2 bb = nsBillboardOf(n, s);
         if (bb.y > 0.0) {
           float w = nsWallX(n, s);
-          float z0 = nsFirstRow(n, s) * UNIT + 0.4;
-          float z1 = z0 + nsRowsOf(n, s) * UNIT - 0.8;
+          vec2 span = nsRowSpan(n, s);
+          float z0 = span.x * UNIT + 0.4;
+          float z1 = z0 + span.y * UNIT - 0.8;
           float x0 = (s > 0.0) ? w : (-w - 0.3);
           vec2 rb = nsBoxHit(o, inv, vec3(x0, bb.x, z0), vec3(x0 + 0.3, bb.y, z1));
           if (rb.x > 0.0 && rb.x < hit.t) {
@@ -400,9 +412,10 @@ Hit nsTrace(vec3 o, vec3 d, float steps, float tmax) {
 }
 
 vec4 nsStackOf(float n, float s) {
-  vec2 id = vec2(nsFirstRow(n, s), s);
+  vec2 span = nsRowSpan(n, s);
+  vec2 id = vec2(span.x, s);
   float hb = nsHeightOf(int(s), n);
-  float width = nsRowsOf(n, s) * UNIT;
+  float width = span.y * UNIT;
   bool on = nsH21(id + 51.7) < mix(0.45, 0.85, nsBusy(n)) && hb > 12.0 && nsFrontKind(n, s) >= 0.16;
   float w = 0.8 + 0.5 * nsH21(id + 52.3);
   float start = (nsH21(id + 53.9) < 0.5) ? 0.3 : (width - 0.3 - w);
@@ -415,9 +428,10 @@ float nsBigShape(vec2 id) {
 }
 
 vec4 nsBigBoxOf(float n, float s, vec4 st) {
-  vec2 id = vec2(nsFirstRow(n, s), s);
+  vec2 span = nsRowSpan(n, s);
+  vec2 id = vec2(span.x, s);
   float hb = nsHeightOf(int(s), n);
-  float width = nsRowsOf(n, s) * UNIT;
+  float width = span.y * UNIT;
   vec2 freeSpan = vec2(0.2, width - 0.2);
   if (st.y > 0.0) {
     freeSpan = (st.x > 0.5 * width) ? vec2(0.2, st.x - 0.3) : vec2(st.x + st.y + 0.3, width - 0.2);
@@ -458,34 +472,48 @@ vec2 nsSignalHit(vec3 o, vec3 d, float zp, float s, float pix) {
   float len = length(d);
   vec3 rd = d / len;
   float fp = 0.5 * pix * length(vec3(px, 3.0, zp) - o);
-  float t = nsCapsuleT(o, rd, vec3(px, 0.0, zp), vec3(px, 5.75, zp), 0.09 + fp);
-  t = nsNearer(t, nsCapsuleT(o, rd, vec3(px, 5.55, zp), vec3(px - s * 3.1, 5.55, zp), 0.055 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, vec3(hx, 5.55, zp), vec3(hx, 5.33, zp), 0.03 + fp));
+  float t = -1.0;
+  // The post, the arm and the hood, through one nsCapsuleT call site.
+  for (int ci = 0; ci < 3; ci++) {
+    vec3 ca;
+    vec3 cb;
+    float cr;
+    if (ci == 0) {
+      ca = vec3(px, 0.0, zp); cb = vec3(px, 5.75, zp); cr = 0.09 + fp;
+    } else if (ci == 1) {
+      ca = vec3(px, 5.55, zp); cb = vec3(px - s * 3.1, 5.55, zp); cr = 0.055 + fp;
+    } else {
+      ca = vec3(hx, 5.55, zp); cb = vec3(hx, 5.33, zp); cr = 0.03 + fp;
+    }
+    t = nsNearer(t, nsCapsuleT(o, rd, ca, cb, cr));
+  }
   if (t > 0.0) {
     best = vec2(t / len, 0.0);
   }
-  vec2 head = nsBoxHit(o, inv, vec3(hx - 0.62, 4.95, zp - 0.09), vec3(hx + 0.62, 5.35, zp + 0.09));
-  if (head.x > 0.0 && head.x < best.x) {
-    best = vec2(head.x, 1.0);
-  }
-  for (int ki = -1; ki <= 1; ki++) {
-    float c = hx + 0.4 * float(ki);
-    vec2 hood = nsBoxHit(o, inv, vec3(c - 0.17, 5.29, zp - 0.27), vec3(c + 0.17, 5.32, zp - 0.09));
-    if (hood.x > 0.0 && hood.x < best.x) {
-      best = vec2(hood.x, 2.0);
+  // The head, its hoods, the walk box and the plate, through one nsBoxHit
+  // call site.
+  for (int bi = 0; bi < 6; bi++) {
+    vec3 lo;
+    vec3 hi;
+    float part;
+    if (bi == 0) {
+      lo = vec3(hx - 0.62, 4.95, zp - 0.09); hi = vec3(hx + 0.62, 5.35, zp + 0.09); part = 1.0;
+    } else if (bi < 4) {
+      float c = hx + 0.4 * float(bi - 2);
+      lo = vec3(c - 0.17, 5.29, zp - 0.27); hi = vec3(c + 0.17, 5.32, zp - 0.09); part = 2.0;
+    } else if (bi == 4) {
+      float xa = px - s * 0.12;
+      float xb = px - s * 0.34;
+      lo = vec3(min(xa, xb), 2.3, zp - 0.18); hi = vec3(max(xa, xb), 3.0, zp + 0.18); part = 3.0;
+    } else {
+      float xc = px - s * 0.06;
+      float xd = px - s * 0.6;
+      lo = vec3(min(xc, xd), 3.55, zp - 0.13); hi = vec3(max(xc, xd), 4.1, zp - 0.11); part = 4.0;
     }
-  }
-  float xa = px - s * 0.12;
-  float xb = px - s * 0.34;
-  vec2 walk = nsBoxHit(o, inv, vec3(min(xa, xb), 2.3, zp - 0.18), vec3(max(xa, xb), 3.0, zp + 0.18));
-  if (walk.x > 0.0 && walk.x < best.x) {
-    best = vec2(walk.x, 3.0);
-  }
-  float xc = px - s * 0.06;
-  float xd = px - s * 0.6;
-  vec2 plate = nsBoxHit(o, inv, vec3(min(xc, xd), 3.55, zp - 0.13), vec3(max(xc, xd), 4.1, zp - 0.11));
-  if (plate.x > 0.0 && plate.x < best.x) {
-    best = vec2(plate.x, 4.0);
+    vec2 bxs = nsBoxHit(o, inv, lo, hi);
+    if (bxs.x > 0.0 && bxs.x < best.x) {
+      best = vec2(bxs.x, part);
+    }
   }
   return best;
 }
@@ -505,12 +533,25 @@ vec2 nsLampHit(vec3 o, vec3 d, float zp, float s, float pix) {
   float fp = 0.5 * pix * length(vec3(px, 3.0, zp) - o);
   vec3 crown = vec3(px, 4.72, zp);
   float t = nsCapsuleT(o, rd, vec3(px, 0.0, zp), crown, 0.075 + fp);
-  t = nsNearer(t, nsCapsuleT(o, rd, crown, vec3(px, 4.53, zp - 0.5), 0.028 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, crown, vec3(px, 4.53, zp + 0.5), 0.028 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, crown, vec3(px - s * 0.5, 4.53, zp), 0.028 + fp));
   t = nsNearer(t, nsSphereT(o, rd, vec3(px, 4.82, zp), 0.07));
-  t = nsNearer(t, nsCapsuleT(o, rd, vec3(px, 3.95, zp), vec3(px - s * 0.55, 3.95, zp), 0.018 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, vec3(px, 2.55, zp), vec3(px - s * 0.55, 2.55, zp), 0.018 + fp));
+  // Every other rod of the lamp, through one nsCapsuleT call site.
+  for (int ci = 0; ci < 5; ci++) {
+    vec3 ca;
+    vec3 cb;
+    float cr;
+    if (ci == 0) {
+      ca = crown; cb = vec3(px, 4.53, zp - 0.5); cr = 0.028 + fp;
+    } else if (ci == 1) {
+      ca = crown; cb = vec3(px, 4.53, zp + 0.5); cr = 0.028 + fp;
+    } else if (ci == 2) {
+      ca = crown; cb = vec3(px - s * 0.5, 4.53, zp); cr = 0.028 + fp;
+    } else if (ci == 3) {
+      ca = vec3(px, 3.95, zp); cb = vec3(px - s * 0.55, 3.95, zp); cr = 0.018 + fp;
+    } else {
+      ca = vec3(px, 2.55, zp); cb = vec3(px - s * 0.55, 2.55, zp); cr = 0.018 + fp;
+    }
+    t = nsNearer(t, nsCapsuleT(o, rd, ca, cb, cr));
+  }
   if (t > 0.0) {
     best = vec2(t / len, 0.0);
   }
@@ -552,19 +593,49 @@ vec2 nsMamachariHit(vec3 o, vec3 d, float n, float s, float pix) {
   float len = length(d);
   vec3 rd = d / len;
   float fp = 0.5 * pix * length(nsBikeAt(b0, s, vec3(0.5, 0.6, 0.0)) - o);
-  float t = nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.0, 0.33, 0.0)), nsBikeAt(b0, s, vec3(0.45, 0.27, 0.0)), 0.018 + fp);
-  t = nsNearer(t, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.0, 0.33, 0.0)), nsBikeAt(b0, s, vec3(0.3, 0.8, 0.0)), 0.015 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.45, 0.27, 0.0)), nsBikeAt(b0, s, vec3(0.28, 0.86, 0.0)), 0.022 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.45, 0.27, 0.0)), nsBikeAt(b0, s, vec3(0.62, 0.42, 0.0)), 0.026 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.62, 0.42, 0.0)), nsBikeAt(b0, s, vec3(0.86, 0.82, 0.0)), 0.026 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.86, 0.8, 0.0)), nsBikeAt(b0, s, vec3(0.88, 0.93, 0.0)), 0.03 + fp));
-  t = nsNearer(t, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.88, 0.82, 0.0)), nsBikeAt(b0, s, vec3(1.05, 0.33, 0.0)), 0.02 + fp));
+  vec3 rear = nsBikeAt(b0, s, vec3(0.0, 0.33, 0.0));
+  vec3 crank = nsBikeAt(b0, s, vec3(0.45, 0.27, 0.0));
+  vec3 seat = nsBikeAt(b0, s, vec3(0.28, 0.86, 0.0));
+  vec3 stem = nsBikeAt(b0, s, vec3(0.62, 0.42, 0.0));
+  vec3 post = nsBikeAt(b0, s, vec3(0.84, 1.04, 0.0));
+  float t = -1.0;
+  float st = -1.0;
+  // The frame and the handlebar cluster, through one nsCapsuleT call site.
+  for (int ci = 0; ci < 11; ci++) {
+    vec3 ca;
+    vec3 cb;
+    float cr;
+    if (ci == 0) {
+      ca = rear; cb = crank; cr = 0.018 + fp;
+    } else if (ci == 1) {
+      ca = rear; cb = nsBikeAt(b0, s, vec3(0.3, 0.8, 0.0)); cr = 0.015 + fp;
+    } else if (ci == 2) {
+      ca = crank; cb = seat; cr = 0.022 + fp;
+    } else if (ci == 3) {
+      ca = crank; cb = stem; cr = 0.026 + fp;
+    } else if (ci == 4) {
+      ca = stem; cb = nsBikeAt(b0, s, vec3(0.86, 0.82, 0.0)); cr = 0.026 + fp;
+    } else if (ci == 5) {
+      ca = nsBikeAt(b0, s, vec3(0.86, 0.8, 0.0)); cb = nsBikeAt(b0, s, vec3(0.88, 0.93, 0.0)); cr = 0.03 + fp;
+    } else if (ci == 6) {
+      ca = nsBikeAt(b0, s, vec3(0.88, 0.82, 0.0)); cb = nsBikeAt(b0, s, vec3(1.05, 0.33, 0.0)); cr = 0.02 + fp;
+    } else if (ci == 7) {
+      ca = nsBikeAt(b0, s, vec3(0.88, 0.92, 0.0)); cb = post; cr = 0.016 + fp;
+    } else if (ci == 8) {
+      ca = post; cb = nsBikeAt(b0, s, vec3(0.68, 1.02, 0.27)); cr = 0.014 + fp;
+    } else if (ci == 9) {
+      ca = post; cb = nsBikeAt(b0, s, vec3(0.68, 1.02, -0.27)); cr = 0.014 + fp;
+    } else {
+      ca = seat; cb = nsBikeAt(b0, s, vec3(0.27, 0.95, 0.0)); cr = 0.014 + fp;
+    }
+    float v = nsCapsuleT(o, rd, ca, cb, cr);
+    if (ci < 7) {
+      t = nsNearer(t, v);
+    } else {
+      st = nsNearer(st, v);
+    }
+  }
   if (t > 0.0) best = vec2(t / len, 0.0);
-
-  float st = nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.88, 0.92, 0.0)), nsBikeAt(b0, s, vec3(0.84, 1.04, 0.0)), 0.016 + fp);
-  st = nsNearer(st, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.84, 1.04, 0.0)), nsBikeAt(b0, s, vec3(0.68, 1.02, 0.27)), 0.014 + fp));
-  st = nsNearer(st, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.84, 1.04, 0.0)), nsBikeAt(b0, s, vec3(0.68, 1.02, -0.27)), 0.014 + fp));
-  st = nsNearer(st, nsCapsuleT(o, rd, nsBikeAt(b0, s, vec3(0.28, 0.86, 0.0)), nsBikeAt(b0, s, vec3(0.27, 0.95, 0.0)), 0.014 + fp));
   if (st > 0.0 && st / len < best.x) best = vec2(st / len, 2.0);
 
   float tw = (b0.z - o.z) / d.z;
@@ -935,11 +1006,14 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
       vec4 shop = stRowShopAt(i, k);
       float wall = shop.x;
       float outD = (s > 0.0) ? hi.x : -lo.x;
+      // Every probe below only ever replaces `r` when it is nearer, so one
+      // branchless write per candidate replaces the compare-and-store.
       if (outD > 1.4 && hi.y > 3.2) {
         float ts = nsHitSign(o, d, s, stRowSignAt(i, k), wall);
         if (ts < r.x) r = vec4(ts, 4.0, n, s);
       }
-      if (nsCrossing(n)) {
+      bool crossing = nsCrossing(n);
+      if (crossing) {
         if (s == nsSignalSide(n) && lo.y < 5.85) {
           vec2 tl = nsSignalHit(o, d, n * UNIT + 0.25, s, pix);
           if (tl.x < r.x) r = vec4(tl.x, 5.0 + 0.01 * tl.y, n, s);
@@ -982,7 +1056,7 @@ vec4 nsHitStreet(vec3 o, vec3 d, float best, float steps, float pix, float dithe
           }
         }
       }
-      if (props && small && !nsCrossing(n) && hi.y > 3.1 && outD > wall - 1.0) {
+      if (props && small && !crossing && hi.y > 3.1 && outD > wall - 1.0) {
         vec2 tf = nsFrontParts(o, inv, n, s, stRowFront(row), wall, lo.y, hi.y);
         if (tf.x < r.x) r = vec4(tf.x, 16.0 + 0.1 * tf.y, n, s);
       }

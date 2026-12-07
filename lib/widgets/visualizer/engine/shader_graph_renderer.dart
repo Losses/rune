@@ -850,7 +850,9 @@ class ShaderGraphRenderer {
         shader.setImageSampler(
           s,
           bound,
-          filterQuality: input is PassInputNoise
+          filterQuality:
+              (input is PassInputNoise ||
+                  (input is PassInputBuffer && input.linear))
               ? ui.FilterQuality.low
               : ui.FilterQuality.none,
         );

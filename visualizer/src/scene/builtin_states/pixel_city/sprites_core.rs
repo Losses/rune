@@ -31,6 +31,34 @@ pub const WD: i32 = 6;
 /// Bit flag in `DrawCtx::g_flag` marking ground pixels that animate or have
 /// unsettled shadows and must be re-evaluated every frame (never frozen in cache).
 pub const FLAG_ANIM_GND: i32 = 8;
+/// Bit flag in `DrawCtx::g_flag` marking water pixels whose static fields were
+/// captured in `DrawCtx::g_water` so later frames can re-animate them cheaply.
+pub const FLAG_WATER_GND: i32 = 16;
+
+/// Static per-pixel water fields captured once so ripples, shore foam, fish,
+/// sparkles and lily pads can be re-evaluated every frame without re-running
+/// `gsample` / `stream_query` / `natural` / shadow casts. Packed to 24 bytes;
+/// the `f32` fields feed `fract` phases and fish geometry, so they must stay
+/// exact, while `dn` / `flow_dir` are stored as pre-computed flag bits.
+#[derive(Clone, Copy, Default)]
+pub struct WaterCacheCell {
+    pub along: f32,
+    pub across: f32,
+    pub w: f32,
+    /// `vnoise(w * 3.0, 614) * 0.8`, pre-multiplied to preserve f32 op order.
+    pub rip_noise: f32,
+    pub k: i32,
+    /// Stream family: `-1` (lake / no stream), `0`, or `1`.
+    pub fam: i8,
+    pub ramp: u8,
+    /// Lily pad shade (`2`/`4`), or `0` when this pixel grows no pad.
+    pub lily: u8,
+    /// bit0 frozen, bit1 shadowed, bit2 ice crack, bit3 snow patch,
+    /// bit4 `dn > 0.5`, bit5 `dn > 0.6`, bit6 `dn < 0.07`, bit7 `flow_dir = +1`
+    /// (clear = `-1`). The `dn` bits are compared against the exact `f32`
+    /// depth at capture time so animation stays bit-identical.
+    pub flags_dir: u8,
+}
 
 /// Shared per-frame uniform & mutable draw state passed to every 1:1 sprite
 /// and ground function.
@@ -54,6 +82,7 @@ pub struct DrawCtx<'a> {
     pub wind: f32,
     pub g_flag: i32,
     pub g_beam: i32,
+    pub g_water: WaterCacheCell,
     pub g_style: u8,
     pub g_tree_style: u8,
 }

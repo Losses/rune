@@ -12,7 +12,8 @@ sealed class PassInput {
   const factory PassInput.prev(String targetId) = PassInputPrev;
 
   /// Output image of a preceding pass (`<id>`).
-  const factory PassInput.buffer(String targetId) = PassInputBuffer;
+  const factory PassInput.buffer(String targetId, {bool linear}) =
+      PassInputBuffer;
 
   /// Static PNG asset index in [SceneSpec.assets].
   const factory PassInput.asset(int assetIndex) = PassInputAsset;
@@ -39,8 +40,9 @@ final class PassInputPrev extends PassInput {
 }
 
 final class PassInputBuffer extends PassInput {
-  const PassInputBuffer(this.targetId);
+  const PassInputBuffer(this.targetId, {this.linear = false});
   final String targetId;
+  final bool linear;
 }
 
 final class PassInputAsset extends PassInput {

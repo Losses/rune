@@ -39,14 +39,11 @@ void main() {
   float texW = max(h0.z, 1.0);
   float texH = max(h0.w, 1.0);
   float palRows = max(h1.x, 1.0);
-  float fracX = h1.y;
-  float fracY = h1.z;
-  float pxScale = max(h1.w, 1.0);
 
-  vec2 frag = FlutterFragCoord().xy;
-  vec2 p = vec2(frag.x, max(uSize.y - frag.y, 0.0)) * 8.0;
-  vec2 off = floor(vec2(fracX, fracY) * pxScale);
-  vec2 ac = (p + off) / pxScale;
+  // Blur emissive pixels in unshifted art-pixel space; `post` samples with
+  // shifted bilinear UV so glow scrolls smoothly in lockstep with the art.
+  vec2 uv = FlutterFragCoord().xy / max(uSize, vec2(1.0));
+  vec2 ac = vec2(uv.x * artW, (1.0 - uv.y) * artH);
 
   // 9-tap tent blur over emissive pixels (lit windows, neon signs, street lamps).
   vec2 o = vec2(2.5, 2.5);

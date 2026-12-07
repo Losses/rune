@@ -2294,8 +2294,8 @@ fn draw_water_layer(
         // lake: a few boats cruising round ellipses inside the shore
         let sb = WorldConfig::super_of(cell.0, cell.1);
         let (lx, ly, lz, lw) = lake_shape(seed, sb);
-        // a frozen lake gets skaters instead of boats
-        let ice = natural(ctx, lx, ly, sp).snow > 0.62;
+        // a frozen lake gets skaters instead of boats (smooth macro climate, matching `water_color`)
+        let ice = WorldConfig::biome_w(ctx.cfg.climate(lx, ly))[0] > 0.62;
         for k in 0..5 {
             if !ice && k >= 3 {
                 break;
@@ -2361,7 +2361,7 @@ fn draw_water_layer(
         let cr = SSP * sq.k as f32 + s_off(sq.fam) + m;
         let (wx, wy) = if sq.fam == 0 { (cr, al) } else { (al, cr) };
         let sc = (16.0 * (wx - wy) - fx, -8.0 * (wx + wy) - fy - WD as f32);
-        if natural(ctx, wx, wy, sp).snow > 0.62 {
+        if WorldConfig::biome_w(ctx.cfg.climate(wx, wy))[0] > 0.62 {
             let col = skater_at(ctx, p, sc, bs);
             if col >= 0 && (water || p.1 - sc.1 > WD as f32) {
                 return col;
@@ -2740,7 +2740,7 @@ pub fn build_water_plan(ctx: &DrawCtx<'_>, ci: &CellData, cell: (i32, i32)) -> W
     if (ci.extra & 2) != 0 {
         let sb = WorldConfig::super_of(cell.0, cell.1);
         let (lx, ly, lz, lw) = lake_shape(seed, sb);
-        let ice = natural(ctx, lx, ly, (0, 0)).snow > 0.62;
+        let ice = WorldConfig::biome_w(ctx.cfg.climate(lx, ly))[0] > 0.62;
         let max_k = if ice { 5 } else { 3 };
         for k in 0..max_k {
             let bs = hsh2(sb.0, sb.1, 2820 + k as u32, seed);
@@ -2793,7 +2793,7 @@ pub fn build_water_plan(ctx: &DrawCtx<'_>, ci: &CellData, cell: (i32, i32)) -> W
         let cr = SSP * sq.k as f32 + s_off(sq.fam) + m;
         let (wx, wy) = if sq.fam == 0 { (cr, al) } else { (al, cr) };
         let sc = (16.0 * (wx - wy) - fx, -8.0 * (wx + wy) - fy - WD as f32);
-        let ice = natural(ctx, wx, wy, (0, 0)).snow > 0.62;
+        let ice = WorldConfig::biome_w(ctx.cfg.climate(wx, wy))[0] > 0.62;
         let kind = if ci.style == ST_CHINA || ci.style == ST_JPRURAL {
             3
         } else if (bs & 4) != 0 {
@@ -3006,8 +3006,15 @@ impl RoadCellPlan {
             return;
         }
         let c = fpt_i(fs_c, ft);
+        // Headlight beams only reach ahead of the car (`dist > 0.2` in `head_beam`),
+        // so the wide night margin is needed only on the forward side; the rear
+        // keeps the exact day body extent.
         let (rx_l, rx_r, ry_d, ry_u) = if night > 0.3 && beam_on {
-            (28, 28, 14, 18)
+            if fwd {
+                (16, 28, 14, 18)
+            } else {
+                (28, 10, 14, 18)
+            }
         } else {
             (16, 10, 6, 14)
         };
@@ -3189,8 +3196,16 @@ fn collect_lane_cars(
         let g_u = green_start(seed, ju, axis);
         let g_d = green_start(seed, jd, axis);
         let dist = (s_d - e_u).max(0.3);
+        // Cap platoon size on short city blocks so cars don't jam bumper-to-bumper.
+        let n_eff = if dist < 3.5 {
+            1
+        } else if dist < 5.5 {
+            n_plat.min(2)
+        } else {
+            n_plat
+        };
         let r_red = TP - TG - TA;
-        let wc = -(r_red + (n_plat - 1) as f32 * HS) * 0.5;
+        let wc = -(r_red + (n_eff - 1) as f32 * HS) * 0.5;
         let t_j = (e_u - s_u) / VJ;
         let tau = dist / VMAX + (g_d + wc - (g_u + t_j) - dist / VMAX).rem_euclid(TP);
         let vs = dist / tau;
@@ -3201,17 +3216,16 @@ fn collect_lane_cars(
         let lag = lane_lag(lane_id);
         let x_lo = x0 - if ctx.night > 0.3 { 1.8 } else { 0.6 };
         let x_hi = x0 + 1.6;
-        for ci2 in 0..6 {
-            if ci2 > ncyc {
-                break;
-            }
+        // Iterate oldest-to-newest cycle with a shared `prev` so two queued cycles
+        // can never overlap on top of each other at the same stop line `s_d`.
+        let mut prev = 1e9f32;
+        for ci2 in (0..=ncyc.min(5)).rev() {
             let c = cmax - ci2 as f32;
             let t_e0 = g_u + c * TP + t_j;
             let arr0 = t_e0 + tau;
             let g_dp = arr0 + (g_d - arr0).rem_euclid(TP);
-            let mut prev = 1e9f32;
             for m in 0..3 {
-                if m >= n_plat {
+                if m >= n_eff {
                     break;
                 }
                 let t_e = t_e0 + m as f32 * HS + lag;

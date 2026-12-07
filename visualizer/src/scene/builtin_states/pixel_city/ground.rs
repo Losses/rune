@@ -340,7 +340,6 @@ fn fish_at(ctx: &DrawCtx<'_>, sq: StreamQuery, t: f32) -> i32 {
 fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -> i32 {
     let mut sq = ctx.cfg.stream_query(g.w.0, g.w.1);
     let nat = natural(ctx, g.w.0, g.w.1, sp);
-    let t = ctx.wall;
     let mut dn = (-sq.sd / sq.w.max(0.2)).clamp(0.0, 1.0);
     if (g.ci.extra & 2) != 0 {
         // lake: deeper toward the middle, gentle wind ripples
@@ -350,38 +349,110 @@ fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -
             sq.sd = sq.sd.min(ld);
         }
     }
-    let frozen = nat.snow > 0.62;
+    let frozen = if (g.ci.extra & 2) != 0 {
+        // Decide frozen state once per lake from smooth macro climate at the lake center
+        // (fixes the original's high-frequency per-tile jitter that made lakes randomly
+        // freeze and thaw across adjacent tiles).
+        let sb = WorldConfig::super_of(g.cell.0, g.cell.1);
+        let lx = sb.0 as f32 * 16.0 + 9.0 + (r01(sb.0, sb.1, 2802, ctx.cfg.seed) - 0.5) * 2.0;
+        let ly = sb.1 as f32 * 16.0 + 9.0 + (r01(sb.0, sb.1, 2803, ctx.cfg.seed) - 0.5) * 2.0;
+        WorldConfig::biome_w(ctx.cfg.climate(lx, ly))[0] > 0.62
+    } else {
+        WorldConfig::biome_w(ctx.cfg.climate(g.w.0, g.w.1))[0] > 0.62
+    };
     let ramp = if nat.ramp == R_MUD && g.ci.urbanity < 0.5 && (g.ci.extra & 2) == 0 {
         R_MUDW
     } else {
         R_WATER
     };
+    let mut flags_dir = 0u8;
+    if dn > 0.5 {
+        flags_dir |= 1 << 4;
+    }
+    if dn > 0.6 {
+        flags_dir |= 1 << 5;
+    }
+    if dn < 0.07 {
+        flags_dir |= 1 << 6;
+    }
+    let mut cell = WaterCacheCell {
+        along: sq.along,
+        across: sq.across,
+        w: sq.w,
+        k: sq.k,
+        fam: sq.fam as i8,
+        ramp: ramp as u8,
+        flags_dir,
+        ..Default::default()
+    };
+    if frozen {
+        cell.flags_dir |= 1;
+        if (vnoise(g.w.0 * 5.0, g.w.1 * 5.0, 611, ctx.cfg.seed) - 0.5).abs() < 0.025 {
+            cell.flags_dir |= 4;
+        }
+        if vnoise(g.w.0 * 1.7, g.w.1 * 1.7, 612, ctx.cfg.seed) > 0.66 {
+            cell.flags_dir |= 8;
+        }
+    } else {
+        let (sha, _sh0) = cast_shadow(ctx, sx, sy + WD);
+        if sha > 0.5 {
+            cell.flags_dir |= 2;
+        }
+        if (hsh(sq.k, 613u32.wrapping_add(sq.fam as u32), ctx.cfg.seed) & 1) == 0 {
+            cell.flags_dir |= 1 << 7;
+        }
+        cell.rip_noise = vnoise(g.w.0 * 3.0, g.w.1 * 3.0, 614, ctx.cfg.seed) * 0.8;
+        // lily pads in calm rural water
+        if g.ci.urbanity < 0.5
+            && dn < 0.5
+            && vnoise(g.w.0 * 3.3, g.w.1 * 3.3, 616, ctx.cfg.seed) > 0.78
+        {
+            cell.lily = if pr(sp.0, sp.1, 617) < 0.2 { 4 } else { 2 };
+        }
+    }
+    ctx.g_water = cell;
+    water_animate(ctx, &cell, sp)
+}
+
+/// Re-evaluate only the time-dependent water animation (ripples, shore foam,
+/// fish, hi-hat sparkles) from cached static fields. Bit-identical to the
+/// animated portion of `water_color` at full frame rate.
+pub fn water_animate(ctx: &DrawCtx<'_>, c: &WaterCacheCell, sp: (i32, i32)) -> i32 {
+    let t = ctx.wall;
+    let frozen = (c.flags_dir & 1) != 0;
+    let sq = StreamQuery {
+        sd: 0.0,
+        along: c.along,
+        across: c.across,
+        w: c.w,
+        tang_x: 0.0,
+        tang_y: 0.0,
+        fam: c.fam as i32,
+        k: c.k,
+    };
     let fish = fish_at(ctx, sq, t * if frozen { 0.25 } else { 1.0 });
     if frozen {
-        let cr = (vnoise(g.w.0 * 5.0, g.w.1 * 5.0, 611, ctx.cfg.seed) - 0.5).abs();
         if fish == 1 {
             return p_col(R_ICE, 1);
         }
-        if cr < 0.025 {
+        if (c.flags_dir & 4) != 0 {
             return p_col(R_WHITE, 4);
         }
-        if vnoise(g.w.0 * 1.7, g.w.1 * 1.7, 612, ctx.cfg.seed) > 0.66 {
+        if (c.flags_dir & 8) != 0 {
             return p_col(R_SNOW, 3);
         }
-        return p_col(R_ICE, if dn > 0.5 { 2 } else { 3 });
+        return p_col(R_ICE, if c.flags_dir & (1 << 4) != 0 { 2 } else { 3 });
     }
-    let (sha, _sh0) = cast_shadow(ctx, sx, sy + WD);
-    let flow_dir = if (hsh(sq.k, 613u32.wrapping_add(sq.fam as u32), ctx.cfg.seed) & 1) == 0 {
+    let flow_dir = if c.flags_dir & (1 << 7) != 0 {
         1.0
     } else {
         -1.0
     };
-    let flow = sq.along * 2.6 - t * 0.9 * flow_dir;
-    let rip =
-        fract(flow + sq.across * 3.1 + vnoise(g.w.0 * 3.0, g.w.1 * 3.0, 614, ctx.cfg.seed) * 0.8);
-    let mut sh = if dn > 0.6 { 2 } else { 3 };
-    if dn < 0.07 {
-        sh = if fract(t * 0.7 + sq.along * 1.3) < 0.5 {
+    let flow = c.along * 2.6 - t * 0.9 * flow_dir;
+    let rip = fract(flow + c.across * 3.1 + c.rip_noise);
+    let mut sh = if c.flags_dir & (1 << 5) != 0 { 2 } else { 3 };
+    if c.flags_dir & (1 << 6) != 0 {
+        sh = if fract(t * 0.7 + c.along * 1.3) < 0.5 {
             4
         } else {
             3
@@ -400,18 +471,13 @@ fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -
     if fish == 0 && pr(sp.0 + (t * 7.0) as i32, sp.1, 615) < 0.003 + 0.02 * ctx.hat {
         return p_col(R_WHITE, 4);
     }
-    // lily pads in calm rural water
-    if fish == 0
-        && g.ci.urbanity < 0.5
-        && dn < 0.5
-        && vnoise(g.w.0 * 3.3, g.w.1 * 3.3, 616, ctx.cfg.seed) > 0.78
-    {
-        return p_col(R_LEAF, if pr(sp.0, sp.1, 617) < 0.2 { 4 } else { 2 });
+    if fish == 0 && c.lily != 0 {
+        return p_col(R_LEAF, c.lily as i32);
     }
-    if sha > 0.5 {
+    if (c.flags_dir & 2) != 0 {
         sh = 0.max(sh - 1);
     }
-    p_col(ramp, sh)
+    p_col(c.ramp as usize, sh)
 }
 
 fn bridge_face(ctx: &DrawCtx<'_>, gk: Gs, k: i32, _sp: (i32, i32)) -> i32 {
@@ -563,7 +629,7 @@ fn rail_floor(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) ->
         let dk = (c - 0.5).abs();
         if dk > 0.36 {
             let gw = g;
-            ctx.g_flag |= FLAG_ANIM_GND;
+            ctx.g_flag |= FLAG_WATER_GND;
             let wc = water_color(ctx, gw, sx, sy, sp);
             if wc / 5 == R_WATER as i32 {
                 ctx.g_flag |= 1;
@@ -1250,7 +1316,7 @@ pub fn ground_color(ctx: &mut DrawCtx<'_>, sx: i32, sy: i32, sp: (i32, i32)) -> 
         if gk.ci.kind == K_RAIL {
             return rail_floor(ctx, gk, sx, sy, sp);
         }
-        ctx.g_flag |= FLAG_ANIM_GND;
+        ctx.g_flag |= FLAG_WATER_GND;
         let wc = water_color(ctx, gk, sx, sy, sp);
         // open water (not ice) mirrors the far bank in the composite pass
         if wc / 5 == R_WATER as i32 {

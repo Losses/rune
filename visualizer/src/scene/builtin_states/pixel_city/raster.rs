@@ -8,11 +8,11 @@ use std::f32::consts::TAU;
 use crate::scene::rv::CpuSurface;
 
 use super::composite::{SceneBuffers, composite_frame_indexed};
-use super::ground::ground_color;
+use super::ground::{ground_color, water_animate};
 use super::palette::*;
 use super::schedule::{SkyObj, Timeline, eval_anim};
 use super::sprites_bld::draw_p1;
-use super::sprites_core::{DrawCtx, FLAG_ANIM_GND, TR, bayer4};
+use super::sprites_core::{DrawCtx, FLAG_ANIM_GND, FLAG_WATER_GND, TR, WaterCacheCell, bayer4};
 use super::sprites_land::draw_p2;
 use super::sprites_nature::{
     draw_cemetery, draw_field, draw_paddy, draw_park, draw_playground, draw_reeds, draw_sports,
@@ -77,6 +77,46 @@ struct CachedRoadSprite {
     last_used: u32,
 }
 
+/// World-anchored toroidal cache slot for static water fields. Tagged by the
+/// exact world pixel (packed `i16` pair) + generation so camera pans never
+/// shift or copy it, and stale slots (revisited world pixels after a
+/// palette/shadow change) miss. 32 bytes total.
+#[derive(Clone, Copy, Default)]
+struct WaterEntry {
+    tag: u32,
+    generation: u32,
+    cell: WaterCacheCell,
+}
+
+const _: () = assert!(std::mem::size_of::<WaterEntry>() == 32);
+
+/// Pack world coordinates into an `i16` pair tag; `None` when out of range
+/// (such pixels are simply never cached, so correctness is unaffected).
+#[inline]
+fn water_tag(sx: i32, sy: i32) -> Option<u32> {
+    let x = i16::try_from(sx).ok()?;
+    let y = i16::try_from(sy).ok()?;
+    Some(((x as u16 as u32) << 16) | y as u16 as u32)
+}
+
+#[inline]
+fn water_store(
+    cache: &mut [WaterEntry],
+    slot: usize,
+    sx: i32,
+    sy: i32,
+    generation: u32,
+    cell: WaterCacheCell,
+) {
+    if let Some(tag) = water_tag(sx, sy) {
+        cache[slot] = WaterEntry {
+            tag,
+            generation,
+            cell,
+        };
+    }
+}
+
 /// Reusable scratch buffers for the 1:1 pixel-art renderer + 3px/texel packer.
 pub struct IsoCanvas {
     pub w: usize,
@@ -93,6 +133,17 @@ pub struct IsoCanvas {
     gnd_valid: bool,
     gnd_cam: (i32, i32),
     gnd_key: (u32, i32, u8),
+    /// Static water fields cached by world pixel (never shifted on camera pan).
+    /// Ring sized lazily in `resize()`: power-of-two width, height rounded up
+    /// to a multiple of 32, so T0 allocates ~1.5 MiB instead of a fixed 11.5 MiB.
+    water_cache: Vec<WaterEntry>,
+    water_w: usize,
+    water_h: usize,
+    water_gen: u32,
+    water_shadow_q: u16,
+    /// Screen-space bboxes of actively falling shadow casters this frame, used
+    /// to invalidate cached ground pixels their shadow is about to sweep over.
+    faller_boxes: Vec<(i32, i32, i32, i32)>,
     /// Bounded cache of settled static sprites keyed by `(anchor_x, anchor_y, night_bucket)`.
     sprite_cache: HashMap<(i32, i32, u8), CachedSprite>,
     /// Bounded cache of static road furniture (back & front of traffic).
@@ -107,8 +158,6 @@ pub struct IsoCanvas {
     cloud_grid: Vec<f32>,
     /// Final 8-bit compressed palette indices (`0..255`) after composite.
     pub buf: Vec<u8>,
-    /// Reusable packed RGBA8 staging buffer (`A = 255`).
-    rgba: Vec<u8>,
 }
 
 impl IsoCanvas {
@@ -124,6 +173,12 @@ impl IsoCanvas {
             gnd_valid: false,
             gnd_cam: (0, 0),
             gnd_key: (0, -1, 255),
+            water_cache: Vec::new(),
+            water_w: 0,
+            water_h: 0,
+            water_gen: 1,
+            water_shadow_q: u16::MAX,
+            faller_boxes: Vec::new(),
             sprite_cache: HashMap::with_capacity(512),
             road_cache: HashMap::with_capacity(512),
             sprite_cache_key: (0, -1),
@@ -132,7 +187,6 @@ impl IsoCanvas {
             lamp_lv: Vec::new(),
             cloud_grid: Vec::new(),
             buf: Vec::new(),
-            rgba: Vec::new(),
         }
     }
 
@@ -150,6 +204,22 @@ impl IsoCanvas {
         self.gnd_flags.resize(len, 0);
         self.lamp_lv.resize(len, 0);
         self.buf.resize(len, 0);
+        // Toroidal water ring: power-of-two width for masked indexing, height
+        // rounded to 32 rows. Both >= the viewport so visible water pixels
+        // never alias each other within a frame.
+        let ww = w.next_power_of_two().max(1);
+        let wh = h.next_multiple_of(32).max(32);
+        if self.water_w != ww || self.water_h != wh {
+            self.water_w = ww;
+            self.water_h = wh;
+            self.water_cache.resize(ww * wh, WaterEntry::default());
+        }
+    }
+
+    /// Drop the scrolling ground cache (e.g. after a timeline re-anchor) so the
+    /// next frame recomputes every ground pixel and its cast shadows from scratch.
+    pub fn invalidate_ground(&mut self) {
+        self.gnd_valid = false;
     }
 
     /// Pack `self.buf` + 256-color OKLab palette into a `CpuSurface`
@@ -158,22 +228,21 @@ impl IsoCanvas {
         let tex_w = self.w.div_ceil(3).max(64);
         let pal_rows = 256usize.div_ceil(tex_w);
         let tex_h = pal_rows + self.h;
-        let byte_len = tex_w * tex_h * 4;
-        self.rgba.resize(byte_len, 255);
+        let mut rgba = vec![255u8; tex_w * tex_h * 4];
 
-        for (i, &rgba) in palette_rgba.iter().enumerate() {
+        for (i, &pal) in palette_rgba.iter().enumerate() {
             let o = i * 4;
-            self.rgba[o] = rgba[0];
-            self.rgba[o + 1] = rgba[1];
-            self.rgba[o + 2] = rgba[2];
-            self.rgba[o + 3] = 255;
+            rgba[o] = pal[0];
+            rgba[o + 1] = pal[1];
+            rgba[o + 2] = pal[2];
+            rgba[o + 3] = 255;
         }
         for i in 256..(pal_rows * tex_w) {
             let o = i * 4;
-            self.rgba[o] = 0;
-            self.rgba[o + 1] = 0;
-            self.rgba[o + 2] = 0;
-            self.rgba[o + 3] = 255;
+            rgba[o] = 0;
+            rgba[o + 1] = 0;
+            rgba[o + 2] = 0;
+            rgba[o + 3] = 255;
         }
 
         for y in 0..self.h {
@@ -197,10 +266,10 @@ impl IsoCanvas {
                     p1
                 };
                 let o = (dst_row + tx) * 4;
-                self.rgba[o] = p0;
-                self.rgba[o + 1] = p1;
-                self.rgba[o + 2] = p2;
-                self.rgba[o + 3] = 255;
+                rgba[o] = p0;
+                rgba[o + 1] = p1;
+                rgba[o + 2] = p2;
+                rgba[o + 3] = 255;
             }
         }
 
@@ -208,7 +277,7 @@ impl IsoCanvas {
             CpuSurface {
                 width: tex_w as u32,
                 height: tex_h as u32,
-                rgba: self.rgba.clone(),
+                rgba,
             },
             tex_w as u32,
             pal_rows as u32,
@@ -351,22 +420,67 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
 
     // Narrow the isometric diamond bounds in (s = i + j, d = i - j) so we only
     // schedule cells that can actually overlap the rotated art viewport.
+    // `d_lo` gets 8 extra cells of left margin so shadow casters up to 112 px
+    // (plus multi-cell anchor offset) left of the viewport are still scheduled.
     let s_lo = fdiv(-2 * (rp.cam_y + hi), 16) - 6;
     let s_hi = fdiv(-2 * rp.cam_y, 16) + 34;
     let d_lo = fdiv(rp.cam_x, 16) - 6;
     let d_hi = fdiv(rp.cam_x + wi, 16) + 6;
+    canvas.faller_boxes.clear();
     for j in (min_j - 2)..=(max_j + 2) {
         let tz = fmodi(j, LayoutCache::SIZE) as usize;
         let row = tz * LayoutCache::SIZE as usize;
         for i in (min_i - 2)..=(max_i + 2) {
             let s = i + j;
             let d = i - j;
-            if s < s_lo || s > s_hi || d < d_lo || d > d_hi {
+            if s < s_lo || s > s_hi || d < d_lo - 8 || d > d_hi {
                 continue;
             }
             let tx = fmodi(i, LayoutCache::SIZE) as usize;
             let ci = rp.layout.get(i, j);
-            canvas.sched_t[row + tx] = rp.timeline.schedule_cell(ci).0;
+            let impact_t = rp.timeline.schedule_cell(ci).0;
+            canvas.sched_t[row + tx] = impact_t;
+            // Collect actively falling (or just-landed) shadow casters so Pass 1
+            // can invalidate cached ground their sweeping shadow is hitting.
+            if ci.is_anchor()
+                && ci.sh_h > 0
+                && !matches!(
+                    ci.arch,
+                    A_NONE
+                        | A_ROAD
+                        | A_REEDS
+                        | A_FIELD
+                        | A_PADDY
+                        | A_SPORTS
+                        | A_CEMETERY
+                        | A_RAIL
+                        | A_WATER
+                        | A_AIRSTRIP
+                )
+            {
+                let fall = if ci.arch == A_WONDER { 0.75 } else { 0.42 };
+                let age = rp.time - impact_t;
+                if age >= -fall && age < 0.08 {
+                    let fp = (ci.fp.0 as i32, ci.fp.1 as i32);
+                    let ins = ci.ins as i32;
+                    let fx = 16 * (i - j);
+                    let fy = -8 * (i + j + 2) + 2 * ins;
+                    // Tight bbox of the exact `cast_shadow` footprint (`lo < hi`):
+                    // u ∈ (-2l-0.5, s+2r-0.5), v ∈ (-0.5, l+r-0.5) with the live
+                    // ramp `s = sh_h·shadow·vis`, intersected with the 112 px
+                    // sampling reach so early-fall frames mark only a sliver.
+                    let l = 8 * fp.0 - 2 * ins;
+                    let r = 8 * fp.1 - 2 * ins;
+                    let vis = if age < 0.0 { 1.0 + age / fall } else { 1.0 };
+                    let s_cur = (ci.sh_h as f32 * rp.shadow * vis) as i32;
+                    canvas.faller_boxes.push((
+                        fx - 2 * l - 1,
+                        fy - 1,
+                        (fx + 2 * r + s_cur + 1).min(fx + 16 * fp.1 + 120),
+                        fy + l + r,
+                    ));
+                }
+            }
         }
     }
 
@@ -388,6 +502,7 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         wind: rp.budget.wind,
         g_flag: 0,
         g_beam: 0,
+        g_water: WaterCacheCell::default(),
         g_style: 0,
         g_tree_style: 0,
     };
@@ -402,17 +517,33 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     }
 
     // Pass 1: 1:1 `ground_color` with lossless scrolling cache.
-    // Reuses previously computed static ground pixels when the camera pans by
-    // (dx, dy) and only re-evaluates newly exposed strips + animated water.
+    // Static ground pixels are reused as the camera pans; water pixels re-run
+    // their full animation every frame from the screen-space water cache, and
+    // only newly exposed strips + unsettled-shadow pixels recompute fully.
     let dx = rp.cam_x - canvas.gnd_cam.0;
     let dy = rp.cam_y - canvas.gnd_cam.1;
     let full_gnd = !canvas.gnd_valid
         || canvas.gnd_key != gnd_key
         || dx.abs() >= w as i32
         || dy.abs() >= h as i32;
-    let gnd_mask = (1 | FLAG_ANIM_GND) as u8;
+    // Water statics also depend on the continuous shadow strength (dusk/dawn),
+    // so bump the water generation whenever it moves, not just per night bucket.
+    let shadow_q = (rp.shadow * 256.0).round() as u16;
+    if canvas.gnd_key != gnd_key || canvas.water_shadow_q != shadow_q {
+        canvas.water_gen = canvas.water_gen.wrapping_add(1);
+        canvas.water_shadow_q = shadow_q;
+    }
+    let water_gen = canvas.water_gen;
+    let (ww, wh) = (canvas.water_w, canvas.water_h);
+    let wmask = ww - 1;
+    let ring_len = ww * wh;
+    let gnd_mask = (1 | FLAG_ANIM_GND | FLAG_WATER_GND) as u8;
     let anim_bit = FLAG_ANIM_GND as u8;
+    let water_bit = FLAG_WATER_GND as u8;
     if full_gnd {
+        // Ring row offset for `cam_y`, advanced by one row per scanline below
+        // (identical to `(sy as usize % wh) * ww` without per-pixel division).
+        let mut wrow = (rp.cam_y as usize % wh) * ww;
         for y in 0..h {
             let sy = rp.cam_y + y as i32;
             let row = y * w;
@@ -420,14 +551,46 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                 let sx = rp.cam_x + x as i32;
                 ctx.g_flag = 0;
                 ctx.g_beam = 0;
-                canvas.gnd_col[row + x] = ground_color(&mut ctx, sx, sy, (sx, sy));
-                canvas.gnd_flags[row + x] = (ctx.g_flag as u8) & gnd_mask;
+                let col = ground_color(&mut ctx, sx, sy, (sx, sy));
+                let fl = (ctx.g_flag as u8) & gnd_mask;
+                canvas.gnd_col[row + x] = col;
+                canvas.gnd_flags[row + x] = fl;
+                if fl & water_bit != 0 {
+                    water_store(
+                        &mut canvas.water_cache,
+                        wrow + (sx as usize & wmask),
+                        sx,
+                        sy,
+                        water_gen,
+                        ctx.g_water,
+                    );
+                }
+            }
+            wrow += ww;
+            if wrow == ring_len {
+                wrow = 0;
             }
         }
     } else {
-        // Shift cached ground into raw_col/flags, then copy back & fill newly exposed + animated pixels.
+        // Invalidate cached ground under actively falling casters so their
+        // sweeping shadows refresh at full frame rate instead of freezing.
+        let (ox, oy) = canvas.gnd_cam;
+        for &(x0, y0, x1, y1) in &canvas.faller_boxes {
+            let px0 = (x0 - ox).max(0);
+            let px1 = (x1 - ox).min(w as i32 - 1);
+            let py0 = (y0 - oy).max(0);
+            let py1 = (y1 - oy).min(h as i32 - 1);
+            for py in py0..=py1 {
+                let row = py as usize * w;
+                for px in px0..=px1 {
+                    canvas.gnd_flags[row + px as usize] |= anim_bit;
+                }
+            }
+        }
+        // Shift cached ground into raw_col/flags, re-animate water, then copy back.
         let wi = w as i32;
         let hi = h as i32;
+        let mut wrow = (rp.cam_y as usize % wh) * ww;
         for y in 0..h {
             let src_y = y as i32 + dy;
             let sy = rp.cam_y + y as i32;
@@ -437,29 +600,81 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                     let sx = rp.cam_x + x as i32;
                     ctx.g_flag = 0;
                     ctx.g_beam = 0;
-                    canvas.raw_col[dst_row + x] = ground_color(&mut ctx, sx, sy, (sx, sy));
-                    canvas.flags[dst_row + x] = (ctx.g_flag as u8) & gnd_mask;
+                    let col = ground_color(&mut ctx, sx, sy, (sx, sy));
+                    let fl = (ctx.g_flag as u8) & gnd_mask;
+                    canvas.raw_col[dst_row + x] = col;
+                    canvas.flags[dst_row + x] = fl;
+                    if fl & water_bit != 0 {
+                        water_store(
+                            &mut canvas.water_cache,
+                            wrow + (sx as usize & wmask),
+                            sx,
+                            sy,
+                            water_gen,
+                            ctx.g_water,
+                        );
+                    }
                 }
             } else {
                 let src_row = src_y as usize * w;
-                let refresh_anim_row = (y + canvas.frame_tick as usize).is_multiple_of(3);
                 for x in 0..w {
                     let src_x = x as i32 + dx;
+                    let sx = rp.cam_x + x as i32;
+                    let di = dst_row + x;
+                    let mut col;
+                    let mut fl;
                     if src_x >= 0
                         && src_x < wi
-                        && (!refresh_anim_row
-                            || (canvas.gnd_flags[src_row + src_x as usize] & anim_bit) == 0)
+                        && (canvas.gnd_flags[src_row + src_x as usize] & anim_bit) == 0
                     {
-                        canvas.raw_col[dst_row + x] = canvas.gnd_col[src_row + src_x as usize];
-                        canvas.flags[dst_row + x] = canvas.gnd_flags[src_row + src_x as usize];
+                        let si = src_row + src_x as usize;
+                        col = canvas.gnd_col[si];
+                        fl = canvas.gnd_flags[si];
+                        if fl & water_bit != 0 {
+                            let e = &canvas.water_cache[wrow + (sx as usize & wmask)];
+                            if water_tag(sx, sy) == Some(e.tag) && e.generation == water_gen {
+                                col = water_animate(&ctx, &e.cell, (sx, sy));
+                                fl = (fl & !1) | u8::from(col / 5 == R_WATER as i32);
+                            } else {
+                                ctx.g_flag = 0;
+                                ctx.g_beam = 0;
+                                col = ground_color(&mut ctx, sx, sy, (sx, sy));
+                                fl = (ctx.g_flag as u8) & gnd_mask;
+                                if fl & water_bit != 0 {
+                                    water_store(
+                                        &mut canvas.water_cache,
+                                        wrow + (sx as usize & wmask),
+                                        sx,
+                                        sy,
+                                        water_gen,
+                                        ctx.g_water,
+                                    );
+                                }
+                            }
+                        }
                     } else {
-                        let sx = rp.cam_x + x as i32;
                         ctx.g_flag = 0;
                         ctx.g_beam = 0;
-                        canvas.raw_col[dst_row + x] = ground_color(&mut ctx, sx, sy, (sx, sy));
-                        canvas.flags[dst_row + x] = (ctx.g_flag as u8) & gnd_mask;
+                        col = ground_color(&mut ctx, sx, sy, (sx, sy));
+                        fl = (ctx.g_flag as u8) & gnd_mask;
+                        if fl & water_bit != 0 {
+                            water_store(
+                                &mut canvas.water_cache,
+                                wrow + (sx as usize & wmask),
+                                sx,
+                                sy,
+                                water_gen,
+                                ctx.g_water,
+                            );
+                        }
                     }
+                    canvas.raw_col[di] = col;
+                    canvas.flags[di] = fl;
                 }
+            }
+            wrow += ww;
+            if wrow == ring_len {
+                wrow = 0;
             }
         }
         canvas.gnd_col.copy_from_slice(&canvas.raw_col);
@@ -479,15 +694,25 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
 
     // Pass 2: Forward painter's algorithm (back-to-front by `s = i + j`) calling
     // the exact 1:1 `draw_p0` / `draw_p1` / `draw_p2` functions inside each
-    // object's tight screen-space bounding box.
+    // object's tight screen-space bounding box. Cells outside the viewport
+    // diamond in (s, d) space are skipped; the upper `s` bound stays at the
+    // rectangle max so tall falling buildings keep their exact current coverage.
     let s_min = min_i + min_j;
     let s_max = max_i + max_j;
+    let s_hi2 = s_hi.max(s_max);
     for s in s_min..=s_max {
+        if s < s_lo || s > s_hi2 {
+            continue;
+        }
         let depth_val = (2 + (s - s_min)).clamp(2, u16::MAX as i32) as u16;
         let i_lo = min_i.max(s - max_j);
         let i_hi = max_i.min(s - min_j);
         for i in i_lo..=i_hi {
             let j = s - i;
+            let d = i - j;
+            if d < d_lo || d > d_hi {
+                continue;
+            }
             let ci = *rp.layout.get(i, j);
             if !ci.is_anchor() || ci.arch == A_NONE {
                 continue;

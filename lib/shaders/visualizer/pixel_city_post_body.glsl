@@ -79,14 +79,20 @@ void main() {
 
 #ifndef RV_LITE
   // 1:1 miniature tilt-shift depth of field from `post` (lines 7416-7430):
-  // sharp band across the middle, softening steadily toward the top and bottom.
-  vec3 b1 = texture(uBlur1, uv).rgb;
-  vec3 b2 = texture(uBlur2, uv).rgb;
+  // sample unshifted art-space blur/glow buffers at the shifted bilinear art UV
+  // so blurred edges scroll in lockstep with the sharp center (zero sub-pixel jitter).
+  vec2 blurUv = clamp(
+    vec2(artCoord.x / artW, 1.0 - artCoord.y / artH),
+    vec2(0.001),
+    vec2(0.999)
+  );
+  vec3 b1 = texture(uBlur1, blurUv).rgb;
+  vec3 b2 = texture(uBlur2, blurUv).rgb;
   float t = smoothstep(0.12, 0.47, abs(uv.y - 0.48));
   col = t < 0.5 ? mix(col, b1, t * 2.0) : mix(b1, b2, t * 2.0 - 1.0);
 
   // Soft glow round lit windows, neon and lamps.
-  vec3 g1 = texture(uGlow1, uv).rgb;
+  vec3 g1 = texture(uGlow1, blurUv).rgb;
   col += g1 * 1.15 * (0.35 + 0.65 * night);
 
   // Miniature look: a little more colour and contrast + vignette.
