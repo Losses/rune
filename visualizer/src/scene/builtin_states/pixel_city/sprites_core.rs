@@ -1,9 +1,8 @@
-//! 1:1 port of `scene_head`, `geom`, `plane`, `sprites_core`, and `ground_head`
-//! from `像素城节拍.html`.
+//! Shared sprite state and helpers: the per-frame draw context, iso geometry,
+//! the plane sprite, and the ground cell lookups.
 //!
 //! All sprite functions return a raw `i32` palette index (`ramp * 5 + shade`,
-//! `0..315`) or `TR = -1` for transparent, matching the original GLSL line for
-//! line.
+//! `0..315`) or `TR = -1` for transparent.
 
 use super::palette::*;
 use super::schedule::Timeline;
@@ -60,8 +59,8 @@ pub struct WaterCacheCell {
     pub flags_dir: u8,
 }
 
-/// Shared per-frame uniform & mutable draw state passed to every 1:1 sprite
-/// and ground function.
+/// Shared per-frame uniform & mutable draw state passed to every sprite and
+/// ground function.
 #[allow(dead_code)]
 pub struct DrawCtx<'a> {
     pub cfg: WorldConfig,
@@ -175,7 +174,7 @@ pub fn win_col(s: u32, face: i32, id: i32, sh: i32) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------- geom.glsl
+// ---------------------------------------------------------------- iso geometry
 
 #[inline]
 pub fn cr2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -222,7 +221,7 @@ pub fn seg_d(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     (pax - bax * h).hypot(pay - bay * h)
 }
 
-// ---------------------------------------------------------------- plane.glsl
+// ---------------------------------------------------------------- planes
 
 pub fn plane_uv(d: (f32, f32), wd: (f32, f32), len: f32) -> (f32, f32) {
     let a = d.0 / 16.0;
@@ -328,7 +327,7 @@ pub fn plane_full(
     TR
 }
 
-// ---------------------------------------------------------------- sprites_core.glsl
+// ---------------------------------------------------------------- shared sprite helpers
 
 #[inline]
 pub fn i_box(qx: i32, qy: i32, l: i32, r: i32, h: i32) -> (i32, (i32, i32)) {
@@ -706,7 +705,7 @@ pub fn eave_flicks_l(p: (f32, f32), l: i32, r: i32, h: i32) -> i32 {
     TR
 }
 
-// ---------------------------------------------------------------- ground_head.glsl
+// ---------------------------------------------------------------- ground lookups
 
 #[derive(Clone, Copy, Debug)]
 pub struct Nat {

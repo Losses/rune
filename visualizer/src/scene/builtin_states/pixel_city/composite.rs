@@ -1,19 +1,20 @@
 #![allow(dead_code, clippy::type_complexity)]
-//! 1:1 port of `composite.frag` from `像素城节拍.html`.
-//!
-//! Applies pixel-space composite effects over the merged scene buffers:
-//! - drifting cloud shadows
-//! - airborne object shadows (`sky_shadow`)
-//! - street-lamp ground pools & vehicle headlight beams
+//! Pixel-space composite over the merged scene buffers, in RGB:
+//! - drifting cloud shadows and airborne object shadows
+//! - street-lamp, park-lantern and shop-front light pools, vehicle headlight beams
 //! - water reflections with animated sine wobble
 //! - time-of-day aerial perspective haze
-//! - street-lamp & park-lamp halos
+//! - the halo round every lit pixel and round every lamp head
 //! - night cemetery ghosts
 //! - flying objects (airliners with contrails & nav/landing lights, bird flocks,
 //!   hot-air balloons, and UFO with tractor beam & rising cow)
+//!
+//! Besides the colour it writes the light map: what every light-emitting pixel
+//! feeds into the soft glow round it.
 
 use std::f32::consts::TAU;
 
+use super::light::{PoolLight, build_lamp_halos, build_lamp_pools, build_light_halos};
 use super::palette::*;
 use super::schedule::{SkyKind, SkyObj};
 use super::sprites_core::*;
@@ -46,14 +47,6 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 #[inline]
 pub fn emissive_ramp(r: usize) -> bool {
     r == R_LIGHT || r == R_NEON || r == R_NEONC || r == R_NEONG || r == R_SIGR || r == R_LED
-}
-
-/// Emissive ramps occupy raw indices `[235, 245) ∪ [255, 275)`; `darker` /
-/// `lighter` never leave their ramp, so testing the current color is equivalent
-/// to testing `col / 5` without the per-pixel integer division.
-#[inline]
-fn emissive_col(col: i32) -> bool {
-    (col as u32).wrapping_sub(235) < 10 || (col as u32).wrapping_sub(255) < 20
 }
 
 #[inline]
@@ -563,182 +556,163 @@ pub fn park_lamp_of(
     Some((lp, head, lc))
 }
 
-/// Soft halo in the air around every lamp head near map pixel `p`.
-pub fn lamp_halo(ctx: &DrawCtx<'_>, p: (f32, f32)) -> [f32; 3] {
-    let gx = p.0.floor() as i32;
-    let gy = (p.1 - 11.0).floor() as i32;
-    let k = gx - 2 * gy;
-    let m = -gx - 2 * gy;
-    let c0 = (fdiv(k - 1, 32), fdiv(m - 2, 32));
-    let mut acc = [0.0f32; 3];
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let cell = (c0.0 + dx, c0.1 + dz);
-            for kind in 0..2 {
-                let opt = if kind == 0 {
-                    lamp_of(ctx, cell)
-                } else {
-                    park_lamp_of(ctx, cell)
-                };
-                if let Some((lp, hd, lc)) = opt {
-                    let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
-                    let dxp = p.0 - hs.0;
-                    let dyp = (p.1 - hs.1) * 1.1;
-                    let r2 = dxp * dxp + dyp * dyp;
-                    if r2 > 400.0 {
-                        continue;
-                    }
-                    let g = 0.55 * (-r2 / 7.0).exp()
-                        + 0.30 * (-r2 / 45.0).exp()
-                        + 0.16 * (-r2 / 170.0).exp();
-                    acc[0] += lc[0] * g;
-                    acc[1] += lc[1] * g;
-                    acc[2] += lc[2] * g;
-                }
-            }
-        }
-    }
-    acc
-}
-
-/// Strongest lamp pool at world point `w`: returns `(level 0..=2, rgb)`.
-pub fn lamp_pool(ctx: &DrawCtx<'_>, w: (f32, f32), sp: (i32, i32)) -> (i32, [f32; 3]) {
-    let mut lc = [0.0f32; 3];
-    let c0 = (w.0.floor() as i32, w.1.floor() as i32);
-    let mut best = 0.0f32;
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let c = (c0.0 + dx, c0.1 + dz);
-            let ci = ctx.cell_info(c.0, c.1);
-            if ci.kind != K_ROAD || !ci.sidewalk {
-                continue;
-            }
-            let dir = ci.road_dir;
-            if dir != 1 && dir != 2 {
-                continue;
-            }
-            if ctx.cell_impact_t(&ci) > ctx.time {
-                continue;
-            }
-            let along = if dir == 1 { c.0 } else { c.1 };
-            let (side0, side1) = if ci.avenue {
-                (
-                    if ci.variant == 1 { 0.9 } else { -9.0 },
-                    if ci.variant == 0 { 7.1 } else { -9.0 },
-                )
-            } else {
-                (0.9, 7.1)
-            };
-            let ft = if (along & 1) == 0 {
-                if side0 < 0.0 {
-                    continue;
-                }
-                side0 + 0.6
-            } else {
-                if side1 < 0.0 {
-                    continue;
-                }
-                side1 - 0.6
-            };
-            let lp = if dir == 1 {
-                (c.0 as f32 + 1.0 - 4.0 / 8.0, c.1 as f32 + 1.0 - ft / 8.0)
-            } else {
-                (c.0 as f32 + 1.0 - ft / 8.0, c.1 as f32 + 1.0 - 4.0 / 8.0)
-            };
-            let intensity = 1.0 - len2(w.0 - lp.0, w.1 - lp.1) / 0.72;
-            if intensity > best {
-                best = intensity;
-                lc = lamp_colour(ci.style, hsh2(c.0, c.1, 1401, ctx.cfg.seed));
-            }
-        }
-    }
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            if let Some((plp, _, plc)) = park_lamp_of(ctx, (c0.0 + dx, c0.1 + dz)) {
-                let intensity = 1.0 - len2(w.0 - plp.0, w.1 - plp.1) / 0.6;
-                if intensity > best {
-                    best = intensity;
-                    lc = plc;
-                }
-            }
-        }
-    }
-    if best > 0.58 {
-        return (2, lc);
-    }
-    if best > 0.24 {
-        return (1, lc);
-    }
-    if best > 0.04 && bayer4(sp.0, sp.1) < (best - 0.04) / 0.20 {
-        return (1, lc);
-    }
-    (0, lc)
-}
-
-/// Drifting cloud shadow test at world-pixel `(sx, sy)`.
-#[inline]
-pub fn cloud_shadow_darkens(ctx: &DrawCtx<'_>, sx: i32, sy: i32, cloud: f32) -> bool {
-    if cloud <= 0.01 {
-        return false;
-    }
-    let k = sx - 2 * sy;
-    let m = -sx - 2 * sy;
-    let wx = (k as f32 - 0.5) / 32.0;
-    let wz = (m as f32 - 1.5) / 32.0;
-    let cl = vnoise(
-        (wx + ctx.wall * 0.35) * 0.09,
-        (wz + ctx.wall * 0.12) * 0.09,
-        901,
-        ctx.cfg.seed,
-    ) * 0.65
-        + vnoise((wx + ctx.wall * 0.5) * 0.25, wz * 0.25, 902, ctx.cfg.seed) * 0.35;
-    let dith = (((((sx & 3) * 4 + (sy & 3)) * 7) % 16) as f32 / 16.0 - 0.5) * 0.05;
-    let thr = 0.78 - cloud * 0.22 + dith;
-    cl > thr
-}
-
-// ---------------------------------------------------------------- full-frame composite passes
+// ---------------------------------------------------------------- full-frame composite
 
 /// Merged per-pixel scene buffers (origin bottom-left, `y` up, row-major `y * w + x`).
 pub struct SceneBuffers<'a> {
     pub w: usize,
     pub h: usize,
-    /// Raw palette indices (`0..315`).
+    /// Palette indices (`ramp * 5 + shade`).
     pub col: &'a [i32],
-    /// Depth value (`1` = ground, `> 1` = sprite, `0` = empty).
+    /// Depth value (`1` = ground, `> 1` = sprite).
     pub depth: &'a [u16],
     /// Bitflags (`FLAG_WATER`, `FLAG_BEAM_LV1`, `FLAG_BEAM_LV2`).
     pub flags: &'a [u8],
+    /// Anchor cell `(i, j)` of the sprite a `depth > 1` pixel shows.
+    pub anchor: &'a [[i32; 2]],
+}
+
+/// A `w * h` image as three planar `f32` channels (row-major, `y` up).
+#[derive(Default)]
+pub struct Planes {
+    pub w: usize,
+    pub h: usize,
+    pub c: [Vec<f32>; 3],
+}
+
+impl Planes {
+    pub fn resize(&mut self, w: usize, h: usize) {
+        self.w = w;
+        self.h = h;
+        for ch in &mut self.c {
+            ch.resize(w * h, 0.0);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> [f32; 3] {
+        [self.c[0][i], self.c[1][i], self.c[2][i]]
+    }
+
+    #[inline]
+    pub fn set(&mut self, i: usize, v: [f32; 3]) {
+        self.c[0][i] = v[0];
+        self.c[1][i] = v[1];
+        self.c[2][i] = v[2];
+    }
+
+    pub fn copy_from(&mut self, other: &Planes) {
+        self.resize(other.w, other.h);
+        for (dst, src) in self.c.iter_mut().zip(&other.c) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+/// Reusable per-frame buffers of [`composite_frame`].
+#[derive(Default)]
+pub struct CompositeScratch {
+    sky_shadow: Vec<u8>,
+    pools: Vec<PoolLight>,
+    light_halo: Vec<[f32; 3]>,
+    lamp_halo: Vec<[f32; 3]>,
+    cloud_grid: Vec<f32>,
+    /// Per-pixel pass stamp, so a pixel inside several overlapping boxes is
+    /// shaded once per pass.
+    visit: Vec<u32>,
+    visit_mark: u32,
+}
+
+impl CompositeScratch {
+    fn next_mark(&mut self, n: usize) -> u32 {
+        if self.visit.len() != n {
+            self.visit.clear();
+            self.visit.resize(n, 0);
+            self.visit_mark = 0;
+        }
+        self.visit_mark = self.visit_mark.wrapping_add(1);
+        if self.visit_mark == 0 {
+            self.visit.fill(0);
+            self.visit_mark = 1;
+        }
+        self.visit_mark
+    }
+}
+
+/// Per-frame inputs of [`composite_frame`].
+pub struct CompositeParams<'a> {
+    /// World pixel of the art buffer's bottom-left pixel.
+    pub cam: (i32, i32),
+    pub sky: &'a [SkyObj],
+    pub cloud: f32,
+    pub reflections: bool,
+    /// Graded colour of every palette index.
+    pub palette: &'a [[f32; 3]; PALETTE_LEN],
+    /// Height on screen of each art row's centre (`0` = bottom edge, `1` = top edge).
+    pub row_up: &'a [f32],
+}
+
+/// Clip a world-pixel box to the art buffer; returns art-pixel bounds.
+#[inline]
+fn clip_px(
+    (x0, x1, y0, y1): (i32, i32, i32, i32),
+    cam: (i32, i32),
+    w: usize,
+    h: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    let px0 = (x0 - cam.0).max(0);
+    let px1 = (x1 - cam.0).min(w as i32 - 1);
+    let py0 = (y0 - cam.1).max(0);
+    let py1 = (y1 - cam.1).min(h as i32 - 1);
+    (px0 <= px1 && py0 <= py1).then_some((px0, px1, py0, py1))
 }
 
 #[inline]
-fn lookup_rgb(pal: &PaletteTables, palette_rgba: &[[u8; 4]; 256], raw_col: i32) -> [f32; 3] {
-    let idx = pal.remap_raw(raw_col) as usize;
-    let px = palette_rgba[idx];
-    [
-        px[0] as f32 / 255.0,
-        px[1] as f32 / 255.0,
-        px[2] as f32 / 255.0,
-    ]
+fn add3(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k]
 }
 
-/// 1:1 port of `composite.frag`'s `main()`, writing linear/sRGB `[r, g, b, em]`
-/// per pixel (where `em` is emission in `0..=1`).
-#[allow(clippy::too_many_arguments)]
-pub fn composite_frame_rgba(
+#[inline]
+fn max3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+}
+
+#[inline]
+fn scale3(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+/// Light map entry of a light-emitting palette index: its ramp's shade-3
+/// colour, stronger for brighter shades.
+#[inline]
+fn emissive_light(col: i32, palette: &[[f32; 3]; PALETTE_LEN]) -> [f32; 3] {
+    let ramp = (col / 5) as usize;
+    let k = match col - ramp as i32 * 5 {
+        4 => 1.0,
+        3 => 0.7,
+        2 => 0.38,
+        _ => 0.0,
+    };
+    scale3(palette[ramp * 5 + 3], k)
+}
+
+/// Composite the scene buffers into `rgb` (the picture before tilt-shift and
+/// glow) and `light` (the light map the glow is blurred from).
+pub fn composite_frame(
     ctx: &DrawCtx<'_>,
     bufs: &SceneBuffers<'_>,
-    cam: (i32, i32),
-    sky: &[SkyObj],
-    cloud: f32,
-    reflections: bool,
-    pal: &PaletteTables,
-    palette_rgba: &[[u8; 4]; 256],
-    out_rgba: &mut [[f32; 4]],
+    params: &CompositeParams<'_>,
+    scratch: &mut CompositeScratch,
+    rgb: &mut Planes,
+    light: &mut Planes,
 ) {
-    let w = bufs.w;
-    let h = bufs.h;
-    debug_assert_eq!(out_rgba.len(), w * h);
+    let (w, h) = (bufs.w, bufs.h);
+    let n = w * h;
+    let cam = params.cam;
+    let palette = params.palette;
+    rgb.resize(w, h);
+    light.resize(w, h);
+    let sky = &params.sky[..params.sky.len().min(12)];
 
     const HAZE_DAY: [f32; 3] = [0.72, 0.82, 0.95];
     const HAZE_DUSK: [f32; 3] = [0.98, 0.62, 0.45];
@@ -747,38 +721,77 @@ pub fn composite_frame_rgba(
     let mut haze = mix3(HAZE_DAY, HAZE_DAWN, ctx.dawn);
     haze = mix3(haze, HAZE_DUSK, ctx.dusk);
     haze = mix3(haze, HAZE_NIGHT, ctx.night);
-    let night_lamp_k = smoothstep(0.3, 0.8, ctx.night);
-    let night_halo_k = smoothstep(0.3, 0.85, ctx.night) * 0.85;
+    let haze_k = (0.10 + 0.10 * ctx.dusk.max(ctx.dawn)) * (1.0 - 0.5 * ctx.night);
+    let hk_of = |py: usize| smoothstep(0.35, 1.0, params.row_up[py]) * haze_k;
 
+    // Airborne object shadows: how many shades darker each pixel gets.
+    scratch.sky_shadow.clear();
+    scratch.sky_shadow.resize(n, 0);
+    for obj in sky {
+        let Some((px0, px1, py0, py1)) =
+            sky_shadow_bbox(obj, ctx.shadow).and_then(|b| clip_px(b, cam, w, h))
+        else {
+            continue;
+        };
+        for py in py0..=py1 {
+            let sy = py + cam.1;
+            for px in px0..=px1 {
+                let sx = px + cam.0;
+                let p = (sx as f32 + 0.5, sy as f32 + 0.5);
+                scratch.sky_shadow[py as usize * w + px as usize] =
+                    sky_shadow(sky, ctx.shadow, p, (sx, sy)) as u8;
+            }
+        }
+    }
+
+    let night_on = ctx.night > 0.3;
+    if night_on {
+        scratch.pools.resize(n, PoolLight::default());
+        build_lamp_pools(ctx, cam, w, h, &mut scratch.pools);
+        scratch.lamp_halo.resize(n, [0.0; 3]);
+        build_lamp_halos(ctx, bufs, cam, &mut scratch.lamp_halo);
+        scratch.light_halo.resize(n, [0.0; 3]);
+        build_light_halos(bufs, palette, &mut scratch.light_halo);
+    }
+    let lamp_k = smoothstep(0.3, 0.8, ctx.night);
+    let halo_k = smoothstep(0.3, 0.85, ctx.night);
+    let cloud_grid = if params.cloud > 0.01 {
+        Some(build_cloud_grid(
+            ctx.cfg.seed,
+            ctx.wall,
+            cam,
+            w,
+            h,
+            &mut scratch.cloud_grid,
+        ))
+    } else {
+        None
+    };
+
+    // Pass 1: every pixel.
     for py in 0..h {
         let sy = py as i32 + cam.1;
-        let hy = py as f32 / h.max(1) as f32;
-        let hk = smoothstep(0.35, 1.0, hy)
-            * (0.10 + 0.10 * ctx.dusk.max(ctx.dawn))
-            * (1.0 - 0.5 * ctx.night);
+        let hk = hk_of(py);
         let row = py * w;
         for px in 0..w {
             let idx = row + px;
             let sx = px as i32 + cam.0;
             let sp = (sx, sy);
-            let mut col = bufs.col[idx];
+            let mut col = bufs.col[idx].max(0);
             let depth = bufs.depth[idx];
             let flags = bufs.flags[idx];
-            let ramp = (col.max(0) / 5) as usize;
+            let ramp = (col / 5) as usize;
+            let emissive = emissive_ramp(ramp);
             let water = (flags & FLAG_WATER) != 0 && depth == 1;
 
-            // drifting cloud shadows
-            if cloud > 0.01 && !emissive_ramp(ramp) && cloud_shadow_darkens(ctx, sx, sy, cloud) {
-                col = darker(col);
-            }
-
-            let p = (sx as f32 + 0.5, sy as f32 + 0.5);
-            if !sky.is_empty() && !emissive_ramp(ramp) {
-                let sh = sky_shadow(sky, ctx.shadow, p, sp);
-                for n in 0..2 {
-                    if n < sh {
-                        col = darker(col);
-                    }
+            if !emissive {
+                if let Some(grid) = cloud_grid
+                    && sample_cloud_grid(&scratch.cloud_grid, grid, sx, sy, params.cloud)
+                {
+                    col = darker(col);
+                }
+                for _ in 0..scratch.sky_shadow[idx] {
+                    col = darker(col);
                 }
             }
 
@@ -786,14 +799,11 @@ pub fn composite_frame_rgba(
             let mut lamp_lv = 0;
             let mut lamp_c = [0.0f32; 3];
             let mut beam_px = false;
-            if ctx.night > 0.3 && !emissive_ramp(ramp) {
-                let k = sx - 2 * sy;
-                let m = -sx - 2 * sy;
-                let wp = ((k as f32 - 0.5) / 32.0, (m as f32 - 1.5) / 32.0);
-                let (lv, lc) = lamp_pool(ctx, wp, sp);
-                lamp_lv = lv;
-                lamp_c = lc;
-                // headlight beams marked by program 0 on the road ahead of each car
+            if night_on && !emissive {
+                let pool = scratch.pools[idx];
+                lamp_lv = pool.level(sp);
+                lamp_c = pool.rgb;
+                // headlight beams marked on the road ahead of each car
                 if (flags & FLAG_BEAM_LV1) != 0 && depth == 1 {
                     let bl = if (flags & FLAG_BEAM_LV2) != 0 { 2 } else { 1 };
                     if bl > lamp_lv {
@@ -805,33 +815,30 @@ pub fn composite_frame_rgba(
                 if depth > 1 {
                     lamp_lv = lamp_lv.min(1);
                 }
-                for n in 0..2 {
-                    if n < lamp_lv {
-                        col = lighter(col);
-                    }
+                for _ in 0..lamp_lv {
+                    col = lighter(col);
                 }
             }
 
-            let mut rgb = lookup_rgb(pal, palette_rgba, col);
+            let mut c = palette[col as usize];
             if lamp_lv > 0 {
-                let k = (if lamp_lv == 2 { 0.78 } else { 0.42 }) * night_lamp_k;
+                let k = (if lamp_lv == 2 { 0.78 } else { 0.42 }) * lamp_k;
                 let add = if beam_px { 0.09 } else { 0.03 };
                 let lit = [
-                    (rgb[0] * lamp_c[0] * 1.6 + lamp_c[0] * add).min(1.0),
-                    (rgb[1] * lamp_c[1] * 1.6 + lamp_c[1] * add).min(1.0),
-                    (rgb[2] * lamp_c[2] * 1.6 + lamp_c[2] * add).min(1.0),
+                    (c[0] * lamp_c[0] * 1.6 + lamp_c[0] * add).min(1.0),
+                    (c[1] * lamp_c[1] * 1.6 + lamp_c[1] * add).min(1.0),
+                    (c[2] * lamp_c[2] * 1.6 + lamp_c[2] * add).min(1.0),
                 ];
-                rgb = mix3(rgb, lit, k);
+                c = mix3(c, lit, k);
             }
 
             // water reflections: mirror what stands on the far bank about the waterline
-            if water && reflections {
+            if water && params.reflections {
                 let mut up = 0usize;
-                for n in 1..=28 {
-                    let ny = (py + n).min(h - 1);
-                    let qidx = ny * w + px;
+                for k in 1..=28 {
+                    let qidx = (py + k).min(h - 1) * w + px;
                     if !((bufs.flags[qidx] & FLAG_WATER) != 0 && bufs.depth[qidx] == 1) {
-                        up = n;
+                        up = k;
                         break;
                     }
                 }
@@ -841,70 +848,167 @@ pub fn composite_frame_rgba(
                     let src_x = (px as i32 + wob.round() as i32).clamp(0, w as i32 - 1) as usize;
                     let src_y = (py + 2 * up - 1).min(h - 1);
                     let ridx = src_y * w + src_x;
-                    if bufs.depth[ridx] > 0 {
-                        let rc = lookup_rgb(pal, palette_rgba, bufs.col[ridx]);
+                    let rcol = bufs.col[ridx];
+                    if bufs.depth[ridx] > 0 && rcol >= 0 {
+                        let rc = palette[rcol as usize];
                         let k = 0.42 * (1.0 - up as f32 / 32.0);
-                        rgb = mix3(rgb, [rc[0] * 0.82, rc[1] * 0.9, rc[2]], k);
+                        c = mix3(c, [rc[0] * 0.82, rc[1] * 0.9, rc[2]], k);
                     }
                 }
             }
 
-            // emission: lamps, windows, neon
-            let mut em = 0.0f32;
-            if emissive_ramp(ramp) {
-                let sh = col - ramp as i32 * 5;
-                em = ((0.15 + 0.85 * ctx.night) * (0.40 + 0.15 * sh as f32)).clamp(0.0, 1.0);
+            // aerial perspective haze toward the top of the screen; lights stay clear
+            if !emissive {
+                c = mix3(c, haze, hk);
             }
 
-            // time-of-day haze toward the top of the screen (aerial perspective)
-            if em < 0.05 {
-                rgb = mix3(rgb, haze, hk);
+            if night_on {
+                let k = halo_k * if emissive { 0.35 } else { 1.0 };
+                c = add3(c, scratch.light_halo[idx], k);
+                c = add3(c, scratch.lamp_halo[idx], halo_k * 0.7);
             }
 
-            // lamp halos glow in the air over everything at street level
-            if ctx.night > 0.3 {
-                let halo = lamp_halo(ctx, p);
-                rgb[0] += halo[0] * night_halo_k;
-                rgb[1] += halo[1] * night_halo_k;
-                rgb[2] += halo[2] * night_halo_k;
-            }
+            rgb.set(idx, c);
+            light.set(
+                idx,
+                if emissive {
+                    emissive_light(col, palette)
+                } else {
+                    [0.0; 3]
+                },
+            );
+        }
+    }
 
-            // ghosts (night), then everything in the air, highest last
-            let gh = ghost(ctx, p);
-            if gh[3] > 0.0 {
-                rgb = mix3(rgb, [gh[0], gh[1], gh[2]], gh[3]);
-                em = em.max(0.45 * gh[3]);
-            }
-
-            let mut b_a = 0.0f32;
-            let mut b_c = [1.0f32; 3];
-            let mut sc = TR;
-            let mut s_em = false;
-            let mut s_alt = 0.0f32;
-            for (k, obj) in sky.iter().take(12).enumerate() {
-                let (c, e) = sky_obj(obj, k, ctx.wall, ctx.dusk, p, sp, &mut b_a, &mut b_c);
-                if c >= 0 {
-                    sc = c;
-                    s_em = e;
-                    s_alt = obj.alt;
+    // Pass 2: night cemetery ghosts, each pixel once.
+    if ctx.night >= 0.55 {
+        let mark = scratch.next_mark(n);
+        let wi = w as i32;
+        let hi = h as i32;
+        let (mut min_i, mut max_i, mut min_j, mut max_j) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for (sx, sy) in [
+            (cam.0, cam.1),
+            (cam.0 + wi, cam.1),
+            (cam.0, cam.1 + hi),
+            (cam.0 + wi, cam.1 + hi),
+        ] {
+            let i = fdiv(sx - 2 * sy, 32);
+            let j = fdiv(-sx - 2 * sy, 32);
+            min_i = min_i.min(i);
+            max_i = max_i.max(i);
+            min_j = min_j.min(j);
+            max_j = max_j.max(j);
+        }
+        for j in (min_j - 2)..=(max_j + 2) {
+            for i in (min_i - 2)..=(max_i + 2) {
+                let ci = ctx.cell_info(i, j);
+                if ci.arch != A_CEMETERY && ci.arch != A_CHAPEL {
+                    continue;
+                }
+                let h_val = hsh2(i, j, 3301, ctx.cfg.seed);
+                if u01(h_val) > 0.28 {
+                    continue;
+                }
+                let u = u01(pcg(h_val));
+                let vis = smoothstep(0.25, 0.6, (ctx.wall * 0.23 + u * TAU).sin())
+                    * smoothstep(0.55, 0.8, ctx.night);
+                if vis <= 0.0 {
+                    continue;
+                }
+                let cc = (16.0 * (i - j) as f32, -8.0 * (i + j + 1) as f32);
+                let gc = (
+                    cc.0 + 4.0 * (ctx.wall * 0.55 + u * 9.0).sin(),
+                    cc.1 + 13.0 + 2.5 * (ctx.wall * 1.7 + u * 5.0).sin(),
+                );
+                let bbox = (
+                    (gc.0 - 6.0).floor() as i32,
+                    (gc.0 + 6.0).ceil() as i32,
+                    (gc.1 - 8.0).floor() as i32,
+                    (gc.1 + 8.0).ceil() as i32,
+                );
+                let Some((px0, px1, py0, py1)) = clip_px(bbox, cam, w, h) else {
+                    continue;
+                };
+                for py in py0..=py1 {
+                    let sy = py + cam.1;
+                    for px in px0..=px1 {
+                        let idx = py as usize * w + px as usize;
+                        if scratch.visit[idx] == mark {
+                            continue;
+                        }
+                        scratch.visit[idx] = mark;
+                        let sx = px + cam.0;
+                        let gh = ghost(ctx, (sx as f32 + 0.5, sy as f32 + 0.5));
+                        if gh[3] > 0.0 {
+                            rgb.set(idx, mix3(rgb.get(idx), [gh[0], gh[1], gh[2]], gh[3]));
+                            light.set(idx, max3(light.get(idx), scale3([0.5, 0.6, 0.8], gh[3])));
+                        }
+                    }
                 }
             }
-            if b_a > 0.0 {
-                rgb = mix3(rgb, b_c, b_a);
-                if b_c[1] > 0.99 && b_c[0] < 0.8 {
-                    em = em.max(0.35 * b_a);
-                }
-            }
-            if sc >= 0 {
-                rgb = lookup_rgb(pal, palette_rgba, sc);
-                em = if s_em { 0.9 } else { 0.0 };
-                // aerial perspective: high flyers sit a little into the haze
-                if !s_em {
-                    rgb = mix3(rgb, haze, hk * 0.5 + smoothstep(150.0, 320.0, s_alt) * 0.28);
-                }
-            }
+        }
+    }
 
-            out_rgba[idx] = [rgb[0], rgb[1], rgb[2], em];
+    // Pass 3: everything in the air, highest last, each pixel once.
+    let boxes: Vec<Option<(i32, i32, i32, i32)>> =
+        sky.iter().map(|obj| clip_px(sky_obj_bbox(obj), cam, w, h)).collect();
+    let mark = scratch.next_mark(n);
+    for bbox in boxes.iter().flatten() {
+        let (px0, px1, py0, py1) = *bbox;
+        for py in py0..=py1 {
+            let sy = py + cam.1;
+            for px in px0..=px1 {
+                let idx = py as usize * w + px as usize;
+                if scratch.visit[idx] == mark {
+                    continue;
+                }
+                scratch.visit[idx] = mark;
+                let sx = px + cam.0;
+                let p = (sx as f32 + 0.5, sy as f32 + 0.5);
+                let mut b_a = 0.0f32;
+                let mut b_c = [1.0f32; 3];
+                let mut sc = TR;
+                let mut s_em = false;
+                let mut s_alt = 0.0f32;
+                for (k, (obj, b)) in sky.iter().zip(&boxes).enumerate() {
+                    let Some((bx0, bx1, by0, by1)) = *b else {
+                        continue;
+                    };
+                    if px < bx0 || px > bx1 || py < by0 || py > by1 {
+                        continue;
+                    }
+                    let (c, e) = sky_obj(obj, k, ctx.wall, ctx.dusk, p, (sx, sy), &mut b_a, &mut b_c);
+                    if c >= 0 {
+                        sc = c;
+                        s_em = e;
+                        s_alt = obj.alt;
+                    }
+                }
+                if b_a > 0.0 {
+                    rgb.set(idx, mix3(rgb.get(idx), b_c, b_a));
+                }
+                if sc >= 0 {
+                    let mut c = palette[sc as usize];
+                    let mut lm = [0.0f32; 3];
+                    if s_em {
+                        let ramp = sc / 5;
+                        lm = scale3(
+                            palette[(ramp * 5 + 3) as usize],
+                            0.35 + 0.16 * (sc - ramp * 5) as f32,
+                        );
+                    } else {
+                        // high flyers sit a little into the haze
+                        let k = hk_of(py as usize) * 0.5 + smoothstep(150.0, 320.0, s_alt) * 0.28;
+                        c = mix3(c, haze, k);
+                    }
+                    let gh = ghost(ctx, p);
+                    if gh[3] > 0.0 {
+                        lm = max3(lm, scale3([0.5, 0.6, 0.8], gh[3]));
+                    }
+                    rgb.set(idx, c);
+                    light.set(idx, lm);
+                }
+            }
         }
     }
 }
@@ -992,474 +1096,96 @@ fn sky_obj_bbox(obj: &SkyObj) -> (i32, i32, i32, i32) {
     }
 }
 
-#[inline]
-fn stamp_lamp_pool(
-    lp: (f32, f32),
-    radius: f32,
-    cam: (i32, i32),
-    w: usize,
-    h: usize,
-    lamp_lv: &mut [u8],
-) {
-    let cx = 16.0 * (lp.0 - lp.1);
-    let cy = -8.0 * (lp.0 + lp.1);
-    let rx = (16.0 * radius * 1.45).ceil() as i32;
-    let ry = (8.0 * radius * 1.45).ceil() as i32;
-    let px0 = (cx.floor() as i32 - rx - cam.0).max(0);
-    let px1 = (cx.ceil() as i32 + rx - cam.0).min(w as i32 - 1);
-    let py0 = (cy.floor() as i32 - ry - cam.1).max(0);
-    let py1 = (cy.ceil() as i32 + ry - cam.1).min(h as i32 - 1);
-    if px0 > px1 || py0 > py1 {
-        return;
-    }
-    let inv_r = 1.0 / radius;
-    for py in py0..=py1 {
-        let sy = py + cam.1;
-        let row = py as usize * w;
-        for px in px0..=px1 {
-            let sx = px + cam.0;
-            let k = sx - 2 * sy;
-            let m = -sx - 2 * sy;
-            let wx = (k as f32 - 0.5) / 32.0;
-            let wz = (m as f32 - 1.5) / 32.0;
-            let intensity = 1.0 - len2(wx - lp.0, wz - lp.1) * inv_r;
-            if intensity <= 0.04 {
-                continue;
-            }
-            let lv = if intensity > 0.58 {
-                2u8
-            } else if intensity > 0.24 || bayer4(sx, sy) < (intensity - 0.04) / 0.20 {
-                1u8
-            } else {
-                0u8
-            };
-            if lv > 0 {
-                let idx = row + px as usize;
-                if lv > lamp_lv[idx] {
-                    lamp_lv[idx] = lv;
-                }
-            }
-        }
-    }
+/// Origin (world pixel) and row length of the cloud noise grid.
+#[derive(Clone, Copy)]
+pub struct CloudGrid {
+    origin: (i32, i32),
+    gw: usize,
 }
 
-fn build_lamp_lv_buffer(
-    ctx: &DrawCtx<'_>,
-    cam: (i32, i32),
-    w: usize,
-    h: usize,
-    lamp_lv: &mut [u8],
-) {
-    lamp_lv.fill(0);
-    let wi = w as i32;
-    let hi = h as i32;
-    let corners = [
-        (cam.0, cam.1),
-        (cam.0 + wi, cam.1),
-        (cam.0, cam.1 + hi),
-        (cam.0 + wi, cam.1 + hi),
-    ];
-    let (mut min_i, mut max_i, mut min_j, mut max_j) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-    for (sx, sy) in corners {
-        let i = fdiv(sx - 2 * sy, 32);
-        let j = fdiv(-sx - 2 * sy, 32);
-        min_i = min_i.min(i);
-        max_i = max_i.max(i);
-        min_j = min_j.min(j);
-        max_j = max_j.max(j);
-    }
-    // Diamond-cull to cells whose lamp pool (max reach ±34 px in x, ±26 px
-    // below / ±10 px above the cell) can overlap the viewport.
-    let s_lo = fdiv(-2 * (cam.1 + hi), 16) - 4;
-    let s_hi = fdiv(-2 * cam.1, 16) + 2;
-    let d_lo = fdiv(cam.0, 16) - 3;
-    let d_hi = fdiv(cam.0 + wi, 16) + 3;
-    for j in (min_j - 2)..=(max_j + 2) {
-        for i in (min_i - 2)..=(max_i + 2) {
-            let s = i + j;
-            let d = i - j;
-            if s < s_lo || s > s_hi || d < d_lo || d > d_hi {
-                continue;
-            }
-            let ci = ctx.cell_info(i, j);
-            if ci.kind == K_ROAD && ci.sidewalk {
-                let dir = ci.road_dir;
-                if (dir == 1 || dir == 2) && ctx.cell_impact_t(&ci) <= ctx.time {
-                    let along = if dir == 1 { i } else { j };
-                    let (side0, side1) = if ci.avenue {
-                        (
-                            if ci.variant == 1 { 0.9 } else { -9.0 },
-                            if ci.variant == 0 { 7.1 } else { -9.0 },
-                        )
-                    } else {
-                        (0.9, 7.1)
-                    };
-                    let ft_opt = if (along & 1) == 0 {
-                        if side0 >= 0.0 {
-                            Some(side0 + 0.6)
-                        } else {
-                            None
-                        }
-                    } else if side1 >= 0.0 {
-                        Some(side1 - 0.6)
-                    } else {
-                        None
-                    };
-                    if let Some(ft) = ft_opt {
-                        let lp = if dir == 1 {
-                            (i as f32 + 1.0 - 4.0 / 8.0, j as f32 + 1.0 - ft / 8.0)
-                        } else {
-                            (i as f32 + 1.0 - ft / 8.0, j as f32 + 1.0 - 4.0 / 8.0)
-                        };
-                        stamp_lamp_pool(lp, 0.72, cam, w, h, lamp_lv);
-                    }
-                }
-            } else if let Some((plp, _, _)) = park_lamp_of(ctx, (i, j)) {
-                stamp_lamp_pool(plp, 0.6, cam, w, h, lamp_lv);
-            }
-        }
-    }
+/// Drifting cloud density over world pixel `(sx, sy)` at wall time `wall`.
+fn cloud_noise(seed: u32, wall: f32, sx: i32, sy: i32) -> f32 {
+    let k = sx - 2 * sy;
+    let m = -sx - 2 * sy;
+    let wx = (k as f32 - 0.5) / 32.0;
+    let wz = (m as f32 - 1.5) / 32.0;
+    vnoise((wx + wall * 0.35) * 0.09, (wz + wall * 0.12) * 0.09, 901, seed) * 0.65
+        + vnoise((wx + wall * 0.5) * 0.25, wz * 0.25, 902, seed) * 0.35
 }
 
+/// Cloud noise on a 4-pixel grid whose nodes sit on world pixels that are
+/// multiples of 4, so a pixel reads the same value whatever the camera does.
 fn build_cloud_grid(
-    ctx: &DrawCtx<'_>,
+    seed: u32,
+    wall: f32,
     cam: (i32, i32),
     w: usize,
     h: usize,
     grid: &mut Vec<f32>,
-) -> usize {
-    let gw = w / 4 + 2;
-    let gh = h / 4 + 2;
+) -> CloudGrid {
+    let origin = (cam.0.div_euclid(4) * 4, cam.1.div_euclid(4) * 4);
+    let gw = (w + 3) / 4 + 2;
+    let gh = (h + 3) / 4 + 2;
     grid.resize(gw * gh, 0.0);
     for gy in 0..gh {
-        let sy = cam.1 + (gy * 4) as i32;
-        let row = gy * gw;
+        let sy = origin.1 + (gy * 4) as i32;
         for gx in 0..gw {
-            let sx = cam.0 + (gx * 4) as i32;
-            let k = sx - 2 * sy;
-            let m = -sx - 2 * sy;
-            let wx = (k as f32 - 0.5) / 32.0;
-            let wz = (m as f32 - 1.5) / 32.0;
-            grid[row + gx] = vnoise(
-                (wx + ctx.wall * 0.35) * 0.09,
-                (wz + ctx.wall * 0.12) * 0.09,
-                901,
-                ctx.cfg.seed,
-            ) * 0.65
-                + vnoise((wx + ctx.wall * 0.5) * 0.25, wz * 0.25, 902, ctx.cfg.seed) * 0.35;
+            let sx = origin.0 + (gx * 4) as i32;
+            grid[gy * gw + gx] = cloud_noise(seed, wall, sx, sy);
         }
     }
-    gw
+    CloudGrid { origin, gw }
 }
 
+/// Whether world pixel `(sx, sy)` lies under a drifting cloud shadow.
 #[inline]
-fn sample_cloud_grid(
-    grid: &[f32],
-    gw: usize,
-    px: usize,
-    py: usize,
-    sx: i32,
-    sy: i32,
-    cloud: f32,
-) -> bool {
-    let gx = px >> 2;
-    let gy = py >> 2;
-    let fx = (px & 3) as f32 * 0.25;
-    let fy = (py & 3) as f32 * 0.25;
-    let r0 = gy * gw + gx;
-    let r1 = r0 + gw;
+fn sample_cloud_grid(grid: &[f32], g: CloudGrid, sx: i32, sy: i32, cloud: f32) -> bool {
+    let lx = (sx - g.origin.0) as usize;
+    let ly = (sy - g.origin.1) as usize;
+    let (gx, gy) = (lx >> 2, ly >> 2);
+    let fx = (lx & 3) as f32 * 0.25;
+    let fy = (ly & 3) as f32 * 0.25;
+    let r0 = gy * g.gw + gx;
+    let r1 = r0 + g.gw;
     let a = grid[r0] + (grid[r0 + 1] - grid[r0]) * fx;
     let b = grid[r1] + (grid[r1 + 1] - grid[r1]) * fx;
-    let cl = a + (b - a) * fy;
+    cloud_covers(a + (b - a) * fy, sx, sy, cloud)
+}
+
+/// Whether cloud density `cl` shades world pixel `(sx, sy)` under cover `cloud`.
+#[inline]
+fn cloud_covers(cl: f32, sx: i32, sy: i32, cloud: f32) -> bool {
     let dith = (((((sx & 3) * 4 + (sy & 3)) * 7) % 16) as f32 / 16.0 - 0.5) * 0.05;
     cl > 0.78 - cloud * 0.22 + dith
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn shade_base_pixel<const HAS_SKY_SH: bool>(
-    ctx: &DrawCtx<'_>,
-    bufs: &SceneBuffers<'_>,
-    px: usize,
-    py: usize,
-    sx: i32,
-    sy: i32,
-    cloud: f32,
-    reflections: bool,
-    sky_sh: i32,
-    lamp_lv_buf: &[u8],
-    cloud_grid: &[f32],
-    cloud_gw: usize,
-) -> i32 {
-    let w = bufs.w;
-    let h = bufs.h;
-    let idx = py * w + px;
-    let sp = (sx, sy);
-    let mut col = bufs.col[idx];
-    let depth = bufs.depth[idx];
-    let flags = bufs.flags[idx];
-    let emissive = emissive_col(col);
-    let water = (flags & FLAG_WATER) != 0 && depth == 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if cloud > 0.01 && !emissive && sample_cloud_grid(cloud_grid, cloud_gw, px, py, sx, sy, cloud) {
-        col = darker(col);
-    }
-    if HAS_SKY_SH && sky_sh > 0 && !emissive {
-        for n in 0..2 {
-            if n < sky_sh {
-                col = darker(col);
-            }
-        }
-    }
-    if ctx.night > 0.3 && !emissive {
-        let mut lamp_lv = lamp_lv_buf[idx] as i32;
-        if (flags & FLAG_BEAM_LV1) != 0 && depth == 1 {
-            let bl = if (flags & FLAG_BEAM_LV2) != 0 { 2 } else { 1 };
-            lamp_lv = lamp_lv.max(bl);
-        }
-        if depth > 1 {
-            lamp_lv = lamp_lv.min(1);
-        }
-        for n in 0..2 {
-            if n < lamp_lv {
-                col = lighter(col);
-            }
-        }
-    }
-    if water && reflections {
-        let mut up = 0usize;
-        for n in 1..=28 {
-            let ny = (py + n).min(h - 1);
-            let qidx = ny * w + px;
-            if !((bufs.flags[qidx] & FLAG_WATER) != 0 && bufs.depth[qidx] == 1) {
-                up = n;
-                break;
-            }
-        }
-        if up > 0 {
-            let wob = (sy as f32 * 0.9 + ctx.wall * 2.3).sin() * 0.8
-                + (sy as f32 * 0.37 - ctx.wall * 1.3).sin() * 0.6;
-            let src_x = (px as i32 + wob.round() as i32).clamp(0, w as i32 - 1) as usize;
-            let src_y = (py + 2 * up - 1).min(h - 1);
-            let ridx = src_y * w + src_x;
-            if bufs.depth[ridx] > 0 {
-                let k = 0.42 * (1.0 - up as f32 / 32.0);
-                if bayer4(sp.0, sp.1) < k {
-                    let rc = bufs.col[ridx];
-                    let r_ramp = (rc.max(0) / 5) as usize;
-                    if emissive_ramp(r_ramp) {
-                        col = rc;
-                    } else if r_ramp == R_OUT || r_ramp == R_ASPH || shade_of(rc) <= 2 {
-                        col = p_col(R_WATER, 1);
-                    } else {
-                        col = darker(rc);
-                    }
+    /// The 4-pixel cloud grid shades the same pixels as evaluating the cloud
+    /// noise at every pixel, over a whole drifting minute.
+    #[test]
+    fn cloud_grid_shades_the_pixels_per_pixel_noise_shades() {
+        let (w, h) = (481usize, 271usize);
+        let mut grid = Vec::new();
+        let (mut shaded, mut wrong) = (0usize, 0usize);
+        for step in 0..60 {
+            let wall = step as f32 * 1.0;
+            let cam = (-240 + step * 7, -900 - step * 3);
+            let g = build_cloud_grid(1337, wall, cam, w, h, &mut grid);
+            for y in 0..h {
+                for x in 0..w {
+                    let (sx, sy) = (cam.0 + x as i32, cam.1 + y as i32);
+                    let exact = cloud_covers(cloud_noise(1337, wall, sx, sy), sx, sy, 0.55);
+                    let fast = sample_cloud_grid(&grid, g, sx, sy, 0.55);
+                    shaded += usize::from(exact);
+                    wrong += usize::from(exact != fast);
                 }
             }
         }
-    }
-    col
-}
-
-/// Fast indexed-palette composite pass for the 256-color `CpuSurface` pipeline.
-///
-/// Applies cloud shadows, sky shadows, street-lamp/headlight lighting steps,
-/// dithered water reflections, night cemetery ghosts, and sky objects (including
-/// contrails and UFO tractor beam) directly into `out_idx` (`0..255`).
-/// Sky shadows, sky objects, and cemetery ghosts are tightly bbox-culled for
-/// lossless O(bbox) cost instead of scanning every screen pixel.
-#[allow(clippy::too_many_arguments)]
-pub fn composite_frame_indexed(
-    ctx: &DrawCtx<'_>,
-    bufs: &SceneBuffers<'_>,
-    cam: (i32, i32),
-    sky: &[SkyObj],
-    cloud: f32,
-    reflections: bool,
-    pal: &PaletteTables,
-    lamp_lv: &mut [u8],
-    cloud_grid: &mut Vec<f32>,
-    out_idx: &mut [u8],
-) {
-    let w = bufs.w;
-    let h = bufs.h;
-    let wi = w as i32;
-    let hi = h as i32;
-    debug_assert_eq!(out_idx.len(), w * h);
-    debug_assert_eq!(lamp_lv.len(), w * h);
-
-    if ctx.night > 0.3 {
-        build_lamp_lv_buffer(ctx, cam, w, h, lamp_lv);
-    }
-    let cloud_gw = if cloud > 0.01 {
-        build_cloud_grid(ctx, cam, w, h, cloud_grid)
-    } else {
-        0
-    };
-
-    // Pass 1: full-screen base shading (fast path when daytime + no clouds + no reflections).
-    if cloud <= 0.01 && ctx.night <= 0.3 && !reflections {
-        for (dst, &c) in out_idx.iter_mut().zip(bufs.col.iter()) {
-            *dst = pal.remap_raw(c);
-        }
-    } else {
-        for py in 0..h {
-            let sy = py as i32 + cam.1;
-            let row = py * w;
-            for px in 0..w {
-                let sx = px as i32 + cam.0;
-                let col = shade_base_pixel::<false>(
-                    ctx,
-                    bufs,
-                    px,
-                    py,
-                    sx,
-                    sy,
-                    cloud,
-                    reflections,
-                    0,
-                    lamp_lv,
-                    cloud_grid,
-                    cloud_gw,
-                );
-                out_idx[row + px] = pal.remap_raw(col);
-            }
-        }
-    }
-
-    // Pass 2: bbox-culled airborne object shadows (`sky_shadow`).
-    let sky_slice = &sky[..sky.len().min(12)];
-    for obj in sky_slice {
-        if let Some((x0, x1, y0, y1)) = sky_shadow_bbox(obj, ctx.shadow) {
-            let px0 = (x0 - cam.0).max(0);
-            let px1 = (x1 - cam.0).min(wi - 1);
-            let py0 = (y0 - cam.1).max(0);
-            let py1 = (y1 - cam.1).min(hi - 1);
-            if px0 > px1 || py0 > py1 {
-                continue;
-            }
-            for py in py0..=py1 {
-                let sy = py + cam.1;
-                let row = py as usize * w;
-                for px in px0..=px1 {
-                    let sx = px + cam.0;
-                    let p = (sx as f32 + 0.5, sy as f32 + 0.5);
-                    let sh = sky_shadow(sky_slice, ctx.shadow, p, (sx, sy));
-                    if sh > 0 {
-                        let col = shade_base_pixel::<true>(
-                            ctx,
-                            bufs,
-                            px as usize,
-                            py as usize,
-                            sx,
-                            sy,
-                            cloud,
-                            reflections,
-                            sh,
-                            lamp_lv,
-                            cloud_grid,
-                            cloud_gw,
-                        );
-                        out_idx[row + px as usize] = pal.remap_raw(col);
-                    }
-                }
-            }
-        }
-    }
-
-    // Pass 3: bbox-culled night cemetery ghosts.
-    if ctx.night >= 0.55 {
-        let corners = [
-            (cam.0, cam.1),
-            (cam.0 + wi, cam.1),
-            (cam.0, cam.1 + hi),
-            (cam.0 + wi, cam.1 + hi),
-        ];
-        let (mut min_i, mut max_i, mut min_j, mut max_j) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-        for (sx, sy) in corners {
-            let i = fdiv(sx - 2 * sy, 32);
-            let j = fdiv(-sx - 2 * sy, 32);
-            min_i = min_i.min(i);
-            max_i = max_i.max(i);
-            min_j = min_j.min(j);
-            max_j = max_j.max(j);
-        }
-        for j in (min_j - 2)..=(max_j + 2) {
-            for i in (min_i - 2)..=(max_i + 2) {
-                let ci = ctx.cell_info(i, j);
-                if ci.arch != A_CEMETERY && ci.arch != A_CHAPEL {
-                    continue;
-                }
-                let h_val = hsh2(i, j, 3301, ctx.cfg.seed);
-                if u01(h_val) > 0.28 {
-                    continue;
-                }
-                let u = u01(pcg(h_val));
-                let vis = smoothstep(0.25, 0.6, (ctx.wall * 0.23 + u * TAU).sin())
-                    * smoothstep(0.55, 0.8, ctx.night);
-                if vis <= 0.0 {
-                    continue;
-                }
-                let cc = (16.0 * (i - j) as f32, -8.0 * (i + j + 1) as f32);
-                let gc = (
-                    cc.0 + 4.0 * (ctx.wall * 0.55 + u * 9.0).sin(),
-                    cc.1 + 13.0 + 2.5 * (ctx.wall * 1.7 + u * 5.0).sin(),
-                );
-                let px0 = ((gc.0 - 6.0).floor() as i32 - cam.0).max(0);
-                let px1 = ((gc.0 + 6.0).ceil() as i32 - cam.0).min(wi - 1);
-                let py0 = ((gc.1 - 8.0).floor() as i32 - cam.1).max(0);
-                let py1 = ((gc.1 + 8.0).ceil() as i32 - cam.1).min(hi - 1);
-                for py in py0..=py1 {
-                    let sy = py + cam.1;
-                    let row = py as usize * w;
-                    for px in px0..=px1 {
-                        let sx = px + cam.0;
-                        let gh = ghost(ctx, (sx as f32 + 0.5, sy as f32 + 0.5));
-                        if gh[3] > 0.0 && bayer4(sx, sy) < gh[3] {
-                            let col = if gh[0] < 0.2 {
-                                p_col(R_OUT, 0)
-                            } else {
-                                p_col(R_LED, 4)
-                            };
-                            out_idx[row + px as usize] = pal.remap_raw(col);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Pass 4: bbox-culled flying objects + contrails / tractor beam (in altitude order).
-    for (k, obj) in sky_slice.iter().enumerate() {
-        let (x0, x1, y0, y1) = sky_obj_bbox(obj);
-        let px0 = (x0 - cam.0).max(0);
-        let px1 = (x1 - cam.0).min(wi - 1);
-        let py0 = (y0 - cam.1).max(0);
-        let py1 = (y1 - cam.1).min(hi - 1);
-        if px0 > px1 || py0 > py1 {
-            continue;
-        }
-        for py in py0..=py1 {
-            let sy = py + cam.1;
-            let row = py as usize * w;
-            for px in px0..=px1 {
-                let sx = px + cam.0;
-                let p = (sx as f32 + 0.5, sy as f32 + 0.5);
-                let mut b_a = 0.0f32;
-                let mut b_c = [1.0f32; 3];
-                let (sc, _) = sky_obj(obj, k, ctx.wall, ctx.dusk, p, (sx, sy), &mut b_a, &mut b_c);
-                if b_a > 0.0 && bayer4(sx, sy) < b_a {
-                    let col = if b_c[1] > 0.99 && b_c[0] < 0.8 {
-                        p_col(R_NEONG, 3)
-                    } else {
-                        p_col(R_WHITE, 4)
-                    };
-                    out_idx[row + px as usize] = pal.remap_raw(col);
-                }
-                if sc >= 0 {
-                    out_idx[row + px as usize] = pal.remap_raw(sc);
-                }
-            }
-        }
+        eprintln!("cloud shadow: {shaded} shaded, {wrong} differ");
+        assert!(shaded > 0);
+        assert_eq!(wrong, 0);
     }
 }

@@ -1,5 +1,4 @@
-//! 1:1 port of `sprites_street` and `sprites_road` from `像素城节拍.html`
-//! (lines 2449–3631): street furniture, shrubs, lamps, wires, traffic signals
+//! Street and road sprites: street furniture, shrubs, lamps, wires, traffic signals
 //! and stop signs, signal-aware platoon traffic, pedestrians, bridges,
 //! railway cutting trains & stations, boats & ice skaters, and airfield
 //! aprons, parked planes, jet bridges, parked cars, and windsocks.
@@ -55,7 +54,7 @@ fn lake_shape(seed: u32, sb: (i32, i32)) -> (f32, f32, f32, f32) {
 }
 
 // ============================================================================
-//  sprites_street.glsl  street furniture by district style, shrubs, traffic
+//  Street furniture by district style, shrubs, traffic
 //  signals and stop signs, and the signal-aware traffic model.
 //  Canonical road frame: along = fs (0..8 per cell), across = ft (0 front edge).
 // ============================================================================
@@ -848,7 +847,7 @@ fn stop_sign(q: (i32, i32), base: (i32, i32)) -> i32 {
 }
 
 // ============================================================================
-//  sprites_road.glsl  street furniture, traffic, pedestrians, bridges.
+//  Street furniture, traffic, pedestrians, bridges.
 //  Written once in a canonical frame (road along x: along = fs, across = ft);
 //  roads along z use the mirrored frame (screen x -> -x-1 swaps fs and ft).
 // ============================================================================
@@ -2470,7 +2469,7 @@ fn draw_air(
                 if !(AIR_PARK0..AIR_PARK1).contains(&ph_v) {
                     continue;
                 }
-                // same airline as the plane the sky layer brought in (sky.js: Sky.airOp)
+                // same airline as the plane the sky layer brought in
                 let cyc =
                     ((ctx.wall + ctx.cfg.air_offset(sb.0, sb.1) * AIR_P) / AIR_P).floor() as i32;
                 li = fmodi(cyc * 7 + sb.0 * 3 + sb.1 * 5, 5) as usize;

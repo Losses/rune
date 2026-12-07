@@ -1,5 +1,5 @@
-//! 1:1 port of `ground.glsl` (and the shared bridge type/seed helpers from
-//! `sprites_road.glsl`) from `像素城节拍.html`.
+//! The isometric terrain layer and the bridge type and seed helpers it shares
+//! with the road sprites.
 //!
 //! Renders the isometric terrain layer under every sprite: natural biomes,
 //! cast shadows, streams/lakes with fish & ice, bridges, railway cuttings,
@@ -351,8 +351,7 @@ fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -
     }
     let frozen = if (g.ci.extra & 2) != 0 {
         // Decide frozen state once per lake from smooth macro climate at the lake center
-        // (fixes the original's high-frequency per-tile jitter that made lakes randomly
-        // freeze and thaw across adjacent tiles).
+        // so adjacent tiles of one lake never freeze and thaw independently.
         let sb = WorldConfig::super_of(g.cell.0, g.cell.1);
         let lx = sb.0 as f32 * 16.0 + 9.0 + (r01(sb.0, sb.1, 2802, ctx.cfg.seed) - 0.5) * 2.0;
         let ly = sb.1 as f32 * 16.0 + 9.0 + (r01(sb.0, sb.1, 2803, ctx.cfg.seed) - 0.5) * 2.0;
@@ -894,11 +893,48 @@ fn walk_surface(g: Gs, sp: (i32, i32), nat: Nat, edge: bool) -> i32 {
     p_col(ramp, 3)
 }
 
+/// Seconds a lot takes to bloom after it is built.
+const BLOOM_S: f32 = 0.6;
+/// The ground of a lot changes from this many seconds before impact (the
+/// shadow of a falling wonder) ...
+const BUILD_FROM: f32 = -0.75;
+/// ... until this many seconds after (the ring round a landed wonder; dust and
+/// flowers settle sooner).
+const BUILD_UNTIL: f32 = 0.9;
+
+/// What a lot's ground shows at a given time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LotPhase {
+    /// Nothing falls on it yet.
+    Bare,
+    /// A shadow falling onto it, dust settling, flowers opening.
+    Building,
+    /// Built and in full bloom.
+    Settled,
+    /// Never drawn.
+    Unknown,
+}
+
+/// The phase of a lot built at `impact_t`, at song time `now`. The ground of a
+/// lot only changes while it is [`LotPhase::Building`] and between phases.
+pub fn lot_phase(impact_t: f32, now: f32) -> LotPhase {
+    let age = now - impact_t;
+    if age.is_nan() {
+        LotPhase::Unknown
+    } else if age < BUILD_FROM {
+        LotPhase::Bare
+    } else if age < BUILD_UNTIL {
+        LotPhase::Building
+    } else {
+        LotPhase::Settled
+    }
+}
+
 fn lot_surface(ctx: &DrawCtx<'_>, g: Gs, sp: (i32, i32), nat: Nat, edge: bool) -> i32 {
     let ci = g.ci;
     let urban = ci.urbanity > 0.52;
     let age = ctx.time - ctx.cell_impact_t(&ci);
-    let bloom = (age / 0.6).clamp(0.0, 1.0);
+    let bloom = (age / BLOOM_S).clamp(0.0, 1.0);
     // footprint in plan for plot markers / shadows of falling objects
     let an = (
         g.cell.0 + ci.anchor_off.0 as i32,

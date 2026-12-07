@@ -121,7 +121,7 @@ impl Timeline {
 
         if let Some(ch) = chart {
             let from = self.last_chart_t.max(now - 0.5);
-            // Match original `pumpFile` 12s lookahead so `CAT_WONDER` (window = 96)
+            // 12 s lookahead so `CAT_WONDER` (window = 96)
             // always finds its target accent well before entering the viewport.
             let to = now + 12.0;
             if to > from + 0.05 {
@@ -420,7 +420,7 @@ const AIR_PARK0: f32 = 38.0;
 const AIR_PARK1: f32 = 58.0;
 const LIVERIES: [usize; 5] = [R_FRED, R_FBLU, R_PINE, R_AUTUMN, R_TURQ];
 
-/// Exact 1:1 airport arrival keyframes from `sky.js` (`ARR_KF`):
+/// Airport arrival keyframes:
 /// `(t, x, z, heading_deg, alt_px, ease)` (`0` linear, `1` decel, `2` accel).
 const ARR_KF: [(f32, f32, f32, f32, f32, u8); 11] = [
     (0.0, -28.0, 9.5, 0.0, 120.0, 0),
@@ -436,7 +436,7 @@ const ARR_KF: [(f32, f32, f32, f32, f32, u8); 11] = [
     (38.0, 6.0, 5.5, -90.0, 0.0, 0),
 ];
 
-/// Exact 1:1 airport departure keyframes from `sky.js` (`DEP_KF`).
+/// Airport departure keyframes.
 const DEP_KF: [(f32, f32, f32, f32, f32, u8); 14] = [
     (58.0, 6.0, 5.5, -90.0, 0.0, 0),
     (61.0, 6.0, 6.9, -90.0, 0.0, 0),

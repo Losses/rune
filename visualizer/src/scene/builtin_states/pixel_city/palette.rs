@@ -1,19 +1,9 @@
-//! 65-ramp × 5-shade OKLab palette compressed to 256 lossless-feeling entries,
-//! plus Bellamy-style time-of-day (`local_time`) grading.
-//!
-//! Layout of the 256-entry palette:
-//! - `0..226`: 59 non-emissive ramps (295 base shades) merged greedily by OKLab
-//!   perceptual distance into 226 entries.
-//! - `226..256`: 6 emissive ramps (`LIGHT`, `NEON`, `NEONC`, `NEONG`, `SIGR`,
-//!   `LED`, 30 entries) preserved 1:1 so the GPU shader detects emissive pixels
-//!   with a single comparison (`idx >= 226.0`) and zero extra flag bits.
+//! 63-ramp × 5-shade OKLab palette (`ramp * 5 + shade`, 315 entries) plus
+//! Bellamy-style time-of-day (`local_time`) grading.
 
 use std::sync::OnceLock;
 
-/// First palette index reserved for emissive ramps (`226..=255`).
-pub const EMISSIVE_START: u8 = 226;
-
-// Ramp IDs matching the design draft's `RAMP_DEFS` order.
+// Ramp IDs, in `RAMP_DEFS` order.
 pub const R_OUT: usize = 0;
 pub const R_GRASS: usize = 1;
 pub const R_GRASSDRY: usize = 2;
@@ -235,15 +225,12 @@ struct PaletteEntry {
     pale: bool,
 }
 
-/// Precomputed 256-color OKLab palette table shared across all instances.
-#[allow(dead_code)]
+/// Number of palette entries: one per `ramp * 5 + shade`.
+pub const PALETTE_LEN: usize = RAMP_COUNT * 5;
+
+/// Base OKLab entries of every ramp shade, shared across all instances.
 pub struct PaletteTables {
-    /// Maps `(ramp * 5 + shade)` (`0..315`) -> `u8` index in `0..256`.
-    remap: [u8; RAMP_COUNT * 5],
-    /// Base OKLab entries for each of the 256 compressed slots.
-    entries: [PaletteEntry; 256],
-    /// One shade darker for shadows / cloud darkening.
-    pub darker: [u8; 256],
+    entries: [PaletteEntry; PALETTE_LEN],
 }
 
 fn srgb2lin(c: f32) -> f32 {
@@ -325,13 +312,6 @@ fn gen_ramp(hex: u32) -> [[f32; 3]; 5] {
     out
 }
 
-fn lab_dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dl = a[0] - b[0];
-    let da = a[1] - b[1];
-    let db = a[2] - b[2];
-    dl * dl + da * da + db * db
-}
-
 impl PaletteTables {
     pub fn global() -> &'static Self {
         static TABLES: OnceLock<PaletteTables> = OnceLock::new();
@@ -339,132 +319,36 @@ impl PaletteTables {
     }
 
     fn build() -> Self {
-        // 1. Expand all 63 ramps x 5 shades = 315 raw entries.
-        let mut raw = Vec::with_capacity(RAMP_COUNT * 5);
+        let mut entries = [PaletteEntry {
+            lab: [0.0; 3],
+            shade: 0,
+            emissive: false,
+            pale: false,
+        }; PALETTE_LEN];
         for (ramp_idx, (def, emissive, pale)) in RAMP_DEFS.iter().enumerate() {
             let labs = match *def {
                 RampDef::Gen(hex) => gen_ramp(hex),
-                RampDef::Explicit(hexes) => [
-                    rgb2lab(hex2rgb(hexes[0])),
-                    rgb2lab(hex2rgb(hexes[1])),
-                    rgb2lab(hex2rgb(hexes[2])),
-                    rgb2lab(hex2rgb(hexes[3])),
-                    rgb2lab(hex2rgb(hexes[4])),
-                ],
+                RampDef::Explicit(hexes) => hexes.map(|hex| rgb2lab(hex2rgb(hex))),
             };
             for (shade, lab) in labs.into_iter().enumerate() {
-                raw.push((
-                    ramp_idx * 5 + shade,
-                    PaletteEntry {
-                        lab,
-                        shade: shade as u8,
-                        emissive: *emissive,
-                        pale: *pale,
-                    },
-                ));
+                entries[ramp_idx * 5 + shade] = PaletteEntry {
+                    lab,
+                    shade: shade as u8,
+                    emissive: *emissive,
+                    pale: *pale,
+                };
             }
         }
-
-        // 2. Partition into non-emissive (285 entries -> 226 slots) and emissive (30 -> 226..256).
-        let mut non_emis: Vec<(Vec<usize>, PaletteEntry)> = Vec::new();
-        let mut emis: Vec<(usize, PaletteEntry)> = Vec::new();
-        for (orig_id, entry) in raw {
-            if entry.emissive {
-                emis.push((orig_id, entry));
-            } else {
-                non_emis.push((vec![orig_id], entry));
-            }
-        }
-        debug_assert_eq!(emis.len(), 30);
-
-        // Greedily merge closest OKLab pairs among non-emissive entries (same pale flag preferred).
-        let target_non_emis = EMISSIVE_START as usize;
-        while non_emis.len() > target_non_emis {
-            let mut best_d = f32::MAX;
-            let mut best_pair = (0usize, 1usize);
-            for i in 0..non_emis.len() {
-                for j in (i + 1)..non_emis.len() {
-                    let mut d = lab_dist2(non_emis[i].1.lab, non_emis[j].1.lab);
-                    if non_emis[i].1.pale != non_emis[j].1.pale {
-                        d += 0.002;
-                    }
-                    if d < best_d {
-                        best_d = d;
-                        best_pair = (i, j);
-                    }
-                }
-            }
-            let (i, j) = best_pair;
-            let (ids_j, ent_j) = non_emis.swap_remove(j);
-            let n_i = non_emis[i].0.len() as f32;
-            let n_j = ids_j.len() as f32;
-            let tot = n_i + n_j;
-            for k in 0..3 {
-                non_emis[i].1.lab[k] = (non_emis[i].1.lab[k] * n_i + ent_j.lab[k] * n_j) / tot;
-            }
-            non_emis[i].1.shade =
-                ((non_emis[i].1.shade as f32 * n_i + ent_j.shade as f32 * n_j) / tot).round() as u8;
-            non_emis[i].0.extend(ids_j);
-        }
-
-        let mut remap = [0u8; RAMP_COUNT * 5];
-        let mut entries = [PaletteEntry {
-            lab: [0.0; 3],
-            shade: 2,
-            emissive: false,
-            pale: false,
-        }; 256];
-
-        for (slot, (ids, entry)) in non_emis.into_iter().enumerate() {
-            entries[slot] = entry;
-            for orig in ids {
-                remap[orig] = slot as u8;
-            }
-        }
-        for (offset, (orig_id, entry)) in emis.into_iter().enumerate() {
-            let slot = EMISSIVE_START as usize + offset;
-            entries[slot] = entry;
-            remap[orig_id] = slot as u8;
-        }
-
-        // Precompute darker shade transitions per compressed slot.
-        let mut darker = [0u8; 256];
-        for (i, slot) in darker.iter_mut().enumerate() {
-            *slot = i as u8;
-        }
-        for r in 0..RAMP_COUNT {
-            for s in 1..5 {
-                let idx = remap[r * 5 + s] as usize;
-                darker[idx] = remap[r * 5 + (s - 1)];
-            }
-        }
-
-        Self {
-            remap,
-            entries,
-            darker,
-        }
+        Self { entries }
     }
 
-    #[inline]
-    #[allow(dead_code)]
-    pub fn pc(&self, ramp: usize, shade: usize) -> u8 {
-        self.remap[ramp.min(RAMP_COUNT - 1) * 5 + shade.min(4)]
-    }
-
-    /// Map a raw `ramp * 5 + shade` index (`0..315`) from 1:1 ported sprite
-    /// functions into the 256-color compressed palette (`0..255`).
-    #[inline]
-    pub fn remap_raw(&self, raw: i32) -> u8 {
-        self.remap[(raw.clamp(0, (RAMP_COUNT * 5 - 1) as i32)) as usize]
-    }
-
-    /// Grade all 256 entries in OKLab for the given time of day (`A = 255`).
-    pub fn grade_rgba(&self, tod: TimeOfDay, out: &mut [[u8; 4]; 256]) {
+    /// Grade every entry in OKLab for the given time of day. Each colour is
+    /// is rounded to 8 bits and stored as `0..=1`.
+    pub fn grade_rgb(&self, tod: TimeOfDay, out: &mut [[f32; 3]; PALETTE_LEN]) {
         let night = tod.night;
         let dusk = tod.dusk;
         let dawn = tod.dawn;
-        for (i, entry) in self.entries.iter().enumerate() {
+        for (entry, slot) in self.entries.iter().zip(out.iter_mut()) {
             let [mut l, mut a, mut b] = entry.lab;
             if !entry.emissive {
                 let k = entry.shade;
@@ -482,12 +366,7 @@ impl PaletteTables {
                 l = (l * (1.0 + 0.04 * night)).min(1.0);
             }
             let rgb = lab2rgb([l, a, b]);
-            out[i] = [
-                (rgb[0] * 255.0 + 0.5) as u8,
-                (rgb[1] * 255.0 + 0.5) as u8,
-                (rgb[2] * 255.0 + 0.5) as u8,
-                255,
-            ];
+            *slot = rgb.map(|c| (c * 255.0 + 0.5).floor() / 255.0);
         }
     }
 }
@@ -545,19 +424,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_preserves_emissive_slots_and_low_oklab_error() {
+    fn emissive_ramps_brighten_at_night_and_the_rest_darkens() {
         let pal = PaletteTables::global();
+        let mut day = [[0.0f32; 3]; PALETTE_LEN];
+        let mut night = [[0.0f32; 3]; PALETTE_LEN];
+        pal.grade_rgb(TimeOfDay::default(), &mut day);
+        pal.grade_rgb(
+            TimeOfDay {
+                night: 1.0,
+                ..TimeOfDay::default()
+            },
+            &mut night,
+        );
+        let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
         for r in [R_LIGHT, R_NEON, R_NEONC, R_NEONG, R_SIGR, R_LED] {
-            for s in 0..5 {
-                assert!(
-                    pal.pc(r, s) >= EMISSIVE_START,
-                    "emissive ramp {r} shade {s} must stay in emissive range"
-                );
-            }
+            let i = r * 5 + 4;
+            assert!(luma(night[i]) >= luma(day[i]), "emissive ramp {r} must stay lit");
         }
-        let mut rgba = [[0u8; 4]; 256];
-        pal.grade_rgba(TimeOfDay::default(), &mut rgba);
-        assert!(rgba.iter().all(|px| px[3] == 255));
+        let grass = R_GRASS * 5 + 2;
+        assert!(luma(night[grass]) < luma(day[grass]) * 0.7);
+        // Every graded channel is an 8-bit value.
+        assert!(day.iter().flatten().all(|&c| (c * 255.0 - (c * 255.0).round()).abs() < 1e-4));
     }
 
     #[test]

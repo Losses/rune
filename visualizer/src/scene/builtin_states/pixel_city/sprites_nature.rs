@@ -1,4 +1,4 @@
-//! 1:1 port of `sprites_tree` and `sprites_nature` from `像素城节拍.html`.
+//! Trees and nature sprites.
 //!
 //! Covers all 16 procedural tree species (with wind sway and seasonal leaf
 //! palettes), flower beds, parks (fountains, statues, gazebos, benches, lamps),
@@ -22,7 +22,7 @@ fn fpt_i(fs: f32, ft: f32) -> (i32, i32) {
     (v.0 as i32, v.1 as i32)
 }
 
-// ---------------------------------------------------------------- sprites_tree.glsl
+// ---------------------------------------------------------------- trees
 
 fn leaf_ramp(biome: u8, s: u32, slot: u32, season: f32) -> usize {
     let r = sr(s, 200 + slot);
@@ -501,7 +501,7 @@ pub fn draw_tree(
     TR
 }
 
-// ---------------------------------------------------------------- sprites_nature.glsl
+// ---------------------------------------------------------------- nature
 
 /// Slot positions inside a cell (steps).
 #[inline]

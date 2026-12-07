@@ -272,7 +272,7 @@ fn stretch(v: f32) -> f32 {
     ((v - 0.5) * 2.7 + 0.5).clamp(0.0, 1.0)
 }
 
-/// Stream query result matching `struct SQ` in `common.glsl`.
+/// Stream query result.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub struct StreamQuery {
