@@ -1448,7 +1448,8 @@ async fn sh15_three_hub_concurrent_push_obeys_backend_capabilities() -> Result<(
         let started = Instant::now();
         let namespace = Uuid::new_v4();
         let (_fixture, session) = real_share(backend).await;
-        let seed_library = support::SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+        // File-backed: a replaced pool connection reopens an in-memory DB empty (no sync_meta at close).
+        let seed_library = support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()).await?;
         let seed_hub = worker_hub_on_share(namespace, session.clone(), seed_library).await?;
         let seed_replica = seed_hub.library.peer.identity().await?.replica;
         if let Err(error) = wait_for_replica_head(&*session.store, seed_replica).await {
@@ -1467,7 +1468,7 @@ async fn sh15_three_hub_concurrent_push_obeys_backend_capabilities() -> Result<(
             .await?;
         let mut hubs = vec![seed_hub];
         for _ in 1..3 {
-            let library = support::SqlLibrary::new(namespace, Uuid::new_v4()).await?;
+            let library = support::SqlLibrary::new_persistent(namespace, Uuid::new_v4()).await?;
             hubs.push(worker_hub_on_share(namespace, session.clone(), library).await?);
         }
         let seed_wait_started = Instant::now();
