@@ -2832,8 +2832,7 @@ pub fn eval_water_dynamic(
     let p = (q.0 as f32 + 0.5, q.1 as f32 + 0.5);
     let mut water_checked = false;
     let mut water = false;
-    for i in 0..plan.n_objs {
-        let o = &plan.objs[i];
+    for o in &plan.objs[..plan.n_objs] {
         if q.0 < o.qx0 || q.0 > o.qx1 || q.1 < o.qy0 || q.1 > o.qy1 {
             continue;
         }
