@@ -40,7 +40,7 @@
   "@iCloudDrive": {
     "description": "The Files app location for folders in iCloud Drive, shown as the start of a library's location."
   },
-  "bsodBody": "本再生機問題発生、再起動必要。客様個人情報尊重、情報一切収集否。",
+  "bsodBody": "本再生機問題発生、再起動必要。客様個人情報尊重、情報一切不収集。",
   "@bsodBody": {
     "description": "On the blue screen interface, this explains to the user that the software has encountered a fatal error. The second sentence humorously addresses the widespread privacy concerns in modern software engineering. Feel free to keep it playful."
   },
@@ -106,7 +106,7 @@
   },
   "productId": "製品識別番号",
   "@productId": {},
-  "youMayBeAVictimOfGenuineSoftware": "貴方正銘被害者可能性存在。",
+  "youMayBeAVictimOfGenuineSoftware": "貴方正真正銘被害者可能性存在。",
   "@youMayBeAVictimOfGenuineSoftware": {
     "description": "This phrase is an Easter egg, satirizing how anti-piracy measures often make the experience worse for legitimate users than for those using pirated versions. Feel free to keep it playful."
   },
@@ -130,7 +130,7 @@
   },
   "performanceLevel": "性能水準",
   "@performanceLevel": {},
-  "performanceLevelSubtitle": "並行作業数選択肢下。",
+  "performanceLevelSubtitle": "並行作業数選択下。",
   "@performanceLevelSubtitle": {},
   "performance": "性能優先",
   "@performance": {
@@ -170,7 +170,7 @@
   "@addToQueue": {
     "description": "An entry in the context menu. Pressing this entry will add the corresponding track or album to the playback queue."
   },
-  "addToQueueSubtitle": "新曲何様再生予定追加。",
+  "addToQueueSubtitle": "新曲、如何再生予定追加。",
   "@addToQueueSubtitle": {},
   "playNext": "次再生",
   "@playNext": {
@@ -184,7 +184,7 @@
   "@middleClickAction": {
     "description": "A title in the settings interface controlling the behavior when the user middle-clicks a track or album."
   },
-  "middleClickActionSubtitle": "曲及選集中押際実行動作。",
+  "middleClickActionSubtitle": "曲或選集、中押時実行動作。",
   "@middleClickActionSubtitle": {},
   "startPlaying": "再生開始",
   "@startPlaying": {
@@ -250,11 +250,11 @@
   },
   "brandingAnimationSubtitle": "Rune 起動時商標動画再生。",
   "@brandingAnimationSubtitle": {},
-  "thisMightTakeAFewMinutes": "本処理数分掛事有。",
+  "thisMightTakeAFewMinutes": "本処理、所要時間数分。",
   "@thisMightTakeAFewMinutes": {
     "description": "Title on the scanning wait screen, reminding users to be patient."
   },
-  "tracksFound": "曲見狩成功",
+  "tracksFound": "曲発見",
   "@tracksFound": {
     "description": "Prompt text on the scanning wait screen, informing users how many tracks have been scanned."
   },
@@ -350,11 +350,11 @@
   "@cancel": {
     "description": "An action button in the modal that closes the modal without making changes."
   },
-  "noRecommendation": "御薦無",
+  "noRecommendation": "推奨無",
   "@noRecommendation": {
     "description": "An entry in the Mix edit modal dropdown. Selecting this option indicates the user's intent not to base recommendations on query results."
   },
-  "basedOnAll": "全基混成",
+  "basedOnAll": "全体基準",
   "@basedOnAll": {
     "description": "An entry in the Mix edit modal dropdown. Selecting this option recommends similar tracks based on the entire set of query results."
   },
@@ -388,7 +388,7 @@
   "@lastModified": {
     "description": "An entry in the Mix edit modal dropdown. This option allows users to sort by the last modified time of file metadata."
   },
-  "duration": "長",
+  "duration": "時長",
   "@duration": {
     "description": "An entry in the Mix edit modal dropdown. This option allows users to sort by audio length."
   },
@@ -396,7 +396,7 @@
   "@timesPlayedThrough": {
     "description": "An entry in the Mix edit modal dropdown. This option allows users to sort by the number of times audio has been played through completely."
   },
-  "timesSkipped": "飛上回数",
+  "timesSkipped": "跳過回数",
   "@timesSkipped": {
     "description": "An entry in the Mix edit modal dropdown. This option allows users to sort by the number of times audio has been skipped."
   },
@@ -404,11 +404,11 @@
   "@pickDirectory": {
     "description": "Button prompt text in the Mix edit modal. Pressing this button opens a modal to guide users in selecting a directory."
   },
-  "oneDirectory": "1 着格納場所",
+  "oneDirectory": "格納場所 1 件",
   "@oneDirectory": {
     "description": "Status text indicating one directory has been selected."
   },
-  "manyDirectories": "{count} 着格納場所",
+  "manyDirectories": "格納場所 {count} 件",
   "@manyDirectories": {
     "description": "Status text indicating multiple directories have been selected.",
     "placeholders": {
@@ -457,11 +457,11 @@
   "@liked": {
     "description": "A title for an entry in the modal settings options, informing users that the following options filter tracks marked as 'liked' by the user."
   },
-  "noRoamingCollection": "漫奏開始出来不可。選集内曲解析未然。",
+  "noRoamingCollection": "漫奏開始不可。選集内曲未解析。",
   "@noRoamingCollection": {},
-  "noRoamingTrack": "漫奏開始出来不可。此曲解析未然。",
+  "noRoamingTrack": "漫奏開始不可。此曲未解析。",
   "@noRoamingTrack": {},
-  "noAnalysisScanning": "{baseMessage} 資料集検査中為、解析実行出来不可。",
+  "noAnalysisScanning": "{baseMessage} 資料集検査中為、解析実行不可。",
   "@noAnalysisScanning": {
     "placeholders": {
       "baseMessage": {
@@ -477,7 +477,7 @@
       }
     }
   },
-  "noAnalysisDefault": "{baseMessage} 最良体験為資料集解析仕手下。",
+  "noAnalysisDefault": "{baseMessage} 最良体験為、資料集解析下。",
   "@noAnalysisDefault": {
     "placeholders": {
       "baseMessage": {
@@ -485,7 +485,7 @@
       }
     }
   },
-  "notReady": "準備未然",
+  "notReady": "準備未完了",
   "@notReady": {
     "description": "Modal title indicating that tracks haven't been analyzed and recommendations can't be made."
   },
@@ -517,15 +517,15 @@
   "@analyzing": {
     "description": "Button prompt text in the settings interface, indicating the media library is currently being analyzed."
   },
-  "tryCreatingYourOwnCollection": "独自選集作成仕手見下",
+  "tryCreatingYourOwnCollection": "独自選集作成試下",
   "@tryCreatingYourOwnCollection": {
     "description": "Text displayed on a blank page in the Collection view, suggesting users create a new collection."
   },
   "theseActionsMayHelp": "以下行動問題解決役立可能性有",
   "@theseActionsMayHelp": {},
-  "tryScanningNewFiles": "新資料検査試見下",
+  "tryScanningNewFiles": "新資料検査試下",
   "@tryScanningNewFiles": {},
-  "noCollectionFound": "選集見狩未然",
+  "noCollectionFound": "選集未発見",
   "@noCollectionFound": {},
   "noItemsInPlaylist": "再生一覧表項目無",
   "@noItemsInPlaylist": {},
@@ -593,7 +593,7 @@
   "@disable": {
     "description": "Radio button prompt text in the settings interface, indicating a feature is not enabled."
   },
-  "noTracksFound": "曲見狩未然",
+  "noTracksFound": "曲未発見",
   "@noTracksFound": {},
   "library": "資料集",
   "@library": {
@@ -643,7 +643,7 @@
   "@resetLibraryQuestion": {
     "description": "Modal title asking users if they want to reset the library."
   },
-  "resetLibrarySubtitle": "資料集初期化為、履歴消去、配信型資料集為本機保存再生一覧表、調和構成、良亦永久削除。既存資料影響無。実行可？",
+  "resetLibrarySubtitle": "資料集初期化時、履歴消去、配信型資料集為本機保存再生一覧表、調和構成、良亦被永久削除。既存資料影響皆無。実行可？",
   "@resetLibrarySubtitle": {},
   "unavailable": "利用不可",
   "@unavailable": {
@@ -691,7 +691,7 @@
   "@removeMixTitle": {
     "description": "Modal title informing users they are about to delete a Mix, a type of smart playlist. Do not confuse with 'remix'."
   },
-  "removeMixSubtitle": "此調和構成削除済、復元不可。削除可？",
+  "removeMixSubtitle": "此調和構成削除後、永久復元不可。覚悟有？",
   "@removeMixSubtitle": {},
   "delete": "削除",
   "@delete": {
@@ -701,13 +701,13 @@
   "@removePlaylistTitle": {
     "description": "Modal title informing users they are about to delete a playlist."
   },
-  "removePlaylistSubtitle": "此再生一覧表削除済、復元出来不可。本当削除？",
+  "removePlaylistSubtitle": "此再生一覧表削除後、永久復元不可。本当削除？",
   "@removePlaylistSubtitle": {},
   "cancelTaskTitle": "作業中止",
   "@cancelTaskTitle": {
     "description": "Modal title informing users they are about to cancel a task."
   },
-  "cancelTaskSubtitle": "此作業中止為、現在進行状態停止。本当中止？",
+  "cancelTaskSubtitle": "此作業中止時、現在進行状態停止。本当中止？",
   "@cancelTaskSubtitle": {},
   "cancelTask": "作業中止",
   "@cancelTask": {
@@ -767,13 +767,13 @@
   "@removeLogTitle": {
     "description": "Modal title informing users they are about to delete a log."
   },
-  "removeLogSubtitle": "此記録削除済、復元出来不可。本当削除？",
+  "removeLogSubtitle": "此記録削除後、永久復元不可。本当削除？",
   "@removeLogSubtitle": {},
   "clearLogTitle": "全部記録削除",
   "@clearLogTitle": {
     "description": "Modal title informing users they are about to delete all logs."
   },
-  "clearLogSubtitle": "全部記録削除済、復元出来不可。本当削除？",
+  "clearLogSubtitle": "全記録削除後、永久復元不可。本当削除？",
   "@clearLogSubtitle": {},
   "deleteAll": "全部削除",
   "@deleteAll": {
@@ -872,11 +872,11 @@
   "@evaluationMode": {
     "description": "Title of the evaluation mode modal"
   },
-  "evaluationModeContent1": "Rune 無料麦酒否。正銘許可各商店購入行御願致。",
+  "evaluationModeContent1": "Rune 非無料麦酒。正真正銘許可、各商店御購入御願致。",
   "@evaluationModeContent1": {
     "description": "Content of the evaluation mode modal"
   },
-  "evaluationModeContent2": "認証済使用者商店通自動更新受卦事、更開発者直接新機能提案行特権有。",
+  "evaluationModeContent2": "認証済使用者、経由商店自動更新受取可、更開発者直接新機能提案特権有。",
   "@evaluationModeContent2": {
     "description": "Content of the evaluation mode modal"
   },
@@ -896,7 +896,7 @@
   "@mysteriousModalTitle": {
     "description": "The title of a modal"
   },
-  "mysteriousModalContent": "何不思議仕掛作動差様。部屋構造変化、新探索可場所現。",
+  "mysteriousModalContent": "貴方、何不思議仕掛作動模様。部屋構造変化、新探索可能場所出現。",
   "@mysteriousModalContent": {
     "description": "The content of a modal"
   },
@@ -908,7 +908,7 @@
   "@libraryMode": {
     "description": "The title of a modal, which guides user to select where to store the database"
   },
-  "libraryModeSubtitle": "資料集付少詳教下。貴方資料保存先何処？",
+  "libraryModeSubtitle": "関資料集、少詳細御教示下。貴方資料保存先何処？",
   "@libraryModeSubtitle": {
     "description": "The subtitle of a modal, which guides user to select where to store the database"
   },
@@ -916,7 +916,7 @@
   "@portableMode": {
     "description": "One candidate library mode for users"
   },
-  "portableModeSubtitle": "貴方資料索引資料保管場所同場所保存了承。",
+  "portableModeSubtitle": "貴方資料索引、資料保管場所同所謹保存。",
   "@portableModeSubtitle": {
     "description": "The subtitle of the candidate library mode for users"
   },
@@ -924,7 +924,7 @@
   "@localMode": {
     "description": "One candidate library mode for users"
   },
-  "localModeSubtitle": "貴方資料索引 Rune 設定保存先保存了承。",
+  "localModeSubtitle": "貴方資料索引、Rune 設定保存先謹保存。",
   "@localModeSubtitle": {
     "description": "The subtitle of the candidate library mode for users"
   },
@@ -948,7 +948,7 @@
   "@register": {
     "description": "Title of the register tile in the settings page"
   },
-  "evaluationModeContent4": "下記商店中鍵音楽購入為事出、登録証明使用出来。「登録」押、認証済使用者確認仕手下。",
+  "evaluationModeContent4": "下記商店鍵音楽御購入後、登録証明使用可能。「登録」押下、認証済使用者確認下。",
   "@evaluationModeContent4": {
     "description": "Content of the evaluation mode modal"
   },
@@ -976,7 +976,7 @@
   "@registerInvalid": {
     "description": "The title of the invalid register key modal"
   },
-  "registerInvalidSubtitle": "提供去鍵音楽無効。鍵音楽確認、再度試下。",
+  "registerInvalidSubtitle": "被提供鍵音楽無効。鍵音楽確認、再度試下。",
   "@registerInvalidSubtitle": {
     "description": "The content of the invalid register key modal"
   },
@@ -988,7 +988,7 @@
   "@importM3u8AmbiguousPaths": {
     "description": "The heading of the ambiguous playlist entries in the partially import success modal."
   },
-  "importM3u8NotFoundPaths": "見狩無",
+  "importM3u8NotFoundPaths": "未発見",
   "@importM3u8NotFoundPaths": {
     "description": "The heading of the unmatched playlist entries in the partially import success modal."
   },
@@ -996,7 +996,7 @@
   "@importM3u8Success": {
     "description": "The title of the partially import success modal"
   },
-  "importM3u8SuccessSubtitle": "曲取込完了、一部曲見狩無。",
+  "importM3u8SuccessSubtitle": "曲取込完了、但一部曲未発見。",
   "@importM3u8SuccessSubtitle": {
     "description": "The content of the partially import success modal"
   },
@@ -1028,7 +1028,7 @@
   "@mixWithOthersSubtitle": {
     "description": "Settings description of an entry in the playback settings page"
   },
-  "considerPurchase": "是非正銘許可御求下。",
+  "considerPurchase": "是非正真正銘許可御求下。",
   "@considerPurchase": {
     "description": "Notice in the about page, guiding user to purchase a license"
   },
@@ -1038,7 +1038,7 @@
   },
   "lyricsSubtitle": "歌詞全文表示。",
   "@lyricsSubtitle": {},
-  "onlineServices": "通信回線通業務",
+  "onlineServices": "通信回線経由業務",
   "@onlineServices": {
     "description": "A chapter title in the playback settings page."
   },
@@ -1096,7 +1096,7 @@
   "@confirmLogoutTitle": {
     "description": "Title for the logout confirmation dialog."
   },
-  "confirmLogoutSubtitle": "本当離脱？本機保存去認証情報全削除去。",
+  "confirmLogoutSubtitle": "本当離脱？本機保存認証情報、全被削除。",
   "@confirmLogoutSubtitle": {
     "description": "Subtitle for the logout confirmation dialog."
   },
@@ -1160,7 +1160,7 @@
   "@editDeviceInformation": {
     "description": "Appears in device settings. Refers to details shown to other users during scanning."
   },
-  "editDeviceInformationSubtitle": "探索中他装置表示去詳細調整出来。",
+  "editDeviceInformationSubtitle": "探索中他装置被表示詳細、調整可能。",
   "@editDeviceInformationSubtitle": {
     "description": "Emphasize that changes affect visibility in others' scan lists. Avoid technical terms. Focus on 'scans' as interaction context."
   },
@@ -1168,7 +1168,7 @@
   "@enableBroadcast": {
     "description": "'Broadcast' implies actively sending device info. If target language lacks direct equivalent, prioritize 'make visible' or 'share availability'."
   },
-  "enableBroadcastSubtitle": "貴方装置情報公開、局地通信網中他人発見出来用為。",
+  "enableBroadcastSubtitle": "貴方装置情報公開、局地通信網中他人発見可能。",
   "@enableBroadcastSubtitle": {
     "description": "Avoid ambiguity: 'publicly' = to users in the local network, not the entire internet."
   },
@@ -1188,7 +1188,7 @@
   "@deviceName": {
     "description": "The user-defined name of the device, displayed to other users during scanning and connection."
   },
-  "noDevicesFound": "装置見狩未然",
+  "noDevicesFound": "装置未発見",
   "@noDevicesFound": {
     "description": "Message shown when no devices are discovered during scanning"
   },
@@ -1244,7 +1244,7 @@
   "@mediaServer": {
     "description": "Title of the switch that decides whether this device listens for other devices at all. 'Media Server' is the name of that service."
   },
-  "mediaServerSubtitle": "他装置本機接続許可、資料集同期及再生操作出来様為。無効時全接続拒否。",
+  "mediaServerSubtitle": "他装置本機接続許可、資料集同期及再生操作可能。無効時、全接続拒否。",
   "@mediaServerSubtitle": {
     "description": "Explains the Media Server switch: on lets other devices connect for library sync and playback control, off refuses every connection."
   },
@@ -1294,7 +1294,7 @@
       }
     }
   },
-  "blockDeviceSubtitle": "今後接続防止。此装置遮断何時解除出来。",
+  "blockDeviceSubtitle": "今後接続防止。此装置遮断、何時解除可能。",
   "@blockDeviceSubtitle": {
     "description": "Explains blocking consequences and reversibility. Use 'Ban' or 'Deny' as alternatives. Phrase 'in settings' contextually (e.g., 'via device management' if UI differs)."
   },
@@ -1302,7 +1302,7 @@
   "@removeTrust": {
     "description": "Modal title for deleting a device's permission history. Emphasizes permanent removal of both allowed/blocked statuses and the need for re-registration."
   },
-  "removeTrustSubtitle": "此寄、許可記録永久削除去。装置全接続状態 (許可/遮断) 失、一覧表再表示去新規登録要求送信必要有。",
+  "removeTrustSubtitle": "依此、許可記録被永久削除。装置全接続状態 (許可/遮断) 喪失、一覧表再表示為新規登録要求送信必要。",
   "@removeTrustSubtitle": {
     "description": "Explains that deletion removes all historical statuses and requires fresh registration. Use terms like 'erase' or 'clear history' if more natural, but maintain consistency with 'removeTrust' action."
   },
@@ -1326,7 +1326,7 @@
   "@pairingLoading": {
     "description": "Status text shown during fingerprint verification. Indicates security check in progress."
   },
-  "pairingInstructions": "安全確認為、連携端末表示去要端末識別情報補完為文字選択。此寄、正装置接続居事確認去増。",
+  "pairingInstructions": "安全確認為、連携端末上被表示識別情報補完文字選択下。依此、正確装置接続中確認可能。",
   "@pairingInstructions": {
     "description": "Explains partial fingerprint verification process. Uses 'security verification' instead of technical MITM terms."
   },
@@ -1334,7 +1334,7 @@
   "@pairingFailureTitle": {
     "description": "Title for fingerprint mismatch. States outcome without causing undue alarm."
   },
-  "pairingFailureMessage": "装置識別情報一致否。正装置接続仕手要事確認、認証遣直下。",
+  "pairingFailureMessage": "装置識別情報不一致。正確装置接続中確認後、再認証下。",
   "@pairingFailureMessage": {
     "description": "Guides user to retry rather than suggesting network checks. Focuses on device verification."
   },
@@ -1362,7 +1362,7 @@
   "@removeFromPlaylist": {
     "description": "Action to remove a track from the current playlist. Appears as a menu option when right-clicking a song. Use verbs like 'Delete' or 'Remove' based on what's more natural in the target language."
   },
-  "waitForApprove": "通信管理機此要請承認待居…",
+  "waitForApprove": "通信管理機此要請承認待機中…",
   "@waitForApprove": {
     "description": "Loading message displayed during server connection verification process."
   },
@@ -1370,7 +1370,7 @@
   "@clientBlockedTitle": {
     "description": "Error title indicating the remote device has blocked this client's connection attempts."
   },
-  "clientBlockedMessage": "接続先装置寄、貴方端末接続遮断去下。接続確立為、装置所有者許可必要。",
+  "clientBlockedMessage": "貴方端末接続、被接続先装置遮断。接続確立為、装置所有者御許可必要。",
   "@clientBlockedMessage": {
     "description": "Explains that the user's connection attempt was rejected because their client has been blocked by the remote device. Suggests that user needs to contact the device owner for resolution."
   },
@@ -1388,7 +1388,7 @@
   "@deduplicateThresholdTitle": {
     "description": "Title for the audio similarity threshold setting. Indicates where users can adjust how strictly audio tracks are compared for duplication detection."
   },
-  "deduplicateThresholdSubtitle": "類似音楽検出為際感度程度調整増。",
+  "deduplicateThresholdSubtitle": "類似音楽検出時感度調整。",
   "@deduplicateThresholdSubtitle": {
     "description": "Brief explanation of what the audio similarity threshold setting controls. Helps users understand the purpose of this configuration option."
   },
@@ -1543,7 +1543,7 @@
   "sharedLibraryAdded": "追加済",
   "openSharedLibrary": "開",
   "noSharedLibraries": "此装置共有資料集無。",
-  "libraryFromDevice": "{device} 寄",
+  "libraryFromDevice": "自 {device}",
   "backgroundLibrarySync": "裏同期",
   "@libraryFromDevice": {
     "placeholders": {
@@ -1706,7 +1706,7 @@
   },
   "libraryRecordNotFound": "此資料集不存在。",
   "libraryRecordIsOpen": "削除前資料集閉下。",
-  "libraryMediaFolderMissing": "資料集格納場所見狩無。",
+  "libraryMediaFolderMissing": "資料集格納場所未発見。",
   "libraryUntrusted": "此装置未信頼。",
   "libraryInvalidSource": "此格納場所資料集使用不可。",
   "libraryStorageFailure": "資料集保存不可。",
@@ -1738,7 +1738,7 @@
     "description": "Label of the Sync Now button while the sync is running"
   },
   "syncingRemoteLibrary": "遠隔 Rune 資料集同期中",
-  "shareLibraryModeSubtitle": "貴方資料索引、Rune 何処保存了承？",
+  "shareLibraryModeSubtitle": "貴方資料索引、Rune 何処保存？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
   },
@@ -1746,7 +1746,7 @@
   "@keepIndexInShare": {
     "description": "Add-library guide text"
   },
-  "keepIndexInShareSubtitle": "貴方資料索引共有格納場所保存了承。他装置同期可能。",
+  "keepIndexInShareSubtitle": "貴方資料索引、共有格納場所謹保存。他装置同期可能。",
   "@keepIndexInShareSubtitle": {
     "description": "Add-library guide text"
   },
@@ -1772,7 +1772,7 @@
   "subsonicSubtitle": "Subsonic 音楽通信管理機接続。",
   "playOnThisDevice": "本機再生",
   "controlServerPlayer": "通信管理機再生機操作",
-  "howDoYouWantToUseIt": "何様使用？",
+  "howDoYouWantToUseIt": "閣下、如何御使用？",
   "fileDialogOpenTitle": "開",
   "fileDialogSaveTitle": "名付保存",
   "fileDialogFolderTitle": "格納場所選択",
@@ -1824,8 +1824,8 @@
   "fileDialogRename": "名変更",
   "fileDialogEmptyFolder": "此格納場所空。",
   "fileDialogNoMatches": "一致項目無。",
-  "fileDialogNotFound": "{location} 見狩無。綴確認、再試行下。",
-  "fileDialogFileNotFound": "資料 {name} 見狩無。資料名確認、再試行下。",
+  "fileDialogNotFound": "{location} 未発見。綴確認、再試行下。",
+  "fileDialogFileNotFound": "資料 {name} 未発見。資料名確認、再試行下。",
   "fileDialogPathNotFound": "経路 {name} 不存在。経路確認、再試行下。",
   "fileDialogFolderNotFound": "格納場所 {name} 不存在。格納場所名確認、再試行下。",
   "fileDialogSizeColumnToFit": "列幅自動調整",
@@ -1867,7 +1867,7 @@
   "appleMusicUnexpectedResponse": "Apple Music 予期外応答返却。後刻再試行下。",
   "appleMusicNeedsNewerMacOS": "Apple Music 利用為 macOS 14 以降必要。",
   "appleMusicNeedsNewerIOS": "Apple Music 利用為 iOS 16.1 以降必要。",
-  "appleMusicNeedsAppAndroid": "Apple Music 利用為 Apple Music App 必要。Google Play 寄導入、認証後、再試行下。",
+  "appleMusicNeedsAppAndroid": "Apple Music 利用為 Apple Music App 必要。自 Google Play 導入、認証後、再試行下。",
   "appleMusicAccountUnavailable": "此 Mac 上 Apple Account、Apple Music 利用不可。音楽 App 内 Apple Account 確認後、再試行下。",
   "appleMusicAccountUnavailableIOS": "本機上 Apple Account、Apple Music 利用不可。音楽 App 内 Apple Account 確認後、再試行下。",
   "appleMusicAccountUnavailableAndroid": "Apple Music App 内 Apple Account、Apple Music 利用不可。Apple Music App 内 Apple Account 確認後、再試行下。",
@@ -1892,11 +1892,11 @@
   "@appleMusicSyncFinished": {
     "description": "Title of the dialog that tells what a finished Apple Music sync could not change on Apple Music."
   },
-  "appleMusicSyncLocalOnlyIntro": "Apple Music、応用程式寄再生一覧表内曲削除、及再生一覧表並替、改名、移動、削除不許可為、此等変更 Rune 内而已残存。",
+  "appleMusicSyncLocalOnlyIntro": "Apple Music、応用程式由再生一覧表内曲削除、及再生一覧表並替、改名、移動、削除、一切不許可。故此等変更 Rune 内而已残存。",
   "@appleMusicSyncLocalOnlyIntro": {
     "description": "First paragraph of the dialog after an Apple Music sync, before the lines that count the changes that stay in Rune only."
   },
-  "appleMusicSyncLocalOnlyRemovals": "{count, plural, other{Rune 内再生一覧表寄削除済 {count} 曲、Apple Music 上尚残存。}}",
+  "appleMusicSyncLocalOnlyRemovals": "{count, plural, other{Rune 内自再生一覧表削除済 {count} 曲、Apple Music 上尚残存。}}",
   "@appleMusicSyncLocalOnlyRemovals": {
     "placeholders": {
       "count": {
@@ -1972,7 +1972,7 @@
   "forYou": "貴方向",
   "mixesLibraryHomeSubtitle": "貴方向作成調和構成及保存済調和構成発見。",
   "emptyLibraryCleanupTitle": "資料集格納場所空状態",
-  "emptyLibraryCleanupExplanation": "格納場所一時的利用不可場合、曲保持、復旧後再度検査下。資料意図的削除場合、此資料集及同期済複製寄{count, plural, other{欠落曲 {count} 件}}削除可。",
+  "emptyLibraryCleanupExplanation": "格納場所一時的利用不可場合、曲保持、復旧後再度検査下。資料意図的削除場合、自此資料集及同期済複製、{count, plural, other{欠落曲 {count} 件}}削除可。",
   "@emptyLibraryCleanupExplanation": {
     "placeholders": {
       "count": {
@@ -1984,11 +1984,11 @@
   "emptyLibraryCleanupKeep": "曲保持",
   "emptyLibraryCleanupChanged": "資料集又欠落曲変更済。整理確定前再度検査下。",
   "emptyLibraryCleanupOutcomeUnknown": "Rune 整理結果時間内受信不可。再試行前資料集確認下。",
-  "onlineLyrics": "通信回線通歌詞",
+  "onlineLyrics": "通信回線経由歌詞",
   "@onlineLyrics": {
     "description": "The title of the setting under Online Services that enables or disables online lyrics lookup."
   },
-  "onlineLyricsSubtitle": "曲自体歌詞無場合、LRCLIB (lrclib.net) 寄歌詞検索。送信内容各曲曲名、音楽家、音盤、長而已、他一切送信無。",
+  "onlineLyricsSubtitle": "曲自体歌詞無場合、自 LRCLIB (lrclib.net) 歌詞検索。送信内容各曲曲名、音楽家、音盤、時長而已、他一切送信無。",
   "@onlineLyricsSubtitle": {
     "description": "The description of the Online Lyrics setting, explaining what metadata is sent to LRCLIB when a track has no lyrics of its own."
   },
@@ -2030,7 +2030,7 @@
       }
     }
   },
-  "databaseMaintenanceVacuumed": "VACUUM 寄未使用領域回収済。",
+  "databaseMaintenanceVacuumed": "以 VACUUM 未使用領域回収済。",
   "@databaseMaintenanceVacuumed": {
     "description": "VACUUM実行時ニ整備結果ヘ追加スル行。"
   },
@@ -2090,7 +2090,7 @@
       }
     }
   },
-  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune 寄 Apple Music 再生一覧表作成依頼済、但 Apple Music 上未表示為、以下再生一覧表未同期：{names}。Apple Music 上表示時同期。待機中止為、Rune 内改名又別組移動下。Rune 再作成後、初回分後刻 Apple Music 上表示時、別再生一覧表 Rune 内取込。}}",
+  "appleMusicSyncWaitingPlaylists": "{count, plural, other{Rune、Apple Music 再生一覧表作成依頼済、但 Apple Music 上未表示為、以下再生一覧表未同期：{names}。Apple Music 上表示時同期。待機中止為、Rune 内改名又別組移動下。Rune 再作成後、初回分後刻 Apple Music 上表示時、別再生一覧表 Rune 内取込。}}",
   "@appleMusicSyncWaitingPlaylists": {
     "placeholders": {
       "count": {
@@ -2101,7 +2101,7 @@
       }
     }
   },
-  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{Rune 寄作成依頼済再生一覧表同名再生一覧表 Apple Music 上有、但依頼曲完全一致確認不可為、以下再生一覧表未同期：{names}。此名称及完全同曲再生一覧表 Apple Music 上表示時同期。待機中止為、Rune 内改名又別組移動下。Rune 再作成後、Apple Music 上再生一覧表別再生一覧表 Rune 内取込。}}",
+  "appleMusicSyncMismatchedPlaylists": "{count, plural, other{由 Rune 作成依頼済再生一覧表同名再生一覧表 Apple Music 上有、但依頼曲完全一致確認不可為、以下再生一覧表未同期：{names}。此名称及完全同曲再生一覧表 Apple Music 上表示時同期。待機中止為、Rune 内改名又別組移動下。Rune 再作成後、Apple Music 上再生一覧表別再生一覧表 Rune 内取込。}}",
   "@appleMusicSyncMismatchedPlaylists": {
     "placeholders": {
       "count": {
@@ -2112,7 +2112,7 @@
       }
     }
   },
-  "appleMusicSyncWaitingFolders": "{count, plural, other{Rune 寄 Apple Music 格納場所作成依頼済、但 Apple Music 上未表示為、其内再生一覧表 Apple Music 上未作成：{names}。Apple Music 上表示時作成。待機中止為、Rune 内別組移動下。}}",
+  "appleMusicSyncWaitingFolders": "{count, plural, other{Rune、Apple Music 格納場所作成依頼済、但 Apple Music 上未表示為、其内再生一覧表 Apple Music 上未作成：{names}。Apple Music 上表示時作成。待機中止為、Rune 内別組移動下。}}",
   "@appleMusicSyncWaitingFolders": {
     "placeholders": {
       "count": {
@@ -2123,7 +2123,7 @@
       }
     }
   },
-  "appleMusicSyncWaitingMixesPlaylist": "Rune 寄 Apple Music「Rune Mixes」再生一覧表作成依頼済、但 Apple Music 上未表示為、調和構成曲未同期。Apple Music 上表示時同期。待機中止為、「調和構成 Apple Music 同期」無効化下。",
+  "appleMusicSyncWaitingMixesPlaylist": "Rune、Apple Music「Rune Mixes」再生一覧表作成依頼済、但 Apple Music 上未表示為、調和構成曲未同期。Apple Music 上表示時同期。待機中止為、「調和構成 Apple Music 同期」無効化下。",
   "@appleMusicSyncWaitingMixesPlaylist": {},
   "assistantNothingPlaying": "現在再生中曲無。",
   "@assistantNothingPlaying": {
