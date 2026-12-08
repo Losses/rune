@@ -520,6 +520,53 @@ pub fn rv_label_hash(label: f32, k: u32) -> f32 {
     fract((label + 1.0) * multiplier + (k / 3) as f32 * 0.3141593)
 }
 
+/// The device performance tier the app runs the visualizer in, as the app's
+/// `VisualizerTier` (`T0..T3`). Distinct from the music section [`super::Tier`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceTier {
+    /// Embedded GPUs (weak mobile, SBCs): 20 fps.
+    T0,
+    /// Low-end mobile or integrated laptop GPU: 30 fps.
+    T1,
+    /// Mid-range mobile or mainstream desktop GPU: 60 fps.
+    T2,
+    /// High-end discrete desktop GPU: 60 fps.
+    #[default]
+    T3,
+}
+
+impl DeviceTier {
+    /// Frames per second the engine draws in this tier. The rates divide 60
+    /// so a 60 Hz screen changes the picture evenly.
+    pub fn target_fps(self) -> u32 {
+        match self {
+            Self::T0 => 20,
+            Self::T1 => 30,
+            Self::T2 | Self::T3 => 60,
+        }
+    }
+
+    /// The tier's number (`0..=3`), as the app's `GpuInfo` tier.
+    pub fn index(self) -> u32 {
+        match self {
+            Self::T0 => 0,
+            Self::T1 => 1,
+            Self::T2 => 2,
+            Self::T3 => 3,
+        }
+    }
+
+    /// The tier of a number (`0..=3`); anything above is `T3`.
+    pub fn from_index(index: u32) -> Self {
+        match index {
+            0 => Self::T0,
+            1 => Self::T1,
+            2 => Self::T2,
+            _ => Self::T3,
+        }
+    }
+}
+
 /// Frame metadata matching `struct Frame` in `wgsl.rs`.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameInfo {
@@ -533,6 +580,7 @@ pub struct FrameInfo {
     pub accent: V4,
     pub covers: u32,
     pub quality: f32,
+    pub tier: DeviceTier,
     pub song: f32,
     pub song_seed: u32,
 }
@@ -629,6 +677,23 @@ impl UpdateContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::rv_float24;
+
+    #[test]
+    fn device_tiers_pace_at_rates_that_divide_60() {
+        use super::DeviceTier;
+        for (tier, fps) in [
+            (DeviceTier::T0, 20),
+            (DeviceTier::T1, 30),
+            (DeviceTier::T2, 60),
+            (DeviceTier::T3, 60),
+        ] {
+            assert_eq!(tier.target_fps(), fps);
+            assert_eq!(60 % tier.target_fps(), 0);
+            assert_eq!(DeviceTier::from_index(tier.index()), tier);
+        }
+        assert_eq!(DeviceTier::default(), DeviceTier::T3);
+        assert_eq!(DeviceTier::from_index(99), DeviceTier::T3);
+    }
 
     #[test]
     fn float24_keeps_values_it_can_hold() {

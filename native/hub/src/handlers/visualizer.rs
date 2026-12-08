@@ -258,7 +258,12 @@ impl Signal for SetVisualizerViewportRequest {
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
         let visualizer = Arc::clone(node.node_visualizer().visualizer());
-        visualizer.set_viewport(dart_signal.width, dart_signal.height, dart_signal.quality);
+        visualizer.set_viewport(
+            dart_signal.width,
+            dart_signal.height,
+            dart_signal.quality,
+            dart_signal.tier.into(),
+        );
         Ok(Some(()))
     }
 }
@@ -896,13 +901,13 @@ impl Signal for VisualizerPlanRequest {
 mod tests {
     use visualizer::Status;
     use visualizer::Transport;
-    use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, ShotSize, Strength, Tier};
+    use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, DeviceTier, ShotSize, Strength, Tier};
 
     use crate::Signal;
     use crate::messages::{
-        VisualizerLabColumnGroup, VisualizerLabColumnKind, VisualizerLabColumnPlan,
-        VisualizerMomentStrength, VisualizerRuntimeStatus, VisualizerSectionTier,
-        VisualizerShotSize, VisualizerSupport, VisualizerTransport,
+        VisualizerDeviceTier, VisualizerLabColumnGroup, VisualizerLabColumnKind,
+        VisualizerLabColumnPlan, VisualizerMomentStrength, VisualizerRuntimeStatus,
+        VisualizerSectionTier, VisualizerShotSize, VisualizerSupport, VisualizerTransport,
     };
     use crate::node::NodeContext;
 
@@ -971,6 +976,15 @@ mod tests {
             (Tier::High, VisualizerSectionTier::High),
         ] {
             assert_eq!(VisualizerSectionTier::from(source), message);
+        }
+        for (source, message) in [
+            (DeviceTier::T0, VisualizerDeviceTier::T0),
+            (DeviceTier::T1, VisualizerDeviceTier::T1),
+            (DeviceTier::T2, VisualizerDeviceTier::T2),
+            (DeviceTier::T3, VisualizerDeviceTier::T3),
+        ] {
+            assert_eq!(VisualizerDeviceTier::from(source), message);
+            assert_eq!(DeviceTier::from(message), source);
         }
     }
 

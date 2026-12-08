@@ -15,6 +15,7 @@ import 'engine/scenes/scene_registry.dart';
 import 'engine/shader_graph_renderer.dart';
 import 'engine/tier_frame_pace.dart';
 import 'visualizer_controller.dart';
+import 'visualizer_render_size.dart';
 
 const int _engineTickFps = 60;
 
@@ -121,6 +122,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   int _sentWidth = 0;
   int _sentHeight = 0;
   double _sentQuality = -1;
+  VisualizerTier? _sentTier;
+  String? _sentSceneId;
   String? _preparedSceneId;
   // Whether the prepared scene has drawn a frame this run. Reset on a scene
   // switch; the startup hang guard clears its pending marker once this is set.
@@ -174,6 +177,16 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
           _controller.scenePath.value ?? 'builtin:${spec.displayName}',
         );
         unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
+        // The viewport resolution depends on the scene (physical for Pixel
+        // City, tier-scaled otherwise), so re-send it on a scene switch even
+        // when the window size has not changed.
+        if (_viewportSize.width >= 2 && _viewportSize.height >= 2) {
+          _syncViewport(
+            _viewportSize,
+            _pixelRatio,
+            _tierProvider.effectiveTier,
+          );
+        }
       }
       if (_visible == true &&
           _viewportSize.width >= 2 &&
@@ -273,22 +286,31 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _syncViewport(Size size, double pixelRatio, VisualizerTier tier) {
-    final (width, height) = TierProfile.forTier(
-      tier,
-    ).resolveRenderSize(size, pixelRatio);
+    // A CPU-rasterized pixel-art scene (Pixel City) rasterizes for the true
+    // physical canvas so its art scales by whole physical pixels; every other
+    // scene keeps the tier's render-scale budget.
+    final spec = SceneRegistry.byName(_latestFrame?.sceneName ?? '');
+    final (width, height) = spec.rendersAtPhysicalSize
+        ? visualizerPhysicalSize(size, pixelRatio)
+        : TierProfile.forTier(tier).resolveRenderSize(size, pixelRatio);
     final quality = tier.frameQuality;
     if (_sentWidth == width &&
         _sentHeight == height &&
-        _sentQuality == quality) {
+        _sentQuality == quality &&
+        _sentTier == tier &&
+        _sentSceneId == spec.id) {
       return;
     }
     _sentWidth = width;
     _sentHeight = height;
     _sentQuality = quality;
+    _sentTier = tier;
+    _sentSceneId = spec.id;
     SetVisualizerViewportRequest(
       width: width,
       height: height,
       quality: quality,
+      tier: tier.wireTier,
     ).sendSignalToRust();
   }
 

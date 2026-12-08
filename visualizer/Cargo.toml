@@ -16,6 +16,7 @@ test = true
 [dependencies]
 anyhow = "1.0.98"
 chart_analyzer = { path = "../chart-analyzer" }
+fearless_simd = "1.2.0"
 fsio = { path = "../fsio" }
 log = "0.4.22"
 rand = "0.10.3"

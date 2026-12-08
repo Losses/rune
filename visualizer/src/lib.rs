@@ -62,7 +62,7 @@ pub use presets::{Location, PresetInfo, PresetLoadError, VisualizerInputs};
 use presets::{Preset, PresetList};
 pub use rhythm::{BeatTracker, Rhythm};
 pub use scene::SceneInputs;
-pub use scene::{ShotSize, Tier};
+pub use scene::{DeviceTier, ShotSize, Tier};
 pub use transition::{CutInStyle, TransitionUniforms};
 use transition::{Durations, Transition};
 
@@ -207,6 +207,9 @@ struct Shared {
     viewport_height: AtomicU32,
     /// Packed `f32` quality (`0.0..=1.0`, default `1.0`) for `frame.quality`.
     quality_bits: AtomicU32,
+    /// The device tier the app runs in (`DeviceTier::index`, default `T3`), which caps the
+    /// render rate at its `target_fps`.
+    device_tier: AtomicU8,
     /// How often effects play: the user's setting (0 default, 1 more).
     effect_level: AtomicU8,
     /// A scene lab's chance for every moment, in percent, or [`NO_LAB_CHANCE`] for the setting's.
@@ -460,6 +463,7 @@ impl Visualizer {
                 viewport_width: AtomicU32::new(1280),
                 viewport_height: AtomicU32::new(720),
                 quality_bits: AtomicU32::new(1.0_f32.to_bits()),
+                device_tier: AtomicU8::new(DeviceTier::default().index() as u8),
                 effect_level: AtomicU8::new(0),
                 lab_chance: AtomicU8::new(NO_LAB_CHANCE),
                 playback: Mutex::new(Playback::default()),
@@ -562,8 +566,10 @@ impl Visualizer {
         self.shared.accent.store(argb, Ordering::Relaxed);
     }
 
-    /// Update the viewport pixel dimensions and tier quality (`0.0..=1.0`) for `frame`.
-    pub fn set_viewport(&self, width: u32, height: u32, quality: f32) {
+    /// Update the viewport pixel dimensions, tier quality (`0.0..=1.0`) and device tier for
+    /// `frame`. The worker draws at the tier's `target_fps`, capped by the start fps, and picks
+    /// up a new tier without restarting.
+    pub fn set_viewport(&self, width: u32, height: u32, quality: f32, tier: DeviceTier) {
         self.shared
             .viewport_width
             .store(width.max(1), Ordering::Relaxed);
@@ -573,6 +579,9 @@ impl Visualizer {
         self.shared
             .quality_bits
             .store(quality.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.shared
+            .device_tier
+            .store(tier.index() as u8, Ordering::Relaxed);
     }
 
     /// Whether the scene on screen reads the atlas of album covers (`covers = true`). Only then
@@ -1183,17 +1192,20 @@ fn run(
         rate => rate,
     };
     let mut engine = Engine::new(sample_rate)?;
-    engine.set_target_fps(fps);
+    let mut tier = DeviceTier::from_index(u32::from(shared.device_tier.load(Ordering::Relaxed)));
+    let mut paced_fps = fps.min(tier.target_fps());
+    engine.set_target_fps(paced_fps);
     let transport = engine.transport();
     info!("Visualizer started ({transport:?})");
     {
         let mut status = shared.status();
         status.adapter = engine.adapter_name().to_string();
         status.transport = Some(transport);
+        status.target_fps = paced_fps;
     }
     notify_transport(shared, transport);
 
-    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let mut interval = Duration::from_secs_f64(1.0 / f64::from(paced_fps));
     let started = Instant::now();
     let mut deadline = started;
     let mut pcm: Vec<f32> = Vec::new();
@@ -1240,6 +1252,19 @@ fn run(
                 Ok(command) => apply(shared, library, &mut engine, &mut hidden, command),
                 Err(TryRecvError::Empty) => break,
             }
+        }
+
+        // A tier change re-paces the loop without a restart: the deadline starts over so the
+        // new rate neither bursts catch-up frames nor waits out the old interval.
+        let new_tier =
+            DeviceTier::from_index(u32::from(shared.device_tier.load(Ordering::Relaxed)));
+        if new_tier != tier {
+            tier = new_tier;
+            paced_fps = fps.min(tier.target_fps());
+            interval = Duration::from_secs_f64(1.0 / f64::from(paced_fps));
+            engine.set_target_fps(paced_fps);
+            shared.status().target_fps = paced_fps;
+            deadline = Instant::now();
         }
 
         let mut channels = match input.channels.load(Ordering::Relaxed) {
@@ -1401,6 +1426,7 @@ fn run(
             shared.viewport_width.load(Ordering::Relaxed),
             shared.viewport_height.load(Ordering::Relaxed),
             f32::from_bits(shared.quality_bits.load(Ordering::Relaxed)),
+            tier,
         );
         engine.set_effect_chances(shared.effect_chances());
         engine.record_events(shared.inspecting.load(Ordering::Relaxed));

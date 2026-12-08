@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 /// Width and height of the RGBA8 state texture (`>= 128` to avoid Skia/ANGLE
 /// tiny raw-texture bugs). Holds up to `256 * 256` `Float24` values.
 const int kStateTextureWidth = 256;
@@ -66,6 +68,16 @@ class StatePacker {
 
   /// Active power-of-two texture height computed from the latest frame's state size.
   int get activeHeight => _activeHeight;
+
+  /// For tests: frames packed by [writeFrame], and state textures and CPU
+  /// surfaces that reached the GPU. A scene no active pass reads `uState` for
+  /// must leave the first two at zero while its surfaces still upload.
+  @visibleForTesting
+  int debugFramesWritten = 0;
+  @visibleForTesting
+  int debugStateUploads = 0;
+  @visibleForTesting
+  int debugSurfaceUploads = 0;
 
   /// Compute the smallest power-of-two texture height in `{32, 64, 128, 256}`
   /// capable of storing rows `0..3` plus [customStateLen] state floats.
@@ -185,6 +197,7 @@ class StatePacker {
     List<double> music = const [],
     List<double> customState = const [],
   }) {
+    debugFramesWritten++;
     packRow(_bytes, 0, spectrum, startCol: 0, maxCols: 64);
     packRow(_bytes, 0, waveform, startCol: 64, maxCols: 64);
     packRow(_bytes, 0, music, startCol: 128, maxCols: 64);
@@ -216,6 +229,50 @@ class StatePacker {
     final uploadHeight = _activeHeight;
     final byteLen = kStateTextureWidth * uploadHeight * 4;
     final copy = Uint8List.fromList(Uint8List.sublistView(_bytes, 0, byteLen));
+    _schedule(
+      copy,
+      uploadHeight,
+      uniforms,
+      surfaceBytes,
+      surfaceWidth,
+      surfaceHeight,
+      onUploaded,
+    );
+  }
+
+  /// Like [scheduleUpload] for a scene no active pass reads `uState` for:
+  /// no state texture is decoded or uploaded, and [image] becomes null when
+  /// this upload lands. The uniforms still become [uniforms] in the same
+  /// instant as [surfaceImage], so a surface never draws with another frame's
+  /// uniforms.
+  void scheduleSurfaceUpload(
+    void Function() onUploaded, {
+    required Float32List uniforms,
+    Uint8List? surfaceBytes,
+    int surfaceWidth = 0,
+    int surfaceHeight = 0,
+  }) {
+    if (_disposed) return;
+    _schedule(
+      null,
+      0,
+      uniforms,
+      surfaceBytes,
+      surfaceWidth,
+      surfaceHeight,
+      onUploaded,
+    );
+  }
+
+  void _schedule(
+    Uint8List? stateBytes,
+    int stateHeight,
+    Float32List uniforms,
+    Uint8List? surfaceBytes,
+    int surfaceWidth,
+    int surfaceHeight,
+    void Function() onUploaded,
+  ) {
     final uniformsCopy = Float32List.fromList(uniforms);
     final hasSurface =
         surfaceBytes != null &&
@@ -226,20 +283,28 @@ class StatePacker {
     final sW = hasSurface ? surfaceWidth : 0;
     final sH = hasSurface ? surfaceHeight : 0;
     if (_uploading) {
-      _pendingBytes = copy;
+      _pendingBytes = stateBytes;
       _pendingUniforms = uniformsCopy;
-      _pendingHeight = uploadHeight;
+      _pendingHeight = stateHeight;
       _pendingSurfaceBytes = surfacePayload;
       _pendingSurfaceWidth = sW;
       _pendingSurfaceHeight = sH;
       _pendingOnUploaded = onUploaded;
       return;
     }
-    _beginUpload(copy, uniformsCopy, uploadHeight, surfacePayload, sW, sH, onUploaded);
+    _beginUpload(
+      stateBytes,
+      uniformsCopy,
+      stateHeight,
+      surfacePayload,
+      sW,
+      sH,
+      onUploaded,
+    );
   }
 
   void _beginUpload(
-    Uint8List bytes,
+    Uint8List? bytes,
     Float32List uniforms,
     int height,
     Uint8List? surfaceBytes,
@@ -284,7 +349,7 @@ class StatePacker {
   }
 
   Future<void> _uploadAsync(
-    Uint8List snapshotBytes,
+    Uint8List? snapshotBytes,
     Float32List snapshotUniforms,
     int uploadHeight,
     Uint8List? surfaceBytes,
@@ -295,22 +360,27 @@ class StatePacker {
     ui.Image? nextState;
     ui.Image? nextSurface;
     try {
-      if (surfaceBytes != null && surfaceWidth > 0 && surfaceHeight > 0) {
+      if (snapshotBytes != null &&
+          surfaceBytes != null &&
+          surfaceWidth > 0 &&
+          surfaceHeight > 0) {
         final images = await Future.wait([
           _decodeRgba8(snapshotBytes, kStateTextureWidth, uploadHeight),
           _decodeRgba8(surfaceBytes, surfaceWidth, surfaceHeight),
         ]);
         nextState = images[0];
         nextSurface = images[1];
-      } else {
+      } else if (snapshotBytes != null) {
         nextState = await _decodeRgba8(
           snapshotBytes,
           kStateTextureWidth,
           uploadHeight,
         );
+      } else if (surfaceBytes != null && surfaceWidth > 0 && surfaceHeight > 0) {
+        nextSurface = await _decodeRgba8(surfaceBytes, surfaceWidth, surfaceHeight);
       }
       if (_disposed) {
-        nextState.dispose();
+        nextState?.dispose();
         nextSurface?.dispose();
         return;
       }
@@ -321,12 +391,14 @@ class StatePacker {
       _currentUniforms = snapshotUniforms;
       prevState?.dispose();
       prevSurface?.dispose();
+      if (nextState != null) debugStateUploads++;
+      if (nextSurface != null) debugSurfaceUploads++;
       onUploaded();
     } finally {
       _uploading = false;
       final pendingBytes = _pendingBytes;
       final pendingUniforms = _pendingUniforms;
-      if (!_disposed && pendingBytes != null && pendingUniforms != null) {
+      if (!_disposed && pendingUniforms != null) {
         final height = _pendingHeight;
         final pendingSurf = _pendingSurfaceBytes;
         final pendingSW = _pendingSurfaceWidth;

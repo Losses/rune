@@ -130,6 +130,29 @@ void main() {
       expect(t3.enableHdrPipeline, isTrue);
     });
 
+    test('each tier maps to its Rust device tier on the wire', () {
+      for (final (tier, wire) in [
+        (VisualizerTier.t0, VisualizerDeviceTier.t0),
+        (VisualizerTier.t1, VisualizerDeviceTier.t1),
+        (VisualizerTier.t2, VisualizerDeviceTier.t2),
+        (VisualizerTier.t3, VisualizerDeviceTier.t3),
+      ]) {
+        expect(tier.wireTier, wire);
+      }
+      const request = SetVisualizerViewportRequest(
+        width: 640,
+        height: 480,
+        quality: 0.5,
+        tier: VisualizerDeviceTier.t0,
+      );
+      expect(
+        SetVisualizerViewportRequest.bincodeDeserialize(
+          request.bincodeSerialize(),
+        ),
+        request,
+      );
+    });
+
     test('resolveRenderSize caps below 1080p and preserves aspect ratio', () {
       const uhd = Size(3840, 2160);
       expect(TierProfile.t0Profile.resolveRenderSize(uhd, 1.0), (640, 360));

@@ -84,16 +84,47 @@ void main() {
 }
 
 /// `uniform sampler2D` names in declaration order, following quoted
-/// `#include`s from the shader's directory.
-List<String> _samplersOf(File shader, [Set<String>? seen]) {
+/// `#include`s and the `#define`/`#ifdef`/`#ifndef` conditionals impellerc's
+/// preprocessor applies (`NS_PASS_ARCH` drops `uArch`, `RV_NO_STATE` drops
+/// the state readers).
+List<String> _samplersOf(File shader, [Set<String>? seen, Set<String>? defines]) {
   final included = seen ?? <String>{};
+  final macros = defines ?? <String>{};
   if (!included.add(shader.path)) return const [];
   final names = <String>[];
+  // One entry per open conditional: whether its current branch is live, and
+  // whether any of its branches has been taken (for `#else`).
+  final conds = <List<bool>>[];
+  bool live() => conds.every((c) => c[0]);
   for (final line in shader.readAsLinesSync()) {
+    final define = RegExp(r'^#define (\w+)').firstMatch(line);
+    if (define != null) {
+      if (live()) macros.add(define.group(1)!);
+      continue;
+    }
+    final cond = RegExp(r'^#(ifdef|ifndef) (\w+)').firstMatch(line);
+    if (cond != null) {
+      final defined = macros.contains(cond.group(2)!);
+      final taken = cond.group(1) == 'ifdef' ? defined : !defined;
+      conds.add([live() && taken, taken]);
+      continue;
+    }
+    if (line.startsWith('#else') && conds.isNotEmpty) {
+      final c = conds.last;
+      final parentLive = conds.length < 2 || conds[conds.length - 2][0];
+      c[0] = parentLive && !c[1];
+      c[1] = true;
+      continue;
+    }
+    if (line.startsWith('#endif') && conds.isNotEmpty) {
+      conds.removeLast();
+      continue;
+    }
+    if (!live()) continue;
     final include = RegExp(r'^#include "([^"]+)"').firstMatch(line);
     if (include != null) {
       final path = '${shader.parent.path}/${include.group(1)}';
-      names.addAll(_samplersOf(File(path), included));
+      names.addAll(_samplersOf(File(path), included, macros));
       continue;
     }
     final sampler = RegExp(r'^uniform sampler2D (\w+);').firstMatch(line);

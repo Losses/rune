@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use playback::pcm_tap::PcmTap;
 use rtrb::{Producer, RingBuffer};
 use visualizer::{
-    FrameSnapshot, LabCommand, Location, PcmInput, RUNTIME_TOML, Transport, Visualizer,
+    DeviceTier, FrameSnapshot, LabCommand, Location, PcmInput, RUNTIME_TOML, Transport, Visualizer,
     VisualizerInputs,
 };
 
@@ -205,6 +205,40 @@ fn every_builtin_scene_steps_cleanly() {
         }
         assert!(visualizer.status().last_error.is_none());
     }
+    let _ = visualizer.stop();
+}
+
+#[test]
+fn the_device_tier_paces_frames_and_changes_without_a_restart() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 3);
+
+    let count_over = |feeder: &mut Feeder, window: Duration| {
+        snapshots.lock().unwrap().clear();
+        let until = Instant::now() + window;
+        while Instant::now() < until {
+            feeder.pump();
+            thread::sleep(Duration::from_millis(5));
+        }
+        snapshots.lock().unwrap().len()
+    };
+
+    // T0 draws at 20 fps even though the engine was started at 60.
+    visualizer.set_viewport(640, 480, 0.15, DeviceTier::T0);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(visualizer.status().target_fps, 20);
+    let slow = count_over(&mut feeder, Duration::from_millis(600));
+    // 20 fps for 600 ms is 12 frames; allow scheduling slack but stay far below 60 fps.
+    assert!(slow <= 20, "T0 drew {slow} frames in 600 ms");
+
+    // A tier upgrade re-paces the running worker: no restart, back to the start fps.
+    visualizer.set_viewport(1280, 720, 1.0, DeviceTier::T3);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(visualizer.status().target_fps, 60);
+    let fast = count_over(&mut feeder, Duration::from_millis(600));
+    // 60 fps for 600 ms is 36 frames.
+    assert!(fast >= 25, "T3 drew only {fast} frames in 600 ms");
+    assert!(fast > slow, "the tier change did not raise the rate");
     let _ = visualizer.stop();
 }
 

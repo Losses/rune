@@ -1,5 +1,5 @@
-//! 1:1 port of `ground.glsl` (and the shared bridge type/seed helpers from
-//! `sprites_road.glsl`) from `像素城节拍.html`.
+//! The isometric terrain layer and the bridge type and seed helpers it shares
+//! with the road sprites.
 //!
 //! Renders the isometric terrain layer under every sprite: natural biomes,
 //! cast shadows, streams/lakes with fish & ice, bridges, railway cuttings,
@@ -152,11 +152,7 @@ fn nat_tex(ctx: &DrawCtx<'_>, n: Nat, w: (f32, f32), sp: (i32, i32), bloom: f32)
             ctx.cfg.seed,
         );
         let mut sh = if drift < 0.27 { 2 } else { 3 };
-        if h < 0.006 + 0.004 * ctx.beat {
-            sh = 4;
-        }
-        let w2 = (ctx.wall * 2.0) as i32;
-        if pr(sp.0 + w2, sp.1 + w2, 435) < 0.003 {
+        if ctx.twinkle(Twinkle::Snow { h }, sp) {
             sh = 4;
         }
         return p_col(r, sh);
@@ -187,7 +183,7 @@ fn nat_tex(ctx: &DrawCtx<'_>, n: Nat, w: (f32, f32), sp: (i32, i32), bloom: f32)
         if pud_up <= 0.72 {
             return p_col(R_MUD, 1);
         }
-        let sh = if pr(sp.0 + (ctx.wall * 3.0) as i32, sp.1, 438) < 0.02 {
+        let sh = if ctx.twinkle(Twinkle::Puddle, sp) {
             4
         } else if vnoise(w.0 * 6.0, w.1 * 6.0, 439, ctx.cfg.seed) > 0.6 {
             2
@@ -288,28 +284,50 @@ fn cast_shadow(ctx: &mut DrawCtx<'_>, sx_in: i32, sy: i32) -> (f32, f32) {
 }
 
 // ------------------------------------------------------------- water
-fn fish_at(ctx: &DrawCtx<'_>, sq: StreamQuery, t: f32) -> i32 {
+/// Per-lane fish constants that depend only on the stream `(k, fam)` and the
+/// world seed, hoisted out of [`fish_at`] so cached water re-animation skips
+/// their hashes. Every field reproduces the exact f32 operation order of the
+/// inline form.
+#[derive(Clone, Copy, Default)]
+pub struct FishLane {
+    /// `(0.25 + 0.3 * u01(lh)) * ±1`.
+    pub spd: f32,
+    /// `1.8 + 1.6 * u01(pcg(lh))`.
+    pub spacing: f32,
+    /// `(lane - 1) * 0.30`, scaled by the per-pixel stream width.
+    pub off_mul: f32,
+    /// The pixel-independent half of `hsh2(slot, k*3+lane, 602+fam, seed)`.
+    pub fh_base: u32,
+}
+
+/// The three fish lanes of stream `(k, fam)`.
+pub fn fish_lanes(ctx: &DrawCtx<'_>, k: i32, fam: i32) -> [FishLane; 3] {
+    std::array::from_fn(|lane| {
+        let kl = k * 3 + lane as i32;
+        let lh = hsh2(kl, fam, 601, ctx.cfg.seed);
+        FishLane {
+            spd: (0.25 + 0.3 * u01(lh)) * if (lh & 1) == 0 { 1.0 } else { -1.0 },
+            spacing: 1.8 + 1.6 * u01(pcg(lh)),
+            off_mul: (lane as f32 - 1.0) * 0.30,
+            fh_base: pcg((kl as u32) ^ pcg(602u32.wrapping_add(fam as u32) ^ ctx.cfg.seed)),
+        }
+    })
+}
+
+fn fish_at(sq: StreamQuery, t: f32, lanes: &[FishLane; 3]) -> i32 {
     if sq.fam < 0 || sq.w < 0.15 {
         return 0;
     }
-    for lane in 0..3 {
-        let lh = hsh2(sq.k * 3 + lane, sq.fam, 601, ctx.cfg.seed);
-        let off = (lane as f32 - 1.0) * 0.30 * sq.w;
-        let spd = (0.25 + 0.3 * u01(lh)) * if (lh & 1) == 0 { 1.0 } else { -1.0 };
-        let spacing = 1.8 + 1.6 * u01(pcg(lh));
-        let s_a = sq.along - spd * t;
-        let slot = (s_a / spacing).floor();
-        let fh = hsh2(
-            slot as i32,
-            sq.k * 3 + lane,
-            602u32.wrapping_add(sq.fam as u32),
-            ctx.cfg.seed,
-        );
+    for &ln in lanes.iter() {
+        let off = ln.off_mul * sq.w;
+        let s_a = sq.along - ln.spd * t;
+        let slot = (s_a / ln.spacing).floor();
+        let fh = pcg((slot as i32 as u32).wrapping_mul(0x9E37_79B1) ^ ln.fh_base);
         if u01(fh) > 0.62 {
             continue;
         }
-        let fc = (slot + 0.5 + (u01(pcg(fh)) - 0.5) * 0.5) * spacing;
-        let da = (s_a - fc) * spd.signum();
+        let fc = (slot + 0.5 + (u01(pcg(fh)) - 0.5) * 0.5) * ln.spacing;
+        let da = (s_a - fc) * ln.spd.signum();
         let wig = (t * 3.0 + slot * 1.7).sin() * 0.05;
         let dc = sq.across - off - wig;
         let lh_f = 0.14;
@@ -351,8 +369,7 @@ fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -
     }
     let frozen = if (g.ci.extra & 2) != 0 {
         // Decide frozen state once per lake from smooth macro climate at the lake center
-        // (fixes the original's high-frequency per-tile jitter that made lakes randomly
-        // freeze and thaw across adjacent tiles).
+        // so adjacent tiles of one lake never freeze and thaw independently.
         let sb = WorldConfig::super_of(g.cell.0, g.cell.1);
         let lx = sb.0 as f32 * 16.0 + 9.0 + (r01(sb.0, sb.1, 2802, ctx.cfg.seed) - 0.5) * 2.0;
         let ly = sb.1 as f32 * 16.0 + 9.0 + (r01(sb.0, sb.1, 2803, ctx.cfg.seed) - 0.5) * 2.0;
@@ -418,6 +435,22 @@ fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -
 /// fish, hi-hat sparkles) from cached static fields. Bit-identical to the
 /// animated portion of `water_color` at full frame rate.
 pub fn water_animate(ctx: &DrawCtx<'_>, c: &WaterCacheCell, sp: (i32, i32)) -> i32 {
+    if c.fam >= 0 && c.w >= 0.15 {
+        let lanes = fish_lanes(ctx, c.k, c.fam as i32);
+        water_animate_lanes(ctx, c, sp, &lanes)
+    } else {
+        water_animate_lanes(ctx, c, sp, &[FishLane::default(); 3])
+    }
+}
+
+/// [`water_animate`] with the stream's fish lanes already hoisted (the
+/// scrolling ground cache reuses one set per `(k, fam)` for the whole frame).
+pub fn water_animate_lanes(
+    ctx: &DrawCtx<'_>,
+    c: &WaterCacheCell,
+    sp: (i32, i32),
+    lanes: &[FishLane; 3],
+) -> i32 {
     let t = ctx.wall;
     let frozen = (c.flags_dir & 1) != 0;
     let sq = StreamQuery {
@@ -430,7 +463,7 @@ pub fn water_animate(ctx: &DrawCtx<'_>, c: &WaterCacheCell, sp: (i32, i32)) -> i
         fam: c.fam as i32,
         k: c.k,
     };
-    let fish = fish_at(ctx, sq, t * if frozen { 0.25 } else { 1.0 });
+    let fish = fish_at(sq, t * if frozen { 0.25 } else { 1.0 }, lanes);
     if frozen {
         if fish == 1 {
             return p_col(R_ICE, 1);
@@ -894,11 +927,63 @@ fn walk_surface(g: Gs, sp: (i32, i32), nat: Nat, edge: bool) -> i32 {
     p_col(ramp, 3)
 }
 
+/// Seconds a lot takes to bloom after it is built.
+const BLOOM_S: f32 = 0.6;
+
+/// Seconds before and after its impact between which a lot's ground changes:
+/// the shadow of what falls onto it, the dust and the ring round what landed,
+/// and its flowers opening.
+pub fn lot_window(ci: &CellData) -> (f32, f32) {
+    let stands = ci.arch != A_NONE && ci.arch != A_FIELD && ci.kind != K_ROAD;
+    let from = if stands && (ci.cat == CAT_BUILD || ci.cat == CAT_WONDER) {
+        if ci.arch == A_WONDER { -0.75 } else { -0.42 }
+    } else {
+        0.0
+    };
+    let until = if stands && ci.cat == CAT_WONDER {
+        0.9
+    } else if stands && ci.cat != CAT_NONE {
+        0.75
+    } else {
+        BLOOM_S
+    };
+    (from, until)
+}
+
+/// What a lot's ground shows at a given time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LotPhase {
+    /// Nothing falls on it yet.
+    Bare,
+    /// Changing every frame (see [`lot_window`]).
+    Building,
+    /// Built and in full bloom.
+    Settled,
+    /// Never drawn.
+    Unknown,
+}
+
+/// The phase of a lot built at `impact_t` with change window `window`, at
+/// song time `now`. The ground of a lot only changes while it is
+/// [`LotPhase::Building`] and between phases.
+pub fn lot_phase(impact_t: f32, now: f32, window: (f32, f32)) -> LotPhase {
+    let age = now - impact_t;
+    if age.is_nan() {
+        LotPhase::Unknown
+    } else if age < window.0 {
+        LotPhase::Bare
+    } else if age < window.1 {
+        LotPhase::Building
+    } else {
+        LotPhase::Settled
+    }
+}
+
 fn lot_surface(ctx: &DrawCtx<'_>, g: Gs, sp: (i32, i32), nat: Nat, edge: bool) -> i32 {
     let ci = g.ci;
     let urban = ci.urbanity > 0.52;
     let age = ctx.time - ctx.cell_impact_t(&ci);
-    let bloom = (age / 0.6).clamp(0.0, 1.0);
+    let bloom = (age / BLOOM_S).clamp(0.0, 1.0);
     // footprint in plan for plot markers / shadows of falling objects
     let an = (
         g.cell.0 + ci.anchor_off.0 as i32,
@@ -1241,9 +1326,9 @@ fn air_surface(ctx: &DrawCtx<'_>, g: Gs, sp: (i32, i32), nat: Nat) -> i32 {
         && (fract(fa * 3.0) - 0.5).abs() < 0.2
     {
         // sequenced flashers race toward the threshold at night
-        let seq = fract(ctx.wall * 1.6 + (if lx == 0 { fa } else { 1.0 - fa }) * 0.33);
+        let phase = (if lx == 0 { fa } else { 1.0 - fa }) * 0.33;
         return if lit {
-            if seq > 0.82 {
+            if ctx.twinkle(Twinkle::Flasher { phase }, sp) {
                 p_col(R_LED, 4)
             } else {
                 p_col(R_LED, 2)
@@ -1358,6 +1443,11 @@ pub fn ground_color(ctx: &mut DrawCtx<'_>, sx: i32, sy: i32, sp: (i32, i32)) -> 
     } else if g.zone == Z_AIR {
         air_surface(ctx, g, sp, nat)
     } else {
+        // The ground of a lot being built is drawn again every frame.
+        let window = lot_window(&g.ci);
+        if lot_phase(ctx.cell_impact_t(&g.ci), ctx.time, window) == LotPhase::Building {
+            ctx.g_flag |= FLAG_ANIM_GND;
+        }
         lot_surface(ctx, g, sp, nat, edge)
     };
     // cast shadows

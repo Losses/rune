@@ -5,6 +5,7 @@ import 'dart:ui' show Size;
 
 import 'package:flutter/foundation.dart';
 
+import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 import '../utils/gpu_info.dart';
 import '../utils/platform.dart';
@@ -38,6 +39,15 @@ enum VisualizerTier {
     VisualizerTier.t1 => 0.45,
     VisualizerTier.t2 => 0.75,
     VisualizerTier.t3 => 1.0,
+  };
+
+  /// The device tier sent to Rust (`SetVisualizerViewportRequest`), which paces
+  /// the engine at the tier's target fps and sets the scenes' detail budgets.
+  VisualizerDeviceTier get wireTier => switch (this) {
+    VisualizerTier.t0 => VisualizerDeviceTier.t0,
+    VisualizerTier.t1 => VisualizerDeviceTier.t1,
+    VisualizerTier.t2 => VisualizerDeviceTier.t2,
+    VisualizerTier.t3 => VisualizerDeviceTier.t3,
   };
 
   /// Storage string persisted in [SettingsManager].

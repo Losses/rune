@@ -1,13 +1,41 @@
-//! Pixel City Beat (`像素城节拍`) built-in visualizer state.
+//! Pixel City built-in visualizer state.
 //!
 //! Runs procedural infinite city layout, beat-lookahead build scheduling,
-//! Bellamy-style `local_time` OKLab palette grading, and forward isometric
-//! pixel-art rasterization on the CPU, emitting a compact 3-pixels-per-texel
-//! (`A = 255`) `CpuSurface` with the 256-color palette embedded in its top rows.
+//! Bellamy-style `local_time` OKLab palette grading, forward isometric
+//! pixel-art rasterization, lighting and finishing on the CPU, and emits the
+//! finished frame as a `CpuSurface` with one RGBA8 texel (`A = 255`) per art
+//! pixel. The GPU only scales it up with the sub-pixel scroll offset.
+
+/// `[e(0), e(1), e(2)]` for the three colour channels, written out instead of
+/// `array::map`: a closure handed to `map` runs outside the vector kernel's
+/// target features and turns every vector operation into a call.
+macro_rules! rgb {
+    ($k:ident => $e:expr) => {
+        [
+            {
+                let $k = 0;
+                $e
+            },
+            {
+                let $k = 1;
+                $e
+            },
+            {
+                let $k = 2;
+                $e
+            },
+        ]
+    };
+}
 
 mod composite;
+mod filters;
+mod glow;
 mod ground;
+mod light;
 mod palette;
+mod parallel;
+mod picture;
 mod raster;
 mod schedule;
 mod sprites_bld;
@@ -22,12 +50,13 @@ use std::sync::OnceLock;
 #[cfg(not(test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::scene::rv::UpdateContext;
+use crate::scene::rv::{DeviceTier, UpdateContext};
 
 #[cfg(not(test))]
 use self::world::pcg;
 
-use self::palette::{PaletteTables, TimeOfDay, time_of_day_from_clock};
+use self::palette::{PALETTE_LEN, PaletteTables, TimeOfDay, time_of_day_from_clock};
+use self::picture::{Finish, Placement};
 use self::raster::{DetailBudget, IsoCanvas, RenderParams, render_city};
 use self::schedule::{SkyState, Timeline};
 use self::world::{LayoutCache, WorldConfig};
@@ -66,7 +95,7 @@ fn session_seed() -> u32 {
         // Deterministic city for unit tests / benchmarks.
         #[cfg(test)]
         {
-            return 1337;
+            1337
         }
         #[cfg(not(test))]
         {
@@ -85,7 +114,8 @@ pub struct PixelCityState {
     timeline: Timeline,
     sky: SkyState,
     canvas: IsoCanvas,
-    palette_rgba: [[u8; 4]; 256],
+    palette: [[f32; 3]; PALETTE_LEN],
+    row_up: Vec<f32>,
     last_tod_key: (u16, u16, u16),
     cam_x: f32,
     cam_y: f32,
@@ -99,14 +129,15 @@ pub struct PixelCityState {
 
 impl Default for PixelCityState {
     fn default() -> Self {
-        let mut pal = [[0u8; 4]; 256];
-        PaletteTables::global().grade_rgba(TimeOfDay::default(), &mut pal);
+        let mut palette = [[0.0f32; 3]; PALETTE_LEN];
+        PaletteTables::global().grade_rgb(TimeOfDay::default(), &mut palette);
         Self {
             layout: LayoutCache::new(),
             timeline: Timeline::new(),
             sky: SkyState::new(session_seed()),
             canvas: IsoCanvas::new(),
-            palette_rgba: pal,
+            palette,
+            row_up: Vec::new(),
             last_tod_key: (u16::MAX, u16::MAX, u16::MAX),
             cam_x: 0.0,
             cam_y: 0.0,
@@ -122,22 +153,26 @@ impl Default for PixelCityState {
 
 impl PixelCityState {
     /// Choose tier-appropriate art resolution with an exact integer `px_scale`
-    /// plus a 1-art-pixel scroll guard border (1:1 with `像素城节拍.html`'s
-    /// `W = ceil(screen / scale) + 1`), keeping T3 at 3/4 of 640x360 = 480x270
+    /// plus a 1-art-pixel scroll guard border (`W = ceil(screen / scale) + 1`),
+    /// keeping T3 at 3/4 of 640x360 = 480x270
     /// (4x integer pixel art on 1080p, 3x on 720p) with zero sub-pixel shimmer.
-    fn art_dimensions(res_w: f32, res_h: f32, quality: f32) -> (usize, usize, f32) {
-        let (min_scale, max_w, max_h) = if quality < 0.30 {
+    ///
+    /// `res_w/res_h` are the **physical canvas pixels** the post pass draws at
+    /// (the viewport Flutter sends for this CPU-surface scene), so `px_scale`
+    /// is a whole number of physical pixels per art pixel and the GPU scales
+    /// the art up 1:1 onto the screen with no second non-integer resize. The
+    /// per-tier `max_w/max_h` caps bound the CPU raster cost regardless of how
+    /// large the physical canvas grows.
+    fn art_dimensions(res_w: f32, res_h: f32, tier: DeviceTier) -> (usize, usize, f32) {
+        let (min_scale, max_w, max_h) = match tier {
             // T0: 3x integer pixels on 640x480 -> 215x161
-            (3.0f32, 221usize, 166usize)
-        } else if quality < 0.60 {
+            DeviceTier::T0 => (3.0f32, 221usize, 166usize),
             // T1: up to 321x181
-            (3.0f32, 321usize, 181usize)
-        } else if quality < 0.85 {
+            DeviceTier::T1 => (3.0f32, 321usize, 181usize),
             // T2: up to 421x237
-            (3.0f32, 421usize, 237usize)
-        } else {
+            DeviceTier::T2 => (3.0f32, 421usize, 237usize),
             // T3: 3/4 of 640x360 => 480x270 (+1 scroll guard) -> 4x on 1080p, 3x on 720p
-            (3.0f32, 481usize, 271usize)
+            DeviceTier::T3 => (3.0f32, 481usize, 271usize),
         };
         let need_x = (res_w / (max_w.saturating_sub(1).max(1) as f32)).ceil();
         let need_y = (res_h / (max_h.saturating_sub(1).max(1) as f32)).ceil();
@@ -187,17 +222,15 @@ impl PixelCityState {
             (tod.dawn * 200.0).round() as u16,
         );
         if tod_key != self.last_tod_key {
-            PaletteTables::global().grade_rgba(tod, &mut self.palette_rgba);
+            PaletteTables::global().grade_rgb(tod, &mut self.palette);
             self.last_tod_key = tod_key;
         }
 
         // Presentation lead compensates ~1.5 frames of async rinf + texture upload latency.
-        let lead = if ctx.frame.quality < 0.30 {
-            0.05
-        } else if ctx.frame.quality < 0.60 {
-            0.035
-        } else {
-            0.022
+        let lead = match ctx.frame.tier {
+            DeviceTier::T0 => 0.05,
+            DeviceTier::T1 => 0.035,
+            DeviceTier::T2 | DeviceTier::T3 => 0.022,
         };
         let eval_t = if ctx.frame.song > 0.0 {
             ctx.frame.song + lead
@@ -274,7 +307,7 @@ impl PixelCityState {
         let (art_w, art_h, px_scale) = Self::art_dimensions(
             ctx.frame.resolution.0,
             ctx.frame.resolution.1,
-            ctx.frame.quality,
+            ctx.frame.tier,
         );
         let cam_y_shaken = self.cam_y + shake;
         let left = self.cam_x - (art_w as f32 - 1.0) * 0.5;
@@ -295,7 +328,7 @@ impl PixelCityState {
         };
         self.layout.update(bx, bz, cfg);
 
-        let budget = DetailBudget::for_quality(ctx.frame.quality);
+        let budget = DetailBudget::for_tier(ctx.frame.tier);
         self.sky.update(
             cfg,
             self.cam_x,
@@ -317,6 +350,16 @@ impl PixelCityState {
             }
         }
         let bass = inp(ctx, IN_LOW).max(0.25 + 0.45 * beat).clamp(0.0, 1.0);
+
+        // Where the art lands on screen: the post pass shifts it by
+        // `floor(frac * px_scale)` whole screen pixels.
+        let place = Placement {
+            screen: (ctx.frame.resolution.0, ctx.frame.resolution.1),
+            px_scale,
+            offset: ((frac_x * px_scale).floor(), (frac_y * px_scale).floor()),
+        };
+        self.row_up.clear();
+        self.row_up.extend((0..art_h).map(|y| place.row_up(y)));
 
         self.canvas.resize(art_w, art_h);
         render_city(
@@ -340,31 +383,37 @@ impl PixelCityState {
                 timeline: &self.timeline,
                 spec: &spec64,
                 sky: &self.sky.objs,
-                pal: PaletteTables::global(),
+                palette: &self.palette,
+                row_up: &self.row_up,
             },
         );
+        ctx.surface = Some(self.canvas.finish(
+            &place,
+            &Finish {
+                night: tod.night,
+                tilt_shift: budget.tilt_shift,
+            },
+        ));
 
-        let (surface, tex_w, pal_rows) = self.canvas.pack_cpu_surface(&self.palette_rgba);
-        let tex_h = surface.height;
-        ctx.surface = Some(surface);
-
-        // Compact state floats read by `pixel_city_post*.frag` via `uHead`:
-        // [0] artW, [1] artH, [2] texW, [3] texH,
-        // [4] palRows, [5] fracX, [6] fracY, [7] pxScale,
-        // [8] night, [9] dusk, [10] dawn, [11] beat
+        // State floats read by `pixel_city_post.frag` via `uHead`:
+        // [0] artW, [1] artH, [2] fracX, [3] fracY, [4] pxScale,
+        // [5] screenW, [6] screenH.
+        //
+        // `screenW/H` are the physical canvas pixels this art was rasterized
+        // for (the viewport resolution). The post pass runs at the *current*
+        // physical canvas size, which during a window resize leads this frame
+        // by one or two frames; carrying the art's own target size lets the
+        // shader center the stale art on the new canvas with a whole-pixel
+        // offset while keeping this frame's integer `pxScale`, instead of
+        // stretching it to a non-integer scale.
         vec![
             art_w as f32,
             art_h as f32,
-            tex_w as f32,
-            tex_h as f32,
-            pal_rows as f32,
             frac_x,
             frac_y,
             px_scale,
-            tod.night,
-            tod.dusk,
-            tod.dawn,
-            beat,
+            ctx.frame.resolution.0,
+            ctx.frame.resolution.1,
         ]
     }
 }
@@ -374,41 +423,56 @@ mod tests {
     use std::time::Instant;
 
     use crate::scene::inputs::MusicValues;
-    use crate::scene::rv::{FrameInfo, LookInfo, ShotInfo, UpdateContext, v2, v4};
+    use crate::scene::rv::{CpuSurface, FrameInfo, LookInfo, ShotInfo, UpdateContext, v2, v4};
 
     use super::*;
 
-    #[test]
-    fn pixel_city_renders_packed_256_color_surface_and_stays_fast() {
-        let mut st = PixelCityState::default();
-        let music = MusicValues {
-            tempo: 122.0,
-            ..Default::default()
-        };
-        let inputs = [0.6f32, 0.7, 0.5, 0.4, 0.0, 21.5]; // night
-        let params = [0.0f32, 1.0, -1.0, 6.0, 18.0, 0.5];
-        let mut post = vec![0.0f32; 18];
+    /// Inputs and params of one test run: `hour` is the local clock hour.
+    struct Run {
+        music: MusicValues,
+        inputs: [f32; 6],
+        params: [f32; 6],
+        resolution: (f32, f32),
+        tier: DeviceTier,
+    }
 
-        // Warm first frame (builds initial 256x256 layout cache).
-        {
+    impl Run {
+        fn new(hour: f32, resolution: (f32, f32), tier: DeviceTier) -> Self {
+            Self {
+                music: MusicValues {
+                    tempo: 122.0,
+                    ..Default::default()
+                },
+                inputs: [0.6, 0.7, 0.5, 0.4, 0.0, hour],
+                params: [0.0, 1.0, -1.0, 6.0, 18.0, 0.5],
+                resolution,
+                tier,
+            }
+        }
+
+        /// Frame `index` at time `index * dt`.
+        fn frame(&self, st: &mut PixelCityState, index: u32, dt: f32) -> (Vec<f32>, CpuSurface) {
+            let mut post = vec![0.0f32; 18];
+            let t = index as f32 * dt;
             let mut ctx = UpdateContext {
                 frame: FrameInfo {
-                    time: 0.0,
-                    dt: 1.0 / 60.0,
-                    index: 0,
-                    first: true,
-                    resolution: v2(640.0, 480.0),
-                    aspect: 4.0 / 3.0,
-                    seed: 1,
+                    time: t,
+                    dt,
+                    index,
+                    first: index == 0,
+                    resolution: v2(self.resolution.0, self.resolution.1),
+                    aspect: self.resolution.0 / self.resolution.1,
+                    seed: index + 1,
                     accent: v4(0.0, 0.0, 0.0, 0.0),
                     covers: 0,
-                    quality: 0.15, // T0
-                    song: 0.0,
+                    quality: 1.0,
+                    tier: self.tier,
+                    song: t,
                     song_seed: 42,
                 },
-                music: &music,
-                inputs: &inputs,
-                params: &params,
+                music: &self.music,
+                inputs: &self.inputs,
+                params: &self.params,
                 shot: ShotInfo::default(),
                 look: LookInfo::default(),
                 spectrum: &[],
@@ -418,125 +482,422 @@ mod tests {
                 surface: None,
             };
             let floats = st.update(&mut ctx);
-            assert_eq!(floats.len(), 12);
             let surf = ctx.surface.expect("pixel city must emit CpuSurface");
-            assert!(surf.width >= 64);
-            assert!(surf.height > 64);
-            assert_eq!(surf.rgba.len(), (surf.width * surf.height * 4) as usize);
-            // Every texel must keep A = 255 to prevent Skia premultiplication corruption.
-            assert!(surf.rgba.chunks_exact(4).all(|px| px[3] == 255));
+            (floats, surf)
         }
+    }
 
-        // Steady-state 30 frames at T0 (640x480) to verify speed & determinism.
+    #[test]
+    fn art_dimensions_and_budgets_follow_the_device_tier() {
+        let tiers = [
+            DeviceTier::T0,
+            DeviceTier::T1,
+            DeviceTier::T2,
+            DeviceTier::T3,
+        ];
+        let dims: Vec<_> = tiers
+            .iter()
+            .map(|&tier| PixelCityState::art_dimensions(1920.0, 1080.0, tier))
+            .collect();
+        // T3 keeps 480x270 art pixels (+1 scroll guard) at 4x on 1080p.
+        assert_eq!(dims[3], (481, 271, 4.0));
+        for pair in dims.windows(2) {
+            assert!(pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1);
+        }
+        assert!(!DetailBudget::for_tier(DeviceTier::T0).cloud_shadows);
+        assert!(DetailBudget::for_tier(DeviceTier::T1).cloud_shadows);
+        assert!(!DetailBudget::for_tier(DeviceTier::T1).reflections);
+        assert!(DetailBudget::for_tier(DeviceTier::T2).reflections);
+        assert!(DetailBudget::for_tier(DeviceTier::T3).tilt_shift);
+    }
+
+    /// On HiDPI and non-1080p physical canvases the art must still scale by a
+    /// whole number of physical pixels, and (within the tier's art caps) cover
+    /// the canvas so no edge pixel is stretched to a non-integer width.
+    #[test]
+    fn art_scale_is_a_whole_number_of_physical_pixels_on_hidpi() {
+        let canvases = [(2560.0, 1440.0), (1920.0, 1080.0), (1280.0, 720.0)];
+        for tier in [
+            DeviceTier::T0,
+            DeviceTier::T1,
+            DeviceTier::T2,
+            DeviceTier::T3,
+        ] {
+            for (w, h) in canvases {
+                let (aw, ah, scale) = PixelCityState::art_dimensions(w, h, tier);
+                assert_eq!(scale.fract(), 0.0, "{tier:?} {w}x{h}: fractional scale");
+                assert!(scale >= 2.0, "{tier:?} {w}x{h}: scale {scale} too small");
+                assert!(
+                    (aw as f32) * scale >= w && (ah as f32) * scale >= h,
+                    "{tier:?} {w}x{h}: art {aw}x{ah} at {scale}x does not cover the canvas"
+                );
+            }
+        }
+    }
+
+    /// Dragging the window across `px_scale` thresholds (and high-frequency
+    /// resizes) must resize the canvas and drop the ground cache cleanly: every
+    /// frame stays a valid opaque surface with a whole-pixel scale, no panic.
+    #[test]
+    fn rapid_resize_across_scale_thresholds_stays_valid() {
+        let mut st = PixelCityState::default();
+        let sizes = [
+            (640.0, 480.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (1280.0, 720.0),
+            (3840.0, 2160.0),
+            (960.0, 540.0),
+            (1920.0, 1080.0),
+            (720.0, 480.0),
+            (2560.0, 1440.0),
+        ];
+        for (i, (w, h)) in sizes.iter().enumerate() {
+            let run = Run::new(12.0, (*w, *h), DeviceTier::T3);
+            let (floats, surf) = run.frame(&mut st, i as u32, 1.0 / 60.0);
+            assert_eq!(floats.len(), 7);
+            assert_eq!((floats[5], floats[6]), (*w, *h));
+            assert_eq!(floats[4].fract(), 0.0, "{w}x{h}: fractional px_scale");
+            assert_eq!(
+                surf.rgba.len(),
+                (surf.width * surf.height * 4) as usize,
+                "{w}x{h}: surface size mismatch"
+            );
+            assert!(
+                surf.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                "{w}x{h}: transparent texel"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_city_renders_an_opaque_art_surface_and_stays_fast() {
+        // T0 (640x480) at night.
+        let run = Run::new(21.5, (640.0, 480.0), DeviceTier::T0);
+        let mut st = PixelCityState::default();
+        let (floats, surf) = run.frame(&mut st, 0, 1.0 / 60.0);
+        assert_eq!(floats.len(), 7);
+        assert_eq!(
+            (surf.width, surf.height),
+            (floats[0] as u32, floats[1] as u32)
+        );
+        // The art's target canvas is the physical resolution it was drawn for.
+        assert_eq!((floats[5], floats[6]), (640.0, 480.0));
+        assert_eq!(surf.rgba.len(), (surf.width * surf.height * 4) as usize);
+        // Every texel must keep A = 255 to prevent Skia premultiplication corruption.
+        assert!(surf.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
         let t0 = Instant::now();
         for i in 1..=30u32 {
-            let mut ctx = UpdateContext {
-                frame: FrameInfo {
-                    time: i as f32 * 0.05,
-                    dt: 0.05,
-                    index: i,
-                    first: false,
-                    resolution: v2(640.0, 480.0),
-                    aspect: 4.0 / 3.0,
-                    seed: i,
-                    accent: v4(0.0, 0.0, 0.0, 0.0),
-                    covers: 0,
-                    quality: 0.15,
-                    song: i as f32 * 0.05,
-                    song_seed: 42,
-                },
-                music: &music,
-                inputs: &inputs,
-                params: &params,
-                shot: ShotInfo::default(),
-                look: LookInfo::default(),
-                spectrum: &[],
-                waveform: &[],
-                post: &mut post,
-                chart: None,
-                surface: None,
-            };
-            st.update(&mut ctx);
-            assert!(ctx.surface.is_some());
+            run.frame(&mut st, i, 0.05);
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "PixelCity T0 (220x165 night) 30 frames: {elapsed_ms:.1} ms ({:.2} ms/frame)",
+            "PixelCity T0 ({}x{} night) 30 frames: {elapsed_ms:.1} ms ({:.2} ms/frame)",
+            surf.width,
+            surf.height,
             elapsed_ms / 30.0
         );
 
-        // Warm 1 frame at T3 (1920x1080 -> 480x270 art, full detail + reflections + clouds + wind)
-        let mut st_t3 = PixelCityState::default();
+        // T3 (1920x1080, full detail + reflections + clouds + wind + tilt-shift).
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
         for i in 0..=30u32 {
-            let mut ctx = UpdateContext {
-                frame: FrameInfo {
-                    time: i as f32 * (1.0 / 60.0),
-                    dt: 1.0 / 60.0,
-                    index: i,
-                    first: i == 0,
-                    resolution: v2(1920.0, 1080.0),
-                    aspect: 16.0 / 9.0,
-                    seed: i + 1,
-                    accent: v4(0.0, 0.0, 0.0, 0.0),
-                    covers: 0,
-                    quality: 1.0,
-                    song: i as f32 * (1.0 / 60.0),
-                    song_seed: 42,
-                },
-                music: &music,
-                inputs: &inputs,
-                params: &params,
-                shot: ShotInfo::default(),
-                look: LookInfo::default(),
-                spectrum: &[],
-                waveform: &[],
-                post: &mut post,
-                chart: None,
-                surface: None,
-            };
-            if i == 0 {
-                st_t3.update(&mut ctx);
-            } else {
-                st_t3.update(&mut ctx);
-            }
-            assert!(ctx.surface.is_some());
+            run.frame(&mut st, i, 1.0 / 60.0);
         }
-        // Measure steady-state 30 frames at T3
         let t3 = Instant::now();
         for i in 31..=60u32 {
-            let mut ctx = UpdateContext {
-                frame: FrameInfo {
-                    time: i as f32 * (1.0 / 60.0),
-                    dt: 1.0 / 60.0,
-                    index: i,
-                    first: false,
-                    resolution: v2(1920.0, 1080.0),
-                    aspect: 16.0 / 9.0,
-                    seed: i + 1,
-                    accent: v4(0.0, 0.0, 0.0, 0.0),
-                    covers: 0,
-                    quality: 1.0,
-                    song: i as f32 * (1.0 / 60.0),
-                    song_seed: 42,
-                },
-                music: &music,
-                inputs: &inputs,
-                params: &params,
-                shot: ShotInfo::default(),
-                look: LookInfo::default(),
-                spectrum: &[],
-                waveform: &[],
-                post: &mut post,
-                chart: None,
-                surface: None,
-            };
-            st_t3.update(&mut ctx);
-            assert!(ctx.surface.is_some());
+            run.frame(&mut st, i, 1.0 / 60.0);
         }
         let elapsed_t3 = t3.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "PixelCity T3 (480x270 night, full detail) 30 frames: {elapsed_t3:.1} ms ({:.2} ms/frame)",
+            "PixelCity T3 (night, full detail) 30 frames: {elapsed_t3:.1} ms ({:.2} ms/frame)",
             elapsed_t3 / 30.0
         );
+
+        // T3 day: the same full detail without the night lighting.
+        let run = Run::new(12.0, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        for i in 0..=30u32 {
+            run.frame(&mut st, i, 1.0 / 60.0);
+        }
+        let td = Instant::now();
+        for i in 31..=60u32 {
+            run.frame(&mut st, i, 1.0 / 60.0);
+        }
+        let elapsed_day = td.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "PixelCity T3 (day, full detail) 30 frames: {elapsed_day:.1} ms ({:.2} ms/frame)",
+            elapsed_day / 30.0
+        );
+    }
+
+    /// Draw the city from `st`'s layout and timeline at light level `night`
+    /// (`0` = day, `1` = full night), with the art buffer's bottom-left pixel
+    /// at world pixel `cam`.
+    fn draw_city(
+        st: &PixelCityState,
+        canvas: &mut IsoCanvas,
+        cam: (i32, i32),
+        wall: f32,
+        beat: f32,
+        night: f32,
+        budget: DetailBudget,
+    ) {
+        let row_up = vec![0.5f32; canvas.h];
+        render_city(
+            canvas,
+            &RenderParams {
+                cam_x: cam.0,
+                cam_y: cam.1,
+                time: st.last_eval_t,
+                wall,
+                night,
+                dusk: 0.0,
+                dawn: 0.0,
+                beat,
+                bass: 0.5,
+                hat: 0.2,
+                shadow: 0.3,
+                cloud: 0.55,
+                budget,
+                cfg: WorldConfig {
+                    seed: st.seed,
+                    forced_style: -1,
+                },
+                layout: &st.layout,
+                timeline: &st.timeline,
+                spec: &[0.3f32; 64],
+                sky: &st.sky.objs,
+                palette: &st.palette,
+                row_up: &row_up,
+            },
+        );
+    }
+
+    /// The scrolling ground cache must never show a frame other than what a
+    /// fresh ground pass draws: fields and flower beds bloom while on screen.
+    #[test]
+    fn cached_ground_matches_a_fresh_ground_pass_every_frame() {
+        for hour in [12.0, 21.5] {
+            let run = Run::new(hour, (640.0, 480.0), DeviceTier::T0);
+            let mut cached = PixelCityState::default();
+            let mut fresh = PixelCityState::default();
+            let mut worst = (0usize, 0u32);
+            for i in 0..=240u32 {
+                fresh.canvas.invalidate_ground();
+                run.frame(&mut cached, i, 1.0 / 30.0);
+                run.frame(&mut fresh, i, 1.0 / 30.0);
+                let a = cached.canvas.ground();
+                let b = fresh.canvas.ground();
+                assert_eq!(a.len(), b.len());
+                let bad = a.iter().zip(b).filter(|(x, y)| x != y).count();
+                if bad > worst.0 {
+                    worst = (bad, i);
+                }
+            }
+            assert_eq!(
+                worst.0, 0,
+                "hour {hour}: {} stale ground pixels at frame {}",
+                worst.0, worst.1
+            );
+        }
+    }
+
+    /// Snow glints, puddles catch the light and runway flashers race while
+    /// the cached ground scrolls, exactly as a fresh ground pass draws them.
+    #[test]
+    fn cached_ground_blinks_like_a_fresh_ground_pass() {
+        let run = Run::new(21.5, (640.0, 480.0), DeviceTier::T0);
+        let mut st = PixelCityState::default();
+        run.frame(&mut st, 0, 1.0 / 30.0);
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        // snow with puddles nearby, and the approach lights of a runway
+        for (base, kinds) in [
+            ((-4500, -18000), [true, true, false]),
+            ((-10500, 12000), [false, false, true]),
+        ] {
+            let mid = (
+                base.0 as f32 + w as f32 / 2.0,
+                base.1 as f32 + h as f32 / 2.0,
+            );
+            let cfg = WorldConfig {
+                seed: st.seed,
+                forced_style: -1,
+            };
+            st.layout.update(
+                ((mid.0 - 2.0 * mid.1) / 32.0).floor() as i32 - 128,
+                ((-mid.0 - 2.0 * mid.1) / 32.0).floor() as i32 - 128,
+                cfg,
+            );
+            let mut cached = IsoCanvas::new();
+            let mut fresh = IsoCanvas::new();
+            cached.resize(w, h);
+            fresh.resize(w, h);
+            let (mut stale, mut blinks) = (0usize, 0usize);
+            let mut last: Vec<i32> = Vec::new();
+            for i in 0..60 {
+                // a little pan back and forth, so cached pixels are reused shifted
+                let cam = (base.0 + [0, 1, 2, 1][i % 4], base.1 + [0, 0, 1, 1][i % 4]);
+                let wall = 3.0 + i as f32 / 30.0;
+                let beat = if i % 15 < 3 { 1.0 } else { 0.0 };
+                fresh.invalidate_ground();
+                draw_city(
+                    &st,
+                    &mut cached,
+                    cam,
+                    wall,
+                    beat,
+                    1.0,
+                    DetailBudget::for_tier(DeviceTier::T0),
+                );
+                draw_city(
+                    &st,
+                    &mut fresh,
+                    cam,
+                    wall,
+                    beat,
+                    1.0,
+                    DetailBudget::for_tier(DeviceTier::T0),
+                );
+                let (a, b) = (cached.ground(), fresh.ground());
+                stale = stale.max(a.iter().zip(b).filter(|(x, y)| x != y).count());
+                if i % 4 == 0 {
+                    // same camera as four frames ago: count what blinked
+                    if !last.is_empty() {
+                        blinks += a.iter().zip(&last).filter(|(x, y)| x != y).count();
+                    }
+                    last = a.to_vec();
+                }
+                if i == 0 {
+                    let n = cached.twinkle_counts();
+                    for (k, want) in kinds.iter().enumerate() {
+                        assert_eq!(n[k] > 0, *want, "{base:?}: twinkles {n:?}");
+                    }
+                }
+            }
+            assert_eq!(stale, 0, "{base:?}: {stale} stale ground pixels");
+            assert!(blinks > 0, "{base:?}: nothing blinked");
+        }
+    }
+
+    /// Lights, halos, shadows and the glow tail belong to the world: drawing
+    /// the same moment from a camera moved by whole pixels gives the same
+    /// picture moved by those pixels, away from the borders.
+    #[test]
+    fn night_frame_moves_with_the_camera_and_never_changes() {
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        for i in 0..=40u32 {
+            run.frame(&mut st, i, 1.0 / 30.0);
+        }
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        let place = Placement {
+            screen: (1920.0, 1080.0),
+            px_scale: 4.0,
+            offset: (0.0, 0.0),
+        };
+        let draw = |cam: (i32, i32)| {
+            let mut canvas = IsoCanvas::new();
+            canvas.resize(w, h);
+            draw_city(
+                &st,
+                &mut canvas,
+                cam,
+                st.wall,
+                0.4,
+                1.0,
+                DetailBudget::for_tier(DeviceTier::T3),
+            );
+            canvas.finish(
+                &place,
+                &Finish {
+                    night: 1.0,
+                    tilt_shift: false,
+                },
+            )
+        };
+        let base = (
+            st.cam_x.floor() as i32 - w as i32 / 2,
+            st.cam_y.floor() as i32 - h as i32 / 2,
+        );
+        let a = draw(base);
+        // The glow reaches 21 art px and a reflection reads up to 55 rows
+        // above its water: keep clear of the borders.
+        const M: usize = 24;
+        const TOP: usize = 60;
+        for shift in [(1, 0), (0, 1), (5, 3), (-7, 2)] {
+            let b = draw((base.0 + shift.0, base.1 + shift.1));
+            let (mut bad, mut first) = (0usize, None);
+            // Pixels clear of the borders in both frames.
+            let (sx, sy) = (
+                shift.0.unsigned_abs() as usize,
+                shift.1.unsigned_abs() as usize,
+            );
+            for y in M + sy..h - TOP - sy {
+                for x in M + sx..w - M - sx {
+                    let (ax, ay) = (x as i32 + shift.0, y as i32 + shift.1);
+                    let ia = (ay as usize * w + ax as usize) * 4;
+                    let ib = (y * w + x) * 4;
+                    if a.rgba[ia..ia + 3] != b.rgba[ib..ib + 3] {
+                        bad += 1;
+                        first.get_or_insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(
+                bad, 0,
+                "shift {shift:?}: {bad} pixels changed, first at {first:?}"
+            );
+        }
+    }
+
+    /// The row-band pipeline and the SIMD kernels are pixel-exact: one worker
+    /// against four, and the scalar baseline against the detected SIMD level,
+    /// finish the same T3 night and day frames byte for byte.
+    #[test]
+    fn parallel_and_simd_levels_finish_identical_frames() {
+        use fearless_simd::Level;
+        for (hour, night) in [(21.5f32, 1.0f32), (12.0, 0.0)] {
+            let run = Run::new(hour, (1920.0, 1080.0), DeviceTier::T3);
+            let mut st = PixelCityState::default();
+            for i in 0..=20u32 {
+                run.frame(&mut st, i, 1.0 / 60.0);
+            }
+            let (w, h) = (st.canvas.w, st.canvas.h);
+            let place = Placement {
+                screen: (1920.0, 1080.0),
+                px_scale: 4.0,
+                offset: (0.0, 0.0),
+            };
+            let cam = (
+                st.cam_x.floor() as i32 - w as i32 / 2,
+                st.cam_y.floor() as i32 - h as i32 / 2,
+            );
+            let draw = |threads: usize, level: Level| {
+                let mut canvas = IsoCanvas::new();
+                canvas.resize(w, h);
+                canvas.set_level(level);
+                let mut budget = DetailBudget::for_tier(DeviceTier::T3);
+                budget.threads = threads;
+                draw_city(&st, &mut canvas, cam, st.wall, 0.4, night, budget);
+                canvas.finish(
+                    &place,
+                    &Finish {
+                        night,
+                        tilt_shift: true,
+                    },
+                )
+            };
+            let want = draw(1, Level::baseline());
+            for (threads, level, label) in [
+                (4, Level::baseline(), "4 workers, baseline"),
+                (1, Level::new(), "1 worker, detected SIMD"),
+                (4, Level::new(), "4 workers, detected SIMD"),
+            ] {
+                let got = draw(threads, level);
+                assert_eq!(got.rgba, want.rgba, "hour {hour}: {label}");
+            }
+        }
     }
 }

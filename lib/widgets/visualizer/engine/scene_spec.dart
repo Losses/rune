@@ -26,7 +26,8 @@ sealed class PassInput {
   const factory PassInput.noise() = PassInputNoise;
 
   /// Optional CPU-rasterized RGBA8 texture emitted by Rust for this frame,
-  /// uploaded atomically alongside `uState` and `SceneUniforms`.
+  /// uploaded atomically alongside `SceneUniforms` (and `uState` when an
+  /// active pass reads it).
   const factory PassInput.cpuSurface() = PassInputCpuSurface;
 }
 
@@ -197,6 +198,17 @@ class SceneSpec {
   /// Whether the scene's picture is pixel art: drawn up to the screen without
   /// smoothing, so that its pixels keep their sharp edges.
   final bool pixelArt;
+
+  /// Whether this scene's picture is a CPU-rasterized pixel-art surface that
+  /// must be drawn at the true physical canvas size (Pixel City). Its `out`
+  /// pass scales the art by a whole number of physical pixels and maps 1:1 onto
+  /// the screen, so the tier render-scale budget is bypassed for it: a second
+  /// non-integer nearest-neighbour resize would make the art pixels crawl.
+  bool get rendersAtPhysicalSize =>
+      pixelArt &&
+      passes.any(
+        (p) => p.inputs.any((input) => input is PassInputCpuSurface),
+      );
 
   final SceneStateUpdater? stateUpdater;
 }

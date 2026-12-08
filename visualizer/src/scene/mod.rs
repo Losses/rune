@@ -44,6 +44,7 @@ pub use manifest::ShotSize;
 pub use manifest::{Bind, Effects, FallbackDecl, InputDecl, Pace, Param, ParamKind};
 pub use manifest::{MANIFEST, argb_to_linear};
 use manifest::{Manifest, ShotMove, Value};
+pub use rv::DeviceTier;
 pub use stepper::{SongChart, song_seed};
 use stepper::{Stepped, Stepper};
 
@@ -206,6 +207,8 @@ pub struct FrameInput<'a> {
     pub accent: Option<[f32; 3]>,
     /// Output surface resolution in physical pixels.
     pub resolution: [f32; 2],
+    /// The device performance tier the app runs the visualizer in.
+    pub tier: DeviceTier,
     /// Number of populated cells currently in the cover atlas (`0..=16`).
     pub covers_count: u32,
     /// When the frame is drawn on the machine's clock.
@@ -782,6 +785,7 @@ impl Scene {
                 ),
                 covers: input.covers_count,
                 quality,
+                tier: input.tier,
                 song: input.song.0 as f32,
                 song_seed,
             },

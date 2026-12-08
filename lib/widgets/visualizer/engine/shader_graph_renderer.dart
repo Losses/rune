@@ -208,6 +208,11 @@ class ShaderGraphRenderer {
   /// a program uncompiled after it loaded, like a slow ANGLE/FXC compile.
   @visibleForTesting
   Future<void> Function(String asset)? debugGpuCompileDelay;
+
+  /// For tests: the packer whose counters show what a frame packed and
+  /// uploaded (a state texture, a CPU surface, or only uniforms).
+  @visibleForTesting
+  StatePacker get debugStatePacker => _statePacker;
   final List<ui.Image> _retiredImages = [];
 
   ui.Image? _activeBloomImage;
@@ -440,7 +445,9 @@ class ShaderGraphRenderer {
     required TierProfile profile,
   }) {
     if (_disposed || size.width < 2 || size.height < 2) return;
-    final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
+    final (width, height) = spec.rendersAtPhysicalSize
+        ? visualizerPhysicalSize(size, devicePixelRatio)
+        : profile.resolveRenderSize(size, devicePixelRatio);
     if (width <= 0 || height <= 0) return;
     _packAndUploadIfNew(
       spec: spec,
@@ -537,19 +544,37 @@ class ShaderGraphRenderer {
       ],
       state: customState,
     );
-    _statePacker.writeFrame(
-      spectrum: frame.spectrum,
-      waveform: frame.waveform,
-      music: frame.musicFloats,
-      customState: customState,
+    final needsStateTexture = spec.passes.any(
+      (p) =>
+          p.minTier.number <= profile.tier.number &&
+          p.inputs.any((input) => input is PassInputState),
     );
-    _statePacker.scheduleUpload(
-      () {},
-      uniforms: _sceneUniforms.values,
-      surfaceBytes: surfaceBytes,
-      surfaceWidth: frame.surfaceWidth,
-      surfaceHeight: frame.surfaceHeight,
-    );
+    if (needsStateTexture) {
+      _statePacker.writeFrame(
+        spectrum: frame.spectrum,
+        waveform: frame.waveform,
+        music: frame.musicFloats,
+        customState: customState,
+      );
+      _statePacker.scheduleUpload(
+        () {},
+        uniforms: _sceneUniforms.values,
+        surfaceBytes: surfaceBytes,
+        surfaceWidth: frame.surfaceWidth,
+        surfaceHeight: frame.surfaceHeight,
+      );
+    } else {
+      // No active pass reads uState (Pixel City): skip packing the state
+      // bytes and decoding a state texture; upload only the CPU surface,
+      // atomically with the same frame's uniforms.
+      _statePacker.scheduleSurfaceUpload(
+        () {},
+        uniforms: _sceneUniforms.values,
+        surfaceBytes: surfaceBytes,
+        surfaceWidth: frame.surfaceWidth,
+        surfaceHeight: frame.surfaceHeight,
+      );
+    }
     _packedFrameIndex = frame.frameIndex;
     _packedSceneId = spec.id;
   }
@@ -597,7 +622,9 @@ class ShaderGraphRenderer {
     }
     final nowUs = DateTime.now().microsecondsSinceEpoch;
 
-    final (width, height) = profile.resolveRenderSize(size, devicePixelRatio);
+    final (width, height) = spec.rendersAtPhysicalSize
+        ? visualizerPhysicalSize(size, devicePixelRatio)
+        : profile.resolveRenderSize(size, devicePixelRatio);
     final drawnKey = (
       frameIndex: frame.frameIndex,
       sceneId: spec.id,
@@ -748,6 +775,11 @@ class ShaderGraphRenderer {
     final stateImage = _statePacker.image;
     final stateUniforms = _statePacker.uniforms;
     final surfaceImage = _statePacker.surfaceImage;
+    final needsStateTexture = spec.passes.any(
+      (p) =>
+          p.minTier.number <= profile.tier.number &&
+          p.inputs.any((input) => input is PassInputState),
+    );
     final needsCpuSurface = spec.passes.any(
       (p) =>
           p.minTier.number <= profile.tier.number &&
@@ -758,7 +790,7 @@ class ShaderGraphRenderer {
         frame.surfaceWidth > 0 &&
         frame.surfaceHeight > 0 &&
         surfaceBytes.length == frame.surfaceWidth * frame.surfaceHeight * 4;
-    if (stateImage == null ||
+    if ((needsStateTexture && stateImage == null) ||
         stateUniforms == null ||
         (needsCpuSurface && frameHasSurface && surfaceImage == null)) {
       // Wait for initial RGBA8 upload rather than feeding 0x000000 (-16.0) state.
@@ -818,20 +850,20 @@ class ShaderGraphRenderer {
         ..setFloat(14, profile.tier.number.toDouble())
         ..setFloat(15, profile.maxRaymarchSteps.toDouble())
         ..setFloat(16, scale)
-        ..setFloat(17, stateImage.height.toDouble())
+        ..setFloat(17, (stateImage?.height ?? 32).toDouble())
         ..setFloat(18, frame.accentR)
         ..setFloat(19, frame.accentG)
         ..setFloat(20, frame.accentB)
         ..setFloat(21, frame.hasAccent ? 1.0 : 0.0);
-      if (pass.inputs.any((input) => input is PassInputState)) {
-        SceneUniforms.bind(shader, stateUniforms);
-      }
+      // Every scene shader includes state_helpers.glsl, so uFrame and uHead
+      // follow the standard uniforms whether or not the pass reads uState.
+      SceneUniforms.bind(shader, stateUniforms);
 
       final bindings = debugOnPassInputs == null ? null : <ui.Image>[];
       for (var s = 0; s < pass.inputs.length; s++) {
         final input = pass.inputs[s];
         final ui.Image bound = switch (input) {
-          PassInputState() => stateImage,
+          PassInputState() => stateImage ?? fallback,
           // Never the pass's own last image: see [_prevBuffers].
           PassInputPrev(:final targetId) => _prevBuffers[targetId] ?? fallback,
           PassInputBuffer(:final targetId) =>

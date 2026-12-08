@@ -1,5 +1,4 @@
-//! 1:1 port of `sprites_land.glsl`, `sprites_wonder.glsl`, and `scene_p2`
-//! from `像素城节拍.html`.
+//! Landmarks and world wonders, and the program 2 dispatcher.
 //!
 //! Covers churches, chapels, town halls, stadiums, wind turbines, Shinto
 //! shrines, Chinese temples, mosques, town Christmas trees, cyber hologram
@@ -50,7 +49,7 @@ fn sign_f(x: f32) -> f32 {
 }
 
 // ============================================================================
-//  sprites_land.glsl
+//  Landmarks
 // ============================================================================
 
 pub fn draw_church(
@@ -1067,7 +1066,7 @@ pub fn draw_ctower(
 }
 
 // ============================================================================
-//  sprites_wonder.glsl
+//  World wonders
 // ============================================================================
 
 /// Palettes that suit each wonder body: `(main, accent, roof)`.

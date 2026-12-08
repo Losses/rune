@@ -16,8 +16,8 @@ use crate::moments::Chances;
 use crate::rhythm::Rhythm;
 use crate::scene::rv::CpuSurface;
 use crate::scene::{
-    Decider, DeciderSettings, DirectorView, Effects, FrameInput, LensView, LooksView, MusicValues,
-    Scene, SongChart, Source, argb_to_linear,
+    Decider, DeciderSettings, DeviceTier, DirectorView, Effects, FrameInput, LensView, LooksView,
+    MusicValues, Scene, SongChart, Source, argb_to_linear,
 };
 use crate::switching;
 use crate::transition::{
@@ -136,6 +136,7 @@ pub struct Engine {
     target_fps: u32,
     resolution: [f32; 2],
     quality: f32,
+    tier: DeviceTier,
     covers_count: u32,
     lab: LabOverrides,
     transitions: Transitions,
@@ -164,6 +165,7 @@ impl Engine {
             target_fps: 60,
             resolution: [1280.0, 720.0],
             quality: 1.0,
+            tier: DeviceTier::default(),
             covers_count: 0,
             lab: LabOverrides::default(),
             transitions: Transitions::new(),
@@ -213,9 +215,10 @@ impl Engine {
         self.cover_wall = cover_wall;
     }
 
-    pub fn set_viewport(&mut self, width: u32, height: u32, quality: f32) {
+    pub fn set_viewport(&mut self, width: u32, height: u32, quality: f32, tier: DeviceTier) {
         self.resolution = [width.max(1) as f32, height.max(1) as f32];
         self.quality = quality.clamp(0.0, 1.0);
+        self.tier = tier;
     }
 
     pub fn set_cover_count(&mut self, count: u32) {
@@ -336,6 +339,7 @@ impl Engine {
                 song_seed: self.song_seed,
                 accent: self.accent,
                 resolution: self.resolution,
+                tier: self.tier,
                 covers_count: self.covers_count,
                 wall: Instant::now(),
                 local_time: self.local_time,

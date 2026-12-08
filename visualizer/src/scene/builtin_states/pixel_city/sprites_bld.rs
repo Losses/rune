@@ -1,5 +1,5 @@
-//! 1:1 port of `sprites_style`, `sprites_civic`, `sprites_bld`, and `scene_p1`
-//! (`drawMine`) from `像素城节拍.html`.
+//! Buildings: district styles, civic buildings, parametric buildings, and the
+//! program 1 dispatcher.
 
 use super::palette::*;
 use super::sprites_core::*;
@@ -26,7 +26,7 @@ fn glsl_fract(x: f32) -> f32 {
 }
 
 // ============================================================================
-//  sprites_style.glsl  district styles for the everyday buildings (program 1).
+//  District styles for the everyday buildings (program 1).
 // ============================================================================
 
 /// Upturned eave tips and ridge horns for East Asian tile roofs (on top of a hip roof).
@@ -1074,7 +1074,7 @@ fn style_wall(style: u8, wall: usize) -> usize {
 }
 
 // ============================================================================
-//  sprites_civic.glsl  public buildings drawn by program 1.
+//  Public buildings drawn by program 1.
 // ============================================================================
 
 fn civic_flag(
@@ -1824,7 +1824,7 @@ pub fn draw_hangar(
 }
 
 // ============================================================================
-//  sprites_bld.glsl  parametric buildings drawn as 2D iso pixel sprites.
+//  Parametric buildings drawn as 2D iso pixel sprites.
 // ============================================================================
 
 fn win_at(style: u8, c: i32, r_abs: i32, len: i32, fl: i32) -> (i32, i32, i32) {
@@ -3082,10 +3082,10 @@ pub fn draw_stilt(
 }
 
 // ============================================================================
-//  scene_p1.glsl  program 1 dispatcher (`drawMine`)
+//  Program 1 dispatcher
 // ============================================================================
 
-/// Program 1 (buildings) sprite dispatcher matching `scene_p1`'s `drawMine`.
+/// Program 1 (buildings) sprite dispatcher.
 pub fn draw_p1(
     ctx: &mut DrawCtx<'_>,
     ci: &CellData,

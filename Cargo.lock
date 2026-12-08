@@ -8988,6 +8988,7 @@ dependencies = [
  "anyhow",
  "bincode 2.0.1",
  "chart_analyzer",
+ "fearless_simd",
  "fsio",
  "log",
  "playback",

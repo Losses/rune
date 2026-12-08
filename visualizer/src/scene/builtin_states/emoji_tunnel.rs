@@ -1007,7 +1007,7 @@ impl EmojiTunnelState {
 mod tests {
     use crate::builtin;
     use crate::rhythm::Rhythm;
-    use crate::scene::{FrameInput, Scene};
+    use crate::scene::{DeviceTier, FrameInput, Scene};
     use std::time::Instant;
 
     #[test]
@@ -1032,6 +1032,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    tier: DeviceTier::T3,
                 },
                 1.0,
             );
