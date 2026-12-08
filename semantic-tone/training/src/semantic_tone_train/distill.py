@@ -1,0 +1,421 @@
+"""Multi-task Teacher Probe, Knowledge Distillation Student, Projector trainers, and StandardizedPruner."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from scipy.optimize import minimize_scalar
+
+from .model import (
+    ClapProjectorMLP,
+    DistillationTargets,
+    MultiTaskTeacherProbe,
+    SemanticToneStudentMLP,
+)
+from .schema import ManifestDataset
+
+
+@dataclass(frozen=True)
+class DistillationConfig:
+    """Hyperparameters for offline Teacher Probe and Student KD training."""
+
+    epochs: int = 60
+    batch_size: int = 192
+    lr: float = 1.5e-3
+    weight_decay: float = 1e-4
+    kd_temperature: float = 2.0
+    kd_logit_weight: float = 0.65
+    kd_tone_weight: float = 0.60
+    kd_emb_cos_weight: float = 1.0
+    kd_emb_gram_weight: float = 0.5
+    feature_jitter_std: float = 0.04
+    ema_decay: float = 0.96
+    seed: int = 2027
+
+
+class StandardizedPruner:
+    """Scale-invariant feature importance ranking using `|w_i| * sigma_i`."""
+
+    def __init__(
+        self,
+        weights: np.ndarray,
+        sigmas: np.ndarray,
+        feature_names: Sequence[str] | None = None,
+    ) -> None:
+        w = np.asarray(weights, dtype=np.float64)
+        s = np.asarray(sigmas, dtype=np.float64)
+        if w.shape != s.shape or w.ndim != 1:
+            raise ValueError("weights and sigmas must be 1-D arrays of identical shape.")
+        self.weights = w
+        self.sigmas = s
+        self.names = list(feature_names) if feature_names is not None else [f"f_{i}" for i in range(w.size)]
+
+    def importance(self) -> np.ndarray:
+        return np.abs(self.weights) * np.maximum(self.sigmas, 1e-12)
+
+    def ranking(self) -> list[dict[str, Any]]:
+        imp = self.importance()
+        order = np.argsort(-imp)
+        return [
+            {
+                "rank": int(r + 1),
+                "index": int(idx),
+                "name": self.names[int(idx)],
+                "standardized_importance": float(imp[int(idx)]),
+            }
+            for r, idx in enumerate(order)
+        ]
+
+
+def _compute_pos_weights(y: np.ndarray, mask: np.ndarray, max_weight: float = 5.0) -> torch.Tensor:
+    pos = (y * mask).sum(axis=0)
+    tot = mask.sum(axis=0)
+    neg = np.maximum(tot - pos, 0.0)
+    ratio = np.where(pos > 0, np.sqrt(neg / np.maximum(pos, 1.0)), 1.0)
+    return torch.from_numpy(np.clip(ratio, 1.0, max_weight).astype(np.float32))
+
+
+def _masked_bce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor,
+    pos_weight: torch.Tensor,
+) -> torch.Tensor:
+    loss = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight, reduction="none")
+    denom = mask.sum().clamp_min(1.0)
+    return (loss * mask).sum() / denom
+
+
+def _soft_logit_kl(student_logits: torch.Tensor, teacher_logits: torch.Tensor, temp: float) -> torch.Tensor:
+    p_t = torch.sigmoid(teacher_logits / temp)
+    loss = F.binary_cross_entropy_with_logits(student_logits / temp, p_t, reduction="mean")
+    return loss * (temp * temp)
+
+
+def fit_channel_temperatures(
+    val_logits: np.ndarray,
+    val_y: np.ndarray,
+    val_mask: np.ndarray,
+) -> np.ndarray:
+    """Fit per-channel post-hoc temperature scaling strictly on the validation split."""
+    n_ch = val_logits.shape[1]
+    temps = np.ones((n_ch,), dtype=np.float32)
+    for c in range(n_ch):
+        m = val_mask[:, c] > 0.5
+        if m.sum() < 10:
+            continue
+        zc = val_logits[m, c].astype(np.float64)
+        yc = val_y[m, c].astype(np.float64)
+
+        def _nll(t: float) -> float:
+            p = 1.0 / (1.0 + np.exp(-np.clip(zc / t, -30.0, 30.0)))
+            p = np.clip(p, 1e-7, 1.0 - 1e-7)
+            return float(-np.mean(yc * np.log(p) + (1.0 - yc) * np.log(1.0 - p)))
+
+        res = minimize_scalar(_nll, bounds=(0.25, 4.0), method="bounded")
+        if res.success and np.isfinite(res.x):
+            temps[c] = float(res.x)
+    return temps
+
+
+def _supcon_cosine_loss(emb: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Lightweight multi-label cosine alignment loss using label overlap affinity."""
+    sim = emb @ emb.T
+    aff = labels @ labels.T
+    pos = (aff > 0.5).float()
+    eye = torch.eye(emb.shape[0], device=emb.device)
+    pos = pos * (1.0 - eye)
+    if pos.sum() < 1.0:
+        return emb.new_tensor(0.0)
+    return ((1.0 - sim) * pos).sum() / pos.sum().clamp_min(1.0)
+
+
+def train_teacher_probe(
+    layer_embeddings: np.ndarray,
+    dataset: ManifestDataset,
+    *,
+    embedding_dim: int = 64,
+    config: DistillationConfig | None = None,
+    device: torch.device | None = None,
+) -> tuple[MultiTaskTeacherProbe, DistillationTargets, dict[str, Any]]:
+    """Train MultiTaskTeacherProbe on `[N, L, D]` embeddings and export soft targets."""
+    cfg = config or DistillationConfig()
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+
+    _, n_layers, hidden_dim = layer_embeddings.shape
+    model = MultiTaskTeacherProbe(
+        num_layers=n_layers,
+        hidden_dim=hidden_dim,
+        proj_dim=min(512, hidden_dim),
+        embedding_dim=embedding_dim,
+    ).to(dev)
+
+    tr = dataset.train_idx
+    va = dataset.val_idx
+    pw_ch = _compute_pos_weights(dataset.channel_y[tr], dataset.channel_mask[tr]).to(dev)
+    pw_tg = _compute_pos_weights(dataset.tag_y[tr], dataset.tag_mask[tr]).to(dev)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=1e-5)
+
+    best_loss = float("inf")
+    best_sd: dict[str, torch.Tensor] | None = None
+
+    for _ in range(cfg.epochs):
+        model.train()
+        perm = rng.permutation(tr)
+        for i in range(0, len(perm), cfg.batch_size):
+            idx = perm[i : i + cfg.batch_size]
+            xb = torch.from_numpy(layer_embeddings[idx]).to(dev, dtype=torch.float32)
+            ty = torch.from_numpy(dataset.tone_y[idx]).to(dev)
+            tm = torch.from_numpy(dataset.tone_mask[idx]).to(dev)
+            cy = torch.from_numpy(dataset.channel_y[idx]).to(dev)
+            cm = torch.from_numpy(dataset.channel_mask[idx]).to(dev)
+            gy = torch.from_numpy(dataset.tag_y[idx]).to(dev)
+            gm = torch.from_numpy(dataset.tag_mask[idx]).to(dev)
+
+            out = model(xb)
+            loss_tone = (F.smooth_l1_loss(out["tones"], ty, reduction="none") * tm).sum() / tm.sum().clamp_min(1.0)
+            loss_ch = _masked_bce(out["channel_logits"], cy, cm, pw_ch)
+            loss_tg = _masked_bce(out["tag_logits"], gy, gm, pw_tg)
+            loss_sup = _supcon_cosine_loss(out["embedding"], cy)
+            loss = loss_tone + loss_ch + loss_tg + 0.25 * loss_sup
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+        sched.step()
+
+        model.eval()
+        with torch.no_grad():
+            xb = torch.from_numpy(layer_embeddings[va]).to(dev, dtype=torch.float32)
+            cy = torch.from_numpy(dataset.channel_y[va]).to(dev)
+            cm = torch.from_numpy(dataset.channel_mask[va]).to(dev)
+            gy = torch.from_numpy(dataset.tag_y[va]).to(dev)
+            gm = torch.from_numpy(dataset.tag_mask[va]).to(dev)
+            vo = model(xb)
+            val_loss = float((_masked_bce(vo["channel_logits"], cy, cm, pw_ch) + _masked_bce(vo["tag_logits"], gy, gm, pw_tg)).item())
+        if val_loss < best_loss:
+            best_loss = val_loss
+            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_sd is not None:
+        model.load_state_dict(best_sd)
+    model.eval()
+
+    # Fit post-hoc channel temperatures strictly on validation split
+    with torch.no_grad():
+        va_logits = model(torch.from_numpy(layer_embeddings[va]).to(dev, dtype=torch.float32))["channel_logits"].cpu().numpy()
+    temps = fit_channel_temperatures(va_logits, dataset.channel_y[va], dataset.channel_mask[va])
+    model.set_channel_temperatures(temps)
+
+    # Export soft targets for all rows
+    tones_list, ch_list, tg_list, emb_list = [], [], [], []
+    with torch.no_grad():
+        for i in range(0, len(dataset.track_ids), cfg.batch_size):
+            xb = torch.from_numpy(layer_embeddings[i : i + cfg.batch_size]).to(dev, dtype=torch.float32)
+            o = model(xb)
+            tones_list.append(o["tones"].cpu())
+            ch_list.append((o["channel_logits"] / model.channel_temperatures).cpu())
+            tg_list.append(o["tag_logits"].cpu())
+            emb_list.append(o["embedding"].cpu())
+
+    kd_targets = DistillationTargets(
+        tones=torch.cat(tones_list, dim=0),
+        channel_logits=torch.cat(ch_list, dim=0),
+        tag_logits=torch.cat(tg_list, dim=0),
+        embedding=torch.cat(emb_list, dim=0),
+        temperature=cfg.kd_temperature,
+    )
+    return model.cpu(), kd_targets, {"best_val_loss": round(best_loss, 5), "channel_temps": [round(float(x), 4) for x in temps]}
+
+
+def train_student_distillation(
+    features: np.ndarray,
+    dataset: ManifestDataset,
+    *,
+    teacher_targets: DistillationTargets | None = None,
+    embedding_dim: int = 64,
+    hidden_dim: int = 384,
+    config: DistillationConfig | None = None,
+    device: torch.device | None = None,
+) -> tuple[SemanticToneStudentMLP, dict[str, Any]]:
+    """Train Semantic Tone DSP Student MLP with optional Dual-Teacher Knowledge Distillation + EMA."""
+    cfg = config or DistillationConfig()
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+
+    tr = dataset.train_idx
+    va = dataset.val_idx
+    model = SemanticToneStudentMLP(
+        input_dim=features.shape[1],
+        hidden_dim_1=hidden_dim,
+        hidden_dim_2=hidden_dim,
+        embedding_dim=embedding_dim,
+    ).to(dev)
+
+    mean = features[tr].mean(axis=0)
+    std = np.maximum(features[tr].std(axis=0), 1e-5)
+    model.set_input_stats(mean, std)
+
+    pw_ch = _compute_pos_weights(dataset.channel_y[tr], dataset.channel_mask[tr]).to(dev)
+    pw_tg = _compute_pos_weights(dataset.tag_y[tr], dataset.tag_mask[tr]).to(dev)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=1e-5)
+    ema_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    best_loss = float("inf")
+    best_sd: dict[str, torch.Tensor] | None = None
+
+    for _ in range(cfg.epochs):
+        model.train()
+        perm = rng.permutation(tr)
+        for i in range(0, len(perm), cfg.batch_size):
+            idx = perm[i : i + cfg.batch_size]
+            xb = torch.from_numpy(features[idx]).to(dev, dtype=torch.float32)
+            if cfg.feature_jitter_std > 0.0:
+                xb = xb + torch.randn_like(xb) * (model.input_std * cfg.feature_jitter_std)
+            ty = torch.from_numpy(dataset.tone_y[idx]).to(dev)
+            tm = torch.from_numpy(dataset.tone_mask[idx]).to(dev)
+            cy = torch.from_numpy(dataset.channel_y[idx]).to(dev)
+            cm = torch.from_numpy(dataset.channel_mask[idx]).to(dev)
+            gy = torch.from_numpy(dataset.tag_y[idx]).to(dev)
+            gm = torch.from_numpy(dataset.tag_mask[idx]).to(dev)
+
+            out = model(xb)
+            loss = (
+                (F.smooth_l1_loss(out["tones"], ty, reduction="none") * tm).sum() / tm.sum().clamp_min(1.0)
+                + _masked_bce(out["channel_logits"], cy, cm, pw_ch)
+                + _masked_bce(out["all_tag_logits"], gy, gm, pw_tg)
+            )
+            if teacher_targets is not None:
+                t_tones = teacher_targets.tones[idx].to(dev)
+                t_ch = teacher_targets.channel_logits[idx].to(dev)
+                t_tg = teacher_targets.tag_logits[idx].to(dev)
+                t_emb = teacher_targets.embedding[idx].to(dev)
+
+                loss_kd_tone = F.smooth_l1_loss(out["tones"], t_tones)
+                loss_kd_ch = _soft_logit_kl(out["channel_logits"], t_ch, cfg.kd_temperature)
+                loss_kd_tg = _soft_logit_kl(out["all_tag_logits"], t_tg, cfg.kd_temperature)
+                loss_cos = (1.0 - (out["embedding"] * t_emb).sum(dim=-1)).mean()
+                loss_gram = F.mse_loss(out["embedding"] @ out["embedding"].T, t_emb @ t_emb.T)
+                loss = (
+                    loss
+                    + cfg.kd_tone_weight * loss_kd_tone
+                    + cfg.kd_logit_weight * (loss_kd_ch + loss_kd_tg)
+                    + cfg.kd_emb_cos_weight * loss_cos
+                    + cfg.kd_emb_gram_weight * loss_gram
+                )
+            else:
+                loss = loss + 0.25 * _supcon_cosine_loss(out["embedding"], cy)
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+
+            with torch.no_grad():
+                for k, v in model.state_dict().items():
+                    if v.is_floating_point():
+                        ema_sd[k].mul_(cfg.ema_decay).add_(v.detach(), alpha=1.0 - cfg.ema_decay)
+                    else:
+                        ema_sd[k].copy_(v)
+        sched.step()
+
+        # Evaluate EMA weights on val split
+        cur_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        model.load_state_dict(ema_sd)
+        model.eval()
+        with torch.no_grad():
+            xb = torch.from_numpy(features[va]).to(dev, dtype=torch.float32)
+            cy = torch.from_numpy(dataset.channel_y[va]).to(dev)
+            cm = torch.from_numpy(dataset.channel_mask[va]).to(dev)
+            gy = torch.from_numpy(dataset.tag_y[va]).to(dev)
+            gm = torch.from_numpy(dataset.tag_mask[va]).to(dev)
+            vo = model(xb)
+            val_loss = float((_masked_bce(vo["channel_logits"], cy, cm, pw_ch) + _masked_bce(vo["all_tag_logits"], gy, gm, pw_tg)).item())
+        if val_loss < best_loss:
+            best_loss = val_loss
+            best_sd = {k: v.detach().cpu().clone() for k, v in ema_sd.items()}
+        model.load_state_dict(cur_sd)
+
+    if best_sd is not None:
+        model.load_state_dict(best_sd)
+    model.eval()
+
+    with torch.no_grad():
+        va_logits = model(torch.from_numpy(features[va]).to(dev, dtype=torch.float32))["channel_logits"].cpu().numpy()
+    temps = fit_channel_temperatures(va_logits, dataset.channel_y[va], dataset.channel_mask[va])
+    model.set_channel_temperatures(temps)
+
+    w1 = model.fc1.weight.detach().cpu().numpy().astype(np.float64)
+    sigmas = model.input_std.detach().cpu().numpy().astype(np.float64)
+    pruner = StandardizedPruner(weights=np.linalg.norm(w1, axis=0) / np.maximum(sigmas, 1e-8), sigmas=sigmas)
+    return model.cpu(), {
+        "best_val_loss": round(best_loss, 5),
+        "channel_temps": [round(float(x), 4) for x in temps],
+        "top5_features": pruner.ranking()[:5],
+    }
+
+
+def train_projector_mlp(
+    features: np.ndarray,
+    target_embeddings_512: np.ndarray,
+    dataset: ManifestDataset,
+    *,
+    hidden_dim: int = 256,
+    config: DistillationConfig | None = None,
+    device: torch.device | None = None,
+) -> tuple[ClapProjectorMLP, dict[str, Any]]:
+    """Train the compact `285-D -> 512-D` unit-norm projector (`RNPJ0001`)."""
+    cfg = config or DistillationConfig()
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+
+    tr = dataset.train_idx
+    va = dataset.val_idx
+    model = ClapProjectorMLP(input_dim=features.shape[1], hidden_dim=hidden_dim, output_dim=target_embeddings_512.shape[1]).to(dev)
+    model.set_input_stats(features[tr].mean(axis=0), np.maximum(features[tr].std(axis=0), 1e-5))
+
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.epochs, 1), eta_min=1e-5)
+
+    best_cos = -1.0
+    best_sd: dict[str, torch.Tensor] | None = None
+    for _ in range(cfg.epochs):
+        model.train()
+        perm = rng.permutation(tr)
+        for i in range(0, len(perm), cfg.batch_size):
+            idx = perm[i : i + cfg.batch_size]
+            xb = torch.from_numpy(features[idx]).to(dev, dtype=torch.float32)
+            yb = F.normalize(torch.from_numpy(target_embeddings_512[idx]).to(dev, dtype=torch.float32), dim=-1)
+            pred = model(xb)
+            loss = (1.0 - (pred * yb).sum(dim=-1)).mean() + 0.5 * F.mse_loss(pred @ pred.T, yb @ yb.T)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+        sched.step()
+
+        model.eval()
+        with torch.no_grad():
+            xb = torch.from_numpy(features[va]).to(dev, dtype=torch.float32)
+            yb = F.normalize(torch.from_numpy(target_embeddings_512[va]).to(dev, dtype=torch.float32), dim=-1)
+            val_cos = float((model(xb) * yb).sum(dim=-1).mean().item())
+        if val_cos > best_cos:
+            best_cos = val_cos
+            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_sd is not None:
+        model.load_state_dict(best_sd)
+    return model.cpu().eval(), {"best_val_cos": round(best_cos, 5)}
