@@ -232,12 +232,105 @@ fn draw_ground_into(
 
 /// The disjoint mutable frame buffers a from-scratch ground pixel writes into
 /// (`ctx` keeps borrowing `IsoCanvas::sched_t`, so they cannot be reached
-/// through a whole-canvas borrow).
+/// through a whole-canvas borrow). `water_cache` is a single ring row.
 struct GroundOut<'a> {
     raw_col: &'a mut [i32],
     flags: &'a mut [u8],
     twinkle_next: &'a mut [CachedTwinkle],
     water_cache: &'a mut [WaterEntry],
+}
+
+/// Per-band hoisted fish lanes of the scrolling ground pass: `(k, fam)` key
+/// plus the three lanes, a tiny linear cache over the handful of streams the
+/// viewport spans. Each band owns one so workers never share mutable state.
+type LaneCache = [((i32, i32), [FishLane; 3]); 8];
+
+/// A frame plane handed to row-band workers as a raw pointer. Each band
+/// reconstructs only its own disjoint rows, and the owner does not touch the
+/// plane until the synchronous barrier returns, so no two workers alias.
+#[derive(Clone, Copy)]
+struct PlanePtr<T>(*mut T);
+// SAFETY: workers only ever materialize disjoint row bands of the plane.
+unsafe impl<T> Sync for PlanePtr<T> {}
+
+impl<T> PlanePtr<T> {
+    /// The band's own `y0..y1` rows of a plane with `stride` entries per row.
+    fn band<'a>(self, stride: usize, y0: usize, y1: usize) -> &'a mut [T] {
+        // SAFETY: `y0..y1` is this band's exclusive row range; the caller's
+        // barrier keeps the plane alive and untouched for the whole call.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(y0 * stride), (y1 - y0) * stride) }
+    }
+}
+
+/// The band's water-ring rows, split at the wrap point. `wh >= h`, so screen
+/// row `y` maps to the unique ring row `(cam_y + y) % wh` and bands never
+/// alias: the part up to the ring end (`wa`) and the wrapped part (`wb`).
+fn water_band<'a>(
+    ptr: PlanePtr<WaterEntry>,
+    ww: usize,
+    wh: usize,
+    cam_y: i32,
+    y0: usize,
+    y1: usize,
+) -> (&'a mut [WaterEntry], &'a mut [WaterEntry]) {
+    let r0 = (cam_y as usize + y0) % wh;
+    let len = y1 - y0;
+    let a_rows = (wh - r0).min(len);
+    let b_rows = len - a_rows;
+    // SAFETY: `r0..r0 + a_rows` and `0..b_rows` are this band's exclusive ring
+    // rows; no other band reaches them this frame.
+    unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptr.0.add(r0 * ww), a_rows * ww),
+            std::slice::from_raw_parts_mut(ptr.0, b_rows * ww),
+        )
+    }
+}
+
+/// Ring row `ry` (relative to the band start) of a split water band.
+fn water_row<'a>(
+    wa: &'a mut [WaterEntry],
+    wb: &'a mut [WaterEntry],
+    a_rows: usize,
+    ry: usize,
+    ww: usize,
+) -> &'a mut [WaterEntry] {
+    if ry < a_rows {
+        &mut wa[ry * ww..(ry + 1) * ww]
+    } else {
+        let r = ry - a_rows;
+        &mut wb[r * ww..(r + 1) * ww]
+    }
+}
+
+/// A fresh per-band draw context: the shared frame uniforms plus the borrowed
+/// schedule table, with every mutable scratch field zeroed exactly as the
+/// single-threaded pass initializes them.
+fn ground_ctx<'a>(rp: &RenderParams<'a>, sched_t: &'a [f32]) -> DrawCtx<'a> {
+    DrawCtx {
+        cfg: rp.cfg,
+        layout: rp.layout,
+        timeline: rp.timeline,
+        sched_t,
+        spec: rp.spec,
+        time: rp.time,
+        wall: rp.wall,
+        night: rp.night,
+        dusk: rp.dusk.max(rp.dawn),
+        dawn: rp.dawn,
+        beat: rp.beat,
+        bass: rp.bass,
+        hat: rp.hat,
+        shadow: rp.shadow,
+        wind: rp.budget.wind,
+        g_flag: 0,
+        g_beam: 0,
+        g_water: WaterCacheCell::default(),
+        g_twinkle: Default::default(),
+        twinkle_flip: false,
+        g_style: 0,
+        g_tree_style: 0,
+    }
 }
 
 /// Reusable scratch buffers of the pixel-art renderer and its finishing stage.
@@ -296,6 +389,8 @@ pub struct IsoCanvas {
     picture: Picture,
     /// Resident worker pool of the frame pipeline, sized by the tier's budget.
     pool: ThreadPool,
+    /// Reusable per-band fish-lane caches of the scrolling ground pass.
+    gnd_lanes: Vec<LaneCache>,
     /// SIMD level every kernel of the frame dispatches at.
     level: Level,
 }
@@ -336,6 +431,7 @@ impl IsoCanvas {
             glow: Glow::default(),
             picture: Picture::default(),
             pool: ThreadPool::new(1),
+            gnd_lanes: Vec::new(),
             level: Level::new(),
         }
     }
@@ -346,6 +442,7 @@ impl IsoCanvas {
         if self.pool.threads() != threads {
             self.pool = ThreadPool::new(threads);
         }
+        self.gnd_lanes.resize_with(threads, LaneCache::default);
     }
 
     /// Dispatch every kernel at `level` (tests compare SIMD levels).
@@ -670,30 +767,7 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         }
     }
 
-    let mut ctx = DrawCtx {
-        cfg: rp.cfg,
-        layout: rp.layout,
-        timeline: rp.timeline,
-        sched_t: &canvas.sched_t,
-        spec: rp.spec,
-        time: rp.time,
-        wall: rp.wall,
-        night: rp.night,
-        dusk: rp.dusk.max(rp.dawn),
-        dawn: rp.dawn,
-        beat: rp.beat,
-        bass: rp.bass,
-        hat: rp.hat,
-        shadow: rp.shadow,
-        wind: rp.budget.wind,
-        g_flag: 0,
-        g_beam: 0,
-        g_water: WaterCacheCell::default(),
-        g_twinkle: Default::default(),
-        twinkle_flip: false,
-        g_style: 0,
-        g_tree_style: 0,
-    };
+    let mut ctx = ground_ctx(rp, &canvas.sched_t);
 
     canvas.frame_tick = canvas.frame_tick.wrapping_add(1);
     let night_bucket = (rp.night * 8.0).round() as u8;
@@ -730,40 +804,45 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     let water_gen = canvas.water_gen;
     let (ww, wh) = (canvas.water_w, canvas.water_h);
     let wmask = ww - 1;
-    let ring_len = ww * wh;
     let anim_bit = FLAG_ANIM_GND as u8;
     let water_bit = FLAG_WATER_GND as u8;
+    let bands = canvas.pool.row_bands(h).0;
+    let mut lanes = std::mem::take(&mut canvas.gnd_lanes);
+    lanes.resize_with(bands, LaneCache::default);
+    let sched_t = &canvas.sched_t;
     if full_gnd {
-        // Ring row offset for `cam_y`, advanced by one row per scanline below
-        // (identical to `(sy as usize % wh) * ww` without per-pixel division).
-        let mut wrow = (rp.cam_y as usize % wh) * ww;
-        for y in 0..h {
-            let sy = rp.cam_y + y as i32;
-            let row = y * w;
-            for x in 0..w {
-                let sx = rp.cam_x + x as i32;
-                let (col, fl, twinkle) = draw_ground(&mut ctx, sx, sy);
-                canvas.gnd_col[row + x] = col;
-                canvas.gnd_flags[row + x] = fl;
-                if let Some(t) = twinkle {
-                    canvas.gnd_twinkle[row + x] = t;
-                }
-                if fl & water_bit != 0 {
-                    water_store(
-                        &mut canvas.water_cache,
-                        wrow + (sx as usize & wmask),
-                        sx,
-                        sy,
-                        water_gen,
-                        ctx.g_water,
-                    );
+        // Each band draws its own rows from scratch into disjoint cache slices
+        // and its own water-ring rows (`wh >= h` keeps them alias-free).
+        let col_p = PlanePtr(canvas.gnd_col.as_mut_ptr());
+        let fl_p = PlanePtr(canvas.gnd_flags.as_mut_ptr());
+        let tw_p = PlanePtr(canvas.gnd_twinkle.as_mut_ptr());
+        let wa_p = PlanePtr(canvas.water_cache.as_mut_ptr());
+        canvas.pool.par_rows(&mut lanes, h, |_, _, y0, y1| {
+            let mut ctx = ground_ctx(rp, sched_t);
+            let col = col_p.band(w, y0, y1);
+            let fl = fl_p.band(w, y0, y1);
+            let tw = tw_p.band(w, y0, y1);
+            let (wa, wb) = water_band(wa_p, ww, wh, rp.cam_y, y0, y1);
+            let a_rows = wa.len() / ww;
+            for y in y0..y1 {
+                let sy = rp.cam_y + y as i32;
+                let ry = y - y0;
+                let row = ry * w;
+                let wrow = water_row(wa, wb, a_rows, ry, ww);
+                for x in 0..w {
+                    let sx = rp.cam_x + x as i32;
+                    let (c, f, t) = draw_ground(&mut ctx, sx, sy);
+                    col[row + x] = c;
+                    fl[row + x] = f;
+                    if let Some(t) = t {
+                        tw[row + x] = t;
+                    }
+                    if f & water_bit != 0 {
+                        water_store(wrow, sx as usize & wmask, sx, sy, water_gen, ctx.g_water);
+                    }
                 }
             }
-            wrow += ww;
-            if wrow == ring_len {
-                wrow = 0;
-            }
-        }
+        });
     } else {
         // Invalidate cached ground that may have changed: under actively
         // falling casters (their sweeping shadows) and on lots being built.
@@ -783,7 +862,9 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         // Shift cached ground into raw_col/flags with bulk row copies, draw
         // only the newly exposed strips from scratch, then fix up just the
         // dynamic pixels (unsettled / water / twinkle) found by a chunked scan
-        // of the copied flags, and copy the result back into the cache.
+        // of the copied flags, and copy the result back into the cache. Each
+        // band owns disjoint destination rows and water-ring rows; the cached
+        // source planes are read-only until the copy-back after the barrier.
         let wi = w as i32;
         let hi = h as i32;
         // Destination x span whose source pixel lies inside the old viewport.
@@ -791,153 +872,167 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         let x_hi = ((wi - dx).min(wi)).max(0) as usize;
         let dyn_mask = anim_bit | water_bit | GND_TWINKLE;
         let dyn8 = u64::from_ne_bytes([dyn_mask; 8]);
-        // Hoisted fish lanes per stream `(k, fam)` for this frame: the
-        // viewport spans only a handful of streams, so a tiny linear cache
-        // saves re-hashing them for every water pixel.
-        let mut lane_cache = [((0i32, 0i32), [FishLane::default(); 3]); 8];
-        let mut lane_n = 0usize;
-        let mut wrow = (rp.cam_y as usize % wh) * ww;
-        for y in 0..h {
-            let src_y = y as i32 + dy;
-            let sy = rp.cam_y + y as i32;
-            let dst_row = y * w;
-            if src_y < 0 || src_y >= hi {
-                for x in 0..w {
-                    let sx = rp.cam_x + x as i32;
-                    draw_ground_into(
-                        &mut GroundOut {
-                            raw_col: &mut canvas.raw_col,
-                            flags: &mut canvas.flags,
-                            twinkle_next: &mut canvas.twinkle_next,
-                            water_cache: &mut canvas.water_cache,
-                        },
-                        &mut ctx,
-                        dst_row + x,
-                        sx,
-                        sy,
-                        wrow + (sx as usize & wmask),
-                        water_gen,
-                    );
-                }
-            } else {
-                let src_row = src_y as usize * w;
-                if x_lo < x_hi {
-                    let n = x_hi - x_lo;
-                    let dst = dst_row + x_lo;
-                    let src = src_row + (x_lo as i32 + dx) as usize;
-                    canvas.raw_col[dst..dst + n].copy_from_slice(&canvas.gnd_col[src..src + n]);
-                    canvas.flags[dst..dst + n].copy_from_slice(&canvas.gnd_flags[src..src + n]);
-                }
-                for x in (0..x_lo).chain(x_hi..w) {
-                    let sx = rp.cam_x + x as i32;
-                    draw_ground_into(
-                        &mut GroundOut {
-                            raw_col: &mut canvas.raw_col,
-                            flags: &mut canvas.flags,
-                            twinkle_next: &mut canvas.twinkle_next,
-                            water_cache: &mut canvas.water_cache,
-                        },
-                        &mut ctx,
-                        dst_row + x,
-                        sx,
-                        sy,
-                        wrow + (sx as usize & wmask),
-                        water_gen,
-                    );
-                }
-                let mut x = x_lo;
-                while x < x_hi {
-                    let end = (x + 8).min(x_hi);
-                    let mut chunk = [0u8; 8];
-                    if end - x == 8 {
-                        chunk.copy_from_slice(&canvas.flags[dst_row + x..dst_row + end]);
+        let src_col = &canvas.gnd_col;
+        let src_flags = &canvas.gnd_flags;
+        let src_twinkle = &canvas.gnd_twinkle;
+        let col_p = PlanePtr(canvas.raw_col.as_mut_ptr());
+        let fl_p = PlanePtr(canvas.flags.as_mut_ptr());
+        let tw_p = PlanePtr(canvas.twinkle_next.as_mut_ptr());
+        let wa_p = PlanePtr(canvas.water_cache.as_mut_ptr());
+        canvas
+            .pool
+            .par_rows(&mut lanes, h, |_, lane_cache, y0, y1| {
+                let mut ctx = ground_ctx(rp, sched_t);
+                let col = col_p.band(w, y0, y1);
+                let fl = fl_p.band(w, y0, y1);
+                let tw = tw_p.band(w, y0, y1);
+                let (wa, wb) = water_band(wa_p, ww, wh, rp.cam_y, y0, y1);
+                let a_rows = wa.len() / ww;
+                let mut lane_n = 0usize;
+                for y in y0..y1 {
+                    let src_y = y as i32 + dy;
+                    let sy = rp.cam_y + y as i32;
+                    let ry = y - y0;
+                    let dst_row = ry * w;
+                    let wrow = water_row(wa, wb, a_rows, ry, ww);
+                    if src_y < 0 || src_y >= hi {
+                        for x in 0..w {
+                            let sx = rp.cam_x + x as i32;
+                            draw_ground_into(
+                                &mut GroundOut {
+                                    raw_col: &mut *col,
+                                    flags: &mut *fl,
+                                    twinkle_next: &mut *tw,
+                                    water_cache: &mut *wrow,
+                                },
+                                &mut ctx,
+                                dst_row + x,
+                                sx,
+                                sy,
+                                sx as usize & wmask,
+                                water_gen,
+                            );
+                        }
                     } else {
-                        chunk[..end - x].copy_from_slice(&canvas.flags[dst_row + x..dst_row + end]);
-                    }
-                    if u64::from_ne_bytes(chunk) & dyn8 != 0 {
-                        for (lane, &fl) in chunk.iter().enumerate().take(end - x) {
-                            if fl & dyn_mask == 0 {
-                                continue;
-                            }
-                            let px = x + lane;
-                            let sx = rp.cam_x + px as i32;
-                            let di = dst_row + px;
-                            let wslot = wrow + (sx as usize & wmask);
-                            if fl & anim_bit != 0 {
-                                draw_ground_into(
-                                    &mut GroundOut {
-                                        raw_col: &mut canvas.raw_col,
-                                        flags: &mut canvas.flags,
-                                        twinkle_next: &mut canvas.twinkle_next,
-                                        water_cache: &mut canvas.water_cache,
-                                    },
-                                    &mut ctx,
-                                    di,
-                                    sx,
-                                    sy,
-                                    wslot,
-                                    water_gen,
-                                );
-                            } else if fl & water_bit != 0 {
-                                let e = &canvas.water_cache[wslot];
-                                if water_tag(sx, sy) == Some(e.tag) && e.generation == water_gen {
-                                    let key = (e.cell.k, e.cell.fam as i32);
-                                    let lanes = match lane_cache[..lane_n]
-                                        .iter()
-                                        .position(|&(k, _)| k == key)
-                                    {
-                                        Some(j) => &lane_cache[j].1,
-                                        None => {
-                                            let j = lane_n.min(lane_cache.len() - 1);
-                                            lane_cache[j] = (key, fish_lanes(&ctx, key.0, key.1));
-                                            lane_n = (lane_n + 1).min(lane_cache.len());
-                                            &lane_cache[j].1
-                                        }
-                                    };
-                                    let col = water_animate_lanes(&ctx, &e.cell, (sx, sy), lanes);
-                                    canvas.raw_col[di] = col;
-                                    canvas.flags[di] =
-                                        (fl & !1) | u8::from(col / 5 == R_WATER as i32);
-                                } else {
-                                    draw_ground_into(
-                                        &mut GroundOut {
-                                            raw_col: &mut canvas.raw_col,
-                                            flags: &mut canvas.flags,
-                                            twinkle_next: &mut canvas.twinkle_next,
-                                            water_cache: &mut canvas.water_cache,
-                                        },
-                                        &mut ctx,
-                                        di,
-                                        sx,
-                                        sy,
-                                        wslot,
-                                        water_gen,
-                                    );
-                                }
+                        let src_row = src_y as usize * w;
+                        if x_lo < x_hi {
+                            let n = x_hi - x_lo;
+                            let dst = dst_row + x_lo;
+                            let src = src_row + (x_lo as i32 + dx) as usize;
+                            col[dst..dst + n].copy_from_slice(&src_col[src..src + n]);
+                            fl[dst..dst + n].copy_from_slice(&src_flags[src..src + n]);
+                        }
+                        for x in (0..x_lo).chain(x_hi..w) {
+                            let sx = rp.cam_x + x as i32;
+                            draw_ground_into(
+                                &mut GroundOut {
+                                    raw_col: &mut *col,
+                                    flags: &mut *fl,
+                                    twinkle_next: &mut *tw,
+                                    water_cache: &mut *wrow,
+                                },
+                                &mut ctx,
+                                dst_row + x,
+                                sx,
+                                sy,
+                                sx as usize & wmask,
+                                water_gen,
+                            );
+                        }
+                        let mut x = x_lo;
+                        while x < x_hi {
+                            let end = (x + 8).min(x_hi);
+                            let mut chunk = [0u8; 8];
+                            if end - x == 8 {
+                                chunk.copy_from_slice(&fl[dst_row + x..dst_row + end]);
                             } else {
-                                let si = src_row + (px as i32 + dx) as usize;
-                                let t = canvas.gnd_twinkle[si];
-                                canvas.raw_col[di] = if t.twinkle.lit(&ctx, (sx, sy)) {
-                                    t.on
-                                } else {
-                                    t.off
-                                };
-                                canvas.twinkle_next[di] = t;
+                                chunk[..end - x].copy_from_slice(&fl[dst_row + x..dst_row + end]);
                             }
+                            if u64::from_ne_bytes(chunk) & dyn8 != 0 {
+                                for (lane, &f) in chunk.iter().enumerate().take(end - x) {
+                                    if f & dyn_mask == 0 {
+                                        continue;
+                                    }
+                                    let px = x + lane;
+                                    let sx = rp.cam_x + px as i32;
+                                    let di = dst_row + px;
+                                    let wslot = sx as usize & wmask;
+                                    if f & anim_bit != 0 {
+                                        draw_ground_into(
+                                            &mut GroundOut {
+                                                raw_col: &mut *col,
+                                                flags: &mut *fl,
+                                                twinkle_next: &mut *tw,
+                                                water_cache: &mut *wrow,
+                                            },
+                                            &mut ctx,
+                                            di,
+                                            sx,
+                                            sy,
+                                            wslot,
+                                            water_gen,
+                                        );
+                                    } else if f & water_bit != 0 {
+                                        let e = wrow[wslot];
+                                        if water_tag(sx, sy) == Some(e.tag)
+                                            && e.generation == water_gen
+                                        {
+                                            let key = (e.cell.k, e.cell.fam as i32);
+                                            let fish = match lane_cache[..lane_n]
+                                                .iter()
+                                                .position(|&(k, _)| k == key)
+                                            {
+                                                Some(j) => &lane_cache[j].1,
+                                                None => {
+                                                    let j = lane_n.min(lane_cache.len() - 1);
+                                                    lane_cache[j] =
+                                                        (key, fish_lanes(&ctx, key.0, key.1));
+                                                    lane_n = (lane_n + 1).min(lane_cache.len());
+                                                    &lane_cache[j].1
+                                                }
+                                            };
+                                            let c =
+                                                water_animate_lanes(&ctx, &e.cell, (sx, sy), fish);
+                                            col[di] = c;
+                                            fl[di] = (f & !1) | u8::from(c / 5 == R_WATER as i32);
+                                        } else {
+                                            draw_ground_into(
+                                                &mut GroundOut {
+                                                    raw_col: &mut *col,
+                                                    flags: &mut *fl,
+                                                    twinkle_next: &mut *tw,
+                                                    water_cache: &mut *wrow,
+                                                },
+                                                &mut ctx,
+                                                di,
+                                                sx,
+                                                sy,
+                                                wslot,
+                                                water_gen,
+                                            );
+                                        }
+                                    } else {
+                                        let si = src_row + (px as i32 + dx) as usize;
+                                        let t = src_twinkle[si];
+                                        col[di] = if t.twinkle.lit(&ctx, (sx, sy)) {
+                                            t.on
+                                        } else {
+                                            t.off
+                                        };
+                                        tw[di] = t;
+                                    }
+                                }
+                            }
+                            x = end;
                         }
                     }
-                    x = end;
                 }
-            }
-            wrow += ww;
-            if wrow == ring_len {
-                wrow = 0;
-            }
-        }
+            });
         canvas.gnd_col.copy_from_slice(&canvas.raw_col);
         canvas.gnd_flags.copy_from_slice(&canvas.flags);
         std::mem::swap(&mut canvas.gnd_twinkle, &mut canvas.twinkle_next);
     }
+    canvas.gnd_lanes = lanes;
     if full_gnd {
         canvas.raw_col.copy_from_slice(&canvas.gnd_col);
         canvas.flags.copy_from_slice(&canvas.gnd_flags);
