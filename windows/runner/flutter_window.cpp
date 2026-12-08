@@ -3,6 +3,7 @@
 #include <dxgi.h>
 #include <flutter/standard_method_codec.h>
 
+#include <cmath>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -62,11 +63,66 @@ std::string QueryRendererGpu(flutter::FlutterEngine* engine) {
   return "";
 }
 
+// One monitor's geometry in physical pixels plus its DPI scale.
+struct AssistantMonitor {
+  RECT frame;
+  RECT work;
+  double scale;
+  bool primary;
+};
+
+BOOL CALLBACK CollectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+  auto* monitors = reinterpret_cast<std::vector<AssistantMonitor>*>(data);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (GetMonitorInfo(monitor, &info)) {
+    UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+    monitors->push_back({info.rcMonitor, info.rcWork, dpi / 96.0,
+                         (info.dwFlags & MONITORINFOF_PRIMARY) != 0});
+  }
+  return TRUE;
+}
+
+std::vector<AssistantMonitor> EnumerateAssistantMonitors() {
+  std::vector<AssistantMonitor> monitors;
+  EnumDisplayMonitors(nullptr, nullptr, CollectMonitor,
+                      reinterpret_cast<LPARAM>(&monitors));
+  return monitors;
+}
+
+// The channel passes plain lists of numbers; Dart doubles may arrive as
+// integers when they hold whole values.
+std::vector<double> AssistantDoubleArgs(const flutter::EncodableValue* args) {
+  std::vector<double> values;
+  if (!args) {
+    return values;
+  }
+  if (auto* list = std::get_if<flutter::EncodableList>(args)) {
+    for (const auto& value : *list) {
+      if (auto* d = std::get_if<double>(&value)) {
+        values.push_back(*d);
+      } else if (auto* i = std::get_if<int32_t>(&value)) {
+        values.push_back(*i);
+      } else if (auto* i = std::get_if<int64_t>(&value)) {
+        values.push_back(static_cast<double>(*i));
+      }
+    }
+  }
+  return values;
+}
+
+double MonitorScaleForWindow(HWND window) {
+  HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+  return FlutterDesktopGetDpiForMonitor(monitor) / 96.0;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
-                             bool show_on_first_frame)
-    : project_(project), show_on_first_frame_(show_on_first_frame) {}
+                             bool show_on_first_frame, bool assistant_mode)
+    : project_(project), show_on_first_frame_(show_on_first_frame) {
+  assistant_mode_ = assistant_mode;
+}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -85,6 +141,23 @@ bool FlutterWindow::OnCreate() {
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
+
+  if (assistant_mode_) {
+    // The assistant child never talks to Rust or platform plugins; only the
+    // window channel is wired up.
+    assistant_window_channel_ =
+        std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+            flutter_controller_->engine()->messenger(),
+            "ci.not.rune/assistant_window",
+            &flutter::StandardMethodCodec::GetInstance());
+    assistant_window_channel_->SetMethodCallHandler(
+        [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+               std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                   result) { HandleAssistantCall(call, std::move(result)); });
+    SetChildContent(flutter_controller_->view()->GetNativeWindow());
+    return true;
+  }
+
   RegisterPlugins(flutter_controller_->engine());
 
   gpu_info_channel_ =
@@ -123,8 +196,117 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::HandleAssistantCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const std::string& method = call.method_name();
+  const std::vector<double> args = AssistantDoubleArgs(call.arguments());
+  HWND hwnd = GetHandle();
+
+  if (method == "display_info") {
+    // Ten doubles per monitor: frame and work area in logical pixels with a
+    // top-left origin, then the DPI scale and a primary flag.
+    flutter::EncodableList flat;
+    for (const auto& monitor : EnumerateAssistantMonitors()) {
+      const double s = monitor.scale;
+      flat.push_back(monitor.frame.left / s);
+      flat.push_back(monitor.frame.top / s);
+      flat.push_back((monitor.frame.right - monitor.frame.left) / s);
+      flat.push_back((monitor.frame.bottom - monitor.frame.top) / s);
+      flat.push_back(monitor.work.left / s);
+      flat.push_back(monitor.work.top / s);
+      flat.push_back((monitor.work.right - monitor.work.left) / s);
+      flat.push_back((monitor.work.bottom - monitor.work.top) / s);
+      flat.push_back(s);
+      flat.push_back(monitor.primary ? 1.0 : 0.0);
+    }
+    result->Success(flat);
+    return;
+  }
+
+  if (method == "set_rect") {
+    if (args.size() >= 4 && hwnd) {
+      // Find the monitor whose logical frame contains the target origin so
+      // mixed-DPI setups convert with the right scale.
+      double scale = MonitorScaleForWindow(hwnd);
+      for (const auto& monitor : EnumerateAssistantMonitors()) {
+        const double s = monitor.scale;
+        if (args[0] >= monitor.frame.left / s &&
+            args[0] < monitor.frame.right / s &&
+            args[1] >= monitor.frame.top / s &&
+            args[1] < monitor.frame.bottom / s) {
+          scale = s;
+          break;
+        }
+      }
+      SetWindowPos(hwnd, nullptr, static_cast<int>(std::lround(args[0] * scale)),
+                   static_cast<int>(std::lround(args[1] * scale)),
+                   static_cast<int>(std::lround(args[2] * scale)),
+                   static_cast<int>(std::lround(args[3] * scale)),
+                   SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "set_input") {
+    if (hwnd) {
+      const double scale = MonitorScaleForWindow(hwnd);
+      LONG_PTR style = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+      if (args.size() < 4) {
+        // Nothing is interactive: the whole panel clicks through.
+        SetWindowRgn(hwnd, nullptr, TRUE);
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT);
+      } else {
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT);
+        HRGN region = CreateRectRgn(0, 0, 0, 0);
+        for (size_t i = 0; i + 3 < args.size(); i += 4) {
+          HRGN rect = CreateRectRgn(
+              static_cast<int>(std::lround(args[i] * scale)),
+              static_cast<int>(std::lround(args[i + 1] * scale)),
+              static_cast<int>(std::lround((args[i] + args[i + 2]) * scale)),
+              static_cast<int>(std::lround((args[i + 1] + args[i + 3]) * scale)));
+          CombineRgn(region, region, rect, RGN_OR);
+          DeleteObject(rect);
+        }
+        // The system owns the region after a successful call.
+        if (!SetWindowRgn(hwnd, region, TRUE)) {
+          DeleteObject(region);
+        }
+      }
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "show_window") {
+    if (hwnd) {
+      ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "detach") {
+    if (hwnd) {
+      ShowWindow(hwnd, SW_HIDE);
+    }
+    result->Success();
+    return;
+  }
+
+  result->NotImplemented();
+}
+
+void FlutterWindow::SendAssistantEvent(const std::string& event) {
+  if (assistant_window_channel_) {
+    assistant_window_channel_->InvokeMethod(event, nullptr);
+  }
+}
+
 void FlutterWindow::OnDestroy() {
   gpu_info_channel_ = nullptr;
+  assistant_window_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -143,6 +325,29 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                                                       lparam);
     if (result) {
       return *result;
+    }
+  }
+
+  if (assistant_mode_) {
+    switch (message) {
+      case WM_ERASEBKGND:
+        // Flutter paints every pixel; erasing would flash opaque black.
+        return 1;
+      case WM_CLOSE:
+        // Dart decides whether the panel goes away; never destroy here.
+        SendAssistantEvent("window_close_requested");
+        return 0;
+      case WM_ACTIVATE:
+        if (LOWORD(wparam) == WA_INACTIVE) {
+          SendAssistantEvent("window_blurred");
+        }
+        break;
+      case WM_DISPLAYCHANGE:
+        SendAssistantEvent("displays_changed");
+        break;
+      case WM_DPICHANGED:
+        SendAssistantEvent("scale_changed");
+        break;
     }
   }
 

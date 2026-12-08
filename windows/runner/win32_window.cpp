@@ -134,23 +134,39 @@ bool Win32Window::Create(const std::wstring& title,
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double scale_factor = dpi / 96.0;
 
-  HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
-      nullptr, nullptr, GetModuleHandle(nullptr), this);
+  HWND window;
+  if (assistant_mode_) {
+    // A borderless tool window that never takes activation and floats above
+    // other windows; NOREDIRECTIONBITMAP keeps the surface transparent.
+    window = CreateWindowEx(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST |
+            WS_EX_NOREDIRECTIONBITMAP,
+        window_class, title.c_str(), WS_POPUP,
+        Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
+        Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+        nullptr, nullptr, GetModuleHandle(nullptr), this);
+  } else {
+    window = CreateWindow(
+        window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+        Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
+        Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+        nullptr, nullptr, GetModuleHandle(nullptr), this);
+  }
 
   if (!window) {
     return false;
   }
 
-  UpdateTheme(window);
+  if (!assistant_mode_) {
+    UpdateTheme(window);
+  }
 
   return OnCreate();
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  return ShowWindow(window_handle_,
+                    assistant_mode_ ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
 }
 
 // static
