@@ -101,10 +101,10 @@ std::vector<double> AssistantDoubleArgs(const flutter::EncodableValue* args) {
     for (const auto& value : *list) {
       if (auto* d = std::get_if<double>(&value)) {
         values.push_back(*d);
-      } else if (auto* i = std::get_if<int32_t>(&value)) {
-        values.push_back(*i);
-      } else if (auto* i = std::get_if<int64_t>(&value)) {
-        values.push_back(static_cast<double>(*i));
+      } else if (auto* i32 = std::get_if<int32_t>(&value)) {
+        values.push_back(*i32);
+      } else if (auto* i64 = std::get_if<int64_t>(&value)) {
+        values.push_back(static_cast<double>(*i64));
       }
     }
   }
