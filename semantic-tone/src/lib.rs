@@ -1,0 +1,43 @@
+//! `semantic-tone`: Native-Rust Semantic Tone DSP inference, 187-D / 285-D feature assemblers,
+//! Tone+Operator DSL, 13 Semantic Tone channels, Rune Migration 44 bridge, `fearless_simd` kernels,
+//! BatchTopK SAE steering, and calibrated k-NN.
+
+pub mod dsl;
+pub mod features;
+pub mod knn;
+pub mod model;
+pub mod rune_bridge;
+pub mod sae;
+pub mod sha256;
+pub mod simd_kernels;
+
+pub use dsl::{
+    ChannelCategory, ChannelRef, DslError, Expr, MAX_DSL_DEPTH, RuneMixClause,
+    SEMANTIC_TONE_CHANNELS, SemanticToneChannelSpec, TrackContext, clause_to_dsl,
+    deserialize_mix_clauses, dsl_to_mix_clause, evaluate_dsl, find_channel, parse_dsl,
+    score_all_channels, serialize_mix_clauses,
+};
+pub use features::{
+    ChartFeatureInputs, ChartFeatureInputsV2, NormalizeMode, SEMANTIC_TONE_FEATURE_DIM,
+    SEMANTIC_TONE_V2_FEATURE_DIM, SemanticToneV2Output, assemble_semantic_tone_187,
+    assemble_semantic_tone_285, is_finite_187, is_finite_285, op_difference, op_log_axis, op_lpf_1,
+    op_max_index, op_normalize, op_quantile_order, op_standardize, summarize_curve,
+};
+pub use knn::{CalibratedKnn, l2_normalize};
+pub use model::{ModelError, SemanticToneStudentModel, StudentPrediction, is_git_lfs_pointer};
+pub use rune_bridge::{
+    CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_INDEX_SQL, CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_SQL,
+    CURRENT_ANALYSIS_VERSION, LEGACY_ANALYSIS_VERSION, MIGRATION_44_NAME,
+    SELECT_CURRENT_SEMANTIC_TONE_SQL, SemanticToneAnalysisRow, SemanticToneMixOp,
+    UPSERT_SEMANTIC_TONE_SQL, pack_f32_blob, unpack_f32_blob,
+};
+pub use sae::{
+    BatchTopKSae, MAX_JSON_DEPTH, PROJECTOR_MAGIC, PROJECTOR_SCHEMA_VERSION, ParsedTensor,
+    SaeError, SaeOutput, SaeSteerOutput, SafetensorsArchive, SemanticToneClapProjector,
+    parse_safetensors,
+};
+pub use sha256::{sha256, sha256_hex};
+pub use simd_kernels::{
+    SimdKernels, dot_f32, global_kernels, l2_distance_sq_f32, l2_normalize_f32, matvec_f32,
+    zscore_f32,
+};

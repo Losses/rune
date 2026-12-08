@@ -1,0 +1,150 @@
+//! Native-Rust exact L2-normalized embedding k-NN matching Rune `RecommendationDbConnection`,
+//! accelerated with Rune's `fearless_simd = "1.2.0"` over a contiguous flat embedding buffer.
+//!
+//! Distances are cosine distance (`1 - dot(a, b)`) with ties broken strictly by ascending `file_id`.
+
+use std::collections::HashMap;
+
+use crate::simd_kernels::{SimdKernels, global_kernels};
+
+/// L2-normalize a slice into a unit-length `Vec<f32>`.
+pub fn l2_normalize(v: &[f32]) -> Vec<f32> {
+    let norm = global_kernels().dot_f32(v, v).sqrt();
+    if norm <= 1e-12 {
+        vec![0.0; v.len()]
+    } else {
+        let mut out = v.to_vec();
+        global_kernels().l2_normalize_f32(&mut out, 1e-12);
+        out
+    }
+}
+
+/// Exact in-memory L2-normalized k-NN index sorted by ascending `file_id`,
+/// stored as a cache-contiguous flat `[n_items * dim]` buffer for SIMD scans.
+#[derive(Debug, Clone)]
+pub struct CalibratedKnn {
+    dim: usize,
+    ids: Vec<u32>,
+    vectors: Vec<f32>,
+}
+
+impl CalibratedKnn {
+    /// Build a new index from `(file_id, embedding)` pairs, L2-normalizing each vector.
+    ///
+    /// When mixed embedding dimensions are present, selects the most frequent non-zero
+    /// dimension (tie-breaking by largest dimension) rather than letting the first row lock it.
+    pub fn new(items: Vec<(u32, Vec<f32>)>) -> Self {
+        let mut counts = HashMap::<usize, usize>::new();
+        for (_, v) in &items {
+            if !v.is_empty() {
+                *counts.entry(v.len()).or_insert(0) += 1;
+            }
+        }
+        let dim = counts
+            .into_iter()
+            .max_by(|(d1, c1), (d2, c2)| c1.cmp(c2).then_with(|| d1.cmp(d2)))
+            .map(|(d, _)| d)
+            .unwrap_or(0);
+        Self::new_with_dim(dim, items)
+    }
+
+    /// Build a new index explicitly restricted to `dim`-dimensional embeddings.
+    pub fn new_with_dim(dim: usize, items: Vec<(u32, Vec<f32>)>) -> Self {
+        let mut entries: Vec<(u32, Vec<f32>)> = items
+            .into_iter()
+            .filter(|(_, v)| v.len() == dim && dim > 0)
+            .map(|(id, v)| (id, l2_normalize(&v)))
+            .collect();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut vectors = Vec::with_capacity(entries.len() * dim);
+        for (id, v) in entries {
+            ids.push(id);
+            vectors.extend_from_slice(&v);
+        }
+        Self { dim, ids, vectors }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Return up to `k` nearest `(file_id, cosine_distance)` pairs, nearest first,
+    /// with equal distances broken by ascending `file_id` (matching Rune `recommendation.rs`).
+    pub fn nearest(&self, query: &[f32], k: usize) -> Vec<(u32, f32)> {
+        self.nearest_with_kernels(query, k, global_kernels())
+    }
+
+    /// Same as `nearest`, using an explicit `SimdKernels` backend (e.g. `SimdKernels::scalar()`).
+    pub fn nearest_with_kernels(
+        &self,
+        query: &[f32],
+        k: usize,
+        kernels: &SimdKernels,
+    ) -> Vec<(u32, f32)> {
+        if k == 0 || self.ids.is_empty() || query.len() != self.dim || self.dim == 0 {
+            return Vec::new();
+        }
+        let mut q = query.to_vec();
+        let norm = kernels.dot_f32(&q, &q).sqrt();
+        if norm <= 1e-12 {
+            q.fill(0.0);
+        } else {
+            kernels.l2_normalize_f32(&mut q, 1e-12);
+        }
+
+        let dists = kernels.batch_cosine_dist_f32(&q, &self.vectors, self.dim);
+        let mut candidates: Vec<(f32, u32)> =
+            dists.into_iter().zip(self.ids.iter().copied()).collect();
+
+        let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if k < candidates.len() {
+            candidates.select_nth_unstable_by(k - 1, order);
+            candidates.truncate(k);
+        }
+        candidates.sort_unstable_by(order);
+        candidates.into_iter().map(|(d, id)| (id, d)).collect()
+    }
+
+    /// Query nearest neighbors for an indexed `file_id`, optionally excluding itself.
+    pub fn nearest_by_id(
+        &self,
+        file_id: u32,
+        k: usize,
+        exclude_self: bool,
+    ) -> Option<Vec<(u32, f32)>> {
+        let idx = self.ids.binary_search(&file_id).ok()?;
+        let fetch = if exclude_self { k.saturating_add(1) } else { k };
+        let q = &self.vectors[idx * self.dim..(idx + 1) * self.dim];
+        let mut res = self.nearest(q, fetch);
+        if exclude_self {
+            res.retain(|(id, _)| *id != file_id);
+            res.truncate(k);
+        }
+        Some(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_tie_breaking_by_ascending_file_id() {
+        let knn = CalibratedKnn::new(vec![
+            (10, vec![1.0, 0.0]),
+            (2, vec![1.0, 0.0]),
+            (5, vec![1.0, 0.0]),
+            (1, vec![0.0, 1.0]),
+        ]);
+        let top3 = knn.nearest(&[1.0, 0.0], 3);
+        let ids: Vec<u32> = top3.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![2, 5, 10]);
+        assert!(top3[0].1 < 1e-6);
+    }
+}

@@ -1851,6 +1851,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "blake3",
+ "chart_analyzer",
  "chrono",
  "database",
  "deunicode",
@@ -1878,6 +1879,7 @@ dependencies = [
  "rust_decimal_macros",
  "sea-orm",
  "sea-orm-migration",
+ "semantic-tone",
  "seq-macro",
  "serde",
  "serde_json",
@@ -6598,6 +6600,7 @@ dependencies = [
  "rodio",
  "rust_decimal",
  "sea-orm",
+ "semantic-tone",
  "serde",
  "serde_json",
  "sync",
@@ -7149,6 +7152,13 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "semantic-tone"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
 ]
 
 [[package]]
