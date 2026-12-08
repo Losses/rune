@@ -460,8 +460,12 @@ pub enum QueryOperator {
     FilterLiked(bool),
     FilterWithCoverArt(bool),
     FilterAnalyzed(bool),
+    FilterTone(String),
+    FilterTag(String),
     PipeLimit(u64),
     PipeRecommend(i32),
+    PipeSemanticTone(String),
+    PipeSemanticDsl(String),
 }
 
 pub async fn add_item_to_mix(
@@ -596,10 +600,14 @@ impl QueryOperator {
             MixOperator::FilterLiked => Self::FilterLiked(flag()?),
             MixOperator::FilterWithCoverArt => Self::FilterWithCoverArt(flag()?),
             MixOperator::FilterAnalyzed => Self::FilterAnalyzed(flag()?),
+            MixOperator::FilterTone => Self::FilterTone(text()?),
+            MixOperator::FilterTag => Self::FilterTag(text()?),
             MixOperator::PipeLimit => {
                 Self::PipeLimit(parameter.parse::<u64>().map_err(|_| invalid())?)
             }
             MixOperator::PipeRecommend => Self::PipeRecommend(number()?),
+            MixOperator::PipeSemanticTone => Self::PipeSemanticTone(text()?),
+            MixOperator::PipeSemanticDsl => Self::PipeSemanticDsl(text()?),
         })
     }
 
@@ -629,8 +637,12 @@ impl QueryOperator {
             Self::FilterLiked(_) => MixOperator::FilterLiked,
             Self::FilterWithCoverArt(_) => MixOperator::FilterWithCoverArt,
             Self::FilterAnalyzed(_) => MixOperator::FilterAnalyzed,
+            Self::FilterTone(_) => MixOperator::FilterTone,
+            Self::FilterTag(_) => MixOperator::FilterTag,
             Self::PipeLimit(_) => MixOperator::PipeLimit,
             Self::PipeRecommend(_) => MixOperator::PipeRecommend,
+            Self::PipeSemanticTone(_) => MixOperator::PipeSemanticTone,
+            Self::PipeSemanticDsl(_) => MixOperator::PipeSemanticDsl,
         }
     }
 
@@ -657,7 +669,12 @@ impl QueryOperator {
             | Self::PipeRecommend(id) => id.to_string(),
             Self::LibDirectoryDeep(path) | Self::LibDirectoryShallow(path) => path.clone(),
             Self::LibRelease(id) | Self::LibArtistId(id) => id.to_string(),
-            Self::LibAlbumArtist(value) | Self::LibLabel(value) => value.clone(),
+            Self::LibAlbumArtist(value)
+            | Self::LibLabel(value)
+            | Self::FilterTone(value)
+            | Self::FilterTag(value)
+            | Self::PipeSemanticTone(value)
+            | Self::PipeSemanticDsl(value) => value.clone(),
             Self::LibArtistSection(artist, section) => format!("{artist}:{}", section.syntax()),
             Self::PipeLimit(limit) => limit.to_string(),
         };
@@ -1157,6 +1174,7 @@ pub async fn query_mix_media_files_with_seed(
     let mut filter_analyzed: Option<bool> = None;
     let mut pipe_limit: Option<u64> = None;
     let mut pipe_recommend: Option<i32> = None;
+    let mut semantic_tone_clauses: Vec<(semantic_tone::SemanticToneMixOp, String)> = vec![];
 
     // Clauses other than the cover filter, which an artist page query may come with.
     let mut other_clauses = 0;
@@ -1199,8 +1217,22 @@ pub async fn query_mix_media_files_with_seed(
             QueryOperator::FilterLiked(liked) => filter_liked = Some(liked),
             QueryOperator::FilterWithCoverArt(cover_art) => filter_cover_art = Some(cover_art),
             QueryOperator::FilterAnalyzed(analyzed) => filter_analyzed = Some(analyzed),
+            QueryOperator::FilterTone(param) => {
+                semantic_tone_clauses.push((semantic_tone::SemanticToneMixOp::FilterTone, param));
+            }
+            QueryOperator::FilterTag(param) => {
+                semantic_tone_clauses.push((semantic_tone::SemanticToneMixOp::FilterTag, param));
+            }
             QueryOperator::PipeLimit(limit) => pipe_limit = Some(limit),
             QueryOperator::PipeRecommend(recommend) => pipe_recommend = Some(recommend),
+            QueryOperator::PipeSemanticTone(param) => {
+                semantic_tone_clauses
+                    .push((semantic_tone::SemanticToneMixOp::PipeSemanticTone, param));
+            }
+            QueryOperator::PipeSemanticDsl(param) => {
+                semantic_tone_clauses
+                    .push((semantic_tone::SemanticToneMixOp::PipeSemanticDsl, param));
+            }
         }
     }
 
@@ -1222,6 +1254,13 @@ pub async fn query_mix_media_files_with_seed(
                 artist_track_files(main_db, artist, cover_only, cursor, page_size).await
             }
         };
+    }
+
+    if pipe_recommend.is_some() && !semantic_tone_clauses.is_empty() {
+        return Err(ExpectedError::InvalidInput {
+            detail: "pipe::recommend cannot be combined with Semantic Tone clauses".to_owned(),
+        }
+        .into());
     }
 
     if pipe_recommend.is_some() && cursor > 0 {
@@ -1407,6 +1446,83 @@ pub async fn query_mix_media_files_with_seed(
                     }),
             )
             .column(media_file_playlists::Column::Position);
+    }
+
+    if !semantic_tone_clauses.is_empty() {
+        let mut parsed_clauses = Vec::with_capacity(semantic_tone_clauses.len());
+        for (op, param) in &semantic_tone_clauses {
+            let (expr, min_prob) =
+                op.parse_to_dsl(param)
+                    .map_err(|e| ExpectedError::InvalidInput {
+                        detail: format!("invalid Semantic Tone operator `{}`: {e}", op.syntax()),
+                    })?;
+            parsed_clauses.push((expr, min_prob));
+        }
+
+        let candidate_ids: HashSet<i32> = query
+            .select_only()
+            .column(media_files::Column::Id)
+            .distinct()
+            .into_tuple::<i32>()
+            .all(main_db)
+            .await
+            .with_context(|| "Failed to query candidate file ids for Semantic Tone")?
+            .into_iter()
+            .collect();
+
+        if candidate_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let records = super::semantic_tone::load_current_semantic_tone_records(main_db).await?;
+        let mut scored: Vec<(i32, f64)> = Vec::new();
+        for rec in records {
+            if !candidate_ids.contains(&rec.file_id) {
+                continue;
+            }
+            let ctx = rec.to_track_context();
+            let mut combined = 1.0f64;
+            let mut pass = true;
+            for (expr, min_prob) in &parsed_clauses {
+                let s = semantic_tone::evaluate_dsl(expr, &ctx)
+                    .map_err(|e| anyhow::anyhow!("Semantic Tone DSL eval failed: {e}"))?;
+                if let Some(threshold) = min_prob
+                    && s < *threshold
+                {
+                    pass = false;
+                    break;
+                }
+                combined *= s;
+            }
+            if pass && combined > 0.0 {
+                scored.push((rec.file_id, combined));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        if let Some(limit) = pipe_limit {
+            scored.truncate(limit as usize);
+        }
+        let ranked_ids: Vec<i32> = scored
+            .into_iter()
+            .skip(cursor)
+            .take(page_size)
+            .map(|(id, _)| id)
+            .collect();
+
+        if ranked_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let files = media_files::Entity::find()
+            .filter(media_files::Column::Id.is_in(ranked_ids.iter().copied()))
+            .all(main_db)
+            .await?;
+        let by_id: HashMap<i32, media_files::Model> =
+            files.into_iter().map(|m| (m.id, m)).collect();
+        return Ok(ranked_ids
+            .into_iter()
+            .filter_map(|id| by_id.get(&id).cloned())
+            .collect());
     }
 
     if let Some(recommend_group) = pipe_recommend {

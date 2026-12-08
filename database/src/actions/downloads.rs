@@ -75,6 +75,30 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
             | QueryOperator::FilterAnalyzed(_)
             | QueryOperator::FilterWithCoverArt(_)
             | QueryOperator::PipeRecommend(_) => selects = true,
+            QueryOperator::FilterTone(ref p) => {
+                semantic_tone::SemanticToneMixOp::FilterTone
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+            }
+            QueryOperator::FilterTag(ref p) => {
+                semantic_tone::SemanticToneMixOp::FilterTag
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+            }
+            QueryOperator::PipeSemanticTone(ref p) => {
+                semantic_tone::SemanticToneMixOp::PipeSemanticTone
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+            }
+            QueryOperator::PipeSemanticDsl(ref p) => {
+                semantic_tone::SemanticToneMixOp::PipeSemanticDsl
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+            }
             QueryOperator::SortTrackNumber(_)
             | QueryOperator::SortLastModified(_)
             | QueryOperator::SortDuration(_)
