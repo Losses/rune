@@ -893,6 +893,135 @@ mod tests {
         );
     }
 
+    /// Grid-wall skyscrapers (curtain / vertical / grid / ribbon glass) read at
+    /// night like the migrated buildings: their unlit panes and mullions stay
+    /// readable night-blue, take the glow's tint and climb the stepped spill
+    /// beside lit windows instead of sinking into black holes, while the lit
+    /// windows keep their contrast over the unlit glass.
+    #[test]
+    fn grid_wall_towers_take_the_stepped_night_spill() {
+        use super::composite::emissive_ramp;
+        use super::palette::{R_GLASS, R_GLASS2, R_GLASSD};
+        use super::world::{
+            A_MIDRISE, A_SKY, A_TOWER, W_CURTAIN, W_GRID, W_RIBBON, W_VERT, decode_bld,
+        };
+        use std::collections::HashMap;
+
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        let mut surf = None;
+        for i in 0..=600u32 {
+            let (_, s) = run.frame(&mut st, i, 0.2);
+            if i == 600 {
+                surf = Some(s);
+            }
+        }
+        let surf = surf.unwrap();
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        let (depth, col, anchor) = st.canvas.layers();
+        let lit = st.canvas.glow_lit();
+        assert!(st.canvas.glow_on(), "full night must build the glow");
+
+        let emits = |idx: usize| {
+            let c = col[idx];
+            c >= 0 && emissive_ramp(c as usize / 5) && c % 5 >= 2
+        };
+        let near_light = |idx: usize| {
+            let (x, y) = (idx % w, idx / w);
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let n = ny as usize * w + nx as usize;
+                    if n != idx && emits(n) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut grid_wall: HashMap<[i32; 2], bool> = HashMap::new();
+        let mut is_grid_wall = |a: [i32; 2]| -> bool {
+            *grid_wall.entry(a).or_insert_with(|| {
+                let c = st.layout.get(a[0], a[1]);
+                if !matches!(c.arch, A_SKY | A_TOWER | A_MIDRISE) {
+                    return false;
+                }
+                let b = decode_bld(c.arch, c.seed, c.urbanity, c.biome);
+                matches!(b.win, W_CURTAIN | W_VERT | W_GRID | W_RIBBON)
+            })
+        };
+
+        let (mut panes, mut near, mut tinted, mut stepped, mut readable) = (0, 0, 0, 0, 0);
+        let (mut darkest, mut lit_windows) = (255u8, 0usize);
+        let (mut unlit_sum, mut lit_sum) = (0u64, 0u64);
+        for idx in 0..w * h {
+            if depth[idx] <= 1 || col[idx] < 0 || !is_grid_wall(anchor[idx]) {
+                continue;
+            }
+            let ramp = col[idx] as usize / 5;
+            let px = &surf.rgba[idx * 4..idx * 4 + 4];
+            let fin = px[0].max(px[1]).max(px[2]);
+            if emits(idx) {
+                lit_windows += 1;
+                lit_sum += fin as u64;
+                continue;
+            }
+            if !matches!(ramp, R_GLASS | R_GLASS2 | R_GLASSD) {
+                continue;
+            }
+            panes += 1;
+            darkest = darkest.min(fin);
+            unlit_sum += fin as u64;
+            readable += usize::from(fin >= 18);
+            if !near_light(idx) {
+                continue;
+            }
+            near += 1;
+            tinted += usize::from(lit[idx] > 0.02);
+            stepped += usize::from(lit[idx] > 0.36);
+        }
+
+        let mean_unlit = unlit_sum / panes.max(1) as u64;
+        let mean_lit = lit_sum / lit_windows.max(1) as u64;
+        eprintln!(
+            "grid-wall glass: panes {panes}, near {near}, tinted {tinted}, stepped {stepped}, \
+             readable {readable}, darkest {darkest}, mean unlit {mean_unlit}, \
+             lit windows {lit_windows} (mean {mean_lit})"
+        );
+        assert!(
+            panes > 200,
+            "the settled night city has grid-wall tower glass ({panes})"
+        );
+        assert!(
+            darkest >= 12,
+            "grid-wall tower glass must never be a black hole (darkest {darkest})"
+        );
+        assert!(
+            readable * 4 >= panes * 3,
+            "grid-wall glass reads as night-blue: {readable}/{panes}"
+        );
+        assert!(
+            near > 50,
+            "grid-wall glass sits beside lit windows ({near})"
+        );
+        assert!(
+            tinted * 2 >= near,
+            "grid-wall glass beside lights takes the tint: {tinted}/{near}"
+        );
+        assert!(
+            stepped * 3 >= near,
+            "dense grid-wall faces climb the stepped spill: {stepped}/{near}"
+        );
+        assert!(
+            lit_windows > 0 && mean_lit > mean_unlit + 40,
+            "lit windows keep their contrast over unlit glass (mean {mean_lit} vs {mean_unlit})"
+        );
+    }
+
     /// The scrolling ground cache must never show a frame other than what a
     /// fresh ground pass draws: fields and flower beds bloom while on screen.
     #[test]

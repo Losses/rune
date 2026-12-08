@@ -94,9 +94,8 @@ pub struct Glow {
     /// The merged field and how packed the lights are, per texel.
     field: Planes,
     dens: Vec<f32>,
-    /// The same at art resolution.
+    /// The merged field at art resolution.
     up: Planes,
-    up_dens: Vec<f32>,
     /// One row scratch per pool worker for the fused upsample + shade pass.
     workers: Vec<GlowRowScratch>,
     /// Whether the last [`Glow::build`] had any light (night only).
@@ -128,16 +127,14 @@ struct GlowRowScratch {
 /// One worker's row-band outputs of the fused upsample + shade pass.
 struct GlowRowOut<'a> {
     up: [&'a mut [f32]; 3],
-    up_dens: &'a mut [f32],
     lit: &'a mut [f32],
     tint: [&'a mut [f32]; 3],
     air: [&'a mut [f32]; 3],
 }
 
-/// One row of [`shade_row`]: the merged field and its density at art resolution.
+/// One row of [`shade_row`]: the merged field at art resolution.
 struct Row<'a> {
     field: [&'a [f32]; 3],
-    dens: &'a [f32],
     strength: f32,
 }
 
@@ -175,7 +172,6 @@ impl Glow {
             field: Planes::default(),
             dens: Vec::new(),
             up: Planes::default(),
-            up_dens: Vec::new(),
             workers: Vec::new(),
             on: false,
             lit: Vec::new(),
@@ -384,13 +380,11 @@ impl Glow {
         // side), then shade each row: a row's shade reads only its own
         // upsampled row, so both passes fuse into one over the row bands.
         self.up.resize(w, h);
-        self.up_dens.resize(w * h, 0.0);
         self.lit.resize(w * h, 0.0);
         self.tint.resize(w, h);
         self.air.resize(w, h);
         let level = self.level;
         let field = [0, 1, 2].map(|k| &self.field.c[k][..]);
-        let dens = &self.dens[..];
         let (bands, chunk) = pool.row_bands(h);
         let mut workers = std::mem::take(&mut self.workers);
         workers.resize_with(bands, GlowRowScratch::default);
@@ -400,20 +394,8 @@ impl Glow {
             .zip(self.up.bands_mut(chunk))
             .zip(self.tint.bands_mut(chunk))
             .zip(self.air.bands_mut(chunk))
-            .zip(self.up_dens.chunks_mut(stride))
             .zip(self.lit.chunks_mut(stride))
-            .map(|(((((s, up), tint), air), ud), lit)| {
-                (
-                    s,
-                    GlowRowOut {
-                        up,
-                        up_dens: ud,
-                        lit,
-                        tint,
-                        air,
-                    },
-                )
-            })
+            .map(|((((s, up), tint), air), lit)| (s, GlowRowOut { up, lit, tint, air }))
             .collect();
         pool.par_rows(&mut work, h, |_, (s, out), y0, y1| {
             s.blend.resize(hw + 2, 0.0);
@@ -434,14 +416,8 @@ impl Glow {
                         &mut out.up[k][span.clone()], ox,
                     ));
                 }
-                let (a, b) = (&dens[ty * hw..(ty + 1) * hw], &dens[tn * hw..(tn + 1) * hw]);
-                dispatch!(level, simd => up_plane(
-                    simd, a, b, &mut s.blend, &mut s.left, &mut s.right,
-                    &mut out.up_dens[span.clone()], ox,
-                ));
                 let row = Row {
                     field: [0, 1, 2].map(|k| &out.up[k][span.clone()]),
-                    dens: &out.up_dens[span.clone()],
                     strength,
                 };
                 let [t0, t1, t2] = &mut out.tint;
@@ -611,25 +587,24 @@ fn shade_row<S: Simd>(
     loop {
         let i = x.min(w - n);
         let ld = |s: &[f32]| S::f32s::from_slice(simd, &s[i..i + n]);
-        let dens = ld(row.dens);
         let g = rgb!(k => ld(row.field[k]) * v(row.strength));
         let gm = g[0].max(g[1]).max(g[2]);
+        // `merge` already eases the halo where lights pack, so the field carries
+        // the contrast; a second damping here starved dense tower faces of spill.
         let i_air = one - exp_neg(simd, gm.min(v(2.5)) * v(5.0));
-        // a tower face packed with windows keeps its contrast
-        let lit = i_air * (one - dens * v(0.45));
         let inv = one / gm.max(v(1e-30));
         let ch = rgb!(k => g[k] * inv);
         let far = rgb!(k => pow_2_2(simd, ch[k]));
-        let (lit2, air2) = (lit * lit, i_air * i_air);
+        let i2 = i_air * i_air;
         let some = gm.simd_gt(v(1e-4));
-        lit.store_slice(&mut lit_out[i..i + n]);
+        i_air.store_slice(&mut lit_out[i..i + n]);
         for k in 0..3 {
             let tf = far[k] * v(TINT_FAR[k]);
             let near = ch[k] + (v(WARM[k]) - ch[k]) * v(0.55);
-            (tf + (near - tf) * lit2).store_slice(&mut tint_out[k][i..i + n]);
+            (tf + (near - tf) * i2).store_slice(&mut tint_out[k][i..i + n]);
             let af = far[k] * v(AIR_FAR[k]);
             let near = ch[k] + (v(WARM[k]) - ch[k]) * v(0.5);
-            let air = (af + (near - af) * air2) * i_air;
+            let air = (af + (near - af) * i2) * i_air;
             some.select(air, zero)
                 .store_slice(&mut air_out[k][i..i + n]);
         }
@@ -896,7 +871,6 @@ mod tests {
         let (w, h) = (45, 3);
         let mut field = Planes::default();
         field.resize(w, h);
-        let dens: Vec<f32> = (0..w * h).map(|i| noise(i, 77)).collect();
         for i in 0..w * h {
             for k in 0..3 {
                 let f = noise(i, k as u32 * 3 + 1);
@@ -919,7 +893,6 @@ mod tests {
                     let span = y * w..(y + 1) * w;
                     let row = Row {
                         field: [0, 1, 2].map(|k| &field.c[k][span.clone()]),
-                        dens: &dens[span.clone()],
                         strength,
                     };
                     let [t0, t1, t2] = &mut tint.c;
@@ -932,12 +905,11 @@ mod tests {
                         [a0, a1, a2].map(|c| &mut c[span.clone()]),
                     ));
                 }
-                for i in 0..w * h {
+                for (i, &got_lit) in lit.iter().enumerate() {
                     let g = [0, 1, 2].map(|k| field.c[k][i] as f64 * strength as f64);
                     let gm = g[0].max(g[1]).max(g[2]);
                     let ia = 1.0 - (-gm * 5.0).exp();
-                    let want_lit = ia * (1.0 - 0.45 * dens[i] as f64);
-                    assert!((lit[i] as f64 - want_lit).abs() < 1e-5, "lit at {i}");
+                    assert!((got_lit as f64 - ia).abs() < 1e-5, "lit at {i}");
                     if gm <= 0.0 {
                         continue;
                     }
@@ -947,7 +919,7 @@ mod tests {
                         let far = ch.powf(2.2);
                         let near = ch + (warm[k] - ch) * 0.55;
                         let tf = far * [1.0, 0.90, 0.95][k];
-                        let want = tf + (near - tf) * want_lit * want_lit;
+                        let want = tf + (near - tf) * ia * ia;
                         let got = tint.c[k][i] as f64;
                         assert!(
                             (got - want).abs() < 2e-4,
