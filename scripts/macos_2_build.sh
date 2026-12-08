@@ -7,6 +7,7 @@ cd ..
 
 flutter pub get
 rinf gen
+. ./scripts/macos_prefetch_native_deps.sh
 cd macos
 pod update
 cd ..

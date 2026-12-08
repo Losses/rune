@@ -17,6 +17,7 @@ sed -i '' 's/<string>LG57TUQ726.ci.not.rune<\/string>/<string>LG57TUQ726.ci.not.
 
 flutter pub get
 rinf gen
+. ./scripts/macos_prefetch_native_deps.sh
 cd macos
 pod update
 cd ..
