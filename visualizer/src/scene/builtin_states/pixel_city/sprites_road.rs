@@ -1033,6 +1033,22 @@ fn car_at(
             sp,
         );
     }
+    car_body(ctx, q, fs_c, ft, cs, fwd, mir, style)
+}
+
+/// The body of a vehicle without its headlight beam (the beam is stamped
+/// separately over its wider reach); identical pixels to [`car_at`]'s body.
+#[allow(clippy::too_many_arguments)]
+fn car_body(
+    ctx: &DrawCtx<'_>,
+    q: (i32, i32),
+    fs_c: f32,
+    ft: f32,
+    cs: u32,
+    fwd: bool,
+    mir: bool,
+    style: u8,
+) -> i32 {
     if style == ST_CHINA || style == ST_AFRICA || style == ST_XMAS {
         // small two-wheeled carts / bikes / sleighs: L 3, low box
         let a = along_anchor(fs_c - 1.5, ft - 0.5);
@@ -2884,10 +2900,16 @@ struct DynCar {
     mir: bool,
     beam_on: bool,
     dep: f32,
+    /// Full bbox including the night headlight-beam reach (for the beam pass).
     qx0: i32,
     qx1: i32,
     qy0: i32,
     qy1: i32,
+    /// Tight body-only bbox (for the body pass).
+    bx0: i32,
+    bx1: i32,
+    by0: i32,
+    by1: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -2944,6 +2966,10 @@ impl RoadCellPlan {
             qx1: -1,
             qy0: 0,
             qy1: -1,
+            bx0: 0,
+            bx1: -1,
+            by0: 0,
+            by1: -1,
         };
         let zp = DynPed {
             anchor: (0, 0),
@@ -3026,6 +3052,16 @@ impl RoadCellPlan {
         };
         let qy0 = c.1 - ry_d;
         let qy1 = (c.1 + ry_u).min(26);
+        // Tight body-only extent (the day margins): the beam never adds body pixels.
+        let bb_x0 = c.0 - 16;
+        let bb_x1 = c.0 + 10;
+        let (bx0, bx1) = if mir {
+            (-bb_x1 - 1, -bb_x0 - 1)
+        } else {
+            (bb_x0, bb_x1)
+        };
+        let by0 = c.1 - 6;
+        let by1 = (c.1 + 14).min(26);
         self.cars[self.n_cars] = DynCar {
             fs_c,
             ft,
@@ -3038,6 +3074,10 @@ impl RoadCellPlan {
             qx1,
             qy0,
             qy1,
+            bx0,
+            bx1,
+            by0,
+            by1,
         };
         self.n_cars += 1;
         self.expand(qx0, qx1, qy0, qy1);
@@ -3422,63 +3462,150 @@ pub fn build_road_plan(ctx: &DrawCtx<'_>, ci: &CellData, cell: (i32, i32)) -> Ro
     plan
 }
 
-/// Evaluate precomputed dynamic entities (signal poles, pedestrians, cars) at pixel `q`.
-pub fn eval_road_dynamic(
+/// Rasterize the precomputed dynamic entities (signal poles, pedestrians, cars)
+/// into per-cell scratch buffers by stamping each entity over its OWN tight
+/// bounding box, rather than testing every entity at every pixel of the union
+/// box. Pixel-for-pixel identical to the former per-pixel `eval_road_dynamic`:
+///
+/// * priority `sigs > peds > cars` is kept by painting cars first, then peds,
+///   then sigs, each overwriting only where it has an opaque pixel;
+/// * within a group the first hit wins, so entities are painted in reverse
+///   index order — except junction cars, which are painted by ascending
+///   `(dep, index)` so the deepest car (later index breaks ties) lands on top;
+/// * `g_beam` is accumulated as the max over ALL cars covering a pixel (each
+///   evaluated from a clean `g_beam = 0`, so the `== 2` early-out never changes
+///   the max). The caller writes a beam flag only where no body pixel hit.
+///
+/// `col_buf`/`beam_buf` tile the clipped union rect `(gx0..gx0+gw, gy0..gy0+gh)`
+/// in cell-local `q` space; `(fx, fy)` is the cell's world-pixel origin so each
+/// entity sees the same screen pixel `sp` as under per-pixel evaluation.
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_road_dynamic(
     ctx: &mut DrawCtx<'_>,
     plan: &RoadCellPlan,
-    q: (i32, i32),
-    sp: (i32, i32),
-) -> i32 {
-    for i in 0..plan.n_sigs {
-        let s = &plan.sigs[i];
-        if q.0 >= s.qx0 && q.0 <= s.qx1 && q.1 >= s.qy0 && q.1 <= s.qy1 {
-            let col = signal_pole(q, s.b, s.state, s.sidewalk);
-            if col >= 0 {
-                return col;
-            }
-        }
-    }
-    for i in 0..plan.n_peds {
-        let p = &plan.peds[i];
-        if q.0 >= p.qx0 && q.0 <= p.qx1 && q.1 >= p.qy0 && q.1 <= p.qy1 {
-            let qq = if p.mir { (-q.0 - 1, q.1) } else { q };
-            let col = person(qq, p.anchor, p.ps, p.phase);
-            if col >= 0 {
-                return col;
-            }
-        }
+    col_buf: &mut [i32],
+    beam_buf: &mut [u8],
+    gx0: i32,
+    gy0: i32,
+    gw: i32,
+    gh: i32,
+    fx: i32,
+    fy: i32,
+) {
+    col_buf.fill(TR);
+    beam_buf.fill(0);
+    let gx1 = gx0 + gw - 1;
+    let gy1 = gy0 + gh - 1;
+
+    // Cars (lowest priority): paint order resolves occlusion, so each car just
+    // overwrites where opaque. Junction cars ascend by (dep, index); lane cars
+    // descend by index so the first hit ends up on top.
+    let n = plan.n_cars;
+    let mut order = [0usize; 16];
+    for (k, slot) in order[..n].iter_mut().enumerate() {
+        *slot = k;
     }
     if plan.inter {
-        let mut best_col = TR;
-        let mut best_dep = -1e9f32;
-        for i in 0..plan.n_cars {
-            let c = &plan.cars[i];
-            if q.0 >= c.qx0 && q.0 <= c.qx1 && q.1 >= c.qy0 && q.1 <= c.qy1 {
-                let qq = if c.mir { (-q.0 - 1, q.1) } else { q };
-                let col = car_at(
-                    ctx, qq, c.fs_c, c.ft, c.cs, c.fwd, c.mir, plan.style, c.beam_on, sp,
-                );
-                if col >= 0 && (best_col < 0 || c.dep >= best_dep) {
-                    best_col = col;
-                    best_dep = c.dep;
+        order[..n].sort_by(|&a, &b| {
+            plan.cars[a]
+                .dep
+                .partial_cmp(&plan.cars[b].dep)
+                .unwrap()
+                .then(a.cmp(&b))
+        });
+    } else {
+        order[..n].reverse();
+    }
+    // Headlight beams: a cheap `head_beam` over each car's full (night-expanded)
+    // reach, accumulated as a max. Only lit cars at night in a beam-casting style
+    // contribute; `head_beam` itself early-outs otherwise.
+    let beam_style = plan.style != ST_CHINA && plan.style != ST_AFRICA && plan.style != ST_XMAS;
+    if ctx.night > 0.3 && beam_style {
+        for c in &plan.cars[..n] {
+            if !c.beam_on {
+                continue;
+            }
+            let half_l = if c.cs.is_multiple_of(23) { 2.5 } else { 1.5 };
+            let x0 = c.qx0.max(gx0);
+            let x1 = c.qx1.min(gx1);
+            let y0 = c.qy0.max(gy0);
+            let y1 = c.qy1.min(gy1);
+            for qy in y0..=y1 {
+                let sy = fy + qy;
+                let row = (qy - gy0) * gw;
+                for qx in x0..=x1 {
+                    let idx = (row + (qx - gx0)) as usize;
+                    let qq = if c.mir { (-qx - 1, qy) } else { (qx, qy) };
+                    ctx.g_beam = 0;
+                    head_beam(ctx, qq, c.fs_c, c.ft, half_l, c.fwd, true, (fx + qx, sy));
+                    let b = ctx.g_beam as u8;
+                    if b > beam_buf[idx] {
+                        beam_buf[idx] = b;
+                    }
                 }
             }
         }
-        return best_col;
     }
-    for i in 0..plan.n_cars {
-        let c = &plan.cars[i];
-        if q.0 >= c.qx0 && q.0 <= c.qx1 && q.1 >= c.qy0 && q.1 <= c.qy1 {
-            let qq = if c.mir { (-q.0 - 1, q.1) } else { q };
-            let col = car_at(
-                ctx, qq, c.fs_c, c.ft, c.cs, c.fwd, c.mir, plan.style, c.beam_on, sp,
-            );
-            if col >= 0 {
-                return col;
+
+    // Car bodies over their tight body bbox (lowest priority): paint order
+    // resolves occlusion, so each car just overwrites where opaque.
+    for &ci in &order[..n] {
+        let c = &plan.cars[ci];
+        let x0 = c.bx0.max(gx0);
+        let x1 = c.bx1.min(gx1);
+        let y0 = c.by0.max(gy0);
+        let y1 = c.by1.min(gy1);
+        for qy in y0..=y1 {
+            let row = (qy - gy0) * gw;
+            for qx in x0..=x1 {
+                let idx = (row + (qx - gx0)) as usize;
+                let qq = if c.mir { (-qx - 1, qy) } else { (qx, qy) };
+                let col = car_body(ctx, qq, c.fs_c, c.ft, c.cs, c.fwd, c.mir, plan.style);
+                if col >= 0 {
+                    col_buf[idx] = col;
+                }
             }
         }
     }
-    TR
+
+    // Pedestrians over cars: first hit wins, so paint in reverse index order.
+    for pi in (0..plan.n_peds).rev() {
+        let p = &plan.peds[pi];
+        let x0 = p.qx0.max(gx0);
+        let x1 = p.qx1.min(gx1);
+        let y0 = p.qy0.max(gy0);
+        let y1 = p.qy1.min(gy1);
+        for qy in y0..=y1 {
+            let row = (qy - gy0) * gw;
+            for qx in x0..=x1 {
+                let idx = (row + (qx - gx0)) as usize;
+                let qq = if p.mir { (-qx - 1, qy) } else { (qx, qy) };
+                let col = person(qq, p.anchor, p.ps, p.phase);
+                if col >= 0 {
+                    col_buf[idx] = col;
+                }
+            }
+        }
+    }
+
+    // Signal poles over everything: first hit wins, reverse index order.
+    for si in (0..plan.n_sigs).rev() {
+        let s = &plan.sigs[si];
+        let x0 = s.qx0.max(gx0);
+        let x1 = s.qx1.min(gx1);
+        let y0 = s.qy0.max(gy0);
+        let y1 = s.qy1.min(gy1);
+        for qy in y0..=y1 {
+            let row = (qy - gy0) * gw;
+            for qx in x0..=x1 {
+                let idx = (row + (qx - gx0)) as usize;
+                let col = signal_pole((qx, qy), s.b, s.state, s.sidewalk);
+                if col >= 0 {
+                    col_buf[idx] = col;
+                }
+            }
+        }
+    }
 }
 
 /// Evaluate ONLY the static road furniture drawn IN FRONT of traffic (cached once per cell).

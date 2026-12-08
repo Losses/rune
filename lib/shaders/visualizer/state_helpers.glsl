@@ -2,6 +2,9 @@
 // Included immediately after `uniform sampler2D uState;` in every scene shader,
 // so the two uniform arrays below always start at float 22, right after the
 // standard uniforms (`kSceneFrameUniformOffset` in shader_graph_renderer.dart).
+// A shader that reads no state texture defines `RV_NO_STATE` before including
+// this file and declares no `uState`: the texture readers below are left out,
+// while the uniform arrays and their macros keep the same layout.
 //
 // Per-frame data and the leading scene state floats arrive as uniform arrays:
 // a uniform read is one load, while a state texel costs a texture fetch plus a
@@ -42,6 +45,7 @@ const bool rvLowOnly = false;
 #define rvHeadV2(i) vec2(rvHeadF(i), rvHeadF((i) + 1))
 #define rvHeadV3(i) vec3(rvHeadF(i), rvHeadF((i) + 1), rvHeadF((i) + 2))
 
+#ifndef RV_NO_STATE
 float rvReadTexelFn(float col, float row) {
   vec2 uv = vec2(
     (floor(col + 0.001) + 0.5) / 256.0,
@@ -76,6 +80,7 @@ vec4 rvReadStateV4(float idx) {
 float rvReadMusic(float idx) { return rvReadTexelFn(128.0 + clamp(idx, 0.0, 63.0), 0.0); }
 float rvReadSpectrum(float u) { return max(rvReadTexelFn(clamp(floor(sat(u) * 63.0 + 0.5), 0.0, 63.0), 0.0), 0.0); }
 float rvReadWaveform(float u) { return rvReadTexelFn(64.0 + clamp(floor(sat(u) * 63.0 + 0.5), 0.0, 63.0), 0.0); }
+#endif
 
 // T0/T1 (uTierInfo.x < 1.5): apply AgX tone-mapping, vignette, and IGN
 // dithering directly so cross-pass HDR encoding and composite.frag can be

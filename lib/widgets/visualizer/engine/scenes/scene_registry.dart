@@ -227,11 +227,12 @@ class SceneRegistry {
     pixelArt: true,
     passes: [
       // The CPU finishes the frame at art resolution; this pass scales it up.
+      // It reads only uHead and the surface, so no state texture is packed.
       PassSpec(
         id: 'out',
         shaderAsset: 'lib/shaders/visualizer/pixel_city_post.frag',
         scale: 1.0,
-        inputs: [PassInput.state(), PassInput.cpuSurface()],
+        inputs: [PassInput.cpuSurface()],
       ),
     ],
   );

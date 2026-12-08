@@ -15,6 +15,7 @@ use crate::scene::rv::CpuSurface;
 use super::composite::Planes;
 use super::filters::BoxBlur;
 use super::glow::Glow;
+use super::parallel::ThreadPool;
 use super::world::smoothstep;
 
 /// Box widths of the first tilt-shift level (σ ≈ 1.4 art px).
@@ -58,25 +59,19 @@ pub struct Finish {
 /// Reusable buffers of the finishing stage.
 pub struct Picture {
     level: Level,
-    blur: BoxBlur,
+    /// One blur scratch per colour channel, so the tilt-shift's three
+    /// channels blur in parallel without sharing a buffer.
+    blurs: [BoxBlur; 3],
     near: Planes,
     far: Planes,
     vignette_x: Vec<f32>,
-    /// Finished channels of one row, scaled to `0..=255`.
-    out: [Vec<f32>; 3],
+    /// Finished channels of one row per pool worker, scaled to `0..=255`.
+    outs: Vec<[Vec<f32>; 3]>,
 }
 
 impl Default for Picture {
     fn default() -> Self {
-        let level = Level::new();
-        Self {
-            level,
-            blur: BoxBlur::with_level(level),
-            near: Planes::default(),
-            far: Planes::default(),
-            vignette_x: Vec::new(),
-            out: Default::default(),
-        }
+        Self::with_level(Level::new())
     }
 }
 
@@ -94,68 +89,146 @@ struct Row<'a> {
 }
 
 impl Picture {
-    /// Finish `rgb`, light the air with `glow`, and pack it.
+    /// Use the vector instructions `level` allows (`Level::baseline()` for scalar code).
+    pub fn with_level(level: Level) -> Self {
+        Self {
+            level,
+            blurs: std::array::from_fn(|_| BoxBlur::with_level(level)),
+            near: Planes::default(),
+            far: Planes::default(),
+            vignette_x: Vec::new(),
+            outs: Vec::new(),
+        }
+    }
+
+    /// Finish `rgb`, light the air with `glow`, and pack it. The tilt-shift
+    /// blurs spread over `pool`'s channels, the finish and pack over its row
+    /// bands.
     pub fn finish(
         &mut self,
         rgb: &Planes,
         glow: &Glow,
         place: &Placement,
         fin: &Finish,
+        pool: &ThreadPool,
     ) -> CpuSurface {
         let (w, h) = (rgb.w, rgb.h);
         let vig = 0.30 * (1.0 + 0.4 * fin.night);
         if fin.tilt_shift {
-            self.near.copy_from(rgb);
-            for ch in &mut self.near.c {
-                self.blur.blur(ch, w, h, &NEAR_BOXES);
+            // The sharp middle band reads no blur and `far` only blends in
+            // near the top and bottom, so blur just those rows. `t` falls to
+            // zero across the middle and rises again, so each set of rows is
+            // a prefix and a suffix; `far` also reads `near` within its
+            // vertical reach.
+            let t = |y: usize| smoothstep(0.12, 0.47, (place.row_up(y) - 0.52).abs());
+            let (mut near_hi, mut near_lo) = (0, h);
+            while near_hi < h && t(near_hi) > 0.0 {
+                near_hi += 1;
             }
-            self.far.copy_from(&self.near);
-            for ch in &mut self.far.c {
-                self.blur.blur(ch, w, h, &FAR_BOXES);
+            while near_lo > 0 && t(near_lo - 1) > 0.0 {
+                near_lo -= 1;
             }
+            let (mut far_hi, mut far_lo) = (0, h);
+            while far_hi < h && t(far_hi) >= 0.5 {
+                far_hi += 1;
+            }
+            while far_lo > 0 && t(far_lo - 1) >= 0.5 {
+                far_lo -= 1;
+            }
+            let reach: usize = FAR_BOXES.iter().map(|n| n / 2).sum();
+            if far_hi > 0 {
+                near_hi = near_hi.max((far_hi + reach).min(h));
+            }
+            if far_lo < h {
+                near_lo = near_lo.min(far_lo.saturating_sub(reach));
+            }
+            self.near.resize(w, h);
+            self.far.resize(w, h);
+            let near_bands: &[(usize, usize)] = if near_hi >= near_lo {
+                &[(0, h)]
+            } else {
+                &[(0, near_hi), (near_lo, h)]
+            };
+            let mut blurs = std::mem::take(&mut self.blurs);
+            {
+                let near = &mut self.near;
+                let mut work: Vec<_> = blurs.iter_mut().zip(near.c.each_mut()).collect();
+                pool.par_channels(&mut work, |k, (blur, ch)| {
+                    for &(y0, y1) in near_bands {
+                        blur.blur_rows(ch, &rgb.c[k], w, h, &NEAR_BOXES, y0..y1);
+                    }
+                });
+            }
+            let far_bands: &[(usize, usize)] = if far_hi >= far_lo {
+                &[(0, h)]
+            } else {
+                &[(0, far_hi), (far_lo, h)]
+            };
+            // `far` reads `near`, so its channels wait for the near pass
+            {
+                let far = &mut self.far;
+                let near = &self.near;
+                let mut work: Vec<_> = blurs.iter_mut().zip(far.c.each_mut()).collect();
+                pool.par_channels(&mut work, |k, (blur, ch)| {
+                    for &(y0, y1) in far_bands {
+                        blur.blur_rows(ch, &near.c[k], w, h, &FAR_BOXES, y0..y1);
+                    }
+                });
+            }
+            self.blurs = blurs;
             self.vignette_x.clear();
             self.vignette_x
                 .extend((0..w).map(|x| (place.col_x(x) - 0.5).powi(2) * vig));
         }
-        for ch in &mut self.out {
-            ch.resize(w, 0.0);
-        }
 
+        let (bands, chunk) = pool.row_bands(h);
+        let mut outs = std::mem::take(&mut self.outs);
+        outs.resize_with(bands, Default::default);
+        let level = self.level;
+        let near = &self.near;
+        let far = &self.far;
+        let vignette_x = &self.vignette_x;
         let mut rgba = vec![255u8; w * h * 4];
-        for y in 0..h {
-            let span = y * w..(y + 1) * w;
-            let up = place.row_up(y);
-            // sharp band across the middle, softening toward the top and bottom
-            let t = smoothstep(0.12, 0.47, (up - 0.52).abs());
-            let (a, b, mix) = if !fin.tilt_shift {
-                (rows(rgb, &span), rows(rgb, &span), 0.0)
-            } else if t < 0.5 {
-                (rows(rgb, &span), rows(&self.near, &span), t * 2.0)
-            } else {
-                (
-                    rows(&self.near, &span),
-                    rows(&self.far, &span),
-                    t * 2.0 - 1.0,
-                )
-            };
-            let row = Row {
-                a,
-                b,
-                mix,
-                grade: fin.tilt_shift,
-                vignette_x: &self.vignette_x,
-                vignette_y: (up - 0.5).powi(2) * vig,
-                air: glow.on.then(|| rows(&glow.air, &span)),
-            };
-            let out = &mut self.out;
-            dispatch!(self.level, simd => finish_row(simd, &row, out));
-            let dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
-            for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                px[0] = self.out[0][x] as u8;
-                px[1] = self.out[1][x] as u8;
-                px[2] = self.out[2][x] as u8;
+        let mut work: Vec<_> = outs
+            .iter_mut()
+            .zip(rgba.chunks_mut(chunk * w * 4))
+            .collect();
+        pool.par_rows(&mut work, h, |_, (out, dst), y0, y1| {
+            for ch in out.iter_mut() {
+                ch.resize(w, 0.0);
             }
-        }
+            for y in y0..y1 {
+                let span = y * w..(y + 1) * w;
+                let up = place.row_up(y);
+                // sharp band across the middle, softening toward the top and bottom;
+                // rows at t == 0 never read the blurred planes
+                let t = smoothstep(0.12, 0.47, (up - 0.52).abs());
+                let (a, b, mix) = if !fin.tilt_shift || t == 0.0 {
+                    (rows(rgb, &span), rows(rgb, &span), 0.0)
+                } else if t < 0.5 {
+                    (rows(rgb, &span), rows(near, &span), t * 2.0)
+                } else {
+                    (rows(near, &span), rows(far, &span), t * 2.0 - 1.0)
+                };
+                let row = Row {
+                    a,
+                    b,
+                    mix,
+                    grade: fin.tilt_shift,
+                    vignette_x,
+                    vignette_y: (up - 0.5).powi(2) * vig,
+                    air: glow.on.then(|| rows(&glow.air, &span)),
+                };
+                dispatch!(level, simd => finish_row(simd, &row, out));
+                let dst = &mut dst[(y - y0) * w * 4..(y - y0 + 1) * w * 4];
+                for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    px[0] = out[0][x] as u8;
+                    px[1] = out[1][x] as u8;
+                    px[2] = out[2][x] as u8;
+                }
+            }
+        });
+        self.outs = outs;
         CpuSurface {
             width: w as u32,
             height: h as u32,
@@ -252,7 +325,7 @@ mod tests {
             let mut glow = Glow::default();
             glow.on = air_on;
             glow.air = planes(w, h, 2, 0.9);
-            let surf = Picture::default().finish(&rgb, &glow, &place, &fin);
+            let surf = Picture::default().finish(&rgb, &glow, &place, &fin, &ThreadPool::new(1));
 
             // reference: the same blurs, then the formulas per pixel
             let mut blur = BoxBlur::default();

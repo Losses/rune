@@ -34,6 +34,7 @@ mod glow;
 mod ground;
 mod light;
 mod palette;
+mod parallel;
 mod picture;
 mod raster;
 mod schedule;
@@ -49,7 +50,7 @@ use std::sync::OnceLock;
 #[cfg(not(test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::scene::rv::UpdateContext;
+use crate::scene::rv::{DeviceTier, UpdateContext};
 
 #[cfg(not(test))]
 use self::world::pcg;
@@ -155,19 +156,23 @@ impl PixelCityState {
     /// plus a 1-art-pixel scroll guard border (`W = ceil(screen / scale) + 1`),
     /// keeping T3 at 3/4 of 640x360 = 480x270
     /// (4x integer pixel art on 1080p, 3x on 720p) with zero sub-pixel shimmer.
-    fn art_dimensions(res_w: f32, res_h: f32, quality: f32) -> (usize, usize, f32) {
-        let (min_scale, max_w, max_h) = if quality < 0.30 {
+    ///
+    /// `res_w/res_h` are the **physical canvas pixels** the post pass draws at
+    /// (the viewport Flutter sends for this CPU-surface scene), so `px_scale`
+    /// is a whole number of physical pixels per art pixel and the GPU scales
+    /// the art up 1:1 onto the screen with no second non-integer resize. The
+    /// per-tier `max_w/max_h` caps bound the CPU raster cost regardless of how
+    /// large the physical canvas grows.
+    fn art_dimensions(res_w: f32, res_h: f32, tier: DeviceTier) -> (usize, usize, f32) {
+        let (min_scale, max_w, max_h) = match tier {
             // T0: 3x integer pixels on 640x480 -> 215x161
-            (3.0f32, 221usize, 166usize)
-        } else if quality < 0.60 {
+            DeviceTier::T0 => (3.0f32, 221usize, 166usize),
             // T1: up to 321x181
-            (3.0f32, 321usize, 181usize)
-        } else if quality < 0.85 {
+            DeviceTier::T1 => (3.0f32, 321usize, 181usize),
             // T2: up to 421x237
-            (3.0f32, 421usize, 237usize)
-        } else {
+            DeviceTier::T2 => (3.0f32, 421usize, 237usize),
             // T3: 3/4 of 640x360 => 480x270 (+1 scroll guard) -> 4x on 1080p, 3x on 720p
-            (3.0f32, 481usize, 271usize)
+            DeviceTier::T3 => (3.0f32, 481usize, 271usize),
         };
         let need_x = (res_w / (max_w.saturating_sub(1).max(1) as f32)).ceil();
         let need_y = (res_h / (max_h.saturating_sub(1).max(1) as f32)).ceil();
@@ -222,12 +227,10 @@ impl PixelCityState {
         }
 
         // Presentation lead compensates ~1.5 frames of async rinf + texture upload latency.
-        let lead = if ctx.frame.quality < 0.30 {
-            0.05
-        } else if ctx.frame.quality < 0.60 {
-            0.035
-        } else {
-            0.022
+        let lead = match ctx.frame.tier {
+            DeviceTier::T0 => 0.05,
+            DeviceTier::T1 => 0.035,
+            DeviceTier::T2 | DeviceTier::T3 => 0.022,
         };
         let eval_t = if ctx.frame.song > 0.0 {
             ctx.frame.song + lead
@@ -304,7 +307,7 @@ impl PixelCityState {
         let (art_w, art_h, px_scale) = Self::art_dimensions(
             ctx.frame.resolution.0,
             ctx.frame.resolution.1,
-            ctx.frame.quality,
+            ctx.frame.tier,
         );
         let cam_y_shaken = self.cam_y + shake;
         let left = self.cam_x - (art_w as f32 - 1.0) * 0.5;
@@ -325,7 +328,7 @@ impl PixelCityState {
         };
         self.layout.update(bx, bz, cfg);
 
-        let budget = DetailBudget::for_quality(ctx.frame.quality);
+        let budget = DetailBudget::for_tier(ctx.frame.tier);
         self.sky.update(
             cfg,
             self.cam_x,
@@ -393,8 +396,25 @@ impl PixelCityState {
         ));
 
         // State floats read by `pixel_city_post.frag` via `uHead`:
-        // [0] artW, [1] artH, [2] fracX, [3] fracY, [4] pxScale
-        vec![art_w as f32, art_h as f32, frac_x, frac_y, px_scale]
+        // [0] artW, [1] artH, [2] fracX, [3] fracY, [4] pxScale,
+        // [5] screenW, [6] screenH.
+        //
+        // `screenW/H` are the physical canvas pixels this art was rasterized
+        // for (the viewport resolution). The post pass runs at the *current*
+        // physical canvas size, which during a window resize leads this frame
+        // by one or two frames; carrying the art's own target size lets the
+        // shader center the stale art on the new canvas with a whole-pixel
+        // offset while keeping this frame's integer `pxScale`, instead of
+        // stretching it to a non-integer scale.
+        vec![
+            art_w as f32,
+            art_h as f32,
+            frac_x,
+            frac_y,
+            px_scale,
+            ctx.frame.resolution.0,
+            ctx.frame.resolution.1,
+        ]
     }
 }
 
@@ -413,11 +433,11 @@ mod tests {
         inputs: [f32; 6],
         params: [f32; 6],
         resolution: (f32, f32),
-        quality: f32,
+        tier: DeviceTier,
     }
 
     impl Run {
-        fn new(hour: f32, resolution: (f32, f32), quality: f32) -> Self {
+        fn new(hour: f32, resolution: (f32, f32), tier: DeviceTier) -> Self {
             Self {
                 music: MusicValues {
                     tempo: 122.0,
@@ -426,7 +446,7 @@ mod tests {
                 inputs: [0.6, 0.7, 0.5, 0.4, 0.0, hour],
                 params: [0.0, 1.0, -1.0, 6.0, 18.0, 0.5],
                 resolution,
-                quality,
+                tier,
             }
         }
 
@@ -445,7 +465,8 @@ mod tests {
                     seed: index + 1,
                     accent: v4(0.0, 0.0, 0.0, 0.0),
                     covers: 0,
-                    quality: self.quality,
+                    quality: 1.0,
+                    tier: self.tier,
                     song: t,
                     song_seed: 42,
                 },
@@ -467,16 +488,101 @@ mod tests {
     }
 
     #[test]
+    fn art_dimensions_and_budgets_follow_the_device_tier() {
+        let tiers = [
+            DeviceTier::T0,
+            DeviceTier::T1,
+            DeviceTier::T2,
+            DeviceTier::T3,
+        ];
+        let dims: Vec<_> = tiers
+            .iter()
+            .map(|&tier| PixelCityState::art_dimensions(1920.0, 1080.0, tier))
+            .collect();
+        // T3 keeps 480x270 art pixels (+1 scroll guard) at 4x on 1080p.
+        assert_eq!(dims[3], (481, 271, 4.0));
+        for pair in dims.windows(2) {
+            assert!(pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1);
+        }
+        assert!(!DetailBudget::for_tier(DeviceTier::T0).cloud_shadows);
+        assert!(DetailBudget::for_tier(DeviceTier::T1).cloud_shadows);
+        assert!(!DetailBudget::for_tier(DeviceTier::T1).reflections);
+        assert!(DetailBudget::for_tier(DeviceTier::T2).reflections);
+        assert!(DetailBudget::for_tier(DeviceTier::T3).tilt_shift);
+    }
+
+    /// On HiDPI and non-1080p physical canvases the art must still scale by a
+    /// whole number of physical pixels, and (within the tier's art caps) cover
+    /// the canvas so no edge pixel is stretched to a non-integer width.
+    #[test]
+    fn art_scale_is_a_whole_number_of_physical_pixels_on_hidpi() {
+        let canvases = [(2560.0, 1440.0), (1920.0, 1080.0), (1280.0, 720.0)];
+        for tier in [
+            DeviceTier::T0,
+            DeviceTier::T1,
+            DeviceTier::T2,
+            DeviceTier::T3,
+        ] {
+            for (w, h) in canvases {
+                let (aw, ah, scale) = PixelCityState::art_dimensions(w, h, tier);
+                assert_eq!(scale.fract(), 0.0, "{tier:?} {w}x{h}: fractional scale");
+                assert!(scale >= 2.0, "{tier:?} {w}x{h}: scale {scale} too small");
+                assert!(
+                    (aw as f32) * scale >= w && (ah as f32) * scale >= h,
+                    "{tier:?} {w}x{h}: art {aw}x{ah} at {scale}x does not cover the canvas"
+                );
+            }
+        }
+    }
+
+    /// Dragging the window across `px_scale` thresholds (and high-frequency
+    /// resizes) must resize the canvas and drop the ground cache cleanly: every
+    /// frame stays a valid opaque surface with a whole-pixel scale, no panic.
+    #[test]
+    fn rapid_resize_across_scale_thresholds_stays_valid() {
+        let mut st = PixelCityState::default();
+        let sizes = [
+            (640.0, 480.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (1280.0, 720.0),
+            (3840.0, 2160.0),
+            (960.0, 540.0),
+            (1920.0, 1080.0),
+            (720.0, 480.0),
+            (2560.0, 1440.0),
+        ];
+        for (i, (w, h)) in sizes.iter().enumerate() {
+            let run = Run::new(12.0, (*w, *h), DeviceTier::T3);
+            let (floats, surf) = run.frame(&mut st, i as u32, 1.0 / 60.0);
+            assert_eq!(floats.len(), 7);
+            assert_eq!((floats[5], floats[6]), (*w, *h));
+            assert_eq!(floats[4].fract(), 0.0, "{w}x{h}: fractional px_scale");
+            assert_eq!(
+                surf.rgba.len(),
+                (surf.width * surf.height * 4) as usize,
+                "{w}x{h}: surface size mismatch"
+            );
+            assert!(
+                surf.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                "{w}x{h}: transparent texel"
+            );
+        }
+    }
+
+    #[test]
     fn pixel_city_renders_an_opaque_art_surface_and_stays_fast() {
         // T0 (640x480) at night.
-        let run = Run::new(21.5, (640.0, 480.0), 0.15);
+        let run = Run::new(21.5, (640.0, 480.0), DeviceTier::T0);
         let mut st = PixelCityState::default();
         let (floats, surf) = run.frame(&mut st, 0, 1.0 / 60.0);
-        assert_eq!(floats.len(), 5);
+        assert_eq!(floats.len(), 7);
         assert_eq!(
             (surf.width, surf.height),
             (floats[0] as u32, floats[1] as u32)
         );
+        // The art's target canvas is the physical resolution it was drawn for.
+        assert_eq!((floats[5], floats[6]), (640.0, 480.0));
         assert_eq!(surf.rgba.len(), (surf.width * surf.height * 4) as usize);
         // Every texel must keep A = 255 to prevent Skia premultiplication corruption.
         assert!(surf.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
@@ -494,7 +600,7 @@ mod tests {
         );
 
         // T3 (1920x1080, full detail + reflections + clouds + wind + tilt-shift).
-        let run = Run::new(21.5, (1920.0, 1080.0), 1.0);
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
         let mut st = PixelCityState::default();
         for i in 0..=30u32 {
             run.frame(&mut st, i, 1.0 / 60.0);
@@ -508,17 +614,35 @@ mod tests {
             "PixelCity T3 (night, full detail) 30 frames: {elapsed_t3:.1} ms ({:.2} ms/frame)",
             elapsed_t3 / 30.0
         );
+
+        // T3 day: the same full detail without the night lighting.
+        let run = Run::new(12.0, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        for i in 0..=30u32 {
+            run.frame(&mut st, i, 1.0 / 60.0);
+        }
+        let td = Instant::now();
+        for i in 31..=60u32 {
+            run.frame(&mut st, i, 1.0 / 60.0);
+        }
+        let elapsed_day = td.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "PixelCity T3 (day, full detail) 30 frames: {elapsed_day:.1} ms ({:.2} ms/frame)",
+            elapsed_day / 30.0
+        );
     }
 
-    /// Draw the city at full night from `st`'s layout and timeline, with the
-    /// art buffer's bottom-left pixel at world pixel `cam`.
-    fn draw_night(
+    /// Draw the city from `st`'s layout and timeline at light level `night`
+    /// (`0` = day, `1` = full night), with the art buffer's bottom-left pixel
+    /// at world pixel `cam`.
+    fn draw_city(
         st: &PixelCityState,
         canvas: &mut IsoCanvas,
         cam: (i32, i32),
         wall: f32,
         beat: f32,
-        quality: f32,
+        night: f32,
+        budget: DetailBudget,
     ) {
         let row_up = vec![0.5f32; canvas.h];
         render_city(
@@ -528,7 +652,7 @@ mod tests {
                 cam_y: cam.1,
                 time: st.last_eval_t,
                 wall,
-                night: 1.0,
+                night,
                 dusk: 0.0,
                 dawn: 0.0,
                 beat,
@@ -536,7 +660,7 @@ mod tests {
                 hat: 0.2,
                 shadow: 0.3,
                 cloud: 0.55,
-                budget: DetailBudget::for_quality(quality),
+                budget,
                 cfg: WorldConfig {
                     seed: st.seed,
                     forced_style: -1,
@@ -556,7 +680,7 @@ mod tests {
     #[test]
     fn cached_ground_matches_a_fresh_ground_pass_every_frame() {
         for hour in [12.0, 21.5] {
-            let run = Run::new(hour, (640.0, 480.0), 0.15);
+            let run = Run::new(hour, (640.0, 480.0), DeviceTier::T0);
             let mut cached = PixelCityState::default();
             let mut fresh = PixelCityState::default();
             let mut worst = (0usize, 0u32);
@@ -584,7 +708,7 @@ mod tests {
     /// the cached ground scrolls, exactly as a fresh ground pass draws them.
     #[test]
     fn cached_ground_blinks_like_a_fresh_ground_pass() {
-        let run = Run::new(21.5, (640.0, 480.0), 0.15);
+        let run = Run::new(21.5, (640.0, 480.0), DeviceTier::T0);
         let mut st = PixelCityState::default();
         run.frame(&mut st, 0, 1.0 / 30.0);
         let (w, h) = (st.canvas.w, st.canvas.h);
@@ -618,8 +742,24 @@ mod tests {
                 let wall = 3.0 + i as f32 / 30.0;
                 let beat = if i % 15 < 3 { 1.0 } else { 0.0 };
                 fresh.invalidate_ground();
-                draw_night(&st, &mut cached, cam, wall, beat, 0.15);
-                draw_night(&st, &mut fresh, cam, wall, beat, 0.15);
+                draw_city(
+                    &st,
+                    &mut cached,
+                    cam,
+                    wall,
+                    beat,
+                    1.0,
+                    DetailBudget::for_tier(DeviceTier::T0),
+                );
+                draw_city(
+                    &st,
+                    &mut fresh,
+                    cam,
+                    wall,
+                    beat,
+                    1.0,
+                    DetailBudget::for_tier(DeviceTier::T0),
+                );
                 let (a, b) = (cached.ground(), fresh.ground());
                 stale = stale.max(a.iter().zip(b).filter(|(x, y)| x != y).count());
                 if i % 4 == 0 {
@@ -646,7 +786,7 @@ mod tests {
     /// picture moved by those pixels, away from the borders.
     #[test]
     fn night_frame_moves_with_the_camera_and_never_changes() {
-        let run = Run::new(21.5, (1920.0, 1080.0), 1.0);
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
         let mut st = PixelCityState::default();
         for i in 0..=40u32 {
             run.frame(&mut st, i, 1.0 / 30.0);
@@ -660,7 +800,15 @@ mod tests {
         let draw = |cam: (i32, i32)| {
             let mut canvas = IsoCanvas::new();
             canvas.resize(w, h);
-            draw_night(&st, &mut canvas, cam, st.wall, 0.4, 1.0);
+            draw_city(
+                &st,
+                &mut canvas,
+                cam,
+                st.wall,
+                0.4,
+                1.0,
+                DetailBudget::for_tier(DeviceTier::T3),
+            );
             canvas.finish(
                 &place,
                 &Finish {
@@ -701,6 +849,55 @@ mod tests {
                 bad, 0,
                 "shift {shift:?}: {bad} pixels changed, first at {first:?}"
             );
+        }
+    }
+
+    /// The row-band pipeline and the SIMD kernels are pixel-exact: one worker
+    /// against four, and the scalar baseline against the detected SIMD level,
+    /// finish the same T3 night and day frames byte for byte.
+    #[test]
+    fn parallel_and_simd_levels_finish_identical_frames() {
+        use fearless_simd::Level;
+        for (hour, night) in [(21.5f32, 1.0f32), (12.0, 0.0)] {
+            let run = Run::new(hour, (1920.0, 1080.0), DeviceTier::T3);
+            let mut st = PixelCityState::default();
+            for i in 0..=20u32 {
+                run.frame(&mut st, i, 1.0 / 60.0);
+            }
+            let (w, h) = (st.canvas.w, st.canvas.h);
+            let place = Placement {
+                screen: (1920.0, 1080.0),
+                px_scale: 4.0,
+                offset: (0.0, 0.0),
+            };
+            let cam = (
+                st.cam_x.floor() as i32 - w as i32 / 2,
+                st.cam_y.floor() as i32 - h as i32 / 2,
+            );
+            let draw = |threads: usize, level: Level| {
+                let mut canvas = IsoCanvas::new();
+                canvas.resize(w, h);
+                canvas.set_level(level);
+                let mut budget = DetailBudget::for_tier(DeviceTier::T3);
+                budget.threads = threads;
+                draw_city(&st, &mut canvas, cam, st.wall, 0.4, night, budget);
+                canvas.finish(
+                    &place,
+                    &Finish {
+                        night,
+                        tilt_shift: true,
+                    },
+                )
+            };
+            let want = draw(1, Level::baseline());
+            for (threads, level, label) in [
+                (4, Level::baseline(), "4 workers, baseline"),
+                (1, Level::new(), "1 worker, detected SIMD"),
+                (4, Level::new(), "4 workers, detected SIMD"),
+            ] {
+                let got = draw(threads, level);
+                assert_eq!(got.rgba, want.rgba, "hour {hour}: {label}");
+            }
         }
     }
 }

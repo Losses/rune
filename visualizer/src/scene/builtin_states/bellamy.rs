@@ -2425,7 +2425,7 @@ mod tests {
     use crate::builtin;
     use crate::rhythm::Rhythm;
     use crate::scene::rv::{FrameInfo, v2};
-    use crate::scene::{FrameInput, Scene};
+    use crate::scene::{DeviceTier, FrameInput, Scene};
     use std::time::Instant;
 
     /// The shaders read the blocks by the indices of `bellamy_blocks.glsl`: they must be these.
@@ -2532,6 +2532,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time,
+                    tier: DeviceTier::T3,
                 },
                 1.0,
             )
@@ -2677,6 +2678,7 @@ mod tests {
                     accent: Default::default(),
                     covers: 0,
                     quality: 1.0,
+                    tier: DeviceTier::T3,
                     song: 0.0,
                     song_seed: 42,
                 },
@@ -2764,6 +2766,7 @@ mod tests {
                     accent: Default::default(),
                     covers: 0,
                     quality: 1.0,
+                    tier: DeviceTier::T3,
                     song: 0.0,
                     song_seed: 7,
                 },
@@ -2829,6 +2832,7 @@ mod tests {
                     accent: Default::default(),
                     covers: 0,
                     quality: 1.0,
+                    tier: DeviceTier::T3,
                     song: 0.0,
                     song_seed: 99,
                 },
@@ -2899,6 +2903,7 @@ mod tests {
                     accent: Default::default(),
                     covers: 0,
                     quality: 1.0,
+                    tier: DeviceTier::T3,
                     song: 0.0,
                     song_seed: 123,
                 },

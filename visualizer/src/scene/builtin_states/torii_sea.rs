@@ -1623,7 +1623,7 @@ mod tests {
     use crate::rhythm::Rhythm;
     use crate::scene::inputs::MusicValues;
     use crate::scene::rv::{FrameInfo, LookInfo, ShotInfo, UpdateContext, V3, v2, v3, v4};
-    use crate::scene::{FrameInput, Scene};
+    use crate::scene::{DeviceTier, FrameInput, Scene};
     use std::time::Instant;
 
     fn block_for(params: &[f32], look: LookInfo) -> [f32; LOOK_BLOCK] {
@@ -1641,6 +1641,7 @@ mod tests {
                 accent: v4(0.0, 0.0, 0.0, 0.0),
                 covers: 0,
                 quality: 1.0,
+                tier: DeviceTier::T3,
                 song: 0.0,
                 song_seed: 0,
             },
@@ -1713,6 +1714,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    tier: DeviceTier::T0,
                 },
                 0.15,
             );
@@ -1762,6 +1764,7 @@ mod tests {
                     covers_count: 0,
                     wall: Instant::now(),
                     local_time: None,
+                    tier: DeviceTier::T3,
                 },
                 1.0,
             );

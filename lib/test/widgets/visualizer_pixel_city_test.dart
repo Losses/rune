@@ -8,6 +8,7 @@ import 'package:rune/widgets/visualizer/engine/scene_spec.dart';
 import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
 import 'package:rune/widgets/visualizer/engine/shader_graph_renderer.dart';
 import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
+import 'package:rune/widgets/visualizer/visualizer_render_size.dart';
 
 const _artW = 120;
 const _artH = 80;
@@ -29,14 +30,17 @@ Uint8List _artSurface() {
   return rgba;
 }
 
-/// State floats: art size, sub-pixel scroll and screen pixels per art pixel.
-List<double> _state({required double fracX, required double fracY}) => [
-  _artW.toDouble(),
-  _artH.toDouble(),
-  fracX,
-  fracY,
-  _pxScale,
-];
+/// State floats: art size, sub-pixel scroll, screen pixels per art pixel, and
+/// the physical canvas (`screenW`, `screenH`) this art was rasterized for.
+List<double> _state({
+  required double fracX,
+  required double fracY,
+  double screenW = 320,
+  double screenH = 240,
+  double artW = 120,
+  double artH = 80,
+  double pxScale = _pxScale,
+}) => [artW, artH, fracX, fracY, pxScale, screenW, screenH];
 
 VisualizerFrameSignal _frame({
   required int index,
@@ -130,6 +134,103 @@ Future<Uint8List> _render(
   return data!.buffer.asUint8List();
 }
 
+/// An art surface whose pixel `(x, y)` is `((7x)&255, (13y)&255, 77)`. The
+/// multipliers are coprime to 256, so neighbouring art pixels always differ in
+/// colour and a mis-scaled boundary is visible.
+Uint8List _artSurfaceOf(int w, int h) {
+  final rgba = Uint8List(w * h * 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      final o = (y * w + x) * 4;
+      rgba[o] = (7 * x) & 255;
+      rgba[o + 1] = (13 * y) & 255;
+      rgba[o + 2] = 77;
+      rgba[o + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+VisualizerFrameSignal _frameOf({
+  required int index,
+  required List<double> state,
+  required int artW,
+  required int artH,
+}) => _frame(index: index, state: state).copyWith(
+  surfaceWidth: artW,
+  surfaceHeight: artH,
+);
+
+/// Renders the CPU surface at the true physical canvas (logical size × dpr)
+/// and paints it the way the app does — into a logical canvas rasterized at
+/// physical resolution — returning the physical pixels and their dimensions.
+Future<(Uint8List, int, int)> _renderPhysical({
+  required VisualizerTier tier,
+  required List<double> state,
+  required ui.Size logicalSize,
+  required double dpr,
+  required int artW,
+  required int artH,
+}) async {
+  final renderer = ShaderGraphRenderer(
+    onFrameReady: (_) {},
+    onPerfStats: (_) {},
+    pace: TierFramePace(),
+  );
+  addTearDown(renderer.dispose);
+  await renderer.prepareScene(SceneRegistry.pixelCity, tier: tier);
+  await Future<void>.delayed(const Duration(milliseconds: 50));
+
+  final profile = TierProfile.forTier(tier);
+  final surface = _artSurfaceOf(artW, artH);
+  for (var i = 0; i < 4; i++) {
+    renderer.renderFrame(
+      spec: SceneRegistry.pixelCity,
+      frame: _frameOf(index: i, state: state, artW: artW, artH: artH),
+      surfaceBytes: surface,
+      size: logicalSize,
+      devicePixelRatio: dpr,
+      profile: profile,
+      frameTime: Duration(milliseconds: i * 100),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+  }
+
+  final (physW, physH) = visualizerPhysicalSize(logicalSize, dpr);
+  final recorder = ui.PictureRecorder();
+  // Paint at the physical canvas: the app paints into a logical canvas that
+  // Flutter scales by dpr, whose net transform is physical/sceneOut — the same
+  // 1:1 mapping painting at the physical size gives here.
+  renderer.paintComposite(ui.Canvas(recorder), ui.Size(physW.toDouble(), physH.toDouble()));
+  final picture = recorder.endRecording();
+  final img = await picture.toImage(physW, physH);
+  final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+  picture.dispose();
+  img.dispose();
+  expect(data, isNotNull);
+  return (data!.buffer.asUint8List(), physW, physH);
+}
+
+/// The art pixel the post pass must show at physical pixel `(x, top)`, given
+/// the whole-pixel scroll `off`, the integer `pxScale` and the centering shift.
+(int, int) _expectedArt(
+  int x,
+  int top,
+  int physH,
+  double pxScale,
+  int offX,
+  int offY,
+  int centerX,
+  int centerY,
+  int artW,
+  int artH,
+) {
+  final up = physH - 1 - top;
+  final ax = ((x - centerX + offX + 0.5) / pxScale).floor().clamp(0, artW - 1);
+  final ay = ((up - centerY + offY + 0.5) / pxScale).floor().clamp(0, artH - 1);
+  return (ax, ay);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -138,13 +239,65 @@ void main() {
     expect(spec.pixelArt, isTrue);
     expect(spec.bypassToneMap, isTrue);
     final pass = spec.passes.single;
+    expect(pass.inputs.whereType<PassInputState>(), isEmpty);
     expect(pass.inputs.whereType<PassInputCpuSurface>().length, 1);
+    expect(pass.inputs.length, 1);
     for (final tier in VisualizerTier.values) {
       expect(
         pass.shaderAssetForTier(tier),
         'lib/shaders/visualizer/pixel_city_post.frag',
       );
     }
+  });
+
+  // The pass reads only uHead and the CPU surface, so packing the state
+  // texture and decoding/uploading it every frame is pure waste. Count the
+  // packer's work: no frame packed, no state texture uploaded, one surface
+  // per frame, and the pass binds only the art surface.
+  test('Pixel City packs and uploads no state texture', () async {
+    final renderer = ShaderGraphRenderer(
+      onFrameReady: (_) {},
+      onPerfStats: (_) {},
+      pace: TierFramePace(),
+    );
+    addTearDown(renderer.dispose);
+    const tier = VisualizerTier.t3;
+    await renderer.prepareScene(SceneRegistry.pixelCity, tier: tier);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final boundInputs = <String, List<ui.Image>>{};
+    renderer.debugOnPassInputs = (passId, inputs) {
+      boundInputs[passId] = inputs;
+    };
+
+    final profile = TierProfile.forTier(tier);
+    final rgba = _artSurface();
+    const frames = 4;
+    for (var i = 0; i < frames; i++) {
+      renderer.renderFrame(
+        spec: SceneRegistry.pixelCity,
+        frame: _frame(index: i, state: _state(fracX: 0.0, fracY: 0.0)),
+        surfaceBytes: rgba,
+        size: const ui.Size(320, 240),
+        devicePixelRatio: 1.0,
+        profile: profile,
+        frameTime: Duration(milliseconds: i * 100),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+
+    final packer = renderer.debugStatePacker;
+    expect(packer.debugFramesWritten, 0, reason: 'state bytes were packed');
+    expect(packer.debugStateUploads, 0, reason: 'a state texture was uploaded');
+    expect(packer.debugSurfaceUploads, frames);
+    expect(packer.image, isNull);
+    expect(packer.surfaceImage, isNotNull);
+    expect(packer.uniforms, isNotNull);
+    final inputs = boundInputs['out'];
+    expect(inputs, isNotNull);
+    expect(inputs!.length, 1);
+    expect(inputs.single.width, _artW);
+    expect(inputs.single.height, _artH);
   });
 
   test(
@@ -202,6 +355,145 @@ void main() {
         expect(r, greaterThanOrEqualTo(lastR));
         lastR = r;
       }
+    }
+  });
+
+  // On a HiDPI, non-1080p physical canvas the art must scale by a whole number
+  // of physical pixels: every art pixel is exactly pxScale×pxScale physical
+  // pixels, with no N / N+1 width alternation (the old second nearest-neighbour
+  // resize made the pixels crawl while the camera scrolled).
+  for (final (tier, artW, artH, pxScale) in [
+    (VisualizerTier.t0, 215, 121, 12),
+    (VisualizerTier.t1, 321, 181, 8),
+    (VisualizerTier.t2, 367, 207, 7),
+    (VisualizerTier.t3, 428, 241, 6),
+  ]) {
+    test('Pixel City on $tier at dpr 1.5 2560x1440 keeps ${pxScale}px blocks', () async {
+      const physW = 2560;
+      const physH = 1440;
+      const dpr = 1.5;
+      final (bytes, w, h) = await _renderPhysical(
+        tier: tier,
+        state: _state(
+          fracX: 0.0,
+          fracY: 0.0,
+          screenW: physW.toDouble(),
+          screenH: physH.toDouble(),
+          artW: artW.toDouble(),
+          artH: artH.toDouble(),
+          pxScale: pxScale.toDouble(),
+        ),
+        logicalSize: const ui.Size(physW / dpr, physH / dpr),
+        dpr: dpr,
+        artW: artW,
+        artH: artH,
+      );
+      expect((w, h), (physW, physH));
+      // The art covers the canvas, so no edge pixel is stretched.
+      expect(artW * pxScale, greaterThanOrEqualTo(physW));
+      expect(artH * pxScale, greaterThanOrEqualTo(physH));
+
+      var wrong = 0;
+      String? first;
+      for (var top = 0; top < physH; top++) {
+        for (var x = 0; x < physW; x++) {
+          final (ax, ay) = _expectedArt(
+            x, top, physH, pxScale.toDouble(), 0, 0, 0, 0, artW, artH,
+          );
+          final o = (top * physW + x) * 4;
+          final ok =
+              (bytes[o] - ((7 * ax) & 255)).abs() <= 1 &&
+              (bytes[o + 1] - ((13 * ay) & 255)).abs() <= 1 &&
+              (bytes[o + 2] - 77).abs() <= 1;
+          if (!ok) {
+            wrong++;
+            first ??= '($x,$top): ${bytes.sublist(o, o + 3)} '
+                'want art ($ax,$ay) = '
+                '${(7 * ax) & 255},${(13 * ay) & 255},77';
+          }
+        }
+      }
+      expect(wrong, 0, reason: 'first mis-scaled pixel $first');
+
+      // Every art column runs for exactly pxScale physical pixels (the last,
+      // clamped column may be shorter): no N / N+1 alternation.
+      const top = physH ~/ 2;
+      var run = 0;
+      var lastAx = -1;
+      for (var x = 0; x < physW; x++) {
+        final (ax, _) = _expectedArt(
+          x, top, physH, pxScale.toDouble(), 0, 0, 0, 0, artW, artH,
+        );
+        if (ax != lastAx) {
+          if (lastAx >= 0 && lastAx < artW - 1) {
+            expect(run, pxScale, reason: 'column $lastAx run $run at row $top');
+          }
+          run = 0;
+          lastAx = ax;
+        }
+        run++;
+      }
+    });
+  }
+
+  // While the window is dragged, the out pass already sees the new physical
+  // canvas but Rust's surface + head are still the old frame's. The pass must
+  // keep that frame's integer pxScale, center the stale art with a whole-pixel
+  // offset (no non-integer stretch, no center jump) and never crash.
+  test('Pixel City resize transient keeps integer scale and a stable center', () async {
+    const oldW = 1920, oldH = 1080;
+    const artW = 481, artH = 271, pxScale = 4;
+    final state = _state(
+      fracX: 0.0,
+      fracY: 0.0,
+      screenW: oldW.toDouble(),
+      screenH: oldH.toDouble(),
+      artW: artW.toDouble(),
+      artH: artH.toDouble(),
+      pxScale: pxScale.toDouble(),
+    );
+
+    var prevCenterX = -1;
+    for (final (newW, newH) in [(2560, 1440), (2562, 1442)]) {
+      final centerX = ((newW - oldW) / 2).floor();
+      final centerY = ((newH - oldH) / 2).floor();
+      final (bytes, w, h) = await _renderPhysical(
+        tier: VisualizerTier.t3,
+        state: state,
+        logicalSize: ui.Size(newW.toDouble(), newH.toDouble()),
+        dpr: 1.0,
+        artW: artW,
+        artH: artH,
+      );
+      expect((w, h), (newW, newH));
+
+      var wrong = 0;
+      String? first;
+      for (var top = 0; top < newH; top++) {
+        for (var x = 0; x < newW; x++) {
+          final (ax, ay) = _expectedArt(
+            x, top, newH, pxScale.toDouble(), 0, 0, centerX, centerY, artW, artH,
+          );
+          final o = (top * newW + x) * 4;
+          final ok =
+              (bytes[o] - ((7 * ax) & 255)).abs() <= 1 &&
+              (bytes[o + 1] - ((13 * ay) & 255)).abs() <= 1 &&
+              (bytes[o + 2] - 77).abs() <= 1;
+          if (!ok) {
+            wrong++;
+            first ??= '($x,$top) center ($centerX,$centerY): '
+                '${bytes.sublist(o, o + 3)} want art ($ax,$ay)';
+          }
+        }
+      }
+      expect(wrong, 0, reason: 'transient $newW x$newH first wrong $first');
+
+      // The art center moves by at most one physical pixel per 2px resize:
+      // anchored, not jumping.
+      if (prevCenterX >= 0) {
+        expect((centerX - prevCenterX).abs(), lessThanOrEqualTo(1));
+      }
+      prevCenterX = centerX;
     }
   });
 }

@@ -8,10 +8,6 @@
 //! an exact integer. A pixel's result then depends only on the pixels its
 //! kernel covers, never on where its row or column starts, and a picture moved
 //! by whole pixels blurs to exactly the same picture moved by those pixels.
-//!
-//! [`max_across`] and [`max_weighted`]: the largest neighbour value times a
-//! weight of its distance, one axis at a time. Products and maxima are exact,
-//! so these move with the picture the same way.
 
 use fearless_simd::{Level, dispatch, prelude::*};
 
@@ -26,6 +22,7 @@ pub struct BoxBlur {
     lanes: [Vec<f32>; 2],
     acc: Vec<f32>,
     out: Vec<f32>,
+    band: Vec<f32>,
 }
 
 impl Default for BoxBlur {
@@ -42,6 +39,7 @@ impl BoxBlur {
             lanes: Default::default(),
             acc: Vec::new(),
             out: Vec::new(),
+            band: Vec::new(),
         }
     }
 
@@ -56,12 +54,66 @@ impl BoxBlur {
         let level = self.level;
         dispatch!(level, simd => scale_round(simd, plane, SCALE));
         dispatch!(level, simd => self.horizontal(simd, plane, w, h, widths));
-        for &n in widths {
-            if n > 1 {
-                self.vertical(plane, w, h, n);
+        self.acc.resize(w, 0.0);
+        self.out.resize(w * h, 0.0);
+        // Ping-pong between the plane and `out` so the passes never copy a
+        // whole frame; only a result left in `out` needs one copy at the end.
+        let mut in_out = false;
+        dispatch!(level, simd => {
+            for &n in widths {
+                if n <= 1 {
+                    continue;
+                }
+                if in_out {
+                    vertical_pass(simd, &self.out, plane, &mut self.acc, w, h, n);
+                } else {
+                    vertical_pass(simd, plane, &mut self.out, &mut self.acc, w, h, n);
+                }
+                in_out = !in_out;
             }
+        });
+        if in_out {
+            plane.copy_from_slice(&self.out);
         }
         dispatch!(level, simd => scale(simd, plane, 1.0 / SCALE));
+    }
+
+    /// Blur `rows` of the `w * h` plane `src` into the same rows of `dst`,
+    /// bit-identical to [`blur`](Self::blur) over the whole plane: the
+    /// cascade reads at most `sum(n / 2)` rows away, so a band padded by that
+    /// reach sees exactly the pixels the full blur would. The image's own
+    /// edges clamp identically; the padded cuts lie beyond the kept rows'
+    /// reach and are never read by them.
+    pub fn blur_rows(
+        &mut self,
+        dst: &mut [f32],
+        src: &[f32],
+        w: usize,
+        h: usize,
+        widths: &[usize],
+        rows: std::ops::Range<usize>,
+    ) {
+        let (y0, y1) = (rows.start, rows.end);
+        assert_eq!(src.len(), w * h);
+        assert_eq!(dst.len(), w * h);
+        if y0 >= y1 {
+            return;
+        }
+        let reach: usize = widths.iter().map(|n| n / 2).sum();
+        let lo = y0.saturating_sub(reach);
+        let hi = (y1 + reach).min(h);
+        if lo == 0 && hi == h {
+            dst.copy_from_slice(src);
+            self.blur(dst, w, h, widths);
+            return;
+        }
+        let mut band = std::mem::take(&mut self.band);
+        band.resize(w * (hi - lo), 0.0);
+        band.copy_from_slice(&src[lo * w..hi * w]);
+        self.blur(&mut band, w, hi - lo, widths);
+        let off = (y0 - lo) * w;
+        dst[y0 * w..y1 * w].copy_from_slice(&band[off..off + (y1 - y0) * w]);
+        self.band = band;
     }
 
     /// All horizontal passes, `LEN` rows at a time: lane `l` of the vector at
@@ -132,77 +184,36 @@ impl BoxBlur {
             }
         }
     }
-
-    /// One vertical pass: a running window sum down every column at once.
-    fn vertical(&mut self, plane: &mut [f32], w: usize, h: usize, n: usize) {
-        let r = (n / 2) as isize;
-        let inv = 1.0 / n as f32;
-        let last = h as isize - 1;
-        let row = |y: isize| {
-            let y = y.clamp(0, last) as usize;
-            y * w..(y + 1) * w
-        };
-        self.acc.clear();
-        self.acc.resize(w, 0.0);
-        self.out.resize(w * h, 0.0);
-        for k in -r..=r {
-            let src = &plane[row(k)];
-            dispatch!(self.level, simd => add_assign(simd, &mut self.acc, src));
-        }
-        for y in 0..h as isize {
-            let dst = &mut self.out[row(y)];
-            dispatch!(self.level, simd => average_into(simd, dst, &self.acc, inv));
-            if y < last {
-                let (plus, minus) = (&plane[row(y + r + 1)], &plane[row(y - r)]);
-                dispatch!(self.level, simd => slide(simd, &mut self.acc, plus, minus));
-            }
-        }
-        plane.copy_from_slice(&self.out);
-    }
 }
 
-/// `out[x] = max(out[x], max over k of src[x + k] * weights[k])`; `src` holds
-/// `weights.len() - 1` more values than `out`.
-pub fn max_across(level: Level, src: &[f32], weights: &[f32], out: &mut [f32]) {
-    assert!(src.len() + 1 >= out.len() + weights.len());
-    dispatch!(level, simd => max_across_kernel(simd, src, weights, out));
-}
-
-/// `out[i] = max(out[i], src[i] * wk)`
-pub fn max_weighted(level: Level, out: &mut [f32], src: &[f32], wk: f32) {
-    assert_eq!(out.len(), src.len());
-    dispatch!(level, simd => max_weighted_kernel(simd, out, src, wk));
-}
-
+/// One vertical pass from `src` into `dst`: a running window sum down every
+/// column at once. `acc` holds `w` running sums.
 #[inline(always)]
-fn max_across_kernel<S: Simd>(simd: S, src: &[f32], weights: &[f32], out: &mut [f32]) {
-    let n = S::f32s::LEN;
-    let end = out.len() / n * n;
-    for i in (0..end).step_by(n) {
-        let mut m = S::f32s::from_slice(simd, &out[i..i + n]);
-        for (k, &wk) in weights.iter().enumerate() {
-            m = m.max(S::f32s::from_slice(simd, &src[i + k..i + k + n]) * wk);
+fn vertical_pass<S: Simd>(
+    simd: S,
+    src: &[f32],
+    dst: &mut [f32],
+    acc: &mut [f32],
+    w: usize,
+    h: usize,
+    n: usize,
+) {
+    let r = (n / 2) as isize;
+    let inv = 1.0 / n as f32;
+    let last = h as isize - 1;
+    let row = |y: isize| {
+        let y = y.clamp(0, last) as usize;
+        y * w..(y + 1) * w
+    };
+    acc.fill(0.0);
+    for k in -r..=r {
+        add_assign(simd, acc, &src[row(k)]);
+    }
+    for y in 0..h as isize {
+        average_into(simd, &mut dst[row(y)], acc, inv);
+        if y < last {
+            slide(simd, acc, &src[row(y + r + 1)], &src[row(y - r)]);
         }
-        m.store_slice(&mut out[i..i + n]);
-    }
-    for (x, o) in out.iter_mut().enumerate().skip(end) {
-        for (k, &wk) in weights.iter().enumerate() {
-            *o = o.max(src[x + k] * wk);
-        }
-    }
-}
-
-#[inline(always)]
-fn max_weighted_kernel<S: Simd>(simd: S, out: &mut [f32], src: &[f32], wk: f32) {
-    let n = S::f32s::LEN;
-    let end = out.len() / n * n;
-    for i in (0..end).step_by(n) {
-        let o = S::f32s::from_slice(simd, &out[i..i + n]);
-        o.max(S::f32s::from_slice(simd, &src[i..i + n]) * wk)
-            .store_slice(&mut out[i..i + n]);
-    }
-    for i in end..out.len() {
-        out[i] = out[i].max(src[i] * wk);
     }
 }
 
@@ -389,29 +400,28 @@ mod tests {
     }
 
     #[test]
-    fn max_across_matches_the_plain_loop_at_every_level() {
-        let weights: Vec<f32> = (0..13).map(|k| 1.0 / (1.0 + k as f32)).collect();
-        // odd lengths leave a partial vector
-        let src = test_plane(45 + 12, 1, 5);
-        let start = test_plane(45, 1, 6);
-        let mut want = start.clone();
-        for (x, o) in want.iter_mut().enumerate() {
-            for (k, &wk) in weights.iter().enumerate() {
-                *o = o.max(src[x + k] * wk);
+    fn blur_rows_matches_the_whole_plane_bit_for_bit() {
+        // Odd sizes leave partial vectors and lane groups; bands touch both
+        // image edges and cut through the middle.
+        let (w, h) = (41, 67);
+        let plane = test_plane(w, h, 3);
+        for widths in [&[3, 3, 3][..], &[9, 3], &[13, 13, 13]] {
+            for level in [Level::baseline(), Level::new()] {
+                let mut blur = BoxBlur::with_level(level);
+                let mut want = plane.clone();
+                blur.blur(&mut want, w, h, widths);
+                for (y0, y1) in [(0, 10), (10, 40), (50, h), (0, h), (3, 4), (7, 7)] {
+                    let mut got = vec![0.0; w * h];
+                    blur.blur_rows(&mut got, &plane, w, h, widths, y0..y1);
+                    assert_eq!(
+                        got[y0 * w..y1 * w],
+                        want[y0 * w..y1 * w],
+                        "{widths:?} rows {y0}..{y1}"
+                    );
+                    assert!(got[..y0 * w].iter().all(|&v| v == 0.0));
+                    assert!(got[y1 * w..].iter().all(|&v| v == 0.0));
+                }
             }
-        }
-        for level in [Level::baseline(), Level::new()] {
-            let mut got = start.clone();
-            max_across(level, &src, &weights, &mut got);
-            assert_eq!(got, want);
-            let mut got = start.clone();
-            max_weighted(level, &mut got, &src[..45], 0.7);
-            let plain: Vec<f32> = start
-                .iter()
-                .zip(&src)
-                .map(|(o, s)| o.max(s * 0.7))
-                .collect();
-            assert_eq!(got, plain);
         }
     }
 }

@@ -284,28 +284,50 @@ fn cast_shadow(ctx: &mut DrawCtx<'_>, sx_in: i32, sy: i32) -> (f32, f32) {
 }
 
 // ------------------------------------------------------------- water
-fn fish_at(ctx: &DrawCtx<'_>, sq: StreamQuery, t: f32) -> i32 {
+/// Per-lane fish constants that depend only on the stream `(k, fam)` and the
+/// world seed, hoisted out of [`fish_at`] so cached water re-animation skips
+/// their hashes. Every field reproduces the exact f32 operation order of the
+/// inline form.
+#[derive(Clone, Copy, Default)]
+pub struct FishLane {
+    /// `(0.25 + 0.3 * u01(lh)) * ±1`.
+    pub spd: f32,
+    /// `1.8 + 1.6 * u01(pcg(lh))`.
+    pub spacing: f32,
+    /// `(lane - 1) * 0.30`, scaled by the per-pixel stream width.
+    pub off_mul: f32,
+    /// The pixel-independent half of `hsh2(slot, k*3+lane, 602+fam, seed)`.
+    pub fh_base: u32,
+}
+
+/// The three fish lanes of stream `(k, fam)`.
+pub fn fish_lanes(ctx: &DrawCtx<'_>, k: i32, fam: i32) -> [FishLane; 3] {
+    std::array::from_fn(|lane| {
+        let kl = k * 3 + lane as i32;
+        let lh = hsh2(kl, fam, 601, ctx.cfg.seed);
+        FishLane {
+            spd: (0.25 + 0.3 * u01(lh)) * if (lh & 1) == 0 { 1.0 } else { -1.0 },
+            spacing: 1.8 + 1.6 * u01(pcg(lh)),
+            off_mul: (lane as f32 - 1.0) * 0.30,
+            fh_base: pcg((kl as u32) ^ pcg(602u32.wrapping_add(fam as u32) ^ ctx.cfg.seed)),
+        }
+    })
+}
+
+fn fish_at(sq: StreamQuery, t: f32, lanes: &[FishLane; 3]) -> i32 {
     if sq.fam < 0 || sq.w < 0.15 {
         return 0;
     }
-    for lane in 0..3 {
-        let lh = hsh2(sq.k * 3 + lane, sq.fam, 601, ctx.cfg.seed);
-        let off = (lane as f32 - 1.0) * 0.30 * sq.w;
-        let spd = (0.25 + 0.3 * u01(lh)) * if (lh & 1) == 0 { 1.0 } else { -1.0 };
-        let spacing = 1.8 + 1.6 * u01(pcg(lh));
-        let s_a = sq.along - spd * t;
-        let slot = (s_a / spacing).floor();
-        let fh = hsh2(
-            slot as i32,
-            sq.k * 3 + lane,
-            602u32.wrapping_add(sq.fam as u32),
-            ctx.cfg.seed,
-        );
+    for &ln in lanes.iter() {
+        let off = ln.off_mul * sq.w;
+        let s_a = sq.along - ln.spd * t;
+        let slot = (s_a / ln.spacing).floor();
+        let fh = pcg((slot as i32 as u32).wrapping_mul(0x9E37_79B1) ^ ln.fh_base);
         if u01(fh) > 0.62 {
             continue;
         }
-        let fc = (slot + 0.5 + (u01(pcg(fh)) - 0.5) * 0.5) * spacing;
-        let da = (s_a - fc) * spd.signum();
+        let fc = (slot + 0.5 + (u01(pcg(fh)) - 0.5) * 0.5) * ln.spacing;
+        let da = (s_a - fc) * ln.spd.signum();
         let wig = (t * 3.0 + slot * 1.7).sin() * 0.05;
         let dc = sq.across - off - wig;
         let lh_f = 0.14;
@@ -413,6 +435,22 @@ fn water_color(ctx: &mut DrawCtx<'_>, g: Gs, sx: i32, sy: i32, sp: (i32, i32)) -
 /// fish, hi-hat sparkles) from cached static fields. Bit-identical to the
 /// animated portion of `water_color` at full frame rate.
 pub fn water_animate(ctx: &DrawCtx<'_>, c: &WaterCacheCell, sp: (i32, i32)) -> i32 {
+    if c.fam >= 0 && c.w >= 0.15 {
+        let lanes = fish_lanes(ctx, c.k, c.fam as i32);
+        water_animate_lanes(ctx, c, sp, &lanes)
+    } else {
+        water_animate_lanes(ctx, c, sp, &[FishLane::default(); 3])
+    }
+}
+
+/// [`water_animate`] with the stream's fish lanes already hoisted (the
+/// scrolling ground cache reuses one set per `(k, fam)` for the whole frame).
+pub fn water_animate_lanes(
+    ctx: &DrawCtx<'_>,
+    c: &WaterCacheCell,
+    sp: (i32, i32),
+    lanes: &[FishLane; 3],
+) -> i32 {
     let t = ctx.wall;
     let frozen = (c.flags_dir & 1) != 0;
     let sq = StreamQuery {
@@ -425,7 +463,7 @@ pub fn water_animate(ctx: &DrawCtx<'_>, c: &WaterCacheCell, sp: (i32, i32)) -> i
         fam: c.fam as i32,
         k: c.k,
     };
-    let fish = fish_at(ctx, sq, t * if frozen { 0.25 } else { 1.0 });
+    let fish = fish_at(sq, t * if frozen { 0.25 } else { 1.0 }, lanes);
     if frozen {
         if fish == 1 {
             return p_col(R_ICE, 1);

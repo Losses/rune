@@ -18,6 +18,23 @@ Float32List _uniforms(double state) =>
     Float32List(kSceneFrameFloats + kSceneHeadFloats)
       ..[kSceneFrameFloats] = state;
 
+/// A 2x2 CPU surface whose every pixel is grey [shade].
+Uint8List _surfaceBytes(int shade) {
+  final bytes = Uint8List(2 * 2 * 4);
+  for (var i = 0; i < bytes.length; i += 4) {
+    bytes[i] = shade;
+    bytes[i + 1] = shade;
+    bytes[i + 2] = shade;
+    bytes[i + 3] = 255;
+  }
+  return bytes;
+}
+
+Future<int> _surfaceShade(ui.Image image) async {
+  final rgba = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+  return rgba.buffer.asUint8List()[0];
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -103,5 +120,103 @@ void main() {
     await last.future.timeout(const Duration(seconds: 5));
     expect(await _firstStateFloat(packer.image!), 3);
     expect(packer.uniforms![kSceneFrameFloats], 3);
+  });
+
+  // A scene no active pass reads uState for (Pixel City) uploads only its CPU
+  // surface: no state bytes packed, no state texture decoded, and the surface
+  // lands in the same instant as the uniforms of its frame.
+  test('a surface-only upload pairs the surface with its uniforms', () async {
+    final packer = StatePacker();
+    addTearDown(packer.dispose);
+
+    final uploaded = Completer<void>();
+    packer.scheduleSurfaceUpload(
+      uploaded.complete,
+      uniforms: _uniforms(7),
+      surfaceBytes: _surfaceBytes(11),
+      surfaceWidth: 2,
+      surfaceHeight: 2,
+    );
+    expect(packer.uniforms, isNull);
+    await uploaded.future;
+    expect(packer.image, isNull);
+    expect(await _surfaceShade(packer.surfaceImage!), 11);
+    expect(packer.uniforms![kSceneFrameFloats], 7);
+    expect(packer.debugFramesWritten, 0);
+    expect(packer.debugStateUploads, 0);
+    expect(packer.debugSurfaceUploads, 1);
+  });
+
+  test('a surface-only frame written mid-upload uploads as soon as it lands', () async {
+    final packer = StatePacker();
+    addTearDown(packer.dispose);
+
+    final first = Completer<void>();
+    final second = Completer<void>();
+    packer.scheduleSurfaceUpload(
+      first.complete,
+      uniforms: _uniforms(1),
+      surfaceBytes: _surfaceBytes(11),
+      surfaceWidth: 2,
+      surfaceHeight: 2,
+    );
+    packer.scheduleSurfaceUpload(
+      second.complete,
+      uniforms: _uniforms(2),
+      surfaceBytes: _surfaceBytes(22),
+      surfaceWidth: 2,
+      surfaceHeight: 2,
+    );
+    expect(packer.uniforms, isNull);
+
+    await first.future;
+    expect(await _surfaceShade(packer.surfaceImage!), 11);
+    expect(packer.uniforms![kSceneFrameFloats], 1);
+
+    await second.future.timeout(const Duration(seconds: 5));
+    expect(await _surfaceShade(packer.surfaceImage!), 22);
+    expect(packer.uniforms![kSceneFrameFloats], 2);
+    expect(packer.debugStateUploads, 0);
+    expect(packer.debugSurfaceUploads, 2);
+  });
+
+  test('a surface-only upload retires the state texture of the scene before it', () async {
+    final packer = StatePacker();
+    addTearDown(packer.dispose);
+
+    final stateUploaded = Completer<void>();
+    packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
+    packer.scheduleUpload(stateUploaded.complete, uniforms: _uniforms(1));
+    await stateUploaded.future;
+    expect(packer.image, isNotNull);
+
+    final surfaceUploaded = Completer<void>();
+    packer.scheduleSurfaceUpload(
+      surfaceUploaded.complete,
+      uniforms: _uniforms(2),
+      surfaceBytes: _surfaceBytes(33),
+      surfaceWidth: 2,
+      surfaceHeight: 2,
+    );
+    await surfaceUploaded.future;
+    expect(packer.image, isNull);
+    expect(await _surfaceShade(packer.surfaceImage!), 33);
+    expect(packer.uniforms![kSceneFrameFloats], 2);
+  });
+
+  // A frame with no CPU surface (the signal carries none) still lands its
+  // uniforms, so a surface-only scene is not stuck waiting for a texture.
+  test('a surface-only upload with no surface still lands its uniforms', () async {
+    final packer = StatePacker();
+    addTearDown(packer.dispose);
+
+    final uploaded = Completer<void>();
+    packer.scheduleSurfaceUpload(uploaded.complete, uniforms: _uniforms(5));
+    await uploaded.future.timeout(const Duration(seconds: 5));
+    expect(packer.image, isNull);
+    expect(packer.surfaceImage, isNull);
+    expect(packer.uniforms![kSceneFrameFloats], 5);
+    expect(packer.debugStateUploads, 0);
+    expect(packer.debugSurfaceUploads, 0);
   });
 }

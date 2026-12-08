@@ -6,30 +6,44 @@
 //! shows). Everything is anchored to world pixels, so a camera step moves the
 //! light with the city and never changes it.
 
-use super::composite::{SceneBuffers, lamp_colour, lamp_of, park_lamp_of};
+use std::sync::OnceLock;
+
+use super::composite::{Planes, SceneBuffers, lamp_colour, lamp_of, park_lamp_of};
 use super::sprites_core::{DrawCtx, bayer4};
 use super::world::*;
 
-/// Strongest lamp pool reaching one pixel: its strength and its colour.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PoolLight {
-    pub best: f32,
-    pub rgb: [f32; 3],
+/// Samples of the lamp-head falloff over `r²` in `0..=400`. Linear
+/// interpolation between them stays within `1.4e-5` of the three-Gaussian
+/// sum, far below the `1/255` a finished pixel can show.
+const HALO_STEPS: usize = 4096;
+static HALO_FALLOFF: OnceLock<[f32; HALO_STEPS + 1]> = OnceLock::new();
+
+fn halo_falloff() -> &'static [f32; HALO_STEPS + 1] {
+    HALO_FALLOFF.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let r2 = i as f32 * (400.0 / HALO_STEPS as f32);
+            0.55 * (-r2 / 7.0).exp() + 0.30 * (-r2 / 45.0).exp() + 0.16 * (-r2 / 170.0).exp()
+        })
+    })
 }
 
-impl PoolLight {
-    /// The pool level (`0..=2`) at world pixel `sp`.
-    #[inline]
-    pub fn level(&self, sp: (i32, i32)) -> i32 {
-        if self.best > 0.58 {
-            2
-        } else if self.best > 0.24
-            || (self.best > 0.04 && bayer4(sp.0, sp.1) < (self.best - 0.04) / 0.20)
-        {
-            1
-        } else {
-            0
-        }
+/// The lamp pool map of a frame: the strongest pool reaching each pixel and
+/// its colour, planar so the composite reads contiguous SIMD loads. A pixel
+/// no light reaches keeps `best == 0`; its colour is then never read.
+pub struct PoolMap<'a> {
+    pub best: &'a mut [f32],
+    pub rgb: &'a mut Planes,
+}
+
+/// The pool level (`0..=2`) of pool strength `best` at world pixel `sp`.
+#[inline]
+pub fn pool_level(best: f32, sp: (i32, i32)) -> i32 {
+    if best > 0.58 {
+        2
+    } else if best > 0.24 || (best > 0.04 && bayer4(sp.0, sp.1) < (best - 0.04) / 0.20) {
+        1
+    } else {
+        0
     }
 }
 
@@ -94,7 +108,7 @@ fn stamp_round_pool(
     cam: (i32, i32),
     w: usize,
     h: usize,
-    pool: &mut [PoolLight],
+    pool: &mut PoolMap<'_>,
 ) {
     let cx = 16.0 * (lp.0 - lp.1);
     let cy = -8.0 * (lp.0 + lp.1);
@@ -103,19 +117,28 @@ fn stamp_round_pool(
     let Some((px0, px1, py0, py1)) = clip_box(cx - rx, cx + rx, cy - ry, cy + ry, cam, w, h) else {
         return;
     };
+    let r2 = radius * radius;
     for py in py0..=py1 {
         let sy = py + cam.1;
         let row = py as usize * w;
         for px in px0..=px1 {
             let wp = world_of(px + cam.0, sy);
             let d = (wp.0 - lp.0, wp.1 - lp.1);
-            let intensity = 1.0 - (d.0 * d.0 + d.1 * d.1).sqrt() / radius;
-            let slot = &mut pool[row + px as usize];
-            if intensity > slot.best {
-                *slot = PoolLight {
-                    best: intensity,
-                    rgb,
-                };
+            let d2 = d.0 * d.0 + d.1 * d.1;
+            if d2 >= r2 {
+                continue;
+            }
+            let idx = row + px as usize;
+            // only a pool reaching past the one already there can win, so
+            // the square root is taken only where the comparison can flip
+            let reach = (1.0 - pool.best[idx]) * radius;
+            if d2 >= reach * reach {
+                continue;
+            }
+            let intensity = 1.0 - d2.sqrt() / radius;
+            if intensity > pool.best[idx] {
+                pool.best[idx] = intensity;
+                pool.rgb.set(idx, rgb);
             }
         }
     }
@@ -131,7 +154,7 @@ fn stamp_shop_front(
     cam: (i32, i32),
     w: usize,
     h: usize,
-    pool: &mut [PoolLight],
+    pool: &mut PoolMap<'_>,
 ) {
     let c0 = if n == 0 {
         (c.0, c.1 + 1)
@@ -167,12 +190,10 @@ fn stamp_shop_front(
                 } else {
                     0.9
                 };
-            let slot = &mut pool[row + px as usize];
-            if intensity > slot.best {
-                *slot = PoolLight {
-                    best: intensity,
-                    rgb,
-                };
+            let idx = row + px as usize;
+            if intensity > pool.best[idx] {
+                pool.best[idx] = intensity;
+                pool.rgb.set(idx, rgb);
             }
         }
     }
@@ -214,9 +235,9 @@ pub fn build_lamp_pools(
     cam: (i32, i32),
     w: usize,
     h: usize,
-    pool: &mut [PoolLight],
+    pool: &mut PoolMap<'_>,
 ) {
-    pool.fill(PoolLight::default());
+    pool.best.fill(0.0);
     let (i0, i1, j0, j1) = view_cells(cam, w, h, 0, 2);
     for j in j0..=j1 {
         for i in i0..=i1 {
@@ -306,10 +327,13 @@ pub fn build_lamp_halos(
     ctx: &DrawCtx<'_>,
     bufs: &SceneBuffers<'_>,
     cam: (i32, i32),
-    acc: &mut [[f32; 3]],
+    acc: &mut Planes,
 ) {
     let (w, h) = (bufs.w, bufs.h);
-    acc.fill([0.0; 3]);
+    for ch in &mut acc.c {
+        ch.fill(0.0);
+    }
+    let falloff = halo_falloff();
     let (i0, i1, j0, j1) = view_cells(cam, w, h, 11, 1);
     for j in j0..=j1 {
         for i in i0..=i1 {
@@ -360,16 +384,178 @@ pub fn build_lamp_halos(
                                 continue; // something standing in front hides it
                             }
                         }
-                        let g = 0.55 * (-r2 / 7.0).exp()
-                            + 0.30 * (-r2 / 45.0).exp()
-                            + 0.16 * (-r2 / 170.0).exp();
-                        let a = &mut acc[idx];
-                        a[0] += lc[0] * g;
-                        a[1] += lc[1] * g;
-                        a[2] += lc[2] * g;
+                        let t = r2 * (HALO_STEPS as f32 / 400.0);
+                        let k = (t as usize).min(HALO_STEPS - 1);
+                        let f = t - k as f32;
+                        let g = falloff[k] + (falloff[k + 1] - falloff[k]) * f;
+                        acc.c[0][idx] += lc[0] * g;
+                        acc.c[1][idx] += lc[1] * g;
+                        acc.c[2][idx] += lc[2] * g;
                     }
                 }
             }
         }
+    }
+}
+
+/// Mark every pixel of a street or park lamp head (`|dx| <= 2.5`,
+/// `|dy| <= 2.0` from the head centre) with `1` in `mask`.
+///
+/// Each visible lamp stamps its ~5×5 head box once, checking the same 3×3
+/// cell neighbourhood (from the point 11 px below the pixel) that a per-pixel
+/// `lampHeadAt` query would, so the mask matches that query pixel for pixel
+/// at a fraction of the cost.
+pub fn build_lamp_head_mask(
+    ctx: &DrawCtx<'_>,
+    cam: (i32, i32),
+    w: usize,
+    h: usize,
+    mask: &mut [u8],
+) {
+    mask.fill(0);
+    let (i0, i1, j0, j1) = view_cells(cam, w, h, 11, 1);
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            for kind in 0..2 {
+                let lamp = if kind == 0 {
+                    lamp_of(ctx, (i, j))
+                } else {
+                    park_lamp_of(ctx, (i, j))
+                };
+                let Some((lp, hd, _)) = lamp else {
+                    continue;
+                };
+                let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
+                // a conservative box around the exact head bounds, so the
+                // f32 comparisons below decide every edge pixel
+                let Some((px0, px1, py0, py1)) =
+                    clip_box(hs.0 - 3.5, hs.0 + 2.5, hs.1 - 3.0, hs.1 + 2.0, cam, w, h)
+                else {
+                    continue;
+                };
+                for py in py0..=py1 {
+                    let sy = py + cam.1;
+                    let dy = sy as f32 + 0.5 - hs.1;
+                    if dy.abs() > 2.0 {
+                        continue;
+                    }
+                    let gy = sy - 11;
+                    let row = py as usize * w;
+                    for px in px0..=px1 {
+                        let sx = px + cam.0;
+                        let dx = sx as f32 + 0.5 - hs.0;
+                        if dx.abs() > 2.5 {
+                            continue;
+                        }
+                        let ci0 = fdiv(sx - 2 * gy - 1, 32);
+                        let cj0 = fdiv(-sx - 2 * gy - 2, 32);
+                        if (i - ci0).abs() > 1 || (j - cj0).abs() > 1 {
+                            continue;
+                        }
+                        mask[row + px as usize] = 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::schedule::Timeline;
+    use super::super::sprites_core::WaterCacheCell;
+    use super::*;
+
+    /// `lampHeadAt(P)` evaluated per pixel: the lamps of the 3×3 cells around
+    /// the cell of the point 11 px below `P`, head box `|dx| <= 2.5`,
+    /// `|dy| <= 2.0`.
+    fn lamp_head_at(ctx: &DrawCtx<'_>, sx: i32, sy: i32) -> bool {
+        let p = (sx as f32 + 0.5, sy as f32 + 0.5);
+        let gy = sy - 11;
+        let ci = fdiv(sx - 2 * gy - 1, 32);
+        let cj = fdiv(-sx - 2 * gy - 2, 32);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                for kind in 0..2 {
+                    let c = (ci + dx, cj + dz);
+                    let lamp = if kind == 0 {
+                        lamp_of(ctx, c)
+                    } else {
+                        park_lamp_of(ctx, c)
+                    };
+                    let Some((lp, hd, _)) = lamp else {
+                        continue;
+                    };
+                    let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
+                    if (p.0 - hs.0).abs() <= 2.5 && (p.1 - hs.1).abs() <= 2.0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The stamped mask matches the per-pixel 3×3 query on every pixel, over
+    /// several cameras and parities, with lamps actually present.
+    #[test]
+    fn lamp_head_mask_matches_per_pixel_queries() {
+        let (w, h) = (215usize, 161usize);
+        let mut layout = LayoutCache::new();
+        let cfg = WorldConfig {
+            seed: 1337,
+            forced_style: -1,
+        };
+        let timeline = Timeline::new();
+        let sched_t = vec![0.0f32; (LayoutCache::SIZE * LayoutCache::SIZE) as usize];
+        let spec = [0.3f32; 64];
+        let mut mask = vec![0u8; w * h];
+        let (mut heads, mut checked) = (0usize, 0usize);
+        for cam in [(0, 0), (1, 0), (0, 1), (-317, 941), (2048, -2049), (5, 5)] {
+            let mid = (cam.0 as f32 + w as f32 / 2.0, cam.1 as f32 + h as f32 / 2.0);
+            layout.update(
+                ((mid.0 - 2.0 * mid.1) / 32.0).floor() as i32 - 128,
+                ((-mid.0 - 2.0 * mid.1) / 32.0).floor() as i32 - 128,
+                cfg,
+            );
+            let ctx = DrawCtx {
+                cfg,
+                layout: &layout,
+                timeline: &timeline,
+                sched_t: &sched_t,
+                spec: &spec,
+                time: 1e6,
+                wall: 3.0,
+                night: 1.0,
+                dusk: 0.0,
+                dawn: 0.0,
+                beat: 0.0,
+                bass: 0.5,
+                hat: 0.2,
+                shadow: 0.3,
+                wind: 0.0,
+                g_flag: 0,
+                g_beam: 0,
+                g_water: WaterCacheCell::default(),
+                g_twinkle: Default::default(),
+                twinkle_flip: false,
+                g_style: 0,
+                g_tree_style: 0,
+            };
+            build_lamp_head_mask(&ctx, cam, w, h, &mut mask);
+            for py in 0..h {
+                for px in 0..w {
+                    let want = lamp_head_at(&ctx, px as i32 + cam.0, py as i32 + cam.1);
+                    let got = mask[py * w + px] != 0;
+                    assert_eq!(got, want, "cam {cam:?} pixel ({px}, {py})");
+                    heads += usize::from(want);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            heads > 100,
+            "only {heads} head pixels over {checked} checked"
+        );
     }
 }

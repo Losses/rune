@@ -1,7 +1,7 @@
 use rinf::{DartSignal, RustSignal, RustSignalBinary, SignalPiece};
 use serde::{Deserialize, Serialize};
 use visualizer::Transport;
-use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, ShotSize, Strength, Tier};
+use visualizer::{ColumnGroup, ColumnKind, ColumnPlan, DeviceTier, ShotSize, Strength, Tier};
 
 #[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -174,12 +174,48 @@ pub struct SetVisualizerVisibleRequest {
     pub call_id: Option<u64>,
 }
 
-/// Updates viewport pixel dimensions and tier quality (`0.0..=1.0`) for visualizer scenes.
+/// The device performance tier the app runs the visualizer in (`T0..T3`), which sets the
+/// engine's render rate (20/30/60/60 fps) and the scenes' detail budgets.
+#[derive(Serialize, Deserialize, SignalPiece, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerDeviceTier {
+    T0,
+    T1,
+    T2,
+    T3,
+}
+
+impl From<DeviceTier> for VisualizerDeviceTier {
+    fn from(value: DeviceTier) -> Self {
+        match value {
+            DeviceTier::T0 => Self::T0,
+            DeviceTier::T1 => Self::T1,
+            DeviceTier::T2 => Self::T2,
+            DeviceTier::T3 => Self::T3,
+        }
+    }
+}
+
+impl From<VisualizerDeviceTier> for DeviceTier {
+    fn from(value: VisualizerDeviceTier) -> Self {
+        match value {
+            VisualizerDeviceTier::T0 => Self::T0,
+            VisualizerDeviceTier::T1 => Self::T1,
+            VisualizerDeviceTier::T2 => Self::T2,
+            VisualizerDeviceTier::T3 => Self::T3,
+        }
+    }
+}
+
+/// Updates viewport pixel dimensions, tier quality (`0.0..=1.0`) and the device tier for
+/// visualizer scenes. The engine draws at the tier's target fps and picks up a new tier
+/// without restarting.
 #[derive(Serialize, Deserialize, DartSignal)]
 pub struct SetVisualizerViewportRequest {
     pub width: u32,
     pub height: u32,
     pub quality: f32,
+    pub tier: VisualizerDeviceTier,
     #[serde(default)]
     pub call_id: Option<u64>,
 }
