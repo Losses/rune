@@ -2519,6 +2519,15 @@ impl LayoutCache {
         let tz = fmodi(wz, Self::SIZE) as usize;
         &self.cells[tz * Self::SIZE as usize + tx]
     }
+
+    /// Overwrite one cell (tests build controlled scenes; `update` must not run
+    /// afterwards or it re-evaluates the cell).
+    #[cfg(test)]
+    pub fn set_cell(&mut self, wx: i32, wz: i32, cell: CellData) {
+        let tx = fmodi(wx, Self::SIZE) as usize;
+        let tz = fmodi(wz, Self::SIZE) as usize;
+        self.cells[tz * Self::SIZE as usize + tx] = cell;
+    }
 }
 
 #[cfg(test)]

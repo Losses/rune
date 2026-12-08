@@ -675,6 +675,224 @@ mod tests {
         );
     }
 
+    /// A tree standing in front of a multi-cell wonder keeps its pixels: the
+    /// wonder paints with a per-pixel depth (the front-most footprint cell on
+    /// each screen column), so the depth test lets the nearer tree win instead
+    /// of the wonder's anchor depth overwriting it.
+    #[test]
+    fn a_tree_in_front_of_a_multicell_wonder_stays_visible() {
+        use super::schedule::eval_anim;
+        use super::world::{A_NONE, A_TREES, A_WONDER, WB_LIGHTHOUSE, WB_WHEEL, wonder_body};
+
+        // grow a settled city so the build schedule has every sprite present
+        let run = Run::new(21.5, (640.0, 480.0), DeviceTier::T0);
+        let mut st = PixelCityState::default();
+        for i in 0..=600u32 {
+            run.frame(&mut st, i, 0.2);
+        }
+        let now = st.last_eval_t;
+        let settled = |c: &super::world::CellData| {
+            eval_anim(c.cat, c.top, st.timeline.schedule_cell(c).0, now).settled
+        };
+        let ci0 = ((st.cam_x - 2.0 * st.cam_y) / 32.0).floor() as i32;
+        let cj0 = ((-st.cam_x - 2.0 * st.cam_y) / 32.0).floor() as i32;
+
+        let mut tree = None;
+        let mut wonders = Vec::new();
+        for wz in cj0 - 100..cj0 + 100 {
+            for wx in ci0 - 100..ci0 + 100 {
+                let c = *st.layout.get(wx, wz);
+                if !settled(&c) {
+                    continue;
+                }
+                if tree.is_none() && c.arch == A_TREES && c.fp == (1, 1) && c.is_anchor() {
+                    tree = Some(c);
+                }
+                if c.arch == A_WONDER
+                    && c.is_anchor()
+                    && c.fp.0 >= 3
+                    && c.fp.1 >= 2
+                    && !matches!(wonder_body(c.seed, c.biome), WB_WHEEL | WB_LIGHTHOUSE)
+                {
+                    wonders.push((wx, wz, c.fp.0, c.fp.1));
+                }
+            }
+        }
+        let tree = tree.expect("the city grows a settled single-cell tree");
+        assert!(
+            !wonders.is_empty(),
+            "the city grows a settled multi-cell wonder"
+        );
+
+        let (w, h) = (160usize, 160usize);
+        let budget = DetailBudget::for_tier(DeviceTier::T0);
+        let render = |st: &PixelCityState, cam: (i32, i32)| {
+            let mut canvas = IsoCanvas::new();
+            canvas.resize(w, h);
+            draw_city(st, &mut canvas, cam, 3.0, 0.0, 1.0, budget);
+            let (d, c, a) = canvas.layers();
+            (d.to_vec(), c.to_vec(), a.to_vec())
+        };
+
+        let mut verified = 0;
+        for &(wx, wz, nx, nz) in wonders.iter().take(16) {
+            let (bx1, bz1) = (wx, wz);
+            let (bx0, bz0) = (bx1 - nx as i32 + 1, bz1 - nz as i32 + 1);
+            let t = (bx0, bz1 + 1);
+            // the tree's cell must be a plain single cell, not another footprint
+            if st.layout.get(t.0, t.1).fp != (1, 1) {
+                continue;
+            }
+            let fx = 16 * (bx1 - bz1);
+            let fy = -8 * (bx1 + bz1 + 2);
+            let cam = (fx - w as i32 / 2, fy - h as i32 / 2 - 30);
+
+            let mut tc = tree;
+            tc.wx = t.0;
+            tc.wz = t.1;
+            tc.anchor_off = (0, 0);
+            let mut empty = tc;
+            empty.arch = A_NONE;
+
+            // A: wonder + tree, B: wonder alone, C: tree alone
+            st.layout.set_cell(t.0, t.1, tc);
+            let a = render(&st, cam);
+            st.layout.set_cell(t.0, t.1, empty);
+            let b = render(&st, cam);
+            st.layout.set_cell(t.0, t.1, tc);
+            let mut saved = Vec::new();
+            for j in bz0..=bz1 {
+                for i in bx0..=bx1 {
+                    let cell = *st.layout.get(i, j);
+                    saved.push((i, j, cell));
+                    let mut e = cell;
+                    e.arch = A_NONE;
+                    st.layout.set_cell(i, j, e);
+                }
+            }
+            let c = render(&st, cam);
+            for (i, j, cell) in saved {
+                st.layout.set_cell(i, j, cell);
+            }
+
+            // pixels where the wonder is opaque and the tree is strictly in front
+            let front = (0..w * h)
+                .filter(|&idx| b.0[idx] > 1 && c.0[idx] > b.0[idx] && c.2[idx] == [t.0, t.1])
+                .count();
+            if front == 0 {
+                continue;
+            }
+            for idx in 0..w * h {
+                assert_eq!(a.0[idx], b.0[idx].max(c.0[idx]), "depth at pixel {idx}");
+                if c.0[idx] > b.0[idx] {
+                    assert_eq!(a.1[idx], c.1[idx], "tree colour at pixel {idx}");
+                    assert_eq!(a.2[idx], c.2[idx], "tree anchor at pixel {idx}");
+                }
+            }
+            verified += 1;
+            break;
+        }
+        assert!(
+            verified > 0,
+            "no wonder kept a tree visibly in front of its opaque pixels"
+        );
+    }
+
+    /// At night every building surface stays above pure black (the palette's
+    /// night floor plus the glow in the air), and unlit surfaces sitting next to
+    /// lit emissive ones take the glow's light tint instead of becoming black
+    /// holes. This locks the night lighting that the winning-anchor depth test
+    /// keeps correct (`light.rs` reads the anchor to place lamp halos).
+    #[test]
+    fn night_surfaces_take_the_glow_and_have_no_black_holes() {
+        use super::composite::emissive_ramp;
+        use super::palette::{R_GLASS, R_GLASS2, R_GLASSD};
+
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        let mut surf = None;
+        for i in 0..=600u32 {
+            let (_, s) = run.frame(&mut st, i, 0.2);
+            if i == 600 {
+                surf = Some(s);
+            }
+        }
+        let surf = surf.unwrap();
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        let (depth, col, _anchor) = st.canvas.layers();
+        let lit = st.canvas.glow_lit();
+        assert!(st.canvas.glow_on(), "full night must build the glow");
+
+        // A pixel emits light when its ramp is emissive and its shade is bright
+        // enough to contribute to the light map (`emissive_light`'s `k > 0`).
+        let emits = |idx: usize| {
+            let c = col[idx];
+            c >= 0 && emissive_ramp(c as usize / 5) && c % 5 >= 2
+        };
+        let near_light = |idx: usize| {
+            let (x, y) = (idx % w, idx / w);
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let n = ny as usize * w + nx as usize;
+                    if n != idx && emits(n) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut black_holes = 0usize;
+        let mut neighbours = 0usize;
+        let mut tinted = 0usize;
+        let mut glass_neighbours = 0usize;
+        let mut glass_tinted = 0usize;
+        for idx in 0..w * h {
+            if depth[idx] <= 1 || col[idx] < 0 {
+                continue;
+            }
+            let px = &surf.rgba[idx * 4..idx * 4 + 4];
+            if px[0].max(px[1]).max(px[2]) < 12 {
+                black_holes += 1;
+            }
+            if emits(idx) || !near_light(idx) {
+                continue;
+            }
+            neighbours += 1;
+            let is_tinted = lit[idx] > 0.02;
+            tinted += usize::from(is_tinted);
+            let r = col[idx] as usize / 5;
+            if matches!(r, R_GLASS | R_GLASS2 | R_GLASSD) {
+                glass_neighbours += 1;
+                glass_tinted += usize::from(is_tinted);
+            }
+        }
+
+        assert_eq!(
+            black_holes, 0,
+            "night building pixels must never be black holes"
+        );
+        assert!(
+            neighbours > 100,
+            "the settled night city has unlit surfaces beside lit ones ({neighbours})"
+        );
+        // The glow spreads onto the surfaces around a light; the prototype only
+        // pulls it back on densely lit faces, so most neighbours stay tinted.
+        assert!(
+            tinted * 2 >= neighbours,
+            "unlit surfaces beside lights take the glow: {tinted}/{neighbours}"
+        );
+        assert!(
+            glass_neighbours > 0 && glass_tinted * 2 >= glass_neighbours,
+            "unlit windows beside lit ones take the glow: {glass_tinted}/{glass_neighbours}"
+        );
+    }
+
     /// The scrolling ground cache must never show a frame other than what a
     /// fresh ground pass draws: fields and flower beds bloom while on screen.
     #[test]

@@ -95,6 +95,18 @@ struct CachedRoadSprite {
     last_used: u32,
 }
 
+/// Per-pixel painter depth of a multi-cell sprite. The front-to-back scan
+/// attributes each screen column to the front-most footprint cell on it: at
+/// `qx = sx - fx` that cell lies `offset` diagonals behind the anchor, so the
+/// pixel takes the anchor depth minus `offset` (never below 2, the first
+/// object depth). A tree drawn earlier in front of a wonder therefore keeps
+/// its pixels instead of being painted over by the wonder's anchor depth.
+#[inline]
+fn px_depth(anchor_depth: u16, qx: i32) -> u16 {
+    let offset = if qx >= 0 { qx / 16 } else { (-1 - qx) / 16 };
+    (anchor_depth as i32 - offset).max(2) as u16
+}
+
 /// World-anchored toroidal cache slot for static water fields. Tagged by the
 /// exact world pixel (packed `i16` pair) + generation so camera pans never
 /// shift or copy it, and stale slots (revisited world pixels after a
@@ -381,6 +393,24 @@ impl IsoCanvas {
     #[cfg(test)]
     pub fn ground(&self) -> &[i32] {
         &self.gnd_col
+    }
+
+    /// The painter's per-pixel depth, palette colour and winning anchor.
+    #[cfg(test)]
+    pub fn layers(&self) -> (&[u16], &[i32], &[[i32; 2]]) {
+        (&self.depth, &self.raw_col, &self.anchor)
+    }
+
+    /// How strongly nearby lights light each surface of the last frame.
+    #[cfg(test)]
+    pub fn glow_lit(&self) -> &[f32] {
+        &self.glow.lit
+    }
+
+    /// Whether the last frame built the glow (night only).
+    #[cfg(test)]
+    pub fn glow_on(&self) -> bool {
+        self.glow.on
     }
 
     /// Blinking pixels in the cached ground: snow, puddles, runway flashers.
@@ -946,6 +976,10 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             if !ci.is_anchor() || ci.arch == A_NONE {
                 continue;
             }
+            // Multi-cell sprites need a per-pixel depth (see `px_depth`); a
+            // single cell keeps the anchor depth on every pixel, and painter
+            // order guarantees those writes always win, so they skip the test.
+            let multi = ci.fp.0 > 1 || ci.fp.1 > 1;
             let impact_t = ctx.cell_impact_t(&ci);
             let anim = eval_anim(ci.cat, ci.top, impact_t, rp.time);
             if !anim.visible {
@@ -1003,9 +1037,17 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                             let qx = sx - fx;
                             let col = eval_water_dynamic(&ctx, &wplan, (qx, qy), (sx, sy));
                             if col >= 0 {
-                                canvas.raw_col[row + px as usize] = col;
-                                canvas.depth[row + px as usize] = depth_val;
-                                canvas.anchor[row + px as usize] = [i, j];
+                                let idx = row + px as usize;
+                                let pd = if multi {
+                                    px_depth(depth_val, qx)
+                                } else {
+                                    depth_val
+                                };
+                                if !multi || pd >= canvas.depth[idx] {
+                                    canvas.raw_col[idx] = col;
+                                    canvas.depth[idx] = pd;
+                                    canvas.anchor[idx] = [i, j];
+                                }
                             }
                         }
                     }
@@ -1072,9 +1114,16 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                         let py = fy + qy as i32 - rp.cam_y;
                         if px >= 0 && px < wi && py >= 0 && py < hi {
                             let idx = py as usize * w + px as usize;
-                            canvas.raw_col[idx] = col as i32;
-                            canvas.depth[idx] = depth_val;
-                            canvas.anchor[idx] = [i, j];
+                            let pd = if multi {
+                                px_depth(depth_val, qx as i32)
+                            } else {
+                                depth_val
+                            };
+                            if !multi || pd >= canvas.depth[idx] {
+                                canvas.raw_col[idx] = col as i32;
+                                canvas.depth[idx] = pd;
+                                canvas.anchor[idx] = [i, j];
+                            }
                         }
                     }
                 }
@@ -1113,13 +1162,20 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                                 let col = canvas.road_col[si];
                                 let px = fx + gx0 + lx - rp.cam_x;
                                 let idx = row + px as usize;
+                                let pd = if multi {
+                                    px_depth(depth_val, gx0 + lx)
+                                } else {
+                                    depth_val
+                                };
                                 if col >= 0 {
-                                    canvas.raw_col[idx] = col;
-                                    canvas.depth[idx] = depth_val;
-                                    canvas.anchor[idx] = [i, j];
+                                    if !multi || pd >= canvas.depth[idx] {
+                                        canvas.raw_col[idx] = col;
+                                        canvas.depth[idx] = pd;
+                                        canvas.anchor[idx] = [i, j];
+                                    }
                                 } else {
                                     let b = canvas.road_beam[si];
-                                    if b > 0 {
+                                    if b > 0 && (!multi || pd >= canvas.depth[idx]) {
                                         canvas.flags[idx] |= if b >= 2 { 4 } else { 2 };
                                     }
                                 }
@@ -1135,9 +1191,16 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                         let py = fy + qy as i32 - rp.cam_y;
                         if px >= 0 && px < wi && py >= 0 && py < hi {
                             let idx = py as usize * w + px as usize;
-                            canvas.raw_col[idx] = col as i32;
-                            canvas.depth[idx] = depth_val;
-                            canvas.anchor[idx] = [i, j];
+                            let pd = if multi {
+                                px_depth(depth_val, qx as i32)
+                            } else {
+                                depth_val
+                            };
+                            if !multi || pd >= canvas.depth[idx] {
+                                canvas.raw_col[idx] = col as i32;
+                                canvas.depth[idx] = pd;
+                                canvas.anchor[idx] = [i, j];
+                            }
                         }
                     }
                 }
@@ -1177,9 +1240,16 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                             let py = fy + qy as i32 - rp.cam_y;
                             if px >= 0 && px < wi && py >= 0 && py < hi {
                                 let idx = py as usize * w + px as usize;
-                                canvas.raw_col[idx] = col as i32;
-                                canvas.depth[idx] = depth_val;
-                                canvas.anchor[idx] = [i, j];
+                                let pd = if multi {
+                                    px_depth(depth_val, qx as i32 + shift)
+                                } else {
+                                    depth_val
+                                };
+                                if !multi || pd >= canvas.depth[idx] {
+                                    canvas.raw_col[idx] = col as i32;
+                                    canvas.depth[idx] = pd;
+                                    canvas.anchor[idx] = [i, j];
+                                }
                             }
                         }
                     } else {
@@ -1188,11 +1258,18 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                             let py = fy + qy as i32 - rp.cam_y;
                             if px >= 0 && px < wi && py >= 0 && py < hi {
                                 let idx = py as usize * w + px as usize;
-                                canvas.raw_col[idx] = col as i32;
-                                canvas.depth[idx] = depth_val;
-                                canvas.anchor[idx] = [i, j];
-                                if prog != 0 {
-                                    canvas.flags[idx] &= !1;
+                                let pd = if multi {
+                                    px_depth(depth_val, qx as i32)
+                                } else {
+                                    depth_val
+                                };
+                                if !multi || pd >= canvas.depth[idx] {
+                                    canvas.raw_col[idx] = col as i32;
+                                    canvas.depth[idx] = pd;
+                                    canvas.anchor[idx] = [i, j];
+                                    if prog != 0 {
+                                        canvas.flags[idx] &= !1;
+                                    }
                                 }
                             }
                         }
@@ -1226,11 +1303,18 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                             let py = sy - rp.cam_y;
                             if px >= 0 && px < wi && py >= 0 && py < hi {
                                 let idx = py as usize * w + px as usize;
-                                canvas.raw_col[idx] = col;
-                                canvas.depth[idx] = depth_val;
-                                canvas.anchor[idx] = [i, j];
-                                if prog != 0 {
-                                    canvas.flags[idx] &= !1;
+                                let pd = if multi {
+                                    px_depth(depth_val, qx + shift)
+                                } else {
+                                    depth_val
+                                };
+                                if !multi || pd >= canvas.depth[idx] {
+                                    canvas.raw_col[idx] = col;
+                                    canvas.depth[idx] = pd;
+                                    canvas.anchor[idx] = [i, j];
+                                    if prog != 0 {
+                                        canvas.flags[idx] &= !1;
+                                    }
                                 }
                             }
                         }
@@ -1278,17 +1362,33 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                         _ => draw_p2(&mut ctx, &ci, (i, j), (qx, qy), anim.squash, sp),
                     };
                     if col >= 0 {
-                        canvas.raw_col[row + px as usize] = col;
-                        canvas.depth[row + px as usize] = depth_val;
-                        canvas.anchor[row + px as usize] = [i, j];
-                        if prog != 0 {
-                            // Opaque sprite covers water surface flag.
-                            canvas.flags[row + px as usize] &= !1;
+                        let idx = row + px as usize;
+                        let pd = if multi {
+                            px_depth(depth_val, qx)
+                        } else {
+                            depth_val
+                        };
+                        if !multi || pd >= canvas.depth[idx] {
+                            canvas.raw_col[idx] = col;
+                            canvas.depth[idx] = pd;
+                            canvas.anchor[idx] = [i, j];
+                            if prog != 0 {
+                                // Opaque sprite covers water surface flag.
+                                canvas.flags[idx] &= !1;
+                            }
                         }
                     } else if ctx.g_beam > 0 {
                         // Headlight beams brighten the ground even when no car pixel hit.
-                        let bf = if ctx.g_beam >= 2 { 4 } else { 2 };
-                        canvas.flags[row + px as usize] |= bf;
+                        let idx = row + px as usize;
+                        let pd = if multi {
+                            px_depth(depth_val, qx)
+                        } else {
+                            depth_val
+                        };
+                        if !multi || pd >= canvas.depth[idx] {
+                            let bf = if ctx.g_beam >= 2 { 4 } else { 2 };
+                            canvas.flags[idx] |= bf;
+                        }
                     }
                 }
             }
@@ -1339,4 +1439,40 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         canvas.level,
         &canvas.pool,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `px_depth` subtracts the diagonal distance of the front-most footprint
+    /// cell on the pixel's screen column, exactly as the front-to-back scan
+    /// attributes it. Brute-force the footprint for every column of several
+    /// multi-cell shapes (and the single-cell fast path).
+    #[test]
+    fn px_depth_matches_the_frontmost_footprint_cell() {
+        for fp in [(1u8, 1u8), (2, 2), (3, 3), (3, 5), (5, 3), (4, 2)] {
+            let anchor_depth = 100u16;
+            for qx in -16 * fp.0 as i32..16 * fp.1 as i32 {
+                // The scan covers screen columns `d_anchor + q` and `+ q + 1`,
+                // `q = floor(qx / 16)`. A footprint cell `(a, b)` (`a` toward
+                // `-i`, `b` toward `-j`) sits on column `d_anchor - a + b`, its
+                // diagonal `a + b` behind the anchor; the front-most cell on
+                // either covered column wins.
+                let q = qx.div_euclid(16);
+                let mut best: Option<i32> = None;
+                for a in 0..fp.0 as i32 {
+                    for b in 0..fp.1 as i32 {
+                        let d = b - a;
+                        if d == q || d == q + 1 {
+                            best = Some(best.map_or(a + b, |o: i32| o.min(a + b)));
+                        }
+                    }
+                }
+                let off = best.expect("every footprint column is covered");
+                let want = (anchor_depth as i32 - off).max(2) as u16;
+                assert_eq!(px_depth(anchor_depth, qx), want, "fp {fp:?} qx {qx}");
+            }
+        }
+    }
 }
