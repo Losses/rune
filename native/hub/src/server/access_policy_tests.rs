@@ -55,6 +55,20 @@ mod access_policy_tests {
         sync::{Mutex, broadcast},
         time::sleep,
     };
+    use playback::player::Playable;
+
+    // get_playlist reads an asynchronously refreshed cache; round-trip so answered loads are visible.
+    async fn settled_playlist(player: &Mutex<dyn Playable>) -> Vec<PlayingItem> {
+        player
+            .lock()
+            .await
+            .status_after_pending()
+            .await
+            .playlist
+            .into_iter()
+            .map(|entry| entry.item)
+            .collect()
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn liked_requests_cannot_act_on_an_ungranted_body_library() -> Result<()> {
@@ -345,9 +359,9 @@ mod access_policy_tests {
         };
         let node = Arc::clone(&pair.b.global_params.node);
 
-        let queue_before = pair.b.global_params.player.lock().await.get_playlist();
+        let queue_before = settled_playlist(&pair.b.global_params.player).await;
         let revision_before = node.session()?.queue_revision().await;
-        let renderer_queue_before = pair.a.global_params.player.lock().await.get_playlist();
+        let renderer_queue_before = settled_playlist(&pair.a.global_params.player).await;
         let renderer_revision_before = pair.a.global_params.node.session()?.queue_revision().await;
 
         for (name, payload) in [
@@ -372,7 +386,7 @@ mod access_policy_tests {
                 .expect_err("a library the controller cannot read must be refused");
             assert_connection_view_denial(&error, denied_library);
             assert_eq!(
-                pair.b.global_params.player.lock().await.get_playlist(),
+                settled_playlist(&pair.b.global_params.player).await,
                 queue_before,
                 "{name}"
             );
@@ -382,7 +396,7 @@ mod access_policy_tests {
                 "{name}"
             );
             assert_eq!(
-                pair.a.global_params.player.lock().await.get_playlist(),
+                settled_playlist(&pair.a.global_params.player).await,
                 renderer_queue_before,
                 "{name}"
             );
@@ -421,7 +435,7 @@ mod access_policy_tests {
                 .expect_err("a mixed request must refuse its ungranted library");
             assert_connection_view_denial(&error, denied_library);
             assert_eq!(
-                pair.b.global_params.player.lock().await.get_playlist(),
+                settled_playlist(&pair.b.global_params.player).await,
                 queue_before,
                 "{name}"
             );
@@ -431,7 +445,7 @@ mod access_policy_tests {
                 "{name}"
             );
             assert_eq!(
-                pair.a.global_params.player.lock().await.get_playlist(),
+                settled_playlist(&pair.a.global_params.player).await,
                 renderer_queue_before,
                 "{name}"
             );
@@ -468,7 +482,7 @@ mod access_policy_tests {
                 "{name}: {error:#}"
             );
             assert_eq!(
-                pair.b.global_params.player.lock().await.get_playlist(),
+                settled_playlist(&pair.b.global_params.player).await,
                 queue_before,
                 "{name}"
             );
@@ -478,7 +492,7 @@ mod access_policy_tests {
                 "{name}"
             );
             assert_eq!(
-                pair.a.global_params.player.lock().await.get_playlist(),
+                settled_playlist(&pair.a.global_params.player).await,
                 renderer_queue_before,
                 "{name}"
             );
@@ -501,7 +515,7 @@ mod access_policy_tests {
             &session,
         )
         .await?;
-        let loaded_queue = pair.b.global_params.player.lock().await.get_playlist();
+        let loaded_queue = settled_playlist(&pair.b.global_params.player).await;
         assert!(loaded_queue.contains(&playing_item(granted_library, granted_track)));
         assert!(loaded_queue.contains(&playing_item(denied_library, denied_track)));
         let revision_after_load = node.session()?.queue_revision().await;
@@ -517,7 +531,7 @@ mod access_policy_tests {
         .await?;
         let handoff: HandoffLoadResponse = rinf::deserialize(&payload)?;
         assert_eq!(handoff.handoff_item, granted_item);
-        let handed_off_queue = pair.b.global_params.player.lock().await.get_playlist();
+        let handed_off_queue = settled_playlist(&pair.b.global_params.player).await;
         assert!(handed_off_queue.contains(&playing_item(granted_library, granted_track)));
         assert!(handed_off_queue.contains(&playing_item(denied_library, denied_track)));
         assert!(node.session()?.queue_revision().await > revision_after_load);
@@ -525,7 +539,7 @@ mod access_policy_tests {
         // A is also the cast target: the cast goes to B, which forwards its load to A, and
         // both hold the same library id and track, so the allowed cast has a real queue to edit.
         let renderer_revision = pair.a.global_params.node.session()?.queue_revision().await;
-        let controller_queue = pair.b.global_params.player.lock().await.get_playlist();
+        let controller_queue = settled_playlist(&pair.b.global_params.player).await;
         let controller_revision = node.session()?.queue_revision().await;
         let allowed_cast = cast_request(&controller, vec![granted_item.clone()]);
         let payload = send_player_read(
@@ -538,19 +552,15 @@ mod access_policy_tests {
         let cast: CastResolvedItemsResponse = rinf::deserialize(&payload)?;
         assert!(cast.result.left_out_items.is_empty());
         assert!(
-            pair.a
-                .global_params
-                .player
-                .lock()
+            settled_playlist(&pair.a.global_params.player)
                 .await
-                .get_playlist()
                 .contains(&playing_item(granted_library, granted_track))
         );
         assert!(
             pair.a.global_params.node.session()?.queue_revision().await > renderer_revision
         );
         assert_eq!(
-            pair.b.global_params.player.lock().await.get_playlist(),
+            settled_playlist(&pair.b.global_params.player).await,
             controller_queue
         );
         assert_eq!(
@@ -585,7 +595,7 @@ mod access_policy_tests {
             base_url: Url::parse("https://127.0.0.1:7863/").unwrap(),
         };
         let node = Arc::clone(&pair.b.global_params.node);
-        let queue_before = pair.b.global_params.player.lock().await.get_playlist();
+        let queue_before = settled_playlist(&pair.b.global_params.player).await;
         let revision_before = node.session()?.queue_revision().await;
 
         let at_limit = (0..MAX_BODY_LIBRARIES)
@@ -608,7 +618,7 @@ mod access_policy_tests {
             "{error:#}"
         );
         assert_eq!(
-            pair.b.global_params.player.lock().await.get_playlist(),
+            settled_playlist(&pair.b.global_params.player).await,
             queue_before
         );
         assert_eq!(node.session()?.queue_revision().await, revision_before);
@@ -633,7 +643,7 @@ mod access_policy_tests {
             "{error:#}"
         );
         assert_eq!(
-            pair.b.global_params.player.lock().await.get_playlist(),
+            settled_playlist(&pair.b.global_params.player).await,
             queue_before
         );
         assert_eq!(node.session()?.queue_revision().await, revision_before);
