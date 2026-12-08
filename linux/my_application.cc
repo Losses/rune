@@ -26,8 +26,12 @@ struct _MyApplication {
   // Reports the GPU used to render Rune.
   FlMethodChannel* gpu_info_channel;
 
-  // Places the assistant window as a compositor overlay.
-  FlMethodChannel* layer_shell_channel;
+  // Whether this process is the isolated desktop assistant.
+  gboolean assistant_mode;
+
+  // The assistant overlay window and its runner channel.
+  GtkWindow* assistant_window;
+  FlMethodChannel* assistant_window_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -233,16 +237,53 @@ static void gpu_info_method_call_handler(FlMethodChannel* channel,
   }
 }
 
-// Places the assistant window as a compositor overlay instead of a toplevel.
-static void layer_shell_method_call_handler(FlMethodChannel* channel,
-                                            FlMethodCall* method_call,
-                                            gpointer user_data) {
-  const gchar* method = fl_method_call_get_name(method_call);
-  FlValue* args = fl_method_call_get_args(method_call);
-  if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
-    fl_method_call_respond_not_implemented(method_call, nullptr);
+// Sends a runner event to the assistant child's Dart side.
+static void assistant_send_event(MyApplication* self, const char* name) {
+  if (self->assistant_window_channel == nullptr) {
     return;
   }
+  g_autoptr(FlValue) args = fl_value_new_null();
+  fl_method_channel_invoke_method(self->assistant_window_channel, name, args,
+                                  nullptr, nullptr, nullptr);
+}
+
+static void on_assistant_surface_closed(gpointer user_data) {
+  assistant_send_event(MY_APPLICATION(user_data), "window_close_requested");
+}
+
+static gboolean on_assistant_delete_event(GtkWidget* widget, GdkEvent* event,
+                                          gpointer user_data) {
+  (void)widget;
+  (void)event;
+  // Dart plays the exit envelope and leaves; keep the window until then.
+  assistant_send_event(MY_APPLICATION(user_data), "window_close_requested");
+  return TRUE;
+}
+
+static void on_assistant_monitors_changed(GdkDisplay* display,
+                                          GdkMonitor* monitor,
+                                          gpointer user_data) {
+  (void)display;
+  (void)monitor;
+  assistant_send_event(MY_APPLICATION(user_data), "displays_changed");
+}
+
+static void on_assistant_scale_changed(GObject* object, GParamSpec* pspec,
+                                       gpointer user_data) {
+  (void)object;
+  (void)pspec;
+  assistant_send_event(MY_APPLICATION(user_data), "scale_changed");
+}
+
+// The assistant child's runner channel: monitor geometry, placement, the
+// click-through input region, show and detach. All rects are logical pixels.
+static void assistant_window_method_call_handler(FlMethodChannel* channel,
+                                                 FlMethodCall* method_call,
+                                                 gpointer user_data) {
+  auto* self = MY_APPLICATION(user_data);
+  GtkWindow* window = self->assistant_window;
+  const gchar* method = fl_method_call_get_name(method_call);
+  FlValue* args = fl_method_call_get_args(method_call);
   // Display geometry is read here on the GTK main thread; the Dart UI isolate
   // must never call GDK itself, or it races the platform thread's wl_display.
   if (strcmp(method, "display_info") == 0) {
@@ -256,85 +297,143 @@ static void layer_shell_method_call_handler(FlMethodChannel* channel,
         nullptr);
     return;
   }
-  FlValue* handle = fl_value_lookup_string(args, "handle");
-  if (handle == nullptr || fl_value_get_type(handle) != FL_VALUE_TYPE_INT) {
-    fl_method_call_respond_error(method_call, "bad_handle",
-                                 "Expected a window handle", nullptr, nullptr);
+  if (strcmp(method, "set_rect") == 0) {
+    if (window != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_LIST &&
+        fl_value_get_length(args) >= 4) {
+      const double x = fl_value_get_float(fl_value_get_list_value(args, 0));
+      const double y = fl_value_get_float(fl_value_get_list_value(args, 1));
+      const double width = fl_value_get_float(fl_value_get_list_value(args, 2));
+      const double height = fl_value_get_float(fl_value_get_list_value(args, 3));
+      if (rune_layer_shell_attached(window)) {
+        rune_layer_shell_set_rect(window, x, y, width, height);
+      } else {
+        // No layer-shell (X11, GNOME): an ordinary toplevel move and resize.
+        rune_window_move(window, x, y);
+        gtk_window_resize(window, static_cast<gint>(width),
+                          static_cast<gint>(height));
+      }
+    }
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
     return;
   }
-  auto* window = GTK_WINDOW(fl_value_get_int(handle));
-  if (strcmp(method, "window_show") == 0) {
+  if (strcmp(method, "set_input") == 0) {
+    std::vector<double> flat;
+    if (fl_value_get_type(args) == FL_VALUE_TYPE_LIST) {
+      const size_t n = fl_value_get_length(args);
+      flat.reserve(n);
+      for (size_t i = 0; i < n; i++) {
+        flat.push_back(fl_value_get_float(fl_value_get_list_value(args, i)));
+      }
+    }
+    if (window != nullptr) {
+      rune_layer_shell_set_input(window, flat.data(), flat.size() / 4);
+    }
+    g_autoptr(FlValue) result = fl_value_new_bool(true);
+    fl_method_call_respond(
+        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
+        nullptr);
+    return;
+  }
+  if (strcmp(method, "show_window") == 0) {
     rune_window_show(window);
     g_autoptr(FlValue) result = fl_value_new_bool(true);
     fl_method_call_respond(
         method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
         nullptr);
-  } else if (strcmp(method, "window_move") == 0) {
-    rune_window_move(window, fl_value_get_float(fl_value_lookup_string(args, "x")),
-                     fl_value_get_float(fl_value_lookup_string(args, "y")));
-    g_autoptr(FlValue) result = fl_value_new_bool(true);
-    fl_method_call_respond(
-        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
-        nullptr);
-  } else if (strcmp(method, "attach") == 0) {
-    g_autoptr(FlValue) result =
-        fl_value_new_bool(rune_layer_shell_attach(window));
-    fl_method_call_respond(
-        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
-        nullptr);
-  } else if (strcmp(method, "set_rect") == 0) {
-    rune_layer_shell_set_rect(window, fl_value_get_float(fl_value_lookup_string(args, "x")),
-                              fl_value_get_float(fl_value_lookup_string(args, "y")),
-                              fl_value_get_float(fl_value_lookup_string(args, "width")),
-                              fl_value_get_float(fl_value_lookup_string(args, "height")));
-    g_autoptr(FlValue) result = fl_value_new_bool(true);
-    fl_method_call_respond(
-        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
-        nullptr);
-  } else if (strcmp(method, "set_input") == 0) {
-    FlValue* rects = fl_value_lookup_string(args, "rects");
-    std::vector<double> flat;
-    if (rects != nullptr && fl_value_get_type(rects) == FL_VALUE_TYPE_LIST) {
-      const size_t n = fl_value_get_length(rects);
-      flat.reserve(n);
-      for (size_t i = 0; i < n; i++) {
-        flat.push_back(fl_value_get_float(fl_value_get_list_value(rects, i)));
-      }
-    }
-    rune_layer_shell_set_input(window, flat.data(), flat.size() / 4);
-    g_autoptr(FlValue) result = fl_value_new_bool(true);
-    fl_method_call_respond(
-        method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
-        nullptr);
-  } else if (strcmp(method, "detach") == 0) {
+    return;
+  }
+  if (strcmp(method, "detach") == 0) {
     rune_layer_shell_detach(window);
     g_autoptr(FlValue) result = fl_value_new_bool(true);
     fl_method_call_respond(
         method_call, FL_METHOD_RESPONSE(fl_method_success_response_new(result)),
         nullptr);
-  } else {
-    fl_method_call_respond_not_implemented(method_call, nullptr);
-  }
-}
-
-// Reports Wayland off-screen/occluded transitions for the main window back to
-// Dart so main-window animations can pause while the desktop assistant runs.
-static void on_main_window_visibility_changed(gboolean visible,
-                                              gpointer user_data) {
-  auto* self = MY_APPLICATION(user_data);
-  if (self == nullptr || self->layer_shell_channel == nullptr) {
     return;
   }
-  g_autoptr(FlValue) args = fl_value_new_map();
-  fl_value_set_string_take(args, "visible", fl_value_new_bool(visible));
-  fl_method_channel_invoke_method(self->layer_shell_channel,
-                                  "main_window_visibility", args, nullptr,
-                                  nullptr, nullptr);
+  fl_method_call_respond_not_implemented(method_call, nullptr);
+}
+
+// Boots the isolated assistant window: transparent, frameless, non-activating,
+// born at the fixed overlay size, with no plugins, bitsdojo or header bar. The
+// child's Dart side places it and asks for show_window once it is ready.
+static void my_application_activate_assistant(MyApplication* self) {
+  GtkWindow* window =
+      GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(self)));
+  self->assistant_window = window;
+  gtk_window_set_title(window, "Rune Assistant");
+  // Wayland honours the decoration flag only while the surface is created, so
+  // the window has to be born frameless.
+  gtk_window_set_decorated(window, FALSE);
+  gtk_window_set_accept_focus(window, FALSE);
+  gtk_window_set_skip_taskbar_hint(window, TRUE);
+  gtk_window_set_keep_above(window, TRUE);
+  gtk_window_set_default_size(window, 340, 360);
+  // GTK fills an ordinary window with the theme background; only an app
+  // paintable window with an RGBA visual leaves what Flutter does not draw
+  // transparent.
+  gtk_widget_set_app_paintable(GTK_WIDGET(window), TRUE);
+  GdkVisual* visual =
+      gdk_screen_get_rgba_visual(gtk_widget_get_screen(GTK_WIDGET(window)));
+  if (visual != nullptr) {
+    gtk_widget_set_visual(GTK_WIDGET(window), visual);
+  }
+
+  g_autoptr(FlDartProject) project = fl_dart_project_new();
+  fl_dart_project_set_enable_impeller(project, FALSE);
+  fl_dart_project_set_dart_entrypoint_arguments(project,
+                                                self->dart_entrypoint_arguments);
+  FlView* view = fl_view_new(project);
+  const GdkRGBA transparent = {0.0, 0.0, 0.0, 0.0};
+  fl_view_set_background_color(view, &transparent);
+  gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+  gtk_widget_show(GTK_WIDGET(view));
+
+  self->assistant_window_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "ci.not.rune/assistant_window",
+      FL_METHOD_CODEC(fl_standard_method_codec_new()));
+  fl_method_channel_set_method_call_handler(self->assistant_window_channel,
+                                            assistant_window_method_call_handler,
+                                            self, nullptr);
+
+  g_signal_connect(window, "delete-event",
+                   G_CALLBACK(on_assistant_delete_event), self);
+  GdkDisplay* display = gdk_display_get_default();
+  g_signal_connect(display, "monitor-added",
+                   G_CALLBACK(on_assistant_monitors_changed), self);
+  g_signal_connect(display, "monitor-removed",
+                   G_CALLBACK(on_assistant_monitors_changed), self);
+  const int monitors = gdk_display_get_n_monitors(display);
+  for (int i = 0; i < monitors; i++) {
+    GdkMonitor* monitor = gdk_display_get_monitor(display, i);
+    if (monitor != nullptr) {
+      g_signal_connect(monitor, "notify::scale-factor",
+                       G_CALLBACK(on_assistant_scale_changed), self);
+    }
+  }
+
+  // The overlay role must exist before the window maps: its map-time commit is
+  // only legal once a configure has been acked.
+  rune_layer_shell_attach(window);
+  rune_layer_shell_set_closed_handler(window, on_assistant_surface_closed,
+                                      self);
+  // Realize the Flutter view so the engine starts the Dart isolate before the
+  // window is mapped: Dart reads stdin, positions the window and then calls
+  // show_window.
+  gtk_widget_realize(GTK_WIDGET(view));
 }
 
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+
+  if (self->assistant_mode) {
+    my_application_activate_assistant(self);
+    return;
+  }
 
   // A second launch activates this instance: show the window it already has.
   if (main_window != nullptr) {
@@ -357,10 +456,6 @@ static void my_application_activate(GApplication* application) {
   }
 
   // Initialize bitsdojo window and set initial frame
-  g_bdw = bitsdojo_window_from(window);
-  // Note: We can't easily cast this to the correct type, so we'll handle it differently
-  // For now, we initialize with the default frame setting
-
   gtk_window_set_default_size(window, 0, 0);
   gtk_widget_show(GTK_WIDGET(window));
 
@@ -396,17 +491,6 @@ static void my_application_activate(GApplication* application) {
   fl_method_channel_set_method_call_handler(self->gpu_info_channel,
                                             gpu_info_method_call_handler, self,
                                             nullptr);
-
-  self->layer_shell_channel = fl_method_channel_new(
-      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
-      "ci.not.rune/assistant_layer_shell",
-      FL_METHOD_CODEC(fl_standard_method_codec_new()));
-  fl_method_channel_set_method_call_handler(self->layer_shell_channel,
-                                            layer_shell_method_call_handler,
-                                            self, nullptr);
-
-  rune_main_window_watch_visibility(window, on_main_window_visibility_changed,
-                                    self);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -460,7 +544,7 @@ static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   g_clear_object(&self->gpu_info_channel);
-  g_clear_object(&self->layer_shell_channel);
+  g_clear_object(&self->assistant_window_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 
@@ -474,12 +558,20 @@ static void my_application_class_init(MyApplicationClass* klass) {
 
 static void my_application_init(MyApplication* self) {}
 
-MyApplication* my_application_new() {
+MyApplication* my_application_new(gboolean assistant_mode) {
   const gchar* flatpak_application_id = g_getenv("FLATPAK_ID");
 
-  return MY_APPLICATION(g_object_new(
+  // The assistant child must never register as the running Rune instance: a
+  // unique application would forward its activation to the main process and
+  // exit instead of booting its own window.
+  MyApplication* self = MY_APPLICATION(g_object_new(
       my_application_get_type(), "application-id",
       g_strcmp0(flatpak_application_id, "") > 0 ? flatpak_application_id
                                                 : APPLICATION_ID,
+      "flags",
+      assistant_mode ? G_APPLICATION_NON_UNIQUE
+                     : static_cast<GApplicationFlags>(0),
       nullptr));
+  self->assistant_mode = assistant_mode;
+  return self;
 }

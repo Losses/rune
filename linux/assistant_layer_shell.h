@@ -27,6 +27,10 @@ void rune_window_move(GtkWindow* window, double x, double y);
 // mapped. Returns false when the session has no layer-shell (X11, GNOME).
 gboolean rune_layer_shell_attach(GtkWindow* window);
 
+// Whether the window currently carries a live layer-shell role. The runner
+// falls back to ordinary toplevel move/resize when it does not.
+gboolean rune_layer_shell_attached(GtkWindow* window);
+
 // Places the attached window at a logical-pixel rect on its output. The rect's
 // top left becomes the top and left margins of a top-left anchored surface.
 void rune_layer_shell_set_rect(GtkWindow* window,
@@ -47,16 +51,10 @@ void rune_layer_shell_set_input(GtkWindow* window,
 // error. A no-op when the window was never attached.
 void rune_layer_shell_detach(GtkWindow* window);
 
-// Watches the main window's Wayland frame callbacks. When a scrolling or tiling
-// compositor (e.g. niri) moves the main window completely off-screen, GDK stops
-// committing its parent wl_surface and Flutter's sync-mode wl_subsurface can
-// exhaust its EGL buffers and block the shared raster thread (freezing the
-// desktop assistant). While occluded, this flushes parent commits so old
-// subsurface buffers are released, and notifies the callback of visibility
-// changes. A no-op off Wayland.
-void rune_main_window_watch_visibility(
-    GtkWindow* window,
-    void (*on_visibility_changed)(gboolean visible, gpointer user_data),
-    gpointer user_data);
+// Calls the handler on the GTK main thread when the compositor closes the
+// layer surface, so the runner can ask Dart to shut the assistant down.
+void rune_layer_shell_set_closed_handler(GtkWindow* window,
+                                         void (*on_closed)(gpointer user_data),
+                                         gpointer user_data);
 
 #endif  // RUNE_ASSISTANT_LAYER_SHELL_H_

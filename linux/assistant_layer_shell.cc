@@ -65,6 +65,11 @@ struct LayerState {
   // Surface-local logical rects that accept pointer input; everything else on
   // the transparent overlay clicks through to the windows below.
   std::vector<std::array<double, 4>> input;
+  // The pending apply_input idle, tracked so teardown can cancel it: a fired
+  // idle after the state is freed would be a use-after-free.
+  guint idle_id;
+  void (*on_closed)(gpointer user_data);
+  gpointer closed_data;
 };
 
 struct wl_proxy* layer_shell_global = nullptr;
@@ -162,6 +167,9 @@ void surface_closed(void* data,
   }
   wl_proxy_destroy(reinterpret_cast<struct wl_proxy*>(surface));
   g_warning("Compositor closed the assistant layer surface");
+  if (state->on_closed != nullptr) {
+    state->on_closed(state->closed_data);
+  }
 }
 
 struct zwlr_layer_surface_v1_listener {
@@ -277,12 +285,22 @@ void create_role(LayerState* state) {
 // undo the click-through region; re-apply ours once the map has settled.
 gboolean apply_input_idle(gpointer data) {
   auto* state = static_cast<LayerState*>(data);
+  state->idle_id = 0;
   if (state->surface != nullptr && state->wl_surface != nullptr &&
       state->configured) {
     apply_input(state);
     gtk_widget_queue_draw(GTK_WIDGET(state->window));
   }
   return G_SOURCE_REMOVE;
+}
+
+// One pending input idle at a time, tracked on the state so teardown can
+// cancel it before the state dies.
+void schedule_apply_input(LayerState* state) {
+  if (state->idle_id != 0) {
+    g_source_remove(state->idle_id);
+  }
+  state->idle_id = g_idle_add(apply_input_idle, state);
 }
 
 // GDK recomputes the input region from its own (offset) view of the child
@@ -296,7 +314,7 @@ void on_size_allocate(GtkWidget* widget, GdkRectangle* allocation,
   auto* state = static_cast<LayerState*>(data);
   if (state->surface != nullptr && state->wl_surface != nullptr &&
       state->configured) {
-    g_idle_add(apply_input_idle, state);
+    schedule_apply_input(state);
   }
 }
 
@@ -309,7 +327,7 @@ void on_map(GtkWidget* widget, gpointer data) {
   if (state->surface == nullptr && state->wl_surface != nullptr) {
     create_role(state);
   }
-  g_idle_add(apply_input_idle, state);
+  schedule_apply_input(state);
 }
 
 // Destroys the frame callback and the layer role while the wl_surface is still
@@ -317,6 +335,10 @@ void on_map(GtkWidget* widget, gpointer data) {
 // this must run before GDK destroys the surface (on unmap, or on an explicit
 // detach ahead of window destruction).
 void teardown_role(LayerState* state) {
+  if (state->idle_id != 0) {
+    g_source_remove(state->idle_id);
+    state->idle_id = 0;
+  }
   if (state->frame_cb != nullptr) {
     wl_callback_destroy(state->frame_cb);
     state->frame_cb = nullptr;
@@ -370,8 +392,8 @@ gboolean rune_layer_shell_attach(GtkWindow* window) {
   gint width = 0;
   gint height = 0;
   gtk_window_get_size(window, &width, &height);
-  state->width = width > 0 ? width : 240;
-  state->height = height > 0 ? height : 220;
+  state->width = width > 0 ? width : 340;
+  state->height = height > 0 ? height : 360;
   g_object_set_data_full(G_OBJECT(window), kStateKey, state, state_destroy);
   g_signal_connect(window, "realize", G_CALLBACK(on_realize), state);
   g_signal_connect(window, "map", G_CALLBACK(on_map), state);
@@ -392,6 +414,22 @@ gboolean rune_layer_shell_attach(GtkWindow* window) {
   }
   create_role(state);
   return state->surface != nullptr;
+}
+
+gboolean rune_layer_shell_attached(GtkWindow* window) {
+  LayerState* state = state_of(window);
+  return state != nullptr && state->surface != nullptr;
+}
+
+void rune_layer_shell_set_closed_handler(GtkWindow* window,
+                                         void (*on_closed)(gpointer user_data),
+                                         gpointer user_data) {
+  LayerState* state = state_of(window);
+  if (state == nullptr) {
+    return;
+  }
+  state->on_closed = on_closed;
+  state->closed_data = user_data;
 }
 
 void rune_layer_shell_set_rect(GtkWindow* window,
@@ -443,209 +481,6 @@ void rune_layer_shell_detach(GtkWindow* window) {
   teardown_role(state);
 }
 
-namespace {
-
-constexpr char kMainVisibilityKey[] = "rune-main-window-visibility";
-constexpr guint kMainFrameTimeoutMs = 120;
-constexpr guint kMainOccludedFlushMs = 250;
-
-struct MainVisibilityState {
-  GtkWindow* window;
-  GdkFrameClock* clock;
-  gulong before_paint_handler;
-  struct wl_surface* wl_surface;
-  struct wl_callback* frame_cb;
-  guint timeout_id;
-  guint flush_id;
-  bool occluded;
-  void (*on_visibility_changed)(gboolean visible, gpointer user_data);
-  gpointer user_data;
-};
-
-void main_visibility_clear_timers(MainVisibilityState* state) {
-  if (state->timeout_id != 0) {
-    g_source_remove(state->timeout_id);
-    state->timeout_id = 0;
-  }
-  if (state->flush_id != 0) {
-    g_source_remove(state->flush_id);
-    state->flush_id = 0;
-  }
-}
-
-void main_visibility_clear_frame_cb(MainVisibilityState* state) {
-  if (state->frame_cb != nullptr) {
-    wl_callback_destroy(state->frame_cb);
-    state->frame_cb = nullptr;
-  }
-}
-
-void main_visibility_commit_parent(MainVisibilityState* state) {
-  if (state->wl_surface == nullptr) {
-    return;
-  }
-  wl_surface_commit(state->wl_surface);
-  GdkDisplay* display = gdk_display_get_default();
-  if (display != nullptr && GDK_IS_WAYLAND_DISPLAY(display)) {
-    struct wl_display* wl_display = gdk_wayland_display_get_wl_display(display);
-    if (wl_display != nullptr) {
-      wl_display_flush(wl_display);
-    }
-  }
-}
-
-void on_main_frame_done(void* data,
-                        struct wl_callback* callback,
-                        uint32_t time) {
-  auto* state = static_cast<MainVisibilityState*>(data);
-  (void)time;
-  wl_callback_destroy(callback);
-  if (state->frame_cb == callback) {
-    state->frame_cb = nullptr;
-  }
-  main_visibility_clear_timers(state);
-  if (state->occluded) {
-    state->occluded = false;
-    if (state->on_visibility_changed != nullptr) {
-      state->on_visibility_changed(TRUE, state->user_data);
-    }
-    if (state->window != nullptr) {
-      gtk_widget_queue_draw(GTK_WIDGET(state->window));
-    }
-  }
-}
-
-const struct wl_callback_listener main_frame_listener = {on_main_frame_done};
-
-gboolean on_main_occluded_flush(gpointer data) {
-  auto* state = static_cast<MainVisibilityState*>(data);
-  if (!state->occluded || state->wl_surface == nullptr) {
-    state->flush_id = 0;
-    return G_SOURCE_REMOVE;
-  }
-  // While the main window is off-screen, GDK's frame clock is paused waiting
-  // for a frame callback that will not arrive. Committing the parent surface
-  // applies any pending sync-mode subsurface buffer so the compositor releases
-  // the previous EGL buffer instead of deadlocking the shared raster thread.
-  main_visibility_commit_parent(state);
-  return G_SOURCE_CONTINUE;
-}
-
-gboolean on_main_frame_timeout(gpointer data) {
-  auto* state = static_cast<MainVisibilityState*>(data);
-  state->timeout_id = 0;
-  if (state->frame_cb == nullptr || state->wl_surface == nullptr) {
-    return G_SOURCE_REMOVE;
-  }
-  if (!state->occluded) {
-    state->occluded = true;
-    if (state->on_visibility_changed != nullptr) {
-      state->on_visibility_changed(FALSE, state->user_data);
-    }
-  }
-  main_visibility_commit_parent(state);
-  if (state->flush_id == 0) {
-    state->flush_id =
-        g_timeout_add(kMainOccludedFlushMs, on_main_occluded_flush, state);
-  }
-  return G_SOURCE_REMOVE;
-}
-
-void on_main_before_paint(GdkFrameClock* clock, gpointer data) {
-  (void)clock;
-  auto* state = static_cast<MainVisibilityState*>(data);
-  if (state->wl_surface == nullptr || state->frame_cb != nullptr) {
-    return;
-  }
-  // Attach the probe callback right before GDK paints and commits the parent
-  // surface itself, so we never commit behind GDK's back while it is drawing.
-  state->frame_cb = wl_surface_frame(state->wl_surface);
-  wl_callback_add_listener(state->frame_cb, &main_frame_listener, state);
-  if (state->timeout_id == 0) {
-    state->timeout_id =
-        g_timeout_add(kMainFrameTimeoutMs, on_main_frame_timeout, state);
-  }
-}
-
-void main_visibility_detach_clock(MainVisibilityState* state) {
-  if (state->clock != nullptr && state->before_paint_handler != 0) {
-    g_signal_handler_disconnect(state->clock, state->before_paint_handler);
-  }
-  state->before_paint_handler = 0;
-  state->clock = nullptr;
-}
-
-void main_visibility_attach_surface(MainVisibilityState* state) {
-  GdkWindow* gdk_window = gtk_widget_get_window(GTK_WIDGET(state->window));
-  if (gdk_window == nullptr) {
-    return;
-  }
-  state->wl_surface = gdk_wayland_window_get_wl_surface(gdk_window);
-  main_visibility_detach_clock(state);
-  GdkFrameClock* clock = gdk_window_get_frame_clock(gdk_window);
-  if (clock != nullptr) {
-    state->clock = clock;
-    state->before_paint_handler = g_signal_connect(
-        clock, "before-paint", G_CALLBACK(on_main_before_paint), state);
-  }
-}
-
-void on_main_map(GtkWidget* widget, gpointer data) {
-  (void)widget;
-  auto* state = static_cast<MainVisibilityState*>(data);
-  main_visibility_clear_timers(state);
-  main_visibility_clear_frame_cb(state);
-  main_visibility_attach_surface(state);
-  if (state->occluded) {
-    state->occluded = false;
-    if (state->on_visibility_changed != nullptr) {
-      state->on_visibility_changed(TRUE, state->user_data);
-    }
-  }
-}
-
-void on_main_unmap(GtkWidget* widget, gpointer data) {
-  (void)widget;
-  auto* state = static_cast<MainVisibilityState*>(data);
-  main_visibility_clear_timers(state);
-  main_visibility_clear_frame_cb(state);
-  main_visibility_detach_clock(state);
-  state->wl_surface = nullptr;
-}
-
-void main_visibility_destroy(gpointer data) {
-  auto* state = static_cast<MainVisibilityState*>(data);
-  main_visibility_clear_timers(state);
-  main_visibility_clear_frame_cb(state);
-  main_visibility_detach_clock(state);
-  state->wl_surface = nullptr;
-  state->window = nullptr;
-  g_free(state);
-}
-
-}  // namespace
-
-void rune_main_window_watch_visibility(
-    GtkWindow* window,
-    void (*on_visibility_changed)(gboolean visible, gpointer user_data),
-    gpointer user_data) {
-  if (window == nullptr ||
-      !GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default())) {
-    return;
-  }
-  auto* state = g_new0(MainVisibilityState, 1);
-  state->window = window;
-  state->on_visibility_changed = on_visibility_changed;
-  state->user_data = user_data;
-  g_object_set_data_full(G_OBJECT(window), kMainVisibilityKey, state,
-                         main_visibility_destroy);
-  g_signal_connect(window, "map", G_CALLBACK(on_main_map), state);
-  g_signal_connect(window, "unmap", G_CALLBACK(on_main_unmap), state);
-  if (gtk_widget_get_mapped(GTK_WIDGET(window))) {
-    main_visibility_attach_surface(state);
-  }
-}
-
 #else  // GDK_WINDOWING_WAYLAND
 
 gboolean rune_layer_shell_attach(GtkWindow* window) {
@@ -675,12 +510,16 @@ void rune_layer_shell_set_input(GtkWindow* window,
 
 void rune_layer_shell_detach(GtkWindow* window) { (void)window; }
 
-void rune_main_window_watch_visibility(
-    GtkWindow* window,
-    void (*on_visibility_changed)(gboolean visible, gpointer user_data),
-    gpointer user_data) {
+gboolean rune_layer_shell_attached(GtkWindow* window) {
   (void)window;
-  (void)on_visibility_changed;
+  return FALSE;
+}
+
+void rune_layer_shell_set_closed_handler(GtkWindow* window,
+                                         void (*on_closed)(gpointer user_data),
+                                         gpointer user_data) {
+  (void)window;
+  (void)on_closed;
   (void)user_data;
 }
 
