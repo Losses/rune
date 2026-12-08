@@ -71,6 +71,10 @@ class Win32Window {
   // Called when Destroy is called.
   virtual void OnDestroy();
 
+  // When true, Create builds a borderless, non-activating, topmost tool
+  // window instead of a normal overlapped window. Set before Create.
+  bool assistant_mode_ = false;
+
  private:
   friend class WindowClassRegistrar;
 

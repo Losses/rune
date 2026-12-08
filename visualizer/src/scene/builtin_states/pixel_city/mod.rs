@@ -1,4 +1,4 @@
-//! Pixel City built-in visualizer state.
+//! City Craft built-in visualizer state.
 //!
 //! Runs procedural infinite city layout, beat-lookahead build scheduling,
 //! Bellamy-style `local_time` OKLab palette grading, forward isometric
@@ -482,7 +482,7 @@ mod tests {
                 surface: None,
             };
             let floats = st.update(&mut ctx);
-            let surf = ctx.surface.expect("pixel city must emit CpuSurface");
+            let surf = ctx.surface.expect("City Craft must emit CpuSurface");
             (floats, surf)
         }
     }
@@ -672,6 +672,353 @@ mod tests {
                 palette: &st.palette,
                 row_up: &row_up,
             },
+        );
+    }
+
+    /// A tree standing in front of a multi-cell wonder keeps its pixels: the
+    /// wonder paints with a per-pixel depth (the front-most footprint cell on
+    /// each screen column), so the depth test lets the nearer tree win instead
+    /// of the wonder's anchor depth overwriting it.
+    #[test]
+    fn a_tree_in_front_of_a_multicell_wonder_stays_visible() {
+        use super::schedule::eval_anim;
+        use super::world::{A_NONE, A_TREES, A_WONDER, WB_LIGHTHOUSE, WB_WHEEL, wonder_body};
+
+        // grow a settled city so the build schedule has every sprite present
+        let run = Run::new(21.5, (640.0, 480.0), DeviceTier::T0);
+        let mut st = PixelCityState::default();
+        for i in 0..=600u32 {
+            run.frame(&mut st, i, 0.2);
+        }
+        let now = st.last_eval_t;
+        let settled = |c: &super::world::CellData| {
+            eval_anim(c.cat, c.top, st.timeline.schedule_cell(c).0, now).settled
+        };
+        let ci0 = ((st.cam_x - 2.0 * st.cam_y) / 32.0).floor() as i32;
+        let cj0 = ((-st.cam_x - 2.0 * st.cam_y) / 32.0).floor() as i32;
+
+        let mut tree = None;
+        let mut wonders = Vec::new();
+        for wz in cj0 - 100..cj0 + 100 {
+            for wx in ci0 - 100..ci0 + 100 {
+                let c = *st.layout.get(wx, wz);
+                if !settled(&c) {
+                    continue;
+                }
+                if tree.is_none() && c.arch == A_TREES && c.fp == (1, 1) && c.is_anchor() {
+                    tree = Some(c);
+                }
+                if c.arch == A_WONDER
+                    && c.is_anchor()
+                    && c.fp.0 >= 3
+                    && c.fp.1 >= 2
+                    && !matches!(wonder_body(c.seed, c.biome), WB_WHEEL | WB_LIGHTHOUSE)
+                {
+                    wonders.push((wx, wz, c.fp.0, c.fp.1));
+                }
+            }
+        }
+        let tree = tree.expect("the city grows a settled single-cell tree");
+        assert!(
+            !wonders.is_empty(),
+            "the city grows a settled multi-cell wonder"
+        );
+
+        let (w, h) = (160usize, 160usize);
+        let budget = DetailBudget::for_tier(DeviceTier::T0);
+        let render = |st: &PixelCityState, cam: (i32, i32)| {
+            let mut canvas = IsoCanvas::new();
+            canvas.resize(w, h);
+            draw_city(st, &mut canvas, cam, 3.0, 0.0, 1.0, budget);
+            let (d, c, a) = canvas.layers();
+            (d.to_vec(), c.to_vec(), a.to_vec())
+        };
+
+        let mut verified = 0;
+        for &(wx, wz, nx, nz) in wonders.iter().take(16) {
+            let (bx1, bz1) = (wx, wz);
+            let (bx0, bz0) = (bx1 - nx as i32 + 1, bz1 - nz as i32 + 1);
+            let t = (bx0, bz1 + 1);
+            // the tree's cell must be a plain single cell, not another footprint
+            if st.layout.get(t.0, t.1).fp != (1, 1) {
+                continue;
+            }
+            let fx = 16 * (bx1 - bz1);
+            let fy = -8 * (bx1 + bz1 + 2);
+            let cam = (fx - w as i32 / 2, fy - h as i32 / 2 - 30);
+
+            let mut tc = tree;
+            tc.wx = t.0;
+            tc.wz = t.1;
+            tc.anchor_off = (0, 0);
+            let mut empty = tc;
+            empty.arch = A_NONE;
+
+            // A: wonder + tree, B: wonder alone, C: tree alone
+            st.layout.set_cell(t.0, t.1, tc);
+            let a = render(&st, cam);
+            st.layout.set_cell(t.0, t.1, empty);
+            let b = render(&st, cam);
+            st.layout.set_cell(t.0, t.1, tc);
+            let mut saved = Vec::new();
+            for j in bz0..=bz1 {
+                for i in bx0..=bx1 {
+                    let cell = *st.layout.get(i, j);
+                    saved.push((i, j, cell));
+                    let mut e = cell;
+                    e.arch = A_NONE;
+                    st.layout.set_cell(i, j, e);
+                }
+            }
+            let c = render(&st, cam);
+            for (i, j, cell) in saved {
+                st.layout.set_cell(i, j, cell);
+            }
+
+            // pixels where the wonder is opaque and the tree is strictly in front
+            let front = (0..w * h)
+                .filter(|&idx| b.0[idx] > 1 && c.0[idx] > b.0[idx] && c.2[idx] == [t.0, t.1])
+                .count();
+            if front == 0 {
+                continue;
+            }
+            for idx in 0..w * h {
+                assert_eq!(a.0[idx], b.0[idx].max(c.0[idx]), "depth at pixel {idx}");
+                if c.0[idx] > b.0[idx] {
+                    assert_eq!(a.1[idx], c.1[idx], "tree colour at pixel {idx}");
+                    assert_eq!(a.2[idx], c.2[idx], "tree anchor at pixel {idx}");
+                }
+            }
+            verified += 1;
+            break;
+        }
+        assert!(
+            verified > 0,
+            "no wonder kept a tree visibly in front of its opaque pixels"
+        );
+    }
+
+    /// At night every building surface stays above pure black (the palette's
+    /// night floor plus the glow in the air), and unlit surfaces sitting next to
+    /// lit emissive ones take the glow's light tint instead of becoming black
+    /// holes. This locks the night lighting that the winning-anchor depth test
+    /// keeps correct (`light.rs` reads the anchor to place lamp halos).
+    #[test]
+    fn night_surfaces_take_the_glow_and_have_no_black_holes() {
+        use super::composite::emissive_ramp;
+        use super::palette::{R_GLASS, R_GLASS2, R_GLASSD};
+
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        let mut surf = None;
+        for i in 0..=600u32 {
+            let (_, s) = run.frame(&mut st, i, 0.2);
+            if i == 600 {
+                surf = Some(s);
+            }
+        }
+        let surf = surf.unwrap();
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        let (depth, col, _anchor) = st.canvas.layers();
+        let lit = st.canvas.glow_lit();
+        assert!(st.canvas.glow_on(), "full night must build the glow");
+
+        // A pixel emits light when its ramp is emissive and its shade is bright
+        // enough to contribute to the light map (`emissive_light`'s `k > 0`).
+        let emits = |idx: usize| {
+            let c = col[idx];
+            c >= 0 && emissive_ramp(c as usize / 5) && c % 5 >= 2
+        };
+        let near_light = |idx: usize| {
+            let (x, y) = (idx % w, idx / w);
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let n = ny as usize * w + nx as usize;
+                    if n != idx && emits(n) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut black_holes = 0usize;
+        let mut neighbours = 0usize;
+        let mut tinted = 0usize;
+        let mut glass_neighbours = 0usize;
+        let mut glass_tinted = 0usize;
+        for idx in 0..w * h {
+            if depth[idx] <= 1 || col[idx] < 0 {
+                continue;
+            }
+            let px = &surf.rgba[idx * 4..idx * 4 + 4];
+            if px[0].max(px[1]).max(px[2]) < 12 {
+                black_holes += 1;
+            }
+            if emits(idx) || !near_light(idx) {
+                continue;
+            }
+            neighbours += 1;
+            let is_tinted = lit[idx] > 0.02;
+            tinted += usize::from(is_tinted);
+            let r = col[idx] as usize / 5;
+            if matches!(r, R_GLASS | R_GLASS2 | R_GLASSD) {
+                glass_neighbours += 1;
+                glass_tinted += usize::from(is_tinted);
+            }
+        }
+
+        assert_eq!(
+            black_holes, 0,
+            "night building pixels must never be black holes"
+        );
+        assert!(
+            neighbours > 100,
+            "the settled night city has unlit surfaces beside lit ones ({neighbours})"
+        );
+        // The glow spreads onto the surfaces around a light; the prototype only
+        // pulls it back on densely lit faces, so most neighbours stay tinted.
+        assert!(
+            tinted * 2 >= neighbours,
+            "unlit surfaces beside lights take the glow: {tinted}/{neighbours}"
+        );
+        assert!(
+            glass_neighbours > 0 && glass_tinted * 2 >= glass_neighbours,
+            "unlit windows beside lit ones take the glow: {glass_tinted}/{glass_neighbours}"
+        );
+    }
+
+    /// Grid-wall skyscrapers (curtain / vertical / grid / ribbon glass) read at
+    /// night like the migrated buildings: their unlit panes and mullions stay
+    /// readable night-blue, take the glow's tint and climb the stepped spill
+    /// beside lit windows instead of sinking into black holes, while the lit
+    /// windows keep their contrast over the unlit glass.
+    #[test]
+    fn grid_wall_towers_take_the_stepped_night_spill() {
+        use super::composite::emissive_ramp;
+        use super::palette::{R_GLASS, R_GLASS2, R_GLASSD};
+        use super::world::{
+            A_MIDRISE, A_SKY, A_TOWER, W_CURTAIN, W_GRID, W_RIBBON, W_VERT, decode_bld,
+        };
+        use std::collections::HashMap;
+
+        let run = Run::new(21.5, (1920.0, 1080.0), DeviceTier::T3);
+        let mut st = PixelCityState::default();
+        let mut surf = None;
+        for i in 0..=600u32 {
+            let (_, s) = run.frame(&mut st, i, 0.2);
+            if i == 600 {
+                surf = Some(s);
+            }
+        }
+        let surf = surf.unwrap();
+        let (w, h) = (st.canvas.w, st.canvas.h);
+        let (depth, col, anchor) = st.canvas.layers();
+        let lit = st.canvas.glow_lit();
+        assert!(st.canvas.glow_on(), "full night must build the glow");
+
+        let emits = |idx: usize| {
+            let c = col[idx];
+            c >= 0 && emissive_ramp(c as usize / 5) && c % 5 >= 2
+        };
+        let near_light = |idx: usize| {
+            let (x, y) = (idx % w, idx / w);
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let n = ny as usize * w + nx as usize;
+                    if n != idx && emits(n) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut grid_wall: HashMap<[i32; 2], bool> = HashMap::new();
+        let mut is_grid_wall = |a: [i32; 2]| -> bool {
+            *grid_wall.entry(a).or_insert_with(|| {
+                let c = st.layout.get(a[0], a[1]);
+                if !matches!(c.arch, A_SKY | A_TOWER | A_MIDRISE) {
+                    return false;
+                }
+                let b = decode_bld(c.arch, c.seed, c.urbanity, c.biome);
+                matches!(b.win, W_CURTAIN | W_VERT | W_GRID | W_RIBBON)
+            })
+        };
+
+        let (mut panes, mut near, mut tinted, mut stepped, mut readable) = (0, 0, 0, 0, 0);
+        let (mut darkest, mut lit_windows) = (255u8, 0usize);
+        let (mut unlit_sum, mut lit_sum) = (0u64, 0u64);
+        for idx in 0..w * h {
+            if depth[idx] <= 1 || col[idx] < 0 || !is_grid_wall(anchor[idx]) {
+                continue;
+            }
+            let ramp = col[idx] as usize / 5;
+            let px = &surf.rgba[idx * 4..idx * 4 + 4];
+            let fin = px[0].max(px[1]).max(px[2]);
+            if emits(idx) {
+                lit_windows += 1;
+                lit_sum += fin as u64;
+                continue;
+            }
+            if !matches!(ramp, R_GLASS | R_GLASS2 | R_GLASSD) {
+                continue;
+            }
+            panes += 1;
+            darkest = darkest.min(fin);
+            unlit_sum += fin as u64;
+            readable += usize::from(fin >= 18);
+            if !near_light(idx) {
+                continue;
+            }
+            near += 1;
+            tinted += usize::from(lit[idx] > 0.02);
+            stepped += usize::from(lit[idx] > 0.36);
+        }
+
+        let mean_unlit = unlit_sum / panes.max(1) as u64;
+        let mean_lit = lit_sum / lit_windows.max(1) as u64;
+        eprintln!(
+            "grid-wall glass: panes {panes}, near {near}, tinted {tinted}, stepped {stepped}, \
+             readable {readable}, darkest {darkest}, mean unlit {mean_unlit}, \
+             lit windows {lit_windows} (mean {mean_lit})"
+        );
+        assert!(
+            panes > 200,
+            "the settled night city has grid-wall tower glass ({panes})"
+        );
+        assert!(
+            darkest >= 12,
+            "grid-wall tower glass must never be a black hole (darkest {darkest})"
+        );
+        assert!(
+            readable * 4 >= panes * 3,
+            "grid-wall glass reads as night-blue: {readable}/{panes}"
+        );
+        assert!(
+            near > 50,
+            "grid-wall glass sits beside lit windows ({near})"
+        );
+        assert!(
+            tinted * 2 >= near,
+            "grid-wall glass beside lights takes the tint: {tinted}/{near}"
+        );
+        assert!(
+            stepped * 3 >= near,
+            "dense grid-wall faces climb the stepped spill: {stepped}/{near}"
+        );
+        assert!(
+            lit_windows > 0 && mean_lit > mean_unlit + 40,
+            "lit windows keep their contrast over unlit glass (mean {mean_lit} vs {mean_unlit})"
         );
     }
 

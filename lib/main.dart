@@ -1,9 +1,6 @@
-// ignore_for_file: implementation_imports, invalid_use_of_internal_member
-
 import 'dart:io';
 import 'dart:async';
 
-import 'package:flutter/src/foundation/_features.dart';
 import 'package:rinf/rinf.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter/foundation.dart';
@@ -47,7 +44,6 @@ import 'utils/platform.dart';
 import 'utils/gpu_info.dart';
 import 'utils/msix_package.dart';
 import 'utils/warmup_shaders_mode.dart';
-import 'utils/assistant_layer_shell.dart';
 import 'utils/warmup_shaders_option.dart';
 import 'utils/query_list.dart';
 import 'utils/tray_manager.dart';
@@ -71,6 +67,7 @@ import 'config/shortcuts.dart';
 
 import 'widgets/app_viewport.dart';
 import 'widgets/app_scale_shortcuts.dart';
+import 'widgets/assistant/assistant_process.dart';
 import 'widgets/assistant/assistant_window.dart';
 import 'widgets/status_bar_style.dart';
 import 'widgets/dismiss_keyboard_on_tap.dart';
@@ -132,14 +129,13 @@ bool isWindows11 = false;
 late bool cafeMode;
 
 void main(List<String> arguments) async {
-  // The desktop assistant lives in a second Flutter window. The windowing API is
-  // experimental and off by default; turn it on before the binding starts so
-  // the assistant window can be created. The kiosk's headless Linux has no display
-  // server and no second window.
-  if (isDesktop && !isHeadlessLinux) {
-    isWindowingEnabled = true;
-  }
   WidgetsFlutterBinding.ensureInitialized();
+  // The isolated desktop assistant: its own Flutter engine and window, driven
+  // by the main process over stdin/stdout. No Rust hub, no tray, no library.
+  if (arguments.contains('--assistant-window')) {
+    await runAssistantWindowProcess();
+    return;
+  }
   if (warmupShadersAtLaunch(arguments)) {
     await _warmupShadersAndExit(arguments);
     return;
@@ -482,24 +478,11 @@ void main(List<String> arguments) async {
     }
 
     if (desired) {
-      // Building the second GTK window while the main view is still setting up
-      // its surface (including Linux's set_custom_frame decoration toggle and
-      // doWhenWindowReady's initial resize) corrupts the main window's first
-      // Wayland subsurface commits and leaves it transparent. Wait until the
-      // main window configuration has settled and a frame after that has been
-      // presented before opening the assistant.
+      // Open after the main window has settled so the assistant child never
+      // races the main window's first show for the focus.
       unawaited(
         Future<void>(() async {
-          await Future.wait<void>([
-            mainWindowReady.future,
-            if (Platform.isLinux)
-              LinuxCustomWindowControlsProvider().initialFrameApplied,
-            WidgetsBinding.instance.waitUntilFirstFrameRasterized,
-          ]);
-          for (var i = 0; i < 2; i++) {
-            WidgetsBinding.instance.scheduleFrame();
-            await WidgetsBinding.instance.endOfFrame;
-          }
+          await mainWindowReady.future;
           applyAssistant();
         }),
       );
@@ -630,26 +613,7 @@ void mainLoop(
     ],
     child: const Rune(),
   );
-  // The assistant window renders as a side view of this same root tree. A second
-  // runApp/runWidget would replace the root and detach the main window's view,
-  // blanking both windows, so the assistant joins through a ViewAnchor instead. The
-  // main app widget is held constant so toggling the assistant never rebuilds it.
-  // Wrapping only the main app in TickerMode pauses main-window animations while
-  // the Wayland compositor has scrolled the main window off-screen, leaving the
-  // assistant's side view ticking freely.
-  AssistantLayerShell.ensureListening();
-  final mainAppGated = ValueListenableBuilder<bool>(
-    valueListenable: AssistantLayerShell.mainWindowVisible,
-    builder: (_, visible, child) => TickerMode(enabled: visible, child: child!),
-    child: mainApp,
-  );
-  runApp(
-    ListenableBuilder(
-      listenable: $assistantWindowHost,
-      builder: (_, __) =>
-          ViewAnchor(view: $assistantWindowHost.window, child: mainAppGated),
-    ),
-  );
+  runApp(mainApp);
 }
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();

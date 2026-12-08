@@ -459,7 +459,7 @@ pub fn style_house(
             } else if row == 5 {
                 p_col(R_TURQ, 2)
             } else {
-                p_col(R_OUT, 1)
+                p_col(R_OUT, 1 + 2 * i32::from(ctx.night > 0.5))
             };
         }
         if row == h - 2 && ((c + 1) % 3) == 0 {
@@ -1999,9 +1999,16 @@ fn facade(
     {
         return p_col(b.trim, ws + 1);
     }
-    // curtain / vertical walls: mullions and transoms are dark glass frames, not pale bands
+    // Night reads dark glass as glass and lifts unlit panes a shade, leaving room to step.
+    let nl = i32::from(ctx.night > 0.5);
+    let g = if nl > 0 && b.glass == R_GLASSD {
+        R_GLASS
+    } else {
+        b.glass
+    };
+    // curtain / vertical walls: mullions and transoms are glass frames, not pale bands
     if id < 0 && (b.win == W_CURTAIN || b.win == W_VERT) && c < len - 1 && r_abs >= 6 {
-        return p_col(b.glass, (ws - 1).max(0));
+        return p_col(g, (ws - 1).max(0) + nl);
     }
     if id < 0 {
         return p_col(w, ws);
@@ -2009,18 +2016,17 @@ fn facade(
     if ctx.win_lit(s, face, id) {
         return win_col(s, face, id, if wx == 0 && wy == 0 { 4 } else { 3 });
     }
-    let g = b.glass;
     if b.win == W_CURTAIN || b.win == W_VERT {
         let streak = (c + r_abs * 2 + (s & 15) as i32) % 19;
         if streak < 2 {
-            return p_col(g, ws + 2);
+            return p_col(g, ws + 2 + nl);
         }
-        return p_col(g, ws + i32::from(wy == 1));
+        return p_col(g, ws + i32::from(wy == 1) + nl);
     }
     if b.win == W_RIBBON {
-        return p_col(g, ws + i32::from(wy == 0));
+        return p_col(g, ws + i32::from(wy == 0) + nl);
     }
-    p_col(g, ws + i32::from(wx == 0 && wy == 0))
+    p_col(g, ws + i32::from(wx == 0 && wy == 0) + nl)
 }
 
 fn roof_top(fc: (i32, i32), l: i32, r: i32, crown: u8, b: &BldSpec, sp: (i32, i32)) -> i32 {
@@ -2162,7 +2168,7 @@ fn draw_crown(
         let (cf, nx, hy) = i_cyl(p, cen, rd, 4.0);
         if cf != 0 {
             if hy as i32 == 2 && ((p.0 + 64.0) as i32 % 3) == 0 {
-                return p_col(R_OUT, 1);
+                return p_col(R_OUT, 1 + 2 * i32::from(ctx.night > 0.5));
             }
             return p_col(b.wall, cyl_shade(nx));
         }
@@ -2210,7 +2216,7 @@ fn draw_crown(
                     return if ctx.win_lit(s, f, fc.0) {
                         win_col(s, f, fc.0, 3)
                     } else {
-                        p_col(R_OUT, 1)
+                        p_col(R_OUT, 1 + 2 * i32::from(ctx.night > 0.5))
                     };
                 }
                 return if f == F_TOP {
@@ -2740,7 +2746,10 @@ pub fn draw_round(
         if ctx.win_lit(s, 1, wid) {
             return win_col(s, 1, wid, 3);
         }
-        return p_col(R_GLASS, (sh - 1).max(0) + i32::from(row == 2));
+        return p_col(
+            R_GLASS,
+            (sh - 1).max(0) + i32::from(row == 2) + i32::from(ctx.night > 0.5),
+        );
     }
     p_col(wall, sh)
 }

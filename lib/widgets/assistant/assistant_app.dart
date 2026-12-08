@@ -8,7 +8,6 @@ import 'package:provider/provider.dart';
 
 import '../../config/theme.dart';
 import '../../l10n/app_localizations.dart';
-import '../../providers/status.dart';
 import '../../utils/character.dart';
 import '../../utils/l10n.dart';
 import '../../utils/rune_log.dart';
@@ -16,6 +15,7 @@ import '../ax_reveal/widgets/reveal_effect_context.dart';
 import 'assistant_bellamy.dart';
 import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
+import 'assistant_playback.dart';
 import 'assistant_renderer.dart';
 
 /// The widget tree rendered into the assistant window: the character drawn from the
@@ -24,17 +24,21 @@ import 'assistant_renderer.dart';
 ///
 /// The character answers the pointer: a click toggles the now-playing card, the
 /// middle button opens the options, and a drag moves the window (through
-/// [onDrag]). The bubble's media card reads the shared [status] provider, so the
-/// assistant shows the same track as the main window.
+/// [onDrag]). The bubble's media card reads [playback], the snapshot stream the
+/// main process forwards, so the assistant shows the same track as the main
+/// window without a Rust hub of its own.
 class AssistantApp extends StatefulWidget {
   final Character character;
   final AssistantBubbleController bubble;
-  final PlaybackStatusProvider status;
+  final AssistantPlaybackModel playback;
 
   /// The character's box, in logical pixels; the window grows above it for the
   /// bubble.
   final Size characterSize;
   final Locale locale;
+
+  /// The brightness the main window resolved, overriding the platform's own.
+  final Brightness? brightness;
 
   /// Move the window by a pointer delta, in logical pixels.
   final void Function(Offset delta) onDrag;
@@ -51,9 +55,10 @@ class AssistantApp extends StatefulWidget {
     super.key,
     required this.character,
     required this.bubble,
-    required this.status,
+    required this.playback,
     required this.characterSize,
     required this.locale,
+    this.brightness,
     required this.onDrag,
     required this.announceEnabled,
     required this.onAnnounceChanged,
@@ -73,7 +78,15 @@ class _AssistantAppState extends State<AssistantApp> {
   }
 
   void _onCharacterTap() {
-    widget.bubble.toggle(const AssistantMediaBubble());
+    final playback = widget.playback;
+    widget.bubble.toggle(
+      AssistantMediaBubble(
+        onPlayPause: playback.onPlayPause,
+        onPrevious: playback.onPrevious,
+        onNext: playback.onNext,
+        onMode: playback.onMode,
+      ),
+    );
   }
 
   void _onPanUpdate(DragUpdateDetails details) {
@@ -83,7 +96,7 @@ class _AssistantAppState extends State<AssistantApp> {
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider.value(
-      value: widget.status,
+      value: widget.playback,
       child: Localizations(
         locale: widget.locale,
         delegates: AppLocalizations.localizationsDelegates,
@@ -96,7 +109,11 @@ class _AssistantAppState extends State<AssistantApp> {
               // coordinator, so it carries its own theme and reveal context.
               return FluentTheme(
                 data: appTheme.themeData(
-                  WidgetsBinding.instance.platformDispatcher.platformBrightness,
+                  widget.brightness ??
+                      WidgetsBinding
+                          .instance
+                          .platformDispatcher
+                          .platformBrightness,
                 ),
                 child: RevealEffectContext(
                   child: ListenableBuilder(

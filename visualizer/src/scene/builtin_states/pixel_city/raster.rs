@@ -95,6 +95,262 @@ struct CachedRoadSprite {
     last_used: u32,
 }
 
+/// What one visible cell contributes to Pass 2, collected in painter order.
+#[derive(Clone, Copy)]
+enum JobKind {
+    /// Settled static sprite already in `sprite_cache`: stamp only.
+    StaticHit { key: (i32, i32, u8), sway_sw: f32 },
+    /// Settled static sprite: evaluate its full bbox once, stamp and cache it.
+    StaticMiss { key: (i32, i32, u8), sway_sw: f32 },
+    /// Dynamic road traffic; the static furniture comes from `road_cache`.
+    Road { built: bool },
+    /// Per-pixel dynamic sprite (or water craft) over a clipped screen bbox.
+    Sprite {
+        water: bool,
+        sx0: i32,
+        sx1: i32,
+        sy0: i32,
+        sy1: i32,
+        grow: f32,
+        squash: i32,
+        y_off: i32,
+        dither_appear: bool,
+        appear_frac: f32,
+    },
+}
+
+/// One visible cell of Pass 2. Sprite evaluation never reads the frame
+/// buffers, so every job is evaluated independently on the worker pool into
+/// its own reusable scratch; the results are then stamped into the canvas
+/// serially in exact back-to-front painter order.
+struct CellJob {
+    i: i32,
+    j: i32,
+    fx: i32,
+    fy: i32,
+    depth_val: u16,
+    multi: bool,
+    prog: u8,
+    ci: CellData,
+    kind: JobKind,
+    /// Evaluated dynamic pixels `(px, py, col, beam)` in screen space;
+    /// `col = -1` marks a beam-only hit carrying `beam` (2 or 4).
+    pixels: Vec<(i16, i16, i16, u8)>,
+    /// Evaluated static-miss pixels `(qx, qy, col)` in cell-local space,
+    /// moved into `sprite_cache` after stamping.
+    static_pixels: Vec<(i16, i16, i16)>,
+    /// Dense road traffic tile over `(gx0..gx0+gw, gy0..gy0+gh)` in cell-local
+    /// space (`gw = 0` when the cell has no traffic on screen).
+    road_col: Vec<i32>,
+    road_beam: Vec<u8>,
+    gx0: i32,
+    gy0: i32,
+    gw: i32,
+    gh: i32,
+}
+
+impl CellJob {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        i: i32,
+        j: i32,
+        fx: i32,
+        fy: i32,
+        depth_val: u16,
+        multi: bool,
+        prog: u8,
+        ci: CellData,
+        kind: JobKind,
+    ) -> Self {
+        Self {
+            i,
+            j,
+            fx,
+            fy,
+            depth_val,
+            multi,
+            prog,
+            ci,
+            kind,
+            pixels: Vec::new(),
+            static_pixels: Vec::new(),
+            road_col: Vec::new(),
+            road_beam: Vec::new(),
+            gx0: 0,
+            gy0: 0,
+            gw: 0,
+            gh: 0,
+        }
+    }
+}
+
+/// Append a job, reusing the scratch buffers of the slot it overwrites so a
+/// steady camera never reallocates them.
+fn push_job(jobs: &mut Vec<CellJob>, nj: &mut usize, mut job: CellJob) {
+    if *nj < jobs.len() {
+        let slot = &mut jobs[*nj];
+        job.pixels = std::mem::take(&mut slot.pixels);
+        job.static_pixels = std::mem::take(&mut slot.static_pixels);
+        job.road_col = std::mem::take(&mut slot.road_col);
+        job.road_beam = std::mem::take(&mut slot.road_beam);
+        job.pixels.clear();
+        job.static_pixels.clear();
+        *slot = job;
+    } else {
+        jobs.push(job);
+    }
+    *nj += 1;
+}
+
+/// Evaluate one Pass 2 job into its own scratch buffers. Runs on any worker:
+/// it reads only the shared frame uniforms and writes only the job's buffers.
+fn eval_job(ctx: &mut DrawCtx<'_>, job: &mut CellJob, rp: &RenderParams<'_>, w: usize, h: usize) {
+    let ci = job.ci;
+    let (i, j) = (job.i, job.j);
+    let (fx, fy) = (job.fx, job.fy);
+    let (wi, hi) = (w as i32, h as i32);
+    let qx_min = -16 * ci.fp.0 as i32;
+    let qx_max = 16 * ci.fp.1 as i32 - 1;
+    match job.kind {
+        JobKind::StaticHit { .. } => {}
+        JobKind::StaticMiss { .. } => {
+            // Evaluate the full sprite bbox once, at rest (wind = 0).
+            ctx.wind = 0.0;
+            let full_qy_max = ci.top as i32 + 4;
+            for qy in -8..=full_qy_max {
+                let sy = fy + qy;
+                for qx in qx_min..=qx_max {
+                    let sp = (fx + qx, sy);
+                    let col = match job.prog {
+                        0 => draw_p0(ctx, &ci, (i, j), (qx, qy), 1.0, sp),
+                        1 => draw_p1(ctx, &ci, (i, j), (qx, qy), 0, sp),
+                        _ => draw_p2(ctx, &ci, (i, j), (qx, qy), 0, sp),
+                    };
+                    if col >= 0 {
+                        job.static_pixels.push((qx as i16, qy as i16, col as i16));
+                    }
+                }
+            }
+        }
+        JobKind::Road { .. } => {
+            let plan = build_road_plan(ctx, &ci, (i, j));
+            if plan.qx0 > plan.qx1 {
+                return;
+            }
+            let qy_cap = if ci.bridge {
+                48
+            } else if ci.avenue {
+                36
+            } else {
+                30
+            };
+            let gx0 = plan.qx0.max(qx_min).max(rp.cam_x - fx);
+            let gx1 = plan.qx1.min(qx_max).min(rp.cam_x + wi - 1 - fx);
+            let gy0 = plan.qy0.max(-8).max(rp.cam_y - fy);
+            let gy1 = plan.qy1.min(qy_cap).min(rp.cam_y + hi - 1 - fy);
+            if gx0 > gx1 || gy0 > gy1 {
+                return;
+            }
+            let gw = gx1 - gx0 + 1;
+            let gh = gy1 - gy0 + 1;
+            let len = (gw * gh) as usize;
+            job.road_col.resize(len, 0);
+            job.road_beam.resize(len, 0);
+            stamp_road_dynamic(
+                ctx,
+                &plan,
+                &mut job.road_col,
+                &mut job.road_beam,
+                gx0,
+                gy0,
+                gw,
+                gh,
+                fx,
+                fy,
+            );
+            job.gx0 = gx0;
+            job.gy0 = gy0;
+            job.gw = gw;
+            job.gh = gh;
+        }
+        JobKind::Sprite {
+            water,
+            sx0,
+            sx1,
+            sy0,
+            sy1,
+            grow,
+            squash,
+            y_off,
+            dither_appear,
+            appear_frac,
+        } => {
+            if water {
+                let wplan = build_water_plan(ctx, &ci, (i, j));
+                if wplan.qx0 > wplan.qx1 {
+                    return;
+                }
+                let wx0 = (fx + wplan.qx0.max(qx_min) - rp.cam_x).max(0);
+                let wx1 = (fx + wplan.qx1.min(qx_max) - rp.cam_x).min(wi - 1);
+                let wy0 = (fy + wplan.qy0.max(-8) - rp.cam_y).max(0);
+                let wy1 = (fy + wplan.qy1.min(22) - rp.cam_y).min(hi - 1);
+                for py in wy0..=wy1 {
+                    let sy = rp.cam_y + py;
+                    let qy = sy - fy;
+                    for px in wx0..=wx1 {
+                        let sx = rp.cam_x + px;
+                        let qx = sx - fx;
+                        let col = eval_water_dynamic(ctx, &wplan, (qx, qy), (sx, sy));
+                        if col >= 0 {
+                            job.pixels.push((px as i16, py as i16, col as i16, 0));
+                        }
+                    }
+                }
+                return;
+            }
+            let prog = job.prog;
+            for py in sy0..=sy1 {
+                let sy = rp.cam_y + py;
+                let qy_raw = sy - fy;
+                let qy = if prog == 0 { qy_raw } else { qy_raw - y_off };
+                for px in sx0..=sx1 {
+                    let sx = rp.cam_x + px;
+                    let qx = sx - fx;
+                    let sp = (sx, sy);
+                    if dither_appear && bayer4(sx, sy) > appear_frac {
+                        continue;
+                    }
+                    ctx.g_beam = 0;
+                    let col = match prog {
+                        0 => draw_p0(ctx, &ci, (i, j), (qx, qy), grow, sp),
+                        1 => draw_p1(ctx, &ci, (i, j), (qx, qy), squash, sp),
+                        _ => draw_p2(ctx, &ci, (i, j), (qx, qy), squash, sp),
+                    };
+                    if col >= 0 {
+                        job.pixels.push((px as i16, py as i16, col as i16, 0));
+                    } else if ctx.g_beam > 0 {
+                        // Headlight beams brighten the ground even when no car pixel hit.
+                        let bf = if ctx.g_beam >= 2 { 4 } else { 2 };
+                        job.pixels.push((px as i16, py as i16, -1, bf));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Per-pixel painter depth of a multi-cell sprite. The front-to-back scan
+/// attributes each screen column to the front-most footprint cell on it: at
+/// `qx = sx - fx` that cell lies `offset` diagonals behind the anchor, so the
+/// pixel takes the anchor depth minus `offset` (never below 2, the first
+/// object depth). A tree drawn earlier in front of a wonder therefore keeps
+/// its pixels instead of being painted over by the wonder's anchor depth.
+#[inline]
+fn px_depth(anchor_depth: u16, qx: i32) -> u16 {
+    let offset = if qx >= 0 { qx / 16 } else { (-1 - qx) / 16 };
+    (anchor_depth as i32 - offset).max(2) as u16
+}
+
 /// World-anchored toroidal cache slot for static water fields. Tagged by the
 /// exact world pixel (packed `i16` pair) + generation so camera pans never
 /// shift or copy it, and stale slots (revisited world pixels after a
@@ -220,12 +476,110 @@ fn draw_ground_into(
 
 /// The disjoint mutable frame buffers a from-scratch ground pixel writes into
 /// (`ctx` keeps borrowing `IsoCanvas::sched_t`, so they cannot be reached
-/// through a whole-canvas borrow).
+/// through a whole-canvas borrow). `water_cache` is a single ring row.
 struct GroundOut<'a> {
     raw_col: &'a mut [i32],
     flags: &'a mut [u8],
     twinkle_next: &'a mut [CachedTwinkle],
     water_cache: &'a mut [WaterEntry],
+}
+
+/// Per-band hoisted fish lanes of the scrolling ground pass: `(k, fam)` key
+/// plus the three lanes, a tiny linear cache over the handful of streams the
+/// viewport spans. Each band owns one so workers never share mutable state.
+type LaneCache = [((i32, i32), [FishLane; 3]); 8];
+
+/// A frame plane handed to row-band workers as a raw pointer. Each band
+/// reconstructs only its own disjoint rows, and the owner does not touch the
+/// plane until the synchronous barrier returns, so no two workers alias.
+struct PlanePtr<T>(*mut T);
+impl<T> Clone for PlanePtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for PlanePtr<T> {}
+// SAFETY: workers only ever materialize disjoint row bands of the plane.
+unsafe impl<T> Sync for PlanePtr<T> {}
+
+impl<T> PlanePtr<T> {
+    /// The band's own `y0..y1` rows of a plane with `stride` entries per row.
+    fn band<'a>(self, stride: usize, y0: usize, y1: usize) -> &'a mut [T] {
+        // SAFETY: `y0..y1` is this band's exclusive row range; the caller's
+        // barrier keeps the plane alive and untouched for the whole call.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(y0 * stride), (y1 - y0) * stride) }
+    }
+}
+
+/// The band's water-ring rows, split at the wrap point. `wh >= h`, so screen
+/// row `y` maps to the unique ring row `(cam_y + y) % wh` and bands never
+/// alias: the part up to the ring end (`wa`) and the wrapped part (`wb`).
+fn water_band<'a>(
+    ptr: PlanePtr<WaterEntry>,
+    ww: usize,
+    wh: usize,
+    cam_y: i32,
+    y0: usize,
+    y1: usize,
+) -> (&'a mut [WaterEntry], &'a mut [WaterEntry]) {
+    let r0 = (cam_y + y0 as i32).rem_euclid(wh as i32) as usize;
+    let len = y1 - y0;
+    let a_rows = (wh - r0).min(len);
+    let b_rows = len - a_rows;
+    // SAFETY: `r0..r0 + a_rows` and `0..b_rows` are this band's exclusive ring
+    // rows; no other band reaches them this frame.
+    unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptr.0.add(r0 * ww), a_rows * ww),
+            std::slice::from_raw_parts_mut(ptr.0, b_rows * ww),
+        )
+    }
+}
+
+/// Ring row `ry` (relative to the band start) of a split water band.
+fn water_row<'a>(
+    wa: &'a mut [WaterEntry],
+    wb: &'a mut [WaterEntry],
+    a_rows: usize,
+    ry: usize,
+    ww: usize,
+) -> &'a mut [WaterEntry] {
+    if ry < a_rows {
+        &mut wa[ry * ww..(ry + 1) * ww]
+    } else {
+        let r = ry - a_rows;
+        &mut wb[r * ww..(r + 1) * ww]
+    }
+}
+
+/// A fresh per-band draw context: the shared frame uniforms plus the borrowed
+/// schedule table, with every mutable scratch field zeroed exactly as the
+/// single-threaded pass initializes them.
+fn ground_ctx<'a>(rp: &RenderParams<'a>, sched_t: &'a [f32]) -> DrawCtx<'a> {
+    DrawCtx {
+        cfg: rp.cfg,
+        layout: rp.layout,
+        timeline: rp.timeline,
+        sched_t,
+        spec: rp.spec,
+        time: rp.time,
+        wall: rp.wall,
+        night: rp.night,
+        dusk: rp.dusk.max(rp.dawn),
+        dawn: rp.dawn,
+        beat: rp.beat,
+        bass: rp.bass,
+        hat: rp.hat,
+        shadow: rp.shadow,
+        wind: rp.budget.wind,
+        g_flag: 0,
+        g_beam: 0,
+        g_water: WaterCacheCell::default(),
+        g_twinkle: Default::default(),
+        twinkle_flip: false,
+        g_style: 0,
+        g_tree_style: 0,
+    }
 }
 
 /// Reusable scratch buffers of the pixel-art renderer and its finishing stage.
@@ -266,10 +620,9 @@ pub struct IsoCanvas {
     sprite_cache: HashMap<(i32, i32, u8), CachedSprite>,
     /// Bounded cache of static road furniture (back & front of traffic).
     road_cache: HashMap<(i32, i32, u8), CachedRoadSprite>,
-    /// Reusable per-cell scratch for stamping dynamic road entities (cars,
-    /// pedestrians, signals) over their tight bboxes before emitting to canvas.
-    road_col: Vec<i32>,
-    road_beam: Vec<u8>,
+    /// Pass 2 cell jobs of the current frame in painter order, with their
+    /// scratch buffers reused across frames.
+    jobs: Vec<CellJob>,
     sprite_cache_key: (u32, i32),
     /// Precomputed 256×256 toroidal `impact_t` table populated once per frame for visible cells.
     sched_t: Vec<f32>,
@@ -284,6 +637,8 @@ pub struct IsoCanvas {
     picture: Picture,
     /// Resident worker pool of the frame pipeline, sized by the tier's budget.
     pool: ThreadPool,
+    /// Reusable per-band fish-lane caches of the scrolling ground pass.
+    gnd_lanes: Vec<LaneCache>,
     /// SIMD level every kernel of the frame dispatches at.
     level: Level,
 }
@@ -312,8 +667,7 @@ impl IsoCanvas {
             refresh_boxes: Vec::new(),
             sprite_cache: HashMap::with_capacity(512),
             road_cache: HashMap::with_capacity(512),
-            road_col: Vec::new(),
-            road_beam: Vec::new(),
+            jobs: Vec::new(),
             sprite_cache_key: (0, -1),
             sched_t: vec![f32::NAN; (LayoutCache::SIZE * LayoutCache::SIZE) as usize],
             frame_tick: 0,
@@ -324,6 +678,7 @@ impl IsoCanvas {
             glow: Glow::default(),
             picture: Picture::default(),
             pool: ThreadPool::new(1),
+            gnd_lanes: Vec::new(),
             level: Level::new(),
         }
     }
@@ -334,6 +689,7 @@ impl IsoCanvas {
         if self.pool.threads() != threads {
             self.pool = ThreadPool::new(threads);
         }
+        self.gnd_lanes.resize_with(threads, LaneCache::default);
     }
 
     /// Dispatch every kernel at `level` (tests compare SIMD levels).
@@ -383,6 +739,24 @@ impl IsoCanvas {
         &self.gnd_col
     }
 
+    /// The painter's per-pixel depth, palette colour and winning anchor.
+    #[cfg(test)]
+    pub fn layers(&self) -> (&[u16], &[i32], &[[i32; 2]]) {
+        (&self.depth, &self.raw_col, &self.anchor)
+    }
+
+    /// How strongly nearby lights light each surface of the last frame.
+    #[cfg(test)]
+    pub fn glow_lit(&self) -> &[f32] {
+        &self.glow.lit
+    }
+
+    /// Whether the last frame built the glow (night only).
+    #[cfg(test)]
+    pub fn glow_on(&self) -> bool {
+        self.glow.on
+    }
+
     /// Blinking pixels in the cached ground: snow, puddles, runway flashers.
     #[cfg(test)]
     pub fn twinkle_counts(&self) -> [usize; 3] {
@@ -407,7 +781,7 @@ impl IsoCanvas {
     }
 }
 
-/// Parameters for one rendered frame of Pixel City.
+/// Parameters for one rendered frame of City Craft.
 pub struct RenderParams<'a> {
     pub cam_x: i32,
     pub cam_y: i32,
@@ -510,7 +884,7 @@ fn draw_p0(
     }
 }
 
-/// Render one full frame of Pixel City at art resolution.
+/// Render one full frame of City Craft at art resolution.
 pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     let w = canvas.w;
     let h = canvas.h;
@@ -640,30 +1014,7 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         }
     }
 
-    let mut ctx = DrawCtx {
-        cfg: rp.cfg,
-        layout: rp.layout,
-        timeline: rp.timeline,
-        sched_t: &canvas.sched_t,
-        spec: rp.spec,
-        time: rp.time,
-        wall: rp.wall,
-        night: rp.night,
-        dusk: rp.dusk.max(rp.dawn),
-        dawn: rp.dawn,
-        beat: rp.beat,
-        bass: rp.bass,
-        hat: rp.hat,
-        shadow: rp.shadow,
-        wind: rp.budget.wind,
-        g_flag: 0,
-        g_beam: 0,
-        g_water: WaterCacheCell::default(),
-        g_twinkle: Default::default(),
-        twinkle_flip: false,
-        g_style: 0,
-        g_tree_style: 0,
-    };
+    let mut ctx = ground_ctx(rp, &canvas.sched_t);
 
     canvas.frame_tick = canvas.frame_tick.wrapping_add(1);
     let night_bucket = (rp.night * 8.0).round() as u8;
@@ -700,40 +1051,45 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     let water_gen = canvas.water_gen;
     let (ww, wh) = (canvas.water_w, canvas.water_h);
     let wmask = ww - 1;
-    let ring_len = ww * wh;
     let anim_bit = FLAG_ANIM_GND as u8;
     let water_bit = FLAG_WATER_GND as u8;
+    let bands = canvas.pool.row_bands(h).0;
+    let mut lanes = std::mem::take(&mut canvas.gnd_lanes);
+    lanes.resize_with(bands, LaneCache::default);
+    let sched_t = &canvas.sched_t;
     if full_gnd {
-        // Ring row offset for `cam_y`, advanced by one row per scanline below
-        // (identical to `(sy as usize % wh) * ww` without per-pixel division).
-        let mut wrow = (rp.cam_y as usize % wh) * ww;
-        for y in 0..h {
-            let sy = rp.cam_y + y as i32;
-            let row = y * w;
-            for x in 0..w {
-                let sx = rp.cam_x + x as i32;
-                let (col, fl, twinkle) = draw_ground(&mut ctx, sx, sy);
-                canvas.gnd_col[row + x] = col;
-                canvas.gnd_flags[row + x] = fl;
-                if let Some(t) = twinkle {
-                    canvas.gnd_twinkle[row + x] = t;
-                }
-                if fl & water_bit != 0 {
-                    water_store(
-                        &mut canvas.water_cache,
-                        wrow + (sx as usize & wmask),
-                        sx,
-                        sy,
-                        water_gen,
-                        ctx.g_water,
-                    );
+        // Each band draws its own rows from scratch into disjoint cache slices
+        // and its own water-ring rows (`wh >= h` keeps them alias-free).
+        let col_p = PlanePtr(canvas.gnd_col.as_mut_ptr());
+        let fl_p = PlanePtr(canvas.gnd_flags.as_mut_ptr());
+        let tw_p = PlanePtr(canvas.gnd_twinkle.as_mut_ptr());
+        let wa_p = PlanePtr(canvas.water_cache.as_mut_ptr());
+        canvas.pool.par_rows(&mut lanes, h, |_, _, y0, y1| {
+            let mut ctx = ground_ctx(rp, sched_t);
+            let col = col_p.band(w, y0, y1);
+            let fl = fl_p.band(w, y0, y1);
+            let tw = tw_p.band(w, y0, y1);
+            let (wa, wb) = water_band(wa_p, ww, wh, rp.cam_y, y0, y1);
+            let a_rows = wa.len() / ww;
+            for y in y0..y1 {
+                let sy = rp.cam_y + y as i32;
+                let ry = y - y0;
+                let row = ry * w;
+                let wrow = water_row(wa, wb, a_rows, ry, ww);
+                for x in 0..w {
+                    let sx = rp.cam_x + x as i32;
+                    let (c, f, t) = draw_ground(&mut ctx, sx, sy);
+                    col[row + x] = c;
+                    fl[row + x] = f;
+                    if let Some(t) = t {
+                        tw[row + x] = t;
+                    }
+                    if f & water_bit != 0 {
+                        water_store(wrow, sx as usize & wmask, sx, sy, water_gen, ctx.g_water);
+                    }
                 }
             }
-            wrow += ww;
-            if wrow == ring_len {
-                wrow = 0;
-            }
-        }
+        });
     } else {
         // Invalidate cached ground that may have changed: under actively
         // falling casters (their sweeping shadows) and on lots being built.
@@ -753,7 +1109,9 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         // Shift cached ground into raw_col/flags with bulk row copies, draw
         // only the newly exposed strips from scratch, then fix up just the
         // dynamic pixels (unsettled / water / twinkle) found by a chunked scan
-        // of the copied flags, and copy the result back into the cache.
+        // of the copied flags, and copy the result back into the cache. Each
+        // band owns disjoint destination rows and water-ring rows; the cached
+        // source planes are read-only until the copy-back after the barrier.
         let wi = w as i32;
         let hi = h as i32;
         // Destination x span whose source pixel lies inside the old viewport.
@@ -761,153 +1119,167 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         let x_hi = ((wi - dx).min(wi)).max(0) as usize;
         let dyn_mask = anim_bit | water_bit | GND_TWINKLE;
         let dyn8 = u64::from_ne_bytes([dyn_mask; 8]);
-        // Hoisted fish lanes per stream `(k, fam)` for this frame: the
-        // viewport spans only a handful of streams, so a tiny linear cache
-        // saves re-hashing them for every water pixel.
-        let mut lane_cache = [((0i32, 0i32), [FishLane::default(); 3]); 8];
-        let mut lane_n = 0usize;
-        let mut wrow = (rp.cam_y as usize % wh) * ww;
-        for y in 0..h {
-            let src_y = y as i32 + dy;
-            let sy = rp.cam_y + y as i32;
-            let dst_row = y * w;
-            if src_y < 0 || src_y >= hi {
-                for x in 0..w {
-                    let sx = rp.cam_x + x as i32;
-                    draw_ground_into(
-                        &mut GroundOut {
-                            raw_col: &mut canvas.raw_col,
-                            flags: &mut canvas.flags,
-                            twinkle_next: &mut canvas.twinkle_next,
-                            water_cache: &mut canvas.water_cache,
-                        },
-                        &mut ctx,
-                        dst_row + x,
-                        sx,
-                        sy,
-                        wrow + (sx as usize & wmask),
-                        water_gen,
-                    );
-                }
-            } else {
-                let src_row = src_y as usize * w;
-                if x_lo < x_hi {
-                    let n = x_hi - x_lo;
-                    let dst = dst_row + x_lo;
-                    let src = src_row + (x_lo as i32 + dx) as usize;
-                    canvas.raw_col[dst..dst + n].copy_from_slice(&canvas.gnd_col[src..src + n]);
-                    canvas.flags[dst..dst + n].copy_from_slice(&canvas.gnd_flags[src..src + n]);
-                }
-                for x in (0..x_lo).chain(x_hi..w) {
-                    let sx = rp.cam_x + x as i32;
-                    draw_ground_into(
-                        &mut GroundOut {
-                            raw_col: &mut canvas.raw_col,
-                            flags: &mut canvas.flags,
-                            twinkle_next: &mut canvas.twinkle_next,
-                            water_cache: &mut canvas.water_cache,
-                        },
-                        &mut ctx,
-                        dst_row + x,
-                        sx,
-                        sy,
-                        wrow + (sx as usize & wmask),
-                        water_gen,
-                    );
-                }
-                let mut x = x_lo;
-                while x < x_hi {
-                    let end = (x + 8).min(x_hi);
-                    let mut chunk = [0u8; 8];
-                    if end - x == 8 {
-                        chunk.copy_from_slice(&canvas.flags[dst_row + x..dst_row + end]);
+        let src_col = &canvas.gnd_col;
+        let src_flags = &canvas.gnd_flags;
+        let src_twinkle = &canvas.gnd_twinkle;
+        let col_p = PlanePtr(canvas.raw_col.as_mut_ptr());
+        let fl_p = PlanePtr(canvas.flags.as_mut_ptr());
+        let tw_p = PlanePtr(canvas.twinkle_next.as_mut_ptr());
+        let wa_p = PlanePtr(canvas.water_cache.as_mut_ptr());
+        canvas
+            .pool
+            .par_rows(&mut lanes, h, |_, lane_cache, y0, y1| {
+                let mut ctx = ground_ctx(rp, sched_t);
+                let col = col_p.band(w, y0, y1);
+                let fl = fl_p.band(w, y0, y1);
+                let tw = tw_p.band(w, y0, y1);
+                let (wa, wb) = water_band(wa_p, ww, wh, rp.cam_y, y0, y1);
+                let a_rows = wa.len() / ww;
+                let mut lane_n = 0usize;
+                for y in y0..y1 {
+                    let src_y = y as i32 + dy;
+                    let sy = rp.cam_y + y as i32;
+                    let ry = y - y0;
+                    let dst_row = ry * w;
+                    let wrow = water_row(wa, wb, a_rows, ry, ww);
+                    if src_y < 0 || src_y >= hi {
+                        for x in 0..w {
+                            let sx = rp.cam_x + x as i32;
+                            draw_ground_into(
+                                &mut GroundOut {
+                                    raw_col: &mut *col,
+                                    flags: &mut *fl,
+                                    twinkle_next: &mut *tw,
+                                    water_cache: &mut *wrow,
+                                },
+                                &mut ctx,
+                                dst_row + x,
+                                sx,
+                                sy,
+                                sx as usize & wmask,
+                                water_gen,
+                            );
+                        }
                     } else {
-                        chunk[..end - x].copy_from_slice(&canvas.flags[dst_row + x..dst_row + end]);
-                    }
-                    if u64::from_ne_bytes(chunk) & dyn8 != 0 {
-                        for (lane, &fl) in chunk.iter().enumerate().take(end - x) {
-                            if fl & dyn_mask == 0 {
-                                continue;
-                            }
-                            let px = x + lane;
-                            let sx = rp.cam_x + px as i32;
-                            let di = dst_row + px;
-                            let wslot = wrow + (sx as usize & wmask);
-                            if fl & anim_bit != 0 {
-                                draw_ground_into(
-                                    &mut GroundOut {
-                                        raw_col: &mut canvas.raw_col,
-                                        flags: &mut canvas.flags,
-                                        twinkle_next: &mut canvas.twinkle_next,
-                                        water_cache: &mut canvas.water_cache,
-                                    },
-                                    &mut ctx,
-                                    di,
-                                    sx,
-                                    sy,
-                                    wslot,
-                                    water_gen,
-                                );
-                            } else if fl & water_bit != 0 {
-                                let e = &canvas.water_cache[wslot];
-                                if water_tag(sx, sy) == Some(e.tag) && e.generation == water_gen {
-                                    let key = (e.cell.k, e.cell.fam as i32);
-                                    let lanes = match lane_cache[..lane_n]
-                                        .iter()
-                                        .position(|&(k, _)| k == key)
-                                    {
-                                        Some(j) => &lane_cache[j].1,
-                                        None => {
-                                            let j = lane_n.min(lane_cache.len() - 1);
-                                            lane_cache[j] = (key, fish_lanes(&ctx, key.0, key.1));
-                                            lane_n = (lane_n + 1).min(lane_cache.len());
-                                            &lane_cache[j].1
-                                        }
-                                    };
-                                    let col = water_animate_lanes(&ctx, &e.cell, (sx, sy), lanes);
-                                    canvas.raw_col[di] = col;
-                                    canvas.flags[di] =
-                                        (fl & !1) | u8::from(col / 5 == R_WATER as i32);
-                                } else {
-                                    draw_ground_into(
-                                        &mut GroundOut {
-                                            raw_col: &mut canvas.raw_col,
-                                            flags: &mut canvas.flags,
-                                            twinkle_next: &mut canvas.twinkle_next,
-                                            water_cache: &mut canvas.water_cache,
-                                        },
-                                        &mut ctx,
-                                        di,
-                                        sx,
-                                        sy,
-                                        wslot,
-                                        water_gen,
-                                    );
-                                }
+                        let src_row = src_y as usize * w;
+                        if x_lo < x_hi {
+                            let n = x_hi - x_lo;
+                            let dst = dst_row + x_lo;
+                            let src = src_row + (x_lo as i32 + dx) as usize;
+                            col[dst..dst + n].copy_from_slice(&src_col[src..src + n]);
+                            fl[dst..dst + n].copy_from_slice(&src_flags[src..src + n]);
+                        }
+                        for x in (0..x_lo).chain(x_hi..w) {
+                            let sx = rp.cam_x + x as i32;
+                            draw_ground_into(
+                                &mut GroundOut {
+                                    raw_col: &mut *col,
+                                    flags: &mut *fl,
+                                    twinkle_next: &mut *tw,
+                                    water_cache: &mut *wrow,
+                                },
+                                &mut ctx,
+                                dst_row + x,
+                                sx,
+                                sy,
+                                sx as usize & wmask,
+                                water_gen,
+                            );
+                        }
+                        let mut x = x_lo;
+                        while x < x_hi {
+                            let end = (x + 8).min(x_hi);
+                            let mut chunk = [0u8; 8];
+                            if end - x == 8 {
+                                chunk.copy_from_slice(&fl[dst_row + x..dst_row + end]);
                             } else {
-                                let si = src_row + (px as i32 + dx) as usize;
-                                let t = canvas.gnd_twinkle[si];
-                                canvas.raw_col[di] = if t.twinkle.lit(&ctx, (sx, sy)) {
-                                    t.on
-                                } else {
-                                    t.off
-                                };
-                                canvas.twinkle_next[di] = t;
+                                chunk[..end - x].copy_from_slice(&fl[dst_row + x..dst_row + end]);
                             }
+                            if u64::from_ne_bytes(chunk) & dyn8 != 0 {
+                                for (lane, &f) in chunk.iter().enumerate().take(end - x) {
+                                    if f & dyn_mask == 0 {
+                                        continue;
+                                    }
+                                    let px = x + lane;
+                                    let sx = rp.cam_x + px as i32;
+                                    let di = dst_row + px;
+                                    let wslot = sx as usize & wmask;
+                                    if f & anim_bit != 0 {
+                                        draw_ground_into(
+                                            &mut GroundOut {
+                                                raw_col: &mut *col,
+                                                flags: &mut *fl,
+                                                twinkle_next: &mut *tw,
+                                                water_cache: &mut *wrow,
+                                            },
+                                            &mut ctx,
+                                            di,
+                                            sx,
+                                            sy,
+                                            wslot,
+                                            water_gen,
+                                        );
+                                    } else if f & water_bit != 0 {
+                                        let e = wrow[wslot];
+                                        if water_tag(sx, sy) == Some(e.tag)
+                                            && e.generation == water_gen
+                                        {
+                                            let key = (e.cell.k, e.cell.fam as i32);
+                                            let fish = match lane_cache[..lane_n]
+                                                .iter()
+                                                .position(|&(k, _)| k == key)
+                                            {
+                                                Some(j) => &lane_cache[j].1,
+                                                None => {
+                                                    let j = lane_n.min(lane_cache.len() - 1);
+                                                    lane_cache[j] =
+                                                        (key, fish_lanes(&ctx, key.0, key.1));
+                                                    lane_n = (lane_n + 1).min(lane_cache.len());
+                                                    &lane_cache[j].1
+                                                }
+                                            };
+                                            let c =
+                                                water_animate_lanes(&ctx, &e.cell, (sx, sy), fish);
+                                            col[di] = c;
+                                            fl[di] = (f & !1) | u8::from(c / 5 == R_WATER as i32);
+                                        } else {
+                                            draw_ground_into(
+                                                &mut GroundOut {
+                                                    raw_col: &mut *col,
+                                                    flags: &mut *fl,
+                                                    twinkle_next: &mut *tw,
+                                                    water_cache: &mut *wrow,
+                                                },
+                                                &mut ctx,
+                                                di,
+                                                sx,
+                                                sy,
+                                                wslot,
+                                                water_gen,
+                                            );
+                                        }
+                                    } else {
+                                        let si = src_row + (px as i32 + dx) as usize;
+                                        let t = src_twinkle[si];
+                                        col[di] = if t.twinkle.lit(&ctx, (sx, sy)) {
+                                            t.on
+                                        } else {
+                                            t.off
+                                        };
+                                        tw[di] = t;
+                                    }
+                                }
+                            }
+                            x = end;
                         }
                     }
-                    x = end;
                 }
-            }
-            wrow += ww;
-            if wrow == ring_len {
-                wrow = 0;
-            }
-        }
+            });
         canvas.gnd_col.copy_from_slice(&canvas.raw_col);
         canvas.gnd_flags.copy_from_slice(&canvas.flags);
         std::mem::swap(&mut canvas.gnd_twinkle, &mut canvas.twinkle_next);
     }
+    canvas.gnd_lanes = lanes;
     if full_gnd {
         canvas.raw_col.copy_from_slice(&canvas.gnd_col);
         canvas.flags.copy_from_slice(&canvas.gnd_flags);
@@ -921,14 +1293,18 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     canvas.gnd_key = gnd_key;
     canvas.gnd_time = rp.time;
 
-    // Pass 2: Forward painter's algorithm (back-to-front by `s = i + j`) calling
-    // the `draw_p0` / `draw_p1` / `draw_p2` functions inside each
-    // object's tight screen-space bounding box. Cells outside the viewport
-    // diamond in (s, d) space are skipped; the upper `s` bound stays at the
-    // rectangle max so tall falling buildings keep their exact current coverage.
+    // Pass 2: Forward painter's algorithm (back-to-front by `s = i + j`).
+    // Visible cells are collected in painter order as independent jobs, the
+    // expensive sprite/traffic evaluation runs on the worker pool, and the
+    // results are stamped into the frame buffers serially in exact painter
+    // order (with the `px_depth` multi-cell depth guard). Cells outside the
+    // viewport diamond in (s, d) space are skipped; the upper `s` bound stays
+    // at the rectangle max so tall falling buildings keep their exact coverage.
     let s_min = min_i + min_j;
     let s_max = max_i + max_j;
     let s_hi2 = s_hi.max(s_max);
+    let mut jobs = std::mem::take(&mut canvas.jobs);
+    let mut nj = 0usize;
     for s in s_min..=s_max {
         if s < s_lo || s > s_hi2 {
             continue;
@@ -946,6 +1322,10 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             if !ci.is_anchor() || ci.arch == A_NONE {
                 continue;
             }
+            // Multi-cell sprites need a per-pixel depth (see `px_depth`); a
+            // single cell keeps the anchor depth on every pixel, and painter
+            // order guarantees those writes always win, so they skip the test.
+            let multi = ci.fp.0 > 1 || ci.fp.1 > 1;
             let impact_t = ctx.cell_impact_t(&ci);
             let anim = eval_anim(ci.cat, ci.top, impact_t, rp.time);
             if !anim.visible {
@@ -985,31 +1365,35 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                 continue;
             }
 
-            // Fast lossless cell-level precomputation for `A_WATER` (boats/skaters):
-            // computes boat positions once per cell and stamps only their tight bboxes.
+            // `A_WATER` (boats/skaters): boat positions are computed once per
+            // cell and only their tight bboxes are stamped.
             if ci.arch == A_WATER {
-                let wplan = build_water_plan(&ctx, &ci, (i, j));
-                if wplan.qx0 <= wplan.qx1 {
-                    let wx0 = (fx + wplan.qx0.max(qx_min) - rp.cam_x).max(0);
-                    let wx1 = (fx + wplan.qx1.min(qx_max) - rp.cam_x).min(wi - 1);
-                    let wy0 = (fy + wplan.qy0.max(qy_min) - rp.cam_y).max(0);
-                    let wy1 = (fy + wplan.qy1.min(qy_cap) - rp.cam_y).min(hi - 1);
-                    for py in wy0..=wy1 {
-                        let sy = rp.cam_y + py;
-                        let qy = sy - fy;
-                        let row = py as usize * w;
-                        for px in wx0..=wx1 {
-                            let sx = rp.cam_x + px;
-                            let qx = sx - fx;
-                            let col = eval_water_dynamic(&ctx, &wplan, (qx, qy), (sx, sy));
-                            if col >= 0 {
-                                canvas.raw_col[row + px as usize] = col;
-                                canvas.depth[row + px as usize] = depth_val;
-                                canvas.anchor[row + px as usize] = [i, j];
-                            }
-                        }
-                    }
-                }
+                push_job(
+                    &mut jobs,
+                    &mut nj,
+                    CellJob::new(
+                        i,
+                        j,
+                        fx,
+                        fy,
+                        depth_val,
+                        multi,
+                        prog,
+                        ci,
+                        JobKind::Sprite {
+                            water: true,
+                            sx0,
+                            sx1,
+                            sy0,
+                            sy1,
+                            grow: anim.grow,
+                            squash: anim.squash,
+                            y_off: anim.y_off,
+                            dither_appear: false,
+                            appear_frac: 1.0,
+                        },
+                    ),
+                );
                 continue;
             }
             if ci.arch == A_RAIL && !rail_cell_has_content(&ctx, &ci, (i, j)) {
@@ -1020,14 +1404,12 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             }
 
             // Fast lossless split for `A_ROAD`: cache static furniture (back & front of traffic)
-            // once per `(i, j, night_bucket)`, and precompute active cars/pedestrians/signals
-            // once per cell so we only touch their tight bounding boxes.
+            // once per `(i, j, night_bucket)`; the dynamic traffic is evaluated as a job.
             if ci.arch == A_ROAD {
                 let built = impact_t < rp.time;
-                // One cache lookup serves both the back and front static layers.
-                let mut entry = if built {
+                if built {
                     let key = (i, j, night_bucket);
-                    Some(canvas.road_cache.entry(key).or_insert_with(|| {
+                    let e = canvas.road_cache.entry(key).or_insert_with(|| {
                         let mut back = Vec::new();
                         let mut front = Vec::new();
                         let has_any_static = ci.bridge
@@ -1060,87 +1442,24 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                             front,
                             last_used: canvas.frame_tick,
                         }
-                    }))
-                } else {
-                    None
-                };
-                if let Some(e) = entry.as_mut() {
+                    });
                     e.last_used = canvas.frame_tick;
-                    // 1. Static furniture behind traffic (back sidewalk / back bridge railing)
-                    for &(qx, qy, col) in &e.back {
-                        let px = fx + qx as i32 - rp.cam_x;
-                        let py = fy + qy as i32 - rp.cam_y;
-                        if px >= 0 && px < wi && py >= 0 && py < hi {
-                            let idx = py as usize * w + px as usize;
-                            canvas.raw_col[idx] = col as i32;
-                            canvas.depth[idx] = depth_val;
-                            canvas.anchor[idx] = [i, j];
-                        }
-                    }
                 }
-
-                // 2. Dynamic traffic, pedestrians, and traffic signals: precompute
-                // once per cell, then stamp each entity over its own tight bbox.
-                let plan = build_road_plan(&ctx, &ci, (i, j));
-                if plan.qx0 <= plan.qx1 {
-                    let gx0 = plan.qx0.max(qx_min).max(rp.cam_x - fx);
-                    let gx1 = plan.qx1.min(qx_max).min(rp.cam_x + wi - 1 - fx);
-                    let gy0 = plan.qy0.max(qy_min).max(rp.cam_y - fy);
-                    let gy1 = plan.qy1.min(qy_cap).min(rp.cam_y + hi - 1 - fy);
-                    if gx0 <= gx1 && gy0 <= gy1 {
-                        let gw = gx1 - gx0 + 1;
-                        let gh = gy1 - gy0 + 1;
-                        let len = (gw * gh) as usize;
-                        canvas.road_col.resize(len, 0);
-                        canvas.road_beam.resize(len, 0);
-                        stamp_road_dynamic(
-                            &mut ctx,
-                            &plan,
-                            &mut canvas.road_col,
-                            &mut canvas.road_beam,
-                            gx0,
-                            gy0,
-                            gw,
-                            gh,
-                            fx,
-                            fy,
-                        );
-                        for ly in 0..gh {
-                            let py = fy + gy0 + ly - rp.cam_y;
-                            let row = py as usize * w;
-                            for lx in 0..gw {
-                                let si = (ly * gw + lx) as usize;
-                                let col = canvas.road_col[si];
-                                let px = fx + gx0 + lx - rp.cam_x;
-                                let idx = row + px as usize;
-                                if col >= 0 {
-                                    canvas.raw_col[idx] = col;
-                                    canvas.depth[idx] = depth_val;
-                                    canvas.anchor[idx] = [i, j];
-                                } else {
-                                    let b = canvas.road_beam[si];
-                                    if b > 0 {
-                                        canvas.flags[idx] |= if b >= 2 { 4 } else { 2 };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Static furniture in front of traffic (front sidewalk / median / front railing / stop signs)
-                if let Some(e) = entry.as_ref() {
-                    for &(qx, qy, col) in &e.front {
-                        let px = fx + qx as i32 - rp.cam_x;
-                        let py = fy + qy as i32 - rp.cam_y;
-                        if px >= 0 && px < wi && py >= 0 && py < hi {
-                            let idx = py as usize * w + px as usize;
-                            canvas.raw_col[idx] = col as i32;
-                            canvas.depth[idx] = depth_val;
-                            canvas.anchor[idx] = [i, j];
-                        }
-                    }
-                }
+                push_job(
+                    &mut jobs,
+                    &mut nj,
+                    CellJob::new(
+                        i,
+                        j,
+                        fx,
+                        fy,
+                        depth_val,
+                        multi,
+                        prog,
+                        ci,
+                        JobKind::Road { built },
+                    ),
+                );
                 continue;
             }
 
@@ -1163,86 +1482,16 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
                     } else {
                         0.0
                     };
-                if let Some(entry) = canvas.sprite_cache.get_mut(&key) {
+                let kind = if let Some(entry) = canvas.sprite_cache.get_mut(&key) {
                     entry.last_used = canvas.frame_tick;
-                    if sway_sw != 0.0 {
-                        for &(qx, qy, col) in &entry.pixels {
-                            let shift = if qy > 5 {
-                                let hf = ((qy - 5) as f32 / 14.0).clamp(0.0, 1.0);
-                                (sway_sw * hf * 1.6 + 0.5).floor() as i32
-                            } else {
-                                0
-                            };
-                            let px = fx + qx as i32 + shift - rp.cam_x;
-                            let py = fy + qy as i32 - rp.cam_y;
-                            if px >= 0 && px < wi && py >= 0 && py < hi {
-                                let idx = py as usize * w + px as usize;
-                                canvas.raw_col[idx] = col as i32;
-                                canvas.depth[idx] = depth_val;
-                                canvas.anchor[idx] = [i, j];
-                            }
-                        }
-                    } else {
-                        for &(qx, qy, col) in &entry.pixels {
-                            let px = fx + qx as i32 - rp.cam_x;
-                            let py = fy + qy as i32 - rp.cam_y;
-                            if px >= 0 && px < wi && py >= 0 && py < hi {
-                                let idx = py as usize * w + px as usize;
-                                canvas.raw_col[idx] = col as i32;
-                                canvas.depth[idx] = depth_val;
-                                canvas.anchor[idx] = [i, j];
-                                if prog != 0 {
-                                    canvas.flags[idx] &= !1;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // Evaluate full sprite bbox once (at rest, wind=0) and cache its opaque pixels.
-                let mut pixels = Vec::with_capacity(256);
-                let full_qy_max = ci.top as i32 + 4;
-                let saved_wind = ctx.wind;
-                ctx.wind = 0.0;
-                for qy in qy_min..=full_qy_max {
-                    let sy = fy + qy;
-                    for qx in qx_min..=qx_max {
-                        let sx = fx + qx;
-                        let sp = (sx, sy);
-                        let col = match prog {
-                            0 => draw_p0(&mut ctx, &ci, (i, j), (qx, qy), 1.0, sp),
-                            1 => draw_p1(&mut ctx, &ci, (i, j), (qx, qy), 0, sp),
-                            _ => draw_p2(&mut ctx, &ci, (i, j), (qx, qy), 0, sp),
-                        };
-                        if col >= 0 {
-                            pixels.push((qx as i16, qy as i16, col as i16));
-                            let shift = if sway_sw != 0.0 && qy > 5 {
-                                let hf = ((qy - 5) as f32 / 14.0).clamp(0.0, 1.0);
-                                (sway_sw * hf * 1.6 + 0.5).floor() as i32
-                            } else {
-                                0
-                            };
-                            let px = sx + shift - rp.cam_x;
-                            let py = sy - rp.cam_y;
-                            if px >= 0 && px < wi && py >= 0 && py < hi {
-                                let idx = py as usize * w + px as usize;
-                                canvas.raw_col[idx] = col;
-                                canvas.depth[idx] = depth_val;
-                                canvas.anchor[idx] = [i, j];
-                                if prog != 0 {
-                                    canvas.flags[idx] &= !1;
-                                }
-                            }
-                        }
-                    }
-                }
-                ctx.wind = saved_wind;
-                canvas.sprite_cache.insert(
-                    key,
-                    CachedSprite {
-                        pixels,
-                        last_used: canvas.frame_tick,
-                    },
+                    JobKind::StaticHit { key, sway_sw }
+                } else {
+                    JobKind::StaticMiss { key, sway_sw }
+                };
+                push_job(
+                    &mut jobs,
+                    &mut nj,
+                    CellJob::new(i, j, fx, fy, depth_val, multi, prog, ci, kind),
                 );
                 continue;
             }
@@ -1254,46 +1503,244 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
             } else {
                 1.0
             };
+            push_job(
+                &mut jobs,
+                &mut nj,
+                CellJob::new(
+                    i,
+                    j,
+                    fx,
+                    fy,
+                    depth_val,
+                    multi,
+                    prog,
+                    ci,
+                    JobKind::Sprite {
+                        water: false,
+                        sx0,
+                        sx1,
+                        sy0,
+                        sy1,
+                        grow: anim.grow,
+                        squash: anim.squash,
+                        y_off: anim.y_off,
+                        dither_appear,
+                        appear_frac,
+                    },
+                ),
+            );
+        }
+    }
 
-            for py in sy0..=sy1 {
-                let sy = rp.cam_y + py;
-                let qy_raw = sy - fy;
-                let qy = if prog == 0 {
-                    qy_raw
-                } else {
-                    qy_raw - anim.y_off
-                };
-                let row = py as usize * w;
-                for px in sx0..=sx1 {
-                    let sx = rp.cam_x + px;
-                    let qx = sx - fx;
-                    let sp = (sx, sy);
-                    if dither_appear && bayer4(sx, sy) > appear_frac {
-                        continue;
+    // Evaluate the jobs on the pool in contiguous painter-order bands (a
+    // handful of barrier claims, like the ground pass, rather than one per
+    // cell). Each job reads only the shared frame uniforms and writes only its
+    // own scratch buffers, so the results are independent of evaluation order.
+    let jobs_p = PlanePtr(jobs.as_mut_ptr());
+    let mut band_scratch = vec![0u8; canvas.pool.row_bands(nj).0];
+    canvas.pool.par_rows(&mut band_scratch, nj, |_, _, y0, y1| {
+        let band = jobs_p.band(1, y0, y1);
+        for job in band {
+            let mut ctx = ground_ctx(rp, sched_t);
+            eval_job(&mut ctx, job, rp, w, h);
+        }
+    });
+
+    // Stamp the evaluated jobs into the frame buffers serially in exact
+    // back-to-front painter order.
+    for job in &mut jobs[..nj] {
+        let (i, j) = (job.i, job.j);
+        let (fx, fy) = (job.fx, job.fy);
+        let depth_val = job.depth_val;
+        let multi = job.multi;
+        let prog = job.prog;
+        match job.kind {
+            JobKind::StaticHit { key, sway_sw } => {
+                let entry = &canvas.sprite_cache[&key];
+                if sway_sw != 0.0 {
+                    for &(qx, qy, col) in &entry.pixels {
+                        let shift = if qy > 5 {
+                            let hf = ((qy - 5) as f32 / 14.0).clamp(0.0, 1.0);
+                            (sway_sw * hf * 1.6 + 0.5).floor() as i32
+                        } else {
+                            0
+                        };
+                        let px = fx + qx as i32 + shift - rp.cam_x;
+                        let py = fy + qy as i32 - rp.cam_y;
+                        if px >= 0 && px < wi && py >= 0 && py < hi {
+                            let idx = py as usize * w + px as usize;
+                            let pd = if multi {
+                                px_depth(depth_val, qx as i32 + shift)
+                            } else {
+                                depth_val
+                            };
+                            if !multi || pd >= canvas.depth[idx] {
+                                canvas.raw_col[idx] = col as i32;
+                                canvas.depth[idx] = pd;
+                                canvas.anchor[idx] = [i, j];
+                            }
+                        }
                     }
-                    ctx.g_beam = 0;
-                    let col = match prog {
-                        0 => draw_p0(&mut ctx, &ci, (i, j), (qx, qy), anim.grow, sp),
-                        1 => draw_p1(&mut ctx, &ci, (i, j), (qx, qy), anim.squash, sp),
-                        _ => draw_p2(&mut ctx, &ci, (i, j), (qx, qy), anim.squash, sp),
+                } else {
+                    for &(qx, qy, col) in &entry.pixels {
+                        let px = fx + qx as i32 - rp.cam_x;
+                        let py = fy + qy as i32 - rp.cam_y;
+                        if px >= 0 && px < wi && py >= 0 && py < hi {
+                            let idx = py as usize * w + px as usize;
+                            let pd = if multi {
+                                px_depth(depth_val, qx as i32)
+                            } else {
+                                depth_val
+                            };
+                            if !multi || pd >= canvas.depth[idx] {
+                                canvas.raw_col[idx] = col as i32;
+                                canvas.depth[idx] = pd;
+                                canvas.anchor[idx] = [i, j];
+                                if prog != 0 {
+                                    canvas.flags[idx] &= !1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            JobKind::StaticMiss { key, sway_sw } => {
+                for &(qx, qy, col) in &job.static_pixels {
+                    let shift = if sway_sw != 0.0 && qy > 5 {
+                        let hf = ((qy - 5) as f32 / 14.0).clamp(0.0, 1.0);
+                        (sway_sw * hf * 1.6 + 0.5).floor() as i32
+                    } else {
+                        0
+                    };
+                    let px = fx + qx as i32 + shift - rp.cam_x;
+                    let py = fy + qy as i32 - rp.cam_y;
+                    if px >= 0 && px < wi && py >= 0 && py < hi {
+                        let idx = py as usize * w + px as usize;
+                        let pd = if multi {
+                            px_depth(depth_val, qx as i32 + shift)
+                        } else {
+                            depth_val
+                        };
+                        if !multi || pd >= canvas.depth[idx] {
+                            canvas.raw_col[idx] = col as i32;
+                            canvas.depth[idx] = pd;
+                            canvas.anchor[idx] = [i, j];
+                            if prog != 0 {
+                                canvas.flags[idx] &= !1;
+                            }
+                        }
+                    }
+                }
+                canvas.sprite_cache.insert(
+                    key,
+                    CachedSprite {
+                        pixels: std::mem::take(&mut job.static_pixels),
+                        last_used: canvas.frame_tick,
+                    },
+                );
+            }
+            JobKind::Road { built } => {
+                // 1. Static furniture behind traffic (back sidewalk / back bridge railing)
+                if built {
+                    let e = &canvas.road_cache[&(i, j, night_bucket)];
+                    for &(qx, qy, col) in &e.back {
+                        let px = fx + qx as i32 - rp.cam_x;
+                        let py = fy + qy as i32 - rp.cam_y;
+                        if px >= 0 && px < wi && py >= 0 && py < hi {
+                            let idx = py as usize * w + px as usize;
+                            let pd = if multi {
+                                px_depth(depth_val, qx as i32)
+                            } else {
+                                depth_val
+                            };
+                            if !multi || pd >= canvas.depth[idx] {
+                                canvas.raw_col[idx] = col as i32;
+                                canvas.depth[idx] = pd;
+                                canvas.anchor[idx] = [i, j];
+                            }
+                        }
+                    }
+                }
+                // 2. Dynamic traffic, pedestrians, and traffic signals.
+                if job.gw > 0 {
+                    let (gx0, gy0, gw, gh) = (job.gx0, job.gy0, job.gw, job.gh);
+                    for ly in 0..gh {
+                        let py = fy + gy0 + ly - rp.cam_y;
+                        let row = py as usize * w;
+                        for lx in 0..gw {
+                            let si = (ly * gw + lx) as usize;
+                            let col = job.road_col[si];
+                            let px = fx + gx0 + lx - rp.cam_x;
+                            let idx = row + px as usize;
+                            let pd = if multi {
+                                px_depth(depth_val, gx0 + lx)
+                            } else {
+                                depth_val
+                            };
+                            if col >= 0 {
+                                if !multi || pd >= canvas.depth[idx] {
+                                    canvas.raw_col[idx] = col;
+                                    canvas.depth[idx] = pd;
+                                    canvas.anchor[idx] = [i, j];
+                                }
+                            } else {
+                                let b = job.road_beam[si];
+                                if b > 0 && (!multi || pd >= canvas.depth[idx]) {
+                                    canvas.flags[idx] |= if b >= 2 { 4 } else { 2 };
+                                }
+                            }
+                        }
+                    }
+                }
+                // 3. Static furniture in front of traffic (front sidewalk / median / front railing / stop signs)
+                if built {
+                    let e = &canvas.road_cache[&(i, j, night_bucket)];
+                    for &(qx, qy, col) in &e.front {
+                        let px = fx + qx as i32 - rp.cam_x;
+                        let py = fy + qy as i32 - rp.cam_y;
+                        if px >= 0 && px < wi && py >= 0 && py < hi {
+                            let idx = py as usize * w + px as usize;
+                            let pd = if multi {
+                                px_depth(depth_val, qx as i32)
+                            } else {
+                                depth_val
+                            };
+                            if !multi || pd >= canvas.depth[idx] {
+                                canvas.raw_col[idx] = col as i32;
+                                canvas.depth[idx] = pd;
+                                canvas.anchor[idx] = [i, j];
+                            }
+                        }
+                    }
+                }
+            }
+            JobKind::Sprite { .. } => {
+                for &(px, py, col, beam) in &job.pixels {
+                    let idx = py as usize * w + px as usize;
+                    let qx = rp.cam_x + px as i32 - fx;
+                    let pd = if multi {
+                        px_depth(depth_val, qx)
+                    } else {
+                        depth_val
                     };
                     if col >= 0 {
-                        canvas.raw_col[row + px as usize] = col;
-                        canvas.depth[row + px as usize] = depth_val;
-                        canvas.anchor[row + px as usize] = [i, j];
-                        if prog != 0 {
-                            // Opaque sprite covers water surface flag.
-                            canvas.flags[row + px as usize] &= !1;
+                        if !multi || pd >= canvas.depth[idx] {
+                            canvas.raw_col[idx] = col as i32;
+                            canvas.depth[idx] = pd;
+                            canvas.anchor[idx] = [i, j];
+                            if prog != 0 {
+                                // Opaque sprite covers water surface flag.
+                                canvas.flags[idx] &= !1;
+                            }
                         }
-                    } else if ctx.g_beam > 0 {
-                        // Headlight beams brighten the ground even when no car pixel hit.
-                        let bf = if ctx.g_beam >= 2 { 4 } else { 2 };
-                        canvas.flags[row + px as usize] |= bf;
+                    } else if beam > 0 && (!multi || pd >= canvas.depth[idx]) {
+                        canvas.flags[idx] |= beam;
                     }
                 }
             }
         }
     }
+    canvas.jobs = jobs;
 
     // Evict stale cached sprites to bound memory (< 2048 entries).
     if canvas.sprite_cache.len() > 2048 {
@@ -1339,4 +1786,40 @@ pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
         canvas.level,
         &canvas.pool,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `px_depth` subtracts the diagonal distance of the front-most footprint
+    /// cell on the pixel's screen column, exactly as the front-to-back scan
+    /// attributes it. Brute-force the footprint for every column of several
+    /// multi-cell shapes (and the single-cell fast path).
+    #[test]
+    fn px_depth_matches_the_frontmost_footprint_cell() {
+        for fp in [(1u8, 1u8), (2, 2), (3, 3), (3, 5), (5, 3), (4, 2)] {
+            let anchor_depth = 100u16;
+            for qx in -16 * fp.0 as i32..16 * fp.1 as i32 {
+                // The scan covers screen columns `d_anchor + q` and `+ q + 1`,
+                // `q = floor(qx / 16)`. A footprint cell `(a, b)` (`a` toward
+                // `-i`, `b` toward `-j`) sits on column `d_anchor - a + b`, its
+                // diagonal `a + b` behind the anchor; the front-most cell on
+                // either covered column wins.
+                let q = qx.div_euclid(16);
+                let mut best: Option<i32> = None;
+                for a in 0..fp.0 as i32 {
+                    for b in 0..fp.1 as i32 {
+                        let d = b - a;
+                        if d == q || d == q + 1 {
+                            best = Some(best.map_or(a + b, |o: i32| o.min(a + b)));
+                        }
+                    }
+                }
+                let off = best.expect("every footprint column is covered");
+                let want = (anchor_depth as i32 - off).max(2) as u16;
+                assert_eq!(px_depth(anchor_depth, qx), want, "fp {fp:?} qx {qx}");
+            }
+        }
+    }
 }

@@ -9,8 +9,26 @@
 use std::sync::OnceLock;
 
 use super::composite::{Planes, SceneBuffers, lamp_colour, lamp_of, park_lamp_of};
+use super::parallel::ThreadPool;
 use super::sprites_core::{DrawCtx, bayer4};
 use super::world::*;
+
+/// A `&DrawCtx` shared across the lamp row bands.
+///
+/// SAFETY: the lamp passes only read `ctx`'s immutable fields (the layout,
+/// timeline, schedule table and config); they never touch `g_twinkle` or any
+/// other interior-mutable state, so concurrent reads are race-free.
+struct SharedCtx<'a>(&'a DrawCtx<'a>);
+unsafe impl Sync for SharedCtx<'_> {}
+
+impl<'a> SharedCtx<'a> {
+    /// Borrow the context. A method (not a field read) so a closure captures
+    /// the whole `Sync` wrapper rather than the `!Sync` `&DrawCtx` field.
+    #[inline]
+    fn get(&self) -> &'a DrawCtx<'a> {
+        self.0
+    }
+}
 
 /// Samples of the lamp-head falloff over `r²` in `0..=400`. Linear
 /// interpolation between them stays within `1.4e-5` of the three-Gaussian
@@ -33,6 +51,29 @@ fn halo_falloff() -> &'static [f32; HALO_STEPS + 1] {
 pub struct PoolMap<'a> {
     pub best: &'a mut [f32],
     pub rgb: &'a mut Planes,
+}
+
+/// One row band of the pool map: band-local slices whose first row is art row
+/// `y0`, so each band writes disjoint pixels while iterating every lamp.
+struct BandPool<'a> {
+    best: &'a mut [f32],
+    rgb: [&'a mut [f32]; 3],
+    y0: usize,
+    w: usize,
+}
+
+impl BandPool<'_> {
+    #[inline]
+    fn idx(&self, px: i32, py: i32) -> usize {
+        (py as usize - self.y0) * self.w + px as usize
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, rgb: [f32; 3]) {
+        self.rgb[0][idx] = rgb[0];
+        self.rgb[1][idx] = rgb[1];
+        self.rgb[2][idx] = rgb[2];
+    }
 }
 
 /// The pool level (`0..=2`) of pool strength `best` at world pixel `sp`.
@@ -80,7 +121,8 @@ fn view_cells(cam: (i32, i32), w: usize, h: usize, lift: i32, pad: i32) -> (i32,
     (min_i - pad, max_i + pad, min_j - pad, max_j + pad)
 }
 
-/// Clip a world-pixel box to the viewport; returns art-pixel bounds.
+/// Clip a world-pixel box to the viewport and to the inclusive art-row band
+/// `band`; returns art-pixel bounds.
 #[inline]
 fn clip_box(
     x0: f32,
@@ -89,12 +131,12 @@ fn clip_box(
     y1: f32,
     cam: (i32, i32),
     w: usize,
-    h: usize,
+    band: (i32, i32),
 ) -> Option<(i32, i32, i32, i32)> {
     let px0 = (x0.floor() as i32 - cam.0).max(0);
     let px1 = (x1.ceil() as i32 - cam.0).min(w as i32 - 1);
-    let py0 = (y0.floor() as i32 - cam.1).max(0);
-    let py1 = (y1.ceil() as i32 - cam.1).min(h as i32 - 1);
+    let py0 = (y0.floor() as i32 - cam.1).max(band.0);
+    let py1 = (y1.ceil() as i32 - cam.1).min(band.1);
     (px0 <= px1 && py0 <= py1).then_some((px0, px1, py0, py1))
 }
 
@@ -107,20 +149,20 @@ fn stamp_round_pool(
     rgb: [f32; 3],
     cam: (i32, i32),
     w: usize,
-    h: usize,
-    pool: &mut PoolMap<'_>,
+    band: (i32, i32),
+    pool: &mut BandPool<'_>,
 ) {
     let cx = 16.0 * (lp.0 - lp.1);
     let cy = -8.0 * (lp.0 + lp.1);
     let rx = 16.0 * radius * 1.45;
     let ry = 8.0 * radius * 1.45;
-    let Some((px0, px1, py0, py1)) = clip_box(cx - rx, cx + rx, cy - ry, cy + ry, cam, w, h) else {
+    let Some((px0, px1, py0, py1)) = clip_box(cx - rx, cx + rx, cy - ry, cy + ry, cam, w, band)
+    else {
         return;
     };
     let r2 = radius * radius;
     for py in py0..=py1 {
         let sy = py + cam.1;
-        let row = py as usize * w;
         for px in px0..=px1 {
             let wp = world_of(px + cam.0, sy);
             let d = (wp.0 - lp.0, wp.1 - lp.1);
@@ -128,7 +170,7 @@ fn stamp_round_pool(
             if d2 >= r2 {
                 continue;
             }
-            let idx = row + px as usize;
+            let idx = pool.idx(px, py);
             // only a pool reaching past the one already there can win, so
             // the square root is taken only where the comparison can flip
             let reach = (1.0 - pool.best[idx]) * radius;
@@ -138,7 +180,7 @@ fn stamp_round_pool(
             let intensity = 1.0 - d2.sqrt() / radius;
             if intensity > pool.best[idx] {
                 pool.best[idx] = intensity;
-                pool.rgb.set(idx, rgb);
+                pool.set(idx, rgb);
             }
         }
     }
@@ -153,8 +195,8 @@ fn stamp_shop_front(
     rgb: [f32; 3],
     cam: (i32, i32),
     w: usize,
-    h: usize,
-    pool: &mut PoolMap<'_>,
+    band: (i32, i32),
+    pool: &mut BandPool<'_>,
 ) {
     let c0 = if n == 0 {
         (c.0, c.1 + 1)
@@ -168,12 +210,11 @@ fn stamp_shop_front(
     let x1 = (k1 - m0) as f32 / 2.0;
     let y0 = -(k1 + m1) as f32 / 4.0;
     let y1 = -(k0 + m0) as f32 / 4.0;
-    let Some((px0, px1, py0, py1)) = clip_box(x0, x1, y0, y1, cam, w, h) else {
+    let Some((px0, px1, py0, py1)) = clip_box(x0, x1, y0, y1, cam, w, band) else {
         return;
     };
     for py in py0..=py1 {
         let sy = py + cam.1;
-        let row = py as usize * w;
         for px in px0..=px1 {
             let wp = world_of(px + cam.0, sy);
             if wp.0.floor() as i32 != c0.0 || wp.1.floor() as i32 != c0.1 {
@@ -190,10 +231,10 @@ fn stamp_shop_front(
                 } else {
                     0.9
                 };
-            let idx = row + px as usize;
+            let idx = pool.idx(px, py);
             if intensity > pool.best[idx] {
                 pool.best[idx] = intensity;
-                pool.rgb.set(idx, rgb);
+                pool.set(idx, rgb);
             }
         }
     }
@@ -229,59 +270,80 @@ fn shop_light(ctx: &DrawCtx<'_>, c: (i32, i32)) -> Option<[f32; 3]> {
 }
 
 /// The lamp pool of every pixel of the viewport: street lamps, park lanterns and
-/// shop fronts. Pixels no light reaches keep `best == 0`.
+/// shop fronts. Pixels no light reaches keep `best == 0`. Each row band iterates
+/// every lamp but stamps only its own rows, so a pixel sees the lamps in the
+/// same order as a single-threaded pass and the strongest-read ties are exact.
 pub fn build_lamp_pools(
     ctx: &DrawCtx<'_>,
     cam: (i32, i32),
     w: usize,
     h: usize,
     pool: &mut PoolMap<'_>,
+    threads: &ThreadPool,
 ) {
     pool.best.fill(0.0);
     let (i0, i1, j0, j1) = view_cells(cam, w, h, 0, 2);
-    for j in j0..=j1 {
-        for i in i0..=i1 {
-            let ci = ctx.cell_info(i, j);
-            if ci.kind == K_ROAD && ci.sidewalk {
-                let dir = ci.road_dir;
-                if (dir != 1 && dir != 2) || ctx.cell_impact_t(&ci) > ctx.time {
-                    continue;
+    let ctx = SharedCtx(ctx);
+    let (_, chunk) = threads.row_bands(h);
+    let mut work: Vec<BandPool> = pool
+        .best
+        .chunks_mut(chunk * w)
+        .zip(pool.rgb.bands_mut(chunk))
+        .enumerate()
+        .map(|(k, (best, rgb))| BandPool {
+            best,
+            rgb,
+            y0: k * chunk,
+            w,
+        })
+        .collect();
+    threads.par_rows(&mut work, h, |_, band, y0, y1| {
+        let ctx = ctx.get();
+        let rows = (y0 as i32, y1 as i32 - 1);
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let ci = ctx.cell_info(i, j);
+                if ci.kind == K_ROAD && ci.sidewalk {
+                    let dir = ci.road_dir;
+                    if (dir != 1 && dir != 2) || ctx.cell_impact_t(&ci) > ctx.time {
+                        continue;
+                    }
+                    let along = if dir == 1 { i } else { j };
+                    let (side0, side1) = if ci.avenue {
+                        (
+                            if ci.variant == 1 { 0.9 } else { -9.0 },
+                            if ci.variant == 0 { 7.1 } else { -9.0 },
+                        )
+                    } else {
+                        (0.9, 7.1)
+                    };
+                    let ft = if (along & 1) == 0 {
+                        if side0 < 0.0 {
+                            continue;
+                        }
+                        side0 + 0.6
+                    } else {
+                        if side1 < 0.0 {
+                            continue;
+                        }
+                        side1 - 0.6
+                    };
+                    let lp = if dir == 1 {
+                        (i as f32 + 1.0 - 4.0 / 8.0, j as f32 + 1.0 - ft / 8.0)
+                    } else {
+                        (i as f32 + 1.0 - ft / 8.0, j as f32 + 1.0 - 4.0 / 8.0)
+                    };
+                    let rgb = lamp_colour(ci.style, hsh2(i, j, 1401, ctx.cfg.seed));
+                    stamp_round_pool(lp, 0.72, rgb, cam, w, rows, band);
+                } else if let Some((plp, _, prgb)) = park_lamp_of(ctx, (i, j)) {
+                    stamp_round_pool(plp, 0.6, prgb, cam, w, rows, band);
+                } else if let Some(rgb) = shop_light(ctx, (i, j)) {
+                    stamp_shop_front((i, j), 0, rgb, cam, w, rows, band);
+                    stamp_shop_front((i, j), 1, rgb, cam, w, rows, band);
                 }
-                let along = if dir == 1 { i } else { j };
-                let (side0, side1) = if ci.avenue {
-                    (
-                        if ci.variant == 1 { 0.9 } else { -9.0 },
-                        if ci.variant == 0 { 7.1 } else { -9.0 },
-                    )
-                } else {
-                    (0.9, 7.1)
-                };
-                let ft = if (along & 1) == 0 {
-                    if side0 < 0.0 {
-                        continue;
-                    }
-                    side0 + 0.6
-                } else {
-                    if side1 < 0.0 {
-                        continue;
-                    }
-                    side1 - 0.6
-                };
-                let lp = if dir == 1 {
-                    (i as f32 + 1.0 - 4.0 / 8.0, j as f32 + 1.0 - ft / 8.0)
-                } else {
-                    (i as f32 + 1.0 - ft / 8.0, j as f32 + 1.0 - 4.0 / 8.0)
-                };
-                let rgb = lamp_colour(ci.style, hsh2(i, j, 1401, ctx.cfg.seed));
-                stamp_round_pool(lp, 0.72, rgb, cam, w, h, pool);
-            } else if let Some((plp, _, prgb)) = park_lamp_of(ctx, (i, j)) {
-                stamp_round_pool(plp, 0.6, prgb, cam, w, h, pool);
-            } else if let Some(rgb) = shop_light(ctx, (i, j)) {
-                stamp_shop_front((i, j), 0, rgb, cam, w, h, pool);
-                stamp_shop_front((i, j), 1, rgb, cam, w, h, pool);
             }
         }
-    }
+    });
 }
 
 /// The diagonal (`i + j + 1`) of the front-most cell, scanning front to back
@@ -323,11 +385,14 @@ pub fn obj_diag(ctx: &DrawCtx<'_>, sx: i32, sy: i32, anchor: (i32, i32)) -> f32 
 /// A pixel takes the halo of the lamps in the 3×3 cells around the cell
 /// `fdiv(K - 1, 32), fdiv(M - 2, 32)` of the point 11 px below it, within
 /// `r² <= 400`, unless the object it shows stands in front of the lamp.
+/// Each row band accumulates only its own rows, visiting the lamps in the same
+/// order as a single-threaded pass so the per-pixel sums are bit-identical.
 pub fn build_lamp_halos(
     ctx: &DrawCtx<'_>,
     bufs: &SceneBuffers<'_>,
     cam: (i32, i32),
     acc: &mut Planes,
+    threads: &ThreadPool,
 ) {
     let (w, h) = (bufs.w, bufs.h);
     for ch in &mut acc.c {
@@ -335,67 +400,75 @@ pub fn build_lamp_halos(
     }
     let falloff = halo_falloff();
     let (i0, i1, j0, j1) = view_cells(cam, w, h, 11, 1);
-    for j in j0..=j1 {
-        for i in i0..=i1 {
-            for kind in 0..2 {
-                let lamp = if kind == 0 {
-                    lamp_of(ctx, (i, j))
-                } else {
-                    park_lamp_of(ctx, (i, j))
-                };
-                let Some((lp, hd, lc)) = lamp else {
-                    continue;
-                };
-                let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
-                let Some((px0, px1, py0, py1)) = clip_box(
-                    hs.0 - 20.0,
-                    hs.0 + 20.0,
-                    hs.1 - 18.2,
-                    hs.1 + 18.2,
-                    cam,
-                    w,
-                    h,
-                ) else {
-                    continue;
-                };
-                let lamp_diag = lp.0 + lp.1 + 0.6;
-                for py in py0..=py1 {
-                    let sy = py + cam.1;
-                    let dy = (sy as f32 + 0.5 - hs.1) * 1.1;
-                    let row = py as usize * w;
-                    // The pixel's 3x3 cell neighbourhood (from the point 11 px below it).
-                    let gy = sy - 11;
-                    for px in px0..=px1 {
-                        let sx = px + cam.0;
-                        let dx = sx as f32 + 0.5 - hs.0;
-                        let r2 = dx * dx + dy * dy;
-                        if r2 > 400.0 {
-                            continue;
-                        }
-                        let ci0 = fdiv(sx - 2 * gy - 1, 32);
-                        let cj0 = fdiv(-sx - 2 * gy - 2, 32);
-                        if (i - ci0).abs() > 1 || (j - cj0).abs() > 1 {
-                            continue;
-                        }
-                        let idx = row + px as usize;
-                        if bufs.depth[idx] > 1 {
-                            let an = bufs.anchor[idx];
-                            if obj_diag(ctx, sx, sy, (an[0], an[1])) > lamp_diag {
-                                continue; // something standing in front hides it
+    let ctx = SharedCtx(ctx);
+    let (_, chunk) = threads.row_bands(h);
+    let mut work = acc.bands_mut(chunk);
+    threads.par_rows(&mut work, h, |_, rgb, y0, y1| {
+        let ctx = ctx.get();
+        let rows = (y0 as i32, y1 as i32 - 1);
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                for kind in 0..2 {
+                    let lamp = if kind == 0 {
+                        lamp_of(ctx, (i, j))
+                    } else {
+                        park_lamp_of(ctx, (i, j))
+                    };
+                    let Some((lp, hd, lc)) = lamp else {
+                        continue;
+                    };
+                    let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
+                    let Some((px0, px1, py0, py1)) = clip_box(
+                        hs.0 - 20.0,
+                        hs.0 + 20.0,
+                        hs.1 - 18.2,
+                        hs.1 + 18.2,
+                        cam,
+                        w,
+                        rows,
+                    ) else {
+                        continue;
+                    };
+                    let lamp_diag = lp.0 + lp.1 + 0.6;
+                    for py in py0..=py1 {
+                        let sy = py + cam.1;
+                        let dy = (sy as f32 + 0.5 - hs.1) * 1.1;
+                        let row = (py as usize - y0) * w;
+                        // The pixel's 3x3 cell neighbourhood (from the point 11 px below it).
+                        let gy = sy - 11;
+                        for px in px0..=px1 {
+                            let sx = px + cam.0;
+                            let dx = sx as f32 + 0.5 - hs.0;
+                            let r2 = dx * dx + dy * dy;
+                            if r2 > 400.0 {
+                                continue;
                             }
+                            let ci0 = fdiv(sx - 2 * gy - 1, 32);
+                            let cj0 = fdiv(-sx - 2 * gy - 2, 32);
+                            if (i - ci0).abs() > 1 || (j - cj0).abs() > 1 {
+                                continue;
+                            }
+                            let bidx = py as usize * w + px as usize;
+                            if bufs.depth[bidx] > 1 {
+                                let an = bufs.anchor[bidx];
+                                if obj_diag(ctx, sx, sy, (an[0], an[1])) > lamp_diag {
+                                    continue; // something standing in front hides it
+                                }
+                            }
+                            let t = r2 * (HALO_STEPS as f32 / 400.0);
+                            let k = (t as usize).min(HALO_STEPS - 1);
+                            let f = t - k as f32;
+                            let g = falloff[k] + (falloff[k + 1] - falloff[k]) * f;
+                            let idx = row + px as usize;
+                            rgb[0][idx] += lc[0] * g;
+                            rgb[1][idx] += lc[1] * g;
+                            rgb[2][idx] += lc[2] * g;
                         }
-                        let t = r2 * (HALO_STEPS as f32 / 400.0);
-                        let k = (t as usize).min(HALO_STEPS - 1);
-                        let f = t - k as f32;
-                        let g = falloff[k] + (falloff[k + 1] - falloff[k]) * f;
-                        acc.c[0][idx] += lc[0] * g;
-                        acc.c[1][idx] += lc[1] * g;
-                        acc.c[2][idx] += lc[2] * g;
                     }
                 }
             }
         }
-    }
+    });
 }
 
 /// Mark every pixel of a street or park lamp head (`|dx| <= 2.5`,
@@ -428,9 +501,15 @@ pub fn build_lamp_head_mask(
                 let hs = (16.0 * (lp.0 - lp.1) + hd.0, -8.0 * (lp.0 + lp.1) + hd.1);
                 // a conservative box around the exact head bounds, so the
                 // f32 comparisons below decide every edge pixel
-                let Some((px0, px1, py0, py1)) =
-                    clip_box(hs.0 - 3.5, hs.0 + 2.5, hs.1 - 3.0, hs.1 + 2.0, cam, w, h)
-                else {
+                let Some((px0, px1, py0, py1)) = clip_box(
+                    hs.0 - 3.5,
+                    hs.0 + 2.5,
+                    hs.1 - 3.0,
+                    hs.1 + 2.0,
+                    cam,
+                    w,
+                    (0, h as i32 - 1),
+                ) else {
                     continue;
                 };
                 for py in py0..=py1 {

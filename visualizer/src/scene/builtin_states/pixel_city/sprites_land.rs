@@ -1791,7 +1791,7 @@ fn w_clock(
             return if ctx.win_lit(s, f, wid) {
                 win_col(s, f, wid, 3)
             } else {
-                p_col(R_OUT, 1)
+                p_col(R_OUT, 1 + 2 * i32::from(ctx.night > 0.4))
             };
         }
         if (fc.0 % 4) == 0 && fc.0 > 0 {
@@ -1806,7 +1806,12 @@ fn w_clock(
     let (f, fc) = i_box(qb.0, qb.1, ns, ns, bh);
     if f != 0 {
         if f != F_TOP && fc.1 > 2 && fc.1 < 7 && (fc.0 % 4) == 2 {
-            return p_col(R_OUT, 1);
+            let wid = fc.0 + fc.1 * 7;
+            return if ctx.win_lit(s, f, wid) {
+                win_col(s, f, wid, 3)
+            } else {
+                p_col(R_OUT, 1 + 2 * i32::from(ctx.night > 0.4))
+            };
         }
         return shade_box(f, fc, ns, ns, sc.0);
     }

@@ -25,6 +25,7 @@
 		335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */; };
 		A10A5C0D2F3B000100C0FFEE /* AppleMusicHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C0C2F3B000100C0FFEE /* AppleMusicHost.swift */; };
 		A10A5C0F2F3B000100C0FFEE /* SystemVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C0E2F3B000100C0FFEE /* SystemVolume.swift */; };
+		A10A5C112F3B000100C0FFEE /* AssistantPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10A5C102F3B000100C0FFEE /* AssistantPanel.swift */; };
 		33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC10F02044A3C60003C045 /* AppDelegate.swift */; };
 		87B56BA4EC4E6C3B34C1A7F6 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 791CC32E754357E50E02F5D9 /* AppIcon.icon */; };
 		33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F42044A3C60003C045 /* MainMenu.xib */; };
@@ -64,6 +65,7 @@
 		33CC10ED2044A3C60003C045 /* Rune.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Rune.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10A5C0C2F3B000100C0FFEE /* AppleMusicHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppleMusicHost.swift; path = ../darwin/AppleMusicHost.swift; sourceTree = SOURCE_ROOT; };
 		A10A5C0E2F3B000100C0FFEE /* SystemVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SystemVolume.swift; path = ../darwin/SystemVolume.swift; sourceTree = SOURCE_ROOT; };
+		A10A5C102F3B000100C0FFEE /* AssistantPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantPanel.swift; sourceTree = "<group>"; };
 		33CC10F02044A3C60003C045 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		791CC32E754357E50E02F5D9 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; name = AppIcon.icon; path = Runner/AppIcon.icon; sourceTree = "<group>"; };
 		33CC10F52044A3C60003C045 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.xib; name = Base; path = Base.lproj/MainMenu.xib; sourceTree = "<group>"; };
@@ -176,6 +178,7 @@
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				A10A5C0C2F3B000100C0FFEE /* AppleMusicHost.swift */,
 				A10A5C0E2F3B000100C0FFEE /* SystemVolume.swift */,
+				A10A5C102F3B000100C0FFEE /* AssistantPanel.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
@@ -442,6 +445,7 @@
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				A10A5C0D2F3B000100C0FFEE /* AppleMusicHost.swift in Sources */,
 				A10A5C0F2F3B000100C0FFEE /* SystemVolume.swift in Sources */,
+				A10A5C112F3B000100C0FFEE /* AssistantPanel.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -483,7 +487,7 @@
 			baseConfigurationReference = BF367EEA278B7F8AFA1F73F7 /* Pods-RunnerTests.debug.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CURRENT_PROJECT_VERSION = 1021;
+				CURRENT_PROJECT_VERSION = 1022;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.player.RunnerTests;
@@ -498,7 +502,7 @@
 			baseConfigurationReference = 19E4CBEC2B77AFE9524D7265 /* Pods-RunnerTests.release.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CURRENT_PROJECT_VERSION = 1021;
+				CURRENT_PROJECT_VERSION = 1022;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.player.RunnerTests;
@@ -513,7 +517,7 @@
 			baseConfigurationReference = 56ABE1EFD50715747A84DDE4 /* Pods-RunnerTests.profile.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CURRENT_PROJECT_VERSION = 1021;
+				CURRENT_PROJECT_VERSION = 1022;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.player.RunnerTests;

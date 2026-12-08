@@ -16,7 +16,7 @@ publish_to: "none" # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 2.0.1021
+version: 2.0.1022
 
 environment:
   sdk: ">=3.8.1 <4.0.0"
@@ -77,7 +77,6 @@ dependencies:
   bitsdojo_window: ^0.1.6
   flutter_window_close: ^1.2.0
   window_manager: ^0.7.2
-  nativeapi: ^0.6.3
   flutter_staggered_grid_view: ^0.7.0
   local_notifier: ^0.1.6
   system_tray:
@@ -286,7 +285,7 @@ msix_config:
   publisher_display_name: Losses Don
   identity_name: 23662LossesDon.RunePlayer
   publisher: CN=16FBEDB1-15BD-44BA-B4B4-FF0448A66E6C
-  msix_version: 2.0.1021.0
+  msix_version: 2.0.1022.0
   store: true
   capabilities: removableStorage
   logo_path: ./assets/source/microsoft_store/installer_icon.png

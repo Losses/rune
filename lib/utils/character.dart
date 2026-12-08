@@ -43,8 +43,9 @@ class Character {
       _events = characterEvents(name),
       _frames = characterFrames(name);
 
-  /// Testable entry point with an injected command sender, status reader and signal streams.
-  @visibleForTesting
+  /// Entry point with an injected command sender, status reader and signal
+  /// streams. The assistant child process feeds these from its IPC with the
+  /// main process; tests feed them directly.
   Character.withStreams(
     this.name, {
     required Future<CharacterCommandResponse> Function(CharacterCommand command)

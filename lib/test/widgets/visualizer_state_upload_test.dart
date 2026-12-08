@@ -122,7 +122,7 @@ void main() {
     expect(packer.uniforms![kSceneFrameFloats], 3);
   });
 
-  // A scene no active pass reads uState for (Pixel City) uploads only its CPU
+  // A scene no active pass reads uState for (City Craft) uploads only its CPU
   // surface: no state bytes packed, no state texture decoded, and the surface
   // lands in the same instant as the uniforms of its frame.
   test('a surface-only upload pairs the surface with its uniforms', () async {

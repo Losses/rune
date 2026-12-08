@@ -1,5 +1,5 @@
 format = 1
-name = "Pixel City"
+name = "City Craft"
 inputs_required = "spectrum_and_chart"
 license = "MPL-2.0"
 description = "An infinite isometric pixel-art city where kicks drop towers, snares place houses, hats sprout trees, and the sky follows local time"

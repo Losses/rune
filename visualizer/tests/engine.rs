@@ -154,6 +154,69 @@ fn paused_music_and_hidden_window_hold_clock() {
 }
 
 #[test]
+fn paused_viewport_change_wakes_the_worker_and_redraws_at_the_new_size() {
+    let (visualizer, mut feeder, snapshots) = start();
+    wait_for_frames(&mut feeder, &snapshots, 2);
+    visualizer
+        .load_preset(Location::Builtin("City Craft".into()))
+        .unwrap();
+    visualizer.set_viewport(960, 540, 1.0, DeviceTier::T3);
+    // City Craft's state floats 5 and 6 are the canvas it rasterized for.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        feeder.pump();
+        let ready = snapshots.lock().unwrap().iter().any(|s| {
+            s.scene_name == "City Craft"
+                && s.state.len() >= 7
+                && s.state[5] == 960.0
+                && s.state[6] == 540.0
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the 960x540 frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    visualizer.set_playing(false);
+    // Let the worker draw its one still frame and fall asleep.
+    thread::sleep(Duration::from_millis(150));
+    snapshots.lock().unwrap().clear();
+
+    visualizer.set_viewport(1600, 900, 1.0, DeviceTier::T3);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        feeder.pump();
+        let redrawn = snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.state.len() >= 7 && s.state[5] == 1600.0 && s.state[6] == 900.0);
+        if redrawn {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the paused worker never redrew at 1600x900"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // It settles again: one still frame at the new size, not a spin.
+    thread::sleep(Duration::from_millis(80));
+    let count = snapshots.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        snapshots.lock().unwrap().len() <= count + 2,
+        "the paused worker kept drawing after the resize"
+    );
+    let _ = visualizer.stop();
+}
+
+#[test]
 fn missing_builtin_scene_keeps_running_and_reports_error() {
     let (visualizer, mut feeder, snapshots) = start();
     wait_for_frames(&mut feeder, &snapshots, 2);
@@ -177,11 +240,11 @@ fn every_builtin_scene_steps_cleanly() {
         "Armillary",
         "Bellamy",
         "CRT Wall",
+        "City Craft",
         "Emoji Tunnel",
         "Growth",
         "Neon Street",
         "Paperclip",
-        "Pixel City",
         "Torii Sea",
     ];
     for name in names {

@@ -37,7 +37,7 @@ impl BuiltinSceneState {
             "Torii Sea" => Some(Self::ToriiSea(Box::default())),
             "CRT Wall" => Some(Self::CrtWall(Box::default())),
             "Neon Street" => Some(Self::NeonStreet(Box::default())),
-            "Pixel City" => Some(Self::PixelCity(Box::default())),
+            "City Craft" => Some(Self::PixelCity(Box::default())),
             _ => None,
         }
     }

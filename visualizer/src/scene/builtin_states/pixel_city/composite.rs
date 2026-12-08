@@ -880,20 +880,37 @@ pub fn composite_frame(
         scratch.lamp_head.resize(n, 0);
         build_lamp_head_mask(ctx, cam, w, h, &mut scratch.lamp_head);
         scratch.light_sigma.resize(n, 0);
-        for idx in 0..n {
-            let col = bufs.col[idx].max(0);
-            let mut sig = 0;
-            let lm = if EMISSIVE_OF[col as usize] && scratch.lamp_head[idx] == 0 {
-                if SHADE_OF[col as usize] >= 2 {
-                    sig = light_sigma_at(bufs, idx % w, idx / w);
+        // Each row band owns disjoint slices of the light planes and sigma;
+        // the 3×3 sigma neighbourhood reads only the immutable scene buffers.
+        let lamp_head = &scratch.lamp_head[..];
+        let (_, chunk) = pool.row_bands(h);
+        let mut work: Vec<_> = light
+            .bands_mut(chunk)
+            .into_iter()
+            .zip(scratch.light_sigma.chunks_mut(chunk * w))
+            .collect();
+        pool.par_rows(&mut work, h, |_, (lm, sig), y0, y1| {
+            for py in y0..y1 {
+                let head = &lamp_head[py * w..(py + 1) * w];
+                let o = (py - y0) * w;
+                for px in 0..w {
+                    let col = bufs.col[py * w + px].max(0);
+                    let mut s = 0;
+                    let c = if EMISSIVE_OF[col as usize] && head[px] == 0 {
+                        if SHADE_OF[col as usize] >= 2 {
+                            s = light_sigma_at(bufs, px, py);
+                        }
+                        emissive_light(col, palette)
+                    } else {
+                        [0.0; 3]
+                    };
+                    lm[0][o + px] = c[0];
+                    lm[1][o + px] = c[1];
+                    lm[2][o + px] = c[2];
+                    sig[o + px] = s;
                 }
-                emissive_light(col, palette)
-            } else {
-                [0.0; 3]
-            };
-            light.set(idx, lm);
-            scratch.light_sigma[idx] = sig;
-        }
+            }
+        });
     }
     find_ghosts(ctx, cam, w, h, scratch);
     if glow_on {
@@ -944,8 +961,9 @@ pub fn composite_frame(
                 best: &mut scratch.pool_best,
                 rgb: &mut scratch.pool_rgb,
             },
+            pool,
         );
-        build_lamp_halos(ctx, bufs, cam, &mut scratch.lamp_halo);
+        build_lamp_halos(ctx, bufs, cam, &mut scratch.lamp_halo, pool);
     }
     let surfaces_lit = night_on && glow.on;
     let lamp_k = smoothstep(0.3, 0.8, ctx.night);

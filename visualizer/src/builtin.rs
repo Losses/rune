@@ -76,11 +76,11 @@ mod tests {
                 "Armillary",
                 "Bellamy",
                 "CRT Wall",
+                "City Craft",
                 "Emoji Tunnel",
                 "Growth",
                 "Neon Street",
                 "Paperclip",
-                "Pixel City",
                 "Torii Sea"
             ]
         );

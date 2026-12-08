@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_boring_avatars/flutter_boring_avatars.dart';
 
 import '../../providers/responsive_providers.dart';
+import '../../utils/gradient.dart';
 
 import 'tile.dart';
 import 'fast_flip_cover_grid.dart';
@@ -44,14 +45,7 @@ class NamedTileCover extends StatelessWidget {
             child,
             Container(
               decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: const Alignment(0.0, -1.0),
-                  end: const Alignment(0.0, 1.0),
-                  colors: [
-                    Colors.black.withAlpha(0),
-                    Colors.black.withAlpha(160),
-                  ],
-                ),
+                gradient: fadeGradient(Colors.black.withAlpha(160)),
               ),
               height: 80,
             ),

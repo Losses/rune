@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../../utils/gradient.dart';
 import '../../../utils/l10n.dart';
 import '../../../utils/color_brightness.dart';
 import '../../../utils/visualizer_supported.dart';
@@ -180,11 +181,10 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
               coverArtWall,
             Container(
               decoration: BoxDecoration(
-                gradient: RadialGradient(
-                  colors: [
-                    shadowColor.withAlpha(isDark ? 20 : 140),
-                    shadowColor.withAlpha(isDark ? 255 : 255),
-                  ],
+                gradient: fadeRadialGradient(
+                  shadowColor,
+                  from: isDark ? 20 / 255 : 140 / 255,
+                  to: 1,
                   radius: 1.5,
                 ),
               ),
@@ -234,15 +234,10 @@ class CoverWallLayoutState extends State<CoverWallLayout> {
                     Opacity(opacity: 1 - value, child: child),
                 child: Container(
                   decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: const Alignment(0.0, -1.0),
-                      end: const Alignment(0.0, 1.0),
-                      colors: [
-                        shadowColor.withAlpha(0),
-                        isDark
-                            ? shadowColor.withAlpha(200)
-                            : shadowColor.lighten(0.2).withAlpha(220),
-                      ],
+                    gradient: fadeGradient(
+                      isDark
+                          ? shadowColor.withAlpha(200)
+                          : shadowColor.lighten(0.2).withAlpha(220),
                     ),
                   ),
                   height: playbackControllerHeight,
