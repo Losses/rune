@@ -565,11 +565,11 @@ pub fn shade_roof(
         2
     };
     if snow {
+        if dn {
+            return p_col(R_SNOW, if f == 2 { 1 } else { 2 });
+        }
         if up || lf || rt {
             return p_col(R_SNOW, if f == 2 { 2 } else { 3 });
-        }
-        if dn {
-            return p_col(roof_ramp, base - 1);
         }
         return p_col(
             R_SNOW,
