@@ -1,556 +1,410 @@
-// ignore_for_file: implementation_imports, invalid_use_of_internal_member
-
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter/src/widgets/_window.dart';
-import 'package:flutter/src/widgets/_window_linux.dart';
+import 'package:fluent_ui/fluent_ui.dart' show ThemeMode;
 import 'package:flutter/widgets.dart' hide Characters;
-import 'package:nativeapi/nativeapi.dart' as native;
-import 'package:window_manager/windowing.dart';
 
-import '../../bindings/bindings.dart';
+import '../../bindings/bindings.dart'
+    show
+        CharacterEvent,
+        CharacterEventHide,
+        CharacterEventShow,
+        CharacterFrameSignal,
+        PlaybackMode,
+        PlaybackState;
 import '../../config/theme.dart';
 import '../../constants/configurations.dart';
 import '../../constants/settings_manager.dart';
 import '../../l10n/app_localizations.dart';
 import '../../providers/status.dart';
-import '../../utils/assistant_layer_shell.dart';
+import '../../utils/api/get_liked.dart';
+import '../../utils/api/play_mode.dart';
+import '../../utils/api/play_next.dart';
+import '../../utils/api/play_pause.dart';
+import '../../utils/api/play_play.dart';
+import '../../utils/api/play_previous.dart';
+import '../../utils/api/set_liked.dart';
 import '../../utils/character.dart';
 import '../../utils/locale.dart';
+import '../../utils/playing_item.dart';
+import '../../utils/process_cover_art_path.dart';
 import '../../utils/rune_log.dart';
 import 'assistant_announce.dart';
-import 'assistant_app.dart';
 import 'assistant_bellamy.dart';
-import 'assistant_bounds.dart';
 import 'assistant_bubble.dart';
-import 'assistant_display.dart';
 import 'assistant_groove.dart';
-import 'assistant_renderer.dart';
+import 'assistant_ipc.dart';
 
-/// The desktop assistant window the app opened, if any. The app keeps it here so a
-/// later package can dismiss it or attach its pointer and focus listeners.
-AssistantWindow? $assistantWindow;
+/// The desktop assistant the app opened, if any: the main-process side of the
+/// isolated assistant window.
+AssistantProcessHost? $assistantWindow;
 
-/// Holds the assistant window's [Window] widget so the main app can render it as a
-/// side view of its own root tree.
-///
-/// Flutter's binding has a single root element: a second `runWidget`/`runApp`
-/// call replaces the first tree and detaches its view, so the assistant window must
-/// join the main window's tree through a [ViewAnchor] instead of booting its own
-/// root. The main app listens to this host and mounts [window] in the anchor's
-/// view slot; the assistant window sets it on open and clears it on dispose.
-class AssistantWindowHost extends ChangeNotifier {
-  Widget? _window;
-
-  /// The assistant window's widget to render beside the main window, or null.
-  Widget? get window => _window;
-
-  /// Mount [window] as the assistant's side view.
-  void attach(Widget window) {
-    _window = window;
-    notifyListeners();
-  }
-
-  /// Drop the assistant's side view from the tree.
-  void detach() {
-    if (_window == null) return;
-    _window = null;
-    notifyListeners();
-  }
-}
-
-/// The host the main app's root [ViewAnchor] reads to show the assistant window.
-final AssistantWindowHost $assistantWindowHost = AssistantWindowHost();
-
-/// Open the desktop assistant window on a desktop that can show a second window.
-/// Does nothing on the kiosk's headless Linux or off desktop. [status] is the
-/// main window's playback provider, shared so the assistant reads the same track.
+/// Open the desktop assistant on a desktop that can show it. Does nothing on
+/// the kiosk's headless Linux or off desktop. [status] is the main window's
+/// playback provider, whose snapshots the assistant mirrors.
 Future<void> openAssistantWindow({
   required PlaybackStatusProvider status,
   String characterName = 'Bellamy',
 }) async {
   if ($assistantWindow != null) return;
-  $assistantWindow = await AssistantWindow.open(
+  $assistantWindow = await AssistantProcessHost.open(
     status: status,
     characterName: characterName,
   );
 }
 
-/// The content size of the assistant window, in logical pixels. The sheep's canvas
-/// (see kBellamyCanvasWidth) is drawn into this box; the window itself is transparent
-/// around it.
-const Size kAssistantWindowSize = Size(240, 220);
+/// The child process as the host sees it: protocol lines out, log noise on
+/// stderr, commands in, and an exit to wait for.
+abstract class AssistantChildProcess {
+  Stream<List<int>> get stdout;
+  Stream<List<int>> get stderr;
+  IOSink get stdin;
+  Future<int> get exitCode;
+  bool kill();
+}
 
-/// The transparent, frameless, always-on-top window the desktop assistant lives in.
+/// The [AssistantChildProcess] backed by a real OS process.
+class _OsChildProcess implements AssistantChildProcess {
+  final Process _process;
+
+  _OsChildProcess(this._process);
+
+  @override
+  Stream<List<int>> get stdout => _process.stdout;
+
+  @override
+  Stream<List<int>> get stderr => _process.stderr;
+
+  @override
+  IOSink get stdin => _process.stdin;
+
+  @override
+  Future<int> get exitCode => _process.exitCode;
+
+  @override
+  bool kill() => _process.kill();
+}
+
+/// The main-process side of the isolated desktop assistant.
 ///
-/// It is a second Flutter window beside the main Rune window, created through
-/// Flutter's experimental multi-window API and configured through nativeapi
-/// (window_manager 0.7.2). The native window is frameless, kept above other
-/// windows, left out of the taskbar, and given a fully transparent background so
-/// only the sheep shows. It does not activate on show, so it never steals focus
-/// from the main window.
-///
-/// The window hosts the character and its bubble together, sized by
-/// [AssistantWindowLayout]. A click toggles the now-playing card, a double click the
-/// options, a drag moves the window (clamped to the display work area), and a
-/// lost focus hides the bubble. A command-driven travel (MoveTo) moves the
-/// window with the character, clamped the same way. The groove dances to the
-/// visualizer's music and the announcer speaks each new track while the announce
-/// setting is on.
-class AssistantWindow {
-  WindowController? _controller;
-  native.Window? _nativeWindow;
+/// The assistant renders in its own `--assistant-window` child process, so a
+/// crash or a compositor stall in the overlay can never take the music down,
+/// and the child never touches the Rust hub. This host owns everything native
+/// to the main process — the character runtime, the groove, the announcer, the
+/// settings and the playback state — and forwards it over NDJSON on the
+/// child's stdin: pose frames, presence events, playback snapshots (with the
+/// cover already resolved to a local file and the like already read), dialogue
+/// lines, settings, theme and locale. The child answers on stdout with the
+/// user's actions: transport presses, the heart, animation requests and the
+/// options bubble's writes, which this host applies through the real APIs.
+class AssistantProcessHost with WidgetsBindingObserver {
+  final PlaybackStatusProvider status;
+
+  final Future<AssistantChildProcess> Function() spawn;
+  final Future<Character> Function(String name) loadCharacter;
+  final Future<void> Function(String name) unloadCharacter;
+  final AssistantGroove? Function(Character character) createGroove;
+  final Future<String> Function(String path) resolveCoverArt;
+  final Future<bool> Function(PlayingItem item) fetchLiked;
+  final Future<bool> Function(PlayingItem item, bool liked) writeLiked;
+  final VoidCallback onPlayPause;
+  final VoidCallback onPrevious;
+  final VoidCallback onNext;
+  final void Function(PlaybackMode mode) onMode;
+
+  /// How long dispose waits for the child's graceful exit before killing it.
+  final Duration exitTimeout;
+
+  AssistantProcessHost({
+    required this.status,
+    Future<AssistantChildProcess> Function()? spawn,
+    Future<Character> Function(String name)? loadCharacter,
+    Future<void> Function(String name)? unloadCharacter,
+    AssistantGroove? Function(Character character)? createGroove,
+    Future<String> Function(String path)? resolveCoverArt,
+    Future<bool> Function(PlayingItem item)? fetchLiked,
+    Future<bool> Function(PlayingItem item, bool liked)? writeLiked,
+    VoidCallback? onPlayPause,
+    VoidCallback? onPrevious,
+    VoidCallback? onNext,
+    void Function(PlaybackMode mode)? onMode,
+    this.exitTimeout = const Duration(milliseconds: 1500),
+  }) : spawn =
+           spawn ??
+           (() async => _OsChildProcess(
+             await Process.start(Platform.resolvedExecutable, [
+               '--assistant-window',
+             ]),
+           )),
+       loadCharacter = loadCharacter ?? Characters().load,
+       unloadCharacter = unloadCharacter ?? Characters().unload,
+       createGroove =
+           createGroove ?? ((character) => AssistantGroove(character: character)),
+       resolveCoverArt = resolveCoverArt ?? processCoverArtPath,
+       fetchLiked = fetchLiked ?? getLiked,
+       writeLiked = writeLiked ?? setLiked,
+       onPlayPause = onPlayPause ?? playPause,
+       onPrevious = onPrevious ?? playPrevious,
+       onNext = onNext ?? playNext,
+       onMode = onMode ?? playMode;
+
   Character? _character;
   String _characterName = 'Bellamy';
+  AssistantChildProcess? _child;
+  bool _childExited = false;
   bool _disposed = false;
+  final Completer<void> _ready = Completer<void>();
 
-  final AssistantBubbleController _bubble = AssistantBubbleController();
-  final ValueNotifier<BellamySkin> _skin = ValueNotifier(kBellamyClassicSkin);
-  List<Rect> _sheepInput = const [];
-  int _maskAt = 0;
-  int _maskGeneration = 0;
   AssistantGroove? _groove;
   AssistantAnnouncer? _announcer;
+  final AssistantBubbleController _dialogueBubble = AssistantBubbleController();
   StreamSubscription? _announceSetting;
   StreamSubscription? _skinSetting;
-  StreamSubscription<CharacterFrameSignal>? _commandFrames;
-  native.ListenerId? _nativeListener;
-  AssistantWindowLayout _layout = assistantWindowLayout(
-    characterSize: kAssistantWindowSize,
-  );
+  StreamSubscription<CharacterFrameSignal>? _characterFrames;
+  StreamSubscription<CharacterEvent>? _characterEvents;
+  StreamSubscription? _childStdout;
+  StreamSubscription? _childStderr;
   bool _announceEnabled = false;
 
-  /// The monitors, cached from a platform-thread read so placement never calls
-  /// GDK on the UI isolate. Refreshed on open and when the scale factor changes.
-  List<AssistantDisplay> _displays = const [];
+  /// The playing track's identity and the extras resolved for it: the cover as
+  /// a local file and the like state, both read here so the child never calls
+  /// the hub.
+  String? _trackKey;
+  String? _coverLocal;
+  bool? _liked;
+  int _trackGeneration = 0;
+  bool _playbackDirty = false;
+  Timer? _playbackTimer;
 
-  /// Whether the window lives on a compositor overlay layer, and the GtkWindow
-  /// pointer the runner places there. Without layer-shell the window falls back
-  /// to ordinary toplevel positioning.
-  bool _layerShell = false;
-  int _layerHandle = 0;
-
-  /// The window top left this class last placed, in native pixels. A layer
-  /// surface does not report its position back through the windowing API, so
-  /// the moves below read this instead of the window handle.
-  Offset? _origin;
-
-  /// The screen point, in logical pixels, where the character rested when the
-  /// window opened. The runtime's place starts at (0, 0) and is measured from
-  /// here; moves the runtime did not drive (drag, clamping) re-anchor it.
-  Offset? _restCenter;
-  (double, double)? _lastPlace;
-
-  /// The Flutter window controller backing the assistant window, once opened.
-  WindowController? get controller => _controller;
-
-  /// The native window backing the assistant window, once opened.
-  native.Window? get nativeWindow => _nativeWindow;
-
-  /// The character the window draws, once loaded.
-  Character? get character => _character;
-
-  /// The bubble the assistant shows, if any.
-  AssistantBubbleController get bubble => _bubble;
-
-  /// Whether the assistant announces track changes right now.
-  bool get announceEnabled => _announceEnabled;
-
-  /// The outfit the sheep wears; the skin option changes it live.
-  ValueListenable<BellamySkin> get skin => _skin;
-
-  /// Whether the window is open.
-  bool get isOpen => _controller != null && !_disposed;
-
-  /// Bring up the assistant window and load [characterName] into it.
+  /// Bring up the assistant child and load [characterName] into the runtime.
   ///
-  /// Returns the opened window, or null when the platform cannot create a
-  /// second window (the kiosk's headless Linux, or a platform without the
-  /// windowing API). A failure here is logged and leaves the app running.
-  static Future<AssistantWindow?> open({
+  /// Returns the host, or null when the child could not start. A failure here
+  /// is logged and leaves the app running.
+  static Future<AssistantProcessHost?> open({
     required PlaybackStatusProvider status,
     String characterName = 'Bellamy',
+    Future<AssistantChildProcess> Function()? spawn,
+    Future<Character> Function(String name)? loadCharacter,
+    Future<void> Function(String name)? unloadCharacter,
+    AssistantGroove? Function(Character character)? createGroove,
+    Future<String> Function(String path)? resolveCoverArt,
+    Future<bool> Function(PlayingItem item)? fetchLiked,
+    Future<bool> Function(PlayingItem item, bool liked)? writeLiked,
+    VoidCallback? onPlayPause,
+    VoidCallback? onPrevious,
+    VoidCallback? onNext,
+    void Function(PlaybackMode mode)? onMode,
+    Duration exitTimeout = const Duration(milliseconds: 1500),
   }) async {
-    final window = AssistantWindow._();
+    final host = AssistantProcessHost(
+      status: status,
+      spawn: spawn,
+      loadCharacter: loadCharacter,
+      unloadCharacter: unloadCharacter,
+      createGroove: createGroove,
+      resolveCoverArt: resolveCoverArt,
+      fetchLiked: fetchLiked,
+      writeLiked: writeLiked,
+      onPlayPause: onPlayPause,
+      onPrevious: onPrevious,
+      onNext: onNext,
+      onMode: onMode,
+      exitTimeout: exitTimeout,
+    );
     try {
-      await window._open(status, characterName);
-      return window;
+      await host._open(characterName);
+      return host;
     } on Object catch (error) {
       warn$('Could not open the desktop assistant window: $error');
-      await window.dispose();
+      await host.dispose();
       return null;
     }
   }
 
-  AssistantWindow._();
+  /// The character the assistant draws, once loaded.
+  Character? get character => _character;
 
-  Future<void> _open(
-    PlaybackStatusProvider status,
-    String characterName,
-  ) async {
+  /// Whether the assistant announces track changes right now.
+  bool get announceEnabled => _announceEnabled;
+
+  /// Whether the child booted and the assistant is up.
+  bool get isOpen => _ready.isCompleted && !_disposed;
+
+  Future<void> _open(String characterName) async {
     _characterName = characterName;
-    final character = await Characters().load(characterName);
+    final character = await loadCharacter(characterName);
     _character = character;
 
     _announceEnabled =
-        await $settingsManager.getValue<bool>(kAssistantAnnounceTrackKey) ?? false;
+        await $settingsManager.getValue<bool>(kAssistantAnnounceTrackKey) ??
+        false;
     _announceSetting = $settingsManager.listenValue<bool>(
       kAssistantAnnounceTrackKey,
-      (value) => _announceEnabled = value ?? false,
-    );
-
-    _skin.value = bellamySkinNamed(
-      await $settingsManager.getValue<String>(kAssistantSheepSkinKey),
-    );
-    await character.setSkin(_skin.value.name);
-    _skinSetting = $settingsManager.listenValue<String>(
-      kAssistantSheepSkinKey,
       (value) {
-        final next = bellamySkinNamed(value);
-        _skin.value = next;
-        _maskAt = 0;
-        unawaited(_character?.setSkin(next.name));
+        _announceEnabled = value ?? false;
+        _send(AssistantSettingsMessage(announceEnabled: _announceEnabled));
       },
     );
 
-    _layout = assistantWindowLayout(characterSize: kAssistantWindowSize);
-    final delegate = _AssistantWindowDelegate(
-      onClose: () => unawaited(dispose()),
+    final skin = bellamySkinNamed(
+      await $settingsManager.getValue<String>(kAssistantSheepSkinKey),
     );
-    // Wayland honours the decoration flag only while the surface is created, so
-    // the Linux window has to be born frameless; asking later leaves the
-    // compositor's titlebar and border around the overlay.
-    final controller = Platform.isLinux
-        ? WindowControllerLinux(
-            owner:
-                WidgetsBinding.instance.windowingOwner as WindowingOwnerLinux,
-            delegate: delegate,
-            size: _layout.size,
-            title: characterName,
-            decorated: false,
-          )
-        : WindowController(
-            size: _layout.size,
-            title: characterName,
-            delegate: delegate,
-          );
-    _controller = controller;
-    if (controller is WindowControllerLinux) {
-      // GTK fills an ordinary window with the theme background; only an app
-      // paintable window leaves what Flutter does not draw transparent.
-      controller.setAppPaintable(true);
-      controller.setBackgroundColor(const Color(0x00000000));
-    }
+    await character.setSkin(skin.name);
+    _skinSetting = $settingsManager.listenValue<String>(kAssistantSheepSkinKey, (
+      value,
+    ) {
+      final next = bellamySkinNamed(value);
+      unawaited(_character?.setSkin(next.name));
+      _send(AssistantSettingsMessage(skin: next.name));
+    });
 
-    await _refreshDisplays();
-    if (controller is WindowControllerLinux) {
-      // GTK is main-thread only: place and show the window through the runner,
-      // never through nativeapi from this isolate, which would deadlock the
-      // platform thread against the raster thread's Wayland commits.
-      _layerHandle = controller.windowHandle.address;
-      _layerShell = await AssistantLayerShell.attach(_layerHandle);
-      _restAtBottomRight();
-      _syncInput();
-    } else {
-      final nativeWindow = nativeWindowOf(controller);
-      _nativeWindow = nativeWindow;
-      if (nativeWindow != null) {
-        _configure(nativeWindow);
-        _nativeListener = nativeWindow.addListener(_onNativeEvent);
-      }
-    }
-
-    _bubble.addListener(_onBubbleChanged);
-    _commandFrames = character.frames.listen(_onCommandFrame);
-
-    final locale = _assistantLocale();
-    $assistantWindowHost.attach(
-      Window(
-        controller: controller,
-        child: AssistantApp(
-          character: character,
-          bubble: _bubble,
-          status: status,
-          characterSize: kAssistantWindowSize,
-          locale: locale,
-          onDrag: _dragBy,
-          announceEnabled: () => _announceEnabled,
-          onAnnounceChanged: _setAnnounce,
-          skin: _skin,
-          onSkinChanged: _setSkin,
-        ),
-      ),
+    final child = await spawn();
+    _child = child;
+    _childStdout = child.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(_onChildLine);
+    _childStderr = child.stderr
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen((line) => debug$('assistant: $line'));
+    unawaited(
+      child.exitCode.then((code) {
+        _childExited = true;
+        if (_disposed) return;
+        debug$('The assistant process exited unexpectedly (code $code)');
+        unawaited(dispose());
+      }),
     );
 
-    _groove = AssistantGroove(character: character);
+    _groove = createGroove(character);
     _announcer = AssistantAnnouncer(
       character: character,
       status: status,
-      bubble: _bubble,
+      bubble: _dialogueBubble,
       enabled: () => _announceEnabled,
-      l10n: () => lookupAppLocalizations(locale),
+      l10n: () => lookupAppLocalizations(_assistantLocale()),
     );
+    _dialogueBubble.addListener(_onDialogueChanged);
+    status.addListener(_onStatus);
+    appTheme.addListener(_onTheme);
+    WidgetsBinding.instance.addObserver(this);
 
-    if (controller is WindowControllerLinux) {
-      await AssistantLayerShell.showWindow(_layerHandle);
-    } else {
-      _nativeWindow?.showInactive();
+    _send(
+      AssistantInitMessage(
+        characterName: characterName,
+        skin: skin.name,
+        announceEnabled: _announceEnabled,
+        locale: AssistantIpcLocale.fromLocale(_assistantLocale()),
+        theme: _currentTheme(),
+        playback: _currentSnapshot(),
+      ),
+    );
+  }
+
+  void _onChildLine(String line) {
+    if (_disposed) return;
+    final json = decodeAssistantIpcLine(line, requirePrefix: true);
+    if (json == null) return;
+    final message = AssistantChildMessage.fromJson(json);
+    if (message == null) return;
+    switch (message) {
+      case AssistantReadyMessage():
+        if (!_ready.isCompleted) _ready.complete();
+        unawaited(_onReady());
+      case AssistantPlayAnimationMessage():
+        unawaited(_play(message.animation));
+      case AssistantSetAnnounceMessage():
+        _setAnnounce(message.enabled);
+      case AssistantSetSkinMessage():
+        _setSkin(message.skin);
+      case AssistantPlaybackActionMessage():
+        _onPlaybackAction(message);
+      case AssistantToggleLikedMessage():
+        unawaited(_toggleLiked(message.liked));
+      case AssistantClosedMessage():
+        unawaited(dispose());
     }
+  }
+
+  /// The child is up: stream the runtime's poses and presence to it, refresh
+  /// the playback extras and show the character.
+  Future<void> _onReady() async {
+    final character = _character;
+    if (_disposed || character == null) return;
+    _characterFrames = character.frames.listen((frame) {
+      _send(
+        AssistantFrameMessage(
+          visible: frame.visible,
+          facing: frame.facing,
+          left: frame.left,
+          top: frame.top,
+          blocks: Float32List.fromList(frame.blocks),
+          jumps: Float32List.fromList(frame.jumps),
+        ),
+      );
+    });
+    _characterEvents = character.events.listen((event) {
+      if (event is CharacterEventShow) {
+        _send(
+          const AssistantCharacterEventMessage(
+            kind: AssistantCharacterEventKind.show,
+          ),
+        );
+      } else if (event is CharacterEventHide) {
+        _send(
+          const AssistantCharacterEventMessage(
+            kind: AssistantCharacterEventKind.hide,
+          ),
+        );
+      }
+    });
+    _onStatus();
+    _onTheme();
     await character.show();
   }
 
-  /// Make the window transparent, frameless, always-on-top and skip-taskbar,
-  /// and rest it at the bottom right of the display's work area.
-  void _configure(native.Window window) {
-    window.backgroundColor = const native.Color(r: 0, g: 0, b: 0, a: 0);
-    // On Linux the window is born frameless through Flutter's decorated:false.
-    // nativeapi's setFrameless would also enable its native shadow, which reserves
-    // a 132px gutter around the content and offsets the Flutter child; a transparent
-    // compositor overlay must have neither, so the frameless call is skipped there.
-    if (!Platform.isLinux) {
-      window.setFrameless(true);
-    }
-    window.isAlwaysOnTop = true;
-    window.isVisibleInTaskbar = false;
-    // The assistant watches the music; it must not take focus from the main window.
-    window.isNonActivating = true;
-    _restAtBottomRight();
-  }
-
-  void _restAtBottomRight() {
-    final display = _primaryDisplay();
-    if (display == null) return;
-    final area = display.nativeWorkArea;
-    final scale = display.scale;
-    const margin = 24.0;
-    final size = _layout.size * scale;
-    final origin = Offset(
-      area.left + area.width - size.width - margin * scale,
-      area.top + area.height - size.height - margin * scale,
-    );
-    final clamped = clampRectToArea(origin & size, area);
-    _placeWindow(clamped.topLeft, scale);
-    _rememberRest(clamped.topLeft, scale);
-  }
-
-  /// Read the monitors on the platform thread (Linux) or through nativeapi
-  /// (elsewhere) and cache them. The UI isolate never touches GDK directly.
-  Future<void> _refreshDisplays() async {
-    if (Platform.isLinux) {
-      _displays = AssistantDisplay.fromFlat(
-        await AssistantLayerShell.displayInfo(),
-      );
-      return;
-    }
-    final manager = native.DisplayManager.instance;
-    final displays = <AssistantDisplay>[];
-    for (final display in manager.getAll()) {
-      final geometry = Rect.fromLTWH(
-        display.position.x,
-        display.position.y,
-        display.size.width,
-        display.size.height,
-      );
-      displays.add(
-        AssistantDisplay(
-          nativeBounds: geometry,
-          nativeWorkArea: display.workArea.toRect(),
-          scale: display.scaleFactor,
-          primary: display.isPrimary,
-        ),
-      );
-      display.dispose();
-    }
-    _displays = displays;
-  }
-
-  AssistantDisplay? _primaryDisplay() {
-    for (final display in _displays) {
-      if (display.primary) return display;
-    }
-    return _displays.isEmpty ? null : _displays.first;
-  }
-
-  /// The cached monitor containing [point] (a native-pixel window origin), or
-  /// the primary when none contains it.
-  AssistantDisplay? _displayFor(Offset point) {
-    for (final display in _displays) {
-      if (display.nativeBounds.contains(point)) return display;
-    }
-    return _primaryDisplay();
-  }
-
-  void _onNativeEvent(native.WindowEvent event) {
-    if (_disposed) return;
-    if (event is native.WindowBlurredEvent) {
-      _bubble.hide();
-    } else if (event is native.WindowScaleFactorChangedEvent) {
-      unawaited(_refreshDisplays().then((_) => _reclamp()));
+  Future<void> _play(String animation) async {
+    try {
+      await _character?.play(animation);
+    } on Object catch (error) {
+      warn$('Could not queue the assistant animation $animation: $error');
     }
   }
 
-  /// Refresh the layout and the input region for the bubble. The window itself
-  /// never resizes: it is born at the fixed overlay size, so opening a bubble
-  /// cannot rescale the sheep or race the compositor's configure.
-  void _onBubbleChanged() {
-    if (_disposed) return;
-    if (_controller == null) return;
-    _layout = assistantWindowLayout(
-      characterSize: kAssistantWindowSize,
-      bubbleSize: _bubble.content?.boxSize,
-    );
-    _syncInput();
-  }
-
-  /// Follow a command-driven travel: the runtime's place is measured from where
-  /// the character rested, and the whole window — the assistant and its bubble —
-  /// clamps to the display work area, the same as the drag path.
-  void _onCommandFrame(CharacterFrameSignal frame) {
-    if (_disposed) return;
-    if (!frame.visible) {
-      if (_sheepInput.isNotEmpty) {
-        _sheepInput = const [];
-        _syncInput();
-      }
-      return;
+  void _onPlaybackAction(AssistantPlaybackActionMessage message) {
+    switch (message.action) {
+      case AssistantPlaybackAction.playPause:
+        if (status.playbackStatus.state == PlaybackState.playing) {
+          onPlayPause();
+        } else {
+          playPlay();
+        }
+      case AssistantPlaybackAction.previous:
+        onPrevious();
+      case AssistantPlaybackAction.next:
+        onNext();
+      case AssistantPlaybackAction.mode:
+        final mode = message.mode;
+        if (mode != null) onMode(mode);
     }
-    _refreshSheepInput(frame);
-    final place = (frame.left, frame.top);
-    if (place == _lastPlace) return;
-    final restCenter = _restCenter;
-    final start = _origin;
-    if (restCenter == null || start == null) return;
-    final display = _displayFor(start);
-    if (display == null) return;
-    final origin = originForCommandPlace(
-      restCenter: restCenter,
-      place: Offset(place.$1, place.$2),
-      layout: _layout,
-      scaleFactor: display.scale,
-      area: display.nativeWorkArea,
-    );
-    _lastPlace = place;
-    _placeWindow(origin, display.scale);
   }
 
-  /// Anchor the runtime's (0, 0) to where the character now stands, after a
-  /// move the runtime did not drive. [origin] is the window's top left in
-  /// native pixels.
-  void _rememberRest(Offset origin, double scale) {
-    _restCenter =
-        (origin + _layout.characterBox.center * scale) / scale;
-  }
-
-  /// Tell the compositor which parts of the overlay accept pointer input: the
-  /// sheep's own silhouette (click and drag) and, while open, the bubble (pure
-  /// interaction). Everything else stays transparent and clicks through.
-  void _syncInput() {
-    if (!_layerShell) return;
-    final canvas = bellamyCanvasInBox(_layout.characterBox);
-    final bubble = _layout.bubbleBox;
-    unawaited(
-      AssistantLayerShell.setInput(_layerHandle, [
-        for (final run in _sheepInput) run.shift(canvas.topLeft),
-        if (bubble != null) bubble,
-      ]),
-    );
-  }
-
-  /// Rasterize the sheep's silhouette into input runs, a few times a second:
-  /// the pose breathes every tick, but the silhouette barely moves between
-  /// quarter seconds, and the compositor need not churn its region every frame.
-  void _refreshSheepInput(CharacterFrameSignal frame, {bool force = false}) {
-    if (frame.blocks.isEmpty) return;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (!force && now - _maskAt < 250) return;
-    _maskAt = now;
-    final generation = ++_maskGeneration;
-    final blocks = Float32List.fromList(frame.blocks);
-    final canvas = bellamyCanvasInBox(_layout.characterBox);
-    unawaited(
-      bellamySheepInputRects(blocks, canvas, mirrored: frame.facing > 0).then((
-        runs,
-      ) {
-        if (_disposed || generation != _maskGeneration) return;
-        _sheepInput = runs;
-        _syncInput();
-      }),
-    );
-  }
-
-  /// Put the window's top left at [origin], in native pixels. On a compositor
-  /// overlay the runner places the surface by margins in logical pixels; a
-  /// plain toplevel takes the position the windowing API accepts.
-  void _placeWindow(Offset origin, double scale) {
-    _origin = origin;
-    if (_layerShell) {
-      unawaited(
-        AssistantLayerShell.setRect(
-          _layerHandle,
-          Rect.fromLTWH(
-            origin.dx / scale,
-            origin.dy / scale,
-            _layout.size.width,
-            _layout.size.height,
-          ),
-        ),
-      );
-      return;
+  Future<void> _toggleLiked(bool liked) async {
+    final item = status.playingItem;
+    if (item == null || item.independentFile != null) return;
+    final generation = _trackGeneration;
+    try {
+      final result = await writeLiked(item, liked);
+      if (_disposed || generation != _trackGeneration) return;
+      _liked = result;
+      _playbackDirty = true;
+      _flushPlayback();
+    } on Object catch (error) {
+      warn$('Could not set the like of the assistant track: $error');
     }
-    if (Platform.isLinux) {
-      unawaited(
-        AssistantLayerShell.moveWindow(
-          _layerHandle,
-          Offset(origin.dx / scale, origin.dy / scale),
-        ),
-      );
-      return;
-    }
-    final window = _nativeWindow;
-    if (window == null) return;
-    window.position = native.Point(x: origin.dx, y: origin.dy);
-  }
-
-  /// Move the window by a pointer drag, in logical pixels, clamped so neither
-  /// the character nor the bubble leaves the display work area.
-  void _dragBy(Offset delta) {
-    if (_disposed) return;
-    final start = _origin;
-    if (start == null) return;
-    final display = _displayFor(start);
-    final scale = display?.scale ?? 1.0;
-    final origin = start + delta * scale;
-    if (display == null) {
-      _placeWindow(origin, scale);
-      _rememberRest(origin, scale);
-      return;
-    }
-    final clamped = clampRectToArea(
-      origin & (_layout.size * scale),
-      display.nativeWorkArea,
-    );
-    _placeWindow(clamped.topLeft, scale);
-    _rememberRest(clamped.topLeft, scale);
-  }
-
-  /// Keep the window inside the work area after a scale change, holding the
-  /// character's center.
-  void _reclamp() {
-    final start = _origin;
-    if (start == null) return;
-    final display = _displayFor(start);
-    if (display == null) return;
-    final scale = display.scale;
-    final origin = originForCharacterTarget(
-      target: start + _layout.characterBox.center * scale,
-      layout: _layout,
-      scaleFactor: scale,
-      area: display.nativeWorkArea,
-    );
-    _placeWindow(origin, scale);
-    _rememberRest(origin, scale);
   }
 
   void _setAnnounce(bool value) {
@@ -560,10 +414,111 @@ class AssistantWindow {
 
   void _setSkin(String name) {
     final next = bellamySkinNamed(name);
-    _skin.value = next;
-    _maskAt = 0;
     unawaited(_character?.setSkin(next.name));
-    unawaited($settingsManager.setValue(kAssistantSheepSkinKey, name));
+    _send(AssistantSettingsMessage(skin: next.name));
+    unawaited($settingsManager.setValue(kAssistantSheepSkinKey, next.name));
+  }
+
+  void _onStatus() {
+    if (_disposed) return;
+    final playback = status.playbackStatus;
+    final trackKey = status.playingItem?.toString() ?? playback.item;
+    if (trackKey != _trackKey) {
+      _trackKey = trackKey;
+      _coverLocal = null;
+      _liked = null;
+      unawaited(_resolveTrackExtras(++_trackGeneration));
+    }
+    _playbackDirty = true;
+    _flushPlayback();
+  }
+
+  /// Read the cover and the like for the current track, off the child's path.
+  Future<void> _resolveTrackExtras(int generation) async {
+    final playback = status.playbackStatus;
+    final cover = playback.coverArtPath;
+    final item = status.playingItem;
+    String? coverLocal;
+    bool? liked;
+    if (cover != null && cover.isNotEmpty) {
+      try {
+        coverLocal = await resolveCoverArt(cover);
+      } on Object catch (error) {
+        warn$('Could not load the assistant cover art: $error');
+      }
+    }
+    if (item != null && item.independentFile == null) {
+      try {
+        liked = await fetchLiked(item);
+      } on Object catch (error) {
+        warn$('Could not read the like of the assistant track: $error');
+      }
+    }
+    if (_disposed || generation != _trackGeneration) return;
+    _coverLocal = coverLocal;
+    _liked = liked;
+    _playbackDirty = true;
+    _flushPlayback();
+  }
+
+  /// Forward playback snapshots at most ten times a second; a track change or
+  /// a resolved extra flushes as soon as the cooldown ends.
+  void _flushPlayback() {
+    if (_disposed || !_ready.isCompleted || !_playbackDirty) return;
+    if (_playbackTimer != null) return;
+    _playbackDirty = false;
+    _send(AssistantPlaybackMessage(playback: _currentSnapshot()));
+    _playbackTimer = Timer(const Duration(milliseconds: 100), () {
+      _playbackTimer = null;
+      _flushPlayback();
+    });
+  }
+
+  AssistantPlaybackSnapshot _currentSnapshot() {
+    final playback = status.playbackStatus;
+    return AssistantPlaybackSnapshot(
+      title: playback.title,
+      artist: playback.artist,
+      coverArtLocalPath: _coverLocal,
+      progressPercentage: playback.progressPercentage,
+      progressSeconds: playback.progressSeconds,
+      state: playback.state,
+      playbackMode: playback.playbackMode,
+      trackKey: _trackKey,
+      isLiked: _liked,
+    );
+  }
+
+  void _onDialogueChanged() {
+    final content = _dialogueBubble.content;
+    _send(
+      AssistantBubbleDialogueMessage(
+        text: content is AssistantDialogueBubble ? content.text : '',
+      ),
+    );
+  }
+
+  void _onTheme() {
+    _send(
+      AssistantThemeMessage(
+        theme: _currentTheme(),
+        locale: AssistantIpcLocale.fromLocale(_assistantLocale()),
+      ),
+    );
+  }
+
+  AssistantIpcTheme _currentTheme() {
+    final mode = appTheme.mode;
+    final brightness = switch (mode) {
+      ThemeMode.dark => Brightness.dark,
+      ThemeMode.light => Brightness.light,
+      ThemeMode.system =>
+        WidgetsBinding.instance.platformDispatcher.platformBrightness,
+    };
+    return AssistantIpcTheme(
+      brightness: brightness,
+      accentColor: appTheme.color.normal.toARGB32(),
+    );
   }
 
   Locale _assistantLocale() {
@@ -578,72 +533,80 @@ class AssistantWindow {
         );
   }
 
-  /// Close the window and unload the character. Safe to call more than once.
-  /// The character plays its exit envelope before the view unmounts, so the
-  /// window stays up until the sheep has faded out.
+  @override
+  void didChangePlatformBrightness() => _onTheme();
+
+  @override
+  void didChangeLocales(List<Locale>? locales) => _onTheme();
+
+  void _send(AssistantHostMessage message) {
+    final child = _child;
+    if (child == null || _childExited) return;
+    try {
+      child.stdin.writeln(encodeAssistantIpcLine(message.toJson()));
+    } on Object catch (error) {
+      warn$('Could not write to the assistant process: $error');
+    }
+  }
+
+  /// Close the assistant and unload the character. Safe to call more than
+  /// once. The child plays its exit envelope and leaves cleanly; a child that
+  /// does not exit within [exitTimeout] is killed.
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
     if ($assistantWindow == this) $assistantWindow = null;
 
-    _bubble.hide();
-    _bubble.removeListener(_onBubbleChanged);
-    _groove?.dispose();
-    _announcer?.dispose();
+    _playbackTimer?.cancel();
     _announceSetting?.cancel();
     _skinSetting?.cancel();
-    _commandFrames?.cancel();
-    final nativeWindow = _nativeWindow;
-    final listener = _nativeListener;
-    if (nativeWindow != null && listener != null) {
-      nativeWindow.removeListener(listener);
-    }
+    _characterFrames?.cancel();
+    _characterEvents?.cancel();
+    _childStdout?.cancel();
+    _childStderr?.cancel();
+    status.removeListener(_onStatus);
+    appTheme.removeListener(_onTheme);
+    WidgetsBinding.instance.removeObserver(this);
+    _groove?.dispose();
+    _announcer?.dispose();
+    _dialogueBubble.removeListener(_onDialogueChanged);
+    _dialogueBubble.dispose();
 
     final character = _character;
     _character = null;
-    final controller = _controller;
-    _controller = null;
-    _nativeWindow = null;
+    final child = _child;
+    _child = null;
     try {
       await character?.hide();
-      // Let the exit envelope land (the Hide event travels back over the
-      // signal stream) before the view unmounts and the window goes away.
-      await Future<void>.delayed(
-        kAssistantPresenceDuration + const Duration(milliseconds: 40),
+    } on Object catch (error) {
+      warn$('Could not hide the desktop assistant: $error');
+    }
+    if (child != null && !_childExited) {
+      _sendTo(
+        child,
+        const AssistantCharacterEventMessage(
+          kind: AssistantCharacterEventKind.hide,
+        ),
       );
-      await Characters().unload(_characterName);
+      _sendTo(child, const AssistantShutdownMessage());
+      try {
+        await child.exitCode.timeout(exitTimeout);
+      } on TimeoutException {
+        child.kill();
+      }
+    }
+    try {
+      await unloadCharacter(_characterName);
     } on Object catch (error) {
       warn$('Could not unload the desktop assistant: $error');
     }
-    // Drop the side view and let the tree unmount it before the controller
-    // destroys the native window at the end.
-    $assistantWindowHost.detach();
-    await WidgetsBinding.instance.endOfFrame;
-    _bubble.dispose();
-    _skin.dispose();
-    // Destroy the overlay role before the window: GDK destroys the surface on
-    // destroy without an unmap first, and a surface destroyed before its role
-    // object is a protocol error that kills the whole Wayland connection.
-    if (_layerShell) {
-      await AssistantLayerShell.detach(_layerHandle);
+  }
+
+  void _sendTo(AssistantChildProcess child, AssistantHostMessage message) {
+    try {
+      child.stdin.writeln(encodeAssistantIpcLine(message.toJson()));
+    } on Object catch (error) {
+      warn$('Could not write to the assistant process: $error');
     }
-    controller?.destroy();
   }
-}
-
-/// The assistant window's lifecycle delegate. Closing the assistant window dismisses the
-/// assistant and releases its groove, announcer and bubble.
-class _AssistantWindowDelegate extends WindowControllerDelegate {
-  final void Function() onClose;
-
-  _AssistantWindowDelegate({required this.onClose});
-
-  @override
-  void onWindowCloseRequested(WindowController controller) {
-    onClose();
-  }
-}
-
-extension on native.Rectangle {
-  Rect toRect() => Rect.fromLTWH(x, y, width, height);
 }

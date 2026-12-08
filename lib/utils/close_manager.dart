@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,7 @@ import 'package:flutter_window_close/flutter_window_close.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../constants/configurations.dart';
+import '../widgets/assistant/assistant_window.dart';
 import 'platform.dart';
 import 'settings_manager.dart';
 
@@ -64,6 +66,7 @@ class CloseManager {
     if (!kIsWeb &&
         (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       forceClose = true;
+      unawaited($assistantWindow?.dispose());
       appWindow.close();
     }
   }
