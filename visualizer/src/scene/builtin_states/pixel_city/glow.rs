@@ -76,9 +76,9 @@ pub struct Glow {
     /// column of texels (`y = 2k`), so the hot loops never call `exp`.
     across_w: [[f32; 2 * HALO_ACROSS + 2]; 11],
     down_w: [[f32; 2 * HALO_DOWN + 1]; 11],
-    /// One texel row, per art column: the sum of its two art rows, padded by
-    /// repeating the edge columns.
-    sum: Vec<f32>,
+    /// One texel-row sum scratch per pool worker for the tail downsample: the
+    /// sum of a texel's two art rows, padded by repeating the edge columns.
+    sums: Vec<Vec<f32>>,
     /// The halo after the row pass: the winning light's strength, colour and
     /// sigma per texel, and its `(k, j)` read order key so a tie keeps the
     /// first read, exactly as the prototype's strict `>` does.
@@ -160,7 +160,7 @@ impl Glow {
             blurs: std::array::from_fn(|_| BoxBlur::with_level(level)),
             across_w,
             down_w,
-            sum: Vec::new(),
+            sums: Vec::new(),
             hmax: Vec::new(),
             hrgb: Planes::default(),
             hsig: Vec::new(),
@@ -205,24 +205,35 @@ impl Glow {
         self.tail.resize(hw, hh);
         // texel tx starts at padded column 2 tx; the tail reads one texel each way
         let sum_left = ox;
-        self.sum.resize(2 * hw, 0.0);
-        for k in 0..3 {
-            let src = &light.c[k];
-            for ty in 0..hh {
+        // Each texel row is independent; spread the downsample over row bands,
+        // each worker padding its own sum scratch.
+        let (bands, chunk) = pool.row_bands(hh);
+        let mut sums = std::mem::take(&mut self.sums);
+        sums.resize_with(bands, Vec::new);
+        let light_c = [&light.c[0][..], &light.c[1][..], &light.c[2][..]];
+        let mut work: Vec<_> = sums.iter_mut().zip(self.tail.bands_mut(chunk)).collect();
+        pool.par_rows(&mut work, hh, |_, (sum, out), ty0, ty1| {
+            sum.resize(2 * hw, 0.0);
+            for ty in ty0..ty1 {
                 let y0 = row(2 * ty as isize - oy as isize);
                 let y1 = row(2 * ty as isize - oy as isize + 1);
-                let (r0, r1) = (&src[y0 * w..(y0 + 1) * w], &src[y1 * w..(y1 + 1) * w]);
-                // the tail spreads the mean of each texel's four art pixels
-                for ((o, a), b) in self.sum[sum_left..sum_left + w].iter_mut().zip(r0).zip(r1) {
-                    *o = a + b;
-                }
-                pad_edges(&mut self.sum, sum_left, w);
-                let mean = &mut self.tail.c[k][ty * hw..(ty + 1) * hw];
-                for (m, p) in mean.iter_mut().zip(self.sum.as_chunks::<2>().0) {
-                    *m = (p[0] + p[1]) * 0.25;
+                let mean_row = (ty - ty0) * hw;
+                for k in 0..3 {
+                    let src = light_c[k];
+                    let (r0, r1) = (&src[y0 * w..(y0 + 1) * w], &src[y1 * w..(y1 + 1) * w]);
+                    // the tail spreads the mean of each texel's four art pixels
+                    for ((o, a), b) in sum[sum_left..sum_left + w].iter_mut().zip(r0).zip(r1) {
+                        *o = a + b;
+                    }
+                    pad_edges(sum, sum_left, w);
+                    let mean = &mut out[k][mean_row..mean_row + hw];
+                    for (m, p) in mean.iter_mut().zip(sum.as_chunks::<2>().0) {
+                        *m = (p[0] + p[1]) * 0.25;
+                    }
                 }
             }
-        }
+        });
+        self.sums = sums;
         let mut blurs = std::mem::take(&mut self.blurs);
         let tail = &mut self.tail;
         let mut work: Vec<_> = blurs.iter_mut().zip(tail.c.each_mut()).collect();
@@ -244,75 +255,92 @@ impl Glow {
         self.hrgb.resize(hw, hh);
         self.hmax.fill(0.0);
         self.hkey.fill(u8::MAX);
-        for ty in 0..hh {
-            let y0 = row(2 * ty as isize - oy as isize);
-            let y1 = row(2 * ty as isize - oy as isize + 1);
-            for (j, yy) in [y0, y1].into_iter().enumerate() {
-                let base = yy * w;
-                let [r0, r1, r2] = [
-                    &light.c[0][base..base + w],
-                    &light.c[1][base..base + w],
-                    &light.c[2][base..base + w],
-                ];
-                let sig = &sigma[base..base + w];
-                for ax in 0..w {
-                    let mc = r0[ax].max(r1[ax]).max(r2[ax]);
-                    if mc <= 0.0 {
-                        continue;
-                    }
-                    let sg = sig[ax];
-                    let weights = &self.across_w[sg as usize];
-                    let (tx0, tx1) = if w == 1 {
-                        (0, hw - 1)
-                    } else if ax == 0 {
-                        (0, ((HALO_ACROSS + ox) / 2).min(hw - 1))
-                    } else if ax == w - 1 {
-                        (
-                            ((w as i32 - HALO_ACROSS as i32 - 1 + ox as i32) / 2).max(0) as usize,
-                            hw - 1,
-                        )
-                    } else {
-                        let lo = (ax as i32 - HALO_ACROSS as i32 + ox as i32) / 2;
-                        let hi = (ax + HALO_ACROSS + ox) / 2;
-                        (lo.max(0) as usize, hi.min(hw - 1))
-                    };
-                    for tx in tx0..=tx1 {
-                        let a = 2 * tx as i32 - ox as i32;
-                        let d = ax as i32 - a;
-                        let (k_lo, k_hi) = if w == 1 {
-                            (-(HALO_ACROSS as i32), HALO_ACROSS as i32 + 1)
+        let across_w = &self.across_w;
+        let light_c = [&light.c[0][..], &light.c[1][..], &light.c[2][..]];
+        let (_, chunk) = pool.row_bands(hh);
+        let mut work: Vec<_> = self
+            .hmax
+            .chunks_mut(chunk * hw)
+            .zip(self.hkey.chunks_mut(chunk * hw))
+            .zip(self.hsig.chunks_mut(chunk * hw))
+            .zip(self.hrgb.bands_mut(chunk))
+            .map(|(((hmax, hkey), hsig), hrgb)| (hmax, hkey, hsig, hrgb))
+            .collect();
+        pool.par_rows(&mut work, hh, |_, (hmax, hkey, hsig, hrgb), ty0, ty1| {
+            for ty in ty0..ty1 {
+                let y0 = row(2 * ty as isize - oy as isize);
+                let y1 = row(2 * ty as isize - oy as isize + 1);
+                let trow = (ty - ty0) * hw;
+                for (j, yy) in [y0, y1].into_iter().enumerate() {
+                    let base = yy * w;
+                    let [r0, r1, r2] = [
+                        &light_c[0][base..base + w],
+                        &light_c[1][base..base + w],
+                        &light_c[2][base..base + w],
+                    ];
+                    let sig = &sigma[base..base + w];
+                    for ax in 0..w {
+                        let mc = r0[ax].max(r1[ax]).max(r2[ax]);
+                        if mc <= 0.0 {
+                            continue;
+                        }
+                        let sg = sig[ax];
+                        let weights = &across_w[sg as usize];
+                        let (tx0, tx1) = if w == 1 {
+                            (0, hw - 1)
                         } else if ax == 0 {
-                            (-(HALO_ACROSS as i32), d.min(HALO_ACROSS as i32 + 1))
+                            (0, ((HALO_ACROSS + ox) / 2).min(hw - 1))
                         } else if ax == w - 1 {
-                            (d.max(-(HALO_ACROSS as i32)), HALO_ACROSS as i32 + 1)
+                            (
+                                ((w as i32 - HALO_ACROSS as i32 - 1 + ox as i32) / 2).max(0)
+                                    as usize,
+                                hw - 1,
+                            )
                         } else {
-                            (d, d)
+                            let lo = (ax as i32 - HALO_ACROSS as i32 + ox as i32) / 2;
+                            let hi = (ax + HALO_ACROSS + ox) / 2;
+                            (lo.max(0) as usize, hi.min(hw - 1))
                         };
-                        // the read of this pixel with the largest weight,
-                        // smallest k on the equal-weight tie at k = 0 and 1
-                        let k = if k_lo <= 0 && 0 <= k_hi {
-                            0
-                        } else if k_lo <= 1 && 1 <= k_hi {
-                            1
-                        } else if k_hi < 0 {
-                            k_hi
-                        } else {
-                            k_lo
-                        };
-                        let wt = weights[(k + HALO_ACROSS as i32) as usize];
-                        let cm = mc * wt;
-                        let key = ((k + HALO_ACROSS as i32) * 2 + j as i32) as u8;
-                        let ti = ty * hw + tx;
-                        if cm > self.hmax[ti] || (cm == self.hmax[ti] && key < self.hkey[ti]) {
-                            self.hmax[ti] = cm;
-                            self.hkey[ti] = key;
-                            self.hsig[ti] = sg;
-                            self.hrgb.set(ti, [r0[ax] * wt, r1[ax] * wt, r2[ax] * wt]);
+                        for tx in tx0..=tx1 {
+                            let a = 2 * tx as i32 - ox as i32;
+                            let d = ax as i32 - a;
+                            let (k_lo, k_hi) = if w == 1 {
+                                (-(HALO_ACROSS as i32), HALO_ACROSS as i32 + 1)
+                            } else if ax == 0 {
+                                (-(HALO_ACROSS as i32), d.min(HALO_ACROSS as i32 + 1))
+                            } else if ax == w - 1 {
+                                (d.max(-(HALO_ACROSS as i32)), HALO_ACROSS as i32 + 1)
+                            } else {
+                                (d, d)
+                            };
+                            // the read of this pixel with the largest weight,
+                            // smallest k on the equal-weight tie at k = 0 and 1
+                            let k = if k_lo <= 0 && 0 <= k_hi {
+                                0
+                            } else if k_lo <= 1 && 1 <= k_hi {
+                                1
+                            } else if k_hi < 0 {
+                                k_hi
+                            } else {
+                                k_lo
+                            };
+                            let wt = weights[(k + HALO_ACROSS as i32) as usize];
+                            let cm = mc * wt;
+                            let key = ((k + HALO_ACROSS as i32) * 2 + j as i32) as u8;
+                            let ti = trow + tx;
+                            if cm > hmax[ti] || (cm == hmax[ti] && key < hkey[ti]) {
+                                hmax[ti] = cm;
+                                hkey[ti] = key;
+                                hsig[ti] = sg;
+                                hrgb[0][ti] = r0[ax] * wt;
+                                hrgb[1][ti] = r1[ax] * wt;
+                                hrgb[2][ti] = r2[ax] * wt;
+                            }
                         }
                     }
                 }
             }
-        }
+        });
 
         // Halo pass 2: each texel row gathers the row-pass winners within
         // reach down its columns, weighted by the sigma they carry; the
@@ -326,32 +354,51 @@ impl Glow {
         for ch in &mut self.halo.c {
             ch.fill(0.0);
         }
-        for ty in 0..hh {
-            let t0 = ty.saturating_sub(HALO_DOWN);
-            let t1 = (ty + HALO_DOWN).min(hh - 1);
-            for t in t0..=t1 {
-                let k = t as i32 - ty as i32;
-                let key = (k + HALO_DOWN as i32) as u8;
-                let wi = (k + HALO_DOWN as i32) as usize;
-                let si = t * hw;
-                let di = ty * hw;
-                for tx in 0..hw {
-                    let mc = self.hmax[si + tx];
-                    if mc <= 0.0 {
-                        continue;
-                    }
-                    let wt = self.down_w[self.hsig[si + tx] as usize][wi];
-                    let cm = mc * wt;
-                    let d = di + tx;
-                    if cm > self.vmax[d] || (cm == self.vmax[d] && key < self.vkey[d]) {
-                        self.vmax[d] = cm;
-                        self.vkey[d] = key;
-                        let m = self.hrgb.get(si + tx);
-                        self.halo.set(d, [m[0] * wt, m[1] * wt, m[2] * wt]);
+        let hmax = &self.hmax[..];
+        let hsig = &self.hsig[..];
+        let hrgb = [
+            &self.hrgb.c[0][..],
+            &self.hrgb.c[1][..],
+            &self.hrgb.c[2][..],
+        ];
+        let down_w = &self.down_w;
+        let (_, chunk) = pool.row_bands(hh);
+        let mut work: Vec<_> = self
+            .vmax
+            .chunks_mut(chunk * hw)
+            .zip(self.vkey.chunks_mut(chunk * hw))
+            .zip(self.halo.bands_mut(chunk))
+            .map(|((vmax, vkey), halo)| (vmax, vkey, halo))
+            .collect();
+        pool.par_rows(&mut work, hh, |_, (vmax, vkey, halo), ty0, ty1| {
+            for ty in ty0..ty1 {
+                let t0 = ty.saturating_sub(HALO_DOWN);
+                let t1 = (ty + HALO_DOWN).min(hh - 1);
+                let drow = (ty - ty0) * hw;
+                for t in t0..=t1 {
+                    let k = t as i32 - ty as i32;
+                    let key = (k + HALO_DOWN as i32) as u8;
+                    let wi = (k + HALO_DOWN as i32) as usize;
+                    let si = t * hw;
+                    for tx in 0..hw {
+                        let mc = hmax[si + tx];
+                        if mc <= 0.0 {
+                            continue;
+                        }
+                        let wt = down_w[hsig[si + tx] as usize][wi];
+                        let cm = mc * wt;
+                        let d = drow + tx;
+                        if cm > vmax[d] || (cm == vmax[d] && key < vkey[d]) {
+                            vmax[d] = cm;
+                            vkey[d] = key;
+                            halo[0][d] = hrgb[0][si + tx] * wt;
+                            halo[1][d] = hrgb[1][si + tx] * wt;
+                            halo[2][d] = hrgb[2][si + tx] * wt;
+                        }
                     }
                 }
             }
-        }
+        });
 
         self.field.resize(hw, hh);
         self.dens.resize(hw * hh, 0.0);
