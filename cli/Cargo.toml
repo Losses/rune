@@ -13,6 +13,7 @@ futures = "0.3.30"
 rodio = { version = "0.23.0", features = ["symphonia-all"] }
 tokio = { version = "1.44.2", features = ["rt-multi-thread", "macros"] }
 database = { path = "../database" }
+semantic-tone = { path = "../semantic-tone" }
 metadata = { path = "../metadata" }
 analysis = { path = "../analysis" }
 playback = { path = "../playback" }
