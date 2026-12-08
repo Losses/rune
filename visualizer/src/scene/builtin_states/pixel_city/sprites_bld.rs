@@ -138,9 +138,10 @@ pub fn style_house(
             && (row == 2 || row == 3 || row == 8 || row == 9)
             && !(f == F_LEFT && c <= 4 && row < 4);
         if win {
-            let wid = c / 4 + row * 3;
+            let wid = (c - 1) / 4 + (row / 5) * 13;
+            let core = (c - 1) % 4 == 0 && (row == 2 || row == 8);
             return if ctx.win_lit(s, f, wid) {
-                win_col(s, f, wid, 3)
+                win_col(s, f, wid, if core { 4 } else { 3 })
             } else {
                 p_col(R_GLASS, ws + i32::from(row == 3 || row == 9))
             };
@@ -192,13 +193,25 @@ pub fn style_house(
             return p_col(R_WOOD, if f == F_LEFT { 1 } else { 0 }); // timber frame
         }
         if f == F_LEFT && row < h - 1 && (5..=10).contains(&c) {
+            if row == 2 || (c & 1) == 0 {
+                return if ctx.night > 0.4 {
+                    p_col(R_WOOD, 1)
+                } else {
+                    p_col(R_OUT, 1)
+                };
+            }
             return if ctx.night > 0.4 {
-                p_col(R_LIGHT, 2)
-            } else if row == 2 || (c & 1) == 0 {
-                p_col(R_OUT, 1)
+                p_col(R_LIGHT, if row == 1 || row == 3 { 4 } else { 3 })
             } else {
                 p_col(R_CREAM, 4)
             }; // shoji
+        }
+        if f == F_RIGHT && (2..=3).contains(&c) && (2..=3).contains(&row) {
+            return if ctx.win_lit(s, f, 1) {
+                win_col(s, f, 1, if c == 2 && row == 2 { 4 } else { 3 })
+            } else {
+                p_col(R_WOOD, 0)
+            };
         }
         return p_col(R_WHITE, if f == F_LEFT { 3 } else { 2 });
     }
@@ -242,8 +255,9 @@ pub fn style_house(
             if f == F_LEFT && row < 4 && (4..=5).contains(&c) {
                 return p_col(R_LACQ, 2);
             }
-            return if ctx.win_lit(s, f, c) && row > 1 {
-                win_col(s, f, c, 2)
+            let bay = c / 3;
+            return if row >= 2 && row <= h - 2 && ctx.win_lit(s, f, bay) {
+                win_col(s, f, bay, if row == 3 && (c % 3) == 1 { 4 } else { 3 })
             } else {
                 p_col(R_CREAM, if f == F_LEFT { 2 } else { 1 })
             };
@@ -277,9 +291,10 @@ pub fn style_house(
             return TR;
         }
         let lg = add_f(fpt(4.0, 0.0), (-3.0, 4.0));
-        if (p.0 - lg.0).hypot((p.1 - lg.1) * 0.8) < 1.3 {
+        let ld = (p.0 - lg.0).hypot((p.1 - lg.1) * 0.8);
+        if ld < 1.3 {
             return if ctx.night > 0.35 {
-                p_col(R_SIGR, 3)
+                p_col(R_SIGR, if ld < 0.7 { 4 } else { 3 })
             } else {
                 p_col(R_LACQ, 3)
             };
@@ -743,7 +758,7 @@ pub fn style_row(
             } else if style == ST_CYBER {
                 R_NEON
             } else {
-                R_FYEL
+                R_LIGHT
             };
             let (f, fc) = i_box(qa.0 + 1, qa.1 - 6, 1, 1, (h - 8).max(4));
             if f == F_LEFT && w >= 2 {
@@ -778,15 +793,22 @@ pub fn style_row(
                             if f == F_LEFT { 3 } else { 2 },
                         );
                     }
+                    if c == 0 {
+                        return p_col(wall, ws);
+                    }
                     return if ctx.night > 0.3 {
-                        p_col(R_LIGHT, 2)
+                        p_col(R_LIGHT, if row == 2 { 3 } else { 2 })
                     } else {
                         p_col(R_GLASS, ws + 1)
                     };
                 }
                 if (row % 3) != 0 && c > 0 && c < len - 2 && (c & 1) == 1 {
-                    return if ctx.win_lit(us, f, c + row) {
-                        p_col(if style == ST_CYBER { R_NEONC } else { R_LIGHT }, 3)
+                    let wid = c + (row / 3) * 17;
+                    return if ctx.win_lit(us, f, wid) {
+                        p_col(
+                            if style == ST_CYBER { R_NEONC } else { R_LIGHT },
+                            if (row % 3) == 1 { 4 } else { 3 },
+                        )
                     } else {
                         p_col(R_GLASS, ws)
                     };
@@ -842,23 +864,28 @@ pub fn style_row(
                     return p_col(R_GOLD, if (c & 1) == 0 { 4 } else { 3 }); // sign board
                 }
                 if row < 4 {
+                    if row == 0 && (c & 1) == 0 {
+                        return p_col(R_WOOD, 1);
+                    }
                     return if ctx.night > 0.3 {
-                        p_col(R_LIGHT, 2)
+                        p_col(R_LIGHT, if row == 2 { 4 } else { 3 })
                     } else {
                         p_col(R_WOOD, if (c & 1) == 0 { 2 } else { 1 })
                     };
                 }
-                return if ctx.win_lit(us, f, c) {
-                    win_col(us, f, c, 3)
+                let bay = c / 2;
+                return if row <= h - 2 && ctx.win_lit(us, f, bay) {
+                    win_col(us, f, bay, if row == 6 && (c & 1) == 1 { 4 } else { 3 })
                 } else {
                     p_col(R_CREAM, if f == F_LEFT { 3 } else { 2 })
                 };
             }
             let f0 = fpt(w as f32 * 0.5, 0.0);
             let lg = ((q.0 - qa.0) as f32 + f0.0, (q.1 - qa.1) as f32 + f0.1 + 3.5);
-            if (p.0 - lg.0).hypot((p.1 - lg.1) * 0.8) < 1.2 {
+            let ld = (p.0 - lg.0).hypot((p.1 - lg.1) * 0.8);
+            if ld < 1.2 {
                 return if ctx.night > 0.35 {
-                    p_col(R_SIGR, 3)
+                    p_col(R_SIGR, if ld < 0.65 { 4 } else { 3 })
                 } else {
                     p_col(R_LACQ, 3)
                 };
@@ -1020,7 +1047,7 @@ fn style_facade(
             let sign = if (s & 1) != 0 {
                 R_NEON
             } else if (s & 2) != 0 {
-                R_FYEL
+                R_LIGHT
             } else {
                 R_NEONC
             };
@@ -1180,8 +1207,10 @@ pub fn draw_school(
         && ((c - 1) % 3) <= 1
         && ((2..=3).contains(&row) || (7..=9).contains(&row));
     if win {
-        return if ctx.win_lit(s, f, c + row * 7) {
-            win_col(s, f, c + row * 7, 3)
+        let wid = (c - 1) / 3 + (row / 5) * 17;
+        let core = (c - 1) % 3 == 0 && (row == 2 || row == 8);
+        return if ctx.win_lit(s, f, wid) {
+            win_col(s, f, wid, if core { 4 } else { 3 })
         } else {
             p_col(R_GLASS, ws + i32::from((c - 1) % 3 == 0))
         };
@@ -1246,29 +1275,40 @@ pub fn draw_hospital(
     // red cross high on the left face
     let cx = len / 2;
     let cy = h - 6;
-    if ((c - cx).abs() <= 1 && (row - cy).abs() <= 3)
-        || ((row - cy).abs() <= 1 && (c - cx).abs() <= 3)
+    if f == F_LEFT
+        && (((c - cx).abs() <= 1 && (row - cy).abs() <= 3)
+            || ((row - cy).abs() <= 1 && (c - cx).abs() <= 3))
     {
         return p_col(
-            if f == F_LEFT { R_FRED } else { R_SIGR },
+            if ctx.night > 0.3 { R_SIGR } else { R_FRED },
             if ctx.night > 0.3 { 4 } else { 3 },
         );
     }
     if row < 4 {
+        if c == 0 || (c % 3) == 0 {
+            return p_col(R_WHITE, ws);
+        }
         return if ctx.night > 0.3 {
-            p_col(R_LIGHT, 2)
+            p_col(R_LIGHT, if row == 2 { 3 } else { 2 })
         } else {
             p_col(R_GLASS, ws + 1)
         };
     }
-    if (row % 4) >= 1 && (row % 4) <= 2 && c >= 1 && c < len - 2 {
-        return if ctx.win_lit(s, f, c + row) {
-            p_col(R_LED, 3)
+    if (row % 4) >= 1 && (row % 4) <= 2 && c >= 1 && c < len - 2 && ((c - 1) % 3) <= 1 {
+        let wid = (c - 1) / 3 + (row / 4) * 19;
+        return if ctx.win_lit(s, f, wid) {
+            let cool = (pcg(s ^ (wid as u32).wrapping_mul(2654435761)) & 1) == 0;
+            let sh = if (c - 1) % 3 == 0 && (row % 4) == 1 {
+                4
+            } else {
+                3
+            };
+            p_col(if cool { R_LED } else { R_LIGHT }, sh)
         } else {
-            p_col(R_GLASS2, ws + 1)
+            p_col(R_GLASS2, ws)
         };
     }
-    p_col(R_WHITE, ws + 1)
+    p_col(R_WHITE, ws)
 }
 
 /// Fire station: red doors under a hose tower.
@@ -1397,8 +1437,18 @@ pub fn draw_police(
         && c >= 1
         && c < len - 2
     {
-        return if ctx.win_lit(s, f, c + row) {
-            win_col(s, f, c + row, 3)
+        let wid = (c - 1) / 3 + (row / 5) * 17;
+        return if ctx.win_lit(s, f, wid) {
+            win_col(
+                s,
+                f,
+                wid,
+                if (c - 1) % 3 == 0 && (row == 2 || row == 8) {
+                    4
+                } else {
+                    3
+                },
+            )
         } else {
             p_col(R_GLASS, ws)
         };
@@ -1714,7 +1764,7 @@ pub fn draw_station(
         let sc = if style == ST_CYBER {
             R_NEONC
         } else if style == ST_TOKYO {
-            R_FBLU
+            if ctx.night > 0.3 { R_LED } else { R_FBLU }
         } else if style == ST_CHINA {
             R_GOLD
         } else {
@@ -1743,7 +1793,7 @@ pub fn draw_station(
         return if ctx.win_lit(s, f, c) {
             win_col(s, f, c, 3)
         } else {
-            p_col(if style == ST_CYBER { R_NEON } else { R_GLASS }, ws)
+            p_col(if style == ST_CYBER { R_GLASSD } else { R_GLASS }, ws)
         };
     }
     if style == ST_CHINA && (c % 3) == 0 {
@@ -1798,7 +1848,7 @@ pub fn draw_hangar(
                 return p_col(R_WHITE, 3);
             }
             return if ctx.night > 0.3 {
-                p_col(R_LIGHT, 1)
+                p_col(R_LIGHT, 2)
             } else {
                 p_col(R_OUT, 2)
             };
@@ -1870,7 +1920,7 @@ fn win_at(style: u8, c: i32, r_abs: i32, len: i32, fl: i32) -> (i32, i32, i32) {
         if r_abs % fl == 0 {
             return (-1, 0, 0);
         }
-        return ((c / 3) * 97 + r_abs / fl, (c % 3) - 1, r_abs % fl);
+        return ((c / 3) * 97 + r_abs / fl, (c % 3) - 1, (r_abs % fl) - 1);
     }
     if style == W_CURTAIN {
         if c > len - 2 {
@@ -1882,7 +1932,11 @@ fn win_at(style: u8, c: i32, r_abs: i32, len: i32, fl: i32) -> (i32, i32, i32) {
         if r_abs % fl == 0 {
             return (-1, 0, 0);
         }
-        return ((c / 4) * 97 + r_abs / fl, c % 4, r_abs % fl);
+        return (
+            (c / 4) * 97 + r_abs / fl,
+            if c == 0 { 0 } else { (c % 4) - 1 },
+            (r_abs % fl) - 1,
+        );
     }
     if style == W_ARCH {
         if c < 1 || c > len - 3 {
@@ -1931,7 +1985,7 @@ fn ground_floor(
         }
         return p_col(b.wall, sh - 1);
     }
-    const AW_R: [usize; 5] = [R_FRED, R_COPPER, R_ROOFB, R_YELLOW, R_NEON];
+    const AW_R: [usize; 5] = [R_FRED, R_COPPER, R_ROOFB, R_YELLOW, R_PINK];
     let aw = si(s, 101, 5);
     if (r == 4 || r == 5) && c >= 1 && c <= len - 2 {
         let st = ((c >> 1) & 1) == 0;
@@ -2018,10 +2072,11 @@ fn facade(
     }
     if b.win == W_CURTAIN || b.win == W_VERT {
         let streak = (c + r_abs * 2 + (s & 15) as i32) % 19;
+        let pane_nl = i32::from(nl > 0 && ws == 1);
         if streak < 2 {
-            return p_col(g, ws + 2 + nl);
+            return p_col(g, ws + 1 + pane_nl);
         }
-        return p_col(g, ws + i32::from(wy == 1) + nl);
+        return p_col(g, ws + i32::from(wy == 0) + pane_nl);
     }
     if b.win == W_RIBBON {
         return p_col(g, ws + i32::from(wy == 0) + nl);
@@ -2660,9 +2715,9 @@ pub fn draw_townhouse(
             } else {
                 let cc = (c - 1) % 4;
                 if c >= 1 && c <= len - 3 && cc <= 1 && (row % 5) >= 2 && (row % 5) <= 3 {
-                    let wid = row / 5 + c * 3;
+                    let wid = (row / 5) * 17 + (c - 1) / 4;
                     if ctx.win_lit(us, f, wid) {
-                        return win_col(us, f, wid, 3);
+                        return win_col(us, f, wid, if cc == 0 && (row % 5) == 2 { 4 } else { 3 });
                     }
                     return p_col(R_GLASS, ws);
                 }

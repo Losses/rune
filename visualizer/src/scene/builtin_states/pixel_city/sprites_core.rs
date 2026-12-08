@@ -228,7 +228,7 @@ pub fn win_col(s: u32, face: i32, id: i32, sh: i32) -> i32 {
     if r < 0.20 {
         p_col(R_LED, sh)
     } else if r < 0.34 {
-        p_col(R_LIGHT, (sh - 1).max(1))
+        p_col(R_LIGHT, (sh - 1).max(2))
     } else {
         p_col(R_LIGHT, sh)
     }
