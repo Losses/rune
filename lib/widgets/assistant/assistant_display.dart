@@ -1,12 +1,11 @@
 import 'dart:ui';
 
-/// One monitor's geometry, cached so the UI isolate never reads GDK itself.
+/// One monitor's geometry, cached so placement math never reads the platform.
 ///
-/// On Linux the runner reads these on the GTK main thread (the layer shell's
-/// `display_info` method); calling GDK from the UI isolate would race the
-/// platform thread's Wayland connection and wedge the whole app. The rects here
-/// are already in native pixels; [scale] converts the window's logical layout to
-/// native.
+/// Every runner reports monitors over the assistant channel in logical pixels
+/// plus a scale factor (ten doubles per monitor, see [fromFlat]); the rects
+/// here are those logical rects multiplied by [scale], i.e. native pixels.
+/// [scale] converts the window's logical layout to native the same way.
 class AssistantDisplay {
   final Rect nativeBounds;
   final Rect nativeWorkArea;

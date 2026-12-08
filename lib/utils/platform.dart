@@ -64,7 +64,7 @@ bool get isMobile {
 }
 
 /// The kiosk's flutter-pi runs on DRM without a display server and has no
-/// window; nativeapi's symbols only exist in a desktop process.
+/// window; a second assistant window needs a desktop display server.
 bool get isHeadlessLinux {
   if (kIsWeb || !Platform.isLinux) return false;
   final env = Platform.environment;

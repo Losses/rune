@@ -15,6 +15,11 @@ const double kAssistantBubbleTipGap = 4;
 /// bubble opens or the window appears.
 const Size kAssistantOverlaySize = Size(340, 360);
 
+/// The content size of the assistant window, in logical pixels. The sheep's canvas
+/// (see kBellamyCanvasWidth) is drawn into this box; the window itself is transparent
+/// around it.
+const Size kAssistantWindowSize = Size(240, 220);
+
 /// Where the character and its bubble sit inside the fixed assistant window, in
 /// logical pixels. The character keeps the bottom; the bubble's tail tip rests
 /// just above the head, and [tailTipX] carries the head's x so the tail aims at

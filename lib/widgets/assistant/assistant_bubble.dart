@@ -1,26 +1,16 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
-import '../../bindings/bindings.dart';
-import '../../providers/status.dart';
-import '../../utils/api/get_liked.dart';
-import '../../utils/api/play_mode.dart';
-import '../../utils/api/play_next.dart';
-import '../../utils/api/play_pause.dart';
-import '../../utils/api/play_play.dart';
-import '../../utils/api/play_previous.dart';
-import '../../utils/api/set_liked.dart';
+import '../../bindings/bindings.dart' show PlaybackMode, PlaybackState;
 import '../../utils/l10n.dart';
-import '../../utils/playing_item.dart';
-import '../../utils/process_cover_art_path.dart';
-import '../../utils/rune_log.dart';
 import '../ax_reveal/ax_reveal.dart';
 import '../playback_controller/playback_mode_button.dart';
 import 'assistant_bounds.dart';
+import 'assistant_ipc.dart';
+import 'assistant_playback.dart';
 
 /// What the assistant's bubble shows. One mechanism opens, sizes and dismisses all
 /// of them: the media card, the dialogue and the options.
@@ -530,7 +520,8 @@ class _SquareMarker extends StatelessWidget {
 
 /// The now-playing content inside the shared speech shell: cover at the left,
 /// the title and artist, the position bar and the transport row at the right.
-/// Text and accents read the Fluent theme so the card matches the app.
+/// Everything reads the playback model the main process forwards; the cover
+/// path is already a local file.
 class _MediaCard extends StatelessWidget {
   final AssistantMediaBubble media;
   final VoidCallback? onDismiss;
@@ -539,12 +530,13 @@ class _MediaCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final status = context.watch<PlaybackStatusProvider>().playbackStatus;
+    final playback = context.watch<AssistantPlaybackModel>();
+    final status = playback.snapshot;
     final title = status.title;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SizedBox(width: 108, child: _Cover(path: status.coverArtPath)),
+        SizedBox(width: 108, child: _Cover(path: status.coverArtLocalPath)),
         const SizedBox(width: 12),
         SizedBox(
           width: 168,
@@ -584,6 +576,7 @@ class _MediaCard extends StatelessWidget {
               const SizedBox(height: 6),
               _TransportRow(
                 status: status,
+                playback: playback,
                 media: media,
                 onDismiss: onDismiss,
               ),
@@ -602,59 +595,20 @@ String _clock(double seconds) {
   return '$minutes:${rest.toString().padLeft(2, '0')}';
 }
 
-class _Cover extends StatefulWidget {
+/// The cover the main process already resolved to a local file.
+class _Cover extends StatelessWidget {
   final String? path;
 
   const _Cover({required this.path});
 
   @override
-  State<_Cover> createState() => _CoverState();
-}
-
-class _CoverState extends State<_Cover> {
-  String? _local;
-  int _generation = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _resolve();
-  }
-
-  @override
-  void didUpdateWidget(covariant _Cover oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path) _resolve();
-  }
-
-  Future<void> _resolve() async {
-    final generation = ++_generation;
-    final path = widget.path;
-    if (path == null || path.isEmpty) {
-      if (mounted) setState(() => _local = null);
-      return;
-    }
-    try {
-      final local = await processCoverArtPath(path);
-      if (mounted && generation == _generation) {
-        setState(() => _local = local);
-      }
-    } on Object catch (error) {
-      warn$('Could not load the assistant cover art: $error');
-      if (mounted && generation == _generation) {
-        setState(() => _local = null);
-      }
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final local = _local;
-    if (local == null) {
+    final path = this.path;
+    if (path == null || path.isEmpty) {
       return const ColoredBox(color: Color(0xFFE4DFD2));
     }
     return Image.file(
-      File(local),
+      File(path),
       fit: BoxFit.cover,
       errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFFE4DFD2)),
     );
@@ -686,12 +640,14 @@ class _PositionBar extends StatelessWidget {
 }
 
 class _TransportRow extends StatelessWidget {
-  final PlaybackStatusState status;
+  final AssistantPlaybackSnapshot status;
+  final AssistantPlaybackModel playback;
   final AssistantMediaBubble media;
   final VoidCallback? onDismiss;
 
   const _TransportRow({
     required this.status,
+    required this.playback,
     required this.media,
     this.onDismiss,
   });
@@ -700,33 +656,39 @@ class _TransportRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final mode = status.playbackMode;
     final playing = status.state == PlaybackState.playing;
+    final onMode = media.onMode;
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
         _CardButton(
           icon: mode == null ? Symbols.repeat : modeToIcon(mode),
-          onPressed: mode == null
+          onPressed: mode == null || onMode == null
               ? null
-              : () => (media.onMode ?? playMode)(nextMode(mode)),
+              : () => onMode(nextMode(mode)),
           onDismiss: onDismiss,
         ),
         _CardButton(
           icon: Symbols.skip_previous,
-          onPressed: media.onPrevious ?? playPrevious,
+          onPressed: media.onPrevious,
           onDismiss: onDismiss,
         ),
         _CardButton(
           icon: playing ? Symbols.pause : Symbols.play_arrow,
-          onPressed: media.onPlayPause ?? (playing ? playPause : playPlay),
+          onPressed: media.onPlayPause,
           onDismiss: onDismiss,
         ),
         _CardButton(
           icon: Symbols.skip_next,
-          onPressed: media.onNext ?? playNext,
+          onPressed: media.onNext,
           onDismiss: onDismiss,
         ),
-        AssistantLikeButton(
-          item: context.watch<PlaybackStatusProvider>().playingItem,
+        _CardButton(
+          icon: Symbols.favorite,
+          // The heart glyph fills more of its box than the transport glyphs, so a
+          // smaller nominal size keeps it the same visual height as its neighbours.
+          size: 14,
+          fill: status.isLiked == true ? 1 : 0,
+          onPressed: playback.canLike ? playback.toggleLiked : null,
           onDismiss: onDismiss,
         ),
       ],
@@ -786,89 +748,6 @@ class _CardButtonState extends State<_CardButton> {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// The card's heart: it reads the item's like and writes its toggle, without
-/// the main window's capability providers. The injected readers stand in for
-/// rinf's in tests.
-class AssistantLikeButton extends StatefulWidget {
-  final PlayingItem? item;
-  final Future<bool> Function(PlayingItem item)? fetchLiked;
-  final Future<bool> Function(PlayingItem item, bool liked)? writeLiked;
-  final VoidCallback? onDismiss;
-
-  const AssistantLikeButton({
-    super.key,
-    required this.item,
-    this.fetchLiked,
-    this.writeLiked,
-    this.onDismiss,
-  });
-
-  @override
-  State<AssistantLikeButton> createState() => _AssistantLikeButtonState();
-}
-
-class _AssistantLikeButtonState extends State<AssistantLikeButton> {
-  bool _liked = false;
-  int _generation = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _fetch();
-  }
-
-  @override
-  void didUpdateWidget(covariant AssistantLikeButton oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.item != widget.item) {
-      _liked = false;
-      _fetch();
-    }
-  }
-
-  Future<void> _fetch() async {
-    final generation = ++_generation;
-    final item = widget.item;
-    if (item == null || item.independentFile != null) return;
-    try {
-      final liked = await (widget.fetchLiked?.call(item) ?? getLiked(item));
-      if (mounted && generation == _generation) {
-        setState(() => _liked = liked);
-      }
-    } on Object catch (error) {
-      warn$('Could not read the like of the assistant track: $error');
-    }
-  }
-
-  Future<void> _toggle() async {
-    final generation = ++_generation;
-    final item = widget.item;
-    if (item == null || item.independentFile != null) return;
-    try {
-      final liked = await (widget.writeLiked?.call(item, !_liked) ??
-          setLiked(item, !_liked));
-      if (mounted && generation == _generation) {
-        setState(() => _liked = liked);
-      }
-    } on Object catch (error) {
-      warn$('Could not set the like of the assistant track: $error');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return _CardButton(
-      icon: Symbols.favorite,
-      // The heart glyph fills more of its box than the transport glyphs, so a
-      // smaller nominal size keeps it the same visual height as its neighbours.
-      size: 14,
-      fill: _liked ? 1 : 0,
-      onPressed: widget.item == null ? null : () => unawaited(_toggle()),
-      onDismiss: widget.onDismiss,
     );
   }
 }
