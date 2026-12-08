@@ -6,11 +6,11 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:rune/bindings/bindings.dart';
-import 'package:rune/providers/status.dart';
 import 'package:rune/utils/character.dart';
 import 'package:rune/widgets/assistant/assistant_app.dart';
 import 'package:rune/widgets/assistant/assistant_bellamy.dart';
 import 'package:rune/widgets/assistant/assistant_bubble.dart';
+import 'package:rune/widgets/assistant/assistant_playback.dart';
 import 'package:rune/widgets/assistant/assistant_renderer.dart';
 
 Character _character() => Character.withStreams(
@@ -26,20 +26,20 @@ Character _character() => Character.withStreams(
 
 void main() {
   late AssistantBubbleController bubble;
-  late PlaybackStatusProvider status;
+  late AssistantPlaybackModel playback;
   late Character character;
   late ValueNotifier<BellamySkin> skin;
 
   setUp(() {
     bubble = AssistantBubbleController();
-    status = PlaybackStatusProvider(statusStream: const Stream.empty());
+    playback = AssistantPlaybackModel();
     character = _character();
     skin = ValueNotifier(kBellamyClassicSkin);
   });
 
   tearDown(() {
     bubble.dispose();
-    status.dispose();
+    playback.dispose();
     skin.dispose();
   });
 
@@ -59,7 +59,7 @@ void main() {
           child: AssistantApp(
             character: character,
             bubble: bubble,
-            status: status,
+            playback: playback,
             characterSize: const Size(240, 220),
             locale: const Locale('en'),
             onDrag: onDrag ?? (_) {},
