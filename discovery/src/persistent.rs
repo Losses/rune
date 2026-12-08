@@ -3,6 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -67,7 +68,12 @@ pub struct PersistentDataManager<T> {
     /// The path to the file used for persistent storage of the data.
     file_path: PathBuf,
     /// Filesystem watcher for monitoring changes to the persistent data file.
-    watcher: Arc<RwLock<RecommendedWatcher>>,
+    watcher: RwLock<Option<RecommendedWatcher>>,
+    /// Set during drop so the watcher thread skips queued events instead of
+    /// reloading a file nobody owns anymore.
+    watcher_shutdown: Arc<AtomicBool>,
+    /// Joined during drop so no reload can touch the file afterwards.
+    watcher_thread: Option<thread::JoinHandle<()>>,
     /// Broadcast channel sender to notify subscribers of data changes.
     change_tx: broadcast::Sender<T>,
     external_change_tx: broadcast::Sender<T>,
@@ -103,6 +109,18 @@ async fn lock_persistent_file_async(path: &Path) -> Result<File, PersistenceErro
             source: io::Error::other(error),
             context: "waiting for the persistent file lock".to_string(),
         })?
+}
+
+impl<T> Drop for PersistentDataManager<T> {
+    fn drop(&mut self) {
+        // Taking the watcher closes the event channel; joining the thread
+        // guarantees no reload touches the file after the manager is gone.
+        self.watcher_shutdown.store(true, Ordering::Relaxed);
+        drop(self.watcher.get_mut().take());
+        if let Some(watcher_thread) = self.watcher_thread.take() {
+            let _ = watcher_thread.join();
+        }
+    }
 }
 
 impl<T> PersistentDataManager<T>
@@ -177,16 +195,18 @@ where
         let (change_tx, _) = broadcast::channel::<T>(128);
         let (external_change_tx, _) = broadcast::channel::<T>(128);
 
-        let manager = Self {
+        let mut manager = Self {
             data: Arc::new(RwLock::new(initial_data)),
             file_path,
-            watcher: Arc::new(RwLock::new(watcher)),
+            watcher: RwLock::new(Some(watcher)),
+            watcher_shutdown: Arc::new(AtomicBool::new(false)),
+            watcher_thread: None,
             change_tx,
             external_change_tx,
         };
 
         // Start the file monitoring thread
-        manager.start_file_watcher(fs_rx);
+        manager.watcher_thread = Some(manager.start_file_watcher(fs_rx));
         Ok(manager)
     }
 
@@ -200,18 +220,34 @@ where
     ///
     /// # Arguments
     /// * `rx` - The `mpsc::Receiver` for filesystem events from the `notify` watcher.
-    fn start_file_watcher(&self, rx: mpsc::Receiver<notify::Result<notify::Event>>) {
+    fn start_file_watcher(
+        &self,
+        rx: mpsc::Receiver<notify::Result<notify::Event>>,
+    ) -> thread::JoinHandle<()> {
         let data_clone = self.data.clone();
         let path_clone = self.file_path.clone();
         let tx_clone = self.change_tx.clone();
         let external_tx_clone = self.external_change_tx.clone();
+        let shutdown = self.watcher_shutdown.clone();
 
         thread::spawn(move || {
             for event in rx {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 match event {
                     Ok(event) if matches!(event.kind, EventKind::Modify(_)) => {
                         if event.paths.iter().any(|p| p == &path_clone) {
                             thread::sleep(Duration::from_millis(100)); // Debounce to avoid reacting to partial saves
+                            if shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // A removed file needs no reload; taking the file
+                            // lock would recreate it inside a directory that
+                            // may be under removal.
+                            if !path_clone.exists() {
+                                continue;
+                            }
                             // Same order as `update`: data lock, then file lock. The
                             // opposite order deadlocks against a concurrent update.
                             let mut data = data_clone.blocking_write();
@@ -253,7 +289,7 @@ where
                     _ => {} // Ignore other event types
                 }
             }
-        });
+        })
     }
 
     /// Saves the current in-memory data to the persistent storage file.
@@ -294,6 +330,8 @@ where
         self.watcher
             .write()
             .await
+            .as_mut()
+            .expect("the watcher is only taken during drop")
             .unwatch(&self.file_path)
             .map_err(|e| PersistenceError::Watcher {
                 source: e,
@@ -311,6 +349,8 @@ where
             .watcher
             .write()
             .await
+            .as_mut()
+            .expect("the watcher is only taken during drop")
             .watch(&self.file_path, RecursiveMode::NonRecursive)
             .map_err(|e| PersistenceError::Watcher {
                 source: e,

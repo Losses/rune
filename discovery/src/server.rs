@@ -743,6 +743,11 @@ mod change_tests {
         .await??;
         let latest = PermissionManager::new(&dir)?;
         assert_eq!(latest.list_users().await.len(), 80);
+        // Stop the watchers before removing the directory so no reload can
+        // recreate the lock file mid-removal.
+        drop(first);
+        drop(second);
+        drop(latest);
         fs::remove_dir_all(dir)?;
         Ok(())
     }
