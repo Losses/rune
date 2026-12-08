@@ -161,6 +161,8 @@ pub struct Status {
 enum Command {
     LoadScene(Location),
     Lab(LabCommand),
+    /// Wake a paused worker so it redraws its still frame at a new viewport.
+    Wake,
     Stop,
 }
 
@@ -568,20 +570,34 @@ impl Visualizer {
 
     /// Update the viewport pixel dimensions, tier quality (`0.0..=1.0`) and device tier for
     /// `frame`. The worker draws at the tier's `target_fps`, capped by the start fps, and picks
-    /// up a new tier without restarting.
+    /// up a new tier without restarting. A changed viewport redraws a paused worker's still
+    /// frame at once.
     pub fn set_viewport(&self, width: u32, height: u32, quality: f32, tier: DeviceTier) {
-        self.shared
-            .viewport_width
-            .store(width.max(1), Ordering::Relaxed);
-        self.shared
-            .viewport_height
-            .store(height.max(1), Ordering::Relaxed);
-        self.shared
+        let width = width.max(1);
+        let height = height.max(1);
+        let quality_bits = quality.clamp(0.0, 1.0).to_bits();
+        let tier_index = tier.index() as u8;
+        let old_width = self.shared.viewport_width.swap(width, Ordering::Relaxed);
+        let old_height = self.shared.viewport_height.swap(height, Ordering::Relaxed);
+        let old_quality = self
+            .shared
             .quality_bits
-            .store(quality.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-        self.shared
-            .device_tier
-            .store(tier.index() as u8, Ordering::Relaxed);
+            .swap(quality_bits, Ordering::Relaxed);
+        let old_tier = self.shared.device_tier.swap(tier_index, Ordering::Relaxed);
+        let changed = old_width != width
+            || old_height != height
+            || old_quality != quality_bits
+            || old_tier != tier_index;
+        // A paused worker sleeps in `recv_timeout` and would not see the new
+        // viewport until its poll times out; wake it so the still frame is
+        // redrawn at once. While playing, the loop reads the viewport on its
+        // own next frame, and a command would cut its deadline wait short.
+        if changed
+            && !self.shared.playing.load(Ordering::Relaxed)
+            && self.shared.visible.load(Ordering::Relaxed)
+        {
+            let _ = self.send(Command::Wake);
+        }
     }
 
     /// Whether the scene on screen reads the atlas of album covers (`covers = true`). Only then
@@ -1214,6 +1230,9 @@ fn run(
     let mut frozen = Duration::ZERO;
     let mut still_drawn = false;
     let mut drawn_position: Option<Duration> = None;
+    // The viewport (width, height, quality bits, tier) of the last frame drawn,
+    // so a paused worker redraws when the window or tier changes under it.
+    let mut drawn_viewport: Option<(u32, u32, u32, u8)> = None;
     let mut tracker = BeatTracker::new(sample_rate);
     // When the render thread last read the time of day, and what it read (see LOCAL_TIME_EVERY).
     let mut local_time: Option<(Instant, Option<f32>)> = None;
@@ -1358,6 +1377,12 @@ fn run(
         let chart = charts.tick(&lock(&shared.playback), Instant::now());
         let paused =
             !shared.playing.load(Ordering::Relaxed) || !shared.visible.load(Ordering::Relaxed);
+        let viewport = (
+            shared.viewport_width.load(Ordering::Relaxed),
+            shared.viewport_height.load(Ordering::Relaxed),
+            shared.quality_bits.load(Ordering::Relaxed),
+            shared.device_tier.load(Ordering::Relaxed),
+        );
         if paused && still_drawn && !engine.switching() {
             let since = Instant::now();
             match commands.recv_timeout(PAUSED_POLL) {
@@ -1370,7 +1395,8 @@ fn run(
             }
             let position = lock(&shared.playback).position;
             if shared.visible.load(Ordering::Relaxed)
-                && drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
+                && (drawn_position.is_none_or(|drawn| position.abs_diff(drawn) > SOUGHT)
+                    || drawn_viewport != Some(viewport))
             {
                 still_drawn = false;
             }
@@ -1422,16 +1448,12 @@ fn run(
             local_time = Some((now, reader.and_then(|read| read())));
         }
         engine.set_local_time(local_time.and_then(|(_, hours)| hours));
-        engine.set_viewport(
-            shared.viewport_width.load(Ordering::Relaxed),
-            shared.viewport_height.load(Ordering::Relaxed),
-            f32::from_bits(shared.quality_bits.load(Ordering::Relaxed)),
-            tier,
-        );
+        engine.set_viewport(viewport.0, viewport.1, f32::from_bits(viewport.2), tier);
         engine.set_effect_chances(shared.effect_chances());
         engine.record_events(shared.inspecting.load(Ordering::Relaxed));
 
         let snapshot = engine.step(time)?;
+        drawn_viewport = Some(viewport);
         if !hidden {
             let mut status = shared.status();
             if status.preset_name != engine.preset_name() {
@@ -1585,7 +1607,7 @@ fn apply(
         Command::Lab(command) => {
             lab(shared, library, engine, hidden, command);
         }
-        Command::Stop => {}
+        Command::Wake | Command::Stop => {}
     }
 }
 

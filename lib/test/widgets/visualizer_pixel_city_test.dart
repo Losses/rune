@@ -212,7 +212,7 @@ Future<(Uint8List, int, int)> _renderPhysical({
 }
 
 /// The art pixel the post pass must show at physical pixel `(x, top)`, given
-/// the whole-pixel scroll `off`, the integer `pxScale` and the centering shift.
+/// the whole-pixel scroll `off` and the integer `pxScale`.
 (int, int) _expectedArt(
   int x,
   int top,
@@ -220,14 +220,12 @@ Future<(Uint8List, int, int)> _renderPhysical({
   double pxScale,
   int offX,
   int offY,
-  int centerX,
-  int centerY,
   int artW,
   int artH,
 ) {
   final up = physH - 1 - top;
-  final ax = ((x - centerX + offX + 0.5) / pxScale).floor().clamp(0, artW - 1);
-  final ay = ((up - centerY + offY + 0.5) / pxScale).floor().clamp(0, artH - 1);
+  final ax = ((x + offX + 0.5) / pxScale).floor().clamp(0, artW - 1);
+  final ay = ((up + offY + 0.5) / pxScale).floor().clamp(0, artH - 1);
   return (ax, ay);
 }
 
@@ -398,7 +396,7 @@ void main() {
       for (var top = 0; top < physH; top++) {
         for (var x = 0; x < physW; x++) {
           final (ax, ay) = _expectedArt(
-            x, top, physH, pxScale.toDouble(), 0, 0, 0, 0, artW, artH,
+            x, top, physH, pxScale.toDouble(), 0, 0, artW, artH,
           );
           final o = (top * physW + x) * 4;
           final ok =
@@ -422,7 +420,7 @@ void main() {
       var lastAx = -1;
       for (var x = 0; x < physW; x++) {
         final (ax, _) = _expectedArt(
-          x, top, physH, pxScale.toDouble(), 0, 0, 0, 0, artW, artH,
+          x, top, physH, pxScale.toDouble(), 0, 0, artW, artH,
         );
         if (ax != lastAx) {
           if (lastAx >= 0 && lastAx < artW - 1) {
@@ -438,9 +436,11 @@ void main() {
 
   // While the window is dragged, the out pass already sees the new physical
   // canvas but Rust's surface + head are still the old frame's. The pass must
-  // keep that frame's integer pxScale, center the stale art with a whole-pixel
-  // offset (no non-integer stretch, no center jump) and never crash.
-  test('Pixel City resize transient keeps integer scale and a stable center', () async {
+  // stretch that stale frame over the whole canvas: centering it left margins
+  // that clamp filled with smeared edge-pixel stripes (and a paused worker
+  // could stay stuck on that picture). Once the matching frame lands
+  // (target == uSize) the strict integer pxScale mapping must return.
+  test('Pixel City resize transient covers the canvas without edge smears', () async {
     const oldW = 1920, oldH = 1080;
     const artW = 481, artH = 271, pxScale = 4;
     final state = _state(
@@ -453,10 +453,7 @@ void main() {
       pxScale: pxScale.toDouble(),
     );
 
-    var prevCenterX = -1;
-    for (final (newW, newH) in [(2560, 1440), (2562, 1442)]) {
-      final centerX = ((newW - oldW) / 2).floor();
-      final centerY = ((newH - oldH) / 2).floor();
+    for (final (newW, newH) in [(2560, 1440), (2562, 1442), (1600, 900)]) {
       final (bytes, w, h) = await _renderPhysical(
         tier: VisualizerTier.t3,
         state: state,
@@ -467,33 +464,106 @@ void main() {
       );
       expect((w, h), (newW, newH));
 
+      bool shows(int o, int ax, int ay) =>
+          (bytes[o] - ((7 * ax) & 255)).abs() <= 1 &&
+          (bytes[o + 1] - ((13 * ay) & 255)).abs() <= 1 &&
+          (bytes[o + 2] - 77).abs() <= 1;
+
       var wrong = 0;
       String? first;
       for (var top = 0; top < newH; top++) {
         for (var x = 0; x < newW; x++) {
-          final (ax, ay) = _expectedArt(
-            x, top, newH, pxScale.toDouble(), 0, 0, centerX, centerY, artW, artH,
-          );
+          // The stale frame stretched to the new canvas. The shader works in
+          // float32, so a texel boundary may land one art pixel off the double
+          // math here; allow that neighbour, nothing further.
+          final px = (x * oldW / newW).floor();
+          final py = ((newH - 1 - top) * oldH / newH).floor();
+          final ax = ((px + 0.5) / pxScale).floor().clamp(0, artW - 1);
+          final ay = ((py + 0.5) / pxScale).floor().clamp(0, artH - 1);
           final o = (top * newW + x) * 4;
           final ok =
-              (bytes[o] - ((7 * ax) & 255)).abs() <= 1 &&
-              (bytes[o + 1] - ((13 * ay) & 255)).abs() <= 1 &&
-              (bytes[o + 2] - 77).abs() <= 1;
+              shows(o, ax, ay) ||
+              shows(o, (ax - 1).clamp(0, artW - 1), ay) ||
+              shows(o, (ax + 1).clamp(0, artW - 1), ay) ||
+              shows(o, ax, (ay - 1).clamp(0, artH - 1)) ||
+              shows(o, ax, (ay + 1).clamp(0, artH - 1));
           if (!ok) {
             wrong++;
-            first ??= '($x,$top) center ($centerX,$centerY): '
-                '${bytes.sublist(o, o + 3)} want art ($ax,$ay)';
+            first ??= '($x,$top): ${bytes.sublist(o, o + 3)} '
+                'want art ($ax,$ay)';
           }
         }
       }
       expect(wrong, 0, reason: 'transient $newW x$newH first wrong $first');
 
-      // The art center moves by at most one physical pixel per 2px resize:
-      // anchored, not jumping.
-      if (prevCenterX >= 0) {
-        expect((centerX - prevCenterX).abs(), lessThanOrEqualTo(1));
+      if (newW > oldW && newH > oldH) {
+        // The margins the old centering left must show real picture, not one
+        // clamped edge pixel smeared across: many distinct art columns in the
+        // left margin and art rows in the bottom margin.
+        final marginX = (newW - oldW) ~/ 2;
+        final marginY = (newH - oldH) ~/ 2;
+        final midRow = newH ~/ 2;
+        final columns = <int>{};
+        for (var x = 0; x < marginX; x++) {
+          columns.add(bytes[(midRow * newW + x) * 4]);
+        }
+        expect(
+          columns.length,
+          greaterThan(8),
+          reason: 'left margin smeared one edge pixel ($newW x$newH)',
+        );
+        final midCol = newW ~/ 2;
+        final rows = <int>{};
+        for (var top = newH - marginY; top < newH; top++) {
+          rows.add(bytes[(top * newW + midCol) * 4 + 1]);
+        }
+        expect(
+          rows.length,
+          greaterThan(8),
+          reason: 'bottom margin smeared one edge pixel ($newW x$newH)',
+        );
       }
-      prevCenterX = centerX;
+    }
+
+    // The matching frame lands: target == uSize again, and every art column
+    // runs for exactly pxScale physical pixels (strict integer scale back).
+    const newW = 2560, newH = 1440;
+    const matchArtW = 428, matchArtH = 241, matchScale = 6;
+    final (bytes, w, h) = await _renderPhysical(
+      tier: VisualizerTier.t3,
+      state: _state(
+        fracX: 0.0,
+        fracY: 0.0,
+        screenW: newW.toDouble(),
+        screenH: newH.toDouble(),
+        artW: matchArtW.toDouble(),
+        artH: matchArtH.toDouble(),
+        pxScale: matchScale.toDouble(),
+      ),
+      logicalSize: ui.Size(newW.toDouble(), newH.toDouble()),
+      dpr: 1.0,
+      artW: matchArtW,
+      artH: matchArtH,
+    );
+    expect((w, h), (newW, newH));
+    const top = newH ~/ 2;
+    var run = 0;
+    var lastAx = -1;
+    for (var x = 0; x < newW; x++) {
+      final (ax, ay) = _expectedArt(
+        x, top, newH, matchScale.toDouble(), 0, 0, matchArtW, matchArtH,
+      );
+      final o = (top * newW + x) * 4;
+      expect((bytes[o] - ((7 * ax) & 255)).abs(), lessThanOrEqualTo(1));
+      expect((bytes[o + 1] - ((13 * ay) & 255)).abs(), lessThanOrEqualTo(1));
+      if (ax != lastAx) {
+        if (lastAx >= 0 && lastAx < matchArtW - 1) {
+          expect(run, matchScale, reason: 'column $lastAx run $run after resize');
+        }
+        run = 0;
+        lastAx = ax;
+      }
+      run++;
     }
   });
 }

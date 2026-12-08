@@ -34,17 +34,20 @@ void main() {
 
   // This pass runs at the current physical canvas (uSize). While the window is
   // being dragged, uSize is already the new size but the art and its head are
-  // still the old frame's (Rust answers a frame or two later). Never rescale to
-  // fit: keep this frame's whole-pixel pxScale and center the stale art on the
-  // new canvas with a whole-pixel offset, so the picture neither crawls nor
-  // jumps. When the matching frame lands, target == uSize and the offset is 0.
+  // still the old frame's (Rust answers a frame or two later). Stretch that
+  // stale frame over the whole canvas for those 1-2 frames: centering it would
+  // leave margins that clamp fills with smeared edge-pixel stripes. When the
+  // matching frame lands, target == uSize and the mapping below is the exact
+  // whole-pixel one again, with no fractional scale and no pixel crawl.
   vec2 target = h1.yz;
   if (target.x < 1.0 || target.y < 1.0) target = uSize;
-  vec2 center = floor((uSize - target) * 0.5);
 
   // Screen pixel, counted from the bottom-left corner.
   vec2 frag = FlutterFragCoord().xy;
-  vec2 p = floor(vec2(frag.x, uSize.y - frag.y)) - center;
+  vec2 p = floor(vec2(frag.x, uSize.y - frag.y));
+  if (target != uSize) {
+    p = floor(p * (target / uSize));
+  }
   vec2 off = floor(h0.zw * pxScale);
   // `pxScale` is a whole number, so the half pixel keeps the division off
   // the boundaries without moving them.

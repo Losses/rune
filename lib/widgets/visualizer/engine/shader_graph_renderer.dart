@@ -700,40 +700,6 @@ class ShaderGraphRenderer {
       return;
     }
 
-    // An instant scene cut with no active transition invalidates any previous scene snapshot.
-    if (_activeSceneId != spec.id && transKind < 0) {
-      _replaceComposite(null);
-      _retireImage(_heldImage);
-      _heldImage = null;
-      _lastTransitionKind = -1;
-      _lastTransitionSeed = null;
-      _lastTransitionProgress = -1.0;
-    }
-
-    // Capture the outgoing scene snapshot right before switching scene buffers.
-    final bool newTransition =
-        transKind >= 0 &&
-        (_lastTransitionKind != transKind ||
-            _lastTransitionSeed != frame.transitionSeed ||
-            frame.transitionProgress + 0.05 < _lastTransitionProgress);
-    if (newTransition) {
-      _retireImage(_heldImage);
-      _heldImage = _composite != null
-          ? _drawCompositeToImage(_composite!)
-          : null;
-    } else if (transKind < 0 && _heldImage != null) {
-      _retireImage(_heldImage);
-      _heldImage = null;
-    }
-    _lastTransitionKind = transKind;
-    _lastTransitionSeed = frame.transitionSeed;
-    _lastTransitionProgress = frame.transitionProgress;
-
-    if (_activeSceneId != spec.id) {
-      resetBuffers();
-      _activeSceneId = spec.id;
-    }
-
     final sw = Stopwatch()..start();
 
     final scale = profile.renderScale.clamp(0.25, 1.0);
@@ -795,6 +761,43 @@ class ShaderGraphRenderer {
         (needsCpuSurface && frameHasSurface && surfaceImage == null)) {
       // Wait for initial RGBA8 upload rather than feeding 0x000000 (-16.0) state.
       return;
+    }
+
+    // An instant scene cut with no active transition invalidates any previous
+    // scene snapshot — but only once the new scene's first frame is drawable:
+    // clearing the composite before the surface/state upload lands would flash
+    // black for a frame or two on an instant cut (Pixel City).
+    if (_activeSceneId != spec.id && transKind < 0) {
+      _replaceComposite(null);
+      _retireImage(_heldImage);
+      _heldImage = null;
+      _lastTransitionKind = -1;
+      _lastTransitionSeed = null;
+      _lastTransitionProgress = -1.0;
+    }
+
+    // Capture the outgoing scene snapshot right before switching scene buffers.
+    final bool newTransition =
+        transKind >= 0 &&
+        (_lastTransitionKind != transKind ||
+            _lastTransitionSeed != frame.transitionSeed ||
+            frame.transitionProgress + 0.05 < _lastTransitionProgress);
+    if (newTransition) {
+      _retireImage(_heldImage);
+      _heldImage = _composite != null
+          ? _drawCompositeToImage(_composite!)
+          : null;
+    } else if (transKind < 0 && _heldImage != null) {
+      _retireImage(_heldImage);
+      _heldImage = null;
+    }
+    _lastTransitionKind = transKind;
+    _lastTransitionSeed = frame.transitionSeed;
+    _lastTransitionProgress = frame.transitionProgress;
+
+    if (_activeSceneId != spec.id) {
+      resetBuffers();
+      _activeSceneId = spec.id;
     }
 
     var activePasses = 0;
