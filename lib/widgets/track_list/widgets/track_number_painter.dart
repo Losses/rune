@@ -1,6 +1,8 @@
 import '../../../screens/settings_test/settings_test.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
+import '../../../utils/gradient.dart';
+
 class TrackNumberPainter extends CustomPainter {
   final int? number1;
   final int number2;
@@ -89,13 +91,10 @@ class TrackNumberPainter extends CustomPainter {
 
       // Draw the diagonal line with gradient
       final paint = Paint()
-        ..shader = LinearGradient(
-          colors: [
-            Colors.transparent,
-            color,
-            Colors.transparent,
-          ],
-          stops: [0.0, 0.5, 1.0],
+        ..shader = fadeThroughGradient(
+          color,
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
         ).createShader(
           Rect.fromPoints(
             Offset(size.width, 0),

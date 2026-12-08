@@ -4,6 +4,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../../utils/ax_shadow.dart';
 import '../../../utils/format_time.dart';
+import '../../../utils/gradient.dart';
 import '../../../utils/playing_item.dart';
 import '../../../utils/color_brightness.dart';
 import '../../../widgets/tile/cover_art.dart';
@@ -84,11 +85,10 @@ class LyricsLayoutState extends State<LyricsLayout> {
             coverArtWall,
             Container(
               decoration: BoxDecoration(
-                gradient: RadialGradient(
-                  colors: [
-                    shadowColor.withAlpha(isDark ? 170 : 190),
-                    shadowColor.withAlpha(isDark ? 255 : 255),
-                  ],
+                gradient: fadeRadialGradient(
+                  shadowColor,
+                  from: isDark ? 170 / 255 : 190 / 255,
+                  to: 1,
                   radius: 1.5,
                 ),
               ),
@@ -97,14 +97,7 @@ class LyricsLayoutState extends State<LyricsLayout> {
             if (!isMini && !isDark)
               Container(
                 decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: const Alignment(0.0, -1.0),
-                    end: const Alignment(0.0, 1.0),
-                    colors: [
-                      shadowColor.withAlpha(0),
-                      shadowColor.lighten(0.8).withAlpha(220),
-                    ],
-                  ),
+                  gradient: fadeGradient(shadowColor.lighten(0.8).withAlpha(220)),
                 ),
                 height: constraints.maxHeight * 0.6,
               ),
