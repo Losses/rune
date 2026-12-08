@@ -57,6 +57,31 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.22" date="2026-12-08">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Run the desktop assistant in an isolated `--assistant-window` child process with its own engine and native overlay runner on Linux, macOS, and Windows, so it never races the main window for focus.</li>
+          <li>Handle multi-monitor layouts, display scale changes, and click-through input regions in the assistant overlay.</li>
+          <li>Add the City Craft visualizer scene: an infinite isometric pixel-art city where kicks drop towers, snares place houses, and hats sprout trees, with a sky that follows local time.</li>
+          <li>Collect chart events ahead of the current time so rhythm-lookahead scenes can land their animations on beats and onsets.</li>
+          <li>Pace the visualizer engine at the device tier&apos;s target frame rate and pick up a new tier without restarting.</li>
+          <li>Decode visualizer frames off the UI thread and transfer CPU-rasterized pixel-art surfaces in a zero-copy binary payload.</li>
+          <li>Parallelize the ground, road and sprite evaluation, lightmap, glow halo, and lamp passes in City Craft.</li>
+          <li>Add an arch pass to Neon Street and rebuild palette selection as a nested select instead of a seven-deep else-if ladder.</li>
+          <li>Share state texture address math and Float24 decoding across consecutive reads in Torii Sea.</li>
+          <li>Ease colour fades instead of ramping them straight across the cover wall, lyrics scrims, tile name shadows, and track number diagonals.</li>
+          <li>Update Japanese translations by @NovaDNG in https://github.com/Losses/rune/pull/1060.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Wake a paused visualizer when the viewport changes and avoid edge streaks while resizing.</li>
+          <li>Depth-test multi-cell sprites per column so overlapping buildings no longer bleed through each other.</li>
+          <li>Align grid-wall skyscraper and tower night lighting.</li>
+          <li>Fix the water band wrapping at a negative camera height in City Craft.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.21" date="2026-12-06">
       <description>
         <p>Features</p>
