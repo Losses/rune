@@ -93,9 +93,21 @@ jobs:
         #   support. It fails on clean master (reproduced with Cargo 1.98.1 by
         #   running that test alone). Update that expectation and remove the
         #   --skip.
+        #
+        # hub runs separately with RUST_TEST_THREADS=2: every hub test spins
+        # up server stacks with multi-threaded tokio runtimes, and letting
+        # the default thread count (one per core) run them all at once
+        # oversubscribes the 4-core runner badly enough that timing-sensitive
+        # tests flake. Two concurrent tests keep the contention bounded; the
+        # suite's wall time is dominated by its longest individual tests, so
+        # the limit costs little.
         run: |
-          cargo test --workspace --exclude rune-cli --no-fail-fast -- \
-            --skip subsonic_open_search_fetch_and_unsupported_requests
+          status=0
+          cargo test --workspace --exclude rune-cli --exclude hub --no-fail-fast -- \
+            --skip subsonic_open_search_fetch_and_unsupported_requests || status=1
+          RUST_TEST_THREADS=2 cargo test -p hub --no-fail-fast -- \
+            --skip subsonic_open_search_fetch_and_unsupported_requests || status=1
+          exit "$status"
 
   flutter-analyze:
     name: Flutter Analyze
