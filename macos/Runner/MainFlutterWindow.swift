@@ -12,7 +12,13 @@ class MainFlutterWindow: BitsdojoWindow {
   nonisolated override func awakeFromNib() {
     // Main-window nib loading is synchronous on the main thread.
     MainActor.assumeIsolated {
-      configureFlutterWindow()
+      if CommandLine.arguments.contains("--assistant-window") {
+        // The assistant child boots its own panel in AppDelegate; creating a
+        // FlutterViewController here would start a second engine view.
+        self.orderOut(nil)
+      } else {
+        configureFlutterWindow()
+      }
     }
 
     super.awakeFromNib()
