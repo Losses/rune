@@ -200,7 +200,7 @@ class SceneSpec {
   final bool pixelArt;
 
   /// Whether this scene's picture is a CPU-rasterized pixel-art surface that
-  /// must be drawn at the true physical canvas size (Pixel City). Its `out`
+  /// must be drawn at the true physical canvas size (City Craft). Its `out`
   /// pass scales the art by a whole number of physical pixels and maps 1:1 onto
   /// the screen, so the tier render-scale budget is bypassed for it: a second
   /// non-integer nearest-neighbour resize would make the art pixels crawl.

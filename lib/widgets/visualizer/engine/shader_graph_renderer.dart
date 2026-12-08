@@ -564,7 +564,7 @@ class ShaderGraphRenderer {
         surfaceHeight: frame.surfaceHeight,
       );
     } else {
-      // No active pass reads uState (Pixel City): skip packing the state
+      // No active pass reads uState (City Craft): skip packing the state
       // bytes and decoding a state texture; upload only the CPU surface,
       // atomically with the same frame's uniforms.
       _statePacker.scheduleSurfaceUpload(
@@ -766,7 +766,7 @@ class ShaderGraphRenderer {
     // An instant scene cut with no active transition invalidates any previous
     // scene snapshot — but only once the new scene's first frame is drawable:
     // clearing the composite before the surface/state upload lands would flash
-    // black for a frame or two on an instant cut (Pixel City).
+    // black for a frame or two on an instant cut (City Craft).
     if (_activeSceneId != spec.id && transKind < 0) {
       _replaceComposite(null);
       _retireImage(_heldImage);

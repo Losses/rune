@@ -522,7 +522,7 @@ fn water_band<'a>(
     y0: usize,
     y1: usize,
 ) -> (&'a mut [WaterEntry], &'a mut [WaterEntry]) {
-    let r0 = (cam_y as usize + y0) % wh;
+    let r0 = (cam_y + y0 as i32).rem_euclid(wh as i32) as usize;
     let len = y1 - y0;
     let a_rows = (wh - r0).min(len);
     let b_rows = len - a_rows;
@@ -781,7 +781,7 @@ impl IsoCanvas {
     }
 }
 
-/// Parameters for one rendered frame of Pixel City.
+/// Parameters for one rendered frame of City Craft.
 pub struct RenderParams<'a> {
     pub cam_x: i32,
     pub cam_y: i32,
@@ -884,7 +884,7 @@ fn draw_p0(
     }
 }
 
-/// Render one full frame of Pixel City at art resolution.
+/// Render one full frame of City Craft at art resolution.
 pub fn render_city(canvas: &mut IsoCanvas, rp: &RenderParams<'_>) {
     let w = canvas.w;
     let h = canvas.h;

@@ -46,7 +46,7 @@ VisualizerFrameSignal _frame({
   required int index,
   required List<double> state,
 }) => VisualizerFrameSignal(
-  sceneName: 'Pixel City',
+  sceneName: 'City Craft',
   time: index * 0.05,
   dt: 0.05,
   songTime: index * 0.05,
@@ -102,7 +102,7 @@ Future<Uint8List> _render(
   );
   addTearDown(renderer.dispose);
 
-  await renderer.prepareScene(SceneRegistry.pixelCity, tier: tier);
+  await renderer.prepareScene(SceneRegistry.cityCraft, tier: tier);
   // Allow async 1x1 warm draw to finish.
   await Future<void>.delayed(const Duration(milliseconds: 50));
 
@@ -110,7 +110,7 @@ Future<Uint8List> _render(
   final rgba = _artSurface();
   for (var i = 0; i < 4; i++) {
     renderer.renderFrame(
-      spec: SceneRegistry.pixelCity,
+      spec: SceneRegistry.cityCraft,
       frame: _frame(index: i, state: state),
       surfaceBytes: rgba,
       size: viewSize,
@@ -178,14 +178,14 @@ Future<(Uint8List, int, int)> _renderPhysical({
     pace: TierFramePace(),
   );
   addTearDown(renderer.dispose);
-  await renderer.prepareScene(SceneRegistry.pixelCity, tier: tier);
+  await renderer.prepareScene(SceneRegistry.cityCraft, tier: tier);
   await Future<void>.delayed(const Duration(milliseconds: 50));
 
   final profile = TierProfile.forTier(tier);
   final surface = _artSurfaceOf(artW, artH);
   for (var i = 0; i < 4; i++) {
     renderer.renderFrame(
-      spec: SceneRegistry.pixelCity,
+      spec: SceneRegistry.cityCraft,
       frame: _frameOf(index: i, state: state, artW: artW, artH: artH),
       surfaceBytes: surface,
       size: logicalSize,
@@ -232,8 +232,8 @@ Future<(Uint8List, int, int)> _renderPhysical({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('Pixel City draws the CPU surface in one pass on every tier', () {
-    final spec = SceneRegistry.pixelCity;
+  test('City Craft draws the CPU surface in one pass on every tier', () {
+    final spec = SceneRegistry.cityCraft;
     expect(spec.pixelArt, isTrue);
     expect(spec.bypassToneMap, isTrue);
     final pass = spec.passes.single;
@@ -252,7 +252,7 @@ void main() {
   // texture and decoding/uploading it every frame is pure waste. Count the
   // packer's work: no frame packed, no state texture uploaded, one surface
   // per frame, and the pass binds only the art surface.
-  test('Pixel City packs and uploads no state texture', () async {
+  test('City Craft packs and uploads no state texture', () async {
     final renderer = ShaderGraphRenderer(
       onFrameReady: (_) {},
       onPerfStats: (_) {},
@@ -260,7 +260,7 @@ void main() {
     );
     addTearDown(renderer.dispose);
     const tier = VisualizerTier.t3;
-    await renderer.prepareScene(SceneRegistry.pixelCity, tier: tier);
+    await renderer.prepareScene(SceneRegistry.cityCraft, tier: tier);
     await Future<void>.delayed(const Duration(milliseconds: 50));
 
     final boundInputs = <String, List<ui.Image>>{};
@@ -273,7 +273,7 @@ void main() {
     const frames = 4;
     for (var i = 0; i < frames; i++) {
       renderer.renderFrame(
-        spec: SceneRegistry.pixelCity,
+        spec: SceneRegistry.cityCraft,
         frame: _frame(index: i, state: _state(fracX: 0.0, fracY: 0.0)),
         surfaceBytes: rgba,
         size: const ui.Size(320, 240),
@@ -299,7 +299,7 @@ void main() {
   });
 
   test(
-    'Pixel City shows the art pixel under each screen pixel, shifted by the floored scroll',
+    'City Craft shows the art pixel under each screen pixel, shifted by the floored scroll',
     () async {
       // fracX * 3 = 1.5 and fracY * 3 = 1.02: both floor to one screen pixel.
       const viewSize = ui.Size(320, 240);
@@ -331,7 +331,7 @@ void main() {
     },
   );
 
-  test('Pixel City at T0 shows whole art pixels in order', () async {
+  test('City Craft at T0 shows whole art pixels in order', () async {
     const viewSize = ui.Size(320, 240);
     final bytes = await _render(
       VisualizerTier.t0,
@@ -366,7 +366,7 @@ void main() {
     (VisualizerTier.t2, 367, 207, 7),
     (VisualizerTier.t3, 428, 241, 6),
   ]) {
-    test('Pixel City on $tier at dpr 1.5 2560x1440 keeps ${pxScale}px blocks', () async {
+    test('City Craft on $tier at dpr 1.5 2560x1440 keeps ${pxScale}px blocks', () async {
       const physW = 2560;
       const physH = 1440;
       const dpr = 1.5;
@@ -440,7 +440,7 @@ void main() {
   // that clamp filled with smeared edge-pixel stripes (and a paused worker
   // could stay stuck on that picture). Once the matching frame lands
   // (target == uSize) the strict integer pxScale mapping must return.
-  test('Pixel City resize transient covers the canvas without edge smears', () async {
+  test('City Craft resize transient covers the canvas without edge smears', () async {
     const oldW = 1920, oldH = 1080;
     const artW = 481, artH = 271, pxScale = 4;
     final state = _state(

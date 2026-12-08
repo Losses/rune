@@ -1,4 +1,4 @@
-//! Pixel City built-in visualizer state.
+//! City Craft built-in visualizer state.
 //!
 //! Runs procedural infinite city layout, beat-lookahead build scheduling,
 //! Bellamy-style `local_time` OKLab palette grading, forward isometric
@@ -482,7 +482,7 @@ mod tests {
                 surface: None,
             };
             let floats = st.update(&mut ctx);
-            let surf = ctx.surface.expect("pixel city must emit CpuSurface");
+            let surf = ctx.surface.expect("City Craft must emit CpuSurface");
             (floats, surf)
         }
     }

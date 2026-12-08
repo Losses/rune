@@ -26,7 +26,7 @@ import 'dart:ui';
 }
 
 /// The true physical canvas size in pixels, uncapped and unrounded to any
-/// grid. A CPU-rasterized pixel-art scene (Pixel City) draws its `out` pass at
+/// grid. A CPU-rasterized pixel-art scene (City Craft) draws its `out` pass at
 /// exactly this size so the finished image maps 1:1 onto the screen's physical
 /// pixels and its art pixels keep a whole-pixel width; the tier render-scale
 /// budget (`TierProfile.resolveRenderSize`) does not apply to it.

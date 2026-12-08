@@ -286,7 +286,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   }
 
   void _syncViewport(Size size, double pixelRatio, VisualizerTier tier) {
-    // A CPU-rasterized pixel-art scene (Pixel City) rasterizes for the true
+    // A CPU-rasterized pixel-art scene (City Craft) rasterizes for the true
     // physical canvas so its art scales by whole physical pixels; every other
     // scene keeps the tier's render-scale budget.
     final spec = SceneRegistry.byName(_latestFrame?.sceneName ?? '');

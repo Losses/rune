@@ -158,15 +158,15 @@ fn paused_viewport_change_wakes_the_worker_and_redraws_at_the_new_size() {
     let (visualizer, mut feeder, snapshots) = start();
     wait_for_frames(&mut feeder, &snapshots, 2);
     visualizer
-        .load_preset(Location::Builtin("Pixel City".into()))
+        .load_preset(Location::Builtin("City Craft".into()))
         .unwrap();
     visualizer.set_viewport(960, 540, 1.0, DeviceTier::T3);
-    // Pixel City's state floats 5 and 6 are the canvas it rasterized for.
+    // City Craft's state floats 5 and 6 are the canvas it rasterized for.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         feeder.pump();
         let ready = snapshots.lock().unwrap().iter().any(|s| {
-            s.scene_name == "Pixel City"
+            s.scene_name == "City Craft"
                 && s.state.len() >= 7
                 && s.state[5] == 960.0
                 && s.state[6] == 540.0
@@ -240,11 +240,11 @@ fn every_builtin_scene_steps_cleanly() {
         "Armillary",
         "Bellamy",
         "CRT Wall",
+        "City Craft",
         "Emoji Tunnel",
         "Growth",
         "Neon Street",
         "Paperclip",
-        "Pixel City",
         "Torii Sea",
     ];
     for name in names {
