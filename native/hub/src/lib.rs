@@ -44,7 +44,7 @@ mod visualizer_log;
 use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use log::{error, info};
+use log::{debug, error, info};
 use rustls::crypto::ring::default_provider;
 use tokio::sync::Mutex;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -107,8 +107,8 @@ rinf::write_interface!();
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     if let Err(e) = default_provider().install_default() {
-        panic!("{e:#?}");
-    };
+        debug!("Default rustls crypto provider already installed: {e:?}");
+    }
 
     let args: Vec<String> = env::args().collect();
     let enable_log = args.contains(&"--enable-log".to_string());
@@ -126,11 +126,11 @@ async fn main() {
         let file_appender = rolling::never(".", file_name);
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-        tracing_subscriber::fmt()
+        let _ = tracing_subscriber::fmt()
             .with_env_filter(file_filter)
             .with_writer(non_blocking)
             .with_timer(ChronoLocal::rfc_3339())
-            .init();
+            .try_init();
 
         info!("Logging is enabled");
         Some(guard)
