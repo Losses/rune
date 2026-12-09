@@ -505,7 +505,6 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       }
       if (_disposed) return;
       final defaultScene = SceneRegistry.defaultScene;
-      _preparedSceneId = defaultScene.id;
       _problems.syncActiveScene(
         _renderer,
         spec: defaultScene,

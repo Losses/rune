@@ -28,6 +28,25 @@ class _MemorySceneStore implements VisualizerSceneStore {
   Future<void> save(List<String> order, List<String> disabled) async {}
 }
 
+/// Records the scenes the surface marks as initializing, which arms the
+/// startup hang guard, instead of persisting them to settings.
+class _RecordingScenesProvider extends VisualizerScenesProvider {
+  _RecordingScenesProvider({
+    required super.scenesChanged,
+    required super.store,
+    required super.sendScenes,
+    required super.inputsChanged,
+  }) : super.listening();
+
+  final List<String> pendingScenes = [];
+
+  @override
+  void markScenePending(String path) => pendingScenes.add(path);
+
+  @override
+  void markSceneRendered(String path) {}
+}
+
 VisualizerFrameSignal _frame(
   String sceneName,
   int frameIndex, {
@@ -583,6 +602,77 @@ void main() {
       loadGate.complete();
       await tester.pump(const Duration(milliseconds: 50));
       expect(controller.problem.value, isNull);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface marks the default scene pending when its first frame '
+    'arrives, so the startup hang guard covers it',
+    (tester) async {
+      final controller = VisualizerController();
+      final frames = StreamController<RustSignalPack<VisualizerFrameSignal>>();
+      final scenesStream = StreamController<VisualizerScenesChanged>();
+      final inputsStream = StreamController<VisualizerInputsChanged>();
+      final scenesProvider = _RecordingScenesProvider(
+        scenesChanged: scenesStream.stream,
+        store: _MemorySceneStore(),
+        sendScenes: (_) {},
+        inputsChanged: inputsStream.stream,
+      );
+      final tierProvider = VisualizerTierProvider(autoLoad: false);
+
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        scenesProvider.dispose();
+        tierProvider.dispose();
+        unawaited(frames.close());
+        unawaited(scenesStream.close());
+        unawaited(inputsStream.close());
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: scenesProvider,
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(
+              value: tierProvider,
+            ),
+          ],
+          child: FluentApp(
+            home: SizedBox(
+              width: 320,
+              height: 180,
+              child: VisualizerSurface(
+                controller: controller,
+                debugFrameStream: frames.stream,
+                debugVisibilityCoordinator:
+                    VisualizerVisibilityCoordinator.forTesting(
+                      onVisibleChanged: (_) {},
+                    ),
+                debugSendSignal: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Post-frame _start() prepares the default scene before any frame.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(scenesProvider.pendingScenes, isEmpty);
+
+      final defaultScene = SceneRegistry.defaultScene;
+      frames.add(
+        RustSignalPack(_frame(defaultScene.displayName, 1), Uint8List(0)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(scenesProvider.pendingScenes, [
+        'builtin:${defaultScene.displayName}',
+      ]);
     },
   );
 }
