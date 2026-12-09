@@ -112,7 +112,7 @@ struct ShareWorkerTimers {
 impl Default for ShareWorkerTimers {
     fn default() -> Self {
         Self {
-            tick: Duration::from_secs(1),
+            tick: Duration::from_secs(5),
             foreground_pull: Duration::from_secs(60),
             background_pull: Duration::from_secs(15 * 60),
             push_debounce: Duration::from_secs(10),
@@ -942,17 +942,17 @@ async fn device_sync_libraries(global: &NodeContext) -> Option<Vec<Uuid>> {
 async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::CancellationToken) {
     let mut maintenance = HashMap::<Uuid, Maintenance>::new();
     let mut integrity = HashMap::<Uuid, BodyIntegritySweep>::new();
-    let mut interval = tokio_time::interval(Duration::from_secs(5));
+    let mut interval = tokio_time::interval(Duration::from_secs(30));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Full-body verification is a backstop behind the cheap identity check, so it
     // rotates slowly instead of reading every library's artwork on every tick.
-    let mut ticks_until_sweep = 12u32;
+    let mut ticks_until_sweep = 2u32;
     loop {
         tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => () }
         ticks_until_sweep = ticks_until_sweep.saturating_sub(1);
         let sweep_due = ticks_until_sweep == 0;
         if sweep_due {
-            ticks_until_sweep = 12;
+            ticks_until_sweep = 2;
         }
         let Some(global) = global.upgrade() else {
             return;
@@ -974,6 +974,7 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
             };
             let state = maintenance.entry(id).or_default();
             let mut worked = true;
+            let mut did_work = false;
             for _ in 0..32 {
                 if !worked {
                     break;
@@ -983,17 +984,28 @@ async fn maintain_metadata(global: Weak<NodeContext>, cancel: tokio_util_sync::C
                     result = library.library_sync.maintain(state) => result,
                 };
                 match result {
-                    Ok(pending) => worked = pending,
+                    Ok(pending) => {
+                        worked = pending;
+                        did_work |= pending;
+                    }
                     Err(error) => {
                         log::warn!("Metadata maintenance failed: {error:#}");
                         break;
                     }
                 }
-                if let Err(error) = clean_local_orphans(&library.main_db).await {
-                    log::warn!("Local metadata cleanup failed: {error:#}");
-                    break;
+                if worked {
+                    if let Err(error) = clean_local_orphans(&library.main_db).await {
+                        log::warn!("Local metadata cleanup failed: {error:#}");
+                        break;
+                    }
+                    task::yield_now().await;
                 }
-                task::yield_now().await;
+            }
+            if !did_work
+                && sweep_due
+                && let Err(error) = clean_local_orphans(&library.main_db).await
+            {
+                log::warn!("Local metadata cleanup failed: {error:#}");
             }
             if sweep_due {
                 let sweep = integrity.entry(id).or_default();
@@ -1034,29 +1046,46 @@ async fn pass_notification(
     }
 }
 
+const MANAGED_AUDIO_CYCLE_COOLDOWN: Duration = Duration::from_secs(300);
+const MANAGED_AUDIO_IDLE_POLL: Duration = Duration::from_secs(30);
+const MANAGED_AUDIO_ACTIVE_POLL: Duration = Duration::from_secs(1);
+
 async fn verify_managed_audio(
     global: Weak<NodeContext>,
     notify: Arc<dyn Fn() + Send + Sync>,
     cancel: tokio_util_sync::CancellationToken,
 ) {
     let mut verifiers = HashMap::<Uuid, ManagedAudioVerifier>::new();
-    let mut interval = tokio_time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut cooldown_until = HashMap::<Uuid, Instant>::new();
+    let mut next_delay = MANAGED_AUDIO_ACTIVE_POLL;
     loop {
-        tokio::select! { _ = cancel.cancelled() => return, _ = interval.tick() => {} }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio_time::sleep(next_delay) => {}
+        }
         let Some(global) = global.upgrade() else {
             return;
         };
         let Some(ids) = served_libraries(&global).await else {
+            next_delay = MANAGED_AUDIO_IDLE_POLL;
             continue;
         };
         // Kept for every served library, so that a library closing does not reset its pass.
         verifiers.retain(|id, _| ids.contains(id));
+        cooldown_until.retain(|id, _| ids.contains(id));
+        let now = Instant::now();
+        let mut any_active = false;
         for id in ids {
+            if cooldown_until
+                .get(&id)
+                .is_some_and(|deadline| *deadline > now)
+            {
+                continue;
+            }
             let result = async {
                 // Verification alone is no reason to open a library, or to keep one open.
                 let Some(library) = global.library_pool.acquire_open_background(id).await else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let step = verifiers
                     .entry(id)
@@ -1071,16 +1100,31 @@ async fn verify_managed_audio(
                 if step.invalidated {
                     (pass_notification(&global, &library, &notify).await)();
                 }
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(Some(step))
             };
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
                 result = result => result,
             };
-            if let Err(error) = result {
-                log::warn!("Managed audio verification failed: {error:#}");
+            match result {
+                Ok(Some(step)) => {
+                    if step.cycle_complete {
+                        cooldown_until.insert(id, Instant::now() + MANAGED_AUDIO_CYCLE_COOLDOWN);
+                    } else {
+                        any_active = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("Managed audio verification failed: {error:#}");
+                }
             }
         }
+        next_delay = if any_active {
+            MANAGED_AUDIO_ACTIVE_POLL
+        } else {
+            MANAGED_AUDIO_IDLE_POLL
+        };
     }
 }
 
@@ -1390,7 +1434,7 @@ async fn schedule_peers<P, Q, D, DF, W, WF, K, C, CF>(
     let mut running = HashMap::<Q, AbortHandle>::new();
     // Discovery and cleanup may await locks held by an in-flight peer pass.
     let mut tasks: JoinSet<PeerTaskResult<Q>> = JoinSet::new();
-    let mut tick = tokio_time::interval(Duration::from_secs(1));
+    let mut tick = tokio_time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_due = None;
     loop {

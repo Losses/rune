@@ -1732,11 +1732,11 @@ impl PlayerInternal {
                         error!("Failed to send FFT data: {e:?}");
                     }
                 },
-                _ = progress_interval.tick() => {
+                _ = progress_interval.tick(), if self.state != InternalPlaybackState::Stopped => {
                     self.note_run(&mut last_run);
                     // Only the tick judges a host's deadline, once it left out a time the process
                     // did not run: a command taken before it may report progress too.
-                    if self.state != InternalPlaybackState::Stopped && !self.fail_overdue_host()? {
+                    if !self.fail_overdue_host()? {
                         self.send_progress()?;
                     }
                 },

@@ -39,6 +39,8 @@ const MIN_PEAK_DB: f32 = -18.0;
 const PEAK_FALL_DB_PER_SEC: f32 = 6.0;
 /// Cadence at which the persistent worker drains the PCM ring while enabled (~62.5 Hz).
 const FFT_TICK_INTERVAL: Duration = Duration::from_millis(16);
+/// Safety-net wakeup interval while enabled with no incoming PCM (e.g., stopped or paused).
+const FFT_IDLE_WAIT: Duration = Duration::from_secs(2);
 
 /// Interleaved samples staged per lock-free ring chunk (~5.3 ms at 48 kHz stereo).
 const CHUNK_SAMPLES: usize = 512;
@@ -101,20 +103,42 @@ struct FftTap {
     epoch: AtomicU64,
     /// Monotonically incremented on each `wrap` so superseded sources stop pushing immediately.
     source_id: AtomicU64,
+    /// Set by the worker while parked with an empty ring so the audio thread only notifies on
+    /// idle-to-active transitions instead of every chunk.
+    worker_idle: AtomicBool,
+    /// Set by the audio thread when waking an idle worker to close the check-before-wait window.
+    pending_wake: AtomicBool,
+    control: Arc<(Mutex<WorkerControl>, Condvar)>,
     producer: Mutex<Producer<PcmChunk>>,
     consumer: Mutex<Option<Consumer<PcmChunk>>>,
 }
 
 impl FftTap {
-    fn new() -> Arc<Self> {
+    fn new(control: Arc<(Mutex<WorkerControl>, Condvar)>) -> Arc<Self> {
         let (producer, consumer) = RingBuffer::new(RING_CHUNKS);
         Arc::new(Self {
             enabled: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             source_id: AtomicU64::new(0),
+            worker_idle: AtomicBool::new(false),
+            pending_wake: AtomicBool::new(false),
+            control,
             producer: Mutex::new(producer),
             consumer: Mutex::new(Some(consumer)),
         })
+    }
+
+    fn wake_if_idle(&self) {
+        if self.worker_idle.load(Ordering::Acquire) {
+            self.pending_wake.store(true, Ordering::Release);
+            let (lock, cvar) = &*self.control;
+            if let Ok(_guard) = lock.try_lock() {
+                self.worker_idle.store(false, Ordering::Release);
+                cvar.notify_one();
+            } else {
+                cvar.notify_one();
+            }
+        }
     }
 
     #[inline]
@@ -200,14 +224,17 @@ impl<S: Source> FftTapSource<S> {
             && let Ok(mut producer) = self.tap.producer.try_lock()
             && self.source_id == self.tap.current_source_id()
             && self.staged_epoch == self.tap.current_epoch()
+            && producer
+                .push(PcmChunk {
+                    samples: self.staged,
+                    len: whole_len as u16,
+                    channels: self.staged_channels,
+                    sample_rate: self.staged_sample_rate,
+                    epoch: self.staged_epoch,
+                })
+                .is_ok()
         {
-            let _ = producer.push(PcmChunk {
-                samples: self.staged,
-                len: whole_len as u16,
-                channels: self.staged_channels,
-                sample_rate: self.staged_sample_rate,
-                epoch: self.staged_epoch,
-            });
+            self.tap.wake_if_idle();
         }
         self.len = 0;
     }
@@ -600,20 +627,21 @@ impl RealTimeFFT {
     /// until enabled.
     pub fn new() -> Self {
         let (fft_result_tx, _) = SimpleChannel::channel(30);
+        let control = Arc::new((
+            Mutex::new(WorkerControl {
+                enabled: false,
+                shutdown: false,
+                #[cfg(test)]
+                paused: false,
+                #[cfg(test)]
+                worker_parked: false,
+            }),
+            Condvar::new(),
+        ));
         Self {
-            tap: FftTap::new(),
+            tap: FftTap::new(Arc::clone(&control)),
             fft_result_tx,
-            control: Arc::new((
-                Mutex::new(WorkerControl {
-                    enabled: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    paused: false,
-                    #[cfg(test)]
-                    worker_parked: false,
-                }),
-                Condvar::new(),
-            )),
+            control,
             worker: Mutex::new(None),
         }
     }
@@ -850,9 +878,22 @@ fn run_worker(
 
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if state.enabled && !state.shutdown {
-            let _ = cvar
-                .wait_timeout(state, FFT_TICK_INTERVAL)
-                .unwrap_or_else(PoisonError::into_inner);
+            if ingested {
+                let _ = cvar
+                    .wait_timeout(state, FFT_TICK_INTERVAL)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                tap.pending_wake.store(false, Ordering::Release);
+                tap.worker_idle.store(true, Ordering::Release);
+                if !consumer.is_empty() || tap.pending_wake.load(Ordering::Acquire) {
+                    tap.worker_idle.store(false, Ordering::Relaxed);
+                } else {
+                    let _ = cvar
+                        .wait_timeout(state, FFT_IDLE_WAIT)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    tap.worker_idle.store(false, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
