@@ -1157,4 +1157,80 @@ mod tests {
         }
         assert!(last_state.iter().any(|&v| v != 0.0));
     }
+
+    #[test]
+    fn armillary_spin_and_planet_turn_wrap_over_long_playback() {
+        use crate::bind::{Bindings, Frame};
+        use crate::scene::{Files, MusicValues};
+
+        const WRAP: f32 = super::TAU;
+        const IN_PLANET_TURN: usize = 15;
+
+        let b = builtin::find("Armillary").expect("Armillary scene");
+        let files = Files::read(&b.source).unwrap();
+        let manifest = &files.manifest;
+        let params = files.param_numbers();
+        let mut bindings =
+            Bindings::with_scope(&manifest.inputs, &manifest.params, &manifest.binds).unwrap();
+
+        let music = MusicValues {
+            playing: 1,
+            bpm: 120.0,
+            tempo: 120.0,
+            loudness: 0.7,
+            energy: 0.7,
+            intensity: 0.6,
+            ..MusicValues::default()
+        };
+
+        // Simulate >11 hours of continuous playback (40,000 s).
+        for step in 0..40_000 {
+            let values = bindings.tick_frame(1.0, &music, &params, 1, Frame::default());
+            let spin = values[super::IN_SPIN];
+            let planet_turn = values[IN_PLANET_TURN];
+            assert!(
+                (0.0..WRAP).contains(&spin),
+                "spin out of [0, 2pi) at t={step}s: {spin}"
+            );
+            assert!(
+                (0.0..WRAP).contains(&planet_turn),
+                "planet_turn out of [0, 2pi) at t={step}s: {planet_turn}"
+            );
+        }
+
+        // At 60 fps after 11+ hours, both angles must keep advancing in the positive
+        // direction at their expected per-frame rate without f32 precision stall.
+        const IN_SPIN_PACE: usize = 9;
+        const IN_PLANET_PACE: usize = 11;
+        const IN_HEARD_TEMPO: usize = 14;
+        let dt = 1.0 / 60.0;
+        let baseline = bindings.tick_frame(dt, &music, &params, 1, Frame::default());
+        let expected_spin_step = baseline[IN_SPIN_PACE] * baseline[super::IN_AUDIBLE] * 0.06 * dt;
+        let expected_planet_step =
+            baseline[IN_PLANET_PACE] * baseline[IN_HEARD_TEMPO] * (super::TAU / 1440.0) * dt;
+        assert!(expected_spin_step > 1e-4 && expected_spin_step < 0.05);
+        assert!(expected_planet_step > 1e-3 && expected_planet_step < 0.05);
+
+        let mut prev_spin = baseline[super::IN_SPIN];
+        let mut prev_planet = baseline[IN_PLANET_TURN];
+        for frame in 0..120 {
+            let values = bindings.tick_frame(dt, &music, &params, 1, Frame::default());
+            let spin = values[super::IN_SPIN];
+            let planet_turn = values[IN_PLANET_TURN];
+            assert!((0.0..WRAP).contains(&spin));
+            assert!((0.0..WRAP).contains(&planet_turn));
+            let spin_delta = (spin - prev_spin).rem_euclid(WRAP);
+            let planet_delta = (planet_turn - prev_planet).rem_euclid(WRAP);
+            assert!(
+                (spin_delta - expected_spin_step).abs() < 1e-4,
+                "spin delta mismatch on frame {frame}: prev={prev_spin} cur={spin} delta={spin_delta} expected={expected_spin_step}"
+            );
+            assert!(
+                (planet_delta - expected_planet_step).abs() < 1e-4,
+                "planet_turn delta mismatch on frame {frame}: prev={prev_planet} cur={planet_turn} delta={planet_delta} expected={expected_planet_step}"
+            );
+            prev_spin = spin;
+            prev_planet = planet_turn;
+        }
+    }
 }

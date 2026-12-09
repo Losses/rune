@@ -19,6 +19,10 @@ const String kBloomShaderAsset = 'lib/shaders/visualizer/bloom_pass.frag';
 const String kBloomUpShaderAsset = 'lib/shaders/visualizer/bloom_up.frag';
 const String kCompositeShaderAsset = 'lib/shaders/visualizer/composite.frag';
 
+/// Default upper bound for loading a single shader asset before recording it as
+/// failed so a stalled asset load cannot leave the renderer wedged forever.
+const Duration kDefaultShaderLoadTimeout = Duration(seconds: 30);
+
 /// The composite pass's fade (`KIND_FADE` in `visualizer/src/transition.rs`).
 const int _kTransitionFade = 0;
 
@@ -143,11 +147,25 @@ class ShaderGraphRenderer {
   ShaderGraphRenderer({
     required this.onFrameReady,
     required this.onPerfStats,
+    this.onShaderError,
+    this.shaderLoadTimeout = kDefaultShaderLoadTimeout,
+    this.loadProgram,
     TierFramePace? pace,
   }) : _pace = pace ?? TierFramePace.shared;
 
   final void Function(double aspect) onFrameReady;
   final void Function(VisualizerPerfStats stats) onPerfStats;
+
+  /// Invoked once when a shader asset fails to load or times out, receiving the
+  /// failing asset path and human-readable error message.
+  final void Function(String assetPath, String message)? onShaderError;
+
+  /// Maximum time to wait for a single shader asset load before marking it as
+  /// failed.
+  final Duration shaderLoadTimeout;
+
+  /// Optional shader loader override (defaults to [ui.FragmentProgram.fromAsset]).
+  final Future<ui.FragmentProgram> Function(String assetPath)? loadProgram;
 
   final StatePacker _statePacker = StatePacker();
   final SceneUniforms _sceneUniforms = SceneUniforms();
@@ -155,6 +173,7 @@ class ShaderGraphRenderer {
 
   final Map<String, ui.FragmentProgram> _programs = {};
   final Set<String> _loadingPrograms = {};
+  final Map<String, String> _failedPrograms = {};
 
   /// Programs whose GPU pipeline has been compiled by a 1x1 warm draw
   /// ([_warmProgram]). A loaded program is not compiled yet: the first
@@ -208,6 +227,35 @@ class ShaderGraphRenderer {
   /// a program uncompiled after it loaded, like a slow ANGLE/FXC compile.
   @visibleForTesting
   Future<void> Function(String asset)? debugGpuCompileDelay;
+
+  /// For tests: overrides [ui.FragmentProgram.fromAsset] so tests can simulate
+  /// failing shader loads and count load attempts.
+  @visibleForTesting
+  Future<ui.FragmentProgram> Function(String assetPath)? debugLoadProgram;
+
+  /// Read-only map of shader asset paths that failed to load to their error
+  /// descriptions.
+  Map<String, String> get failedPrograms => Map.unmodifiable(_failedPrograms);
+
+  /// Returns the error description if any shader required to render [spec] at
+  /// [tier] failed to load, or `null` otherwise.
+  String? sceneError(SceneSpec spec, {required VisualizerTier tier}) {
+    final profile = TierProfile.forTier(tier);
+    final compositeErr = _failedPrograms[kCompositeShaderAsset];
+    if (compositeErr != null) return compositeErr;
+    if (profile.enableHdrPipeline && profile.bloomLevels > 0) {
+      final bloomErr =
+          _failedPrograms[kBloomShaderAsset] ??
+          _failedPrograms[kBloomUpShaderAsset];
+      if (bloomErr != null) return bloomErr;
+    }
+    for (final pass in spec.passes) {
+      if (pass.minTier.number > tier.number) continue;
+      final passErr = _failedPrograms[pass.shaderAssetForTier(tier)];
+      if (passErr != null) return passErr;
+    }
+    return null;
+  }
 
   /// For tests: the packer whose counters show what a frame packed and
   /// uploaded (a state texture, a CPU surface, or only uniforms).
@@ -288,7 +336,9 @@ class ShaderGraphRenderer {
     }
     await Future.wait(loads);
     for (final asset in programAssets) {
-      unawaited(_warmProgram(asset));
+      if (!_failedPrograms.containsKey(asset)) {
+        unawaited(_warmProgram(asset));
+      }
     }
   }
 
@@ -559,6 +609,7 @@ class ShaderGraphRenderer {
       _statePacker.scheduleUpload(
         () {},
         uniforms: _sceneUniforms.values,
+        sceneId: spec.id,
         surfaceBytes: surfaceBytes,
         surfaceWidth: frame.surfaceWidth,
         surfaceHeight: frame.surfaceHeight,
@@ -570,6 +621,7 @@ class ShaderGraphRenderer {
       _statePacker.scheduleSurfaceUpload(
         () {},
         uniforms: _sceneUniforms.values,
+        sceneId: spec.id,
         surfaceBytes: surfaceBytes,
         surfaceWidth: frame.surfaceWidth,
         surfaceHeight: frame.surfaceHeight,
@@ -643,6 +695,11 @@ class ShaderGraphRenderer {
     // texture, covers and size. Drawing it again would run every pass over
     // the same picture, the repeated frames of a clock beat, for nothing.
     if (drawnKey == _drawnKey) {
+      return;
+    }
+
+    // Stop retrying once a shader required by this scene/tier has failed.
+    if (sceneError(spec, tier: profile.tier) != null) {
       return;
     }
 
@@ -741,6 +798,7 @@ class ShaderGraphRenderer {
     final stateImage = _statePacker.image;
     final stateUniforms = _statePacker.uniforms;
     final surfaceImage = _statePacker.surfaceImage;
+    final stateSceneId = _statePacker.sceneId;
     final needsStateTexture = spec.passes.any(
       (p) =>
           p.minTier.number <= profile.tier.number &&
@@ -756,10 +814,12 @@ class ShaderGraphRenderer {
         frame.surfaceWidth > 0 &&
         frame.surfaceHeight > 0 &&
         surfaceBytes.length == frame.surfaceWidth * frame.surfaceHeight * 4;
-    if ((needsStateTexture && stateImage == null) ||
+    if (stateSceneId != spec.id ||
+        (needsStateTexture && stateImage == null) ||
         stateUniforms == null ||
         (needsCpuSurface && frameHasSurface && surfaceImage == null)) {
-      // Wait for initial RGBA8 upload rather than feeding 0x000000 (-16.0) state.
+      // Wait for this scene's RGBA8 upload rather than drawing the new scene
+      // with the previous scene's state texture/uniforms or 0x000000 state.
       return;
     }
 
@@ -1228,14 +1288,24 @@ class ShaderGraphRenderer {
   Future<void> _ensureProgram(String assetPath) async {
     if (_disposed ||
         _programs.containsKey(assetPath) ||
+        _failedPrograms.containsKey(assetPath) ||
         _loadingPrograms.contains(assetPath)) {
       return;
     }
     _loadingPrograms.add(assetPath);
     try {
-      final prog = await ui.FragmentProgram.fromAsset(assetPath);
+      final loader =
+          debugLoadProgram ?? loadProgram ?? ui.FragmentProgram.fromAsset;
+      final prog = await loader(assetPath).timeout(shaderLoadTimeout);
       if (!_disposed) {
         _programs[assetPath] = prog;
+      }
+    } catch (e) {
+      if (!_disposed) {
+        final message = 'Failed to load visualizer shader $assetPath: $e';
+        _failedPrograms[assetPath] = message;
+        warn$(message);
+        onShaderError?.call(assetPath, message);
       }
     } finally {
       _loadingPrograms.remove(assetPath);
@@ -1280,6 +1350,7 @@ class ShaderGraphRenderer {
     _drawnKey = null;
     _packedFrameIndex = null;
     _packedSceneId = null;
+    _statePacker.clearVisualState();
     resetBuffers();
   }
 
@@ -1322,6 +1393,7 @@ class ShaderGraphRenderer {
     }
     _assets.clear();
     _programs.clear();
+    _failedPrograms.clear();
     _gpuReadyPrograms.clear();
     _gpuWarmingPrograms.clear();
     _programSamplerCounts.clear();

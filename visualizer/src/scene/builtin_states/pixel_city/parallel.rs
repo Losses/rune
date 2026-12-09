@@ -70,6 +70,8 @@ struct Inner {
     count: usize,
     /// Items `1..count` still running; the caller waits for this to hit 0.
     remaining: usize,
+    /// First panic caught on a worker thread during the current epoch.
+    panic: Option<Box<dyn std::any::Any + Send + 'static>>,
     shutdown: bool,
 }
 
@@ -167,6 +169,7 @@ impl ThreadPool {
             inner.next = 1;
             inner.count = n;
             inner.remaining = n - 1;
+            inner.panic = None;
             self.shared.ready.notify_all();
         }
         // The caller runs item 0 while the workers claim `1..n`. Catch an
@@ -174,14 +177,18 @@ impl ThreadPool {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (task.run)(task.ctx, 0);
         }));
-        {
+        let worker_panic = {
             let mut inner = self.shared.inner.lock().unwrap();
             while inner.remaining != 0 {
                 inner = self.shared.done.wait(inner).unwrap();
             }
             inner.task = None;
-        }
+            inner.panic.take()
+        };
         if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
             std::panic::resume_unwind(payload);
         }
     }
@@ -216,10 +223,15 @@ fn worker_loop(shared: &Shared) {
             let k = inner.next;
             inner.next += 1;
             drop(inner);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (task.run)(task.ctx, k);
             }));
             inner = shared.inner.lock().unwrap();
+            if let Err(payload) = res
+                && inner.panic.is_none()
+            {
+                inner.panic = Some(payload);
+            }
             inner.remaining -= 1;
             if inner.remaining == 0 {
                 shared.done.notify_all();
@@ -238,5 +250,87 @@ impl Drop for ThreadPool {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_panic_propagates_and_pool_stays_usable() {
+        let pool = ThreadPool::new(4);
+        let mut items = [0usize; 4];
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.par_items(&mut items, |k, slot| {
+                if k == 2 {
+                    panic!("worker item 2 failed");
+                }
+                *slot = k + 1;
+            });
+        }));
+
+        let payload = panicked.expect_err("worker panic must propagate out of par_items");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            message.contains("worker item 2 failed"),
+            "unexpected panic payload: {message:?}"
+        );
+
+        // Subsequent submissions must succeed cleanly on the same pool.
+        let mut next = [0usize; 4];
+        pool.par_items(&mut next, |k, slot| {
+            *slot = k * 10 + 1;
+        });
+        assert_eq!(next, [1, 11, 21, 31]);
+    }
+
+    #[test]
+    fn main_thread_panic_waits_for_workers_and_pool_stays_usable() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let pool = ThreadPool::new(4);
+        let mut items = [0usize; 4];
+        let started = Barrier::new(2);
+        let worker_finished = AtomicBool::new(false);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.par_items(&mut items, |k, slot| {
+                if k == 0 {
+                    // Rendezvous with worker item 1 so the main thread panics
+                    // while item 1 is still actively executing.
+                    started.wait();
+                    panic!("main item 0 failed");
+                }
+                if k == 1 {
+                    started.wait();
+                    std::thread::sleep(Duration::from_millis(25));
+                    *slot = k + 100;
+                    worker_finished.store(true, Ordering::Release);
+                    return;
+                }
+                *slot = k + 100;
+            });
+        }));
+
+        assert!(panicked.is_err());
+        assert!(
+            worker_finished.load(Ordering::Acquire),
+            "par_items unwound before slower worker finished"
+        );
+        assert_eq!(items[1..], [101, 102, 103]);
+
+        let mut next = [0usize; 4];
+        pool.par_items(&mut next, |k, slot| {
+            *slot = k + 5;
+        });
+        assert_eq!(next, [5, 6, 7, 8]);
     }
 }

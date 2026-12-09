@@ -204,7 +204,7 @@ range = [-10, 10]
 [[input]]
 id = "spin"
 label = "The ecliptic's precession, summed"
-range = [0, 1000000]
+range = [0, 6.2831853]
 
 [[input]]
 id = "cam_drift"
@@ -219,7 +219,7 @@ range = [0, 1000]
 [[input]]
 id = "planet_turn"
 label = "The planet's turn, summed (radians: a turn in 24 beats)"
-range = [0, 1000000]
+range = [0, 6.2831853]
 
 # How much is heard.
 [[bind]]
@@ -300,7 +300,7 @@ when = { from = [0.0, 1.0], to = [0.6, 1.4] }
 target = "spin"
 source = "input:spin_pace"
 how = "accumulate"
-when = { per = "second", mul = "input:audible", rate = { param = "flow", mul = 0.06 } }
+when = { per = "second", mul = "input:audible", rate = { param = "flow", mul = 0.06 }, wrap = 6.2831853 }
 
 [[bind]]
 target = "cam_drift"
@@ -321,7 +321,7 @@ when = { clamp = false, mul = "input:audible", to = [0.0, 1.0] }
 target = "planet_turn"
 source = "input:planet_pace"
 how = "accumulate"
-when = { per = "second", mul = "input:heard_tempo", rate = { param = "flow", mul = 0.0043633231 } }
+when = { per = "second", mul = "input:heard_tempo", rate = { param = "flow", mul = 0.0043633231 }, wrap = 6.2831853 }
 
 # ---- Beat ----
 
