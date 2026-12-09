@@ -3,6 +3,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../../utils/api/add_trusted_server.dart';
 import '../../../utils/api/register_device_on_server.dart';
 import '../../../utils/dialogs/information/error.dart';
+import '../../../utils/dialogs/information/information.dart';
 import '../../../utils/api/request_failure.dart';
 import '../utils/show_fingerprint_quiz_dialog.dart';
 import '../../../utils/l10n.dart';
@@ -12,15 +13,22 @@ import '../../../widgets/no_shortcuts.dart';
 import '../utils/add_remote_device_form_controller.dart';
 
 import 'add_remote_device_form.dart';
+import 'fingerprint_quiz_dialog.dart';
+
+/// Presents the fingerprint verification quiz for [host].
+typedef FingerprintQuizPresenter =
+    Future<FingerprintAnswer?> Function(BuildContext context, String host);
 
 class AddRemoteDeviceDialog extends StatefulWidget {
   final bool navigateIfFailed;
   final void Function(bool?) $close;
+  final FingerprintQuizPresenter showFingerprintQuiz;
 
   const AddRemoteDeviceDialog({
     super.key,
     required this.navigateIfFailed,
     required this.$close,
+    this.showFingerprintQuiz = showFingerprintQuizDialog,
   });
 
   @override
@@ -44,8 +52,17 @@ class AddRemoteDeviceDialogState extends State<AddRemoteDeviceDialog> {
 
   _addConnection() async {
     final host = controller.toDeviceAddress();
-    final answer = await showFingerprintQuizDialog(context, host);
-    if (answer == null || !answer.correct || !mounted) return;
+    final answer = await widget.showFingerprintQuiz(context, host);
+    if (answer == null || !mounted) return;
+    if (!answer.correct) {
+      final s = S.of(context);
+      await showInformationDialog(
+        context: context,
+        title: s.pairingFailureTitle,
+        subtitle: s.pairingFailureMessage,
+      );
+      return;
+    }
     try {
       await addTrustedServer(answer.fingerprint, [host]);
       await registerDeviceOnServer([host], answer.fingerprint);
