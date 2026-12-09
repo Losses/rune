@@ -1,10 +1,10 @@
 use anyhow::Result;
 use database::test_fixtures::causal_library as support;
+use database::test_fixtures::fingerprints::{fingerprint, noisy_copy};
 use database::{
     actions::fingerprint::{
-        ComputedFingerprint, ComputedSimilarity, Configuration, assign_computed_fingerprint,
-        assign_computed_similarity, compare_all_pairs, compute_file_fingerprints,
-        default_similarity_configuration, get_duplicate_files, mark_duplicate_files,
+        ComputedFingerprint, Configuration, assign_computed_fingerprint, compare_fingerprints,
+        compute_file_fingerprints, get_duplicate_files, mark_duplicate_files,
         reset_duplicate_marks,
     },
     entities::{media_file_fingerprint, media_file_similarity, media_files},
@@ -26,7 +26,9 @@ use std::sync::{
 use support::fixtures;
 use sync_orm::causal_progress;
 use sync_orm::row_policy::BinaryValue;
-use tag_editor::music_brainz::fingerprint::calc_fingerprint;
+use tag_editor::music_brainz::fingerprint::{
+    calc_fingerprint, calculate_similarity_score, get_track_duration_in_secs, match_fingerprints,
+};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -305,105 +307,40 @@ async fn fingerprinted_file(
     Ok(file)
 }
 
-async fn author_zero_similarity(
+/// Compare at `threshold` and replace the duplicate marks with the result.
+async fn deduplicate(
     db: &DatabaseConnection,
     store: &SeaOrmSyncStore,
-    first: &media_files::Model,
-    second: &media_files::Model,
-) -> Result<()> {
-    let first_uuid = first.source_uuid.parse()?;
-    let second_uuid = second.source_uuid.parse()?;
-    let configuration = default_similarity_configuration();
-    let key = ObjectKey {
-        collection: Collection::Similarities,
-        id: catalog_identity::similarity(
-            first_uuid,
-            second_uuid,
-            Some("chromaprint-match"),
-            Some(&configuration),
-            Some(1),
-        ),
-    };
-    let tx = db.begin().await?;
-    store.lock(&tx).await?;
-    let record = store
-        .author_on(
-            &tx,
-            key,
-            Some(Payload::Similarity(Similarity {
-                first_file_id: first_uuid,
-                second_file_id: second_uuid,
-                first_source_hash: first.content_hash.clone(),
-                first_source_size: first.content_size,
-                second_source_hash: second.content_hash.clone(),
-                second_source_size: second.content_size,
-                algorithm: Some("chromaprint-match".into()),
-                configuration: Some(configuration),
-                format_version: Some(1),
-                score: ScoreValue(0),
-            })),
-        )
-        .await?;
-    bindings::apply(&tx, &record.key, record.value.as_ref()).await?;
-    tx.commit().await?;
-    Ok(())
+    threshold: f32,
+) -> Result<usize> {
+    let groups = compare_fingerprints(db, threshold, |_, _| {}, None)
+        .await?
+        .expect("comparison was not cancelled");
+    mark_duplicate_files(db, &groups, |_, _| {}, None, store).await
+}
+
+fn similarity(first: &[u32], second: &[u32]) -> Result<f32> {
+    let config = Configuration::default();
+    let segments = match_fingerprints(first, second, &config)?;
+    let duration =
+        get_track_duration_in_secs(first, &config).max(get_track_duration_in_secs(second, &config));
+    Ok(calculate_similarity_score(&segments, duration, &config))
 }
 
 #[tokio::test]
-async fn comparison_authors_only_pairs_with_matching_segments() -> Result<()> {
+async fn deduplication_writes_only_duplicate_marks() -> Result<()> {
     let node = Uuid::new_v4();
     let db = fixtures::memory_database(node).await?;
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
-    let first = vec![0x1111_1111; 64];
-    let first_file = fingerprinted_file(&db, &store, 1, Uuid::new_v4(), first.clone()).await?;
-    let _second_file = fingerprinted_file(&db, &store, 2, Uuid::new_v4(), first).await?;
-    let third_file =
-        fingerprinted_file(&db, &store, 3, Uuid::new_v4(), vec![0xeeee_eeee; 64]).await?;
-    author_zero_similarity(&db, &store, &first_file, &third_file).await?;
-
-    compare_all_pairs(&db, |_, _| {}, &Configuration::default(), None, &store).await?;
-
-    let rows = media_file_similarity::Entity::find().all(&db).await?;
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].similarity > 0.0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn zero_similarity_removes_the_synced_row() -> Result<()> {
-    let node = Uuid::new_v4();
-    let db = fixtures::memory_database(node).await?;
-    let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
-    let first_uuid = Uuid::new_v4();
-    let second_uuid = Uuid::new_v4();
-    let first = fingerprinted_file(&db, &store, 1, first_uuid, vec![1, 2, 3, 4]).await?;
-    let second = fingerprinted_file(&db, &store, 2, second_uuid, vec![5, 6, 7, 8]).await?;
-    let first_fingerprint = vec![1u32, 2, 3, 4]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
-    let second_fingerprint = vec![5u32, 6, 7, 8]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
-    let computation = |score| ComputedSimilarity {
-        first_fingerprint: &first_fingerprint,
-        second_fingerprint: &second_fingerprint,
-        algorithm: "chromaprint-match".into(),
-        configuration: "rusty-chromaprint-0.3.0/default".into(),
-        format_version: 1,
-        score,
-    };
-    assign_computed_similarity(&db, &store, &first, &second, computation(0.5)).await?;
-    let sequence_after_match = causal_progress::head_on(&db, store.namespace())
+    let original = fingerprint(1, 64);
+    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), original.clone()).await?;
+    fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), original).await?;
+    fingerprinted_file(&db, &store, 3, Uuid::from_u128(3), fingerprint(2, 64)).await?;
+    let head = causal_progress::head_on(&db, store.namespace())
         .await?
         .sequence;
-    assert_eq!(
-        media_file_similarity::Entity::find().all(&db).await?.len(),
-        1
-    );
 
-    assign_computed_similarity(&db, &store, &first, &second, computation(0.0)).await?;
+    assert_eq!(deduplicate(&db, &store, 0.85).await?, 1);
 
     assert!(
         media_file_similarity::Entity::find()
@@ -411,86 +348,101 @@ async fn zero_similarity_removes_the_synced_row() -> Result<()> {
             .await?
             .is_empty()
     );
+    // The marked file's fingerprint record is the only record authored.
     assert_eq!(
         causal_progress::head_on(&db, store.namespace())
             .await?
             .sequence,
-        sequence_after_match + 1
+        head + 1
     );
-    let key = ObjectKey {
-        collection: Collection::Similarities,
-        id: catalog_identity::similarity(
-            first_uuid,
-            second_uuid,
-            Some("chromaprint-match"),
-            Some("rusty-chromaprint-0.3.0/default"),
-            Some(1),
-        ),
-    };
-    assert!(store.get_on(&db, &key).await?.is_none());
+    assert_eq!(
+        duplicate_marks(&db, &store).await?,
+        vec![(1, 0, 0), (2, 1, 1), (3, 0, 0)]
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn missing_zero_score_pairs_preserve_zero_threshold_duplicate_marks() -> Result<()> {
+async fn a_zero_threshold_marks_every_verified_track_but_one() -> Result<()> {
     let node = Uuid::new_v4();
     let db = fixtures::memory_database(node).await?;
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
-    let first = fingerprinted_file(&db, &store, 1, Uuid::new_v4(), vec![1; 64]).await?;
-    let _second = fingerprinted_file(&db, &store, 2, Uuid::new_v4(), vec![1; 64]).await?;
-    let third = fingerprinted_file(&db, &store, 3, Uuid::new_v4(), vec![u32::MAX; 64]).await?;
-    compare_all_pairs(&db, |_, _| {}, &Configuration::default(), None, &store).await?;
-
-    let first_uuid = first.source_uuid.parse()?;
-    let third_uuid = third.source_uuid.parse()?;
-    let key = ObjectKey {
-        collection: Collection::Similarities,
-        id: catalog_identity::similarity(
-            first_uuid,
-            third_uuid,
-            Some("chromaprint-match"),
-            Some("rusty-chromaprint-0.3.0/default"),
-            Some(1),
-        ),
-    };
-    author_zero_similarity(&db, &store, &first, &third).await?;
-
-    let marked_before = mark_duplicate_files(&db, 0.0, |_, _| {}, None, &store).await?;
-    let before: Vec<_> = media_file_fingerprint::Entity::find()
-        .order_by_asc(media_file_fingerprint::Column::TrackUuid)
-        .all(&db)
-        .await?
-        .into_iter()
-        .map(|row| (row.track_uuid, row.is_duplicated))
-        .collect();
-    reset_duplicate_marks(&db, |_, _| {}, &store).await?;
-    let zero_rows = media_file_similarity::Entity::find()
-        .filter(media_file_similarity::Column::Similarity.eq(0.0))
-        .all(&db)
+    for id in 1..=3 {
+        fingerprinted_file(
+            &db,
+            &store,
+            id,
+            Uuid::from_u128(id as u128),
+            fingerprint(id as u64, 64),
+        )
         .await?;
-    for row in zero_rows {
-        let key = ObjectKey {
-            id: row.source_uuid.parse()?,
-            ..key.clone()
-        };
-        let tx = db.begin().await?;
-        store.lock(&tx).await?;
-        store.author_on(&tx, key.clone(), None).await?;
-        bindings::apply(&tx, &key, None).await?;
-        tx.commit().await?;
     }
+
+    assert_eq!(deduplicate(&db, &store, 0.0).await?, 2);
     assert_eq!(
-        mark_duplicate_files(&db, 0.0, |_, _| {}, None, &store).await?,
-        marked_before
+        duplicate_marks(&db, &store).await?,
+        vec![(1, 0, 0), (2, 1, 1), (3, 1, 1)]
     );
-    let after: Vec<_> = media_file_fingerprint::Entity::find()
-        .order_by_asc(media_file_fingerprint::Column::TrackUuid)
-        .all(&db)
+    Ok(())
+}
+
+#[tokio::test]
+async fn tracks_without_a_local_file_are_compared_through_their_fingerprint() -> Result<()> {
+    let node = Uuid::new_v4();
+    let db = fixtures::memory_database(node).await?;
+    let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
+    let original = fingerprint(1, 64);
+    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), original.clone()).await?;
+    let remote = fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), original).await?;
+    let mut update: media_files::ActiveModel = remote.into();
+    update.local_available = ActiveValue::Set(false);
+    update.update(&db).await?;
+
+    assert_eq!(deduplicate(&db, &store, 0.85).await?, 1);
+    assert_eq!(
+        duplicate_marks(&db, &store).await?,
+        vec![(1, 0, 0), (2, 1, 1)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fingerprint_replaced_after_comparison_leaves_its_group_unmarked() -> Result<()> {
+    let node = Uuid::new_v4();
+    let db = fixtures::memory_database(node).await?;
+    let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
+    let original = fingerprint(1, 64);
+    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), original.clone()).await?;
+    let second = fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), original).await?;
+    let groups = compare_fingerprints(&db, 0.85, |_, _| {}, None)
         .await?
-        .into_iter()
-        .map(|row| (row.track_uuid, row.is_duplicated))
-        .collect();
-    assert_eq!(before, after);
+        .expect("comparison was not cancelled");
+
+    assign_computed_fingerprint(
+        &db,
+        &store,
+        &second,
+        ComputedFingerprint {
+            algorithm: "chromaprint".into(),
+            configuration: "rusty-chromaprint-0.3.0/default".into(),
+            format_version: 1,
+            bytes: fingerprint(2, 64)
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            is_duplicated: 0,
+        },
+    )
+    .await?;
+
+    assert_eq!(
+        mark_duplicate_files(&db, &groups, |_, _| {}, None, &store).await?,
+        0
+    );
+    assert_eq!(
+        duplicate_marks(&db, &store).await?,
+        vec![(1, 0, 0), (2, 0, 0)]
+    );
     Ok(())
 }
 
@@ -533,28 +485,16 @@ async fn raising_the_threshold_unmarks_pairs_below_it() -> Result<()> {
     let node = Uuid::new_v4();
     let db = fixtures::memory_database(node).await?;
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
-    fingerprinted_file(&db, &store, 1, Uuid::new_v4(), vec![0x1111_1111; 64]).await?;
-    fingerprinted_file(&db, &store, 2, Uuid::new_v4(), vec![0x1111_111e; 64]).await?;
-    compare_all_pairs(&db, |_, _| {}, &Configuration::default(), None, &store).await?;
-    let similarity = media_file_similarity::Entity::find()
-        .one(&db)
-        .await?
-        .unwrap()
-        .similarity;
-    assert!(
-        (0.85..0.95).contains(&similarity),
-        "similarity {similarity}"
-    );
+    let original = fingerprint(1, 64);
+    let reencoded = noisy_copy(&original, 2, 4);
+    let score = similarity(&original, &reencoded)?;
+    assert!((0.85..0.95).contains(&score), "similarity {score}");
+    fingerprinted_file(&db, &store, 1, Uuid::new_v4(), original).await?;
+    fingerprinted_file(&db, &store, 2, Uuid::new_v4(), reencoded).await?;
 
-    assert_eq!(
-        mark_duplicate_files(&db, 0.85, |_, _| {}, None, &store).await?,
-        1
-    );
+    assert_eq!(deduplicate(&db, &store, 0.85).await?, 1);
     assert_eq!(get_duplicate_files(&db).await?.len(), 1);
-    assert_eq!(
-        mark_duplicate_files(&db, 0.95, |_, _| {}, None, &store).await?,
-        0
-    );
+    assert_eq!(deduplicate(&db, &store, 0.95).await?, 0);
     assert!(get_duplicate_files(&db).await?.is_empty());
     assert_eq!(
         duplicate_marks(&db, &store).await?,
@@ -570,23 +510,18 @@ async fn raising_the_threshold_keeps_groups_that_still_qualify() -> Result<()> {
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
     // Files 1 and 2 are identical; file 3 is only similar to both.
     // With equal sample rates the smallest source identity is kept.
-    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), vec![0x1111_1111; 64]).await?;
-    fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), vec![0x1111_1111; 64]).await?;
-    fingerprinted_file(&db, &store, 3, Uuid::from_u128(3), vec![0x1111_111e; 64]).await?;
-    compare_all_pairs(&db, |_, _| {}, &Configuration::default(), None, &store).await?;
+    let original = fingerprint(1, 64);
+    let reencoded = noisy_copy(&original, 2, 4);
+    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), original.clone()).await?;
+    fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), original).await?;
+    fingerprinted_file(&db, &store, 3, Uuid::from_u128(3), reencoded).await?;
 
-    assert_eq!(
-        mark_duplicate_files(&db, 0.85, |_, _| {}, None, &store).await?,
-        2
-    );
+    assert_eq!(deduplicate(&db, &store, 0.85).await?, 2);
     assert_eq!(
         duplicate_marks(&db, &store).await?,
         vec![(1, 0, 0), (2, 1, 1), (3, 1, 1)]
     );
-    assert_eq!(
-        mark_duplicate_files(&db, 0.95, |_, _| {}, None, &store).await?,
-        1
-    );
+    assert_eq!(deduplicate(&db, &store, 0.95).await?, 1);
     assert_eq!(
         duplicate_marks(&db, &store).await?,
         vec![(1, 0, 0), (2, 1, 1), (3, 0, 0)]
@@ -608,15 +543,14 @@ async fn failed_mark_replacement_keeps_previous_marks() -> Result<()> {
     let db = fixtures::memory_database(node).await?;
     let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
     // Two unrelated pairs, each similar enough for the lower threshold only.
-    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), vec![0x1111_1111; 64]).await?;
-    fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), vec![0x1111_111e; 64]).await?;
-    fingerprinted_file(&db, &store, 3, Uuid::from_u128(3), vec![0x7777_7777; 64]).await?;
-    fingerprinted_file(&db, &store, 4, Uuid::from_u128(4), vec![0x7777_7778; 64]).await?;
-    compare_all_pairs(&db, |_, _| {}, &Configuration::default(), None, &store).await?;
-    assert_eq!(
-        mark_duplicate_files(&db, 0.85, |_, _| {}, None, &store).await?,
-        2
-    );
+    for (id, seed) in [(1, 1), (3, 2)] {
+        let original = fingerprint(seed, 64);
+        let reencoded = noisy_copy(&original, 2, 4);
+        fingerprinted_file(&db, &store, id, Uuid::from_u128(id as u128), original).await?;
+        let next = id + 1;
+        fingerprinted_file(&db, &store, next, Uuid::from_u128(next as u128), reencoded).await?;
+    }
+    assert_eq!(deduplicate(&db, &store, 0.85).await?, 2);
     let marks = duplicate_marks(&db, &store).await?;
     assert_eq!(marks, vec![(1, 0, 0), (2, 1, 1), (3, 0, 0), (4, 1, 1)]);
     let head = sync_orm::causal_progress::head_on(&db, store.namespace())
@@ -630,11 +564,7 @@ async fn failed_mark_replacement_keeps_previous_marks() -> Result<()> {
         head + 2
     ))
     .await?;
-    assert!(
-        mark_duplicate_files(&db, 0.95, |_, _| {}, None, &store)
-            .await
-            .is_err()
-    );
+    assert!(deduplicate(&db, &store, 0.95).await.is_err());
     assert_eq!(duplicate_marks(&db, &store).await?, marks);
     assert_eq!(
         sync_orm::causal_progress::head_on(&db, store.namespace())
@@ -646,10 +576,7 @@ async fn failed_mark_replacement_keeps_previous_marks() -> Result<()> {
 
     db.execute_unprepared("DROP TRIGGER reject_second_mark")
         .await?;
-    assert_eq!(
-        mark_duplicate_files(&db, 0.95, |_, _| {}, None, &store).await?,
-        0
-    );
+    assert_eq!(deduplicate(&db, &store, 0.95).await?, 0);
     assert_eq!(
         duplicate_marks(&db, &store).await?,
         vec![(1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)]
