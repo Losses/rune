@@ -149,7 +149,11 @@ class VisualizerShaderWarmup {
   /// Scenes whose FXC compilation dominates a cold warmup (minutes each on
   /// ANGLE/D3D11); they compile last so even a short run warms every fast
   /// scene first, unless one of them is the scene the user resumes.
-  static const Set<String> _slowSceneIds = {'crt_wall', 'paperclip'};
+  static const Set<String> _slowSceneIds = {
+    'crt_wall',
+    'neon_street',
+    'paperclip',
+  };
 
   /// The shader assets [tier] may draw, deduplicated and in a stable order:
   /// the composite pass, the bloom passes when the tier's profile has them,

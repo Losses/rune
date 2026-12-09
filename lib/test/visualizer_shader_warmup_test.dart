@@ -123,16 +123,21 @@ void main() {
         const {},
       );
       final slowAssets = <String>{
-        for (final spec in [SceneRegistry.crtWall, SceneRegistry.paperclip])
+        for (final spec in [
+          SceneRegistry.crtWall,
+          SceneRegistry.neonStreet,
+          SceneRegistry.paperclip,
+        ])
           for (final pass in spec.passes)
             pass.shaderAssetForTier(VisualizerTier.t3),
       };
-      // Every CRT Wall and Paperclip pass sits at the tail of the list.
+      // Every CRT Wall, Neon Street, and Paperclip pass sits at the tail of the list.
       expect(
         assets.sublist(assets.length - slowAssets.length).toSet(),
         slowAssets,
       );
       const crtWallView = 'lib/shaders/visualizer/crt_wall_view.frag';
+      const neonStreetGrade = 'lib/shaders/visualizer/neon_street_grade.frag';
       const paperclipView = 'lib/shaders/visualizer/paperclip_view.frag';
       const fastAssets = [
         kCompositeShaderAsset,
@@ -142,12 +147,16 @@ void main() {
         'lib/shaders/visualizer/emoji_tunnel.frag',
         'lib/shaders/visualizer/torii_sea.frag',
         'lib/shaders/visualizer/growth_view.frag',
-        'lib/shaders/visualizer/neon_street_grade.frag',
       ];
       for (final fast in fastAssets) {
         expect(
           assets.indexOf(fast),
           lessThan(assets.indexOf(crtWallView)),
+          reason: fast,
+        );
+        expect(
+          assets.indexOf(fast),
+          lessThan(assets.indexOf(neonStreetGrade)),
           reason: fast,
         );
         expect(

@@ -207,6 +207,10 @@ class ShaderGraphRenderer {
 
   /// Counts [resetBuffers], so that a copy finishing after one is dropped.
   int _bufferGeneration = 0;
+
+  /// Counts [prepareScene] / [clearVisualState] calls so switching scenes
+  /// cancels any remaining serialized pass warmups from the previous scene.
+  int _prepareGeneration = 0;
   final Map<String, int> _bufferFrameCounts = {};
 
   /// For tests: called with each pass's id and the images bound to its
@@ -307,6 +311,7 @@ class ShaderGraphRenderer {
     SceneSpec spec, {
     VisualizerTier tier = VisualizerTier.t3,
   }) async {
+    final generation = ++_prepareGeneration;
     final profile = TierProfile.forTier(tier);
     final loads = <Future<void>>[
       _coverAtlas.ensureFallbackPixel(),
@@ -335,9 +340,13 @@ class ShaderGraphRenderer {
       loads.add(_ensureAsset(kNoiseTextureAsset));
     }
     await Future.wait(loads);
+    // Warm passes sequentially so multi-pass scenes (such as Neon Street) do
+    // not flood the raster thread simultaneously, and abort remaining passes
+    // if the caller switched scenes or disposed the renderer.
     for (final asset in programAssets) {
+      if (_disposed || generation != _prepareGeneration) return;
       if (!_failedPrograms.containsKey(asset)) {
-        unawaited(_warmProgram(asset));
+        await _warmProgram(asset);
       }
     }
   }
@@ -1340,6 +1349,7 @@ class ShaderGraphRenderer {
   }
 
   void clearVisualState() {
+    _prepareGeneration++;
     _replaceComposite(null);
     _retireImage(_heldImage);
     _heldImage = null;

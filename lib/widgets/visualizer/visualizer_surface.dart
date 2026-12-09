@@ -22,6 +22,10 @@ import 'visualizer_render_size.dart';
 
 const int _engineTickFps = 60;
 
+/// Number of stable rendered frames required before clearing the startup crash
+/// recovery pending marker for the active scene.
+const int _stableFramesBeforeClearingPending = 20;
+
 /// Coordinates whether the Rust visualizer engine should run
 /// (`SetVisualizerVisibleRequest`) across both main-window [VisualizerSurface]s
 /// and the desktop assistant.
@@ -218,9 +222,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   VisualizerTier? _sentTier;
   String? _sentSceneId;
   String? _preparedSceneId;
+  String? _preparedScenePath;
   late final VisualizerProblemCoordinator _problems;
-  // Whether the prepared scene has drawn a frame this run. Reset on a scene
-  // switch; the startup hang guard clears its pending marker once this is set.
+  // Number of frames rendered for the prepared scene this run. Reset on a scene
+  // switch; the startup hang guard clears its pending marker once this reaches
+  // [_stableFramesBeforeClearingPending].
+  int _stableFrameCount = 0;
   bool _sceneRendered = false;
   Timer? _statusTimer;
   final ValueNotifier<bool> _hasFrame = ValueNotifier(false);
@@ -243,9 +250,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         if (_disposed) return;
         _controller.textureAspect.value = aspect;
         _controller.frameTick.value = _controller.frameTick.value + 1;
-        _sceneRendered = true;
-        final renderedPath = _controller.scenePath.value;
-        if (renderedPath != null) _scenes.markSceneRendered(renderedPath);
+        _stableFrameCount += 1;
+        if (!_sceneRendered &&
+            _stableFrameCount >= _stableFramesBeforeClearingPending) {
+          _sceneRendered = true;
+          final renderedPath = _preparedScenePath ?? _controller.scenePath.value;
+          if (renderedPath != null) _scenes.markSceneRendered(renderedPath);
+        }
         if (!_hasFrame.value) {
           _hasFrame.value = true;
         }
@@ -276,15 +287,16 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       final spec = SceneRegistry.byName(signal.message.sceneName);
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
+        final scenePath = 'builtin:${spec.displayName}';
+        _preparedScenePath = scenePath;
+        _stableFrameCount = 0;
         _sceneRendered = false;
         _problems.syncActiveScene(
           _renderer,
           spec: spec,
           tier: _tierProvider.effectiveTier,
         );
-        _scenes.markScenePending(
-          _controller.scenePath.value ?? 'builtin:${spec.displayName}',
-        );
+        _scenes.markScenePending(scenePath);
         unawaited(_renderer.prepareScene(spec, tier: _tierProvider.effectiveTier));
         // The viewport resolution depends on the scene (physical for Pixel
         // City, tier-scaled otherwise), so re-send it on a scene switch even
@@ -337,6 +349,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _latestFrame = null;
     _latestSurfaceBytes = null;
     _preparedSceneId = null;
+    _preparedScenePath = null;
+    _stableFrameCount = 0;
     _sceneRendered = false;
     _problems.syncActiveScene(
       _renderer,
