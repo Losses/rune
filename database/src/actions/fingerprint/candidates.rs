@@ -107,8 +107,14 @@ pub(super) fn duplicate_groups(
                 || Counts::new(distinct.len()),
                 |counts, &first| -> Result<Vec<(usize, usize)>> {
                     let mut matches = Vec::new();
-                    for second in index.candidates(first, &distinct, threshold, minimum, counts) {
-                        // The chunk then reports cancellation.
+                    // After a cancellation the remaining work of the chunk is skipped, and the
+                    // chunk then reports it.
+                    let Some(candidates) =
+                        index.candidates(first, &distinct, threshold, minimum, counts, cancelled)
+                    else {
+                        return Ok(matches);
+                    };
+                    for second in candidates {
                         if cancelled() {
                             break;
                         }
@@ -261,7 +267,8 @@ impl SharedValues {
     }
 
     /// The fingerprints after `first` whose lengths can reach `threshold` and that share at least
-    /// `minimum` values with it, counting a repeated value as often as both contain it.
+    /// `minimum` values with it, counting a repeated value as often as both contain it. Returns
+    /// `None` when cancelled.
     fn candidates(
         &self,
         first: usize,
@@ -269,11 +276,16 @@ impl SharedValues {
         threshold: f32,
         minimum: u32,
         counts: &mut Counts,
-    ) -> Vec<usize> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<usize>> {
         let length = fingerprints[first].len();
         let memberships =
             &self.memberships[self.membership_starts[first]..self.membership_starts[first + 1]];
         for &(group, first_count) in memberships {
+            if cancelled() {
+                counts.clear();
+                return None;
+            }
             let group = group as usize;
             let members = &self.members[self.group_starts[group]..self.group_starts[group + 1]];
             let after = members.partition_point(|&(second, _)| second as usize <= first);
@@ -284,7 +296,7 @@ impl SharedValues {
                 }
             }
         }
-        counts.drain_at_least(minimum)
+        Some(counts.drain_at_least(minimum))
     }
 }
 
@@ -317,12 +329,17 @@ impl Counts {
             .copied()
             .filter(|&index| self.shared[index] >= minimum)
             .collect();
+        self.clear();
+        found.sort_unstable();
+        found
+    }
+
+    /// Resets every count.
+    fn clear(&mut self) {
         for &index in &self.touched {
             self.shared[index] = 0;
         }
         self.touched.clear();
-        found.sort_unstable();
-        found
     }
 }
 
@@ -373,6 +390,7 @@ impl Groups {
 mod tests {
     use super::*;
     use crate::test_fixtures::fingerprints::{fingerprint, noisy_copy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn all_pairs_groups(fingerprints: &[Vec<u32>], threshold: f32) -> Vec<Vec<usize>> {
         let config = Configuration::default();
@@ -495,6 +513,23 @@ mod tests {
             )
             .unwrap();
             assert!(found.is_none(), "at {threshold}");
+        }
+    }
+
+    #[test]
+    fn cancellation_during_matching_returns_no_groups() {
+        let library = library();
+        for checks in [2, 10, 100, 1_000] {
+            let done = AtomicUsize::new(0);
+            let found = duplicate_groups(
+                &library,
+                0.85,
+                &Configuration::default(),
+                &|| done.fetch_add(1, Ordering::Relaxed) >= checks,
+                &|_, _| {},
+            )
+            .unwrap();
+            assert!(found.is_none(), "after {checks} checks");
         }
     }
 }
