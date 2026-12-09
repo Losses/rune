@@ -139,6 +139,8 @@ async fn main() {
         None
     };
 
+    let hub_generation = node::begin_hub_generation();
+
     start_standalone_request_receivers();
     tokio::spawn(handlers::gpu::receive_gpu_benchmark_requests());
     tokio::spawn(session::hosted::receive_hosted_player_events(
@@ -153,7 +155,7 @@ async fn main() {
     // Dart shuts down; returning earlier drops the runtime and every receiver with it.
     rinf::dart_shutdown().await;
 
-    if let Err(error) = node::shutdown_node().await {
+    if let Err(error) = node::shutdown_node_for_generation(hub_generation).await {
         error!("Node shutdown failed: {error:#}");
     }
 

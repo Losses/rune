@@ -2375,8 +2375,16 @@ impl Drop for NodeContext {
     }
 }
 
+struct NodeSlotEntry {
+    generation: u64,
+    node: Arc<NodeContext>,
+}
+
 /// Serializes first initialization, including legacy library-open callers.
-pub(crate) struct NodeSlot(Mutex<Option<Arc<NodeContext>>>);
+pub(crate) struct NodeSlot {
+    generation: AtomicU64,
+    entry: Mutex<Option<NodeSlotEntry>>,
+}
 impl Default for NodeSlot {
     fn default() -> Self {
         Self::new()
@@ -2384,14 +2392,20 @@ impl Default for NodeSlot {
 }
 impl NodeSlot {
     pub const fn new() -> Self {
-        Self(Mutex::const_new(None))
+        Self {
+            generation: AtomicU64::new(0),
+            entry: Mutex::const_new(None),
+        }
+    }
+    pub fn begin_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
     pub async fn current(&self) -> Result<Arc<NodeContext>> {
-        self.0
+        self.entry
             .lock()
             .await
             .as_ref()
-            .cloned()
+            .map(|entry| entry.node.clone())
             .context("Node is not initialized")
     }
     pub async fn handle(
@@ -2411,15 +2425,23 @@ impl NodeSlot {
         broadcaster: Arc<dyn Broadcaster>,
         run_mode: RunMode,
     ) -> Result<Arc<NodeContext>> {
-        let mut slot = self.0.lock().await;
-        if let Some(node) = slot.as_ref() {
-            ensure!(
-                Path::new(node.config_path.as_str()) == Path::new(config_path),
-                ExpectedRequestError::invalid_input(
-                    "Node configuration path cannot change while the node exists"
-                )
-            );
-            return Ok(node.clone());
+        let mut slot = self.entry.lock().await;
+        let current_generation = self.generation.load(Ordering::Acquire);
+        if let Some(existing) = slot.as_ref() {
+            if existing.generation == current_generation && !existing.node.token.is_cancelled() {
+                ensure!(
+                    Path::new(existing.node.config_path.as_str()) == Path::new(config_path),
+                    ExpectedRequestError::invalid_input(
+                        "Node configuration path cannot change while the node exists"
+                    )
+                );
+                return Ok(existing.node.clone());
+            }
+            if let Some(stale) = slot.take()
+                && let Err(error) = stale.node.shutdown().await
+            {
+                log::error!("Stale node shutdown failed during reinitialization: {error:#}");
+            }
         }
         let node = NodeContext::new(
             config_path,
@@ -2430,9 +2452,27 @@ impl NodeSlot {
             Arc::clone(&crate::visualizer::VISUALIZER),
         )
         .await?;
-        *slot = Some(node.clone());
+        *slot = Some(NodeSlotEntry {
+            generation: current_generation,
+            node: node.clone(),
+        });
         Ok(node)
     }
+    pub async fn shutdown_for_generation(&self, generation: u64) -> Result<()> {
+        let mut slot = self.entry.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|entry| entry.generation <= generation)
+            && let Some(entry) = slot.take()
+        {
+            entry.node.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+pub fn begin_hub_generation() -> u64 {
+    NODE.begin_generation()
 }
 
 pub async fn initialize_node(
@@ -2474,9 +2514,14 @@ pub(crate) fn node_slot() -> &'static NodeSlot {
     &NODE
 }
 
+pub async fn shutdown_node_for_generation(generation: u64) -> Result<()> {
+    NODE.shutdown_for_generation(generation).await
+}
+
 pub async fn shutdown_node() -> Result<()> {
-    if let Some(node) = NODE.0.lock().await.as_ref() {
-        node.shutdown().await?;
+    let mut slot = NODE.entry.lock().await;
+    if let Some(entry) = slot.take() {
+        entry.node.shutdown().await?;
     }
     Ok(())
 }
@@ -2874,6 +2919,43 @@ mod tests {
             error.downcast_ref::<ExpectedRequestError>(),
             Some(ExpectedRequestError::PlayerChanged)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_slot_reinitializes_after_shutdown_and_ignores_stale_generation_shutdown()
+    -> anyhow::Result<()> {
+        use super::NodeSlot;
+
+        let dir = tempfile::tempdir()?;
+        crate::test_node::disable_media_server(dir.path())?;
+        let path = dir.path().to_string_lossy().into_owned();
+        let slot = NodeSlot::new();
+
+        let gen1 = slot.begin_generation();
+        let first = slot
+            .initialize(&path, &path, Arc::new(Quiet(None)), RunMode::App)
+            .await?;
+        assert!(!first.token.is_cancelled());
+
+        slot.shutdown_for_generation(gen1).await?;
+        assert!(first.token.is_cancelled());
+        assert!(slot.current().await.is_err());
+
+        let gen2 = slot.begin_generation();
+        let second = slot
+            .initialize(&path, &path, Arc::new(Quiet(None)), RunMode::App)
+            .await?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.token.is_cancelled());
+
+        // A delayed shutdown from the previous generation must not tear down the restarted node.
+        slot.shutdown_for_generation(gen1).await?;
+        assert!(!second.token.is_cancelled());
+        assert!(Arc::ptr_eq(&slot.current().await?, &second));
+
+        slot.shutdown_for_generation(gen2).await?;
+        assert!(second.token.is_cancelled());
         Ok(())
     }
 }
