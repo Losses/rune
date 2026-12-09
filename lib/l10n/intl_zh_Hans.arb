@@ -1306,6 +1306,18 @@
   "@removeTrustSubtitle": {
     "description": "说明删除行为会移除所有历史状态，并需要重新注册。如更自然可使用“清除记录”等表达，但应与“移除权限”保持一致。"
   },
+  "storagePermissionTitle": "需要权限",
+  "@storagePermissionTitle": {
+    "description": "Android 不会弹出授权窗口、需要用户前往应用设置授权时，所显示对话框的标题。"
+  },
+  "storagePermissionMedia": "Rune 需要读取此设备上音频文件的权限，才能建立并播放本地媒体库。请在设置中允许后重试。",
+  "@storagePermissionMedia": {
+    "description": "说明为何需要音频媒体读取权限，以及该权限必须在应用设置中授予。"
+  },
+  "storagePermissionAllFiles": "Rune 需要“所有文件访问权限”，才能读取此设备上的媒体库文件夹。请在设置中允许后重试。",
+  "@storagePermissionAllFiles": {
+    "description": "说明为何需要所有文件访问权限，以及该权限必须在应用设置中授予。"
+  },
   "pairingTitle": "设备配对",
   "@pairingTitle": {
     "description": "用于安全配对对话框的标题。应突出双向认证过程。"
@@ -1951,6 +1963,19 @@
   "recentlyPlayed": "最近播放",
   "forYou": "为您推荐",
   "mixesLibraryHomeSubtitle": "发现为您推荐的 Mix 和您保存的 Mix",
+  "emptyLibraryCleanupTitle": "媒体库文件夹似乎是空的",
+  "emptyLibraryCleanupExplanation": "如果文件夹只是暂时无法访问，请保留这些曲目，待文件夹恢复后再重新扫描。如果您是有意删除这些文件，可以从此媒体库及其同步副本中移除{count, plural, other{ {count} 首缺失的曲目}}。",
+  "@emptyLibraryCleanupExplanation": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "emptyLibraryCleanupRemove": "移除缺失的曲目",
+  "emptyLibraryCleanupKeep": "保留曲目",
+  "emptyLibraryCleanupChanged": "媒体库或缺失的曲目已发生变化。请重新扫描后再确认清理。",
+  "emptyLibraryCleanupOutcomeUnknown": "Rune 未能及时收到清理结果。请先检查您的媒体库再重试。",
   "onlineLyrics": "在线歌词",
   "onlineLyricsSubtitle": "曲目本身没有歌词时从 LRCLIB（lrclib.net）查找歌词。会发送每首曲目的标题、艺术家、专辑和时长，不会发送其他信息。",
   "mediaServerPortInUse": "端口 {port} 已被其他应用或 Rune 窗口占用。关闭该程序后，再重新开启媒体服务器。",
@@ -1998,6 +2023,30 @@
   "databaseMaintenanceVacuumSkipped": "已跳过 VACUUM，部分未使用空间可能仍保留。",
   "@databaseMaintenanceVacuumSkipped": {
     "description": "未运行 VACUUM 时附加到维护结果的文本。"
+  },
+  "syncBatteryOptimizationTitle": "让同步在后台继续运行",
+  "@syncBatteryOptimizationTitle": {
+    "description": "Android 上媒体库扫描或副本同步运行时，提供电池优化豁免的对话框标题。"
+  },
+  "syncBatteryOptimizationMessage": "Rune 退到后台后，Android 可能会停止媒体库扫描和副本同步。请将 Rune 排除在电池优化之外，让它们在屏幕关闭时继续运行。",
+  "@syncBatteryOptimizationMessage": {
+    "description": "Android 上提供电池优化豁免的对话框说明。"
+  },
+  "syncBatteryOptimizationAllow": "允许",
+  "@syncBatteryOptimizationAllow": {
+    "description": "打开系统页面、请求将 Rune 排除在电池优化之外的按钮。"
+  },
+  "syncInterruptedTitle": "后台同步已停止",
+  "@syncInterruptedTitle": {
+    "description": "Android 拒绝或结束后台同步服务时显示的对话框标题。"
+  },
+  "syncInterruptedRefused": "Android 不允许 Rune 在后台继续同步。请将 Rune 切回前台以继续，或将 Rune 排除在电池优化之外。",
+  "@syncInterruptedRefused": {
+    "description": "Android 拒绝让同步服务在前台运行时显示的说明。"
+  },
+  "syncInterruptedTimeout": "Android 已达到每日数据同步时长上限，结束了后台同步。将 Rune 切回前台后上限会重置。",
+  "@syncInterruptedTimeout": {
+    "description": "Android 因数据同步时长上限结束同步服务时显示的说明。"
   },
   "appleMusicSyncMixes": "同步 Mix 到 Apple Music",
   "appleMusicSyncMixesDescription": "同步时，将 Rune Mix 播放的目录歌曲加入 Apple Music 中名为 Rune Mixes 的播放列表。",
@@ -2052,5 +2101,23 @@
     }
   },
   "appleMusicSyncWaitingMixesPlaylist": "Rune 已请求 Apple Music 创建 Rune Mixes 播放列表，但 Apple Music 尚未显示，因此 Mix 中的歌曲暂未同步。Apple Music 显示后即会同步。如不想再等，可关闭「同步 Mix 到 Apple Music」。",
-  "@appleMusicSyncWaitingMixesPlaylist": {}
+  "@appleMusicSyncWaitingMixesPlaylist": {},
+  "assistantNothingPlaying": "现在没有播放任何曲目。",
+  "assistantOptionsPrompt": "你想让我做什么？",
+  "assistantOptionDance": "随着音乐跳舞",
+  "assistantOptionNap": "睡个午觉",
+  "assistantOptionAnnounce": "播报曲目切换",
+  "assistantOptionSkin": "皮肤：{skin}",
+  "assistantAnnounceTrack": "正在播放：{artist} 的 {title}",
+  "assistantAnnounceTrackNoArtist": "正在播放：{title}",
+  "assistant": "助手",
+  "assistantSubtitle": "播放器旁的桌面助手。",
+  "assistantEnable": "显示桌面助手",
+  "assistantEnableSubtitle": "一个透明窗口，角色会在一旁陪你听音乐。",
+  "assistantCharacter": "角色",
+  "assistantCharacterSubtitle": "助手窗口中显示的角色。",
+  "assistantSkin": "皮肤",
+  "assistantSkinSubtitle": "助手小羊的装扮。",
+  "assistantAnnounce": "播报曲目切换",
+  "assistantAnnounceSubtitle": "助手会在气泡中说出每首新曲目的标题和艺术家。"
 }

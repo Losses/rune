@@ -1420,25 +1420,25 @@
   },
   "interfaceScale": "介面縮放",
   "interfaceScaleSubtitle": "調整 Rune 中文字與內容的大小。",
-  "interfaceScaleSaveError": "無法保存界面缩放",
+  "interfaceScaleSaveError": "無法保存界面縮放",
   "interfaceScaleAutomatic": "自動",
-  "linuxCustomWindowControls": "自定义窗口控件",
+  "linuxCustomWindowControls": "自訂窗口控件",
   "@linuxCustomWindowControls": {
     "description": "Title for the Linux custom window controls setting option."
   },
-  "linuxCustomWindowControlsSubtitle": "啟用自定义窗口控件，使用類似 Windows 模式的無边框窗口。",
+  "linuxCustomWindowControlsSubtitle": "啟用自訂窗口控件，使用類似 Windows 模式的無邊框窗口。",
   "@linuxCustomWindowControlsSubtitle": {
     "description": "Subtitle explaining what the Linux custom window controls setting does."
   },
-  "offlineAvailability": "离線可用",
+  "offlineAvailability": "離線可用",
   "@offlineAvailability": {
     "description": "Context menu for the audio retained on this device."
   },
-  "keepAvailableOffline": "保持离線可用",
+  "keepAvailableOffline": "保持離線可用",
   "@keepAvailableOffline": {
     "description": "Save a mix-query selection for background audio downloads."
   },
-  "stopKeepingOffline": "停止保持离線可用",
+  "stopKeepingOffline": "停止保持離線可用",
   "@stopKeepingOffline": {
     "description": "Disable future downloads for this selection without deleting existing files."
   },
@@ -1471,7 +1471,7 @@
   "@allowRemoteControlDescription": {
     "description": "Explanation of the incoming remote control setting"
   },
-  "allowPairedSync": "允许同步",
+  "allowPairedSync": "允許同步",
   "@allowPairedSync": {
     "description": "Label for allowing incoming paired device sync"
   },
@@ -1506,7 +1506,7 @@
   "remoteOpenUntrusted": "此設備尚未信任該伺服器，請先配對。",
   "remoteOpenNotAuthorized": "另一台設備尚未允許此設備連接。",
   "remoteOpenUnreachable": "無法連接設備，請檢查它的網絡連接。",
-  "remoteOpenProtocol": "無法與設備通信，两台設備需要相同版本的 Rune。",
+  "remoteOpenProtocol": "無法與設備通信，兩台設備需要相同版本的 Rune。",
   "remoteLossRevoked": "此設備的訪問權限已被移除。",
   "remoteLossDetached": "播放設備已斷開此設備的遙控連接。",
   "@remoteLossDetached": {
@@ -1533,7 +1533,7 @@
   },
   "requestItemMissing": "此項目已不存在",
   "requestInvalid": "請求無效",
-  "requestCertificateMismatch": "此設備的證书不匹配",
+  "requestCertificateMismatch": "此設備的證書不匹配",
   "requestUnavailable": "目前無法使用",
   "requestStorageBusy": "存儲空間正忙，請重試。",
   "mixNoLongerExists": "此混音已不存在",
@@ -1549,7 +1549,7 @@
       }
     }
   },
-  "playOnOffline": "离線",
+  "playOnOffline": "離線",
   "playOnNotApproved": "此設備尚未批准你",
   "playOnNoControl": "無法控制此設備",
   "playOnCantPlay": "無法播放 {library}",
@@ -1602,7 +1602,7 @@
   "guestAccessDescription": "可以控制播放並在控制時瀏覽",
   "customDeviceAccess": "自訂",
   "customizeDevice": "自訂",
-  "disconnect": "断开连接",
+  "disconnect": "斷開連接",
   "controlPlayback": "控制播放",
   "controlPlaybackDescription": "可以在此裝置上播放、暫停、加入佇列並投放",
   "deviceAccessLibraries": "音樂庫",
@@ -1624,7 +1624,7 @@
     }
   },
   "requestPublicKeyMismatch": "設備密鑰與指紋不匹配。",
-  "requestRegistrationConflict": "此指纹對應的設備已注册",
+  "requestRegistrationConflict": "此指紋對應的設備已註冊",
   "peerMetadataSyncRetrying": "資料庫同步中斷，正在重試…",
   "peerMetadataSyncProgress": "正在同步 {applied} / {total} 個項目",
   "@peerMetadataSyncProgress": {
@@ -1654,13 +1654,13 @@
     }
   },
   "capabilityNotImplemented": "此設備不支持該操作",
-  "capabilityOwnerOnly": "只有拥有者設備才能执行此操作",
+  "capabilityOwnerOnly": "只有擁有者設備才能執行此操作",
   "requestOtherDeviceName": "另一台設備",
   "requestPeerNeedsUpdatePeer": "{alias}需要更新 Rune 才能連接。",
   "requestPeerNeedsUpdateThisDevice": "更新此設備上的 Rune 以連接到{alias}。",
-  "remoteLossProtocolIncompatible": "Rune 版本不再匹配。請在两台設備上更新 Rune 以重新連接。",
+  "remoteLossProtocolIncompatible": "Rune 版本不再匹配。請在兩台設備上更新 Rune 以重新連接。",
   "capabilityPeerTooOld": "請在另一台設備上更新 Rune 以使用此功能。",
-  "requestPeerNeedsUpdateFallback": "請在两台設備上更新 Rune 以連接。",
+  "requestPeerNeedsUpdateFallback": "請在兩台設備上更新 Rune 以連接。",
   "@requestPeerNeedsUpdatePeer": {
     "placeholders": {
       "alias": {
@@ -1700,7 +1700,7 @@
   "libraryRemoteProtocolFailure": "裝置傳回不相容的回應。",
   "libraryProtocolIncompatible": "此裝置使用不相容的協定版本。",
   "libraryNotSupportedYet": "目前尚不支援此媒體庫類型。",
-  "trayIconColorMode": "托盘图标颜色",
+  "trayIconColorMode": "托盤圖標顏色",
   "@trayIconColorMode": {
     "description": "A settings entry that allows users to control the color of the system tray icon, choosing between automatic, light, and dark modes."
   },
@@ -1714,7 +1714,7 @@
   "@visualizerLab": {
     "description": "Name of the playback controller entry that turns the visualizer lab on the cover wall page on and off."
   },
-  "visualizerLabSubtitle": "在可视化效果上顯示實驗室。",
+  "visualizerLabSubtitle": "在可視化效果上顯示實驗室。",
   "@visualizerLabSubtitle": {
     "description": "Subtitle of the playback controller entry that turns the visualizer lab on and off."
   },
@@ -1737,7 +1737,7 @@
   "@syncing": {
     "description": "Label of the Sync Now button while the sync is running"
   },
-  "syncingRemoteLibrary": "正在同步远端 Rune 媒体库",
+  "syncingRemoteLibrary": "正在同步遠端 Rune 媒體庫",
   "shareLibraryModeSubtitle": "Rune 會將您的媒體索引儲存在哪裡？",
   "@shareLibraryModeSubtitle": {
     "description": "Add-library guide text"
@@ -1769,9 +1769,9 @@
   "libraryOpenDalReadOnly": "請選擇可寫入的資料夾，才能將媒體索引儲存在共享資料夾中。",
   "libraryShareIdentityChanged": "此位置的共享媒體庫已變更。同步將無法繼續沿用先前的身分。",
   "subsonic": "Subsonic",
-  "subsonicSubtitle": "连接到 Subsonic 音乐服务器。",
-  "playOnThisDevice": "在此设备播放",
-  "controlServerPlayer": "控制服务器播放器",
+  "subsonicSubtitle": "連接到 Subsonic 音樂伺服器。",
+  "playOnThisDevice": "在此設備播放",
+  "controlServerPlayer": "控制伺服器播放器",
   "howDoYouWantToUseIt": "您想如何使用？",
   "fileDialogOpenTitle": "打開",
   "fileDialogSaveTitle": "另存為",
@@ -1844,7 +1844,7 @@
   "fileDialogNavigationPane": "導航窗格",
   "fileDialogItems": "項目",
   "addingToPlaylist": "正在添加到播放列表",
-  "addingToPlaylistPreparing": "正在准备",
+  "addingToPlaylistPreparing": "正在準備",
   "addingToPlaylistProgress": "{added} / {total}",
   "@addingToPlaylistProgress": {
     "placeholders": {
@@ -1963,6 +1963,19 @@
   "recentlyPlayed": "最近播放",
   "forYou": "為您推薦",
   "mixesLibraryHomeSubtitle": "發現為您推薦的 Mix 和您保存的 Mix",
+  "emptyLibraryCleanupTitle": "媒體庫資料夾似乎是空的",
+  "emptyLibraryCleanupExplanation": "如果資料夾只是暫時無法存取，請保留這些曲目，待資料夾恢復後再重新掃描。如果您是有意刪除這些檔案，可以從此媒體庫及其同步複本中移除{count, plural, other{ {count} 首遺失的曲目}}。",
+  "@emptyLibraryCleanupExplanation": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "emptyLibraryCleanupRemove": "移除遺失的曲目",
+  "emptyLibraryCleanupKeep": "保留曲目",
+  "emptyLibraryCleanupChanged": "媒體庫或遺失的曲目已變更。請重新掃描後再確認清理。",
+  "emptyLibraryCleanupOutcomeUnknown": "Rune 未能及時收到清理結果。請先檢查您的媒體庫再重試。",
   "onlineLyrics": "線上歌詞",
   "onlineLyricsSubtitle": "曲目本身沒有歌詞時從 LRCLIB（lrclib.net）查找歌詞。會發送每首曲目的標題、藝術家、專輯和時長，不會發送其他資訊。",
   "mediaServerPortInUse": "連接埠 {port} 已被其他應用程式或 Rune 視窗使用。關閉該程式後，再重新開啟媒體伺服器。",
@@ -2103,8 +2116,8 @@
   "assistantEnableSubtitle": "一個透明視窗，讓角色在一旁看著音樂。",
   "assistantCharacter": "角色",
   "assistantCharacterSubtitle": "助理視窗繪製的角色。",
-  "assistantSkin": "皮肤",
-  "assistantSkinSubtitle": "助手小羊穿的外观。",
+  "assistantSkin": "皮膚",
+  "assistantSkinSubtitle": "助理小羊穿的外觀。",
   "assistantAnnounce": "播報曲目變更",
   "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。"
 }
