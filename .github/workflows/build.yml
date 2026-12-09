@@ -352,6 +352,16 @@ jobs:
           path: Output/Rune-${{ matrix.arch }}-Setup.exe
           if-no-files-found: error
 
+      - name: Upload Windows debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.prefix }}-${{ matrix.arch }}-symbols
+          path: |
+            target/${{ matrix.rust_target }}/release/*.pdb
+            build/windows/${{ matrix.arch }}/runner/Release/*.pdb
+          retention-days: 90
+          if-no-files-found: warn
+
       - name: Build Zip for Release
         uses: thedoctor0/zip-release@master
         if: startsWith(github.ref, 'refs/tags/v')
@@ -610,6 +620,48 @@ jobs:
         with:
           path: dist/*.apk
           name: ${{ steps.artifact.outputs.prefix }}-android-${{ matrix.abi }}
+
+      - name: Extract Android debug symbols
+        run: |
+          safe_ref=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-')
+          unstripped_so=""
+          for candidate in \
+            "target/${{ matrix.rust_target }}/release/libhub.so" \
+            "build/app/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib/${{ matrix.abi }}/libhub.so" \
+            "build/app/intermediates/merged_native_libs/release/out/lib/${{ matrix.abi }}/libhub.so"; do
+            if [ -f "$candidate" ]; then
+              unstripped_so="$candidate"
+              break
+            fi
+          done
+          if [ -z "$unstripped_so" ]; then
+            unstripped_so=$(find build target -type f \( -path "*/${{ matrix.rust_target }}/release/libhub.so" -o -path "*/merged_native_libs/release/*/lib/${{ matrix.abi }}/libhub.so" \) 2>/dev/null | head -n 1 || true)
+          fi
+
+          mkdir -p dist-symbols/stage
+          objcopy="${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy"
+          if [ ! -x "$objcopy" ]; then
+            objcopy=$(command -v llvm-objcopy || true)
+          fi
+
+          if [ -n "$unstripped_so" ] && [ -f "$unstripped_so" ]; then
+            if [ -n "$objcopy" ] && [ -x "$objcopy" ]; then
+              "$objcopy" --only-keep-debug "$unstripped_so" "dist-symbols/stage/libhub.so.debug"
+            else
+              cp "$unstripped_so" "dist-symbols/stage/libhub.so"
+            fi
+            tar -czf "dist-symbols/Rune-${safe_ref}-android-${{ matrix.abi }}-symbols.tar.gz" -C dist-symbols/stage .
+          else
+            echo "::warning::Unstripped libhub.so not found for ${{ matrix.abi }} (${{ matrix.rust_target }})"
+          fi
+
+      - name: Upload Android debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.prefix }}-android-${{ matrix.abi }}-symbols
+          path: dist-symbols/*.tar.gz
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Release
         uses: ncipollo/release-action@v1
@@ -986,6 +1038,14 @@ jobs:
         with:
           path: temp_macos/${{ steps.artifact.outputs.prefix }}-macOS.zip
           name: ${{ steps.artifact.outputs.prefix }}-macOS.zip
+
+      - name: Upload macOS debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.prefix }}-macOS-symbols
+          path: build/macos/Build/Products/Release/**/*.dSYM
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Release DMG
         uses: ncipollo/release-action@v1

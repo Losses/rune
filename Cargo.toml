@@ -17,7 +17,8 @@ absolute_paths = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+debug = "line-tables-only"
+strip = false
 
 # Hub tests create RSA device identities when pairing fresh nodes.
 [profile.test.package.num-bigint-dig]
