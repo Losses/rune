@@ -3371,7 +3371,10 @@ impl PlayerInternal {
     }
 
     fn set_realtime_fft_enabled(&mut self, x: bool) -> Result<()> {
-        self.realtime_fft.set_enabled(x);
+        if let Err(error) = self.realtime_fft.set_enabled(x) {
+            error!("Failed to toggle realtime FFT: {error:#}");
+            self.complete_current(Err(PlayerCommandError::CannotApply));
+        }
 
         Ok(())
     }

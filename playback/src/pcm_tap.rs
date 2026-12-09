@@ -637,4 +637,92 @@ mod tests {
             );
         }
     }
+
+    struct SeekableStereo {
+        sample_rate: u32,
+        samples: Vec<f32>,
+        index: usize,
+    }
+
+    impl Iterator for SeekableStereo {
+        type Item = Sample;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let sample = *self.samples.get(self.index)?;
+            self.index += 1;
+            Some(sample)
+        }
+    }
+
+    impl Source for SeekableStereo {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            NonZero::new(2).unwrap()
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            NonZero::new(self.sample_rate).unwrap()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs_f64(
+                (self.samples.len() / 2) as f64 / f64::from(self.sample_rate),
+            ))
+        }
+
+        fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+            let frame = (pos.as_secs_f64() * f64::from(self.sample_rate)).round() as usize;
+            self.index = (frame * 2).min(self.samples.len());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mid_frame_seek_keeps_channel_alignment_and_discards_partial_frame() {
+        let tap = PcmTap::new();
+        tap.set_enabled(true);
+        let mut consumer = tap.take_consumer().unwrap();
+
+        // Pre-seek frames have +0.25 L / -0.25 R; post-seek frames (from frame 1000 onward) have
+        // +0.75 L / -0.75 R so channel alignment and discarded staged samples are unmistakable.
+        let mut samples = Vec::with_capacity(2000 * 2);
+        for _ in 0..1000 {
+            samples.push(0.25);
+            samples.push(-0.25);
+        }
+        for _ in 0..1000 {
+            samples.push(0.75);
+            samples.push(-0.75);
+        }
+
+        let mut wrapped = tap.wrap(SeekableStereo {
+            sample_rate: 1_000,
+            samples,
+            index: 0,
+        });
+
+        // Pull 5 samples (2 full frames + left sample of frame 2): staged holds 5 samples and
+        // position == 1 (mid-frame), below BATCH so nothing has flushed yet.
+        assert_eq!(wrapped.by_ref().take(5).count(), 5);
+        assert_eq!(consumer.slots(), 0);
+
+        // Seek to frame 1000 (1.0 s at 1 kHz) mid-frame: staged pre-seek samples must be
+        // discarded and channel alignment reset so every received frame is (+0.75, -0.75).
+        wrapped.try_seek(Duration::from_secs(1)).unwrap();
+        let _: Vec<f32> = wrapped.collect();
+
+        let got: Vec<f32> = iter::from_fn(|| consumer.pop().ok()).collect();
+        assert_eq!(got.len(), 1000 * 2);
+        assert!(
+            got.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == 0.75 && frame[1] == -0.75),
+            "post-seek samples misaligned or leaked pre-seek staged data: {:?}",
+            &got[..got.len().min(8)]
+        );
+    }
 }

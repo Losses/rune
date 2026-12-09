@@ -349,7 +349,7 @@ class _WindowVisibilityObserver extends WidgetsBindingObserver {
 /// middle of each column of an image, sharing each bar between the columns
 /// nearest it. lib/shaders/spectrum_glow.frag then blurs those columns across.
 /// Worked out in one pass, each pixel summed every bar within three
-/// deviations: 59 of the player's 512 bars on a screen 640 pixels wide. In
+/// deviations: 59 of 512 bars on a screen 640 pixels wide. In
 /// two, a pixel takes the few bars of its column, and then 25 columns. With
 /// nothing else on the screen of a Radxa ZERO 3, its GPU at 400 MHz, the glow
 /// in two passes loads the GPU 20%, in one 69%, and as the old blur filter
@@ -387,8 +387,9 @@ class SpectrumGlow {
   /// there the glow is up to 11% fainter than it was.
   static const double glowOpacity = 0.775;
 
-  /// The bars the shaders take: the player sends 512 bands, the magnitudes of
-  /// a 512 point FFT (playback/src/internal.rs). lib/shaders/spectrum_bars.frag
+  /// The maximum number of bars the shaders accept: the player sends 256
+  /// log-spaced bands from a 2048-point FFT (playback/src/realtime_fft.rs),
+  /// and remote feeds may send up to 512. lib/shaders/spectrum_bars.frag
   /// holds no more, so a longer spectrum fails an assertion here, as missing
   /// bands would leave the glow without them.
   static const int maxBars = 512;
