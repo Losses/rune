@@ -12,7 +12,7 @@ uniform vec4 uBeat;
 uniform vec4 uTierInfo;
 uniform vec4 uAccent;
 
-uniform sampler2D uState;
+#define RV_NO_STATE 1
 #include "state_helpers.glsl"
 uniform sampler2D uLit;
 uniform sampler2D uDepth;

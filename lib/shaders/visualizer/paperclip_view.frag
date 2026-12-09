@@ -26,6 +26,10 @@ const float FIRST_ROW = 2.0;
 const float PEN_FOOT = 0.012;
 const float PEN_PER_HEIGHT = 0.08;
 
+vec3 safeNormalize(vec3 v) {
+  return v / max(length(v), 1e-6);
+}
+
 // Params indices matching paperclip.rs:
 // 2: chorus, 3: wave, 16..18: metal, 23..25: background, 26: shadow, 27: fade
 
@@ -147,7 +151,7 @@ void dancerHit(vec3 roWorld, vec3 rd, int g, vec3 at, inout Hit hit, bool detail
     vec3 p = ro + rd * bestT;
     float h = clamp(dot(p - a, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
     hit.t = bestT;
-    hit.n = normalize(p - a - ba * h);
+    hit.n = safeNormalize(p - a - ba * h);
     hit.kind = 1;
     hit.group = g;
     hit.at = at;
@@ -157,7 +161,7 @@ void dancerHit(vec3 roWorld, vec3 rd, int g, vec3 at, inout Hit hit, bool detail
     float t = sphereHit(ro, rd, c, EYE_R);
     if (t > 0.0 && t < hit.t) {
       hit.t = t;
-      hit.n = normalize(ro + rd * t - c);
+      hit.n = safeNormalize(ro + rd * t - c);
       hit.kind = 2;
       hit.group = g;
       hit.at = at;
@@ -169,7 +173,7 @@ void dancerHit(vec3 roWorld, vec3 rd, int g, vec3 at, inout Hit hit, bool detail
       float tb = capsuleHit(ro, rd, a, b, BROW_R);
       if (tb > 0.0 && tb < hit.t) {
         hit.t = tb;
-        hit.n = normalize(ro + rd * tb - 0.5 * (a + b));
+        hit.n = safeNormalize(ro + rd * tb - 0.5 * (a + b));
         hit.kind = 3;
         hit.group = g;
         hit.at = at;
@@ -259,7 +263,7 @@ vec3 chrome(vec3 n, vec3 d, vec3 metalRgb) {
   vec3 l = normalize(LIGHT);
   vec3 r = reflect(d, n);
   float diffuse = max(dot(n, l), 0.0);
-  float spec = pow(max(dot(r, l), 0.0), 50.0);
+  float spec = pow(max(dot(r, l), 1e-6), 50.0);
   return metalRgb * (0.12 + 0.6 * diffuse) + reflectedSky(r) * 0.35 + vec3(1.6) * spec;
 }
 
@@ -328,14 +332,14 @@ vec3 shadeEye(vec3 n, vec3 d, Hit h, vec3 cam, vec3 metalRgb, float songTime) {
   int face = int(floor(statePt(g, 28).w + 0.5));
   vec3 fwd = vec3(statePt(g, 0).w, statePt(g, 1).w, statePt(g, 2).w);
   vec3 headUp = vec3(statePt(g, 3).w, statePt(g, 4).w, statePt(g, 5).w);
-  vec3 toCam = normalize(cam - centre);
+  vec3 toCam = safeNormalize(cam - centre);
   float towards = dot(fwd, toCam);
   vec3 f = toCam;
   if (towards < cos(GLANCE)) {
-    vec3 across = normalize(toCam - fwd * towards + headUp * 1e-3);
+    vec3 across = safeNormalize(toCam - fwd * towards + headUp * 1e-3);
     f = fwd * cos(GLANCE) + across * sin(GLANCE);
   }
-  vec3 right = normalize(cross(f, headUp));
+  vec3 right = safeNormalize(cross(f, headUp));
   vec3 up = cross(right, f);
   float front = dot(n, f);
   vec2 ink = faceInk(face, h.eye, vec2(dot(n, right), dot(n, up)) / 0.8, look, songTime) * step(0.0, front);
@@ -345,7 +349,7 @@ vec3 shadeEye(vec3 n, vec3 d, Hit h, vec3 cam, vec3 metalRgb, float songTime) {
   vec3 c = vec3(0.92, 0.92, 0.9) * (0.25 + 0.75 * diffuse);
   c = mix(c, chrome(n, d, metalRgb) * 0.6, ink.y);
   c = mix(c, vec3(0.01), ink.x);
-  return c + vec3(1.2) * pow(max(dot(r, l), 0.0), 80.0);
+  return c + vec3(1.2) * pow(max(dot(r, l), 1e-6), 80.0);
 }
 
 bool onPaper(vec2 p, vec2 at, vec2 halfSz, float turn) {
@@ -486,14 +490,14 @@ void main() {
   float roll = stateRoll();
   vec3 paperCol = statePaper();
 
-  vec3 fwd = normalize(aim - cam);
-  vec3 right0 = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
+  vec3 fwd = safeNormalize(aim - cam);
+  vec3 right0 = safeNormalize(cross(vec3(0.0, 1.0, 0.0), fwd));
   vec3 up0 = cross(fwd, right0);
   float cr = cos(roll);
   float sr = sin(roll);
   vec3 right = right0 * cr + up0 * sr;
   vec3 up = up0 * cr - right0 * sr;
-  vec3 rd = normalize(fwd + (right * pxP.x + up * pxP.y) * 2.0 * lens);
+  vec3 rd = safeNormalize(fwd + (right * pxP.x + up * pxP.y) * 2.0 * lens);
 
   Hit h = traceScene(cam, rd, steps, chorusParam, waveParam);
   vec3 c = bgRgb;
@@ -504,7 +508,7 @@ void main() {
     } else if (h.kind == 2) {
       c = shadeEye(h.n, rd, h, cam, metalRgb, songTime);
     } else if (h.kind == 3) {
-      c = vec3(0.02) + vec3(0.3) * pow(max(dot(reflect(rd, h.n), normalize(LIGHT)), 0.0), 30.0);
+      c = vec3(0.02) + vec3(0.3) * pow(max(dot(reflect(rd, h.n), normalize(LIGHT)), 1e-6), 30.0);
     } else {
       c = shadeFloor(hitPos, h.t, bgRgb, paperCol, shadowParam, fadeParam, chorusParam, waveParam, quality);
     }

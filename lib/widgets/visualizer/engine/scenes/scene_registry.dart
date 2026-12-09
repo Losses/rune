@@ -138,7 +138,6 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/growth_dof.frag',
         minTier: VisualizerTier.t2,
         inputs: [
-          PassInput.state(),
           PassInput.buffer('lit'),
           PassInput.buffer('depth'),
         ],
@@ -189,7 +188,6 @@ class SceneRegistry {
         minTier: VisualizerTier.t1,
         persistent: true,
         inputs: [
-          PassInput.state(),
           PassInput.buffer('street'),
           PassInput.buffer('depth'),
           PassInput.prev('trail'),
@@ -200,7 +198,6 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/neon_street_grade.frag',
         scale: 0.75,
         inputs: [
-          PassInput.state(),
           PassInput.buffer('trail'),
           PassInput.buffer('street'),
         ],
@@ -232,7 +229,7 @@ class SceneRegistry {
         shaderAsset: 'lib/shaders/visualizer/paperclip_pixel.frag',
         scale: 0.25,
         scaleOfScreen: true,
-        inputs: [PassInput.state(), PassInput.buffer('lo')],
+        inputs: [PassInput.buffer('lo')],
       ),
     ],
   );
