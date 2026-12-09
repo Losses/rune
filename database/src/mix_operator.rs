@@ -33,8 +33,12 @@ pub enum MixOperator {
     FilterLiked,
     FilterWithCoverArt,
     FilterAnalyzed,
+    FilterTone,
+    FilterTag,
     PipeLimit,
     PipeRecommend,
+    PipeSemanticTone,
+    PipeSemanticDsl,
 }
 
 /// What kind of text an operator takes as its parameter.
@@ -138,7 +142,7 @@ impl MixTarget {
 pub struct UnknownOperator(pub String);
 
 impl MixOperator {
-    pub const ALL: [MixOperator; 26] = [
+    pub const ALL: [MixOperator; 30] = [
         Self::LibAll,
         Self::LibArtist,
         Self::LibArtistId,
@@ -163,8 +167,12 @@ impl MixOperator {
         Self::FilterLiked,
         Self::FilterWithCoverArt,
         Self::FilterAnalyzed,
+        Self::FilterTone,
+        Self::FilterTag,
         Self::PipeLimit,
         Self::PipeRecommend,
+        Self::PipeSemanticTone,
+        Self::PipeSemanticDsl,
     ];
 
     /// The operator as the syntax writes it.
@@ -194,8 +202,12 @@ impl MixOperator {
             Self::FilterLiked => "filter::liked",
             Self::FilterWithCoverArt => "filter::with_cover_art",
             Self::FilterAnalyzed => "filter::analyzed",
+            Self::FilterTone => "filter::tone",
+            Self::FilterTag => "filter::tag",
             Self::PipeLimit => "pipe::limit",
             Self::PipeRecommend => "pipe::recommend",
+            Self::PipeSemanticTone => "pipe::semantic_tone",
+            Self::PipeSemanticDsl => "pipe::semantic_dsl",
         }
     }
 
@@ -212,7 +224,12 @@ impl MixOperator {
             Self::LibArtist => ParameterKind::Reference(MixTarget::Artists),
             Self::LibAlbum => ParameterKind::Reference(MixTarget::Albums),
             Self::LibRelease | Self::LibArtistId => ParameterKind::Uuid,
-            Self::LibAlbumArtist | Self::LibLabel => ParameterKind::Text,
+            Self::LibAlbumArtist
+            | Self::LibLabel
+            | Self::FilterTone
+            | Self::FilterTag
+            | Self::PipeSemanticTone
+            | Self::PipeSemanticDsl => ParameterKind::Text,
             Self::LibGenre => ParameterKind::Reference(MixTarget::Genres),
             Self::LibPlaylist => ParameterKind::Reference(MixTarget::Playlists),
             Self::LibTrack => ParameterKind::Reference(MixTarget::Tracks),

@@ -58,6 +58,7 @@ mod m20261124_000040_create_sync_export_cursors;
 mod m20261124_000041_add_resolved_music_metadata;
 mod m20261201_000042_add_scan_hotpath_indexes;
 mod m20261202_000043_add_query_hotpath_indexes;
+mod m20261208_000044_add_media_analysis_semantic_tone;
 mod retired;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
@@ -172,6 +173,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261124_000041_add_resolved_music_metadata::Migration),
             Box::new(m20261201_000042_add_scan_hotpath_indexes::Migration),
             Box::new(m20261202_000043_add_query_hotpath_indexes::Migration),
+            Box::new(m20261208_000044_add_media_analysis_semantic_tone::Migration),
         ]
     }
 }

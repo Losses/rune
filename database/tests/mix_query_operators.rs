@@ -394,3 +394,27 @@ fn artist_page_operators_read_their_parameters_whole() {
         );
     }
 }
+
+#[tokio::test]
+async fn semantic_mix_errors_when_library_has_tracks_but_no_local_semantic_analysis() -> Result<()>
+{
+    let db = Database::connect("sqlite::memory:").await?;
+    let actor = Uuid::new_v4();
+    fixtures::migrate(&db, actor).await?;
+    let _track = local_file(&db, 1, actor, "/music").await?;
+
+    let res = query_mix_media_files(
+        &db,
+        &RecommendationDbConnection::new(),
+        vec![("pipe::semantic_tone".into(), "night".into())],
+        0,
+        10,
+        &[],
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "Semantic mix must return Err when tracks exist but 0 local semantic tone rows exist"
+    );
+    Ok(())
+}

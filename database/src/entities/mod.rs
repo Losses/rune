@@ -6,6 +6,7 @@ pub mod audio_artists;
 pub mod genres;
 pub mod log;
 pub mod media_analysis;
+pub mod media_analysis_semantic_tone;
 pub mod media_cover_art;
 pub mod media_file_fingerprint;
 pub mod media_file_genres;
