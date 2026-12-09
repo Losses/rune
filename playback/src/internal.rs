@@ -1374,12 +1374,27 @@ impl PlayerInternal {
                                     error!("Failed to load track: {e:?}");
                                     self.restore_position = None;
                                     let reason = UnavailableReason::classify(&e);
+                                    // A library-level failure affects every track from the same
+                                    // library; do not cascade across sibling tracks in that
+                                    // library and poison the queue with unavailable marks.
+                                    let skip_library = match &item {
+                                        PlayingItem::LibraryTrack { library_id, .. }
+                                            if reason == UnavailableReason::LibraryUnavailable
+                                                && refused_by.is_none() =>
+                                        {
+                                            Some(*library_id)
+                                        }
+                                        _ => None,
+                                    };
                                     // The failed track leaves the scan first, or a wrap of RepeatAll
                                     // or Shuffle can name it as its own successor.
                                     self.mark_unavailable(&item, reason, refused_by);
                                     // The failure of one track of a queue advances playback to
                                     // the next, so the scan answers whether playback still stops.
-                                    let next = self.find_available_after(playlist_index);
+                                    let next = self.find_available_after_excluding_library(
+                                        playlist_index,
+                                        skip_library,
+                                    );
                                     // Discarded completions (restore at startup) count as
                                     // unanswered: nobody waits on them, so their failure must
                                     // still reach the listeners. One chain of failures tells the
@@ -3083,6 +3098,14 @@ impl PlayerInternal {
     }
 
     fn find_available_after(&self, failed_playlist_index: usize) -> Option<usize> {
+        self.find_available_after_excluding_library(failed_playlist_index, None)
+    }
+
+    fn find_available_after_excluding_library(
+        &self,
+        failed_playlist_index: usize,
+        excluded_library: Option<uuid::Uuid>,
+    ) -> Option<usize> {
         let playlist_len = self.playlist.len();
         if playlist_len == 0 {
             return None;
@@ -3099,7 +3122,16 @@ impl PlayerInternal {
             }
             let candidate = (strategy_index + offset) % playlist_len;
             let mapped = self.get_mapped_track_index(candidate);
-            if !self.unavailable.contains_key(&self.playlist[mapped].item) {
+            let candidate_item = &self.playlist[mapped].item;
+            if let Some(excluded) = excluded_library
+                && matches!(
+                    candidate_item,
+                    PlayingItem::LibraryTrack { library_id, .. } if *library_id == excluded
+                )
+            {
+                continue;
+            }
+            if !self.unavailable.contains_key(candidate_item) {
                 return Some(candidate);
             }
         }
@@ -10065,6 +10097,87 @@ mod playback_state_tests {
     #[tokio::test]
     async fn a_rolled_back_handoff_restores_the_interrupted_paused_state() -> Result<()> {
         check_rolled_back_handoff(false).await
+    }
+
+    #[tokio::test]
+    async fn library_unavailable_does_not_cascade_across_same_library_tracks() -> Result<()> {
+        struct UnavailableLibraryResolver {
+            resolve_calls: Arc<AtomicUsize>,
+        }
+
+        impl PlaybackSourceResolver for UnavailableLibraryResolver {
+            fn resolve_track(
+                &self,
+                _library_id: String,
+                _track: String,
+            ) -> futures::future::BoxFuture<'static, Result<LibraryTrackKey>> {
+                self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(anyhow::Error::new(RemoteAudioError::LibraryUnavailable)
+                        .context("Permission denied accessing media folder"))
+                })
+            }
+
+            fn resolve(
+                &self,
+                _: i32,
+            ) -> futures::future::BoxFuture<'static, Result<RemoteAudioSource>> {
+                Box::pin(async { Err(RemoteAudioError::LibraryUnavailable.into()) })
+            }
+        }
+
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[]);
+        *internal.source_resolver.write().unwrap() = Some(Arc::new(UnavailableLibraryResolver {
+            resolve_calls: Arc::clone(&resolve_calls),
+        }));
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let tracks = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+                    let first = library_item(library_id, tracks[0]);
+                    commands_sender.send(restore(
+                        library_id,
+                        &tracks,
+                        0,
+                        12.0,
+                        PlaybackMode::RepeatAll,
+                    ))?;
+
+                    let mut unavailable_items = Vec::new();
+                    let mut saw_end = false;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    while !saw_end {
+                        let event = tokio::time::timeout_at(deadline, events.recv())
+                            .await
+                            .context("timed out waiting for EndOfPlaylist")?
+                            .context("event channel closed")?;
+                        match event {
+                            PlayerEvent::Unavailable(item, reason) => {
+                                assert_eq!(reason, UnavailableReason::LibraryUnavailable);
+                                unavailable_items.push(item);
+                            }
+                            PlayerEvent::EndOfPlaylist => {
+                                saw_end = true;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    assert_eq!(unavailable_items, vec![first]);
+                    assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+
+                    runner.abort();
+                    let _ = fs::remove_file(wav_path);
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await?;
+        Ok(())
     }
 
     // Hosted tracks, which a platform host plays. The fake host records the batches it is sent
