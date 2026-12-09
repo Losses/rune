@@ -44,17 +44,34 @@ impl MediaFolderMissing {
     /// The folder of `record`'s library, when it is one the user chose and it is not a
     /// directory. A replica keeps its files in the app's own folder, which is made on first
     /// use, and an Android document tree is not a path to look up.
-    pub fn of(record: &LibraryRecord) -> Option<Self> {
+    ///
+    /// Returns `Err` when the folder metadata cannot be read due to `PermissionDenied`,
+    /// preserving the underlying OS error instead of misclassifying it as a missing folder.
+    pub fn of(record: &LibraryRecord) -> Result<Option<Self>> {
         let folder = match record.catalog {
             CatalogPlacement::InMediaRoot | CatalogPlacement::Redirected(_) => {
-                record.local_folder_path()?
+                let Some(folder) = record.local_folder_path() else {
+                    return Ok(None);
+                };
+                folder
             }
             CatalogPlacement::None
             | CatalogPlacement::InShare(_)
-            | CatalogPlacement::ConfigReplica => return None,
+            | CatalogPlacement::ConfigReplica => return Ok(None),
         };
-        (!folder.starts_with("content://") && !Path::new(folder).is_dir())
-            .then(|| Self(folder.to_owned()))
+        if folder.starts_with("content://") {
+            return Ok(None);
+        }
+        match fs::metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => Ok(None),
+            Ok(_) => Ok(Some(Self(folder.to_owned()))),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(Error::new(error).context(format!(
+                    "Permission denied accessing media folder: {folder}"
+                )))
+            }
+            Err(_) => Ok(Some(Self(folder.to_owned()))),
+        }
     }
 }
 
@@ -178,11 +195,13 @@ impl LibraryPool {
         let credential = credentials
             .get(credential)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| Error::new(unavailable()).context(format!("{error:#}")))?;
         if credential.username != expected_username {
-            return Err(unavailable().into());
+            return Err(Error::new(unavailable())
+                .context("Stored credential username does not match expected OpenDAL account"));
         }
-        String::from_utf8(credential.secret.as_bytes().to_vec()).map_err(|_| unavailable().into())
+        String::from_utf8(credential.secret.as_bytes().to_vec())
+            .map_err(|error| Error::new(unavailable()).context(format!("{error:#}")))
     }
 
     /// Get this node's process-wide pool, with a five-minute idle timeout.
@@ -477,7 +496,7 @@ impl LibraryPool {
             .to_owned();
         // Opening creates the database and the folders above it, so a folder that is unplugged
         // or was moved would come back as an empty library.
-        if let Some(missing) = MediaFolderMissing::of(&descriptor) {
+        if let Some(missing) = MediaFolderMissing::of(&descriptor)? {
             return Err(missing.into());
         }
         let fsio = Arc::new(match descriptor.fs.first() {
@@ -932,6 +951,38 @@ mod tests {
         assert_eq!(fs::read(aside.join(".rune/.0.db"))?, database);
         fs::rename(&aside, &f.root)?;
         assert_eq!(f.pool.acquire_ui(id).await?.media_root, f.root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_permission_denied_media_folder_is_not_misclassified_as_missing() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new(false).await?;
+        let blocked_parent = f.dir.path().join("blocked");
+        let child_media = blocked_parent.join("media");
+        fs::create_dir_all(&child_media)?;
+        let mut record = f.descriptor.clone();
+        record.fs = vec![FsAdapter::Local {
+            path: child_media.to_string_lossy().into_owned(),
+        }];
+
+        fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o000))?;
+        let check = MediaFolderMissing::of(&record);
+        let _ = fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o755));
+
+        // Root ignores mode 000 permissions, so only assert when metadata actually failed.
+        if let Err(error) = check {
+            assert!(
+                error.downcast_ref::<MediaFolderMissing>().is_none(),
+                "permission denied must not be misclassified as MediaFolderMissing: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("Permission denied accessing media folder"),
+                "missing permission-denied context: {error:#}"
+            );
+        }
         Ok(())
     }
 

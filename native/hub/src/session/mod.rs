@@ -837,7 +837,10 @@ impl PlayerSession {
             .library_pool
             .acquire(library_id)
             .await
-            .map_err(|_| ExpectedRequestError::Unavailable { what: "library" })?;
+            .map_err(|error| {
+                Error::new(ExpectedRequestError::Unavailable { what: "library" })
+                    .context(format!("{error:#}"))
+            })?;
         let ids = file_ids_by_uuid(&library.main_db, &items).await?;
         Ok(items
             .iter()

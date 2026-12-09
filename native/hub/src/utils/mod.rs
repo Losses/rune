@@ -2626,7 +2626,9 @@ pub(crate) async fn service_binding_for_library(
     let registry = LibraryRegistry::load(Path::new(&*node.config_path))?;
     let record = registry
         .record(LibraryRecordId(library_id))
-        .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+        .map_err(|error| {
+            Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+        })?;
     // A library whose sign-in lives in its binding, neither opened nor signed in since the app
     // started, has none: a request about one of its items waits for the sign-in the platform
     // makes, a typed failure the UI takes as such, never an internal one.
@@ -2663,7 +2665,10 @@ pub(crate) async fn service_binding_for_library(
         .await?),
         ProtocolAdapter::Native
         | ProtocolAdapter::RuneForward { .. }
-        | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)),
+        | ProtocolAdapter::AppleMusic => Err(Error::new(RemoteAudioError::LibraryUnavailable)
+            .context(format!(
+                "Library {library_id} does not use a server-backed streaming service"
+            ))),
     }
 }
 
@@ -2705,15 +2710,16 @@ async fn build_peer_service_binding(
 }
 
 pub(crate) fn peer_service_audio_error(error: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
     match error.downcast_ref::<RemoteConnectError>() {
         Some(RemoteConnectError::UntrustedEndpoint | RemoteConnectError::NotAuthorized) => {
-            Error::new(RemoteAudioError::AccessRevoked)
+            Error::new(RemoteAudioError::AccessRevoked).context(detail)
         }
-        Some(RemoteConnectError::Unreachable) => {
-            Error::new(RemoteAudioError::unreachable("Remote service unreachable"))
-        }
+        Some(RemoteConnectError::Unreachable) => Error::new(RemoteAudioError::unreachable(
+            format!("Remote service unreachable: {detail}"),
+        )),
         Some(RemoteConnectError::PeerNeedsUpdate { .. } | RemoteConnectError::Protocol(_))
-        | None => Error::new(RemoteAudioError::LibraryUnavailable),
+        | None => Error::new(RemoteAudioError::LibraryUnavailable).context(detail),
     }
 }
 
@@ -2808,15 +2814,15 @@ async fn subsonic_binding_from_record(
     credential: CredentialRef,
     mode: SubsonicOpenMode,
 ) -> Result<Arc<SubsonicBinding>> {
-    let credential = node
-        .credentials
-        .get(credential)
-        .await
-        .map_err(|_| Error::new(RemoteAudioError::CredentialsRejected))?;
-    let password = String::from_utf8(credential.secret.as_bytes().to_vec())
-        .map_err(|_| Error::new(RemoteAudioError::CredentialsRejected))?;
-    let endpoint =
-        Url::parse(endpoint).map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+    let credential = node.credentials.get(credential).await.map_err(|error| {
+        Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+    })?;
+    let password = String::from_utf8(credential.secret.as_bytes().to_vec()).map_err(|error| {
+        Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}"))
+    })?;
+    let endpoint = Url::parse(endpoint).map_err(|error| {
+        Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+    })?;
     let client = SubsonicClient::new(
         endpoint,
         SubsonicCredentials::Password {
@@ -2827,23 +2833,29 @@ async fn subsonic_binding_from_record(
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
-            .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?,
+            .map_err(|error| {
+                Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+            })?,
     );
     let probe = tokio_time::timeout(Duration::from_secs(10), client.probe())
         .await
-        .map_err(|_| Error::new(RemoteAudioError::unreachable("Subsonic server timeout")))?
+        .map_err(|error| {
+            Error::new(RemoteAudioError::unreachable(format!(
+                "Subsonic server timeout: {error:#}"
+            )))
+        })?
         .map_err(|error| match error {
-            SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => {
-                Error::new(RemoteAudioError::unreachable("Subsonic server unreachable"))
-            }
+            SubsonicError::Transport(_) | SubsonicError::HttpStatus(_) => Error::new(
+                RemoteAudioError::unreachable(format!("Subsonic server unreachable: {error:#}")),
+            ),
             SubsonicError::Server {
                 kind:
                     SubsonicServerError::WrongCredentials
                     | SubsonicServerError::NotAuthorized
                     | SubsonicServerError::InvalidApiKey,
                 ..
-            } => Error::new(RemoteAudioError::CredentialsRejected),
-            _ => Error::new(RemoteAudioError::LibraryUnavailable),
+            } => Error::new(RemoteAudioError::CredentialsRejected).context(format!("{error:#}")),
+            _ => Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}")),
         })?;
     let binding = Arc::new(SubsonicBinding::new(
         client,
@@ -2954,8 +2966,14 @@ async fn open_catalog_record(
         let fsio = FsIo::new(Path::new(".rune/.android-fs.db"), path)
             .map_err(Error::new)
             .map_err(|error| (local_open_failure(&error), error))?;
-        if let Some(missing) = MediaFolderMissing::of(record) {
-            return Err((OpenLibraryFailureKind::MediaFolderMissing, missing.into()));
+        match MediaFolderMissing::of(record) {
+            Ok(Some(missing)) => {
+                return Err((OpenLibraryFailureKind::MediaFolderMissing, missing.into()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err((local_open_failure(&error), error));
+            }
         }
         check_library_state(&fsio, path).map_err(|error| (local_open_failure(&error), error))?;
     }

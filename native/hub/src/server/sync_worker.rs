@@ -2970,7 +2970,9 @@ impl PlaybackSourceResolver for PairedAudioResolver {
             let record = registry
                 .record(LibraryRecordId(library_id))
                 .or_else(|_| registry.catalog(library_id))
-                .map_err(|_| Error::new(RemoteAudioError::LibraryUnavailable))?;
+                .map_err(|error| {
+                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+                })?;
             if record.protocol.service().is_some() {
                 Ok(LibraryTrackKey::Service(track))
             } else {
@@ -2992,7 +2994,9 @@ impl PlaybackSourceResolver for PairedAudioResolver {
                 .library_pool
                 .acquire(library_id.parse()?)
                 .await
-                .map_err(|_| anyhow::anyhow!(RemoteAudioError::LibraryUnavailable))?;
+                .map_err(|error| {
+                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+                })?;
             Ok(Some(LibraryPlaybackSource {
                 fsio: library.fsio.clone(),
                 resolver: Arc::new(PairedAudioResolver(node, library_id)),
@@ -3008,7 +3012,9 @@ impl PlaybackSourceResolver for PairedAudioResolver {
                 .library_pool
                 .acquire(library_id.parse()?)
                 .await
-                .map_err(|_| anyhow::anyhow!(RemoteAudioError::LibraryUnavailable))?;
+                .map_err(|error| {
+                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+                })?;
             let ids = file_ids_by_uuid(library.main_db.as_ref(), &[file_uuid]).await?;
             Ok(ids.get(&file_uuid).copied())
         })
@@ -3038,7 +3044,9 @@ impl PlaybackSourceResolver for PairedAudioResolver {
                 .library_pool
                 .acquire(library_id.parse()?)
                 .await
-                .map_err(|_| anyhow::anyhow!(RemoteAudioError::LibraryUnavailable))?;
+                .map_err(|error| {
+                    Error::new(RemoteAudioError::LibraryUnavailable).context(format!("{error:#}"))
+                })?;
             owner
                 .manager()?
                 .resolve_remote_audio(&library, owner.token.child_token(), id)
