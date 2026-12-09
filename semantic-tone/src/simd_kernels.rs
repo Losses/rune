@@ -423,6 +423,7 @@ mod tests {
 
             let d_simd = simd.dot_f32(&a, &b);
             let d_sc = scalar.dot_f32(&a, &b);
+            assert!(d_simd.is_finite() && d_sc.is_finite());
             assert!(
                 (d_simd - d_sc).abs() < 1e-4,
                 "dot dim={dim}: simd={d_simd} scalar={d_sc}"
@@ -430,6 +431,7 @@ mod tests {
 
             let l2_simd = simd.l2_distance_sq_f32(&a, &b);
             let l2_sc = scalar.l2_distance_sq_f32(&a, &b);
+            assert!(l2_simd.is_finite() && l2_sc.is_finite());
             assert!(
                 (l2_simd - l2_sc).abs() < 1e-4,
                 "l2_dist_sq dim={dim}: simd={l2_simd} scalar={l2_sc}"
@@ -437,7 +439,9 @@ mod tests {
 
             let z_simd = simd.zscore_f32(&a, &m, &s, 1e-6);
             let z_sc = scalar.zscore_f32(&a, &m, &s, 1e-6);
+            assert_eq!(z_simd.len(), z_sc.len());
             for (x, y) in z_simd.iter().zip(z_sc.iter()) {
+                assert!(x.is_finite() && y.is_finite());
                 assert!((x - y).abs() < 1e-5, "zscore dim={dim}: {x} vs {y}");
             }
 
@@ -445,7 +449,9 @@ mod tests {
             let mut n_sc = a.clone();
             simd.l2_normalize_f32(&mut n_simd, 1e-8);
             scalar.l2_normalize_f32(&mut n_sc, 1e-8);
+            assert_eq!(n_simd.len(), n_sc.len());
             for (x, y) in n_simd.iter().zip(n_sc.iter()) {
+                assert!(x.is_finite() && y.is_finite());
                 assert!((x - y).abs() < 1e-5, "l2_norm dim={dim}: {x} vs {y}");
             }
         }
@@ -460,6 +466,10 @@ mod tests {
         let bias: Vec<f32> = (0..out_dim).map(|i| (i as f32) * 0.01 - 0.3).collect();
         let y_simd = simd.matvec_f32(&x, &w, &bias, out_dim, in_dim);
         let y_sc = scalar.matvec_f32(&x, &w, &bias, out_dim, in_dim);
+        assert_eq!(y_simd.len(), out_dim);
+        assert_eq!(y_sc.len(), out_dim);
+        assert!(y_simd.iter().all(|v| v.is_finite()));
+        assert!(y_sc.iter().all(|v| v.is_finite()));
         let max_diff = y_simd
             .iter()
             .zip(y_sc.iter())

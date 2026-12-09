@@ -27,6 +27,7 @@ from .export import (
     export_student_bin,
     export_student_onnx,
     load_student_bin,
+    verify_fp16_student_parity,
     verify_student_onnx_parity,
 )
 from .model import load_distillation_targets, save_distillation_targets
@@ -224,11 +225,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         b32 = export_student_bin(student, args.out_dir / "semantic_tone_student_fp32.bin", dtype="float32")
         b16 = export_student_bin(student, args.out_dir / "semantic_tone_student_fp16.bin", dtype="float16")
         onnx_p = export_student_onnx(student, args.out_dir / "semantic_tone_student.onnx")
-        par = verify_student_onnx_parity(student, b32.path, onnx_p, feats[ds.test_idx[:32]], atol=1e-5)
+        sample_idx = ds.test_idx[:32] if ds.test_idx.size > 0 else ds.val_idx[:32]
+        par = verify_student_onnx_parity(student, b32.path, onnx_p, feats[sample_idx], atol=1e-5)
+        fp16_diff, fp16_ok = verify_fp16_student_parity(b32.path, b16.path, feats[sample_idx], atol=2e-3)
         ds.vocab.save_json(args.out_dir / "vocab.json")
-        out = {**info, "fp32_mb": b32.size_mb, "fp16_mb": b16.size_mb, "parity_passed": par.passed}
+        out = {
+            **info,
+            "fp32_mb": b32.size_mb,
+            "fp16_mb": b16.size_mb,
+            "parity_passed": par.passed,
+            "fp16_max_diff": fp16_diff,
+            "fp16_passed": fp16_ok,
+        }
         (args.out_dir / "student_report.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(out, indent=2))
+        if not par.passed or not fp16_ok:
+            return 1
         return 0
 
     if args.command == "train-projector":
@@ -245,7 +257,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "evaluate":
-        vocab = VocabManifest.load_json(args.vocab) if args.vocab else None
+        vocab_path = args.vocab
+        if vocab_path is None:
+            for cand in (args.model_bin.parent / "semantic_tone_vocab.json", args.model_bin.parent / "vocab.json"):
+                if cand.exists():
+                    vocab_path = cand
+                    break
+        if vocab_path is None or not Path(vocab_path).exists():
+            raise FileNotFoundError(
+                "Evaluation requires --vocab (or a sibling semantic_tone_vocab.json / vocab.json next to --model-bin) "
+                "to prevent rebuilding label column order from evaluation manifest frequencies."
+            )
+        vocab = VocabManifest.load_json(vocab_path)
         ds = load_manifest(args.manifest, vocab=vocab)
         feats = load_feature_matrix(args.features, num_rows=len(ds.track_ids), input_dim=args.input_dim)
         stu, _ = load_student_bin(args.model_bin, verify_checksum=True)

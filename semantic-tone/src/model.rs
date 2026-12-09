@@ -221,8 +221,11 @@ impl SemanticToneStudentModel {
                 })?;
             }
 
-            let offset = read_u64_le(bytes, cursor)? as usize;
-            let byte_len = read_u64_le(bytes, cursor + 8)? as usize;
+            let offset = usize::try_from(read_u64_le(bytes, cursor)?)
+                .map_err(|_| ModelError::InvalidHeader(format!("Tensor {name} offset overflow")))?;
+            let byte_len = usize::try_from(read_u64_le(bytes, cursor + 8)?).map_err(|_| {
+                ModelError::InvalidHeader(format!("Tensor {name} byte_len overflow"))
+            })?;
             cursor += 16;
 
             if offset

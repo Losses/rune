@@ -7,13 +7,19 @@ use std::collections::HashMap;
 
 use crate::simd_kernels::{SimdKernels, global_kernels};
 
-/// L2-normalize a slice into a unit-length `Vec<f32>`.
+/// L2-normalize a slice into a unit-length `Vec<f32>`, scaling by `max_abs` first
+/// to prevent sum-of-squares overflow on large finite magnitudes.
 pub fn l2_normalize(v: &[f32]) -> Vec<f32> {
-    let norm = global_kernels().dot_f32(v, v).sqrt();
+    let max_abs = v.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+    if !max_abs.is_finite() || max_abs <= 1e-30 {
+        return vec![0.0; v.len()];
+    }
+    let inv_scale = 1.0 / max_abs;
+    let mut out: Vec<f32> = v.iter().map(|&x| x * inv_scale).collect();
+    let norm = global_kernels().dot_f32(&out, &out).sqrt();
     if norm <= 1e-12 {
         vec![0.0; v.len()]
     } else {
-        let mut out = v.to_vec();
         global_kernels().l2_normalize_f32(&mut out, 1e-12);
         out
     }
@@ -90,13 +96,21 @@ impl CalibratedKnn {
         if k == 0 || self.ids.is_empty() || query.len() != self.dim || self.dim == 0 {
             return Vec::new();
         }
-        let mut q = query.to_vec();
-        let norm = kernels.dot_f32(&q, &q).sqrt();
-        if norm <= 1e-12 {
-            q.fill(0.0);
+        let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+        let mut q = if !max_abs.is_finite() || max_abs <= 1e-30 {
+            vec![0.0; query.len()]
         } else {
-            kernels.l2_normalize_f32(&mut q, 1e-12);
-        }
+            let inv_scale = 1.0 / max_abs;
+            let mut scaled: Vec<f32> = query.iter().map(|&x| x * inv_scale).collect();
+            let norm = kernels.dot_f32(&scaled, &scaled).sqrt();
+            if norm <= 1e-12 {
+                scaled.fill(0.0);
+            } else {
+                kernels.l2_normalize_f32(&mut scaled, 1e-12);
+            }
+            scaled
+        };
+        let _ = &mut q;
 
         let dists = kernels.batch_cosine_dist_f32(&q, &self.vectors, self.dim);
         let mut candidates: Vec<(f32, u32)> =
@@ -146,5 +160,14 @@ mod tests {
         let ids: Vec<u32> = top3.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![2, 5, 10]);
         assert!(top3[0].1 < 1e-6);
+    }
+
+    #[test]
+    fn l2_normalize_handles_huge_values_without_overflow() {
+        let huge = [3.0e25_f32, 4.0e25_f32];
+        let unit = l2_normalize(&huge);
+        assert!(unit.iter().all(|v| v.is_finite()));
+        assert!((unit[0] - 0.6).abs() < 1e-5);
+        assert!((unit[1] - 0.8).abs() < 1e-5);
     }
 }

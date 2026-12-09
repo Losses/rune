@@ -199,6 +199,11 @@ impl SemanticToneMixOp {
                 if let Some((head, tail)) = parameter.rsplit_once(',')
                     && let Ok(min_prob) = tail.trim().parse::<f64>()
                 {
+                    if !min_prob.is_finite() || !(0.0..=1.0).contains(&min_prob) {
+                        return Err(DslError(format!(
+                            "Invalid min_prob '{tail}': must be finite and within 0.0..=1.0"
+                        )));
+                    }
                     let expr = clause_to_dsl(&self.to_clause(head.trim()))?;
                     return Ok((expr, Some(min_prob)));
                 }
@@ -264,5 +269,14 @@ mod tests {
         assert!(SELECT_CURRENT_SEMANTIC_TONE_SQL.contains("INNER JOIN media_files"));
         assert!(SELECT_CURRENT_SEMANTIC_TONE_SQL.contains("ms.source_hash = mf.content_hash"));
         assert!(SELECT_CURRENT_SEMANTIC_TONE_SQL.contains("ms.source_size = mf.content_size"));
+
+        for bad in ["night,NaN", "night,inf", "night,1.5", "night,-0.1"] {
+            assert!(
+                SemanticToneMixOp::PipeSemanticTone
+                    .parse_to_dsl(bad)
+                    .is_err(),
+                "Expected error for invalid min_prob '{bad}'"
+            );
+        }
     }
 }

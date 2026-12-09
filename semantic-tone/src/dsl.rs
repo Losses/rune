@@ -36,11 +36,21 @@ impl TrackContext {
         let t = term.to_lowercase();
         if let Some(k) = kind {
             let qualified = format!("{}:{t}", k.to_lowercase());
+            return self
+                .tags
+                .get(&qualified)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+        }
+        let mut best = self.tags.get(&t).copied().unwrap_or(0.0);
+        for prefix in ["mood", "genre", "instrument"] {
+            let qualified = format!("{prefix}:{t}");
             if let Some(&v) = self.tags.get(&qualified) {
-                return v.clamp(0.0, 1.0);
+                best = best.max(v);
             }
         }
-        self.tags.get(&t).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+        best.clamp(0.0, 1.0)
     }
 }
 
@@ -668,7 +678,11 @@ fn eval_inner(
 }
 
 fn eval_sim(ctx: &TrackContext, target: &str, metric: &str) -> Result<f64, DslError> {
-    let (Some(a), Some(b)) = (ctx.embedding.as_ref(), ctx.prototypes.get(target)) else {
+    let b = ctx
+        .prototypes
+        .get(target)
+        .ok_or_else(|| DslError(format!("Missing SIM prototype: {target}")))?;
+    let Some(a) = ctx.embedding.as_ref() else {
         return Ok(0.0);
     };
     if a.len() != b.len() || a.is_empty() {
@@ -956,5 +970,18 @@ mod tests {
             ")".repeat(MAX_DSL_DEPTH + 2)
         );
         assert!(parse_dsl(&deep).is_err());
+    }
+
+    #[test]
+    fn unqualified_tag_resolves_qualified_keys_and_missing_sim_errors() {
+        let mut ctx = TrackContext::default();
+        ctx.tags.insert("genre:ambient".to_owned(), 0.72);
+        ctx.tags.insert("mood:ambient".to_owned(), 0.45);
+        assert!((ctx.get_tag("ambient", None) - 0.72).abs() < 1e-12);
+        assert!((ctx.get_tag("ambient", Some("mood")) - 0.45).abs() < 1e-12);
+        assert!((ctx.get_tag("ambient", Some("instrument")) - 0.0).abs() < 1e-12);
+
+        let sim_expr = parse_dsl("SIM(\"nonexistent_proto\")").unwrap();
+        assert!(evaluate_dsl(&sim_expr, &ctx).is_err());
     }
 }

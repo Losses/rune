@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -12,7 +13,7 @@ from typing import Any, Sequence
 
 import numpy as np
 import pyarrow.parquet as pq
-from safetensors.torch import load_file
+from safetensors.numpy import load_file as load_safetensors_numpy
 
 TONE_AXES: tuple[str, ...] = (
     "valence",
@@ -83,6 +84,11 @@ class VocabManifest:
             "genres_64": list(self.genres_64),
             "instruments_32": list(self.instruments_32),
         }
+
+    def fingerprint(self) -> str:
+        """Deterministic SHA-256 fingerprint of the ordered vocabulary layout."""
+        payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
 
     def save_json(self, path: str | Path) -> Path:
         p = Path(path)
@@ -310,9 +316,9 @@ def load_feature_matrix(
         if mat.shape != (num_rows, input_dim):
             raise ValueError(f"Expected shape {(num_rows, input_dim)} in {p}, got {mat.shape}")
     elif suf == ".safetensors":
-        tensors = load_file(str(p))
+        tensors = load_safetensors_numpy(str(p))
         key = safetensors_key if safetensors_key in tensors else next(iter(tensors.keys()))
-        mat = tensors[key].numpy().astype(np.float32, copy=False)
+        mat = np.asarray(tensors[key], dtype=np.float32)
         if mat.shape != (num_rows, input_dim):
             raise ValueError(f"Expected shape {(num_rows, input_dim)} in {p}, got {mat.shape}")
     else:

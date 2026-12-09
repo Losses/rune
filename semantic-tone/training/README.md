@@ -38,13 +38,13 @@ Once your local dataset is prepared per [DATA_FORMAT.md](DATA_FORMAT.md):
 
 ```bash
 # 1. Train the multi-task Teacher Probe and export soft distillation targets
-semantic-tone-train train-teacher \
+uv run semantic-tone-train train-teacher \
   --manifest /path/to/manifest.parquet \
   --teacher-embeddings /path/to/teacher_layers.safetensors \
   --out-dir ./artifacts/teacher
 
 # 2. Distill into the compact 285-D Student and export RNST0001 (FP32 & FP16) + ONNX
-semantic-tone-train train-student \
+uv run semantic-tone-train train-student \
   --manifest /path/to/manifest.parquet \
   --features /path/to/features_285.f32 \
   --input-dim 285 \
@@ -52,15 +52,15 @@ semantic-tone-train train-student \
   --out-dir ./artifacts/student
 
 # 3. (Optional) Train and export the 285-D -> 512-D projector (RNPJ0001)
-semantic-tone-train train-projector \
+uv run semantic-tone-train train-projector \
   --manifest /path/to/manifest.parquet \
   --features /path/to/features_285.f32 \
   --input-dim 285 \
   --target-embeddings /path/to/audio_512d.safetensors \
   --out-dir ./artifacts/projector
 
-# 4. Evaluate exported RNST0001 artifact on the held-out test split
-semantic-tone-train evaluate \
+# 4. Evaluate exported RNST0001 artifact on the held-out test split (explicit --vocab)
+uv run semantic-tone-train evaluate \
   --manifest /path/to/manifest.parquet \
   --features /path/to/features_285.f32 \
   --input-dim 285 \

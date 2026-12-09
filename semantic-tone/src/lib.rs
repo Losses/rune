@@ -10,6 +10,7 @@ pub mod rune_bridge;
 pub mod sae;
 pub mod sha256;
 pub mod simd_kernels;
+pub mod vocab;
 
 pub use dsl::{
     ChannelCategory, ChannelRef, DslError, Expr, MAX_DSL_DEPTH, RuneMixClause,
@@ -41,3 +42,4 @@ pub use simd_kernels::{
     SimdKernels, dot_f32, global_kernels, l2_distance_sq_f32, l2_normalize_f32, matvec_f32,
     zscore_f32,
 };
+pub use vocab::{SemanticToneVocab, default_vocab};

@@ -18,6 +18,8 @@ pub const PROJECTOR_MAGIC: &[u8; 8] = b"RNPJ0001";
 pub const PROJECTOR_SCHEMA_VERSION: u32 = 1;
 /// Maximum allowed JSON nesting depth when parsing `.safetensors` headers.
 pub const MAX_JSON_DEPTH: usize = 64;
+/// Maximum total decoded f32 elements across all tensors in a `.safetensors` archive (~256 MB).
+pub const MAX_SAFETENSORS_TOTAL_ELEMS: usize = 64_000_000;
 
 #[derive(Debug, Clone)]
 pub enum SaeError {
@@ -83,8 +85,8 @@ pub struct SaeSteerOutput {
 /// Pure-Rust `BatchTopK / JumpReLU` Sparse Autoencoder (`512 -> 4096 -> 512`).
 #[derive(Debug, Clone)]
 pub struct BatchTopKSae {
-    pub act_size: usize,
-    pub dict_size: usize,
+    act_size: usize,
+    dict_size: usize,
     pub top_k: usize,
     pub running_threshold: f32,
     pub run_id: String,
@@ -100,6 +102,16 @@ pub struct BatchTopKSae {
 }
 
 impl BatchTopKSae {
+    /// Input / output embedding dimension (e.g. `512`).
+    pub fn act_size(&self) -> usize {
+        self.act_size
+    }
+
+    /// Sparse dictionary atom count (e.g. `4096`).
+    pub fn dict_size(&self) -> usize {
+        self.dict_size
+    }
+
     /// Load a `BatchTopK` SAE directly from a `.safetensors` file (FP16 or FP32).
     pub fn load_from_safetensors<P: AsRef<Path>>(path: P) -> Result<Self, SaeError> {
         let bytes = fs::read(path.as_ref()).map_err(|e| SaeError::Io(e.to_string()))?;
@@ -191,12 +203,17 @@ impl BatchTopKSae {
 
     /// Mean-center and L2 unit-normalize an input CLAP embedding (`eps = 1e-8`).
     pub fn preprocess(x_raw: &[f32]) -> Vec<f32> {
+        Self::preprocess_with_kernels(x_raw, global_kernels())
+    }
+
+    /// Same as `preprocess`, using an explicit `SimdKernels` backend.
+    pub fn preprocess_with_kernels(x_raw: &[f32], kernels: &SimdKernels) -> Vec<f32> {
         if x_raw.is_empty() {
             return Vec::new();
         }
         let mean = x_raw.iter().copied().sum::<f32>() / (x_raw.len() as f32);
         let mut out: Vec<f32> = x_raw.iter().map(|&v| v - mean).collect();
-        l2_normalize_in_place(&mut out, EMBEDDING_NORM_EPS);
+        kernels.l2_normalize_f32(&mut out, EMBEDDING_NORM_EPS);
         out
     }
 
@@ -251,7 +268,7 @@ impl BatchTopKSae {
                 x_raw.len()
             )));
         }
-        let x_norm = Self::preprocess(x_raw);
+        let x_norm = Self::preprocess_with_kernels(x_raw, kernels);
         self.encode_topk_preprocessed(&x_norm, k, kernels)
     }
 
@@ -317,6 +334,15 @@ impl BatchTopKSae {
 
     /// Decode sparse `(atom_idx, activation)` pairs back to a unit-norm `act_size` embedding.
     pub fn decode_sparse(&self, active: &[(usize, f32)]) -> Result<Vec<f32>, SaeError> {
+        self.decode_sparse_with_kernels(active, global_kernels())
+    }
+
+    /// Same as `decode_sparse`, using an explicit `SimdKernels` backend.
+    pub fn decode_sparse_with_kernels(
+        &self,
+        active: &[(usize, f32)],
+        kernels: &SimdKernels,
+    ) -> Result<Vec<f32>, SaeError> {
         let mut out = self.b_dec.clone();
         for &(atom_idx, val) in active {
             if atom_idx >= self.dict_size {
@@ -333,7 +359,7 @@ impl BatchTopKSae {
                 *o += val * w;
             }
         }
-        l2_normalize_in_place(&mut out, EMBEDDING_NORM_EPS);
+        kernels.l2_normalize_f32(&mut out, EMBEDDING_NORM_EPS);
         Ok(out)
     }
 
@@ -356,9 +382,9 @@ impl BatchTopKSae {
                 x_raw.len()
             )));
         }
-        let x_norm = Self::preprocess(x_raw);
+        let x_norm = Self::preprocess_with_kernels(x_raw, kernels);
         let active_atoms = self.encode_topk_preprocessed(&x_norm, k, kernels)?;
-        let x_hat = self.decode_sparse(&active_atoms)?;
+        let x_hat = self.decode_sparse_with_kernels(&active_atoms, kernels)?;
         Ok(SaeOutput {
             x_hat,
             active_atoms,
@@ -425,7 +451,7 @@ impl BatchTopKSae {
         let mut active_atoms: Vec<(usize, f32)> =
             z_map.into_iter().filter(|&(_, v)| v > 0.0).collect();
         active_atoms.sort_by(|a, b| compare_atom_desc(*a, *b));
-        let steered_embedding = self.decode_sparse(&active_atoms)?;
+        let steered_embedding = self.decode_sparse_with_kernels(&active_atoms, kernels)?;
         Ok(SaeSteerOutput {
             steered_embedding,
             active_atoms,
@@ -463,8 +489,8 @@ impl BatchTopKSae {
 /// L2 unit-normalized `512-D` CLAP space for direct sparse concept encoding.
 #[derive(Debug, Clone)]
 pub struct SemanticToneClapProjector {
-    pub input_dim: usize,
-    pub output_dim: usize,
+    input_dim: usize,
+    output_dim: usize,
     pub hidden_dim: Option<usize>,
     pub sha256: String,
     input_mean: Vec<f32>,
@@ -481,6 +507,16 @@ pub struct SemanticToneClapProjector {
 }
 
 impl SemanticToneClapProjector {
+    /// Expected input feature dimension (e.g. `285`).
+    pub fn input_dim(&self) -> usize {
+        self.input_dim
+    }
+
+    /// Output embedding dimension (e.g. `512`).
+    pub fn output_dim(&self) -> usize {
+        self.output_dim
+    }
+
     /// Load a `RNPJ0001` `.bin` file, verifying SHA-256 against its sibling `.meta.json` if present.
     pub fn load_from_file<P: AsRef<Path>>(
         bin_path: P,
@@ -681,12 +717,20 @@ impl SemanticToneClapProjector {
 
         let ln1_w = tensors.get("ln1.weight").map(|t| t.data.clone());
         let ln1_b = tensors.get("ln1.bias").map(|t| t.data.clone());
-        if let (Some(lw), Some(lb)) = (&ln1_w, &ln1_b)
-            && (lw.len() != hidden_dim || lb.len() != hidden_dim)
-        {
-            return Err(SaeError::ShapeMismatch(
-                "ln1.weight/ln1.bias length mismatch with hidden_dim".to_owned(),
-            ));
+        match (&ln1_w, &ln1_b) {
+            (Some(lw), Some(lb)) => {
+                if lw.len() != hidden_dim || lb.len() != hidden_dim {
+                    return Err(SaeError::ShapeMismatch(
+                        "ln1.weight/ln1.bias length mismatch with hidden_dim".to_owned(),
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(SaeError::ShapeMismatch(
+                    "Projector must provide both ln1.weight and ln1.bias, or neither".to_owned(),
+                ));
+            }
         }
 
         Ok(Self {
@@ -778,7 +822,8 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<SafetensorsArchive, SaeError> {
     };
 
     let mut metadata = HashMap::new();
-    let mut tensors = HashMap::new();
+    let mut specs: Vec<(String, u8, Vec<usize>, usize, usize, usize)> = Vec::new();
+    let mut total_elems: usize = 0;
 
     for (key, val) in root_obj {
         if key == "__metadata__" {
@@ -827,6 +872,14 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<SafetensorsArchive, SaeError> {
                 .checked_mul(d)
                 .ok_or_else(|| SaeError::ShapeMismatch("Tensor shape overflow".to_owned()))?;
         }
+        total_elems = total_elems.checked_add(numel).ok_or_else(|| {
+            SaeError::ShapeMismatch("Aggregate safetensors element count overflow".to_owned())
+        })?;
+        if total_elems > MAX_SAFETENSORS_TOTAL_ELEMS {
+            return Err(SaeError::ShapeMismatch(format!(
+                "Aggregate safetensors element count {total_elems} exceeds limit ({MAX_SAFETENSORS_TOTAL_ELEMS})"
+            )));
+        }
 
         let offsets_arr = match obj.get("data_offsets") {
             Some(JsonValue::Array(arr)) if arr.len() == 2 => arr,
@@ -844,7 +897,6 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<SafetensorsArchive, SaeError> {
                 data_buf.len()
             )));
         }
-        let payload = &data_buf[start..end];
         let dtype_code = match dtype {
             "F32" => 0u8,
             "F16" => 1u8,
@@ -854,6 +906,28 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<SafetensorsArchive, SaeError> {
                 )));
             }
         };
+        specs.push((key, dtype_code, shape, numel, start, end));
+    }
+
+    // Validate that non-empty tensor byte ranges do not overlap before decoding.
+    let mut ranges: Vec<(usize, usize)> = specs
+        .iter()
+        .filter(|(_, _, _, _, s, e)| s < e)
+        .map(|(_, _, _, _, s, e)| (*s, *e))
+        .collect();
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(SaeError::InvalidFormat(format!(
+                "Overlapping safetensors data_offsets [{}, {}) and [{}, {})",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            )));
+        }
+    }
+
+    let mut tensors = HashMap::with_capacity(specs.len());
+    for (key, dtype_code, shape, numel, start, end) in specs {
+        let payload = &data_buf[start..end];
         let data = decode_binary_tensor(payload, dtype_code, numel)?;
         tensors.insert(key, ParsedTensor { shape, data });
     }
@@ -863,10 +937,6 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<SafetensorsArchive, SaeError> {
 
 fn compare_atom_desc(a: (usize, f32), b: (usize, f32)) -> Ordering {
     b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-}
-
-fn l2_normalize_in_place(v: &mut [f32], eps: f32) {
-    global_kernels().l2_normalize_f32(v, eps);
 }
 
 fn layer_norm_in_place(x: &mut [f32], weight: &[f32], bias: &[f32], eps: f32) {
@@ -1449,6 +1519,38 @@ mod tests {
             "]".repeat(MAX_JSON_DEPTH + 2)
         );
         assert!(parse_json_value(&deep).is_err());
+    }
+
+    #[test]
+    fn projector_rejects_partial_layer_norm() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(PROJECTOR_MAGIC);
+        buf.extend_from_slice(&PROJECTOR_SCHEMA_VERSION.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+
+        let push = |out: &mut Vec<u8>, name: &str, shape: &[u32], vals: &[f32]| {
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(shape.len() as u8);
+            for &d in shape {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.push(0u8);
+            out.extend_from_slice(&((vals.len() * 4) as u32).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        push(&mut buf, "input_mean", &[2], &[0.0, 0.0]);
+        push(&mut buf, "input_std", &[2], &[1.0, 1.0]);
+        push(&mut buf, "fc1.weight", &[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        push(&mut buf, "fc1.bias", &[2], &[0.0, 0.0]);
+        push(&mut buf, "ln1.weight", &[2], &[1.0, 1.0]); // missing ln1.bias!
+        push(&mut buf, "fc2.weight", &[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        push(&mut buf, "fc2.bias", &[2], &[0.0, 0.0]);
+
+        assert!(SemanticToneClapProjector::from_bytes(&buf, None).is_err());
     }
 
     #[test]

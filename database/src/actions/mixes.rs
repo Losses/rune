@@ -1422,7 +1422,7 @@ pub async fn query_mix_media_files_with_seed(
             .add(Expr::col((media_files::Entity, media_files::Column::Id)).in_subquery(subquery));
     }
 
-    if !all {
+    if !all && (semantic_tone_clauses.is_empty() || !or_condition.is_empty()) {
         query = query.filter(or_condition);
     }
 
@@ -1460,6 +1460,7 @@ pub async fn query_mix_media_files_with_seed(
         }
 
         let candidate_ids: HashSet<i32> = query
+            .clone()
             .select_only()
             .column(media_files::Column::Id)
             .distinct()
@@ -1475,6 +1476,12 @@ pub async fn query_mix_media_files_with_seed(
         }
 
         let records = super::semantic_tone::load_current_semantic_tone_records(main_db).await?;
+        if records.is_empty() {
+            return Err(anyhow::anyhow!(
+                "No current local semantic tone analysis records available for query"
+            ));
+        }
+
         let mut scored: Vec<(i32, f64)> = Vec::new();
         for rec in records {
             if !candidate_ids.contains(&rec.file_id) {
@@ -1498,31 +1505,46 @@ pub async fn query_mix_media_files_with_seed(
                 scored.push((rec.file_id, combined));
             }
         }
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
-        if let Some(limit) = pipe_limit {
-            scored.truncate(limit as usize);
-        }
-        let ranked_ids: Vec<i32> = scored
-            .into_iter()
-            .skip(cursor)
-            .take(page_size)
-            .map(|(id, _)| id)
-            .collect();
+        let has_explicit_sort = sort_track_number_asc.is_some()
+            || sort_last_modified_asc.is_some()
+            || sort_duration_asc.is_some()
+            || sort_playedthrough_asc.is_some()
+            || sort_skipped_asc.is_some();
 
-        if ranked_ids.is_empty() {
-            return Ok(vec![]);
+        if has_explicit_sort {
+            if scored.is_empty() {
+                return Ok(vec![]);
+            }
+            let matched_ids: Vec<i32> = scored.into_iter().map(|(id, _)| id).collect();
+            query = query.filter(media_files::Column::Id.is_in(matched_ids));
+        } else {
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+            if let Some(limit) = pipe_limit {
+                scored.truncate(limit as usize);
+            }
+            let ranked_ids: Vec<i32> = scored
+                .into_iter()
+                .skip(cursor)
+                .take(page_size)
+                .map(|(id, _)| id)
+                .collect();
+
+            if ranked_ids.is_empty() {
+                return Ok(vec![]);
+            }
+            let files = media_files::Entity::find()
+                .filter(media_files::Column::Id.is_in(ranked_ids.iter().copied()))
+                .all(main_db)
+                .await?;
+            let by_id: HashMap<i32, media_files::Model> =
+                files.into_iter().map(|m| (m.id, m)).collect();
+            return Ok(ranked_ids
+                .into_iter()
+                .filter_map(|id| by_id.get(&id).cloned())
+                .collect());
         }
-        let files = media_files::Entity::find()
-            .filter(media_files::Column::Id.is_in(ranked_ids.iter().copied()))
-            .all(main_db)
-            .await?;
-        let by_id: HashMap<i32, media_files::Model> =
-            files.into_iter().map(|m| (m.id, m)).collect();
-        return Ok(ranked_ids
-            .into_iter()
-            .filter_map(|id| by_id.get(&id).cloned())
-            .collect());
     }
 
     if let Some(recommend_group) = pipe_recommend {

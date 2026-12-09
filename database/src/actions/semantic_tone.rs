@@ -12,11 +12,12 @@ use chart_analyzer::{back, decode, front};
 use chrono::Utc;
 use fsio::FsIo;
 use sea_orm::sqlx::Row;
-use sea_orm::{ConnectionTrait, EntityTrait, Statement};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Statement};
 use semantic_tone::{
     CURRENT_ANALYSIS_VERSION, CalibratedKnn, ChartFeatureInputs, ChartFeatureInputsV2,
-    SEMANTIC_TONE_CHANNELS, SemanticToneStudentModel, TrackContext, assemble_semantic_tone_285,
-    evaluate_dsl, is_finite_285, pack_f32_blob, parse_dsl, unpack_f32_blob,
+    SEMANTIC_TONE_CHANNELS, SemanticToneStudentModel, SemanticToneVocab, TrackContext,
+    assemble_semantic_tone_285, default_vocab, evaluate_dsl, is_finite_285, pack_f32_blob,
+    parse_dsl, unpack_f32_blob,
 };
 
 use crate::connection::MainDbConnection;
@@ -29,170 +30,6 @@ const TONE_NAMES: [&str; 6] = [
     "danceability",
     "acousticness",
     "instrumentalness",
-];
-
-const VOCAB_MOODS_59: [&str; 59] = [
-    "film",
-    "ambiental",
-    "movie",
-    "game",
-    "mellow",
-    "relaxing",
-    "emotional",
-    "energetic",
-    "happy",
-    "love",
-    "epic",
-    "dark",
-    "melancholic",
-    "meditative",
-    "sad",
-    "ballad",
-    "melodic",
-    "groovy",
-    "romantic",
-    "dream",
-    "calm",
-    "upbeat",
-    "inspiring",
-    "fun",
-    "space",
-    "uplifting",
-    "deep",
-    "slow",
-    "heavy",
-    "summer",
-    "party",
-    "sexy",
-    "corporate",
-    "drama",
-    "dramatic",
-    "soft",
-    "soundscape",
-    "children",
-    "positive",
-    "documentary",
-    "background",
-    "powerful",
-    "motivational",
-    "action",
-    "funny",
-    "adventure",
-    "christmas",
-    "sport",
-    "cool",
-    "nature",
-    "trailer",
-    "hopeful",
-    "advertising",
-    "travel",
-    "retro",
-    "warm",
-    "commercial",
-    "fast",
-    "holiday",
-];
-
-const VOCAB_GENRES_64: [&str; 64] = [
-    "rock",
-    "pop",
-    "electronic",
-    "cinematic",
-    "ambient",
-    "folk",
-    "indie",
-    "metal",
-    "classical",
-    "techno",
-    "jazz",
-    "hip_hop",
-    "chillout",
-    "experimental",
-    "soundtrack",
-    "game",
-    "easy_listening",
-    "rnb",
-    "house",
-    "world",
-    "dance",
-    "instrumental",
-    "punk",
-    "downtempo",
-    "blues",
-    "funk",
-    "soul",
-    "singer_songwriter",
-    "trance",
-    "reggae",
-    "cyberpunk",
-    "psychedelic",
-    "lounge",
-    "hardcore",
-    "lo_fi",
-    "country",
-    "dubstep",
-    "industrial",
-    "trip_hop",
-    "latin",
-    "disco",
-    "kpop",
-    "post_rock",
-    "new_age",
-    "shoegaze",
-    "trap",
-    "idm",
-    "drum_and_bass",
-    "synthwave",
-    "bossa_nova",
-    "edm",
-    "math_rock",
-    "noise",
-    "jpop",
-    "avant_garde",
-    "ska",
-    "drone",
-    "chiptune",
-    "dark_ambient",
-    "glitch",
-    "anime",
-    "garage",
-    "phonk",
-    "acid_jazz",
-];
-
-const VOCAB_INSTRUMENTS_32: [&str; 32] = [
-    "vocals",
-    "synthesizer",
-    "piano",
-    "bass",
-    "drums",
-    "guitar",
-    "female_vocals",
-    "electric_guitar",
-    "percussion",
-    "strings",
-    "violin",
-    "acoustic_guitar",
-    "trumpet",
-    "keyboard",
-    "flute",
-    "harp",
-    "saxophone",
-    "cello",
-    "drum_machine",
-    "male_vocals",
-    "organ",
-    "sampler",
-    "electric_piano",
-    "orchestra",
-    "choir",
-    "classical_guitar",
-    "accordion",
-    "brass",
-    "acoustic_bass",
-    "viola",
-    "bells",
-    "808",
 ];
 
 const TAG_PERSIST_THRESHOLD: f64 = 0.05;
@@ -300,11 +137,22 @@ pub struct SemanticToneFilePrediction {
     pub embedding: Vec<f32>,
 }
 
-/// Analyze a single audio file with native Rune `analysis` + `chart_analyzer` + `semantic-tone`.
+/// Analyze a single audio file with native Rune `analysis` + `chart_analyzer` + `semantic-tone`
+/// using the embedded default vocabulary.
 pub fn analyze_file_semantic_tone(
     fsio: &FsIo,
     audio_path: &Path,
     model: &SemanticToneStudentModel,
+) -> Result<SemanticToneFilePrediction> {
+    analyze_file_semantic_tone_with_vocab(fsio, audio_path, model, default_vocab())
+}
+
+/// Analyze a single audio file using an explicit `SemanticToneVocab`.
+pub fn analyze_file_semantic_tone_with_vocab(
+    fsio: &FsIo,
+    audio_path: &Path,
+    model: &SemanticToneStudentModel,
+    vocab: &SemanticToneVocab,
 ) -> Result<SemanticToneFilePrediction> {
     let path_str = audio_path
         .to_str()
@@ -399,19 +247,19 @@ pub fn analyze_file_semantic_tone(
     }
 
     let mut tags = HashMap::new();
-    for (term, &logit) in VOCAB_MOODS_59.iter().zip(&pred.mtg_tag_logits) {
+    for (term, &logit) in vocab.moods.iter().zip(&pred.mtg_tag_logits) {
         let p = sigmoid_f64(logit);
         if p >= TAG_PERSIST_THRESHOLD {
             tags.insert(format!("mood:{term}"), p);
         }
     }
-    for (term, &logit) in VOCAB_GENRES_64.iter().zip(&pred.genre_logits) {
+    for (term, &logit) in vocab.genres.iter().zip(&pred.genre_logits) {
         let p = sigmoid_f64(logit);
         if p >= TAG_PERSIST_THRESHOLD {
             tags.insert(format!("genre:{term}"), p);
         }
     }
-    for (term, &logit) in VOCAB_INSTRUMENTS_32.iter().zip(&pred.instrument_logits) {
+    for (term, &logit) in vocab.instruments.iter().zip(&pred.instrument_logits) {
         let p = sigmoid_f64(logit);
         if p >= TAG_PERSIST_THRESHOLD {
             tags.insert(format!("instrument:{term}"), p);
@@ -452,8 +300,13 @@ pub async fn analyze_library_semantic_tone(
 ) -> Result<SemanticToneAnalyzeSummary> {
     let model = SemanticToneStudentModel::load_from_file(model_path, true)
         .map_err(|e| anyhow::anyhow!("Failed to load RNST0001 model: {e}"))?;
+    let vocab = SemanticToneVocab::load_for_model(model_path)
+        .map_err(|e| anyhow::anyhow!("Failed to load Semantic Tone vocab: {e}"))?;
 
-    let files = media_files::Entity::find().all(main_db).await?;
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::LocalAvailable.eq(true))
+        .all(main_db)
+        .await?;
     let mut analyzed = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
@@ -464,7 +317,7 @@ pub async fn analyze_library_semantic_tone(
             skipped += 1;
             continue;
         };
-        if content_hash.trim().is_empty() || content_size < 0 {
+        if content_hash.trim().is_empty() || content_size < 0 || file.file_name.trim().is_empty() {
             skipped += 1;
             continue;
         }
@@ -475,6 +328,10 @@ pub async fn analyze_library_semantic_tone(
         } else {
             lib_path.join(rel_dir).join(&file.file_name)
         };
+        if !full_path.is_file() {
+            skipped += 1;
+            continue;
+        }
         let Ok(meta_before) = fs::metadata(&full_path) else {
             skipped += 1;
             continue;
@@ -484,7 +341,7 @@ pub async fn analyze_library_semantic_tone(
             continue;
         }
 
-        match analyze_file_semantic_tone(fsio, &full_path, &model) {
+        match analyze_file_semantic_tone_with_vocab(fsio, &full_path, &model, &vocab) {
             Ok(SemanticToneFilePrediction {
                 bpm,
                 bpm_confidence: bpm_conf,

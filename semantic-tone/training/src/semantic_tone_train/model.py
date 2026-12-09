@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from .schema import CHANNEL_SLUGS, TONE_AXES
 
@@ -41,6 +43,8 @@ class DistillationTargets:
     tag_logits: torch.Tensor  # [N, 155]
     embedding: torch.Tensor  # [N, E]
     temperature: float = 2.0
+    track_ids: tuple[str, ...] = ()
+    vocab_fingerprint: str = ""
 
 
 def save_distillation_targets(
@@ -51,7 +55,11 @@ def save_distillation_targets(
 ) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    meta = {"temperature": str(targets.temperature)}
+    meta: dict[str, str] = {"temperature": str(targets.temperature)}
+    if targets.track_ids:
+        meta["track_ids_json"] = json.dumps(list(targets.track_ids), separators=(",", ":"))
+    if targets.vocab_fingerprint:
+        meta["vocab_fingerprint"] = targets.vocab_fingerprint
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
     save_file(
@@ -68,13 +76,23 @@ def save_distillation_targets(
 
 
 def load_distillation_targets(path: str | Path) -> DistillationTargets:
-    tensors = load_file(str(path))
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        tones = f.get_tensor("tones").float()
+        channel_logits = f.get_tensor("channel_logits").float()
+        tag_logits = f.get_tensor("tag_logits").float()
+        embedding = f.get_tensor("embedding").float()
+    temp = float(meta.get("temperature", 2.0))
+    tids = tuple(json.loads(meta["track_ids_json"])) if "track_ids_json" in meta else ()
+    vfp = str(meta.get("vocab_fingerprint", ""))
     return DistillationTargets(
-        tones=tensors["tones"].float(),
-        channel_logits=tensors["channel_logits"].float(),
-        tag_logits=tensors["tag_logits"].float(),
-        embedding=tensors["embedding"].float(),
-        temperature=2.0,
+        tones=tones,
+        channel_logits=channel_logits,
+        tag_logits=tag_logits,
+        embedding=embedding,
+        temperature=temp,
+        track_ids=tids,
+        vocab_fingerprint=vfp,
     )
 
 

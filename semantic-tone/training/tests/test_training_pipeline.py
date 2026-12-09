@@ -199,3 +199,119 @@ def test_load_shipped_weights_if_present() -> None:
     assert np.all(np.isfinite(out.embedding))
     assert abs(float(np.linalg.norm(out.embedding)) - 1.0) < 1e-5
 
+
+def test_knn_idcg_uses_full_corpus_relevance() -> None:
+    # Query 0 has 5 relevant tracks in corpus (indices 1..5), but nearest 5 neighbors are 6,7,8,9,1
+    # (only 1 relevant hit at rank 5). Corpus-wide IDCG@5 must use 5 ideal hits, NOT 1!
+    emb = np.zeros((10, 4), dtype=np.float32)
+    emb[0] = [1.0, 0.0, 0.0, 0.0]
+    for j in range(6, 10):  # 4 non-relevant items closest to query 0
+        emb[j] = [0.99 - 0.01 * (j - 6), 0.1, 0.0, 0.0]
+    emb[1] = [0.5, 0.86, 0.0, 0.0]  # 1 relevant hit at rank 5
+    for j in range(2, 6):  # 4 other relevant items further away
+        emb[j] = [-1.0, 0.0, 0.0, 0.0]
+    rel = [{"rock"} if i <= 5 else {"jazz"} for i in range(10)]
+    res = evaluate_knn_retrieval(emb, rel, k_values=(5,))
+    # For query 0 specifically, exact nDCG@5 is (1/log2(6)) / sum(1/log2(2..6)) = 0.1312;
+    # overall mean across all 10 queries must be strictly < 0.90 (old buggy IDCG inflated query 0 to 0.387)
+    assert res["k=5"]["ndcg"] < 0.85
+
+
+def test_tone_r2_computed_on_constant_predictions() -> None:
+    y_true = np.linspace(0.0, 1.0, 20, dtype=np.float32)[:, None] * np.ones((1, 6), dtype=np.float32)
+    y_pred = np.full((20, 6), 0.9, dtype=np.float32)  # constant biased prediction -> negative R^2
+    m = evaluate_multitask_predictions(
+        tones_pred=y_pred,
+        channel_probs=np.full((20, 13), 0.5, dtype=np.float32),
+        tag_logits=np.zeros((20, 155), dtype=np.float32),
+        tone_true=y_true,
+        tone_mask=np.ones((20, 6), dtype=np.float32),
+        channel_true=np.zeros((20, 13), dtype=np.float32),
+        channel_mask=np.zeros((20, 13), dtype=np.float32),
+        tag_true=np.zeros((20, 155), dtype=np.float32),
+        tag_mask=np.zeros((20, 155), dtype=np.float32),
+    )
+    assert m["tones_6"]["macro_r2"] < -1.0
+    assert m["tones_6"]["macro_pearson_r"] == 0.0
+
+
+def test_empty_split_rejected_up_front(tmp_path: Path) -> None:
+    ds, feats, layers, emb512 = _make_synthetic_dataset(tmp_path)
+    ds.val_idx = np.array([], dtype=np.int64)
+    cfg = DistillationConfig(epochs=1, batch_size=16)
+    with pytest.raises(ValueError, match="val split is empty"):
+        train_teacher_probe(layers, ds, config=cfg, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="val split is empty"):
+        train_student_distillation(feats, ds, config=cfg, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="val split is empty"):
+        train_projector_mlp(feats, emb512, ds, config=cfg, device=torch.device("cpu"))
+
+
+def test_cli_evaluate_requires_vocab(tmp_path: Path) -> None:
+    from semantic_tone_train.cli import main as cli_main
+
+    ds, feats, _, _ = _make_synthetic_dataset(tmp_path)
+    mp = tmp_path / "manifest.parquet"
+    fp = tmp_path / "features_285.f32"
+    dummy_bin = tmp_path / "isolated" / "model.bin"
+    dummy_bin.parent.mkdir(parents=True, exist_ok=True)
+    dummy_bin.write_bytes(b"RNST0001")
+    with pytest.raises(FileNotFoundError, match="requires --vocab"):
+        cli_main(
+            [
+                "evaluate",
+                "--manifest",
+                str(mp),
+                "--features",
+                str(fp),
+                "--input-dim",
+                "285",
+                "--model-bin",
+                str(dummy_bin),
+                "--out-json",
+                str(tmp_path / "eval.json"),
+            ]
+        )
+
+
+def test_nan_parity_rejected(tmp_path: Path) -> None:
+    from semantic_tone_train.export import verify_fp16_student_parity
+    from semantic_tone_train.model import SemanticToneStudentMLP
+
+    model = SemanticToneStudentMLP(input_dim=285, hidden_dim_1=32, hidden_dim_2=32, embedding_dim=64)
+    b32 = export_student_bin(model, tmp_path / "m32.bin", dtype="float32")
+    b16 = export_student_bin(model, tmp_path / "m16.bin", dtype="float16")
+    onnx_p = export_student_onnx(model, tmp_path / "m.onnx")
+
+    x_ok = np.zeros((4, 285), dtype=np.float32)
+    diff_f16, ok_f16 = verify_fp16_student_parity(b32.path, b16.path, x_ok, atol=2e-3)
+    assert ok_f16 and diff_f16 < 2e-3
+
+    # Corrupt model bias with NaN after export -> PyTorch output has NaN -> parity MUST fail
+    with torch.no_grad():
+        model.tone_head.bias.fill_(float("nan"))
+    par = verify_student_onnx_parity(model, b32.path, onnx_p, x_ok, atol=1e-5)
+    assert par.passed is False
+
+
+def test_base_package_lazy_import_without_torch() -> None:
+    import subprocess
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    code = (
+        "import sys\n"
+        "class _Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name in ('torch', 'onnxruntime') or name.startswith(('torch.', 'onnxruntime.')):\n"
+        "            raise ImportError(f'blocked {name}')\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        "import semantic_tone_train as st\n"
+        "assert len(st.CHANNEL_SLUGS) == 13\n"
+        "assert 'torch' not in sys.modules and 'onnxruntime' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+

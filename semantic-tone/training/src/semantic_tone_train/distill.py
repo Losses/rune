@@ -135,6 +135,76 @@ def _supcon_cosine_loss(emb: torch.Tensor, labels: torch.Tensor) -> torch.Tensor
     return ((1.0 - sim) * pos).sum() / pos.sum().clamp_min(1.0)
 
 
+def _require_non_empty_splits(dataset: ManifestDataset) -> tuple[np.ndarray, np.ndarray]:
+    if dataset.train_idx.size == 0:
+        raise ValueError("Manifest train split is empty; at least 1 training sample is required.")
+    if dataset.val_idx.size == 0:
+        raise ValueError("Manifest val split is empty; at least 1 validation sample is required.")
+    return dataset.train_idx, dataset.val_idx
+
+
+def _batched_val_loss(
+    model: nn.Module,
+    x_all: np.ndarray,
+    val_idx: np.ndarray,
+    dataset: ManifestDataset,
+    pw_ch: torch.Tensor,
+    pw_tg: torch.Tensor,
+    *,
+    tag_key: str,
+    batch_size: int,
+    device: torch.device,
+) -> float:
+    """Compute exact batched validation loss (tone + channel + tag) without loading full val tensor onto GPU."""
+    tone_num, tone_den = 0.0, 0.0
+    ch_num, ch_den = 0.0, 0.0
+    tg_num, tg_den = 0.0, 0.0
+    with torch.no_grad():
+        for i in range(0, len(val_idx), batch_size):
+            idx = val_idx[i : i + batch_size]
+            xb = torch.from_numpy(x_all[idx]).to(device, dtype=torch.float32)
+            ty = torch.from_numpy(dataset.tone_y[idx]).to(device)
+            tm = torch.from_numpy(dataset.tone_mask[idx]).to(device)
+            cy = torch.from_numpy(dataset.channel_y[idx]).to(device)
+            cm = torch.from_numpy(dataset.channel_mask[idx]).to(device)
+            gy = torch.from_numpy(dataset.tag_y[idx]).to(device)
+            gm = torch.from_numpy(dataset.tag_mask[idx]).to(device)
+            vo = model(xb)
+
+            tone_num += float((F.smooth_l1_loss(vo["tones"], ty, reduction="none") * tm).sum().item())
+            tone_den += float(tm.sum().item())
+            ch_l = F.binary_cross_entropy_with_logits(vo["channel_logits"], cy, pos_weight=pw_ch, reduction="none")
+            ch_num += float((ch_l * cm).sum().item())
+            ch_den += float(cm.sum().item())
+            tg_l = F.binary_cross_entropy_with_logits(vo[tag_key], gy, pos_weight=pw_tg, reduction="none")
+            tg_num += float((tg_l * gm).sum().item())
+            tg_den += float(gm.sum().item())
+
+    return (
+        (tone_num / max(tone_den, 1.0))
+        + (ch_num / max(ch_den, 1.0))
+        + (tg_num / max(tg_den, 1.0))
+    )
+
+
+def _batched_val_channel_logits(
+    model: nn.Module,
+    x_all: np.ndarray,
+    val_idx: np.ndarray,
+    *,
+    batch_size: int,
+    device: torch.device,
+) -> np.ndarray:
+    """Collect `[N_val, 13]` channel logits in batches to keep GPU memory bounded."""
+    chunks: list[np.ndarray] = []
+    with torch.no_grad():
+        for i in range(0, len(val_idx), batch_size):
+            idx = val_idx[i : i + batch_size]
+            xb = torch.from_numpy(x_all[idx]).to(device, dtype=torch.float32)
+            chunks.append(model(xb)["channel_logits"].detach().cpu().numpy().astype(np.float32))
+    return np.concatenate(chunks, axis=0)
+
+
 def train_teacher_probe(
     layer_embeddings: np.ndarray,
     dataset: ManifestDataset,
@@ -149,6 +219,7 @@ def train_teacher_probe(
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
 
+    tr, va = _require_non_empty_splits(dataset)
     _, n_layers, hidden_dim = layer_embeddings.shape
     model = MultiTaskTeacherProbe(
         num_layers=n_layers,
@@ -157,8 +228,6 @@ def train_teacher_probe(
         embedding_dim=embedding_dim,
     ).to(dev)
 
-    tr = dataset.train_idx
-    va = dataset.val_idx
     pw_ch = _compute_pos_weights(dataset.channel_y[tr], dataset.channel_mask[tr]).to(dev)
     pw_tg = _compute_pos_weights(dataset.tag_y[tr], dataset.tag_mask[tr]).to(dev)
 
@@ -195,14 +264,17 @@ def train_teacher_probe(
         sched.step()
 
         model.eval()
-        with torch.no_grad():
-            xb = torch.from_numpy(layer_embeddings[va]).to(dev, dtype=torch.float32)
-            cy = torch.from_numpy(dataset.channel_y[va]).to(dev)
-            cm = torch.from_numpy(dataset.channel_mask[va]).to(dev)
-            gy = torch.from_numpy(dataset.tag_y[va]).to(dev)
-            gm = torch.from_numpy(dataset.tag_mask[va]).to(dev)
-            vo = model(xb)
-            val_loss = float((_masked_bce(vo["channel_logits"], cy, cm, pw_ch) + _masked_bce(vo["tag_logits"], gy, gm, pw_tg)).item())
+        val_loss = _batched_val_loss(
+            model,
+            layer_embeddings,
+            va,
+            dataset,
+            pw_ch,
+            pw_tg,
+            tag_key="tag_logits",
+            batch_size=cfg.batch_size,
+            device=dev,
+        )
         if val_loss < best_loss:
             best_loss = val_loss
             best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -211,13 +283,12 @@ def train_teacher_probe(
         model.load_state_dict(best_sd)
     model.eval()
 
-    # Fit post-hoc channel temperatures strictly on validation split
-    with torch.no_grad():
-        va_logits = model(torch.from_numpy(layer_embeddings[va]).to(dev, dtype=torch.float32))["channel_logits"].cpu().numpy()
+    # Fit post-hoc channel temperatures strictly on validation split (batched)
+    va_logits = _batched_val_channel_logits(model, layer_embeddings, va, batch_size=cfg.batch_size, device=dev)
     temps = fit_channel_temperatures(va_logits, dataset.channel_y[va], dataset.channel_mask[va])
     model.set_channel_temperatures(temps)
 
-    # Export soft targets for all rows
+    # Export soft targets for all rows with track_id & vocab fingerprint binding
     tones_list, ch_list, tg_list, emb_list = [], [], [], []
     with torch.no_grad():
         for i in range(0, len(dataset.track_ids), cfg.batch_size):
@@ -234,6 +305,8 @@ def train_teacher_probe(
         tag_logits=torch.cat(tg_list, dim=0),
         embedding=torch.cat(emb_list, dim=0),
         temperature=cfg.kd_temperature,
+        track_ids=tuple(dataset.track_ids),
+        vocab_fingerprint=dataset.vocab.fingerprint(),
     )
     return model.cpu(), kd_targets, {"best_val_loss": round(best_loss, 5), "channel_temps": [round(float(x), 4) for x in temps]}
 
@@ -254,8 +327,17 @@ def train_student_distillation(
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
 
-    tr = dataset.train_idx
-    va = dataset.val_idx
+    tr, va = _require_non_empty_splits(dataset)
+    if teacher_targets is not None:
+        if teacher_targets.tones.shape[0] != len(dataset.track_ids):
+            raise ValueError(
+                f"Teacher target row count ({teacher_targets.tones.shape[0]}) != manifest row count ({len(dataset.track_ids)})"
+            )
+        if teacher_targets.track_ids and teacher_targets.track_ids != tuple(dataset.track_ids):
+            raise ValueError("Teacher target track_ids do not match manifest track_id order.")
+        if teacher_targets.vocab_fingerprint and teacher_targets.vocab_fingerprint != dataset.vocab.fingerprint():
+            raise ValueError("Teacher target vocabulary fingerprint does not match dataset vocabulary.")
+
     model = SemanticToneStudentMLP(
         input_dim=features.shape[1],
         hidden_dim_1=hidden_dim,
@@ -332,18 +414,21 @@ def train_student_distillation(
                         ema_sd[k].copy_(v)
         sched.step()
 
-        # Evaluate EMA weights on val split
+        # Evaluate EMA weights on val split (batched, including tone loss)
         cur_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
         model.load_state_dict(ema_sd)
         model.eval()
-        with torch.no_grad():
-            xb = torch.from_numpy(features[va]).to(dev, dtype=torch.float32)
-            cy = torch.from_numpy(dataset.channel_y[va]).to(dev)
-            cm = torch.from_numpy(dataset.channel_mask[va]).to(dev)
-            gy = torch.from_numpy(dataset.tag_y[va]).to(dev)
-            gm = torch.from_numpy(dataset.tag_mask[va]).to(dev)
-            vo = model(xb)
-            val_loss = float((_masked_bce(vo["channel_logits"], cy, cm, pw_ch) + _masked_bce(vo["all_tag_logits"], gy, gm, pw_tg)).item())
+        val_loss = _batched_val_loss(
+            model,
+            features,
+            va,
+            dataset,
+            pw_ch,
+            pw_tg,
+            tag_key="all_tag_logits",
+            batch_size=cfg.batch_size,
+            device=dev,
+        )
         if val_loss < best_loss:
             best_loss = val_loss
             best_sd = {k: v.detach().cpu().clone() for k, v in ema_sd.items()}
@@ -353,8 +438,7 @@ def train_student_distillation(
         model.load_state_dict(best_sd)
     model.eval()
 
-    with torch.no_grad():
-        va_logits = model(torch.from_numpy(features[va]).to(dev, dtype=torch.float32))["channel_logits"].cpu().numpy()
+    va_logits = _batched_val_channel_logits(model, features, va, batch_size=cfg.batch_size, device=dev)
     temps = fit_channel_temperatures(va_logits, dataset.channel_y[va], dataset.channel_mask[va])
     model.set_channel_temperatures(temps)
 
@@ -383,8 +467,7 @@ def train_projector_mlp(
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
 
-    tr = dataset.train_idx
-    va = dataset.val_idx
+    tr, va = _require_non_empty_splits(dataset)
     model = ClapProjectorMLP(input_dim=features.shape[1], hidden_dim=hidden_dim, output_dim=target_embeddings_512.shape[1]).to(dev)
     model.set_input_stats(features[tr].mean(axis=0), np.maximum(features[tr].std(axis=0), 1e-5))
 

@@ -106,8 +106,10 @@ def evaluate_multitask_predictions(
         yt = tone_true[m, j]
         yp = tones_pred[m, j]
         maes.append(float(np.mean(np.abs(yt - yp))))
-        if np.std(yt) > 1e-6 and np.std(yp) > 1e-6:
+        ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
+        if ss_tot > 1e-12:
             r2s.append(float(r2_score(yt, yp)))
+        if np.std(yt) > 1e-6 and np.std(yp) > 1e-6:
             rs.append(float(pearsonr(yt, yp).statistic))
 
     return {
@@ -141,6 +143,22 @@ def evaluate_knn_retrieval(
     max_k = min(max(k_values), n - 1)
     top_idx = np.argsort(-sim, axis=1)[:, :max_k]
 
+    # Precompute corpus-wide relevant counts per query for exact IDCG@K
+    inv_index: dict[str, set[int]] = {}
+    for idx_j, rel_j in enumerate(relevance_sets):
+        for tag in rel_j:
+            inv_index.setdefault(tag, set()).add(idx_j)
+
+    total_relevant = np.zeros((n,), dtype=np.int64)
+    for i, rel_i in enumerate(relevance_sets):
+        if not rel_i:
+            continue
+        union_hits: set[int] = set()
+        for tag in rel_i:
+            union_hits.update(inv_index[tag])
+        union_hits.discard(i)
+        total_relevant[i] = len(union_hits)
+
     out: dict[str, dict[str, float]] = {}
     for k in k_values:
         ke = min(int(k), max_k)
@@ -148,13 +166,15 @@ def evaluate_knn_retrieval(
         discounts = 1.0 / np.log2(np.arange(2, ke + 2, dtype=np.float64))
         for i in range(n):
             rel_i = relevance_sets[i]
-            if not rel_i:
+            n_rel = int(total_relevant[i])
+            if not rel_i or n_rel == 0:
                 continue
             nbrs = top_idx[i, :ke]
             hits = np.array([1.0 if (rel_i & relevance_sets[int(j)]) else 0.0 for j in nbrs], dtype=np.float64)
             precs.append(float(np.mean(hits)))
             dcg = float(np.sum(hits * discounts))
-            idcg = float(np.sum(np.sort(hits)[::-1] * discounts))
+            ideal_hits = min(ke, n_rel)
+            idcg = float(np.sum(discounts[:ideal_hits]))
             ndcgs.append(dcg / idcg if idcg > 0 else 0.0)
             if primary_channels is not None and primary_channels[i] is not None:
                 c_hits = [1.0 if primary_channels[int(j)] == primary_channels[i] else 0.0 for j in nbrs]

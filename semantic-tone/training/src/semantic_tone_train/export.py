@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import struct
 from dataclasses import dataclass
@@ -276,6 +277,13 @@ class _StudentOnnxWrapper(torch.nn.Module):
         )
 
 
+def _onnx_export_kwargs(opset_version: int) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"opset_version": opset_version}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kwargs["dynamo"] = False
+    return kwargs
+
+
 def export_student_onnx(
     model: SemanticToneStudentMLP,
     out_path: str | Path,
@@ -301,7 +309,7 @@ def export_student_onnx(
             "all_tag_logits": {0: "batch"},
             "embedding": {0: "batch"},
         },
-        opset_version=opset_version,
+        **_onnx_export_kwargs(opset_version),
     )
     return p
 
@@ -324,9 +332,13 @@ def export_projector_onnx(
         input_names=["features"],
         output_names=["embedding_512"],
         dynamic_axes={"features": {0: "batch"}, "embedding_512": {0: "batch"}},
-        opset_version=opset_version,
+        **_onnx_export_kwargs(opset_version),
     )
     return p
+
+
+def _all_finite(*arrays: np.ndarray) -> bool:
+    return all(bool(np.all(np.isfinite(a))) for a in arrays)
 
 
 def verify_student_onnx_parity(
@@ -351,20 +363,59 @@ def verify_student_onnx_parity(
     ort_raw = sess.run(None, {"features": x})
     ort_map = {o.name: arr for o, arr in zip(sess.get_outputs(), ort_raw)}
 
+    pt_t, pt_c, pt_g, pt_e = (
+        pt["tones"].numpy(),
+        pt["channel_probs"].numpy(),
+        pt["all_tag_logits"].numpy(),
+        pt["embedding"].numpy(),
+    )
+    if not _all_finite(
+        pt_t, pt_c, pt_g, pt_e,
+        np_out.tones, np_out.channel_probs, np_out.all_tag_logits, np_out.embedding,
+        ort_map["tones"], ort_map["channel_probs"], ort_map["all_tag_logits"], ort_map["embedding"],
+    ):
+        return ParityReport(max_abs_diff_numpy=float("nan"), max_abs_diff_onnx=float("nan"), passed=False)
+
     diff_np = max(
-        float(np.max(np.abs(pt["tones"].numpy() - np_out.tones))),
-        float(np.max(np.abs(pt["channel_probs"].numpy() - np_out.channel_probs))),
-        float(np.max(np.abs(pt["all_tag_logits"].numpy() - np_out.all_tag_logits))),
-        float(np.max(np.abs(pt["embedding"].numpy() - np_out.embedding))),
+        float(np.max(np.abs(pt_t - np_out.tones))),
+        float(np.max(np.abs(pt_c - np_out.channel_probs))),
+        float(np.max(np.abs(pt_g - np_out.all_tag_logits))),
+        float(np.max(np.abs(pt_e - np_out.embedding))),
     )
     diff_onnx = max(
-        float(np.max(np.abs(pt["tones"].numpy() - ort_map["tones"]))),
-        float(np.max(np.abs(pt["channel_probs"].numpy() - ort_map["channel_probs"]))),
-        float(np.max(np.abs(pt["all_tag_logits"].numpy() - ort_map["all_tag_logits"]))),
-        float(np.max(np.abs(pt["embedding"].numpy() - ort_map["embedding"]))),
+        float(np.max(np.abs(pt_t - ort_map["tones"]))),
+        float(np.max(np.abs(pt_c - ort_map["channel_probs"]))),
+        float(np.max(np.abs(pt_g - ort_map["all_tag_logits"]))),
+        float(np.max(np.abs(pt_e - ort_map["embedding"]))),
     )
     return ParityReport(
         max_abs_diff_numpy=diff_np,
         max_abs_diff_onnx=diff_onnx,
-        passed=(diff_np < atol and diff_onnx < atol),
+        passed=bool(np.isfinite(diff_np) and np.isfinite(diff_onnx) and diff_np < atol and diff_onnx < atol),
     )
+
+
+def verify_fp16_student_parity(
+    fp32_bin_path: str | Path,
+    fp16_bin_path: str | Path,
+    sample_features: np.ndarray,
+    *,
+    atol: float = 2e-3,
+) -> tuple[float, bool]:
+    """Verify FP16 RNST0001 output finiteness, unit-norm embeddings, and `< atol` diff vs FP32."""
+    x = np.asarray(sample_features, dtype=np.float32)
+    m32, _ = load_student_bin(fp32_bin_path, verify_checksum=True)
+    m16, _ = load_student_bin(fp16_bin_path, verify_checksum=True)
+    o32 = m32.predict(x)
+    o16 = m16.predict(x)
+    if not _all_finite(o32.tones, o32.channel_probs, o32.embedding, o16.tones, o16.channel_probs, o16.embedding):
+        return float("nan"), False
+    norms = np.linalg.norm(o16.embedding, axis=-1)
+    if not bool(np.all(np.abs(norms - 1.0) < 1e-3)):
+        return float("inf"), False
+    diff = max(
+        float(np.max(np.abs(o32.tones - o16.tones))),
+        float(np.max(np.abs(o32.channel_probs - o16.channel_probs))),
+        float(np.max(np.abs(o32.embedding - o16.embedding))),
+    )
+    return diff, bool(np.isfinite(diff) and diff < atol)

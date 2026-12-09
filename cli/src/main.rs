@@ -653,11 +653,11 @@ async fn main() {
                             std_process::exit(1);
                         }
                     };
-                    if bytes.len() != model.act_size * 4 {
+                    if bytes.len() != model.act_size() * 4 {
                         error!(
                             "Expected {} bytes ({} f32s), got {} bytes",
-                            model.act_size * 4,
-                            model.act_size,
+                            model.act_size() * 4,
+                            model.act_size(),
                             bytes.len()
                         );
                         std_process::exit(1);
@@ -669,7 +669,7 @@ async fn main() {
                         .map(|&c| f32::from_le_bytes(c))
                         .collect()
                 } else {
-                    (0..model.act_size)
+                    (0..model.act_size())
                         .map(|i| ((i as f32) * 0.13).sin())
                         .collect()
                 };
@@ -731,8 +731,8 @@ async fn main() {
                 let mut payload = serde_json::json!({
                     "run_id": model.run_id,
                     "encoder_name": model.encoder_name,
-                    "act_size": model.act_size,
-                    "dict_size": model.dict_size,
+                    "act_size": model.act_size(),
+                    "dict_size": model.dict_size(),
                     "mode": if *jumprelu { "jumprelu" } else { "topk" },
                     "recon_cos": recon_cos,
                     "encode_us": enc_us,
