@@ -9,7 +9,7 @@ use database::{
     },
     entities::{media_file_fingerprint, media_file_similarity, media_files},
     sync::{
-        SeaOrmSyncStore, bindings,
+        SeaOrmSyncStore,
         model::{Collection, Fingerprint, ObjectKey, Payload, ScoreValue, Similarity},
     },
 };
@@ -17,7 +17,7 @@ use fsio::{FsIo, failing_read::OneFailingRead};
 use migration::catalog_identity;
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait, sea_query::Expr,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, sea_query::Expr,
 };
 use std::sync::{
     Arc,
