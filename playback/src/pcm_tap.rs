@@ -199,6 +199,9 @@ pub struct PcmTapSource<S: Source> {
 
 impl<S: Source> PcmTapSource<S> {
     fn flush(&mut self) {
+        if self.len == 0 {
+            return;
+        }
         // Only flush if we're still on the current generation
         if self.source_generation == self.tap.generation.load(Ordering::Relaxed) {
             self.tap
@@ -256,7 +259,13 @@ impl<S: Source> Source for PcmTapSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.inner.try_seek(pos)
+        let result = self.inner.try_seek(pos);
+        if result.is_ok() {
+            self.len = 0;
+            self.position = 0;
+            self.active = false;
+        }
+        result
     }
 }
 
