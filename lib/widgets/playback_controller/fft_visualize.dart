@@ -387,11 +387,13 @@ class SpectrumGlow {
   /// there the glow is up to 11% fainter than it was.
   static const double glowOpacity = 0.775;
 
-  /// The maximum number of bars the shaders accept: the player sends 256
-  /// log-spaced bands from a 2048-point FFT (playback/src/realtime_fft.rs),
-  /// and remote feeds may send up to 512. lib/shaders/spectrum_bars.frag
-  /// holds no more, so a longer spectrum fails an assertion here, as missing
-  /// bands would leave the glow without them.
+  /// The maximum number of bars `lib/shaders/spectrum_bars.frag` accepts.
+  ///
+  /// The local player sends 256 log-spaced bands from a 2048-point FFT
+  /// (`playback/src/realtime_fft.rs`). This 512-bar cap is the playback bar
+  /// shader's limit (distinct from the remote visualizer feed limit of 4096
+  /// values in `visualizer/src/lib.rs`); a longer spectrum fails an assertion
+  /// here, as missing bands would leave the glow without them.
   static const int maxBars = 512;
 
   /// The columns on each side that lib/shaders/spectrum_glow.frag can take

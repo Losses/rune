@@ -261,8 +261,10 @@ impl<S: Source> Source for PcmTapSource<S> {
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         let result = self.inner.try_seek(pos);
         if result.is_ok() {
+            // Rodio's seekable sources preserve the sub-frame channel phase (`self.position`),
+            // so keep `self.position` intact while discarding staged samples and deactivating
+            // capture until the next complete frame starts at channel 0.
             self.len = 0;
-            self.position = 0;
             self.active = false;
         }
         result
@@ -638,91 +640,88 @@ mod tests {
         }
     }
 
-    struct SeekableStereo {
-        sample_rate: u32,
-        samples: Vec<f32>,
-        index: usize,
-    }
-
-    impl Iterator for SeekableStereo {
-        type Item = Sample;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            let sample = *self.samples.get(self.index)?;
-            self.index += 1;
-            Some(sample)
-        }
-    }
-
-    impl Source for SeekableStereo {
-        fn current_span_len(&self) -> Option<usize> {
-            None
-        }
-
-        fn channels(&self) -> ChannelCount {
-            NonZero::new(2).unwrap()
-        }
-
-        fn sample_rate(&self) -> SampleRate {
-            NonZero::new(self.sample_rate).unwrap()
-        }
-
-        fn total_duration(&self) -> Option<Duration> {
-            Some(Duration::from_secs_f64(
-                (self.samples.len() / 2) as f64 / f64::from(self.sample_rate),
-            ))
-        }
-
-        fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-            let frame = (pos.as_secs_f64() * f64::from(self.sample_rate)).round() as usize;
-            self.index = (frame * 2).min(self.samples.len());
-            Ok(())
-        }
+    fn stereo_wav_bytes(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let channels = 2_u16;
+        let sample_bytes = channels * 2;
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(sample_bytes)).to_le_bytes());
+        bytes.extend_from_slice(&sample_bytes.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        bytes
     }
 
     #[test]
     fn mid_frame_seek_keeps_channel_alignment_and_discards_partial_frame() {
-        let tap = PcmTap::new();
-        tap.set_enabled(true);
-        let mut consumer = tap.take_consumer().unwrap();
+        use crate::buffered::rune_buffered;
+        use crate::decoder::RuneDecoder;
+        use std::io::Cursor;
 
-        // Pre-seek frames have +0.25 L / -0.25 R; post-seek frames (from frame 1000 onward) have
-        // +0.75 L / -0.75 R so channel alignment and discarded staged samples are unmistakable.
-        let mut samples = Vec::with_capacity(2000 * 2);
+        // Pre-seek frames have +4000 L / -4000 R; post-seek frames (from frame 1000 onward)
+        // have +20000 L / -20000 R so channel alignment and discarded staged data are unmistakable.
+        let mut raw = Vec::with_capacity(2000 * 2);
         for _ in 0..1000 {
-            samples.push(0.25);
-            samples.push(-0.25);
+            raw.push(4000_i16);
+            raw.push(-4000_i16);
         }
         for _ in 0..1000 {
-            samples.push(0.75);
-            samples.push(-0.75);
+            raw.push(20000_i16);
+            raw.push(-20000_i16);
         }
+        let wav = stereo_wav_bytes(1_000, &raw);
 
-        let mut wrapped = tap.wrap(SeekableStereo {
-            sample_rate: 1_000,
-            samples,
-            index: 0,
-        });
+        // Verify across SamplesBuffer, raw Symphonia-backed RuneDecoder, and RuneBuffered<RuneDecoder>.
+        let sources: [Box<dyn Source>; 3] = [
+            Box::new(buffer(2, 1_000, &raw)),
+            Box::new(RuneDecoder::new(Cursor::new(wav.clone()), Some("wav")).unwrap()),
+            Box::new(rune_buffered(
+                RuneDecoder::new(Cursor::new(wav), Some("wav")).unwrap(),
+            )),
+        ];
 
-        // Pull 5 samples (2 full frames + left sample of frame 2): staged holds 5 samples and
-        // position == 1 (mid-frame), below BATCH so nothing has flushed yet.
-        assert_eq!(wrapped.by_ref().take(5).count(), 5);
-        assert_eq!(consumer.slots(), 0);
+        let expected_left = 20000.0_f32 / 32768.0;
+        let expected_right = -20000.0_f32 / 32768.0;
 
-        // Seek to frame 1000 (1.0 s at 1 kHz) mid-frame: staged pre-seek samples must be
-        // discarded and channel alignment reset so every received frame is (+0.75, -0.75).
-        wrapped.try_seek(Duration::from_secs(1)).unwrap();
-        let _: Vec<f32> = wrapped.collect();
+        for (case, inner) in sources.into_iter().enumerate() {
+            let tap = PcmTap::new();
+            tap.set_enabled(true);
+            let mut consumer = tap.take_consumer().unwrap();
+            let mut wrapped = tap.wrap(inner);
 
-        let got: Vec<f32> = iter::from_fn(|| consumer.pop().ok()).collect();
-        assert_eq!(got.len(), 1000 * 2);
-        assert!(
-            got.as_chunks::<2>()
-                .0
-                .iter()
-                .all(|frame| frame[0] == 0.75 && frame[1] == -0.75),
-            "post-seek samples misaligned or leaked pre-seek staged data: {:?}",
-            &got[..got.len().min(8)]
-        );
+            // Pull 5 samples (2 full frames + left sample of frame 2): staged holds 5 samples and
+            // position == 1 (mid-frame), below BATCH so nothing has flushed yet.
+            assert_eq!(wrapped.by_ref().take(5).count(), 5, "case {case}");
+            assert_eq!(consumer.slots(), 0, "case {case}");
+
+            // Seek to 1.0 s (frame 1000) mid-frame: staged pre-seek samples are discarded, and
+            // because phase-preserving sources yield the right sample next, PcmTapSource skips
+            // that trailing right sample and resumes on the next complete (L, R) frame.
+            wrapped.try_seek(Duration::from_secs(1)).unwrap();
+            let _: Vec<f32> = wrapped.collect();
+
+            let got: Vec<f32> = iter::from_fn(|| consumer.pop().ok()).collect();
+            assert!(
+                !got.is_empty() && got.len().is_multiple_of(2),
+                "case {case}"
+            );
+            assert!(
+                got.as_chunks::<2>().0.iter().all(|frame| {
+                    (frame[0] - expected_left).abs() < 1e-4
+                        && (frame[1] - expected_right).abs() < 1e-4
+                }),
+                "case {case}: post-seek samples misaligned or leaked pre-seek data: {:?}",
+                &got[..got.len().min(8)]
+            );
+        }
     }
 }

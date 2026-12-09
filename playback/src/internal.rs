@@ -1710,8 +1710,10 @@ impl PlayerInternal {
                     self.sync_host_run();
                     self.complete_current(Ok(()));
                 },
-                Ok(fft_data) = fft_receiver.recv() => {
-                    if let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_data)) {
+                Ok(fft_frame) = fft_receiver.recv() => {
+                    if self.realtime_fft.is_current_epoch(fft_frame.epoch)
+                        && let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_frame.values))
+                    {
                         error!("Failed to send FFT data: {e:?}");
                     }
                 },

@@ -122,10 +122,20 @@ where
 
     #[inline]
     fn try_seek(&mut self, time: Duration) -> Result<(), SeekError> {
+        let channels = self.current_frame_channels as usize;
+        let phase = if channels > 0 {
+            self.position_in_frame % channels
+        } else {
+            0
+        };
         let result = self.source.try_seek(time);
 
         if result.is_ok() {
             self.update_frame();
+            let new_channels = self.current_frame_channels as usize;
+            if phase > 0 && new_channels == channels && phase < self.current_frame_data.len() {
+                self.position_in_frame = phase;
+            }
         }
 
         result
@@ -222,5 +232,23 @@ mod tests {
         source.try_seek(Duration::from_millis(1)).unwrap();
         assert_eq!(source.current_samples(), Some(vec![expected[8]]));
         assert_eq!(source.next(), Some(expected[8]));
+    }
+
+    #[test]
+    fn stereo_mid_frame_seek_preserves_channel_phase() {
+        // Left samples are positive, right samples are negative.
+        let input: Vec<i16> = (0..64)
+            .map(|i| if i % 2 == 0 { 1000 } else { -1000 })
+            .collect();
+        let mut source = buffered_wav(2, &input);
+
+        // Read 1 sample (left of frame 0): caller now expects a right-channel sample next.
+        assert!(source.next().unwrap() > 0.0);
+        source.try_seek(Duration::from_millis(2)).unwrap();
+
+        // Next sample must be right-channel (negative), followed by complete (L, R) frames.
+        assert!(source.next().unwrap() < 0.0);
+        assert!(source.next().unwrap() > 0.0);
+        assert!(source.next().unwrap() < 0.0);
     }
 }
