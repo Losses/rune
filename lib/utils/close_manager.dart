@@ -7,6 +7,7 @@ import 'package:bitsdojo_window/bitsdojo_window.dart';
 import 'package:flutter_window_close/flutter_window_close.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../bindings/bindings.dart';
 import '../constants/configurations.dart';
 import '../widgets/assistant/assistant_window.dart';
 import 'platform.dart';
@@ -72,6 +73,7 @@ class CloseManager {
     if (!kIsWeb &&
         (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       forceClose = true;
+      PauseRequest().sendSignalToRust();
       await settingsManager.flush();
       unawaited($assistantWindow?.dispose());
       appWindow.close();
