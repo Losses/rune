@@ -1,0 +1,2393 @@
+{
+  "glow": {
+    "dawn": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.0869565217391304,
+      "thickness": 0.34,
+      "irregularity": 0.65,
+      "defocus": 0.68,
+      "sourceGlow": 0.5
+    },
+    "day": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 0.8928571428571429,
+      "thickness": 0.6,
+      "irregularity": 0.42000000000000004,
+      "defocus": 0.42,
+      "sourceGlow": 0.65
+    },
+    "dusk": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1,
+      "thickness": 0.45,
+      "irregularity": 0.54,
+      "defocus": 0.5,
+      "sourceGlow": 0.6
+    },
+    "night": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.0416666666666667,
+      "thickness": 0.42,
+      "irregularity": 0.48,
+      "defocus": 0.35,
+      "sourceGlow": 0.55
+    },
+    "midnight": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.3157894736842106,
+      "thickness": 0.26,
+      "irregularity": 0.7,
+      "defocus": 0.4,
+      "sourceGlow": 0.33999999999999997
+    },
+    "energy": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 0.78125,
+      "thickness": 0.88,
+      "irregularity": 0.28,
+      "defocus": 0.15,
+      "sourceGlow": 0.7
+    },
+    "relax": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.25,
+      "thickness": 0.22,
+      "irregularity": 0.7,
+      "defocus": 0.72,
+      "sourceGlow": 0.38
+    },
+    "happy": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 0.8333333333333334,
+      "thickness": 0.72,
+      "irregularity": 0.24,
+      "defocus": 0.3,
+      "sourceGlow": 0.75
+    },
+    "soft": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.3888888888888888,
+      "thickness": 0.15,
+      "irregularity": 0.8,
+      "defocus": 0.82,
+      "sourceGlow": 0.55
+    },
+    "jazz": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.0638297872340425,
+      "thickness": 0.35,
+      "irregularity": 0.54,
+      "defocus": 0.76,
+      "sourceGlow": 0.30000000000000004
+    },
+    "lyric": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 1.4285714285714286,
+      "thickness": 0.3,
+      "irregularity": 0.75,
+      "defocus": 0.6,
+      "sourceGlow": 0.8
+    },
+    "dance": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 0.8064516129032258,
+      "thickness": 0.84,
+      "irregularity": 0.050000000000000044,
+      "defocus": 0.08,
+      "sourceGlow": 0.55
+    },
+    "burn": {
+      "style": "glow",
+      "layout": "auto",
+      "spacing": 0.5952380952380952,
+      "thickness": 0.98,
+      "irregularity": 0.6,
+      "defocus": 0.05,
+      "sourceGlow": 0.6
+    }
+  },
+  "aura": {
+    "dawn": {
+      "style": "aura",
+      "light": "lowLeft",
+      "lightSize": 0.68,
+      "lightStrength": 0.34,
+      "spark": true,
+      "warp": 0.34,
+      "grain": 0.68
+    },
+    "day": {
+      "style": "aura",
+      "light": "high",
+      "lightSize": 0.42,
+      "lightStrength": 0.6,
+      "spark": true,
+      "warp": 0.6,
+      "grain": 0.42
+    },
+    "dusk": {
+      "style": "aura",
+      "light": "lowRight",
+      "lightSize": 0.5,
+      "lightStrength": 0.45,
+      "spark": true,
+      "warp": 0.45,
+      "grain": 0.5
+    },
+    "night": {
+      "style": "aura",
+      "light": "below",
+      "lightSize": 0.35,
+      "lightStrength": 0.42,
+      "spark": false,
+      "warp": 0.42,
+      "grain": 0.35
+    },
+    "midnight": {
+      "style": "aura",
+      "light": "top",
+      "lightSize": 0.4,
+      "lightStrength": 0.26,
+      "spark": true,
+      "warp": 0.26,
+      "grain": 0.4
+    },
+    "energy": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.15,
+      "lightStrength": 0.88,
+      "spark": true,
+      "warp": 0.88,
+      "grain": 0.15
+    },
+    "relax": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.72,
+      "lightStrength": 0.22,
+      "spark": true,
+      "warp": 0.22,
+      "grain": 0.72
+    },
+    "happy": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.3,
+      "lightStrength": 0.72,
+      "spark": true,
+      "warp": 0.72,
+      "grain": 0.3
+    },
+    "soft": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.82,
+      "lightStrength": 0.15,
+      "spark": true,
+      "warp": 0.15,
+      "grain": 0.82
+    },
+    "jazz": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.76,
+      "lightStrength": 0.35,
+      "spark": true,
+      "warp": 0.35,
+      "grain": 0.76
+    },
+    "lyric": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.6,
+      "lightStrength": 0.3,
+      "spark": true,
+      "warp": 0.3,
+      "grain": 0.6
+    },
+    "dance": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.08,
+      "lightStrength": 0.84,
+      "spark": true,
+      "warp": 0.84,
+      "grain": 0.08
+    },
+    "burn": {
+      "style": "aura",
+      "light": "anywhere",
+      "lightSize": 0.05,
+      "lightStrength": 0.98,
+      "spark": true,
+      "warp": 0.98,
+      "grain": 0.05
+    }
+  },
+  "dot_screen": {
+    "dawn": {
+      "style": "dot_screen",
+      "bars": 12,
+      "level": 0.34,
+      "rolloff": 0.68,
+      "phase": 92,
+      "holdOffset": 2,
+      "defocus": 0.68,
+      "peaks": [
+        [
+          0.44,
+          0.13,
+          0.43200000000000005
+        ],
+        [
+          0.5,
+          0.1,
+          0.324
+        ],
+        [
+          0.6,
+          0.12,
+          0.243
+        ],
+        [
+          0.56,
+          0.08,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "day": {
+      "style": "dot_screen",
+      "bars": 13,
+      "level": 0.6,
+      "rolloff": 0.42,
+      "phase": 112,
+      "holdOffset": 7,
+      "defocus": 0.42,
+      "peaks": [
+        [
+          0.56,
+          0.08,
+          0.37800000000000006
+        ],
+        [
+          0.52,
+          0.1,
+          0.29700000000000004
+        ],
+        [
+          0.16,
+          0.08,
+          0.27
+        ],
+        [
+          0.1,
+          0.07,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "dusk": {
+      "style": "dot_screen",
+      "bars": 12,
+      "level": 0.45,
+      "rolloff": 0.5,
+      "phase": 100,
+      "holdOffset": 9,
+      "defocus": 0.5,
+      "peaks": [
+        [
+          0.56,
+          0.08,
+          0.35100000000000003
+        ],
+        [
+          0.42,
+          0.11,
+          0.29700000000000004
+        ],
+        [
+          0.1,
+          0.07,
+          0.243
+        ],
+        [
+          0.5,
+          0.1,
+          0.243
+        ]
+      ]
+    },
+    "night": {
+      "style": "dot_screen",
+      "bars": 13,
+      "level": 0.42,
+      "rolloff": 0.35,
+      "phase": 96,
+      "holdOffset": 4,
+      "defocus": 0.35,
+      "peaks": [
+        [
+          0.38,
+          0.16,
+          0.405
+        ],
+        [
+          0.56,
+          0.08,
+          0.324
+        ],
+        [
+          0.1,
+          0.07,
+          0.27
+        ],
+        [
+          0.18,
+          0.09,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "midnight": {
+      "style": "dot_screen",
+      "bars": 12,
+      "level": 0.26,
+      "rolloff": 0.4,
+      "phase": 76,
+      "holdOffset": 1,
+      "defocus": 0.4,
+      "peaks": [
+        [
+          0.38,
+          0.16,
+          0.4590000000000001
+        ],
+        [
+          0.44,
+          0.13,
+          0.324
+        ],
+        [
+          0.6,
+          0.12,
+          0.27
+        ],
+        [
+          0.56,
+          0.08,
+          0.162
+        ]
+      ]
+    },
+    "energy": {
+      "style": "dot_screen",
+      "bars": 14,
+      "level": 0.88,
+      "rolloff": 0.15,
+      "phase": 128,
+      "holdOffset": 0,
+      "defocus": 0.15,
+      "peaks": [
+        [
+          0.16,
+          0.08,
+          0.405
+        ],
+        [
+          0.52,
+          0.1,
+          0.324
+        ],
+        [
+          0.56,
+          0.08,
+          0.27
+        ],
+        [
+          0.1,
+          0.07,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "relax": {
+      "style": "dot_screen",
+      "bars": 12,
+      "level": 0.22,
+      "rolloff": 0.72,
+      "phase": 80,
+      "holdOffset": 5,
+      "defocus": 0.72,
+      "peaks": [
+        [
+          0.5,
+          0.1,
+          0.405
+        ],
+        [
+          0.44,
+          0.13,
+          0.324
+        ],
+        [
+          0.76,
+          0.07,
+          0.21600000000000003
+        ],
+        [
+          0.6,
+          0.12,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "happy": {
+      "style": "dot_screen",
+      "bars": 14,
+      "level": 0.72,
+      "rolloff": 0.3,
+      "phase": 120,
+      "holdOffset": 7,
+      "defocus": 0.3,
+      "peaks": [
+        [
+          0.56,
+          0.08,
+          0.405
+        ],
+        [
+          0.55,
+          0.09,
+          0.27
+        ],
+        [
+          0.16,
+          0.08,
+          0.27
+        ],
+        [
+          0.1,
+          0.07,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "soft": {
+      "style": "dot_screen",
+      "bars": 11,
+      "level": 0.15,
+      "rolloff": 0.82,
+      "phase": 72,
+      "holdOffset": 3,
+      "defocus": 0.82,
+      "peaks": [
+        [
+          0.44,
+          0.13,
+          0.4590000000000001
+        ],
+        [
+          0.56,
+          0.08,
+          0.324
+        ],
+        [
+          0.66,
+          0.1,
+          0.21600000000000003
+        ],
+        [
+          0.6,
+          0.12,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "jazz": {
+      "style": "dot_screen",
+      "bars": 12,
+      "level": 0.35,
+      "rolloff": 0.76,
+      "phase": 94,
+      "holdOffset": 10,
+      "defocus": 0.76,
+      "peaks": [
+        [
+          0.5,
+          0.08,
+          0.37800000000000006
+        ],
+        [
+          0.44,
+          0.13,
+          0.324
+        ],
+        [
+          0.1,
+          0.07,
+          0.29700000000000004
+        ],
+        [
+          0.16,
+          0.08,
+          0.21600000000000003
+        ]
+      ]
+    },
+    "lyric": {
+      "style": "dot_screen",
+      "bars": 11,
+      "level": 0.3,
+      "rolloff": 0.6,
+      "phase": 70,
+      "holdOffset": 9,
+      "defocus": 0.6,
+      "peaks": [
+        [
+          0.56,
+          0.08,
+          0.513
+        ],
+        [
+          0.44,
+          0.13,
+          0.35100000000000003
+        ],
+        [
+          0.6,
+          0.12,
+          0.29700000000000004
+        ],
+        [
+          0.5,
+          0.1,
+          0.18900000000000003
+        ]
+      ]
+    },
+    "dance": {
+      "style": "dot_screen",
+      "bars": 15,
+      "level": 0.84,
+      "rolloff": 0.08,
+      "phase": 124,
+      "holdOffset": 5,
+      "defocus": 0.08,
+      "peaks": [
+        [
+          0.18,
+          0.09,
+          0.43200000000000005
+        ],
+        [
+          0.38,
+          0.16,
+          0.37800000000000006
+        ],
+        [
+          0.1,
+          0.07,
+          0.27
+        ],
+        [
+          0.56,
+          0.08,
+          0.27
+        ]
+      ]
+    },
+    "burn": {
+      "style": "dot_screen",
+      "bars": 12,
+      "level": 0.98,
+      "rolloff": 0.05,
+      "phase": 168,
+      "holdOffset": 4,
+      "defocus": 0.05,
+      "peaks": [
+        [
+          0.52,
+          0.1,
+          0.486
+        ],
+        [
+          0.16,
+          0.08,
+          0.405
+        ],
+        [
+          0.1,
+          0.07,
+          0.243
+        ],
+        [
+          0.56,
+          0.08,
+          0.21600000000000003
+        ]
+      ]
+    }
+  },
+  "window_light": {
+    "dawn": {
+      "style": "window_light",
+      "window": "curtain",
+      "light": "lowSun",
+      "lightPos": "lowLeft",
+      "slats": 0.35,
+      "slatOpen": 0.62,
+      "softness": 0.68,
+      "intensity": 0.34,
+      "wind": 0.34
+    },
+    "day": {
+      "style": "window_light",
+      "window": "cross",
+      "light": "highSun",
+      "lightPos": "high",
+      "slats": 0.58,
+      "slatOpen": 0.72,
+      "softness": 0.42,
+      "intensity": 0.6,
+      "wind": 0.6
+    },
+    "dusk": {
+      "style": "window_light",
+      "window": "blinds",
+      "light": "lowSun",
+      "lightPos": "lowRight",
+      "slats": 0.46,
+      "slatOpen": 0.5,
+      "softness": 0.5,
+      "intensity": 0.45,
+      "wind": 0.45
+    },
+    "night": {
+      "style": "window_light",
+      "window": "rain",
+      "light": "lamp",
+      "lightPos": "below",
+      "slats": 0.52,
+      "slatOpen": 0.4,
+      "softness": 0.35,
+      "intensity": 0.42,
+      "wind": 0.42
+    },
+    "midnight": {
+      "style": "window_light",
+      "window": "round",
+      "light": "moon",
+      "lightPos": "top",
+      "slats": 0.3,
+      "slatOpen": 0.3,
+      "softness": 0.4,
+      "intensity": 0.26,
+      "wind": 0.26
+    },
+    "energy": {
+      "style": "window_light",
+      "window": "leaves",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.72,
+      "slatOpen": 0.7,
+      "softness": 0.15,
+      "intensity": 0.88,
+      "wind": 0.88
+    },
+    "relax": {
+      "style": "window_light",
+      "window": "pool",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.3,
+      "slatOpen": 0.56,
+      "softness": 0.72,
+      "intensity": 0.22,
+      "wind": 0.22
+    },
+    "happy": {
+      "style": "window_light",
+      "window": "stained",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.76,
+      "slatOpen": 0.9,
+      "softness": 0.3,
+      "intensity": 0.72,
+      "wind": 0.72
+    },
+    "soft": {
+      "style": "window_light",
+      "window": "shoji",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.2,
+      "slatOpen": 0.62,
+      "softness": 0.82,
+      "intensity": 0.15,
+      "wind": 0.15
+    },
+    "jazz": {
+      "style": "window_light",
+      "window": "shutters",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.46,
+      "slatOpen": 0.55,
+      "softness": 0.76,
+      "intensity": 0.35,
+      "wind": 0.35
+    },
+    "lyric": {
+      "style": "window_light",
+      "window": "arch",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.25,
+      "slatOpen": 0.35,
+      "softness": 0.6,
+      "intensity": 0.3,
+      "wind": 0.3
+    },
+    "dance": {
+      "style": "window_light",
+      "window": "glass",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.95,
+      "slatOpen": 0.75,
+      "softness": 0.08,
+      "intensity": 0.84,
+      "wind": 0.84
+    },
+    "burn": {
+      "style": "window_light",
+      "window": "bands",
+      "light": "sun",
+      "lightPos": "anywhere",
+      "slats": 0.4,
+      "slatOpen": 0.2,
+      "softness": 0.05,
+      "intensity": 0.98,
+      "wind": 0.98
+    }
+  },
+  "mesh_gradient": {
+    "dawn": {
+      "style": "mesh_gradient",
+      "direction": 0.16666666666666666,
+      "warp": 0.34
+    },
+    "day": {
+      "style": "mesh_gradient",
+      "direction": 0.5833333333333334,
+      "warp": 0.6
+    },
+    "dusk": {
+      "style": "mesh_gradient",
+      "direction": 0.75,
+      "warp": 0.45
+    },
+    "night": {
+      "style": "mesh_gradient",
+      "direction": 0.3333333333333333,
+      "warp": 0.42
+    },
+    "midnight": {
+      "style": "mesh_gradient",
+      "direction": 0.08333333333333333,
+      "warp": 0.26
+    },
+    "energy": {
+      "style": "mesh_gradient",
+      "direction": 0,
+      "warp": 0.88
+    },
+    "relax": {
+      "style": "mesh_gradient",
+      "direction": 0.4166666666666667,
+      "warp": 0.22
+    },
+    "happy": {
+      "style": "mesh_gradient",
+      "direction": 0.5833333333333334,
+      "warp": 0.72
+    },
+    "soft": {
+      "style": "mesh_gradient",
+      "direction": 0.25,
+      "warp": 0.15
+    },
+    "jazz": {
+      "style": "mesh_gradient",
+      "direction": 0.8333333333333334,
+      "warp": 0.35
+    },
+    "lyric": {
+      "style": "mesh_gradient",
+      "direction": 0.75,
+      "warp": 0.3
+    },
+    "dance": {
+      "style": "mesh_gradient",
+      "direction": 0.4166666666666667,
+      "warp": 0.84
+    },
+    "burn": {
+      "style": "mesh_gradient",
+      "direction": 0.3333333333333333,
+      "warp": 0.98
+    }
+  },
+  "fog": {
+    "dawn": {
+      "style": "fog",
+      "subject": "piano",
+      "lean": -0.09,
+      "fog": 0.68
+    },
+    "day": {
+      "style": "fog",
+      "subject": "electric",
+      "lean": -0.27,
+      "fog": 0.42
+    },
+    "dusk": {
+      "style": "fog",
+      "subject": "epiano",
+      "lean": -0.09,
+      "fog": 0.5
+    },
+    "night": {
+      "style": "fog",
+      "subject": "synth",
+      "lean": 0.09,
+      "fog": 0.35
+    },
+    "midnight": {
+      "style": "fog",
+      "subject": "synth",
+      "lean": -0.18,
+      "fog": 0.4
+    },
+    "energy": {
+      "style": "fog",
+      "subject": "drums",
+      "lean": -0.27,
+      "fog": 0.15
+    },
+    "relax": {
+      "style": "fog",
+      "subject": "acoustic",
+      "lean": 0.18,
+      "fog": 0.72
+    },
+    "happy": {
+      "style": "fog",
+      "subject": "brass",
+      "lean": -0.27,
+      "fog": 0.3
+    },
+    "soft": {
+      "style": "fog",
+      "subject": "piano",
+      "lean": 0,
+      "fog": 0.82
+    },
+    "jazz": {
+      "style": "fog",
+      "subject": "sax",
+      "lean": 0,
+      "fog": 0.76
+    },
+    "lyric": {
+      "style": "fog",
+      "subject": "mic",
+      "lean": -0.09,
+      "fog": 0.6
+    },
+    "dance": {
+      "style": "fog",
+      "subject": "pads",
+      "lean": 0.18,
+      "fog": 0.08
+    },
+    "burn": {
+      "style": "fog",
+      "subject": "electric",
+      "lean": 0.09,
+      "fog": 0.05
+    }
+  },
+  "flow_field": {
+    "dawn": {
+      "style": "flow_field",
+      "bend": 0.34,
+      "direction": 0.16666666666666666,
+      "uniformWidth": false,
+      "gap": 1.0869565217391304
+    },
+    "day": {
+      "style": "flow_field",
+      "bend": 0.6,
+      "direction": 0.5833333333333334,
+      "uniformWidth": false,
+      "gap": 0.8928571428571429
+    },
+    "dusk": {
+      "style": "flow_field",
+      "bend": 0.45,
+      "direction": 0.75,
+      "uniformWidth": false,
+      "gap": 1
+    },
+    "night": {
+      "style": "flow_field",
+      "bend": 0.42,
+      "direction": 0.3333333333333333,
+      "uniformWidth": false,
+      "gap": 1.0416666666666667
+    },
+    "midnight": {
+      "style": "flow_field",
+      "bend": 0.26,
+      "direction": 0.08333333333333333,
+      "uniformWidth": false,
+      "gap": 1.3157894736842106
+    },
+    "energy": {
+      "style": "flow_field",
+      "bend": 0.88,
+      "direction": 0,
+      "uniformWidth": true,
+      "gap": 0.78125
+    },
+    "relax": {
+      "style": "flow_field",
+      "bend": 0.22,
+      "direction": 0.4166666666666667,
+      "uniformWidth": false,
+      "gap": 1.25
+    },
+    "happy": {
+      "style": "flow_field",
+      "bend": 0.72,
+      "direction": 0.5833333333333334,
+      "uniformWidth": true,
+      "gap": 0.8333333333333334
+    },
+    "soft": {
+      "style": "flow_field",
+      "bend": 0.15,
+      "direction": 0.25,
+      "uniformWidth": false,
+      "gap": 1.3888888888888888
+    },
+    "jazz": {
+      "style": "flow_field",
+      "bend": 0.35,
+      "direction": 0.8333333333333334,
+      "uniformWidth": false,
+      "gap": 1.0638297872340425
+    },
+    "lyric": {
+      "style": "flow_field",
+      "bend": 0.3,
+      "direction": 0.75,
+      "uniformWidth": false,
+      "gap": 1.4285714285714286
+    },
+    "dance": {
+      "style": "flow_field",
+      "bend": 0.84,
+      "direction": 0.4166666666666667,
+      "uniformWidth": true,
+      "gap": 0.8064516129032258
+    },
+    "burn": {
+      "style": "flow_field",
+      "bend": 0.98,
+      "direction": 0.3333333333333333,
+      "uniformWidth": false,
+      "gap": 0.5952380952380952
+    }
+  },
+  "harmonograph": {
+    "dawn": {
+      "style": "harmonograph",
+      "ratio": "4:3",
+      "detune": 0.65,
+      "turns": 0.34,
+      "rotation": 0.16666666666666666
+    },
+    "day": {
+      "style": "harmonograph",
+      "ratio": "5:3",
+      "detune": 0.42000000000000004,
+      "turns": 0.6,
+      "rotation": 0.5833333333333334
+    },
+    "dusk": {
+      "style": "harmonograph",
+      "ratio": "8:5",
+      "detune": 0.54,
+      "turns": 0.45,
+      "rotation": 0.75
+    },
+    "night": {
+      "style": "harmonograph",
+      "ratio": "6:5",
+      "detune": 0.48,
+      "turns": 0.42,
+      "rotation": 0.3333333333333333
+    },
+    "midnight": {
+      "style": "harmonograph",
+      "ratio": "8:5",
+      "detune": 0.7,
+      "turns": 0.26,
+      "rotation": 0.08333333333333333
+    },
+    "energy": {
+      "style": "harmonograph",
+      "ratio": "3:2",
+      "detune": 0.28,
+      "turns": 0.88,
+      "rotation": 0
+    },
+    "relax": {
+      "style": "harmonograph",
+      "ratio": "5:4",
+      "detune": 0.7,
+      "turns": 0.22,
+      "rotation": 0.4166666666666667
+    },
+    "happy": {
+      "style": "harmonograph",
+      "ratio": "5:3",
+      "detune": 0.24,
+      "turns": 0.72,
+      "rotation": 0.5833333333333334
+    },
+    "soft": {
+      "style": "harmonograph",
+      "ratio": "5:3",
+      "detune": 0.8,
+      "turns": 0.15,
+      "rotation": 0.25
+    },
+    "jazz": {
+      "style": "harmonograph",
+      "ratio": "7:5",
+      "detune": 0.54,
+      "turns": 0.35,
+      "rotation": 0.8333333333333334
+    },
+    "lyric": {
+      "style": "harmonograph",
+      "ratio": "8:5",
+      "detune": 0.75,
+      "turns": 0.3,
+      "rotation": 0.75
+    },
+    "dance": {
+      "style": "harmonograph",
+      "ratio": "8:5",
+      "detune": 0.050000000000000044,
+      "turns": 0.84,
+      "rotation": 0.4166666666666667
+    },
+    "burn": {
+      "style": "harmonograph",
+      "ratio": "6:5",
+      "detune": 0.6,
+      "turns": 0.98,
+      "rotation": 0.3333333333333333
+    }
+  },
+  "braid": {
+    "dawn": {
+      "style": "braid",
+      "widths": [
+        0.32,
+        0.24,
+        0.18
+      ],
+      "twists": 1.657142857142857,
+      "tightness": 0.34,
+      "sway": 0.35,
+      "slope": 0.6659999999999999
+    },
+    "day": {
+      "style": "braid",
+      "widths": [
+        0.28,
+        0.22,
+        0.2
+      ],
+      "twists": 1.9428571428571428,
+      "tightness": 0.6,
+      "sway": 0.58,
+      "slope": 0.696
+    },
+    "dusk": {
+      "style": "braid",
+      "widths": [
+        0.26,
+        0.22,
+        0.18
+      ],
+      "twists": 1.7714285714285714,
+      "tightness": 0.45,
+      "sway": 0.46,
+      "slope": 0.5700000000000001
+    },
+    "night": {
+      "style": "braid",
+      "widths": [
+        0.3,
+        0.24,
+        0.2
+      ],
+      "twists": 1.7142857142857142,
+      "tightness": 0.42,
+      "sway": 0.52,
+      "slope": 0.54
+    },
+    "midnight": {
+      "style": "braid",
+      "widths": [
+        0.34,
+        0.24,
+        0.2
+      ],
+      "twists": 1.5,
+      "tightness": 0.26,
+      "sway": 0.3,
+      "slope": 0.6
+    },
+    "energy": {
+      "style": "braid",
+      "widths": [
+        0.3,
+        0.24,
+        0.2
+      ],
+      "twists": 2.1714285714285713,
+      "tightness": 0.88,
+      "sway": 0.72,
+      "slope": 0.75
+    },
+    "relax": {
+      "style": "braid",
+      "widths": [
+        0.3,
+        0.24,
+        0.16
+      ],
+      "twists": 1.5,
+      "tightness": 0.22,
+      "sway": 0.3,
+      "slope": 0.708
+    },
+    "happy": {
+      "style": "braid",
+      "widths": [
+        0.3,
+        0.2,
+        0.2
+      ],
+      "twists": 2.057142857142857,
+      "tightness": 0.72,
+      "sway": 0.76,
+      "slope": 0.75
+    },
+    "soft": {
+      "style": "braid",
+      "widths": [
+        0.34,
+        0.24,
+        0.16
+      ],
+      "twists": 1.5,
+      "tightness": 0.15,
+      "sway": 0.2,
+      "slope": 0.6359999999999999
+    },
+    "jazz": {
+      "style": "braid",
+      "widths": [
+        0.28,
+        0.24,
+        0.22
+      ],
+      "twists": 1.6857142857142857,
+      "tightness": 0.35,
+      "sway": 0.46,
+      "slope": 0.7050000000000001
+    },
+    "lyric": {
+      "style": "braid",
+      "widths": [
+        0.38,
+        0.26,
+        0.22
+      ],
+      "twists": 1.5,
+      "tightness": 0.3,
+      "sway": 0.25,
+      "slope": 0.5249999999999999
+    },
+    "dance": {
+      "style": "braid",
+      "widths": [
+        0.32,
+        0.28,
+        0.2
+      ],
+      "twists": 2.1142857142857143,
+      "tightness": 0.84,
+      "sway": 0.95,
+      "slope": 0.7649999999999999
+    },
+    "burn": {
+      "style": "braid",
+      "widths": [
+        0.36,
+        0.3,
+        0.18
+      ],
+      "twists": 2.742857142857143,
+      "tightness": 0.98,
+      "sway": 0.4,
+      "slope": 0.48000000000000004
+    }
+  },
+  "marble": {
+    "dawn": {
+      "style": "marble",
+      "warp": 0.34,
+      "edgeSoftness": 0.68
+    },
+    "day": {
+      "style": "marble",
+      "warp": 0.6,
+      "edgeSoftness": 0.42
+    },
+    "dusk": {
+      "style": "marble",
+      "warp": 0.45,
+      "edgeSoftness": 0.5
+    },
+    "night": {
+      "style": "marble",
+      "warp": 0.42,
+      "edgeSoftness": 0.35
+    },
+    "midnight": {
+      "style": "marble",
+      "warp": 0.26,
+      "edgeSoftness": 0.4
+    },
+    "energy": {
+      "style": "marble",
+      "warp": 0.88,
+      "edgeSoftness": 0.15
+    },
+    "relax": {
+      "style": "marble",
+      "warp": 0.22,
+      "edgeSoftness": 0.72
+    },
+    "happy": {
+      "style": "marble",
+      "warp": 0.72,
+      "edgeSoftness": 0.3
+    },
+    "soft": {
+      "style": "marble",
+      "warp": 0.15,
+      "edgeSoftness": 0.82
+    },
+    "jazz": {
+      "style": "marble",
+      "warp": 0.35,
+      "edgeSoftness": 0.76
+    },
+    "lyric": {
+      "style": "marble",
+      "warp": 0.3,
+      "edgeSoftness": 0.6
+    },
+    "dance": {
+      "style": "marble",
+      "warp": 0.84,
+      "edgeSoftness": 0.08
+    },
+    "burn": {
+      "style": "marble",
+      "warp": 0.98,
+      "edgeSoftness": 0.05
+    }
+  },
+  "chladni": {
+    "dawn": {
+      "style": "chladni",
+      "complexity": 0.34,
+      "secondMode": 0,
+      "sandWidth": 0.68
+    },
+    "day": {
+      "style": "chladni",
+      "complexity": 0.6,
+      "secondMode": 0,
+      "sandWidth": 0.42
+    },
+    "dusk": {
+      "style": "chladni",
+      "complexity": 0.45,
+      "secondMode": 1,
+      "sandWidth": 0.5
+    },
+    "night": {
+      "style": "chladni",
+      "complexity": 0.42,
+      "secondMode": 1,
+      "sandWidth": 0.35
+    },
+    "midnight": {
+      "style": "chladni",
+      "complexity": 0.26,
+      "secondMode": 1,
+      "sandWidth": 0.4
+    },
+    "energy": {
+      "style": "chladni",
+      "complexity": 0.88,
+      "secondMode": 0,
+      "sandWidth": 0.15
+    },
+    "relax": {
+      "style": "chladni",
+      "complexity": 0.22,
+      "secondMode": 0,
+      "sandWidth": 0.72
+    },
+    "happy": {
+      "style": "chladni",
+      "complexity": 0.72,
+      "secondMode": 0,
+      "sandWidth": 0.3
+    },
+    "soft": {
+      "style": "chladni",
+      "complexity": 0.15,
+      "secondMode": 0,
+      "sandWidth": 0.82
+    },
+    "jazz": {
+      "style": "chladni",
+      "complexity": 0.35,
+      "secondMode": 1,
+      "sandWidth": 0.76
+    },
+    "lyric": {
+      "style": "chladni",
+      "complexity": 0.3,
+      "secondMode": 1,
+      "sandWidth": 0.6
+    },
+    "dance": {
+      "style": "chladni",
+      "complexity": 0.84,
+      "secondMode": 1,
+      "sandWidth": 0.08
+    },
+    "burn": {
+      "style": "chladni",
+      "complexity": 0.98,
+      "secondMode": 1,
+      "sandWidth": 0.05
+    }
+  },
+  "halftone": {
+    "dawn": {
+      "style": "halftone",
+      "angle": 45,
+      "density": 0.35,
+      "strongGround": false
+    },
+    "day": {
+      "style": "halftone",
+      "angle": 120,
+      "density": 0.58,
+      "strongGround": false
+    },
+    "dusk": {
+      "style": "halftone",
+      "angle": 150,
+      "density": 0.46,
+      "strongGround": false
+    },
+    "night": {
+      "style": "halftone",
+      "angle": 75,
+      "density": 0.52,
+      "strongGround": false
+    },
+    "midnight": {
+      "style": "halftone",
+      "angle": 30,
+      "density": 0.3,
+      "strongGround": false
+    },
+    "energy": {
+      "style": "halftone",
+      "angle": 15,
+      "density": 0.72,
+      "strongGround": true
+    },
+    "relax": {
+      "style": "halftone",
+      "angle": 90,
+      "density": 0.3,
+      "strongGround": false
+    },
+    "happy": {
+      "style": "halftone",
+      "angle": 120,
+      "density": 0.76,
+      "strongGround": false
+    },
+    "soft": {
+      "style": "halftone",
+      "angle": 60,
+      "density": 0.2,
+      "strongGround": false
+    },
+    "jazz": {
+      "style": "halftone",
+      "angle": 165,
+      "density": 0.46,
+      "strongGround": false
+    },
+    "lyric": {
+      "style": "halftone",
+      "angle": 150,
+      "density": 0.25,
+      "strongGround": false
+    },
+    "dance": {
+      "style": "halftone",
+      "angle": 90,
+      "density": 0.95,
+      "strongGround": false
+    },
+    "burn": {
+      "style": "halftone",
+      "angle": 75,
+      "density": 0.4,
+      "strongGround": false
+    }
+  },
+  "bauhaus": {
+    "dawn": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": false
+    },
+    "day": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": true
+    },
+    "dusk": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": true
+    },
+    "night": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": false
+    },
+    "midnight": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": false
+    },
+    "energy": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": true
+    },
+    "relax": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": false
+    },
+    "happy": {
+      "style": "bauhaus",
+      "grid": 4,
+      "hero": true
+    },
+    "soft": {
+      "style": "bauhaus",
+      "grid": 2,
+      "hero": false
+    },
+    "jazz": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": false
+    },
+    "lyric": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": true
+    },
+    "dance": {
+      "style": "bauhaus",
+      "grid": 4,
+      "hero": false
+    },
+    "burn": {
+      "style": "bauhaus",
+      "grid": 3,
+      "hero": true
+    }
+  },
+  "truchet": {
+    "dawn": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": false
+    },
+    "day": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": false
+    },
+    "dusk": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": true
+    },
+    "night": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": true
+    },
+    "midnight": {
+      "style": "truchet",
+      "cells": 3,
+      "invert": true
+    },
+    "energy": {
+      "style": "truchet",
+      "cells": 5,
+      "invert": false
+    },
+    "relax": {
+      "style": "truchet",
+      "cells": 3,
+      "invert": false
+    },
+    "happy": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": false
+    },
+    "soft": {
+      "style": "truchet",
+      "cells": 3,
+      "invert": false
+    },
+    "jazz": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": true
+    },
+    "lyric": {
+      "style": "truchet",
+      "cells": 3,
+      "invert": true
+    },
+    "dance": {
+      "style": "truchet",
+      "cells": 4,
+      "invert": true
+    },
+    "burn": {
+      "style": "truchet",
+      "cells": 5,
+      "invert": true
+    }
+  },
+  "stripes": {
+    "dawn": {
+      "style": "stripes",
+      "angle": 41,
+      "count": 5,
+      "uniform": false
+    },
+    "day": {
+      "style": "stripes",
+      "angle": 33,
+      "count": 6,
+      "uniform": false
+    },
+    "dusk": {
+      "style": "stripes",
+      "angle": 49,
+      "count": 6,
+      "uniform": false
+    },
+    "night": {
+      "style": "stripes",
+      "angle": 57,
+      "count": 5,
+      "uniform": false
+    },
+    "midnight": {
+      "style": "stripes",
+      "angle": 33,
+      "count": 5,
+      "uniform": false
+    },
+    "energy": {
+      "style": "stripes",
+      "angle": 25,
+      "count": 7,
+      "uniform": true
+    },
+    "relax": {
+      "style": "stripes",
+      "angle": 65,
+      "count": 5,
+      "uniform": false
+    },
+    "happy": {
+      "style": "stripes",
+      "angle": 33,
+      "count": 6,
+      "uniform": true
+    },
+    "soft": {
+      "style": "stripes",
+      "angle": 49,
+      "count": 4,
+      "uniform": false
+    },
+    "jazz": {
+      "style": "stripes",
+      "angle": 57,
+      "count": 5,
+      "uniform": false
+    },
+    "lyric": {
+      "style": "stripes",
+      "angle": 49,
+      "count": 4,
+      "uniform": false
+    },
+    "dance": {
+      "style": "stripes",
+      "angle": 65,
+      "count": 7,
+      "uniform": true
+    },
+    "burn": {
+      "style": "stripes",
+      "angle": 57,
+      "count": 8,
+      "uniform": false
+    }
+  },
+  "prism": {
+    "dawn": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1.0869565217391304
+    },
+    "day": {
+      "style": "prism",
+      "layers": 6,
+      "spacing": 0.8928571428571429
+    },
+    "dusk": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1
+    },
+    "night": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1.0416666666666667
+    },
+    "midnight": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1.3157894736842106
+    },
+    "energy": {
+      "style": "prism",
+      "layers": 7,
+      "spacing": 0.78125
+    },
+    "relax": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1.25
+    },
+    "happy": {
+      "style": "prism",
+      "layers": 6,
+      "spacing": 0.8333333333333334
+    },
+    "soft": {
+      "style": "prism",
+      "layers": 4,
+      "spacing": 1.3888888888888888
+    },
+    "jazz": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1.0638297872340425
+    },
+    "lyric": {
+      "style": "prism",
+      "layers": 5,
+      "spacing": 1.4285714285714286
+    },
+    "dance": {
+      "style": "prism",
+      "layers": 7,
+      "spacing": 0.8064516129032258
+    },
+    "burn": {
+      "style": "prism",
+      "layers": 7,
+      "spacing": 0.5952380952380952
+    }
+  },
+  "offset_bands": {
+    "dawn": {
+      "style": "offset_bands",
+      "columns": 3,
+      "bands": 5,
+      "stagger": 0.147,
+      "jitter": 0.65,
+      "startStep": 2,
+      "lightPos": "lowLeft"
+    },
+    "day": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 5,
+      "stagger": 0.319,
+      "jitter": 0.42000000000000004,
+      "startStep": 0,
+      "lightPos": "high"
+    },
+    "dusk": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 5,
+      "stagger": 0.2185,
+      "jitter": 0.54,
+      "startStep": 2,
+      "lightPos": "lowRight"
+    },
+    "night": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 5,
+      "stagger": 0.2392,
+      "jitter": 0.48,
+      "startStep": 4,
+      "lightPos": "below"
+    },
+    "midnight": {
+      "style": "offset_bands",
+      "columns": 3,
+      "bands": 5,
+      "stagger": 0.11399999999999999,
+      "jitter": 0.7,
+      "startStep": 1,
+      "lightPos": "top"
+    },
+    "energy": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 6,
+      "stagger": 0.49679999999999996,
+      "jitter": 0.28,
+      "startStep": 0,
+      "lightPos": "anywhere"
+    },
+    "relax": {
+      "style": "offset_bands",
+      "columns": 3,
+      "bands": 4,
+      "stagger": 0.108,
+      "jitter": 0.7,
+      "startStep": 5,
+      "lightPos": "anywhere"
+    },
+    "happy": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 5,
+      "stagger": 0.4636,
+      "jitter": 0.24,
+      "startStep": 0,
+      "lightPos": "anywhere"
+    },
+    "soft": {
+      "style": "offset_bands",
+      "columns": 3,
+      "bands": 4,
+      "stagger": 0.065,
+      "jitter": 0.8,
+      "startStep": 3,
+      "lightPos": "anywhere"
+    },
+    "jazz": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 5,
+      "stagger": 0.1955,
+      "jitter": 0.54,
+      "startStep": 3,
+      "lightPos": "anywhere"
+    },
+    "lyric": {
+      "style": "offset_bands",
+      "columns": 3,
+      "bands": 5,
+      "stagger": 0.1,
+      "jitter": 0.75,
+      "startStep": 2,
+      "lightPos": "anywhere"
+    },
+    "dance": {
+      "style": "offset_bands",
+      "columns": 4,
+      "bands": 6,
+      "stagger": 0.6365,
+      "jitter": 0.050000000000000044,
+      "startStep": 5,
+      "lightPos": "anywhere"
+    },
+    "burn": {
+      "style": "offset_bands",
+      "columns": 3,
+      "bands": 6,
+      "stagger": 0.296,
+      "jitter": 0.6,
+      "startStep": 4,
+      "lightPos": "anywhere"
+    }
+  },
+  "mosaic": {
+    "dawn": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "keys",
+          0.32
+        ],
+        [
+          "guitar",
+          0.24
+        ],
+        [
+          "wave",
+          0.18
+        ],
+        [
+          "mic",
+          0.16
+        ]
+      ]
+    },
+    "day": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "mic",
+          0.28
+        ],
+        [
+          "guitar",
+          0.22
+        ],
+        [
+          "sticks",
+          0.2
+        ],
+        [
+          "bass",
+          0.16
+        ]
+      ]
+    },
+    "dusk": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "mic",
+          0.26
+        ],
+        [
+          "keys",
+          0.22
+        ],
+        [
+          "bass",
+          0.18
+        ],
+        [
+          "guitar",
+          0.18
+        ]
+      ]
+    },
+    "night": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "square",
+          0.3
+        ],
+        [
+          "mic",
+          0.24
+        ],
+        [
+          "bass",
+          0.2
+        ],
+        [
+          "steps",
+          0.16
+        ]
+      ]
+    },
+    "midnight": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "square",
+          0.34
+        ],
+        [
+          "keys",
+          0.24
+        ],
+        [
+          "wave",
+          0.2
+        ],
+        [
+          "mic",
+          0.12
+        ]
+      ]
+    },
+    "energy": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "sticks",
+          0.3
+        ],
+        [
+          "guitar",
+          0.24
+        ],
+        [
+          "mic",
+          0.2
+        ],
+        [
+          "bass",
+          0.16
+        ]
+      ]
+    },
+    "relax": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "guitar",
+          0.3
+        ],
+        [
+          "keys",
+          0.24
+        ],
+        [
+          "holes",
+          0.16
+        ],
+        [
+          "wave",
+          0.16
+        ]
+      ]
+    },
+    "happy": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "mic",
+          0.3
+        ],
+        [
+          "bell",
+          0.2
+        ],
+        [
+          "sticks",
+          0.2
+        ],
+        [
+          "bass",
+          0.16
+        ]
+      ]
+    },
+    "soft": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "keys",
+          0.34
+        ],
+        [
+          "mic",
+          0.24
+        ],
+        [
+          "arch",
+          0.16
+        ],
+        [
+          "wave",
+          0.16
+        ]
+      ]
+    },
+    "jazz": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "bell",
+          0.28
+        ],
+        [
+          "keys",
+          0.24
+        ],
+        [
+          "bass",
+          0.22
+        ],
+        [
+          "sticks",
+          0.16
+        ]
+      ]
+    },
+    "lyric": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "mic",
+          0.38
+        ],
+        [
+          "keys",
+          0.26
+        ],
+        [
+          "wave",
+          0.22
+        ],
+        [
+          "guitar",
+          0.14
+        ]
+      ]
+    },
+    "dance": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "steps",
+          0.32
+        ],
+        [
+          "square",
+          0.28
+        ],
+        [
+          "bass",
+          0.2
+        ],
+        [
+          "mic",
+          0.2
+        ]
+      ]
+    },
+    "burn": {
+      "style": "mosaic",
+      "tiles": [
+        [
+          "guitar",
+          0.36
+        ],
+        [
+          "sticks",
+          0.3
+        ],
+        [
+          "bass",
+          0.18
+        ],
+        [
+          "mic",
+          0.16
+        ]
+      ]
+    }
+  },
+  "sequencer": {
+    "dawn": {
+      "style": "sequencer",
+      "groove": "swing",
+      "offbeats": false,
+      "playhead": 8
+    },
+    "day": {
+      "style": "sequencer",
+      "groove": "backbeat",
+      "offbeats": true,
+      "playhead": 0
+    },
+    "dusk": {
+      "style": "sequencer",
+      "groove": "backbeat",
+      "offbeats": false,
+      "playhead": 4
+    },
+    "night": {
+      "style": "sequencer",
+      "groove": "backbeat",
+      "offbeats": false,
+      "playhead": 0
+    },
+    "midnight": {
+      "style": "sequencer",
+      "groove": "backbeat",
+      "offbeats": false,
+      "playhead": 12
+    },
+    "energy": {
+      "style": "sequencer",
+      "groove": "fourFloor",
+      "offbeats": true,
+      "playhead": 0
+    },
+    "relax": {
+      "style": "sequencer",
+      "groove": "swing",
+      "offbeats": false,
+      "playhead": 8
+    },
+    "happy": {
+      "style": "sequencer",
+      "groove": "fourFloor",
+      "offbeats": true,
+      "playhead": 8
+    },
+    "soft": {
+      "style": "sequencer",
+      "groove": "swing",
+      "offbeats": false,
+      "playhead": 0
+    },
+    "jazz": {
+      "style": "sequencer",
+      "groove": "backbeat",
+      "offbeats": false,
+      "playhead": 14
+    },
+    "lyric": {
+      "style": "sequencer",
+      "groove": "swing",
+      "offbeats": false,
+      "playhead": 10
+    },
+    "dance": {
+      "style": "sequencer",
+      "groove": "fourFloor",
+      "offbeats": true,
+      "playhead": 12
+    },
+    "burn": {
+      "style": "sequencer",
+      "groove": "backbeat",
+      "offbeats": true,
+      "playhead": 8
+    }
+  },
+  "big_glyph": {
+    "dawn": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "morning",
+        "language": "chinese"
+      },
+      "cornerNumber": "92",
+      "caption": "BPM  D"
+    },
+    "day": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "daytime",
+        "language": "japanese"
+      },
+      "cornerNumber": "112",
+      "caption": "BPM  G"
+    },
+    "dusk": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "evening",
+        "language": "korean"
+      },
+      "cornerNumber": "100",
+      "caption": "BPM  Am"
+    },
+    "night": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "night",
+        "language": "english"
+      },
+      "cornerNumber": "96",
+      "caption": "BPM  Em"
+    },
+    "midnight": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "number",
+        "digits": "00"
+      },
+      "cornerNumber": "",
+      "caption": "BPM  C♯m"
+    },
+    "energy": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "energetic",
+        "language": "chinese"
+      },
+      "cornerNumber": "128",
+      "caption": "BPM  C"
+    },
+    "relax": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "relax",
+        "language": "japanese"
+      },
+      "cornerNumber": "80",
+      "caption": "BPM  F"
+    },
+    "happy": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "upbeat",
+        "language": "korean"
+      },
+      "cornerNumber": "120",
+      "caption": "BPM  G"
+    },
+    "soft": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "mellow",
+        "language": "english"
+      },
+      "cornerNumber": "72",
+      "caption": "BPM  E♭"
+    },
+    "jazz": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "lounge",
+        "language": "japanese"
+      },
+      "cornerNumber": "94",
+      "caption": "BPM  B♭m"
+    },
+    "lyric": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "emotional",
+        "language": "chinese"
+      },
+      "cornerNumber": "70",
+      "caption": "BPM  Am"
+    },
+    "dance": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "word",
+        "word": "dance",
+        "language": "english"
+      },
+      "cornerNumber": "124",
+      "caption": "BPM  Fm"
+    },
+    "burn": {
+      "style": "big_glyph",
+      "lettering": {
+        "kind": "number",
+        "digits": "168"
+      },
+      "cornerNumber": "",
+      "caption": "BPM  Em"
+    }
+  }
+}

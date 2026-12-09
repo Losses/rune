@@ -4,7 +4,7 @@
 # various Rust configurations.
 
 [workspace]
-members = ["native/hub", "native/requests", "cli", "tag-editor", "discovery", "sync", "sync-orm", "fsio", "fsio-browse", "fsio-media-source", "playback", "http-request", "visualizer", "chart-analyzer", "subsonic", "apple-music", "midas2", "gpu-catalog", "gpu-benchmark"]
+members = ["native/hub", "native/requests", "cli", "tag-editor", "discovery", "sync", "sync-orm", "fsio", "fsio-browse", "fsio-media-source", "playback", "http-request", "visualizer", "chart-analyzer", "subsonic", "apple-music", "midas2", "gpu-catalog", "gpu-benchmark", "generative-art"]
 resolver = "2"
 exclude = ["stream-download"]
 
