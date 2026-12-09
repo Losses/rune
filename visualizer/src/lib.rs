@@ -267,6 +267,27 @@ struct Shared {
 const LAB_EVENTS: usize = 512;
 /// Maximum covers in the 8x8 atlas: 1 playing cover (cell 0) + 63 random covers.
 const MAX_ATLAS_COVERS: usize = 64;
+/// Upper bound per random cover file read for the CRT Wall atlas, keeping FFI
+/// payloads bounded even when a library contains multi-megabyte covers.
+const MAX_ATLAS_COVER_BYTES: usize = 512 * 1024;
+/// Upper bound for the single playing cover read from disk.
+const MAX_PLAYING_COVER_BYTES: usize = 2 * 1024 * 1024;
+/// Total encoded byte budget across all random covers in one atlas payload.
+const MAX_ATLAS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads a cover image file only when its size is within `max_bytes`, checking
+/// metadata first so oversized files are never loaded into memory.
+fn read_bounded_cover(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
 
 /// The plan of the song made last (none: there is no chart) and how often it was replaced.
 #[derive(Default)]
@@ -630,12 +651,24 @@ impl Visualizer {
         let spawned = thread::Builder::new()
             .name("visualizer-covers".into())
             .spawn(move || {
-                let current_bytes = current.as_ref().and_then(|p| fs::read(p).ok());
-                let random_bytes: Vec<Vec<u8>> = random
-                    .into_iter()
-                    .take(MAX_ATLAS_COVERS.saturating_sub(1))
-                    .filter_map(|p| fs::read(p).ok())
-                    .collect();
+                let current_bytes = current
+                    .as_ref()
+                    .and_then(|p| read_bounded_cover(p, MAX_PLAYING_COVER_BYTES));
+                let mut random_bytes = Vec::new();
+                let mut total_bytes = 0usize;
+                for path in random {
+                    if random_bytes.len() >= MAX_ATLAS_COVERS.saturating_sub(1) {
+                        break;
+                    }
+                    let Some(bytes) = read_bounded_cover(&path, MAX_ATLAS_COVER_BYTES) else {
+                        continue;
+                    };
+                    if total_bytes.saturating_add(bytes.len()) > MAX_ATLAS_TOTAL_BYTES {
+                        continue;
+                    }
+                    total_bytes += bytes.len();
+                    random_bytes.push(bytes);
+                }
                 shared.store_covers(job, current_bytes, random_bytes);
             });
         if let Err(e) = spawned {
@@ -657,7 +690,9 @@ impl Visualizer {
         let spawned = thread::Builder::new()
             .name("visualizer-cover".into())
             .spawn(move || {
-                let bytes = path.as_ref().and_then(|p| fs::read(p).ok());
+                let bytes = path
+                    .as_ref()
+                    .and_then(|p| read_bounded_cover(p, MAX_PLAYING_COVER_BYTES));
                 shared.store_playing_cover(job, bytes);
             });
         if let Err(e) = spawned {
@@ -2513,6 +2548,36 @@ mod tests {
             );
             let bytes = lock(&shared.playing_cover).bytes.clone().unwrap();
             assert_eq!(bytes.as_slice(), NEW);
+        }
+
+        #[test]
+        fn read_bounded_cover_rejects_empty_and_oversized_files() {
+            let dir = std::env::temp_dir().join(format!(
+                "rune-visualizer-cover-limit-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&dir);
+
+            let empty_path = dir.join("empty.bin");
+            let small_path = dir.join("small.bin");
+            let large_path = dir.join("large.bin");
+
+            fs::write(&empty_path, []).unwrap();
+            fs::write(&small_path, vec![0xAB; 1024]).unwrap();
+            fs::write(&large_path, vec![0xCD; MAX_ATLAS_COVER_BYTES + 1]).unwrap();
+
+            assert!(read_bounded_cover(&empty_path, MAX_ATLAS_COVER_BYTES).is_none());
+            assert_eq!(
+                read_bounded_cover(&small_path, MAX_ATLAS_COVER_BYTES).map(|b| b.len()),
+                Some(1024)
+            );
+            assert!(read_bounded_cover(&large_path, MAX_ATLAS_COVER_BYTES).is_none());
+            assert_eq!(
+                read_bounded_cover(&large_path, MAX_PLAYING_COVER_BYTES).map(|b| b.len()),
+                Some(MAX_ATLAS_COVER_BYTES + 1)
+            );
+
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }
