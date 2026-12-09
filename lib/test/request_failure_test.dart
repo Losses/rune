@@ -90,7 +90,7 @@ void main() {
       );
       expect(
         requestFailureMessage(AppLocalizationsEn(), failure),
-        AppLocalizationsEn().requestItemMissing,
+        '${AppLocalizationsEn().requestItemMissing}: playlist',
       );
       await responses.close();
       await failures.close();
@@ -213,26 +213,52 @@ void main() {
     },
   );
 
-  test('failure messages cover all kinds', () {
+  test('failure messages cover all kinds and preserve detail without cause', () {
     final s = AppLocalizationsEn();
-    String message(RequestErrorKind kind) =>
-        requestFailureMessage(s, RequestFailure('Wanted', kind, 'detail'));
-    expect(message(RequestErrorKind.notFound), 'This item no longer exists.');
-    expect(message(RequestErrorKind.invalidInput), 'The request is invalid.');
+    String message(RequestErrorKind kind, [String detail = 'detail']) =>
+        requestFailureMessage(s, RequestFailure('Wanted', kind, detail));
+    expect(
+      message(RequestErrorKind.notFound),
+      'This item no longer exists.: detail',
+    );
+    expect(
+      message(RequestErrorKind.invalidInput),
+      'The request is invalid.: detail',
+    );
     expect(
       message(RequestErrorKind.unavailable),
-      "This is not available right now.",
+      'This is not available right now.: detail',
     );
     expect(
       message(RequestErrorKind.permissionDenied),
-      "This device is not allowed to do that.",
+      'This device is not allowed to do that.: detail',
     );
-    expect(message(RequestErrorKind.conflict), 'The queue changed. Try again.');
+    expect(
+      message(RequestErrorKind.conflict),
+      'The queue changed. Try again.: detail',
+    );
     expect(
       message(RequestErrorKind.peerNeedsUpdate),
-      'Update Rune on both devices to connect.',
+      'Update Rune on both devices to connect.: detail',
     );
     expect(message(RequestErrorKind.internal), '${s.unknownError}: detail');
+    expect(
+      message(RequestErrorKind.unavailable, '   '),
+      'This is not available right now.',
+    );
+  });
+
+  test('failure titles reserve unknownError for internal failures', () {
+    final s = AppLocalizationsEn();
+    String title(RequestErrorKind kind) =>
+        requestFailureTitle(s, RequestFailure('Wanted', kind, 'detail'));
+    expect(title(RequestErrorKind.unavailable), s.unavailable);
+    expect(title(RequestErrorKind.permissionDenied), s.storagePermissionTitle);
+    expect(title(RequestErrorKind.notFound), s.registerFailed);
+    expect(title(RequestErrorKind.invalidInput), s.registerFailed);
+    expect(title(RequestErrorKind.conflict), s.registerFailed);
+    expect(title(RequestErrorKind.peerNeedsUpdate), s.registerFailed);
+    expect(title(RequestErrorKind.internal), s.unknownError);
   });
 
   test('an internal failure keeps its real reason readable', () {
@@ -413,7 +439,7 @@ void main() {
         s,
         const RequestFailure('Wanted', RequestErrorKind.notFound, 'gone'),
       ),
-      'This item no longer exists.',
+      'This item no longer exists.: gone',
     );
     expect(
       requestErrorText(s, StateError('broken')),

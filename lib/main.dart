@@ -177,6 +177,9 @@ void main(List<String> arguments) async {
       _noticeMediaServerStartupFailure(failure);
     }
   });
+  // Activate macOS security-scoped bookmarks before InitializeNodeRequest so
+  // Rust startup (PlayerSession::new / restore_tagged) can access library paths.
+  await MacSecureManager().completed;
   // Start device-level sharing and sync before any library is open. A
   // failure here is not fatal: opening a library retries and reports it.
   try {
@@ -218,7 +221,6 @@ void main(List<String> arguments) async {
     isIPad: iosDevice == IosDevice.iPad,
   );
   await appScale.initialize();
-  await MacSecureManager().completed;
 
   final licenseProvider = LicenseProvider();
   await licenseProvider.initialized.future;
@@ -626,6 +628,10 @@ MediaServerFailure? _pendingMediaServerStartupFailure;
 /// Shows a failure nobody waits for. Failures that read the same are shown
 /// once.
 void _noticeRequestFailure(RequestFailure failure) {
+  error$(
+    'Request failed: request=${failure.request}, kind=${failure.kind}, '
+    'cause=${failure.cause}, detail=${failure.detail}',
+  );
   final context = rootNavigatorKey.currentContext;
   if (context == null) return;
   _notices?.add(
