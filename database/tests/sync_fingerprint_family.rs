@@ -291,20 +291,26 @@ async fn fingerprinted_file(
     update.content_hash = ActiveValue::Set(file.content_hash.clone());
     update.content_size = ActiveValue::Set(file.content_size);
     file = update.update(db).await?;
-    assign_computed_fingerprint(
-        db,
-        store,
-        &file,
-        ComputedFingerprint {
-            algorithm: "chromaprint".into(),
-            configuration: "rusty-chromaprint-0.3.0/default".into(),
-            format_version: 1,
-            bytes: fingerprint.into_iter().flat_map(u32::to_le_bytes).collect(),
-            is_duplicated: 0,
-        },
-    )
-    .await?;
+    assign_computed_fingerprint(db, store, &file, chromaprint(bytes(&fingerprint), 0)).await?;
     Ok(file)
+}
+
+fn bytes(fingerprint: &[u32]) -> Vec<u8> {
+    fingerprint
+        .iter()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+fn chromaprint(bytes: Vec<u8>, is_duplicated: i32) -> ComputedFingerprint {
+    ComputedFingerprint {
+        algorithm: "chromaprint".into(),
+        configuration: "rusty-chromaprint-0.3.0/default".into(),
+        format_version: 1,
+        bytes,
+        is_duplicated,
+    }
 }
 
 /// Compare at `threshold` and replace the duplicate marks with the result.
@@ -422,16 +428,7 @@ async fn a_fingerprint_replaced_after_comparison_leaves_its_group_unmarked() -> 
         &db,
         &store,
         &second,
-        ComputedFingerprint {
-            algorithm: "chromaprint".into(),
-            configuration: "rusty-chromaprint-0.3.0/default".into(),
-            format_version: 1,
-            bytes: fingerprint(2, 64)
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect(),
-            is_duplicated: 0,
-        },
+        chromaprint(bytes(&fingerprint(2, 64)), 0),
     )
     .await?;
 
@@ -442,6 +439,52 @@ async fn a_fingerprint_replaced_after_comparison_leaves_its_group_unmarked() -> 
     assert_eq!(
         duplicate_marks(&db, &store).await?,
         vec![(1, 0, 0), (2, 0, 0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_track_marked_after_comparison_keeps_its_mark() -> Result<()> {
+    let node = Uuid::new_v4();
+    let db = fixtures::memory_database(node).await?;
+    let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
+    let original = fingerprint(1, 64);
+    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), original.clone()).await?;
+    fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), original.clone()).await?;
+    let groups = compare_fingerprints(&db, 0.85, |_, _| {}, None)
+        .await?
+        .expect("comparison was not cancelled");
+
+    // Arrives with its mark, as from a sync, after the comparison.
+    let synced = fingerprinted_file(&db, &store, 3, Uuid::from_u128(3), original.clone()).await?;
+    assign_computed_fingerprint(&db, &store, &synced, chromaprint(bytes(&original), 1)).await?;
+
+    assert_eq!(
+        mark_duplicate_files(&db, &groups, |_, _| {}, None, &store).await?,
+        1
+    );
+    assert_eq!(
+        duplicate_marks(&db, &store).await?,
+        vec![(1, 0, 0), (2, 1, 1), (3, 1, 1)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_fingerprint_is_skipped_in_comparison() -> Result<()> {
+    let node = Uuid::new_v4();
+    let db = fixtures::memory_database(node).await?;
+    let store = SeaOrmSyncStore::create_empty(db.clone(), Uuid::new_v4(), node).await?;
+    let original = fingerprint(1, 64);
+    fingerprinted_file(&db, &store, 1, Uuid::from_u128(1), original.clone()).await?;
+    fingerprinted_file(&db, &store, 2, Uuid::from_u128(2), original.clone()).await?;
+    let malformed = fingerprinted_file(&db, &store, 3, Uuid::from_u128(3), original).await?;
+    assign_computed_fingerprint(&db, &store, &malformed, chromaprint(vec![0; 5], 0)).await?;
+
+    assert_eq!(deduplicate(&db, &store, 0.85).await?, 1);
+    assert_eq!(
+        duplicate_marks(&db, &store).await?,
+        vec![(1, 0, 0), (2, 1, 1), (3, 0, 0)]
     );
     Ok(())
 }

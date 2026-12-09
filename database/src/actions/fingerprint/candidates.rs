@@ -52,6 +52,9 @@ pub(super) fn duplicate_groups(
     cancelled: &dyn Fn() -> bool,
     progress: &dyn Fn(usize, usize),
 ) -> Result<Option<Vec<Vec<usize>>>> {
+    if cancelled() {
+        return Ok(None);
+    }
     if threshold <= 0.0 {
         let all: Vec<usize> = (0..fingerprints.len()).collect();
         return Ok(Some(if all.len() > 1 { vec![all] } else { Vec::new() }));
@@ -69,7 +72,13 @@ pub(super) fn duplicate_groups(
 
     let mut groups = Groups::new(fingerprints.len());
     for (indices, fingerprint) in copies.iter().zip(&distinct) {
-        if indices.len() > 1 && similarity(fingerprint, fingerprint, config)? >= threshold {
+        if indices.len() < 2 {
+            continue;
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        if similarity(fingerprint, fingerprint, config)? >= threshold {
             for &index in &indices[1..] {
                 groups.join(indices[0], index);
             }
@@ -96,6 +105,9 @@ pub(super) fn duplicate_groups(
         }
         done += chunk.len();
         progress(done, candidates.len());
+    }
+    if cancelled() {
+        return Ok(None);
     }
     Ok(Some(groups.into_groups()))
 }
@@ -310,14 +322,16 @@ mod tests {
 
     #[test]
     fn cancellation_returns_no_groups() {
-        let found = duplicate_groups(
-            &library(),
-            0.85,
-            &Configuration::default(),
-            &|| true,
-            &|_, _| {},
-        )
-        .unwrap();
-        assert!(found.is_none());
+        for threshold in [0.0, 0.85] {
+            let found = duplicate_groups(
+                &library(),
+                threshold,
+                &Configuration::default(),
+                &|| true,
+                &|_, _| {},
+            )
+            .unwrap();
+            assert!(found.is_none(), "at {threshold}");
+        }
     }
 }

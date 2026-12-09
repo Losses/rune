@@ -117,13 +117,18 @@ pub fn bytes_to_u32s(bytes: Vec<u8>) -> Result<Vec<u32>> {
 
 // Function to get all duplicated files
 pub async fn get_duplicate_files<C: ConnectionTrait>(db: &C) -> Result<Vec<media_files::Model>> {
-    collect_duplicate_files(db, None).await
+    Ok(collect_duplicate_files(db, None)
+        .await?
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect())
 }
 
+/// Files whose verified fingerprint is marked as a duplicate, with the hash of that fingerprint.
 async fn collect_duplicate_files<C: ConnectionTrait>(
     db: &C,
     cancel_token: Option<&CancellationToken>,
-) -> Result<Vec<media_files::Model>> {
+) -> Result<Vec<(media_files::Model, blake3::Hash)>> {
     let mut duplicates = Vec::new();
     for file in MediaFiles::find().all(db).await? {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
@@ -133,7 +138,7 @@ async fn collect_duplicate_files<C: ConnectionTrait>(
             && row.is_duplicated == 1
             && fingerprint_status(&row, &file) == SourceStatus::Verified
         {
-            duplicates.push(file);
+            duplicates.push((file, blake3::hash(&row.fingerprint)));
         }
     }
     Ok(duplicates)
@@ -284,15 +289,19 @@ struct ComparedTrack {
 /// Tracks whose fingerprints matched at one similarity threshold, grouped by connected matches.
 #[derive(Debug, Default)]
 pub struct DuplicateGroups {
-    groups: Vec<Vec<ComparedTrack>>,
+    /// Every track that took part in the comparison.
+    tracks: Vec<ComparedTrack>,
+    /// Indices into `tracks`.
+    groups: Vec<Vec<usize>>,
 }
 
 /// Group the tracks whose verified fingerprints match at `threshold`, without writing anything.
 ///
 /// Every track with a verified fingerprint takes part, whether or not its file is available
-/// locally. Pairs whose fingerprint lengths cannot reach the threshold, or that share too few
-/// fingerprint values, are not matched. At a threshold at or below 0 every such track joins one
-/// group. Returns `None` when cancelled.
+/// locally. A fingerprint whose bytes are not a whole number of items is skipped. Pairs whose
+/// fingerprint lengths cannot reach the threshold, or that share too few fingerprint values, are
+/// not matched. At a threshold at or below 0 every such track joins one group. Returns `None` when
+/// cancelled.
 pub async fn compare_fingerprints<F>(
     db: &DatabaseConnection,
     threshold: f32,
@@ -318,11 +327,22 @@ where
         if fingerprint_status(&row, &file) != SourceStatus::Verified {
             continue;
         }
+        let hash = blake3::hash(&row.fingerprint);
+        let values = match bytes_to_u32s(row.fingerprint) {
+            Ok(values) => values,
+            Err(error) => {
+                log::warn!(
+                    "Skipping the fingerprint of {} in comparison: {error}",
+                    file.id
+                );
+                continue;
+            }
+        };
         tracks.push(ComparedTrack {
             source_uuid: file.source_uuid,
-            fingerprint: blake3::hash(&row.fingerprint),
+            fingerprint: hash,
         });
-        fingerprints.push(bytes_to_u32s(row.fingerprint)?);
+        fingerprints.push(values);
     }
     let token = cancel_token.cloned();
     let groups = task::spawn_blocking(move || {
@@ -336,26 +356,25 @@ where
         )
     })
     .await??;
-    Ok(groups.map(|groups| DuplicateGroups {
-        groups: groups
-            .into_iter()
-            .map(|group| {
-                group
-                    .into_iter()
-                    .map(|index| tracks[index].clone())
-                    .collect()
-            })
-            .collect(),
-    }))
+    Ok(groups.map(|groups| DuplicateGroups { tracks, groups }))
 }
 
 /// The files of `group` if each still has the verified fingerprint it was compared with.
+///
+/// Returns `None` for a changed group and when cancelled; the caller tells them apart by checking
+/// cancellation again.
 async fn unchanged_group_files<C: ConnectionTrait>(
     db: &C,
-    group: &[ComparedTrack],
+    tracks: &[ComparedTrack],
+    group: &[usize],
+    cancel_token: Option<&CancellationToken>,
 ) -> Result<Option<Vec<media_files::Model>>> {
     let mut files = Vec::with_capacity(group.len());
-    for track in group {
+    for &index in group {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(None);
+        }
+        let track = &tracks[index];
         let Some(file) = MediaFiles::find()
             .filter(media_files::Column::SourceUuid.eq(track.source_uuid.clone()))
             .one(db)
@@ -379,8 +398,10 @@ async fn unchanged_group_files<C: ConnectionTrait>(
 /// Replace shared duplicate marks with `groups`, keeping the highest sample rate in each group.
 ///
 /// Runs in one transaction under the store lock. A group containing a track whose fingerprint
-/// changed since the comparison is not marked. Returns the number of marked tracks, or 0 when
-/// cancelled, in which case the previous marks stay in place.
+/// changed since the comparison is not marked. A previous mark is cleared only on a fingerprint
+/// that took part in the comparison, so a track synced or changed since then keeps its mark.
+/// Returns the number of marked tracks, or 0 when cancelled, in which case the previous marks
+/// stay in place.
 pub async fn mark_duplicate_files<F>(
     db: &DatabaseConnection,
     groups: &DuplicateGroups,
@@ -401,11 +422,12 @@ where
     let total = groups.groups.len();
     let mut marks = HashMap::new();
     for (index, group) in groups.groups.iter().enumerate() {
+        let files = unchanged_group_files(&tx, &groups.tracks, group, cancel_token).await?;
         if cancelled() {
             tx.rollback().await?;
             return Ok(0);
         }
-        if let Some(files) = unchanged_group_files(&tx, group).await? {
+        if let Some(files) = files {
             let mut identities = HashSet::new();
             for file in &files {
                 let id = Uuid::parse_str(&file.source_uuid)?;
@@ -433,11 +455,19 @@ where
         tx.rollback().await?;
         return Ok(0);
     }
+    let compared: HashMap<&str, blake3::Hash> = groups
+        .tracks
+        .iter()
+        .map(|track| (track.source_uuid.as_str(), track.fingerprint))
+        .collect();
     let previous = collect_duplicate_files(&tx, cancel_token).await?;
     let clear = previous
         .into_iter()
-        .filter(|file| !marks.contains_key(&file.id))
-        .map(|file| (file.id, 0));
+        .filter(|(file, fingerprint)| {
+            !marks.contains_key(&file.id)
+                && compared.get(file.source_uuid.as_str()) == Some(fingerprint)
+        })
+        .map(|(file, _)| (file.id, 0));
     let changes = clear.chain(marks.iter().map(|(&file_id, &mark)| (file_id, mark)));
     for (file_id, mark) in changes.take_while(|_| !cancelled()) {
         source::assign_duplicate_mark_on(&tx, store, file_id, mark).await?;
