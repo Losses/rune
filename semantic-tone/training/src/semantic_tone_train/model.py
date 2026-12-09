@@ -132,8 +132,11 @@ class SemanticToneStudentMLP(nn.Module):
         self.embedding_head = nn.Linear(self.hidden_dim_2, self.embedding_dim)
 
     def set_input_stats(self, mean: np.ndarray, std: np.ndarray) -> None:
-        self.input_mean.copy_(torch.from_numpy(np.asarray(mean, dtype=np.float32)))
-        self.input_std.copy_(torch.from_numpy(np.maximum(np.asarray(std, dtype=np.float32), 1e-6)))
+        mean_arr = np.asarray(mean, dtype=np.float32)
+        std_arr = np.asarray(std, dtype=np.float32)
+        std_safe = np.where(np.isfinite(std_arr) & (std_arr > 1e-6), std_arr, 1.0).astype(np.float32)
+        self.input_mean.copy_(torch.from_numpy(mean_arr))
+        self.input_std.copy_(torch.from_numpy(std_safe))
 
     def set_channel_temperatures(self, temps: np.ndarray) -> None:
         self.channel_temperatures.copy_(torch.from_numpy(np.clip(np.asarray(temps, dtype=np.float32), 0.1, 10.0)))
@@ -196,7 +199,7 @@ class SemanticToneStudentNumpy:
         if single:
             x = x[None, :]
         x = np.where(np.isfinite(x), x, 0.0)
-        std = np.where(np.abs(self.t["input_std"]) > 1e-6, self.t["input_std"], 1.0)
+        std = np.maximum(self.t["input_std"], 1e-12)
         xn = (x - self.t["input_mean"]) / std
 
         h1 = self._silu(self._layer_norm(xn @ self.t["fc1.weight"].T + self.t["fc1.bias"], self.t["ln1.weight"], self.t["ln1.bias"]))
@@ -316,8 +319,11 @@ class ClapProjectorMLP(nn.Module):
         self.fc2 = nn.Linear(self.hidden_dim, self.output_dim)
 
     def set_input_stats(self, mean: np.ndarray, std: np.ndarray) -> None:
-        self.input_mean.copy_(torch.from_numpy(np.asarray(mean, dtype=np.float32)))
-        self.input_std.copy_(torch.from_numpy(np.maximum(np.asarray(std, dtype=np.float32), 1e-6)))
+        mean_arr = np.asarray(mean, dtype=np.float32)
+        std_arr = np.asarray(std, dtype=np.float32)
+        std_safe = np.where(np.isfinite(std_arr) & (std_arr > 1e-6), std_arr, 1.0).astype(np.float32)
+        self.input_mean.copy_(torch.from_numpy(mean_arr))
+        self.input_std.copy_(torch.from_numpy(std_safe))
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         xn = (features - self.input_mean) / self.input_std

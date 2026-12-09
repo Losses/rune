@@ -315,3 +315,29 @@ def test_base_package_lazy_import_without_torch() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+def test_input_std_floor_parity_at_boundary(tmp_path: Path) -> None:
+    from semantic_tone_train.model import SemanticToneStudentMLP
+
+    model = SemanticToneStudentMLP(input_dim=8, hidden_dim_1=16, hidden_dim_2=16, embedding_dim=64)
+    mean = np.zeros(8, dtype=np.float32)
+    std = np.array([0.0, 1e-6, 1e-5, 0.5, 1.0, 2.0, -1.0, float("nan")], dtype=np.float32)
+    model.set_input_stats(mean, std)
+    model.eval()
+
+    # Exact 0.0 / 1e-6 / negative / NaN stds normalize safely to 1.0 in both PyTorch and NumPy
+    assert float(model.input_std[0]) == 1.0
+    assert float(model.input_std[1]) == 1.0
+    assert abs(float(model.input_std[2]) - 1e-5) < 1e-10
+    assert float(model.input_std[6]) == 1.0
+    assert float(model.input_std[7]) == 1.0
+
+    b32 = export_student_bin(model, tmp_path / "std_edge.bin", dtype="float32")
+    np_model, _ = load_student_bin(b32.path, verify_checksum=True)
+    x = np.linspace(-1.0, 1.0, 24, dtype=np.float32).reshape(3, 8)
+    with torch.no_grad():
+        pt_out = model(torch.from_numpy(x))["tones"].numpy()
+    np_out = np_model.predict(x).tones
+    assert float(np.max(np.abs(pt_out - np_out))) < 1e-6
+
+
+

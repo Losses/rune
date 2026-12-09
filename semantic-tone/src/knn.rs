@@ -97,7 +97,7 @@ impl CalibratedKnn {
             return Vec::new();
         }
         let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
-        let mut q = if !max_abs.is_finite() || max_abs <= 1e-30 {
+        let q = if !max_abs.is_finite() || max_abs <= 1e-30 {
             vec![0.0; query.len()]
         } else {
             let inv_scale = 1.0 / max_abs;
@@ -110,7 +110,6 @@ impl CalibratedKnn {
             }
             scaled
         };
-        let _ = &mut q;
 
         let dists = kernels.batch_cosine_dist_f32(&q, &self.vectors, self.dim);
         let mut candidates: Vec<(f32, u32)> =

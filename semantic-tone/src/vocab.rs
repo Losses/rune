@@ -35,8 +35,9 @@ impl SemanticToneVocab {
             .or_else(|| extract_string_array(json, "semantic_tone_channels_13"))
             .ok_or_else(|| "Missing semantic_tone_channel_slugs array".to_owned())?;
         let moods = extract_string_array(json, "mtg_59")
+            .or_else(|| extract_string_array(json, "mood_tags_59"))
             .or_else(|| extract_string_array(json, "moods"))
-            .ok_or_else(|| "Missing mtg_59 / moods array".to_owned())?;
+            .ok_or_else(|| "Missing mtg_59 / mood_tags_59 / moods array".to_owned())?;
         let genres = extract_string_array(json, "genres_64")
             .or_else(|| extract_string_array(json, "genres"))
             .ok_or_else(|| "Missing genres_64 / genres array".to_owned())?;
@@ -101,12 +102,12 @@ fn extract_string_array(json: &str, key: &str) -> Option<Vec<String>> {
             return None;
         }
         i += 1;
-        let mut s = String::new();
+        let mut raw = Vec::new();
         while i < bytes.len() {
             let b = bytes[i];
             i += 1;
             if b == b'"' {
-                out.push(s);
+                out.push(String::from_utf8(raw).ok()?);
                 break;
             }
             if b == b'\\' {
@@ -116,16 +117,16 @@ fn extract_string_array(json: &str, key: &str) -> Option<Vec<String>> {
                 let esc = bytes[i];
                 i += 1;
                 match esc {
-                    b'"' => s.push('"'),
-                    b'\\' => s.push('\\'),
-                    b'/' => s.push('/'),
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    other => s.push(other as char),
+                    b'"' => raw.push(b'"'),
+                    b'\\' => raw.push(b'\\'),
+                    b'/' => raw.push(b'/'),
+                    b'n' => raw.push(b'\n'),
+                    b'r' => raw.push(b'\r'),
+                    b't' => raw.push(b'\t'),
+                    other => raw.push(other),
                 }
             } else {
-                s.push(b as char);
+                raw.push(b);
             }
         }
     }
@@ -150,6 +151,25 @@ mod tests {
         assert_eq!(
             vocab_slugs, spec_slugs,
             "semantic_tone_channel_slugs must align 1:1 with SEMANTIC_TONE_CHANNELS"
+        );
+
+        let meta_json = include_str!("../weights/semantic_tone_285d_fp16.meta.json");
+        let meta_slugs = extract_string_array(meta_json, "channel_slugs")
+            .expect("meta.json must contain channel_slugs");
+        let meta_names = extract_string_array(meta_json, "channel_names")
+            .expect("meta.json must contain channel_names");
+        let meta_names_lower: Vec<String> = meta_names.iter().map(|s| s.to_lowercase()).collect();
+        assert_eq!(
+            meta_slugs,
+            spec_slugs
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+            "meta.json channel_slugs must align 1:1 with SEMANTIC_TONE_CHANNELS"
+        );
+        assert_eq!(
+            meta_names_lower, meta_slugs,
+            "meta.json channel_names and channel_slugs must align 1:1"
         );
     }
 }

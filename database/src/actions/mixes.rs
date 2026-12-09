@@ -1475,18 +1475,19 @@ pub async fn query_mix_media_files_with_seed(
             return Ok(vec![]);
         }
 
-        let records = super::semantic_tone::load_current_semantic_tone_records(main_db).await?;
+        let records: Vec<_> = super::semantic_tone::load_current_semantic_tone_records(main_db)
+            .await?
+            .into_iter()
+            .filter(|rec| candidate_ids.contains(&rec.file_id))
+            .collect();
         if records.is_empty() {
             return Err(anyhow::anyhow!(
-                "No current local semantic tone analysis records available for query"
+                "No current local semantic tone analysis records available for candidate tracks"
             ));
         }
 
         let mut scored: Vec<(i32, f64)> = Vec::new();
         for rec in records {
-            if !candidate_ids.contains(&rec.file_id) {
-                continue;
-            }
             let ctx = rec.to_track_context();
             let mut combined = 1.0f64;
             let mut pass = true;

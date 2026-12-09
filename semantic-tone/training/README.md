@@ -64,7 +64,7 @@ uv run semantic-tone-train evaluate \
   --manifest /path/to/manifest.parquet \
   --features /path/to/features_285.f32 \
   --input-dim 285 \
-  --model-bin ./artifacts/student/semantic_tone_285d_fp16.bin \
+  --model-bin ./artifacts/student/semantic_tone_student_fp16.bin \
   --vocab ./artifacts/student/vocab.json \
   --out-json ./artifacts/student/eval_report.json
 ```
