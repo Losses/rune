@@ -292,19 +292,39 @@ mod tests {
 
     #[test]
     fn main_thread_panic_waits_for_workers_and_pool_stays_usable() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
         let pool = ThreadPool::new(4);
         let mut items = [0usize; 4];
+        let started = Barrier::new(2);
+        let worker_finished = AtomicBool::new(false);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.par_items(&mut items, |k, slot| {
                 if k == 0 {
+                    // Rendezvous with worker item 1 so the main thread panics
+                    // while item 1 is still actively executing.
+                    started.wait();
                     panic!("main item 0 failed");
+                }
+                if k == 1 {
+                    started.wait();
+                    std::thread::sleep(Duration::from_millis(25));
+                    *slot = k + 100;
+                    worker_finished.store(true, Ordering::Release);
+                    return;
                 }
                 *slot = k + 100;
             });
         }));
 
         assert!(panicked.is_err());
+        assert!(
+            worker_finished.load(Ordering::Acquire),
+            "par_items unwound before slower worker finished"
+        );
         assert_eq!(items[1..], [101, 102, 103]);
 
         let mut next = [0usize; 4];

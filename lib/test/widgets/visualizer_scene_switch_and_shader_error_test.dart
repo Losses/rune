@@ -1,20 +1,38 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rune/bindings/bindings.dart';
-import 'package:rune/providers/visualizer_tier.dart';
-import 'package:rune/widgets/visualizer/engine/scene_spec.dart';
-import 'package:rune/widgets/visualizer/engine/scenes/scene_registry.dart';
-import 'package:rune/widgets/visualizer/engine/shader_graph_renderer.dart';
-import 'package:rune/widgets/visualizer/engine/tier_frame_pace.dart';
-import 'package:rune/widgets/visualizer/visualizer_controller.dart';
-import 'package:rune/widgets/visualizer/visualizer_surface.dart';
+import 'package:provider/provider.dart';
+import 'package:rinf/rinf.dart';
+
+import '../../bindings/bindings.dart';
+import '../../providers/visualizer_scenes.dart';
+import '../../providers/visualizer_tier.dart';
+import '../../widgets/visualizer/engine/scene_spec.dart';
+import '../../widgets/visualizer/engine/scenes/scene_registry.dart';
+import '../../widgets/visualizer/engine/shader_graph_renderer.dart';
+import '../../widgets/visualizer/engine/tier_frame_pace.dart';
+import '../../widgets/visualizer/visualizer_controller.dart';
+import '../../widgets/visualizer/visualizer_surface.dart';
+
+class _MemorySceneStore implements VisualizerSceneStore {
+  @override
+  Future<List<String>?> loadOrder() async => null;
+
+  @override
+  Future<List<String>?> loadDisabled() async => null;
+
+  @override
+  Future<void> save(List<String> order, List<String> disabled) async {}
+}
 
 VisualizerFrameSignal _frame(
   String sceneName,
   int frameIndex, {
   int stateLen = 2848,
+  bool isCoverWall = false,
 }) {
   return VisualizerFrameSignal(
     sceneName: sceneName,
@@ -39,7 +57,7 @@ VisualizerFrameSignal _frame(
     phase: 0.0,
     bpm: 120.0,
     onset: 0.0,
-    isCoverWall: false,
+    isCoverWall: isCoverWall,
     wantsCovers: false,
     musicFloats: List.filled(64, 0.0),
     inputs: List.filled(32, 0.0),
@@ -155,8 +173,8 @@ void main() {
   );
 
   test(
-    'a failing shader load is attempted once without unhandled exceptions and '
-    'reports controller.problem until switching to a working scene',
+    'a failing shader load is attempted once without unhandled exceptions, '
+    'combines with simultaneous engine errors, and clears on scene switch',
     () async {
       final controller = VisualizerController()..attach(resumesScene: true);
       final problems = VisualizerProblemCoordinator(controller);
@@ -174,9 +192,7 @@ void main() {
         onPerfStats: (_) {},
         onShaderError: (asset, message) {
           reportedErrors.add((asset, message));
-          problems.setShaderError(
-            renderer.sceneError(SceneRegistry.armillary, tier: tier),
-          );
+          problems.handleShaderError(renderer);
         },
         pace: TierFramePace(),
       );
@@ -190,7 +206,13 @@ void main() {
         return ui.FragmentProgram.fromAsset(assetPath);
       };
 
-      // Initial preparation fails on Armillary's shader cleanly without throwing.
+      // Surface marks Armillary active and prepares it; shader failure reports
+      // through handleShaderError without throwing.
+      problems.syncActiveScene(
+        renderer,
+        spec: SceneRegistry.armillary,
+        tier: tier,
+      );
       await renderer.prepareScene(SceneRegistry.armillary, tier: tier);
       expect(loadCounts[failingAsset], 1);
       expect(reportedErrors.length, 1);
@@ -205,6 +227,18 @@ void main() {
       // Periodic status polls with no Rust engine error must not wipe the shader error.
       problems.setEngineError(null);
       expect(controller.problem.value, contains(failingAsset));
+
+      // Simultaneous engine error and shader error are both surfaced rather
+      // than hiding the shader failure behind the engine error.
+      problems.setEngineError('audio device unavailable');
+      expect(controller.problem.value, contains('audio device unavailable'));
+      expect(controller.problem.value, contains(failingAsset));
+      problems.setEngineError(null);
+      expect(controller.problem.value, contains(failingAsset));
+      expect(
+        controller.problem.value,
+        isNot(contains('audio device unavailable')),
+      );
 
       // Repeated renderFrame ticks must not retry loading the failed shader.
       final frame = _frame('Armillary', 1);
@@ -223,12 +257,331 @@ void main() {
       expect(loadCounts[failingAsset], 1);
       expect(reportedErrors.length, 1);
 
-      // Switching to a working scene clears controller.problem.
+      // Switching to a working scene through syncActiveScene clears controller.problem.
       await renderer.prepareScene(SceneRegistry.toriiSea, tier: tier);
-      expect(renderer.sceneError(SceneRegistry.toriiSea, tier: tier), isNull);
-      problems.setShaderError(
-        renderer.sceneError(SceneRegistry.toriiSea, tier: tier),
+      problems.syncActiveScene(
+        renderer,
+        spec: SceneRegistry.toriiSea,
+        tier: tier,
       );
+      expect(controller.problem.value, isNull);
+
+      // Switching back to the failed scene restores its recorded error without retrying.
+      problems.syncActiveScene(
+        renderer,
+        spec: SceneRegistry.armillary,
+        tier: tier,
+      );
+      expect(controller.problem.value, contains(failingAsset));
+      expect(loadCounts[failingAsset], 1);
+    },
+  );
+
+  test(
+    'a late default-scene shader error after switching to Cover Wall stays cleared',
+    () async {
+      final controller = VisualizerController()..attach();
+      final problems = VisualizerProblemCoordinator(controller);
+      const tier = VisualizerTier.t2;
+      final failingAsset = SceneRegistry.defaultScene.passes.first
+          .shaderAssetForTier(tier);
+      final gate = Completer<void>();
+
+      late final ShaderGraphRenderer renderer;
+      renderer = ShaderGraphRenderer(
+        onFrameReady: (_) {},
+        onPerfStats: (_) {},
+        onShaderError: (_, _) => problems.handleShaderError(renderer),
+        pace: TierFramePace(),
+      );
+      addTearDown(renderer.dispose);
+
+      renderer.debugLoadProgram = (assetPath) async {
+        if (assetPath == failingAsset) {
+          await gate.future;
+          throw StateError('late shader load failure');
+        }
+        return ui.FragmentProgram.fromAsset(assetPath);
+      };
+
+      problems.syncActiveScene(
+        renderer,
+        spec: SceneRegistry.defaultScene,
+        tier: tier,
+      );
+      final pendingPrepare = renderer.prepareScene(
+        SceneRegistry.defaultScene,
+        tier: tier,
+      );
+
+      // Switch to Cover Wall (no active scene) before the shader failure arrives.
+      problems.syncActiveScene(renderer, spec: null, tier: tier);
+      expect(controller.problem.value, isNull);
+
+      gate.complete();
+      await pendingPrepare;
+
+      // The late onShaderError callback must not fall back to defaultScene and
+      // republish a stale error while Cover Wall is showing.
+      expect(
+        renderer.sceneError(SceneRegistry.defaultScene, tier: tier),
+        contains(failingAsset),
+      );
+      expect(controller.problem.value, isNull);
+    },
+  );
+
+  test(
+    'a stalled shader load times out, reports an error, and does not retry',
+    () async {
+      final controller = VisualizerController()..attach(resumesScene: true);
+      final problems = VisualizerProblemCoordinator(controller);
+      const tier = VisualizerTier.t2;
+      final profile = TierProfile.forTier(tier);
+      final stalledAsset = SceneRegistry.armillary.passes.first
+          .shaderAssetForTier(tier);
+      var attempts = 0;
+
+      late final ShaderGraphRenderer renderer;
+      renderer = ShaderGraphRenderer(
+        onFrameReady: (_) {},
+        onPerfStats: (_) {},
+        onShaderError: (_, _) => problems.handleShaderError(renderer),
+        shaderLoadTimeout: const Duration(milliseconds: 50),
+        pace: TierFramePace(),
+      );
+      addTearDown(renderer.dispose);
+
+      renderer.debugLoadProgram = (assetPath) {
+        if (assetPath == stalledAsset) {
+          attempts++;
+          return Completer<ui.FragmentProgram>().future;
+        }
+        return ui.FragmentProgram.fromAsset(assetPath);
+      };
+
+      problems.syncActiveScene(
+        renderer,
+        spec: SceneRegistry.armillary,
+        tier: tier,
+      );
+      await renderer
+          .prepareScene(SceneRegistry.armillary, tier: tier)
+          .timeout(const Duration(seconds: 2));
+
+      expect(attempts, 1);
+      expect(
+        renderer.sceneError(SceneRegistry.armillary, tier: tier),
+        contains(stalledAsset),
+      );
+      expect(controller.problem.value, contains(stalledAsset));
+      expect(controller.waiting.value, isFalse);
+
+      // Subsequent ticks do not re-attempt the timed-out shader.
+      final frame = _frame('Armillary', 1);
+      renderer.renderFrame(
+        spec: SceneRegistry.armillary,
+        frame: frame,
+        size: const ui.Size(64, 48),
+        devicePixelRatio: 1.0,
+        profile: profile,
+        frameTime: const Duration(milliseconds: 16),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(attempts, 1);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface reports shader load failures and clears them on '
+    'working scene switches and Cover Wall',
+    (tester) async {
+      final controller = VisualizerController();
+      final frames = StreamController<RustSignalPack<VisualizerFrameSignal>>();
+      final scenesStream = StreamController<VisualizerScenesChanged>();
+      final inputsStream = StreamController<VisualizerInputsChanged>();
+      final scenesProvider = VisualizerScenesProvider.listening(
+        scenesChanged: scenesStream.stream,
+        store: _MemorySceneStore(),
+        sendScenes: (_) {},
+        inputsChanged: inputsStream.stream,
+      );
+      final tierProvider = VisualizerTierProvider(autoLoad: false);
+      final tier = tierProvider.effectiveTier;
+      final failingAsset = SceneRegistry.armillary.passes.first
+          .shaderAssetForTier(tier);
+      final loadCounts = <String, int>{};
+
+      addTearDown(() async {
+        // Pump an empty widget first so VisualizerSurface disposes cleanly
+        // before providers and stream controllers tear down.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        scenesProvider.dispose();
+        tierProvider.dispose();
+        unawaited(frames.close());
+        unawaited(scenesStream.close());
+        unawaited(inputsStream.close());
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: scenesProvider,
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(
+              value: tierProvider,
+            ),
+          ],
+          child: FluentApp(
+            home: SizedBox(
+              width: 320,
+              height: 180,
+              child: VisualizerSurface(
+                controller: controller,
+                debugFrameStream: frames.stream,
+                debugVisibilityCoordinator:
+                    VisualizerVisibilityCoordinator.forTesting(
+                      onVisibleChanged: (_) {},
+                    ),
+                debugSendSignal: (_) {},
+                debugLoadProgram: (assetPath) async {
+                  loadCounts[assetPath] = (loadCounts[assetPath] ?? 0) + 1;
+                  if (assetPath == failingAsset) {
+                    throw StateError('simulated surface shader failure');
+                  }
+                  return ui.FragmentProgram.fromAsset(assetPath);
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Post-frame _start() prepares Armillary and fails once without throwing.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(loadCounts[failingAsset], 1);
+      expect(controller.problem.value, contains(failingAsset));
+
+      // Ticking frames on Armillary does not retry loading the failed shader.
+      frames.add(RustSignalPack(_frame('Armillary', 1), Uint8List(0)));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(loadCounts[failingAsset], 1);
+      expect(controller.problem.value, contains(failingAsset));
+
+      // Switching to a working scene through VisualizerSurface's frame stream
+      // clears controller.problem automatically.
+      frames.add(
+        RustSignalPack(_frame('Torii Sea', 2, stateLen: 512), Uint8List(0)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(controller.problem.value, isNull);
+
+      // Switching back to Armillary republishes its recorded error without retrying.
+      frames.add(RustSignalPack(_frame('Armillary', 3), Uint8List(0)));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(controller.problem.value, contains(failingAsset));
+      expect(loadCounts[failingAsset], 1);
+
+      // Switching to Cover Wall clears controller.problem cleanly.
+      frames.add(
+        RustSignalPack(
+          _frame('Cover Wall', 4, isCoverWall: true),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(controller.problem.value, isNull);
+    },
+  );
+
+  testWidgets(
+    'VisualizerSurface keeps controller.problem clear when default-scene '
+    'shader fails after switching to Cover Wall',
+    (tester) async {
+      final controller = VisualizerController();
+      final frames = StreamController<RustSignalPack<VisualizerFrameSignal>>();
+      final scenesStream = StreamController<VisualizerScenesChanged>();
+      final inputsStream = StreamController<VisualizerInputsChanged>();
+      final scenesProvider = VisualizerScenesProvider.listening(
+        scenesChanged: scenesStream.stream,
+        store: _MemorySceneStore(),
+        sendScenes: (_) {},
+        inputsChanged: inputsStream.stream,
+      );
+      final tierProvider = VisualizerTierProvider(autoLoad: false);
+      final tier = tierProvider.effectiveTier;
+      final failingAsset = SceneRegistry.defaultScene.passes.first
+          .shaderAssetForTier(tier);
+      final loadGate = Completer<void>();
+
+      addTearDown(() async {
+        if (!loadGate.isCompleted) loadGate.complete();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        scenesProvider.dispose();
+        tierProvider.dispose();
+        unawaited(frames.close());
+        unawaited(scenesStream.close());
+        unawaited(inputsStream.close());
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VisualizerScenesProvider>.value(
+              value: scenesProvider,
+            ),
+            ChangeNotifierProvider<VisualizerTierProvider>.value(
+              value: tierProvider,
+            ),
+          ],
+          child: FluentApp(
+            home: SizedBox(
+              width: 320,
+              height: 180,
+              child: VisualizerSurface(
+                controller: controller,
+                debugFrameStream: frames.stream,
+                debugVisibilityCoordinator:
+                    VisualizerVisibilityCoordinator.forTesting(
+                      onVisibleChanged: (_) {},
+                    ),
+                debugSendSignal: (_) {},
+                debugLoadProgram: (assetPath) async {
+                  if (assetPath == failingAsset) {
+                    await loadGate.future;
+                    throw StateError('late default-scene failure');
+                  }
+                  return ui.FragmentProgram.fromAsset(assetPath);
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Start preparing defaultScene, then switch to Cover Wall before it fails.
+      await tester.pump();
+      frames.add(
+        RustSignalPack(
+          _frame('Cover Wall', 1, isCoverWall: true),
+          Uint8List(0),
+        ),
+      );
+      await tester.pump();
+      expect(controller.problem.value, isNull);
+
+      // Complete the late default-scene failure; Cover Wall must remain clear.
+      loadGate.complete();
+      await tester.pump(const Duration(milliseconds: 50));
       expect(controller.problem.value, isNull);
     },
   );

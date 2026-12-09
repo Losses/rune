@@ -37,6 +37,7 @@ class StatePacker {
   ui.Image? _currentSurface;
   int _activeHeight = 32;
   int _lastCustomStateLen = 0;
+  int _uploadGeneration = 0;
   bool _uploading = false;
   bool _disposed = false;
 
@@ -236,7 +237,7 @@ class StatePacker {
   void scheduleUpload(
     void Function() onUploaded, {
     required Float32List uniforms,
-    String? sceneId,
+    required String sceneId,
     Uint8List? surfaceBytes,
     int surfaceWidth = 0,
     int surfaceHeight = 0,
@@ -265,7 +266,7 @@ class StatePacker {
   void scheduleSurfaceUpload(
     void Function() onUploaded, {
     required Float32List uniforms,
-    String? sceneId,
+    required String sceneId,
     Uint8List? surfaceBytes,
     int surfaceWidth = 0,
     int surfaceHeight = 0,
@@ -287,7 +288,7 @@ class StatePacker {
     Uint8List? stateBytes,
     int stateHeight,
     Float32List uniforms,
-    String? sceneId,
+    String sceneId,
     Uint8List? surfaceBytes,
     int surfaceWidth,
     int surfaceHeight,
@@ -328,7 +329,7 @@ class StatePacker {
   void _beginUpload(
     Uint8List? bytes,
     Float32List uniforms,
-    String? sceneId,
+    String sceneId,
     int height,
     Uint8List? surfaceBytes,
     int surfaceWidth,
@@ -336,11 +337,13 @@ class StatePacker {
     void Function() onUploaded,
   ) {
     _uploading = true;
+    final generation = _uploadGeneration;
     unawaited(
       _uploadAsync(
         bytes,
         uniforms,
         sceneId,
+        generation,
         height,
         surfaceBytes,
         surfaceWidth,
@@ -375,7 +378,8 @@ class StatePacker {
   Future<void> _uploadAsync(
     Uint8List? snapshotBytes,
     Float32List snapshotUniforms,
-    String? snapshotSceneId,
+    String snapshotSceneId,
+    int generation,
     int uploadHeight,
     Uint8List? surfaceBytes,
     int surfaceWidth,
@@ -404,7 +408,7 @@ class StatePacker {
       } else if (surfaceBytes != null && surfaceWidth > 0 && surfaceHeight > 0) {
         nextSurface = await _decodeRgba8(surfaceBytes, surfaceWidth, surfaceHeight);
       }
-      if (_disposed) {
+      if (_disposed || generation != _uploadGeneration) {
         nextState?.dispose();
         nextSurface?.dispose();
         return;
@@ -424,8 +428,8 @@ class StatePacker {
       _uploading = false;
       final pendingBytes = _pendingBytes;
       final pendingUniforms = _pendingUniforms;
-      if (!_disposed && pendingUniforms != null) {
-        final pendingSceneId = _pendingSceneId;
+      final pendingSceneId = _pendingSceneId;
+      if (!_disposed && pendingUniforms != null && pendingSceneId != null) {
         final height = _pendingHeight;
         final pendingSurf = _pendingSurfaceBytes;
         final pendingSW = _pendingSurfaceWidth;
@@ -452,12 +456,17 @@ class StatePacker {
     }
   }
 
-  void dispose() {
-    _disposed = true;
+  /// Invalidates uploaded and queued frame state (for example when hiding into
+  /// Cover Wall) so returning to the same scene waits for a fresh upload
+  /// instead of displaying a stale pre-Cover-Wall frame.
+  void clearVisualState() {
+    _uploadGeneration++;
     _pendingBytes = null;
     _pendingUniforms = null;
     _pendingSceneId = null;
     _pendingSurfaceBytes = null;
+    _pendingSurfaceWidth = 0;
+    _pendingSurfaceHeight = 0;
     _pendingOnUploaded = null;
     _currentImage?.dispose();
     _currentImage = null;
@@ -465,5 +474,10 @@ class StatePacker {
     _currentSurface = null;
     _currentUniforms = null;
     _currentSceneId = null;
+  }
+
+  void dispose() {
+    _disposed = true;
+    clearVisualState();
   }
 }

@@ -53,7 +53,11 @@ void main() {
       var uploaded = Completer<void>();
       packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
       final first = _uniforms(1);
-      packer.scheduleUpload(uploaded.complete, uniforms: first);
+      packer.scheduleUpload(
+        uploaded.complete,
+        uniforms: first,
+        sceneId: 'scene_a',
+      );
       // The packer keeps its own copy.
       first[kSceneFrameFloats] = 99;
 
@@ -64,7 +68,11 @@ void main() {
       // A later frame uploads; until it lands, the first frame's pair stays.
       uploaded = Completer<void>();
       packer.writeFrame(spectrum: const [], waveform: const [], customState: [3]);
-      packer.scheduleUpload(uploaded.complete, uniforms: _uniforms(3));
+      packer.scheduleUpload(
+        uploaded.complete,
+        uniforms: _uniforms(3),
+        sceneId: 'scene_a',
+      );
       expect(packer.uniforms![kSceneFrameFloats], 1);
       await uploaded.future;
       expect(await _firstStateFloat(packer.image!), 3);
@@ -83,11 +91,19 @@ void main() {
     final first = Completer<void>();
     final second = Completer<void>();
     packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
-    packer.scheduleUpload(first.complete, uniforms: _uniforms(1));
+    packer.scheduleUpload(
+      first.complete,
+      uniforms: _uniforms(1),
+      sceneId: 'scene_a',
+    );
 
     // Frame 2 arrives while frame 1 uploads: it is kept, not dropped.
     packer.writeFrame(spectrum: const [], waveform: const [], customState: [2]);
-    packer.scheduleUpload(second.complete, uniforms: _uniforms(2));
+    packer.scheduleUpload(
+      second.complete,
+      uniforms: _uniforms(2),
+      sceneId: 'scene_a',
+    );
     expect(packer.uniforms, isNull);
 
     await first.future;
@@ -109,12 +125,20 @@ void main() {
     final first = Completer<void>();
     final last = Completer<void>();
     packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
-    packer.scheduleUpload(first.complete, uniforms: _uniforms(1));
+    packer.scheduleUpload(
+      first.complete,
+      uniforms: _uniforms(1),
+      sceneId: 'scene_a',
+    );
 
     packer.writeFrame(spectrum: const [], waveform: const [], customState: [2]);
-    packer.scheduleUpload(() {}, uniforms: _uniforms(2));
+    packer.scheduleUpload(() {}, uniforms: _uniforms(2), sceneId: 'scene_a');
     packer.writeFrame(spectrum: const [], waveform: const [], customState: [3]);
-    packer.scheduleUpload(last.complete, uniforms: _uniforms(3));
+    packer.scheduleUpload(
+      last.complete,
+      uniforms: _uniforms(3),
+      sceneId: 'scene_a',
+    );
 
     await first.future;
     await last.future.timeout(const Duration(seconds: 5));
@@ -133,6 +157,7 @@ void main() {
     packer.scheduleSurfaceUpload(
       uploaded.complete,
       uniforms: _uniforms(7),
+      sceneId: 'city_craft',
       surfaceBytes: _surfaceBytes(11),
       surfaceWidth: 2,
       surfaceHeight: 2,
@@ -156,6 +181,7 @@ void main() {
     packer.scheduleSurfaceUpload(
       first.complete,
       uniforms: _uniforms(1),
+      sceneId: 'city_craft',
       surfaceBytes: _surfaceBytes(11),
       surfaceWidth: 2,
       surfaceHeight: 2,
@@ -163,6 +189,7 @@ void main() {
     packer.scheduleSurfaceUpload(
       second.complete,
       uniforms: _uniforms(2),
+      sceneId: 'city_craft',
       surfaceBytes: _surfaceBytes(22),
       surfaceWidth: 2,
       surfaceHeight: 2,
@@ -186,7 +213,11 @@ void main() {
 
     final stateUploaded = Completer<void>();
     packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
-    packer.scheduleUpload(stateUploaded.complete, uniforms: _uniforms(1));
+    packer.scheduleUpload(
+      stateUploaded.complete,
+      uniforms: _uniforms(1),
+      sceneId: 'armillary',
+    );
     await stateUploaded.future;
     expect(packer.image, isNotNull);
 
@@ -194,6 +225,7 @@ void main() {
     packer.scheduleSurfaceUpload(
       surfaceUploaded.complete,
       uniforms: _uniforms(2),
+      sceneId: 'city_craft',
       surfaceBytes: _surfaceBytes(33),
       surfaceWidth: 2,
       surfaceHeight: 2,
@@ -211,7 +243,11 @@ void main() {
     addTearDown(packer.dispose);
 
     final uploaded = Completer<void>();
-    packer.scheduleSurfaceUpload(uploaded.complete, uniforms: _uniforms(5));
+    packer.scheduleSurfaceUpload(
+      uploaded.complete,
+      uniforms: _uniforms(5),
+      sceneId: 'city_craft',
+    );
     await uploaded.future.timeout(const Duration(seconds: 5));
     expect(packer.image, isNull);
     expect(packer.surfaceImage, isNull);
@@ -314,4 +350,55 @@ void main() {
       );
     }
   });
+
+  test(
+    'clearVisualState invalidates uploaded state and discards in-flight uploads',
+    () async {
+      final packer = StatePacker();
+      addTearDown(packer.dispose);
+
+      final first = Completer<void>();
+      packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
+      packer.scheduleUpload(
+        first.complete,
+        uniforms: _uniforms(1),
+        sceneId: 'armillary',
+      );
+      await first.future;
+      expect(packer.sceneId, 'armillary');
+      expect(packer.image, isNotNull);
+
+      // Kick off a second upload and immediately clear visual state (Cover Wall).
+      var staleCallbackFired = false;
+      packer.writeFrame(spectrum: const [], waveform: const [], customState: [2]);
+      packer.scheduleUpload(
+        () => staleCallbackFired = true,
+        uniforms: _uniforms(2),
+        sceneId: 'armillary',
+      );
+      packer.clearVisualState();
+      expect(packer.sceneId, isNull);
+      expect(packer.image, isNull);
+      expect(packer.uniforms, isNull);
+
+      // Let the discarded in-flight decode finish; it must not repopulate state.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(staleCallbackFired, isFalse);
+      expect(packer.sceneId, isNull);
+      expect(packer.image, isNull);
+      expect(packer.uniforms, isNull);
+
+      // Returning to the same scene afterward uploads cleanly.
+      final resumed = Completer<void>();
+      packer.writeFrame(spectrum: const [], waveform: const [], customState: [9]);
+      packer.scheduleUpload(
+        resumed.complete,
+        uniforms: _uniforms(9),
+        sceneId: 'armillary',
+      );
+      await resumed.future;
+      expect(packer.sceneId, 'armillary');
+      expect(await _firstStateFloat(packer.image!), 9);
+    },
+  );
 }

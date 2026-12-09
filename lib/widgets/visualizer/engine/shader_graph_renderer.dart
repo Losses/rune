@@ -19,6 +19,10 @@ const String kBloomShaderAsset = 'lib/shaders/visualizer/bloom_pass.frag';
 const String kBloomUpShaderAsset = 'lib/shaders/visualizer/bloom_up.frag';
 const String kCompositeShaderAsset = 'lib/shaders/visualizer/composite.frag';
 
+/// Default upper bound for loading a single shader asset before recording it as
+/// failed so a stalled asset load cannot leave the renderer wedged forever.
+const Duration kDefaultShaderLoadTimeout = Duration(seconds: 30);
+
 /// The composite pass's fade (`KIND_FADE` in `visualizer/src/transition.rs`).
 const int _kTransitionFade = 0;
 
@@ -144,12 +148,24 @@ class ShaderGraphRenderer {
     required this.onFrameReady,
     required this.onPerfStats,
     this.onShaderError,
+    this.shaderLoadTimeout = kDefaultShaderLoadTimeout,
+    this.loadProgram,
     TierFramePace? pace,
   }) : _pace = pace ?? TierFramePace.shared;
 
   final void Function(double aspect) onFrameReady;
   final void Function(VisualizerPerfStats stats) onPerfStats;
+
+  /// Invoked once when a shader asset fails to load or times out, receiving the
+  /// failing asset path and human-readable error message.
   final void Function(String assetPath, String message)? onShaderError;
+
+  /// Maximum time to wait for a single shader asset load before marking it as
+  /// failed.
+  final Duration shaderLoadTimeout;
+
+  /// Optional shader loader override (defaults to [ui.FragmentProgram.fromAsset]).
+  final Future<ui.FragmentProgram> Function(String assetPath)? loadProgram;
 
   final StatePacker _statePacker = StatePacker();
   final SceneUniforms _sceneUniforms = SceneUniforms();
@@ -1278,8 +1294,9 @@ class ShaderGraphRenderer {
     }
     _loadingPrograms.add(assetPath);
     try {
-      final loader = debugLoadProgram ?? ui.FragmentProgram.fromAsset;
-      final prog = await loader(assetPath);
+      final loader =
+          debugLoadProgram ?? loadProgram ?? ui.FragmentProgram.fromAsset;
+      final prog = await loader(assetPath).timeout(shaderLoadTimeout);
       if (!_disposed) {
         _programs[assetPath] = prog;
       }
@@ -1333,6 +1350,7 @@ class ShaderGraphRenderer {
     _drawnKey = null;
     _packedFrameIndex = null;
     _packedSceneId = null;
+    _statePacker.clearVisualState();
     resetBuffers();
   }
 

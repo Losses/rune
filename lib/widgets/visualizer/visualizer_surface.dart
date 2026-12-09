@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
+import 'package:rinf/rinf.dart';
 
 import '../../bindings/bindings.dart';
 import '../../providers/visualizer_scenes.dart';
@@ -87,28 +89,64 @@ class VisualizerVisibilityCoordinator {
 
 /// Reconciles engine status errors and shader load failures onto
 /// [VisualizerController.problem] so periodic status polls cannot clobber a
-/// shader error and switching to a working scene clears it.
+/// shader error and switching to a working scene or Cover Wall clears it.
 class VisualizerProblemCoordinator {
+  /// Creates a coordinator that publishes reconciled errors to [controller].
   VisualizerProblemCoordinator(this.controller);
 
+  /// The controller whose `problem` and `waiting` notifiers are updated.
   final VisualizerController controller;
   String? _engineError;
   String? _shaderError;
+  SceneSpec? _activeSpec;
+  VisualizerTier _activeTier = VisualizerTier.t2;
 
+  /// Sets or clears the latest error reported by the Rust visualizer engine.
   void setEngineError(String? error) {
     if (_engineError == error) return;
     _engineError = error;
     _sync();
   }
 
+  /// Sets or clears the active scene's shader load error.
   void setShaderError(String? error) {
     if (_shaderError == error) return;
     _shaderError = error;
     _sync();
   }
 
+  /// Records the active [spec] and [tier] (or `null` [spec] when Cover Wall is
+  /// active) and updates the shader error from [renderer].
+  void syncActiveScene(
+    ShaderGraphRenderer renderer, {
+    required SceneSpec? spec,
+    required VisualizerTier tier,
+  }) {
+    _activeSpec = spec;
+    _activeTier = tier;
+    setShaderError(
+      spec == null ? null : renderer.sceneError(spec, tier: tier),
+    );
+  }
+
+  /// Refreshes the shader error from [renderer] for the currently active scene
+  /// and tier, leaving the shader error cleared when no scene is active.
+  void handleShaderError(ShaderGraphRenderer renderer) {
+    final spec = _activeSpec;
+    setShaderError(
+      spec == null ? null : renderer.sceneError(spec, tier: _activeTier),
+    );
+  }
+
   void _sync() {
-    final error = _engineError ?? _shaderError;
+    final String? error;
+    if (_engineError != null &&
+        _shaderError != null &&
+        _engineError != _shaderError) {
+      error = '$_engineError\n$_shaderError';
+    } else {
+      error = _engineError ?? _shaderError;
+    }
     controller.problem.value = error;
     if (error != null) controller.stopWaiting();
   }
@@ -119,12 +157,36 @@ class VisualizerProblemCoordinator {
 class VisualizerSurface extends StatefulWidget {
   final VisualizerController controller;
 
+  /// Optional test hook overriding shader asset loading on the internal
+  /// [ShaderGraphRenderer].
+  @visibleForTesting
+  final Future<ui.FragmentProgram> Function(String assetPath)? debugLoadProgram;
+
+  /// Optional test hook overriding the incoming visualizer frame stream.
+  @visibleForTesting
+  final Stream<RustSignalPack<VisualizerFrameSignal>>? debugFrameStream;
+
+  /// Optional test hook overriding the visibility coordinator.
+  @visibleForTesting
+  final VisualizerVisibilityCoordinator? debugVisibilityCoordinator;
+
+  /// Optional test hook intercepting outbound Rust requests without FFI.
+  @visibleForTesting
+  final void Function(Object request)? debugSendSignal;
+
   /// The surfaces mounted right now. The visualizer engine has one PCM tap: a
   /// surface starts and stops it, and the desktop assistant's groove starts it only
   /// while none is mounted (see `AssistantGroove`).
   static int active = 0;
 
-  const VisualizerSurface({super.key, required this.controller});
+  const VisualizerSurface({
+    super.key,
+    required this.controller,
+    @visibleForTesting this.debugLoadProgram,
+    @visibleForTesting this.debugFrameStream,
+    @visibleForTesting this.debugVisibilityCoordinator,
+    @visibleForTesting this.debugSendSignal,
+  });
 
   @override
   State<VisualizerSurface> createState() => _VisualizerSurfaceState();
@@ -134,6 +196,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final VisualizerScenesProvider _scenes;
   late final VisualizerTierProvider _tierProvider;
+  late final VisualizerVisibilityCoordinator _visibility;
   late final ShaderGraphRenderer _renderer;
   late final Ticker _ticker;
   final _sleep = TierTickerSleep();
@@ -170,6 +233,8 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     VisualizerSurface.active += 1;
     _scenes = context.read<VisualizerScenesProvider>();
     _tierProvider = context.read<VisualizerTierProvider>();
+    _visibility =
+        widget.debugVisibilityCoordinator ?? VisualizerVisibilityCoordinator();
     _problems = VisualizerProblemCoordinator(_controller);
     _controller.attach(resumesScene: _scenes.resumesScene);
 
@@ -191,13 +256,16 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       },
       onShaderError: (_, _) {
         if (_disposed) return;
-        _syncActiveShaderError();
+        _problems.handleShaderError(_renderer);
       },
+      loadProgram: widget.debugLoadProgram,
     );
     _controller.livePainter = _renderer.paintComposite;
 
     _ticker = createTicker(_onTick);
-    _frameSub = VisualizerFrameSignal.rustSignalStream.listen((signal) {
+    final frameStream =
+        widget.debugFrameStream ?? VisualizerFrameSignal.rustSignalStream;
+    _frameSub = frameStream.listen((signal) {
       if (_disposed) return;
       if (signal.message.isCoverWall) {
         _clearToCoverWall();
@@ -209,7 +277,11 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
         _sceneRendered = false;
-        _syncActiveShaderError(spec: spec, tier: _tierProvider.effectiveTier);
+        _problems.syncActiveScene(
+          _renderer,
+          spec: spec,
+          tier: _tierProvider.effectiveTier,
+        );
         _scenes.markScenePending(
           _controller.scenePath.value ?? 'builtin:${spec.displayName}',
         );
@@ -252,13 +324,13 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       WidgetsBinding.instance.lifecycleState,
     );
     _visible = windowVisible;
-    VisualizerVisibilityCoordinator().registerSurface(
-      windowVisible: windowVisible,
-    );
-    _statusTimer = Timer.periodic(
-      const Duration(milliseconds: 250),
-      (_) => _pollStatus(),
-    );
+    _visibility.registerSurface(windowVisible: windowVisible);
+    if (widget.debugSendSignal == null) {
+      _statusTimer = Timer.periodic(
+        const Duration(milliseconds: 250),
+        (_) => _pollStatus(),
+      );
+    }
   }
 
   void _clearToCoverWall() {
@@ -266,7 +338,11 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _latestSurfaceBytes = null;
     _preparedSceneId = null;
     _sceneRendered = false;
-    _problems.setShaderError(null);
+    _problems.syncActiveScene(
+      _renderer,
+      spec: null,
+      tier: _tierProvider.effectiveTier,
+    );
     _renderer.clearVisualState();
     final changed =
         _hasFrame.value ||
@@ -294,7 +370,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (_viewportSize.width < 2 || _viewportSize.height < 2) return;
     final spec = SceneRegistry.byName(frame.sceneName);
     final profile = _tierProvider.profile;
-    _syncActiveShaderError(spec: spec, tier: profile.tier);
+    _problems.syncActiveScene(_renderer, spec: spec, tier: profile.tier);
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
     _renderer.renderFrame(
       spec: spec,
@@ -321,7 +397,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     final argb = accent.hexValue;
     if (_accent == argb) return;
     _accent = argb;
-    SetVisualizerAccentRequest(argb: argb).sendSignalToRust();
+    final request = SetVisualizerAccentRequest(argb: argb);
+    if (widget.debugSendSignal != null) {
+      widget.debugSendSignal!(request);
+    } else {
+      request.sendSignalToRust();
+    }
   }
 
   void _syncViewport(Size size, double pixelRatio, VisualizerTier tier) {
@@ -345,12 +426,17 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _sentQuality = quality;
     _sentTier = tier;
     _sentSceneId = spec.id;
-    SetVisualizerViewportRequest(
+    final request = SetVisualizerViewportRequest(
       width: width,
       height: height,
       quality: quality,
       tier: tier.wireTier,
-    ).sendSignalToRust();
+    );
+    if (widget.debugSendSignal != null) {
+      widget.debugSendSignal!(request);
+    } else {
+      request.sendSignalToRust();
+    }
   }
 
   @override
@@ -369,14 +455,14 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     final visible = _isLifecycleVisible(state);
     if (_visible == visible) return;
     _visible = visible;
-    VisualizerVisibilityCoordinator().setMainWindowVisibility(visible);
+    _visibility.setMainWindowVisibility(visible);
   }
 
   @override
   void dispose() {
     _disposed = true;
     VisualizerSurface.active -= 1;
-    VisualizerVisibilityCoordinator().unregisterSurface();
+    _visibility.unregisterSurface();
     WidgetsBinding.instance.removeObserver(this);
     _sleep.cancel();
     _ticker.stop();
@@ -399,7 +485,12 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     });
 
     if (_started) {
-      StopVisualizerRequest().sendSignalToRust();
+      final request = StopVisualizerRequest();
+      if (widget.debugSendSignal != null) {
+        widget.debugSendSignal!(request);
+      } else {
+        request.sendSignalToRust();
+      }
     }
     super.dispose();
   }
@@ -409,15 +500,29 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _started = true;
 
     try {
-      await _scenes.refresh();
+      if (widget.debugSendSignal == null) {
+        await _scenes.refresh();
+      }
       if (_disposed) return;
+      final defaultScene = SceneRegistry.defaultScene;
+      _preparedSceneId = defaultScene.id;
+      _problems.syncActiveScene(
+        _renderer,
+        spec: defaultScene,
+        tier: _tierProvider.effectiveTier,
+      );
       unawaited(
         _renderer.prepareScene(
-          SceneRegistry.defaultScene,
+          defaultScene,
           tier: _tierProvider.effectiveTier,
         ),
       );
-      StartVisualizerRequest(fps: _engineTickFps).sendSignalToRust();
+      final request = StartVisualizerRequest(fps: _engineTickFps);
+      if (widget.debugSendSignal != null) {
+        widget.debugSendSignal!(request);
+      } else {
+        request.sendSignalToRust();
+      }
       if (!_ticker.isActive && !_disposed) {
         unawaited(_ticker.start());
       }
@@ -425,20 +530,6 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       error$('Failed to start the visualizer: $e');
       _problems.setEngineError(e.toString());
     }
-  }
-
-  void _syncActiveShaderError({SceneSpec? spec, VisualizerTier? tier}) {
-    final activeSpec =
-        spec ??
-        (_latestFrame != null
-            ? SceneRegistry.byName(_latestFrame!.sceneName)
-            : (_preparedSceneId != null
-                  ? SceneRegistry.byName(_preparedSceneId!)
-                  : SceneRegistry.defaultScene));
-    final activeTier = tier ?? _tierProvider.effectiveTier;
-    _problems.setShaderError(
-      _renderer.sceneError(activeSpec, tier: activeTier),
-    );
   }
 
   void _updateLabel(VisualizerStatusResponse status) {
