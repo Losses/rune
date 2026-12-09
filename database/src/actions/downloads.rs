@@ -35,6 +35,8 @@ fn invalid(detail: &str) -> anyhow::Error {
 pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
     use crate::actions::mixes::QueryOperator;
     let mut selects = false;
+    let mut has_recommend = false;
+    let mut has_semantic = false;
     for (operator, parameter) in queries {
         match QueryOperator::parse(operator, parameter).map_err(ExpectedError::from)? {
             QueryOperator::LibAll(value) | QueryOperator::LibQueue(value) => selects |= value,
@@ -73,8 +75,39 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
             }
             QueryOperator::FilterLiked(_)
             | QueryOperator::FilterAnalyzed(_)
-            | QueryOperator::FilterWithCoverArt(_)
-            | QueryOperator::PipeRecommend(_) => selects = true,
+            | QueryOperator::FilterWithCoverArt(_) => selects = true,
+            QueryOperator::PipeRecommend(_) => {
+                selects = true;
+                has_recommend = true;
+            }
+            QueryOperator::FilterTone(ref p) => {
+                semantic_tone::SemanticToneMixOp::FilterTone
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+                has_semantic = true;
+            }
+            QueryOperator::FilterTag(ref p) => {
+                semantic_tone::SemanticToneMixOp::FilterTag
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+                has_semantic = true;
+            }
+            QueryOperator::PipeSemanticTone(ref p) => {
+                semantic_tone::SemanticToneMixOp::PipeSemanticTone
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+                has_semantic = true;
+            }
+            QueryOperator::PipeSemanticDsl(ref p) => {
+                semantic_tone::SemanticToneMixOp::PipeSemanticDsl
+                    .parse_to_dsl(p)
+                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+                selects = true;
+                has_semantic = true;
+            }
             QueryOperator::SortTrackNumber(_)
             | QueryOperator::SortLastModified(_)
             | QueryOperator::SortDuration(_)
@@ -82,6 +115,11 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
             | QueryOperator::SortSkipped(_)
             | QueryOperator::PipeLimit(_) => {}
         }
+    }
+    if has_recommend && has_semantic {
+        return Err(invalid(
+            "pipe::recommend cannot be combined with Semantic Tone clauses",
+        ));
     }
     if !selects {
         return Err(invalid("offline query has no selection"));

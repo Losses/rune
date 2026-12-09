@@ -7,13 +7,17 @@ use database::{
             get_metadata_summary_by_file_ids, scan_audio_library,
         },
         search::search_for,
+        semantic_tone::{
+            analyze_library_semantic_tone, query_semantic_tone_dsl, recommend_semantic_tone_knn,
+        },
     },
     connection::{check_storage_mode, connect_main_db, connect_recommendation_db},
     library_registry::{LibraryRegistry, resolve_library},
 };
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
-use std::time::Duration;
+use semantic_tone::BatchTopKSae;
+use std::time::{Duration, Instant};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -150,6 +154,65 @@ enum Commands {
         /// The number of results to retrieve per collection type
         #[arg(short, long, default_value_t = 10)]
         num: usize,
+    },
+
+    /// Semantic Tone native-Rust analysis, Tone+Operator DSL querying, and calibrated k-NN
+    SemanticTone {
+        #[command(subcommand)]
+        action: SemanticToneCommands,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::enum_variant_names)]
+enum SemanticToneCommands {
+    /// Analyze all verified library tracks into local-only `media_analysis_semantic_tone`
+    Analyze {
+        /// Path to trained `RNST0001` Semantic Tone student binary (`.bin` with sibling `.meta.json`)
+        #[arg(long)]
+        model: PathBuf,
+    },
+    /// Query library tracks using a Semantic Tone Tone+Operator DSL expression
+    Query {
+        /// Semantic Tone DSL expression, e.g. `AND(CHANNEL("night"), RANGE(bpm, 65, 115))`
+        #[arg(long)]
+        dsl: String,
+        /// Minimum DSL score threshold
+        #[arg(long, default_value_t = 0.0)]
+        min_score: f64,
+        /// Maximum number of results
+        #[arg(short, long, default_value_t = 10)]
+        num: usize,
+    },
+    /// Recommend similar tracks via calibrated 64-D L2-normalized embedding k-NN
+    Recommend {
+        /// Seed `media_files.id`
+        #[arg(short, long)]
+        item_id: i32,
+        /// Number of recommendations
+        #[arg(short, long, default_value_t = 10)]
+        num: usize,
+    },
+    /// Inspect top-k active BatchTopK SAE concepts and run native Rust steering
+    SaeSteer {
+        /// Path to BatchTopK SAE `.safetensors` file (FP16 or FP32)
+        #[arg(long)]
+        sae: PathBuf,
+        /// Optional path to raw little-endian `f32` `512-D` CLAP embedding (uses deterministic test vector if omitted)
+        #[arg(long)]
+        embedding_f32: Option<PathBuf>,
+        /// Optional comma-separated concept slider edits `atom_idx:delta` (e.g. `123:0.5,456:-0.2`)
+        #[arg(long, default_value = "")]
+        steer: String,
+        /// Optional `TopK` sparsity (defaults to safetensors metadata `top_k`)
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Use `JumpReLU` threshold mode instead of `TopK`
+        #[arg(long, default_value_t = false)]
+        jumprelu: bool,
+        /// Include full `512-D` `x_hat` and `steered_embedding` arrays in JSON output
+        #[arg(long, default_value_t = false)]
+        emit_vector: bool,
     },
 }
 
@@ -509,6 +572,179 @@ async fn main() {
             }
             Err(e) => {
                 error!("Search failed: {e}");
+            }
+        },
+        Commands::SemanticTone { action } => match action {
+            SemanticToneCommands::Analyze { model } => {
+                match analyze_library_semantic_tone(&fsio, &main_db, &canonicalized_path, model)
+                    .await
+                {
+                    Ok(summary) => {
+                        println!(
+                            "{{\"analyzed\":{},\"skipped\":{},\"failed\":{},\"input_dim\":{},\"model_sha256\":\"{}\"}}",
+                            summary.analyzed,
+                            summary.skipped,
+                            summary.failed,
+                            summary.input_dim,
+                            summary.model_sha256
+                        );
+                    }
+                    Err(e) => {
+                        error!("Semantic Tone analysis failed: {e:#}");
+                        std_process::exit(1);
+                    }
+                }
+            }
+            SemanticToneCommands::Query {
+                dsl,
+                min_score,
+                num,
+            } => match query_semantic_tone_dsl(&main_db, dsl, *min_score, *num).await {
+                Ok(hits) => {
+                    let items: Vec<String> = hits
+                        .into_iter()
+                        .map(|(id, score)| format!("{{\"file_id\":{id},\"score\":{score:.6}}}"))
+                        .collect();
+                    println!("[{}]", items.join(","));
+                }
+                Err(e) => {
+                    error!("Semantic Tone DSL query failed: {e:#}");
+                    std_process::exit(1);
+                }
+            },
+            SemanticToneCommands::Recommend { item_id, num } => {
+                match recommend_semantic_tone_knn(&main_db, *item_id, *num, true).await {
+                    Ok(hits) => {
+                        let items: Vec<String> = hits
+                            .into_iter()
+                            .map(|(id, dist)| {
+                                format!("{{\"file_id\":{id},\"distance\":{dist:.6}}}")
+                            })
+                            .collect();
+                        println!("[{}]", items.join(","));
+                    }
+                    Err(e) => {
+                        error!("Semantic Tone recommendation failed: {e:#}");
+                        std_process::exit(1);
+                    }
+                }
+            }
+            SemanticToneCommands::SaeSteer {
+                sae,
+                embedding_f32,
+                steer,
+                top_k,
+                jumprelu,
+                emit_vector,
+            } => {
+                let model = match BatchTopKSae::load_from_safetensors(sae) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        error!("Failed to load BatchTopK SAE: {e}");
+                        std_process::exit(1);
+                    }
+                };
+
+                let x_raw: Vec<f32> = if let Some(emb_path) = embedding_f32 {
+                    let bytes = match fs::read(emb_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            error!("Failed to read embedding file: {e}");
+                            std_process::exit(1);
+                        }
+                    };
+                    if bytes.len() != model.act_size() * 4 {
+                        error!(
+                            "Expected {} bytes ({} f32s), got {} bytes",
+                            model.act_size() * 4,
+                            model.act_size(),
+                            bytes.len()
+                        );
+                        std_process::exit(1);
+                    }
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect()
+                } else {
+                    (0..model.act_size())
+                        .map(|i| ((i as f32) * 0.13).sin())
+                        .collect()
+                };
+
+                let t_enc = Instant::now();
+                let fwd = if *jumprelu {
+                    model.forward_jumprelu(&x_raw, None)
+                } else {
+                    model.forward_topk(&x_raw, *top_k)
+                };
+                let enc_us = t_enc.elapsed().as_secs_f64() * 1e6;
+                let fwd = match fwd {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("SAE forward failed: {e}");
+                        std_process::exit(1);
+                    }
+                };
+                let recon_cos: f32 = fwd
+                    .x_hat
+                    .iter()
+                    .zip(fwd.x_norm.iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
+
+                let mut edits: Vec<(usize, f32)> = Vec::new();
+                for part in steer.split(',').filter(|s| !s.trim().is_empty()) {
+                    let Some((idx_s, delta_s)) = part.split_once(':') else {
+                        error!("Invalid --steer item '{part}', expected atom_idx:delta");
+                        std_process::exit(1);
+                    };
+                    let idx = match idx_s.trim().parse::<usize>() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("Invalid atom index '{idx_s}': {e}");
+                            std_process::exit(1);
+                        }
+                    };
+                    let delta = match delta_s.trim().parse::<f32>() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("Invalid delta '{delta_s}': {e}");
+                            std_process::exit(1);
+                        }
+                    };
+                    edits.push((idx, delta));
+                }
+
+                let t_steer = Instant::now();
+                let steered = match model.steer_sparse_concepts(&x_raw, &edits, *top_k) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error!("SAE steering failed: {e}");
+                        std_process::exit(1);
+                    }
+                };
+                let steer_us = t_steer.elapsed().as_secs_f64() * 1e6;
+
+                let mut payload = serde_json::json!({
+                    "run_id": model.run_id,
+                    "encoder_name": model.encoder_name,
+                    "act_size": model.act_size(),
+                    "dict_size": model.dict_size(),
+                    "mode": if *jumprelu { "jumprelu" } else { "topk" },
+                    "recon_cos": recon_cos,
+                    "encode_us": enc_us,
+                    "steer_us": steer_us,
+                    "active_atoms": fwd.active_atoms,
+                    "steered_atoms": steered.active_atoms,
+                });
+                if *emit_vector {
+                    payload["x_hat"] = serde_json::json!(fwd.x_hat);
+                    payload["steered_embedding"] = serde_json::json!(steered.steered_embedding);
+                }
+                println!("{payload}");
             }
         },
     }
