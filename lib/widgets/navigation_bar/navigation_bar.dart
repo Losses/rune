@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
@@ -228,6 +229,11 @@ class NavigationBarState extends State<NavigationBar> {
         );
 
         final isSearch = path == '/search';
+        final bool isAndroid =
+            !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+        final double topOffset = isAndroid
+            ? keptClear.top
+            : -44 + keptClear.top;
 
         return Stack(
           children: [
@@ -235,7 +241,7 @@ class NavigationBarState extends State<NavigationBar> {
               // The titles keep their place under the status bar, the links
               // keep clear of the sides.
               Transform.translate(
-                offset: Offset(0, -44 + keptClear.top),
+                offset: Offset(0, topOffset),
                 child: Padding(
                   padding: EdgeInsets.only(
                     left:

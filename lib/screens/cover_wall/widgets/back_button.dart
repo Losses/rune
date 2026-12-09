@@ -1,4 +1,5 @@
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../../widgets/ax_reveal/ax_reveal.dart';
@@ -13,10 +14,15 @@ class BackButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isTouchPlatform =
+        !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS);
+
     return SmallerOrEqualTo(
       deviceType: DeviceType.mobile,
       builder: (_, isTrue) {
-        if (!isTrue) return Container();
+        if (!isTrue && !isTouchPlatform) return Container();
 
         return SafeArea(
           right: false,
