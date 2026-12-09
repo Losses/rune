@@ -11,6 +11,7 @@ import '../../providers/visualizer_tier.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/color_brightness.dart';
 import '../../utils/rune_log.dart';
+import 'engine/scene_spec.dart';
 import 'engine/scenes/scene_registry.dart';
 import 'engine/shader_graph_renderer.dart';
 import 'engine/tier_frame_pace.dart';
@@ -84,6 +85,35 @@ class VisualizerVisibilityCoordinator {
   }
 }
 
+/// Reconciles engine status errors and shader load failures onto
+/// [VisualizerController.problem] so periodic status polls cannot clobber a
+/// shader error and switching to a working scene clears it.
+class VisualizerProblemCoordinator {
+  VisualizerProblemCoordinator(this.controller);
+
+  final VisualizerController controller;
+  String? _engineError;
+  String? _shaderError;
+
+  void setEngineError(String? error) {
+    if (_engineError == error) return;
+    _engineError = error;
+    _sync();
+  }
+
+  void setShaderError(String? error) {
+    if (_shaderError == error) return;
+    _shaderError = error;
+    _sync();
+  }
+
+  void _sync() {
+    final error = _engineError ?? _shaderError;
+    controller.problem.value = error;
+    if (error != null) controller.stopWaiting();
+  }
+}
+
 /// The visualizer surface, executing declarative GLSL scene graphs via
 /// Flutter's [FragmentProgram] pipeline inside the active [VisualizerTier].
 class VisualizerSurface extends StatefulWidget {
@@ -125,6 +155,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
   VisualizerTier? _sentTier;
   String? _sentSceneId;
   String? _preparedSceneId;
+  late final VisualizerProblemCoordinator _problems;
   // Whether the prepared scene has drawn a frame this run. Reset on a scene
   // switch; the startup hang guard clears its pending marker once this is set.
   bool _sceneRendered = false;
@@ -139,6 +170,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     VisualizerSurface.active += 1;
     _scenes = context.read<VisualizerScenesProvider>();
     _tierProvider = context.read<VisualizerTierProvider>();
+    _problems = VisualizerProblemCoordinator(_controller);
     _controller.attach(resumesScene: _scenes.resumesScene);
 
     _renderer = ShaderGraphRenderer(
@@ -157,6 +189,10 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
         if (_disposed) return;
         _tierProvider.updatePerfStats(stats);
       },
+      onShaderError: (_, _) {
+        if (_disposed) return;
+        _syncActiveShaderError();
+      },
     );
     _controller.livePainter = _renderer.paintComposite;
 
@@ -173,6 +209,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       if (_preparedSceneId != spec.id) {
         _preparedSceneId = spec.id;
         _sceneRendered = false;
+        _syncActiveShaderError(spec: spec, tier: _tierProvider.effectiveTier);
         _scenes.markScenePending(
           _controller.scenePath.value ?? 'builtin:${spec.displayName}',
         );
@@ -229,6 +266,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     _latestSurfaceBytes = null;
     _preparedSceneId = null;
     _sceneRendered = false;
+    _problems.setShaderError(null);
     _renderer.clearVisualState();
     final changed =
         _hasFrame.value ||
@@ -256,6 +294,7 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
     if (_viewportSize.width < 2 || _viewportSize.height < 2) return;
     final spec = SceneRegistry.byName(frame.sceneName);
     final profile = _tierProvider.profile;
+    _syncActiveShaderError(spec: spec, tier: profile.tier);
     final frameTime = SchedulerBinding.instance.currentFrameTimeStamp;
     _renderer.renderFrame(
       spec: spec,
@@ -384,15 +423,26 @@ class _VisualizerSurfaceState extends State<VisualizerSurface>
       }
     } catch (e) {
       error$('Failed to start the visualizer: $e');
-      _controller.problem.value = e.toString();
-      _controller.stopWaiting();
+      _problems.setEngineError(e.toString());
     }
   }
 
+  void _syncActiveShaderError({SceneSpec? spec, VisualizerTier? tier}) {
+    final activeSpec =
+        spec ??
+        (_latestFrame != null
+            ? SceneRegistry.byName(_latestFrame!.sceneName)
+            : (_preparedSceneId != null
+                  ? SceneRegistry.byName(_preparedSceneId!)
+                  : SceneRegistry.defaultScene));
+    final activeTier = tier ?? _tierProvider.effectiveTier;
+    _problems.setShaderError(
+      _renderer.sceneError(activeSpec, tier: activeTier),
+    );
+  }
+
   void _updateLabel(VisualizerStatusResponse status) {
-    final error = status.lastError;
-    _controller.problem.value = error;
-    if (error != null) _controller.stopWaiting();
+    _problems.setEngineError(status.lastError);
   }
 
   Future<void> _pollStatus() async {

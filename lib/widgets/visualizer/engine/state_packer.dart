@@ -36,6 +36,7 @@ class StatePacker {
   ui.Image? _currentImage;
   ui.Image? _currentSurface;
   int _activeHeight = 32;
+  int _lastCustomStateLen = 0;
   bool _uploading = false;
   bool _disposed = false;
 
@@ -45,6 +46,7 @@ class StatePacker {
   /// uploads coalesce into it.
   Uint8List? _pendingBytes;
   Float32List? _pendingUniforms;
+  String? _pendingSceneId;
   int _pendingHeight = 0;
   Uint8List? _pendingSurfaceBytes;
   int _pendingSurfaceWidth = 0;
@@ -65,6 +67,11 @@ class StatePacker {
   /// after a camera cut, a new camera over old tile lists and object rows.
   Float32List? get uniforms => _currentUniforms;
   Float32List? _currentUniforms;
+
+  /// The identifier of the scene whose uploaded frame [image], [surfaceImage],
+  /// and [uniforms] currently hold, promoted atomically with them.
+  String? get sceneId => _currentSceneId;
+  String? _currentSceneId;
 
   /// Active power-of-two texture height computed from the latest frame's state size.
   int get activeHeight => _activeHeight;
@@ -211,6 +218,14 @@ class StatePacker {
       final row = kStateDataStartRow + (i >> 8);
       packCell(_bytes, col, row, customState[i]);
     }
+    // Zero any trailing custom-state floats written by a longer previous scene
+    // or frame so stale data cannot leak into the uploaded texture.
+    for (var i = stateCount; i < _lastCustomStateLen; i++) {
+      final col = i & 0xFF;
+      final row = kStateDataStartRow + (i >> 8);
+      packCell(_bytes, col, row, 0.0);
+    }
+    _lastCustomStateLen = stateCount;
   }
 
   /// Kick off an asynchronous RGBA8 texture upload carrying a copy of the
@@ -221,6 +236,7 @@ class StatePacker {
   void scheduleUpload(
     void Function() onUploaded, {
     required Float32List uniforms,
+    String? sceneId,
     Uint8List? surfaceBytes,
     int surfaceWidth = 0,
     int surfaceHeight = 0,
@@ -233,6 +249,7 @@ class StatePacker {
       copy,
       uploadHeight,
       uniforms,
+      sceneId,
       surfaceBytes,
       surfaceWidth,
       surfaceHeight,
@@ -248,6 +265,7 @@ class StatePacker {
   void scheduleSurfaceUpload(
     void Function() onUploaded, {
     required Float32List uniforms,
+    String? sceneId,
     Uint8List? surfaceBytes,
     int surfaceWidth = 0,
     int surfaceHeight = 0,
@@ -257,6 +275,7 @@ class StatePacker {
       null,
       0,
       uniforms,
+      sceneId,
       surfaceBytes,
       surfaceWidth,
       surfaceHeight,
@@ -268,6 +287,7 @@ class StatePacker {
     Uint8List? stateBytes,
     int stateHeight,
     Float32List uniforms,
+    String? sceneId,
     Uint8List? surfaceBytes,
     int surfaceWidth,
     int surfaceHeight,
@@ -285,6 +305,7 @@ class StatePacker {
     if (_uploading) {
       _pendingBytes = stateBytes;
       _pendingUniforms = uniformsCopy;
+      _pendingSceneId = sceneId;
       _pendingHeight = stateHeight;
       _pendingSurfaceBytes = surfacePayload;
       _pendingSurfaceWidth = sW;
@@ -295,6 +316,7 @@ class StatePacker {
     _beginUpload(
       stateBytes,
       uniformsCopy,
+      sceneId,
       stateHeight,
       surfacePayload,
       sW,
@@ -306,6 +328,7 @@ class StatePacker {
   void _beginUpload(
     Uint8List? bytes,
     Float32List uniforms,
+    String? sceneId,
     int height,
     Uint8List? surfaceBytes,
     int surfaceWidth,
@@ -317,6 +340,7 @@ class StatePacker {
       _uploadAsync(
         bytes,
         uniforms,
+        sceneId,
         height,
         surfaceBytes,
         surfaceWidth,
@@ -351,6 +375,7 @@ class StatePacker {
   Future<void> _uploadAsync(
     Uint8List? snapshotBytes,
     Float32List snapshotUniforms,
+    String? snapshotSceneId,
     int uploadHeight,
     Uint8List? surfaceBytes,
     int surfaceWidth,
@@ -389,6 +414,7 @@ class StatePacker {
       _currentImage = nextState;
       _currentSurface = nextSurface;
       _currentUniforms = snapshotUniforms;
+      _currentSceneId = snapshotSceneId;
       prevState?.dispose();
       prevSurface?.dispose();
       if (nextState != null) debugStateUploads++;
@@ -399,6 +425,7 @@ class StatePacker {
       final pendingBytes = _pendingBytes;
       final pendingUniforms = _pendingUniforms;
       if (!_disposed && pendingUniforms != null) {
+        final pendingSceneId = _pendingSceneId;
         final height = _pendingHeight;
         final pendingSurf = _pendingSurfaceBytes;
         final pendingSW = _pendingSurfaceWidth;
@@ -406,6 +433,7 @@ class StatePacker {
         final onPending = _pendingOnUploaded ?? () {};
         _pendingBytes = null;
         _pendingUniforms = null;
+        _pendingSceneId = null;
         _pendingSurfaceBytes = null;
         _pendingSurfaceWidth = 0;
         _pendingSurfaceHeight = 0;
@@ -413,6 +441,7 @@ class StatePacker {
         _beginUpload(
           pendingBytes,
           pendingUniforms,
+          pendingSceneId,
           height,
           pendingSurf,
           pendingSW,
@@ -427,11 +456,14 @@ class StatePacker {
     _disposed = true;
     _pendingBytes = null;
     _pendingUniforms = null;
+    _pendingSceneId = null;
     _pendingSurfaceBytes = null;
     _pendingOnUploaded = null;
     _currentImage?.dispose();
     _currentImage = null;
     _currentSurface?.dispose();
     _currentSurface = null;
+    _currentUniforms = null;
+    _currentSceneId = null;
   }
 }

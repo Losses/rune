@@ -219,4 +219,99 @@ void main() {
     expect(packer.debugStateUploads, 0);
     expect(packer.debugSurfaceUploads, 0);
   });
+
+  test('sceneId promotes atomically with state, surface, and uniforms', () async {
+    final packer = StatePacker();
+    addTearDown(packer.dispose);
+
+    expect(packer.sceneId, isNull);
+
+    final first = Completer<void>();
+    packer.writeFrame(spectrum: const [], waveform: const [], customState: [1]);
+    packer.scheduleUpload(
+      first.complete,
+      uniforms: _uniforms(1),
+      sceneId: 'armillary',
+    );
+    expect(packer.sceneId, isNull);
+
+    await first.future;
+    expect(packer.sceneId, 'armillary');
+    expect(packer.uniforms![kSceneFrameFloats], 1);
+
+    // Queue a different scene while an upload is in flight; sceneId stays on
+    // the previous scene until the new scene's upload lands.
+    final second = Completer<void>();
+    final third = Completer<void>();
+    packer.writeFrame(spectrum: const [], waveform: const [], customState: [2]);
+    packer.scheduleUpload(
+      second.complete,
+      uniforms: _uniforms(2),
+      sceneId: 'torii_sea',
+    );
+    packer.scheduleSurfaceUpload(
+      third.complete,
+      uniforms: _uniforms(3),
+      sceneId: 'city_craft',
+      surfaceBytes: _surfaceBytes(44),
+      surfaceWidth: 2,
+      surfaceHeight: 2,
+    );
+    expect(packer.sceneId, 'armillary');
+
+    await second.future;
+    expect(packer.sceneId, 'torii_sea');
+    expect(packer.uniforms![kSceneFrameFloats], 2);
+
+    await third.future.timeout(const Duration(seconds: 5));
+    expect(packer.sceneId, 'city_craft');
+    expect(packer.image, isNull);
+    expect(await _surfaceShade(packer.surfaceImage!), 44);
+    expect(packer.uniforms![kSceneFrameFloats], 3);
+  });
+
+  test('writeFrame zeroes trailing custom-state floats from a longer scene', () async {
+    final packer = StatePacker();
+    addTearDown(packer.dispose);
+
+    final first = Completer<void>();
+    packer.writeFrame(
+      spectrum: const [],
+      waveform: const [],
+      customState: List<double>.filled(10, 42.0),
+    );
+    packer.scheduleUpload(
+      first.complete,
+      uniforms: _uniforms(1),
+      sceneId: 'long_scene',
+    );
+    await first.future;
+
+    final second = Completer<void>();
+    packer.writeFrame(
+      spectrum: const [],
+      waveform: const [],
+      customState: const [7.0, 8.0],
+    );
+    packer.scheduleUpload(
+      second.complete,
+      uniforms: _uniforms(2),
+      sceneId: 'short_scene',
+    );
+    await second.future;
+
+    final rgba = (await packer.image!.toByteData(
+      format: ui.ImageByteFormat.rawRgba,
+    ))!;
+    final bytes = rgba.buffer.asUint8List();
+    expect(StatePacker.unpackCell(bytes, 0, kStateDataStartRow), 7.0);
+    expect(StatePacker.unpackCell(bytes, 1, kStateDataStartRow), 8.0);
+    for (var col = 2; col < 10; col++) {
+      expect(
+        StatePacker.unpackCell(bytes, col, kStateDataStartRow),
+        0.0,
+        reason: 'stale custom-state float leaked at column $col',
+      );
+    }
+  });
 }
