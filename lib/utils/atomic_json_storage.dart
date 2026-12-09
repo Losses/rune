@@ -122,6 +122,18 @@ class AtomicJsonStorage {
     await _enqueueFlush();
   }
 
+  /// Waits for all queued disk writes to complete.
+  Future<void> flush() async {
+    if (_initFuture != null) {
+      await _initFuture;
+    }
+    Future<void> pending;
+    do {
+      pending = _writeQueue;
+      await pending;
+    } while (!identical(pending, _writeQueue));
+  }
+
   Future<void> _enqueueFlush() {
     final snapshot = utf8.encode(jsonEncode(_data));
     if (_inMemory) return Future<void>.value();

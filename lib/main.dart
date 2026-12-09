@@ -252,6 +252,15 @@ void main(List<String> arguments) async {
 
   updateColorMode(colorMode);
 
+  // Resolve the system accent before initializing theme color state.
+  if (!kIsWeb &&
+      [
+        TargetPlatform.windows,
+        TargetPlatform.android,
+      ].contains(defaultTargetPlatform)) {
+    await SystemTheme.accentColor.load();
+  }
+
   await ThemeColorManager().initialize();
 
   final int? themeColor = await settingsManager.getValue<int>(kThemeColorKey);
@@ -278,15 +287,6 @@ void main(List<String> arguments) async {
         false;
   } else {
     linuxCustomWindowControls = false;
-  }
-
-  // Resolve the system accent before building the first theme.
-  if (!kIsWeb &&
-      [
-        TargetPlatform.windows,
-        TargetPlatform.android,
-      ].contains(defaultTargetPlatform)) {
-    await SystemTheme.accentColor.load();
   }
 
   if (isDesktop && !Platform.isLinux) {
@@ -819,7 +819,8 @@ class RuneLifecycle extends StatefulWidget {
   RuneLifecycleState createState() => RuneLifecycleState();
 }
 
-class RuneLifecycleState extends State<RuneLifecycle> {
+class RuneLifecycleState extends State<RuneLifecycle>
+    with WidgetsBindingObserver {
   late PlaybackStatusProvider status;
   late LicenseProvider license;
   Timer? _throttleTimer;
@@ -844,6 +845,7 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
     _notices = NoticeQueue(
       () => mounted ? rootNavigatorKey.currentState?.overlay?.context : null,
@@ -1148,7 +1150,16 @@ class RuneLifecycleState extends State<RuneLifecycle> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(SettingsManager().flush());
+    }
+  }
+
+  @override
   dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
 
     _notices = null;

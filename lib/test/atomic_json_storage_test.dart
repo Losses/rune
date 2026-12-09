@@ -110,4 +110,18 @@ void main() {
       isA<Map<String, dynamic>>(),
     );
   });
+
+  test('flush waits for queued writes to finish on disk', () async {
+    final store = AtomicJsonStorage('rune', tempDir.path);
+    await store.init();
+
+    // Fire writes without awaiting them individually, then flush.
+    store.write('first', 1);
+    store.write('second', 2);
+    await store.flush();
+
+    final primaryJson =
+        jsonDecode(await primaryFile().readAsString()) as Map<String, dynamic>;
+    expect(primaryJson, {'first': 1, 'second': 2});
+  });
 }

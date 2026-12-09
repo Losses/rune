@@ -40,12 +40,18 @@ class CloseManager {
   }
 
   Future<bool> _shouldExit() async {
-    if (forceClose) return true;
+    if (forceClose) {
+      await settingsManager.flush();
+      return true;
+    }
 
     final behavior = await settingsManager.getValue<String>(
       kClosingWindowBehaviorKey,
     );
-    if (behavior == 'exit') return true;
+    if (behavior == 'exit') {
+      await settingsManager.flush();
+      return true;
+    }
 
     appWindow.hide();
 
@@ -62,10 +68,11 @@ class CloseManager {
     return false;
   }
 
-  close() {
+  Future<void> close() async {
     if (!kIsWeb &&
         (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       forceClose = true;
+      await settingsManager.flush();
       unawaited($assistantWindow?.dispose());
       appWindow.close();
     }

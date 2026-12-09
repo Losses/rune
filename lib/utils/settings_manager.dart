@@ -96,6 +96,12 @@ class SettingsManager {
     }
   }
 
+  /// Waits for all pending settings writes to be flushed to disk.
+  Future<void> flush() async {
+    await _initFuture;
+    await _storage.flush();
+  }
+
   StreamSubscription listenValue<T>(
     String key,
     void Function(T? value) callback,
