@@ -8,29 +8,35 @@
 //! - only pairs that share enough fingerprint values are matched. An inverted index from values
 //!   to fingerprints finds them, the way AcoustID selects candidates before it compares
 //!   fingerprints in full.
-
-use std::collections::HashMap;
+//!
+//! Shared values are counted for one fingerprint at a time, and its candidates are matched right
+//! away, so memory grows with the number of fingerprint values rather than with the number of
+//! pairs that share one.
 
 use anyhow::Result;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use tag_editor::music_brainz::fingerprint::{
     Configuration, calculate_similarity_score, get_track_duration_in_secs, match_fingerprints,
 };
 
-/// A value found in more distinct fingerprints than this is ignored when selecting candidates.
-/// Such values (silence, shared intros) would otherwise pair every fingerprint that contains them.
+/// The most fingerprints that count one value as shared with each other. A value found in more
+/// fingerprints (silence, shared intros) is split into groups of at most this many, in an order
+/// that differs from value to value, so that it never pairs every fingerprint that contains it
+/// and near-identical fingerprints still share it in most of their values.
 const MAX_FINGERPRINTS_PER_VALUE: usize = 100;
 
 /// The index is built in `1 << INDEX_PASS_BITS` passes over disjoint shares of the values, so
-/// only one share is held in memory at a time.
+/// only one share is sorted at a time.
 const INDEX_PASS_BITS: u32 = 4;
 
 /// Relative slack on the length bound, so that f32 rounding in a score can never make a skipped
 /// pair qualify.
 const LENGTH_RATIO_SLACK: f64 = 1e-3;
 
-/// Candidates matched between two progress reports and cancellation checks.
-const MATCH_CHUNK: usize = 1024;
+/// Fingerprints whose candidates are matched between two progress reports and cancellation
+/// checks.
+const MATCH_CHUNK: usize = 256;
 
 /// The similarity of two fingerprints, scored against the longer one.
 pub(super) fn similarity(first: &[u32], second: &[u32], config: &Configuration) -> Result<f32> {
@@ -44,12 +50,13 @@ pub(super) fn similarity(first: &[u32], second: &[u32], config: &Configuration) 
 /// or through other members of the group. Groups and their members are in ascending order.
 ///
 /// A threshold at or below 0 puts every fingerprint into one group. Above 0, pairs that share
-/// fewer fingerprint values than the minimum are never matched. Returns `None` when cancelled.
+/// fewer fingerprint values than the minimum are never matched. Progress counts distinct
+/// fingerprints whose candidates were matched. Returns `None` when cancelled.
 pub(super) fn duplicate_groups(
     fingerprints: &[Vec<u32>],
     threshold: f32,
     config: &Configuration,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
     progress: &dyn Fn(usize, usize),
 ) -> Result<Option<Vec<Vec<usize>>>> {
     if cancelled() {
@@ -84,27 +91,40 @@ pub(super) fn duplicate_groups(
             }
         }
     }
-    let Some(candidates) = candidate_pairs(&distinct, threshold, cancelled) else {
+    let Some(index) = SharedValues::new(&distinct, cancelled) else {
         return Ok(None);
     };
+    let minimum = min_shared_values(threshold);
+    let indices: Vec<usize> = (0..distinct.len()).collect();
     let mut done = 0;
-    for chunk in candidates.chunks(MATCH_CHUNK) {
+    for chunk in indices.chunks(MATCH_CHUNK) {
         if cancelled() {
             return Ok(None);
         }
-        let scores = chunk
+        let matches = chunk
             .par_iter()
-            .map(|&(first, second)| {
-                similarity(distinct[first as usize], distinct[second as usize], config)
-            })
-            .collect::<Result<Vec<f32>>>()?;
-        for (&(first, second), score) in chunk.iter().zip(scores) {
-            if score >= threshold {
-                groups.join(copies[first as usize][0], copies[second as usize][0]);
-            }
+            .map_init(
+                || Counts::new(distinct.len()),
+                |counts, &first| -> Result<Vec<(usize, usize)>> {
+                    let mut matches = Vec::new();
+                    for second in index.candidates(first, &distinct, threshold, minimum, counts) {
+                        // The chunk then reports cancellation.
+                        if cancelled() {
+                            break;
+                        }
+                        if similarity(distinct[first], distinct[second], config)? >= threshold {
+                            matches.push((first, second));
+                        }
+                    }
+                    Ok(matches)
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+        for (first, second) in matches.into_iter().flatten() {
+            groups.join(copies[first][0], copies[second][0]);
         }
         done += chunk.len();
-        progress(done, candidates.len());
+        progress(done, distinct.len());
     }
     if cancelled() {
         return Ok(None);
@@ -134,63 +154,176 @@ fn index_pass(value: u32) -> u32 {
     value.wrapping_mul(0x9E37_79B9) >> (32 - INDEX_PASS_BITS)
 }
 
-/// Index pairs `(i, j)` with `i < j` whose lengths can reach `threshold` and that share at least
-/// the minimum number of values, counting a repeated value as often as both contain it. Returns
-/// `None` when cancelled.
-fn candidate_pairs(
-    fingerprints: &[&[u32]],
-    threshold: f32,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<Vec<(u32, u32)>> {
-    let mut shared: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut values = Vec::new();
-    // (value, fingerprint index, occurrences in that fingerprint)
-    let mut entries: Vec<(u32, u32, u32)> = Vec::new();
-    for pass in 0..1 << INDEX_PASS_BITS {
-        if cancelled() {
-            return None;
-        }
-        entries.clear();
-        for (index, fingerprint) in fingerprints.iter().enumerate() {
-            values.clear();
-            values.extend(
-                fingerprint
-                    .iter()
-                    .copied()
-                    .filter(|&value| index_pass(value) == pass),
-            );
-            values.sort_unstable();
-            for run in values.chunk_by(|a, b| a == b) {
-                entries.push((run[0], index as u32, run.len() as u32));
+/// A pseudo-random order of the fingerprints that contain `value`, different for every value.
+fn value_order(value: u32, index: u32) -> u64 {
+    let mut mixed =
+        ((u64::from(value) << 32) | u64::from(index)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
+}
+
+/// For every value found in more than one fingerprint, the groups of fingerprints that count it
+/// as shared.
+struct SharedValues {
+    /// `(fingerprint, occurrences in it)` of every group, group after group, each group in
+    /// ascending fingerprint order.
+    members: Vec<(u32, u32)>,
+    /// Where each group starts in `members`, followed by the end of the last group.
+    group_starts: Vec<usize>,
+    /// `(group, occurrences)` of every fingerprint, fingerprint after fingerprint.
+    memberships: Vec<(u32, u32)>,
+    /// Where each fingerprint starts in `memberships`, followed by the end of the last one.
+    membership_starts: Vec<usize>,
+}
+
+impl SharedValues {
+    /// Returns `None` when cancelled.
+    fn new(fingerprints: &[&[u32]], cancelled: &dyn Fn() -> bool) -> Option<Self> {
+        let mut members: Vec<(u32, u32)> = Vec::new();
+        let mut group_starts = vec![0];
+        let mut values = Vec::new();
+        // (value, fingerprint, occurrences in that fingerprint)
+        let mut entries: Vec<(u32, u32, u32)> = Vec::new();
+        let mut order: Vec<(u64, u32, u32)> = Vec::new();
+        let mut group: Vec<(u32, u32)> = Vec::new();
+        for pass in 0..1 << INDEX_PASS_BITS {
+            if cancelled() {
+                return None;
             }
-        }
-        entries.sort_unstable();
-        for run in entries.chunk_by(|a, b| a.0 == b.0) {
-            if run.len() > MAX_FINGERPRINTS_PER_VALUE {
-                continue;
+            entries.clear();
+            for (index, fingerprint) in fingerprints.iter().enumerate() {
+                values.clear();
+                values.extend(
+                    fingerprint
+                        .iter()
+                        .copied()
+                        .filter(|&value| index_pass(value) == pass),
+                );
+                values.sort_unstable();
+                for run in values.chunk_by(|a, b| a == b) {
+                    entries.push((run[0], index as u32, run.len() as u32));
+                }
             }
-            for (position, &(_, first, first_count)) in run.iter().enumerate() {
-                for &(_, second, second_count) in &run[position + 1..] {
-                    if lengths_can_reach(
-                        fingerprints[first as usize].len(),
-                        fingerprints[second as usize].len(),
-                        threshold,
-                    ) {
-                        *shared.entry((first, second)).or_default() +=
-                            first_count.min(second_count);
+            entries.sort_unstable();
+            for run in entries.chunk_by(|a, b| a.0 == b.0) {
+                if run.len() < 2 {
+                    continue;
+                }
+                if run.len() <= MAX_FINGERPRINTS_PER_VALUE {
+                    members.extend(run.iter().map(|&(_, index, count)| (index, count)));
+                    group_starts.push(members.len());
+                    continue;
+                }
+                order.clear();
+                order.extend(
+                    run.iter()
+                        .map(|&(value, index, count)| (value_order(value, index), index, count)),
+                );
+                order.sort_unstable();
+                let parts = run.len().div_ceil(MAX_FINGERPRINTS_PER_VALUE);
+                for part in 0..parts {
+                    group.clear();
+                    group.extend(
+                        order[part * run.len() / parts..(part + 1) * run.len() / parts]
+                            .iter()
+                            .map(|&(_, index, count)| (index, count)),
+                    );
+                    if group.len() > 1 {
+                        group.sort_unstable();
+                        members.extend_from_slice(&group);
+                        group_starts.push(members.len());
                     }
                 }
             }
         }
+        let mut membership_starts = vec![0; fingerprints.len() + 1];
+        for &(index, _) in &members {
+            membership_starts[index as usize + 1] += 1;
+        }
+        for index in 0..fingerprints.len() {
+            membership_starts[index + 1] += membership_starts[index];
+        }
+        let mut filled = membership_starts.clone();
+        let mut memberships = vec![(0, 0); members.len()];
+        for (group, bounds) in group_starts.windows(2).enumerate() {
+            for &(index, count) in &members[bounds[0]..bounds[1]] {
+                memberships[filled[index as usize]] = (group as u32, count);
+                filled[index as usize] += 1;
+            }
+        }
+        Some(Self {
+            members,
+            group_starts,
+            memberships,
+            membership_starts,
+        })
     }
-    let minimum = min_shared_values(threshold);
-    let mut pairs: Vec<(u32, u32)> = shared
-        .into_iter()
-        .filter(|&(_, count)| count >= minimum)
-        .map(|(pair, _)| pair)
-        .collect();
-    pairs.sort_unstable();
-    Some(pairs)
+
+    /// The fingerprints after `first` whose lengths can reach `threshold` and that share at least
+    /// `minimum` values with it, counting a repeated value as often as both contain it.
+    fn candidates(
+        &self,
+        first: usize,
+        fingerprints: &[&[u32]],
+        threshold: f32,
+        minimum: u32,
+        counts: &mut Counts,
+    ) -> Vec<usize> {
+        let length = fingerprints[first].len();
+        let memberships =
+            &self.memberships[self.membership_starts[first]..self.membership_starts[first + 1]];
+        for &(group, first_count) in memberships {
+            let group = group as usize;
+            let members = &self.members[self.group_starts[group]..self.group_starts[group + 1]];
+            let after = members.partition_point(|&(second, _)| second as usize <= first);
+            for &(second, second_count) in &members[after..] {
+                let second = second as usize;
+                if lengths_can_reach(length, fingerprints[second].len(), threshold) {
+                    counts.add(second, first_count.min(second_count));
+                }
+            }
+        }
+        counts.drain_at_least(minimum)
+    }
+}
+
+/// Shared-value counts against one fingerprint, reset after each.
+struct Counts {
+    shared: Vec<u32>,
+    touched: Vec<usize>,
+}
+
+impl Counts {
+    fn new(len: usize) -> Self {
+        Self {
+            shared: vec![0; len],
+            touched: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, index: usize, count: u32) {
+        if self.shared[index] == 0 {
+            self.touched.push(index);
+        }
+        self.shared[index] += count;
+    }
+
+    /// The indices counted at least `minimum`, in ascending order, resetting every count.
+    fn drain_at_least(&mut self, minimum: u32) -> Vec<usize> {
+        let mut found: Vec<usize> = self
+            .touched
+            .iter()
+            .copied()
+            .filter(|&index| self.shared[index] >= minimum)
+            .collect();
+        for &index in &self.touched {
+            self.shared[index] = 0;
+        }
+        self.touched.clear();
+        found.sort_unstable();
+        found
+    }
 }
 
 /// Disjoint sets of fingerprint indices.
@@ -303,6 +436,36 @@ mod tests {
             );
             assert_eq!(groups_at(&library, threshold), expected, "at {threshold}");
             previous = Some(expected);
+        }
+    }
+
+    /// Fingerprints that differ from each other only in their last item, so each value they share
+    /// is in all of them.
+    fn near_copies(count: usize) -> Vec<Vec<u32>> {
+        let original = fingerprint(7, 64);
+        (1..=count as u32)
+            .map(|variant| {
+                let mut copy = original.clone();
+                copy[63] ^= variant;
+                copy
+            })
+            .collect()
+    }
+
+    #[test]
+    fn values_in_more_fingerprints_than_one_group_still_match_them() {
+        for count in [
+            MAX_FINGERPRINTS_PER_VALUE / 2,
+            MAX_FINGERPRINTS_PER_VALUE * 3 / 2,
+        ] {
+            let library = near_copies(count);
+            let expected = all_pairs_groups(&library, 0.95);
+            assert_eq!(
+                expected,
+                vec![(0..count).collect::<Vec<_>>()],
+                "{count} copies"
+            );
+            assert_eq!(groups_at(&library, 0.95), expected, "{count} copies");
         }
     }
 
