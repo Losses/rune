@@ -8,7 +8,6 @@ mod ios_session;
 mod listen;
 mod realtime_fft;
 mod sfx_internal;
-mod shared_source;
 
 pub mod buffered;
 pub mod controller;

@@ -167,10 +167,10 @@ List<double> _spectrum(int seed) {
   );
 }
 
-/// What the player sends while music plays (playback/src/realtime_fft.rs,
-/// with a window of 512 in playback/src/internal.rs): the magnitudes of a
-/// 512 point FFT, mirrored about the middle band, weighted by a Nuttall window
-/// and scaled to a peak of 1, so that the outer bands stay near 0.
+/// Synthetic 512-band spectrum shaped like the former 512-point FFT output,
+/// kept to exercise [SpectrumGlow] at its [SpectrumGlow.maxBars] limit:
+/// mirrored magnitudes weighted by a Nuttall window and scaled to a peak of 1,
+/// so that the outer bands stay near 0.
 List<double> _playerSpectrum(int seed) {
   final random = Random(seed);
   final magnitudes = List.generate(

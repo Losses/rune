@@ -36,7 +36,6 @@ use crate::player::{
     TakeBackBlockResult, UnavailableReason,
 };
 use crate::realtime_fft::RealTimeFFT;
-use crate::shared_source::SharedSource;
 use crate::strategies::{
     AddMode, PlaybackStrategy, RepeatAllStrategy, RepeatOneStrategy, SequentialStrategy,
     ShuffleStrategy, UpdateReason,
@@ -395,16 +394,6 @@ impl Debug for AnySource {
             AnySource::Buffered(_, note, ..) => {
                 f.debug_tuple("AnySource::Buffered").field(note).finish()
             }
-        }
-    }
-}
-
-impl AnySource {
-    fn current_samples(&self) -> Option<Vec<Sample>> {
-        match self {
-            AnySource::Local(s, _) => s.current_samples(),
-            AnySource::Online(s, ..) => s.current_samples(),
-            AnySource::Buffered(s, ..) => s.current_samples(),
         }
     }
 }
@@ -987,11 +976,6 @@ fn seek_position(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds.max(0.0)).ok()
 }
 
-/// A frame of samples on the 16-bit scale that the spectrum is computed on.
-fn spectrum_frame(frame: Vec<Sample>) -> Vec<i16> {
-    frame.into_iter().map(cpal::Sample::from_sample).collect()
-}
-
 fn try_new_sink(stream: &RuneOutputStreamHandle) -> Result<Player, PlayError> {
     let (sink, queue_rx) = Player::new();
     stream.play_raw(queue_rx)?;
@@ -1018,39 +1002,13 @@ pub struct InternalLog {
     pub chain_continuation: bool,
 }
 
-impl<S> Source for SharedSource<S>
-where
-    S: Source,
-{
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.lock().unwrap().current_span_len()
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.inner.lock().unwrap().channels()
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.inner.lock().unwrap().sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        self.inner.lock().unwrap().total_duration()
-    }
-
-    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.inner.lock().unwrap().try_seek(pos)
-    }
-}
-
 pub(crate) struct PlayerInternal {
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
     commands_sender: mpsc::UnboundedSender<PlayerCommand>,
     event_sender: mpsc::UnboundedSender<PlayerEvent>,
     fsio: Arc<FsIo>,
     source_resolver: Arc<RwLock<Option<Arc<dyn PlaybackSourceResolver>>>>,
-    realtime_fft: Arc<Mutex<RealTimeFFT>>,
-    fft_enabled: Arc<Mutex<bool>>,
+    realtime_fft: RealTimeFFT,
     pcm_tap: Arc<PcmTap>,
     /// The audio of the streamed tracks the player plays, for readers other than the player.
     stream_audios: Arc<StreamAudios>,
@@ -1181,7 +1139,7 @@ impl PlayerInternal {
             active_stream_failure: None,
             sink: None,
             _stream: None,
-            realtime_fft: Arc::new(Mutex::new(RealTimeFFT::new(512))),
+            realtime_fft: RealTimeFFT::new(),
             state: InternalPlaybackState::Stopped,
             pending_load: None,
             active_load_completions: Vec::new(),
@@ -1194,7 +1152,6 @@ impl PlayerInternal {
             playback_mode: PlaybackMode::Sequential,
             playback_strategy: Box::new(SequentialStrategy),
             volume: 1.0,
-            fft_enabled: Arc::new(Mutex::new(false)),
             pcm_tap,
             stream_audios: StreamAudios::new(),
             stream_error_sender,
@@ -1246,12 +1203,7 @@ impl PlayerInternal {
         progress_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_run = Instant::now();
 
-        let fft_receiver = match self.realtime_fft.lock() {
-            Ok(fft) => fft.subscribe(),
-            Err(e) => {
-                bail!("Failed to lock realtime FFT: {e:?}");
-            }
-        };
+        let fft_receiver = self.realtime_fft.subscribe();
 
         loop {
             tokio::select! {
@@ -1758,8 +1710,10 @@ impl PlayerInternal {
                     self.sync_host_run();
                     self.complete_current(Ok(()));
                 },
-                Ok(fft_data) = fft_receiver.recv() => {
-                    if let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_data)) {
+                Ok(fft_frame) = fft_receiver.recv() => {
+                    if self.realtime_fft.is_current_epoch(fft_frame.epoch)
+                        && let Err(e) = self.event_sender.send(PlayerEvent::RealtimeFFT(fft_frame.values))
+                    {
                         error!("Failed to send FFT data: {e:?}");
                     }
                 },
@@ -2181,41 +2135,10 @@ impl PlayerInternal {
         if let Some(audio) = source.stream_audio() {
             self.stream_audios.note(&track.item, audio);
         }
-        let source = SharedSource::new(source);
-        let source_for_fft = Arc::clone(&source.inner);
-
-        let (fft_tx, mut fft_rx) = mpsc::unbounded_channel();
-
-        let realtime_fft = Arc::clone(&self.realtime_fft);
-        let fft_enabled = Arc::clone(&self.fft_enabled);
-        tokio::spawn(async move {
-            while let Some(data) = fft_rx.recv().await {
-                if let Ok(enabled) = fft_enabled.lock()
-                    && *enabled
-                    && let Ok(fft) = realtime_fft.lock()
-                {
-                    fft.add_data(data);
-                }
-            }
-        });
-
         sink.set_volume(self.volume);
-        let source = source.periodic_access(
-            Duration::from_millis(12),
-            move |_sample: &mut SharedSource<_>| {
-                if let Ok(guard) = source_for_fft.lock() {
-                    let data: Option<Vec<i16>> = guard.current_samples().map(spectrum_frame);
-                    if let Some(data) = data
-                        && fft_tx.send(data).is_err()
-                    {
-                        error!("Failed to send FFT data");
-                    }
-                }
-            },
-        );
         // Hold the track until it stands where it starts, so that nothing before that is heard.
         sink.pause();
-        sink.append(self.pcm_tap.wrap(source));
+        sink.append(self.pcm_tap.wrap(self.realtime_fft.wrap_source(source)));
         if let Some(start) = start
             && let Err(e) = sink.try_seek(start)
         {
@@ -2705,6 +2628,7 @@ impl PlayerInternal {
         self.pending_seek = None;
         self.listen_continues = false;
         self.listen.reset(Duration::ZERO, false, Instant::now());
+        self.realtime_fft.reset();
         Ok(())
     }
 
@@ -3449,8 +3373,9 @@ impl PlayerInternal {
     }
 
     fn set_realtime_fft_enabled(&mut self, x: bool) -> Result<()> {
-        if let Ok(mut enabled) = self.fft_enabled.lock() {
-            *enabled = x;
+        if let Err(error) = self.realtime_fft.set_enabled(x) {
+            error!("Failed to toggle realtime FFT: {error:#}");
+            self.complete_current(Err(PlayerCommandError::CannotApply));
         }
 
         Ok(())
@@ -9301,19 +9226,132 @@ mod playback_state_tests {
         assert_eq!(seek_position(f64::INFINITY), None);
     }
 
-    #[test]
-    fn the_spectrum_takes_samples_on_the_16_bit_scale() {
-        assert_eq!(
-            spectrum_frame(vec![-1.0, -0.5, 0.0, 0.5, 1.0]),
-            vec![i16::MIN, -16384, 0, 16384, i16::MAX]
-        );
-        // A 16-bit track reaches the spectrum with the values it was decoded from.
-        let sixteen_bit = vec![i16::MIN, -1000, -1, 0, 1, 1000, i16::MAX];
-        let decoded = sixteen_bit
-            .iter()
-            .map(|&sample| f32::from(sample) / 32768.0)
-            .collect();
-        assert_eq!(spectrum_frame(decoded), sixteen_bit);
+    #[tokio::test]
+    async fn realtime_fft_tracks_played_tone_and_stops_when_disabled_or_paused() -> Result<()> {
+        use crate::realtime_fft::{HIGH_HZ, LOW_HZ, SPECTRUM_BANDS};
+        use std::f32::consts::TAU;
+
+        let file_uuid = Uuid::new_v4();
+        let (mut internal, commands_sender, mut events, wav_path) = long_track_engine(&[file_uuid]);
+        let sample_rate = 48_000_u32;
+        let channels = 2_u16;
+        let frames = sample_rate as usize * 5;
+        let hz = 2_000.0_f32;
+        let data_len = (frames * usize::from(channels) * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let s = ((TAU * hz * i as f32 / sample_rate as f32).sin() * 16_000.0) as i16;
+            let bytes = s.to_le_bytes();
+            for _ in 0..channels {
+                wav.extend_from_slice(&bytes);
+            }
+        }
+        fs::write(&wav_path, wav)?;
+        let local = LocalSet::new();
+        let result = local
+            .run_until(async move {
+                let runner = task::spawn_local(async move { internal.run().await });
+                async {
+                    let library_id = Uuid::new_v4();
+                    let track = library_item(library_id, file_uuid);
+                    commands_sender.send(add_library_tracks(library_id, &[file_uuid]))?;
+                    commands_sender.send(PlayerCommand::Switch(0))?;
+                    expect_playing(&mut events, &track).await?;
+
+                    // While disabled (default), playing emits no RealtimeFFT events.
+                    let deadline = Instant::now() + Duration::from_millis(120);
+                    while let Ok(Some(event)) =
+                        tokio_time::timeout_at(deadline, events.recv()).await
+                    {
+                        assert!(
+                            !matches!(event, PlayerEvent::RealtimeFFT(_)),
+                            "unexpected RealtimeFFT while disabled"
+                        );
+                    }
+
+                    // Enable realtime FFT and confirm a spectrum peaks at the 2 kHz band.
+                    commands_sender.send(PlayerCommand::SetRealtimeFFTEnabled(true))?;
+                    let expected_band = (SPECTRUM_BANDS as f32 * (hz / LOW_HZ).ln()
+                        / (HIGH_HZ / LOW_HZ).ln())
+                    .floor() as usize;
+                    let spectrum = tokio_time::timeout(TEST_DEADLINE, async {
+                        loop {
+                            match events.recv().await {
+                                Some(PlayerEvent::RealtimeFFT(bins)) => {
+                                    let (peak, val) = bins
+                                        .iter()
+                                        .copied()
+                                        .enumerate()
+                                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                                        .unwrap();
+                                    if val > 0.9 && peak.abs_diff(expected_band) <= 2 {
+                                        return Ok(bins);
+                                    }
+                                }
+                                Some(_) => {}
+                                None => bail!("player events closed"),
+                            }
+                        }
+                    })
+                    .await??;
+                    assert_eq!(spectrum.len(), SPECTRUM_BANDS);
+                    assert!(
+                        spectrum
+                            .iter()
+                            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    );
+
+                    // Pausing stops emitting new spectra once any in-flight frame drains.
+                    commands_sender.send(PlayerCommand::Pause)?;
+                    expect_paused(&mut events, &track).await?;
+                    tokio_time::sleep(Duration::from_millis(60)).await;
+                    while events.try_recv().is_ok() {}
+                    let quiet_deadline = Instant::now() + Duration::from_millis(120);
+                    while let Ok(Some(event)) =
+                        tokio_time::timeout_at(quiet_deadline, events.recv()).await
+                    {
+                        assert!(
+                            !matches!(event, PlayerEvent::RealtimeFFT(_)),
+                            "unexpected RealtimeFFT while paused"
+                        );
+                    }
+
+                    // Resuming and then disabling also stops emitting spectra.
+                    commands_sender.send(PlayerCommand::Play)?;
+                    expect_playing(&mut events, &track).await?;
+                    commands_sender.send(PlayerCommand::SetRealtimeFFTEnabled(false))?;
+                    tokio_time::sleep(Duration::from_millis(60)).await;
+                    while events.try_recv().is_ok() {}
+                    let off_deadline = Instant::now() + Duration::from_millis(120);
+                    while let Ok(Some(event)) =
+                        tokio_time::timeout_at(off_deadline, events.recv()).await
+                    {
+                        assert!(
+                            !matches!(event, PlayerEvent::RealtimeFFT(_)),
+                            "unexpected RealtimeFFT after disabling"
+                        );
+                    }
+
+                    runner.abort();
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+            })
+            .await;
+        let _ = fs::remove_file(wav_path);
+        result
     }
 
     #[tokio::test]
