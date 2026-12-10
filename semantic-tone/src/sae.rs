@@ -1601,4 +1601,59 @@ mod tests {
             assert!((s_norm - 1.0).abs() < 1e-4);
         }
     }
+
+    #[test]
+    fn bundled_projector_and_sae_smoke_skips_git_lfs_pointer() {
+        let weights_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("weights");
+        let proj_path = weights_dir.join("semantic_tone_clap_projector.bin");
+        let sae_path = weights_dir.join("semantic_tone_sae_htsat_fp16.safetensors");
+        assert!(
+            proj_path.exists() && sae_path.exists(),
+            "Bundled projector and SAE weight files must exist in semantic-tone/weights/"
+        );
+
+        let proj_bytes = fs::read(&proj_path).expect("read bundled projector");
+        let sae_bytes = fs::read(&sae_path).expect("read bundled SAE");
+        if crate::model::is_git_lfs_pointer(&proj_bytes)
+            || crate::model::is_git_lfs_pointer(&sae_bytes)
+        {
+            return;
+        }
+
+        let projector = SemanticToneClapProjector::load_from_file(&proj_path, true)
+            .expect("load bundled projector with SHA-256 verification");
+        assert_eq!(projector.input_dim(), 285);
+        assert_eq!(projector.output_dim(), 512);
+
+        let sae = BatchTopKSae::load_from_safetensors(&sae_path).expect("load bundled HTSAT SAE");
+        assert_eq!(sae.act_size(), 512);
+        assert_eq!(sae.dict_size(), 4096);
+        assert_eq!(sae.top_k, 10);
+
+        let feat: Vec<f32> = (0..285).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let emb512 = projector.project(&feat).expect("project 285-D -> 512-D");
+        assert_eq!(emb512.len(), 512);
+        let emb_norm: f32 = emb512.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((emb_norm - 1.0).abs() < 1e-4);
+
+        let out = sae
+            .forward_topk(&emb512, None)
+            .expect("encode projected embedding with bundled SAE");
+        assert_eq!(out.x_hat.len(), 512);
+        assert!(!out.active_atoms.is_empty());
+        assert!(out.active_atoms.len() <= 10);
+
+        let top_atom = out.active_atoms[0].0;
+        let steered = sae
+            .steer_sparse_concepts(&emb512, &[(top_atom, 0.25)], None)
+            .expect("steer bundled SAE concept");
+        assert_eq!(steered.steered_embedding.len(), 512);
+        let s_norm: f32 = steered
+            .steered_embedding
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        assert!((s_norm - 1.0).abs() < 1e-4);
+    }
 }
