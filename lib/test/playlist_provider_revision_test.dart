@@ -228,6 +228,9 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('The queue changed. Try again.'), findsOneWidget);
+    expect(
+      find.text('The queue changed. Try again.: stale queue revision'),
+      findsOneWidget,
+    );
   });
 }

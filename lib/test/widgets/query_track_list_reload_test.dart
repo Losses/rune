@@ -282,7 +282,7 @@ void main() {
     load = (cursor) async => throw _unavailable;
     contentChanged.add(null);
     await _settle(tester);
-    expect(find.text(s.requestUnavailable), findsOneWidget);
+    expect(find.text('${s.requestUnavailable}: offline'), findsOneWidget);
     expect(find.byType(ProgressRing), findsNothing);
     expect(find.byType(ContentDialog), findsNothing);
   });

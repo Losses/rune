@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
@@ -269,6 +270,11 @@ Future<int Function()> _pumpFrame(
   required bool brandingDisabled,
   Widget? content,
 }) async {
+  // These exercise the desktop router frame. Widget tests default to Android,
+  // where the navigation header keeps no -44 pull-up and would sit over the
+  // top-left content, intercepting its taps.
+  debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+  addTearDown(() => debugDefaultTargetPlatformOverride = null);
   disableBrandingAnimation = brandingDisabled;
   cafeMode = false;
   $router.update('/playlists/detail', null);

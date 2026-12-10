@@ -132,7 +132,7 @@ void main() {
         failed(null, RequestErrorKind.unavailable),
         strings,
       ),
-      strings.requestUnavailable,
+      '${strings.requestUnavailable}: detail',
     );
     expect(
       scrobbleLoginFailureMessage(StateError('no answer'), strings),

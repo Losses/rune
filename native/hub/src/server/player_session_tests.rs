@@ -6633,7 +6633,7 @@ async fn session_f1_repeat_all_wraps_after_failed_last_item() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn session_f1_all_failed_items_stop_without_hanging() -> Result<()> {
+async fn session_f1_library_failure_stops_without_hanging() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let bdir = tempfile::tempdir()?;
     let signals = Arc::new(RecordedSignals::default());
@@ -6677,15 +6677,18 @@ async fn session_f1_all_failed_items_stop_without_hanging() -> Result<()> {
         .await
         .set_playback_mode(PlaybackMode::RepeatAll);
     b.global_params.player.lock().await.switch(0);
-    let status = wait_until("all failed tracks to stop playback", || async {
+    // A library-level failure marks only the attempted track; the same-library
+    // sibling is skipped, not poisoned with an unavailable mark. Playback still
+    // stops rather than hanging.
+    let status = wait_until("the failed track to stop playback", || async {
         let status = b.global_params.player.lock().await.get_status();
         Ok(
-            (status.unavailable.len() == ids.len() && status.state == PlayerPlaybackState::Stopped)
+            (status.unavailable.len() == 1 && status.state == PlayerPlaybackState::Stopped)
                 .then_some(status),
         )
     })
     .await?;
-    assert_eq!(status.unavailable.len(), ids.len());
+    assert_eq!(status.unavailable.len(), 1);
     let settled = b.global_params.player.lock().await.get_status();
     assert_eq!(settled.item, None);
     assert_eq!(settled.index, None);
@@ -6697,7 +6700,7 @@ async fn session_f1_all_failed_items_stop_without_hanging() -> Result<()> {
     assert_eq!(after_quiet_period.item, settled.item);
     assert_eq!(after_quiet_period.playlist, settled.playlist);
     assert_eq!(after_quiet_period.unavailable, settled.unavailable);
-    assert_eq!(after_quiet_period.unavailable.len(), ids.len());
+    assert_eq!(after_quiet_period.unavailable.len(), 1);
     a.global_params.node.shutdown().await
 }
 

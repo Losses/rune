@@ -534,7 +534,10 @@ void main() {
     await tester.tap(find.widgetWithText(Button, 'Confirm'));
     await tester.pumpAndSettle();
     expect(find.text('Unable to Open Library'), findsOneWidget);
-    expect(find.text('This is not available right now.'), findsOneWidget);
+    expect(
+      find.text('This is not available right now.: library folder unavailable'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('a local folder check that times out reports the reason', (

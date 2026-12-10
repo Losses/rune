@@ -126,7 +126,10 @@ void main() {
         () {},
       ),
     );
-    expect(find.text("This is not available right now."), findsOneWidget);
+    expect(
+      find.text('This is not available right now.: offline'),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
     expect(loads, 2);
@@ -246,7 +249,7 @@ void main() {
     expect(find.text('Play On'), findsNWidgets(2));
   });
 
-  testWidgets('cast failures without a cause keep the generic message', (
+  testWidgets('cast failures without a cause surface the hub detail', (
     tester,
   ) async {
     await _open(
@@ -266,7 +269,10 @@ void main() {
     await tester.pumpAndSettle();
     await _tapPlayAction(tester);
     await tester.pumpAndSettle();
-    expect(find.text("This device is not allowed to do that."), findsOneWidget);
+    expect(
+      find.text('This device is not allowed to do that.: denied'),
+      findsOneWidget,
+    );
   });
 
   testWidgets(
@@ -292,7 +298,10 @@ void main() {
         ),
       );
       expect(find.byType(ContentDialog), findsOneWidget);
-      expect(find.text('This is not available right now.'), findsOneWidget);
+      expect(
+        find.text('This is not available right now.: offline'),
+        findsOneWidget,
+      );
       expect(find.text('Retry'), findsOneWidget);
     },
   );

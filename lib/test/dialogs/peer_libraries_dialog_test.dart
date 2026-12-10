@@ -39,7 +39,10 @@ void main() {
       await tester.tap(find.text('Add'));
       await tester.pumpAndSettle();
       expect(find.byType(ContentDialog), findsNWidgets(2));
-      expect(find.text('The request is invalid.'), findsOneWidget);
+      expect(
+        find.text('The request is invalid.: Invalid library id'),
+        findsOneWidget,
+      );
     },
   );
 

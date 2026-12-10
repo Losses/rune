@@ -39,9 +39,7 @@ Future<void> _pumpCard(
       child: FluentApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: ScaffoldPage(
-          content: DatabaseMaintenanceSettings(run: run),
-        ),
+        home: ScaffoldPage(content: DatabaseMaintenanceSettings(run: run)),
       ),
     ),
   );
@@ -142,7 +140,12 @@ void main() {
     await tester.tap(find.text(_strings.databaseMaintenanceRun));
     await tester.pumpAndSettle();
 
-    expect(find.text(_strings.requestUnavailable), findsOneWidget);
+    expect(
+      find.text(
+        '${_strings.requestUnavailable}: no library is open on this device',
+      ),
+      findsOneWidget,
+    );
     expect(find.byType(FilledButton), findsOneWidget);
 
     await tester.tap(find.text(_strings.close));
