@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:reorderables/reorderables.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../utils/l10n.dart';
@@ -15,6 +14,7 @@ import '../../utils/dialogs/information/error.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../context_menu_wrapper.dart';
+import '../pointer_adaptive_reorderable_list.dart';
 
 String? _unavailableReason(
   BuildContext context,
@@ -267,6 +267,40 @@ class _QueueState extends State<Queue> {
     });
   }
 
+  Widget _proxyDecorator(
+    Widget child,
+    int index,
+    Animation<double> animation,
+  ) {
+    final theme = FluentTheme.of(context);
+    return AnimatedBuilder(
+      animation: animation,
+      builder: (context, child) {
+        final t = Curves.easeInOut.transform(animation.value);
+        final backgroundColor = Color.lerp(
+          theme.resources.cardBackgroundFillColorDefault.withAlpha(0),
+          theme.resources.cardBackgroundFillColorDefault,
+          t,
+        );
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: backgroundColor,
+            borderRadius: BorderRadius.circular(4),
+            boxShadow: [
+              BoxShadow(
+                color: theme.shadowColor.withValues(alpha: 0.16 * t),
+                blurRadius: 8 * t,
+                offset: Offset(0, 2 * t),
+              ),
+            ],
+          ),
+          child: child,
+        );
+      },
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Selector<PlaybackStatusProvider, (int?, PlayingItem?)>(
@@ -277,8 +311,14 @@ class _QueueState extends State<Queue> {
       builder: (context, playbackStatusProvider, child) {
         return Consumer<PlaylistProvider>(
           builder: (context, playlistProvider, child) {
-            void onReorder(int oldIndex, int newIndex) {
-              playlistProvider.reorderItems(oldIndex, newIndex);
+            void onReorderItem(int oldIndex, int newIndex) {
+              // SliverReorderableList.onReorderItem passes post-removal
+              // indices, while PlaylistProvider.reorderItems expects the
+              // pre-removal convention (subtracting 1 when newIndex > oldIndex).
+              playlistProvider.reorderItems(
+                oldIndex,
+                newIndex > oldIndex ? newIndex + 1 : newIndex,
+              );
             }
 
             final moveCapability = capabilityForRequest(
@@ -309,27 +349,32 @@ class _QueueState extends State<Queue> {
                     controller: _scrollController,
                     slivers: [
                       if (canMove)
-                        ReorderableSliverList(
-                          onReorder: onReorder,
-                          enabled: !_revealing,
-                          delegate: ReorderableSliverChildBuilderDelegate((
-                            BuildContext context,
-                            int index,
-                          ) {
+                        SliverReorderableList(
+                          onReorderItem: onReorderItem,
+                          proxyDecorator: _proxyDecorator,
+                          itemCount: playlistProvider.items.length,
+                          itemBuilder: (BuildContext context, int index) {
                             final x = playlistProvider.items[index];
                             final isCurrent =
                                 playbackStatusProvider.$1 == x.index &&
                                 playbackStatusProvider.$2 == x.item;
                             final row = PlaylistQueueItem(
-                              key: ValueKey(x.entry.item),
                               entry: x,
                               isCurrent: isCurrent,
                               onPlay: () => playlistProvider.playItem(x.index),
                             );
-                            return isCurrent && _revealing
-                                ? KeyedSubtree(key: _currentRowKey, child: row)
-                                : row;
-                          }, childCount: playlistProvider.items.length),
+                            return PointerAdaptiveReorderableDragStartListener(
+                              key: ValueKey(x.entry.item),
+                              index: index,
+                              enabled: !_revealing,
+                              child: isCurrent && _revealing
+                                  ? KeyedSubtree(
+                                      key: _currentRowKey,
+                                      child: row,
+                                    )
+                                  : row,
+                            );
+                          },
                         )
                       else
                         SliverList.builder(

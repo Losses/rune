@@ -80,6 +80,14 @@ class PlaybackControllerProvider extends ChangeNotifier {
   /// Moves an entry of [shown], a list of the available entries as shown,
   /// from [oldIndex] to [newIndex] in it, and keeps the others where they are.
   void reorderShown(List<ControllerEntry> shown, int oldIndex, int newIndex) {
+    if (oldIndex < 0 ||
+        oldIndex >= shown.length ||
+        newIndex < 0 ||
+        newIndex >= shown.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+
     final item = shown[oldIndex];
     final rest = List.of(shown)..removeAt(oldIndex);
     _entries.remove(item);

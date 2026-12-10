@@ -177,33 +177,18 @@ void main() {
     final moves = <MovePlaylistItemRequest>[];
     await pumpQueue(tester, current: 1, count: 10, moves: moves);
 
-    // The drag feedback of reorderables is a card no taller than the row, so
-    // the row overflows inside it. That overflow is not what this test checks.
-    final errors = <String>[];
-    final onError = FlutterError.onError;
-    FlutterError.onError = (details) {
-      final error = details.exceptionAsString();
-      if (!error.contains('RenderFlex overflowed')) errors.add(error);
-    };
-    try {
-      // A mouse on desktop, because on a touch platform a long press opens the
-      // row's context menu instead of dragging it.
-      final gesture = await tester.startGesture(
-        tester.getCenter(find.text('Track 1')),
-        kind: PointerDeviceKind.mouse,
-      );
-      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 100));
-      await gesture.moveBy(const Offset(0, 60));
-      await tester.pump();
-      await gesture.moveBy(const Offset(0, 60));
-      await tester.pump(const Duration(milliseconds: 300));
-      await gesture.up();
-      await tester.pumpAndSettle();
-    } finally {
-      FlutterError.onError = onError;
-    }
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.text('Track 1')),
+      kind: PointerDeviceKind.mouse,
+    );
+    await gesture.moveBy(const Offset(0, 60));
+    await tester.pump();
+    await gesture.moveBy(const Offset(0, 60));
+    await tester.pump(const Duration(milliseconds: 300));
+    await gesture.up();
+    await tester.pumpAndSettle();
 
-    expect(errors, isEmpty);
+    expect(tester.takeException(), isNull);
     expect(moves.map((move) => move.oldIndex), [1]);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 }

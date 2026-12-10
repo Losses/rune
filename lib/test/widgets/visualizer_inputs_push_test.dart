@@ -5,7 +5,6 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
-import 'package:reorderables/reorderables.dart';
 import 'package:rinf/rinf.dart';
 
 import '../../bindings/bindings.dart';
@@ -157,8 +156,8 @@ void main() {
 
     // A drag moves the scene in the row dragged.
     tester
-        .widget<ReorderableColumn>(find.byType(ReorderableColumn))
-        .onReorder(1, 2);
+        .widget<ReorderableList>(find.byType(ReorderableList))
+        .onReorderItem!(1, 2);
     await tester.pump();
     expect(rows(), ['Cover Wall', 'Spectrum', 'Chart']);
 
