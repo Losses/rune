@@ -22,9 +22,7 @@ use tokio_util::sync::CancellationToken;
 use ::database::actions::{
     analysis::analysis_audio_library,
     cover_art::scan_cover_arts,
-    fingerprint::{
-        Configuration, compare_all_pairs, compute_file_fingerprints, mark_duplicate_files,
-    },
+    fingerprint::{compare_fingerprints, compute_file_fingerprints, mark_duplicate_files},
     metadata::scan_audio_library_with_reconcile_callback,
     recommendation::sync_recommendation,
 };
@@ -696,7 +694,6 @@ impl Signal for DeduplicateAudioLibraryRequest {
         let deduplicate_path = fs_path;
         let batch_size = determine_batch_size(dart_signal.workload_factor);
         let similarity_threshold = dart_signal.similarity_threshold;
-        let config = Configuration::default();
         let record_store = library.library_sync.record_store();
         let worker_owner = owner.clone();
         let worker_broadcaster = broadcaster.clone();
@@ -743,23 +740,25 @@ impl Signal for DeduplicateAudioLibraryRequest {
                     )
                     .await
                     .map_err(|_| DeduplicationFailure::FingerprintingFailed)?;
-                    compare_all_pairs(
+                    let Some(groups) = compare_fingerprints(
                         &library.main_db,
+                        similarity_threshold,
                         {
                             let progress = progress.clone();
                             move |cur, total| {
                                 progress(33 + (cur as f32 / total as f32 * 33.0) as i32)
                             }
                         },
-                        &config,
-                        Some(Arc::new(token.clone())),
-                        &record_store,
+                        Some(&token),
                     )
                     .await
-                    .map_err(|_| DeduplicationFailure::ComparisonFailed)?;
+                    .map_err(|_| DeduplicationFailure::ComparisonFailed)?
+                    else {
+                        return Ok(());
+                    };
                     mark_duplicate_files(
                         &library.main_db,
-                        similarity_threshold,
+                        &groups,
                         move |cur, total| progress(66 + (cur as f32 / total as f32 * 34.0) as i32),
                         Some(&token),
                         &record_store,
