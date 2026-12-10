@@ -213,6 +213,15 @@ pub struct SetMixWithOthersRequest {
     pub call_id: Option<u64>,
 }
 
+/// Configures the anchored similarity roaming engine and artist-spacing deduplication.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetRoamingConfigRequest {
+    pub engine: String,
+    pub artist_spacing: u32,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
 #[derive(Deserialize, Serialize, RustSignal)]
 pub struct RealtimeFFT {
     pub value: Vec<f32>,

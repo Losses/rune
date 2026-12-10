@@ -21,6 +21,7 @@ use std::{io::Error, mem::MaybeUninit};
 use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
+use database::actions::roaming::RoamingOptions;
 use database::credentials::CredentialStore;
 use database::error::ExpectedError;
 use discovery::{
@@ -258,6 +259,8 @@ pub struct NodeContext {
     pub(crate) online_lyrics: Arc<OnlineLyrics>,
     /// Serialises consent writes and resets for `online_lyrics`.
     pub(crate) online_lyrics_update: Mutex<()>,
+    /// Device-local anchored roaming engine and artist-spacing preferences.
+    pub(crate) roaming_options: StdMutex<RoamingOptions>,
     pub broadcaster: Arc<dyn Broadcaster>,
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
@@ -642,6 +645,7 @@ impl NodeContext {
             sync_settings_update: Mutex::new(()),
             online_lyrics,
             online_lyrics_update: Mutex::new(()),
+            roaming_options: StdMutex::new(RoamingOptions::default()),
             broadcaster: Arc::new(NodeBroadcaster {
                 current_player: current_player.clone(),
                 #[cfg(target_os = "linux")]
@@ -854,6 +858,22 @@ impl NodeContext {
         self.gui_broadcaster
             .broadcast(&crate::messages::OnlineLyricsSettingsUpdated { enabled: false });
         result
+    }
+
+    /// Returns the device-local anchored roaming configuration.
+    pub(crate) fn roaming_options(&self) -> RoamingOptions {
+        *self
+            .roaming_options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the device-local anchored roaming configuration.
+    pub(crate) fn set_roaming_options(&self, options: RoamingOptions) {
+        *self
+            .roaming_options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
     }
 
     /// Starts a handoff. Any pause retry left by an earlier handoff stops at its

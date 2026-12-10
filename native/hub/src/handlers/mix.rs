@@ -10,12 +10,13 @@ use ::database::actions::{
     metadata::get_metadata_summary_by_files,
     mixes::{
         get_all_mixes, get_mix_by_id, get_mix_queries_by_mix_id, mix_playback_mode,
-        query_mix_media_files_with_seed,
+        query_mix_media_files_with_roaming,
     },
 };
 
 use super::playback::queue_file_ids;
 use crate::library_pool::LibraryHandle;
+use crate::node::NodeContext;
 use crate::utils::{
     GlobalParams, ParamsExtractor, parse_media_files, process_cover_art_map, require_library,
 };
@@ -287,20 +288,24 @@ impl Signal for GetMixByIdRequest {
 }
 
 impl ParamsExtractor for MixQueryRequest {
-    type Params = (Option<LibraryHandle>, Arc<String>);
+    type Params = (Option<LibraryHandle>, Arc<String>, Arc<NodeContext>);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(), Arc::clone(&all_params.node_id))
+        (
+            all_params.library.clone(),
+            Arc::clone(&all_params.node_id),
+            Arc::clone(&all_params.node),
+        )
     }
 }
 
 impl Signal for MixQueryRequest {
-    type Params = (Option<LibraryHandle>, Arc<String>);
+    type Params = (Option<LibraryHandle>, Arc<String>, Arc<NodeContext>);
     type Response = MixQueryResponse;
 
     async fn handle(
         &self,
-        (library, node_id): Self::Params,
+        (library, node_id, node): Self::Params,
         session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -316,7 +321,7 @@ impl Signal for MixQueryRequest {
             .collect();
 
         let queue = queue_file_ids(&request.queue.items, &library).await?;
-        let media_entries = query_mix_media_files_with_seed(
+        let media_entries = query_mix_media_files_with_roaming(
             &library.main_db,
             &library.recommend_db,
             queries,
@@ -324,6 +329,7 @@ impl Signal for MixQueryRequest {
             request.page_size as usize,
             &queue,
             request.random_seed,
+            node.roaming_options(),
         )
         .await
         .with_context(|| "Unable to query mix media files")?;

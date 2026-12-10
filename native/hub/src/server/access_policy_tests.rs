@@ -2741,6 +2741,7 @@ mod access_policy_tests {
             "SetRealtimeFFTEnabledRequest" => RequestAccess::Control,
             "SetAdaptiveSwitchingEnabledRequest" => RequestAccess::Control,
             "SetMixWithOthersRequest" => RequestAccess::NodeLocal,
+            "SetRoamingConfigRequest" => RequestAccess::NodeLocal,
             "StartVisualizerRequest" => RequestAccess::NodeLocal,
             "StopVisualizerRequest" => RequestAccess::NodeLocal,
             "SetVisualizerAccentRequest" => RequestAccess::NodeLocal,

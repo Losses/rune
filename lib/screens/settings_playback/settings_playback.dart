@@ -11,6 +11,7 @@ import 'widgets/playback_mode_setting.dart';
 import 'widgets/adaptive_switching_setting.dart';
 import 'widgets/mix_with_others_setting.dart';
 import 'widgets/middle_click_action_setting.dart';
+import 'widgets/roaming_engine_setting.dart';
 import 'widgets/cast_settings.dart';
 import 'widgets/online_lyrics_setting.dart';
 
@@ -36,6 +37,7 @@ class _SettingsPlaybackState extends State<SettingsPlayback> {
               children: [
                 QueueModeSetting(),
                 MiddleClickActionSetting(),
+                const RoamingEngineSetting(),
                 PlaybackModeSetting(),
                 AdaptiveSwitchingSetting(),
                 MixWithOthersSetting(),

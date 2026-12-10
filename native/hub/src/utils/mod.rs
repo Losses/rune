@@ -662,6 +662,17 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_set_roaming_config_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetRoamingConfigRequest,
+    ) -> impl Future<Output = Result<Option<()>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
     fn handle_get_sync_settings_request(
         &self,
         node: &NodeSlot,

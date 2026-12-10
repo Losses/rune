@@ -2119,5 +2119,15 @@
   "assistantSkin": "皮肤",
   "assistantSkinSubtitle": "助手小羊的装扮。",
   "assistantAnnounce": "播报曲目切换",
-  "assistantAnnounceSubtitle": "助手会在气泡中说出每首新曲目的标题和艺术家。"
+  "assistantAnnounceSubtitle": "助手会在气泡中说出每首新曲目的标题和艺术家。",
+  "roamingEngine": "漫游引擎",
+  "roamingEngineSubtitle": "选择开始漫游时 Rune 挑选相似曲目的方式。",
+  "roamingEngineAuto": "自动",
+  "roamingEngineSemantic": "语义",
+  "roamingEngineAcoustic": "声学",
+  "roamingArtistSpacing": "漫游重复间隔",
+  "roamingArtistSpacingSubtitle": "设置漫游时同一艺术家再次出现前间隔的曲目数量。曲库较小时会自动放宽间隔，确保播放不会中断。",
+  "roamingArtistSpacingOff": "关闭",
+  "roamingArtistSpacingTracks": "{count} 首曲目",
+  "roamingArtistSpacingTracksDefault": "{count} 首曲目 (默认)"
 }

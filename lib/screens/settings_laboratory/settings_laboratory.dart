@@ -17,6 +17,7 @@ import 'widgets/settings/database_maintenance_settings.dart';
 import 'widgets/settings/fs_self_test_settings.dart';
 import 'widgets/settings/library_cover_wallpaper_settings.dart';
 import 'widgets/settings/mild_spectrum_settings.dart';
+import 'widgets/settings/roaming_artist_spacing_settings.dart';
 import 'widgets/settings/tray_icon_color_mode_settings.dart';
 import 'widgets/settings/visualizer_diagnostics_settings.dart';
 import 'widgets/settings/visualizer_lab_settings.dart';
@@ -105,6 +106,7 @@ class _ResponsiveSettingsGrid extends StatelessWidget {
           CafeModeSettings(),
           ForceZuneSettings(),
           MildSpectrumSettings(),
+          const RoamingArtistSpacingSettings(),
           TrayIconColorModeSettings(),
           FsSelfTestSettings(),
           DatabaseMaintenanceSettings(),

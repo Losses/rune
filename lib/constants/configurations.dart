@@ -255,3 +255,11 @@ const kAssistantSheepSkinKey = 'assistant_sheep_skin';
 /// bubble. Off by default; the Assistant settings page and the assistant's options
 /// bubble both write it.
 const kAssistantAnnounceTrackKey = 'assistant_announce_track';
+
+/// The similarity engine used when starting anchored roaming ("auto", "semantic",
+/// or "acoustic"). Defaults to "auto".
+const kRoamingEngineKey = 'roaming_engine';
+
+/// Minimum number of intervening tracks before the same artist may repeat during
+/// anchored roaming (0 turns off spacing). Defaults to 3.
+const kRoamingArtistSpacingKey = 'roaming_artist_spacing';

@@ -238,6 +238,11 @@ mod node_request_loop_tests {
             ()
         );
         error_handler!(
+            handle_set_roaming_config_request,
+            SetRoamingConfigRequest,
+            ()
+        );
+        error_handler!(
             handle_get_sync_settings_request,
             GetSyncSettingsRequest,
             GetSyncSettingsResponse
@@ -466,6 +471,7 @@ mod node_request_loop_tests {
         let (paired_servers_tx, paired_servers_rx) = signal_channel();
         let (library_test_tx, library_test_rx) = signal_channel();
         let (mix_with_others_tx, mix_with_others_rx) = signal_channel();
+        let (roaming_config_tx, roaming_config_rx) = signal_channel();
         let (sync_settings_tx, sync_settings_rx) = signal_channel();
         let (set_sync_settings_tx, set_sync_settings_rx) = signal_channel();
         let (system_info_tx, system_info_rx) = signal_channel();
@@ -536,6 +542,7 @@ mod node_request_loop_tests {
                 list_paired_servers_request_receiver: paired_servers_rx,
                 test_library_initialized_request_receiver: library_test_rx,
                 set_mix_with_others_request_receiver: mix_with_others_rx,
+                set_roaming_config_request_receiver: roaming_config_rx,
                 get_sync_settings_request_receiver: sync_settings_rx,
                 set_sync_settings_request_receiver: set_sync_settings_rx,
                 system_info_request_receiver: system_info_rx,
@@ -799,6 +806,20 @@ mod node_request_loop_tests {
         mix_with_others_tx.send(DartSignalPack {
             message: SetMixWithOthersRequest {
                 enabled: false,
+                call_id: None,
+            },
+            binary: Vec::new(),
+        });
+        assert_eq!(
+            response_or_loop_exit(&mut loop_future, &mut output_rx)
+                .await
+                .0,
+            "RequestFailedResponse"
+        );
+        roaming_config_tx.send(DartSignalPack {
+            message: SetRoamingConfigRequest {
+                engine: "auto".to_owned(),
+                artist_spacing: 3,
                 call_id: None,
             },
             binary: Vec::new(),

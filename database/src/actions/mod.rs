@@ -19,6 +19,7 @@ pub mod mixes;
 pub mod playlists;
 pub mod recommendation;
 pub mod resolved_metadata;
+pub mod roaming;
 pub mod search;
 pub mod semantic_tone;
 pub mod stats;

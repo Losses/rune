@@ -10,6 +10,7 @@ use crate::{
     Session, Signal,
     library_pool::LibraryHandle,
     messages::*,
+    node::NodeContext,
     utils::{GlobalParams, ParamsExtractor, require_library},
 };
 use ::database::{
@@ -19,7 +20,8 @@ use ::database::{
         },
         file::{get_media_files, get_random_files, get_reverse_listed_media_files},
         metadata::{MetadataSummary, get_metadata_summary_by_files},
-        mixes::query_mix_media_files,
+        mixes::query_mix_media_files_with_roaming,
+        roaming::RoamingOptions,
     },
     connection::{MainDbConnection, RecommendationDbConnection},
     entities::{
@@ -35,6 +37,7 @@ pub trait ComplexQuery: Send + Sync {
         main_db: &MainDbConnection,
         recommend_db: &RecommendationDbConnection,
         queue: &[i32],
+        roaming_options: RoamingOptions,
     ) -> Result<Vec<UnifiedCollection>>;
 }
 
@@ -48,6 +51,7 @@ where
         main_db: &MainDbConnection,
         _: &RecommendationDbConnection,
         _: &[i32],
+        _: RoamingOptions,
     ) -> Result<Vec<UnifiedCollection>> {
         self.query_model_collections(main_db).await
     }
@@ -135,6 +139,7 @@ impl ComplexQuery for NaiveTrackComplexQuery {
         main_db: &MainDbConnection,
         _: &RecommendationDbConnection,
         _: &[i32],
+        _: RoamingOptions,
     ) -> Result<Vec<UnifiedCollection>> {
         let tracks = match self.mode {
             // This is actually fake since we didn't find anywhere that use this case
@@ -157,9 +162,19 @@ impl ComplexQuery for MixTrackComplexQuery {
         main_db: &MainDbConnection,
         recommend_db: &RecommendationDbConnection,
         queue: &[i32],
+        roaming_options: RoamingOptions,
     ) -> Result<Vec<UnifiedCollection>> {
-        let tracks =
-            query_mix_media_files(main_db, recommend_db, self.query.clone(), 0, 25, queue).await?;
+        let tracks = query_mix_media_files_with_roaming(
+            main_db,
+            recommend_db,
+            self.query.clone(),
+            0,
+            25,
+            queue,
+            None,
+            roaming_options,
+        )
+        .await?;
 
         build_track_collections(main_db, tracks).await
     }
@@ -207,20 +222,20 @@ fn create_query(query: LibraryHomeQuery) -> Result<Box<dyn ComplexQuery>> {
 }
 
 impl ParamsExtractor for ComplexQueryRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(),)
+        (all_params.library.clone(), Arc::clone(&all_params.node))
     }
 }
 
 impl Signal for ComplexQueryRequest {
-    type Params = (Option<LibraryHandle>,);
+    type Params = (Option<LibraryHandle>, Arc<NodeContext>);
     type Response = ComplexQueryResponse;
 
     async fn handle(
         &self,
-        (library,): Self::Params,
+        (library, node): Self::Params,
         session: Option<Session>,
         dart_signal: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -229,6 +244,7 @@ impl Signal for ComplexQueryRequest {
         let main_db = Arc::clone(&library.main_db);
         let recommend_db = Arc::clone(&library.recommend_db);
         let library_id = library.library_id;
+        let roaming_options = node.roaming_options();
         let queue = Arc::new(queue_file_ids(&dart_signal.queue.items, &library).await?);
         let queries = &dart_signal.queries;
         let session = session.as_ref();
@@ -245,7 +261,7 @@ impl Signal for ComplexQueryRequest {
                     let fsio = Arc::clone(&fsio);
                     let query_executor = create_query(query.query)?;
                     let unified_collections = query_executor
-                        .execute(&main_db, &recommend_db, &queue)
+                        .execute(&main_db, &recommend_db, &queue, roaming_options)
                         .await?;
                     let entries_futures =
                         unified_collections.into_iter().map(|unified_collection| {

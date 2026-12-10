@@ -40,9 +40,11 @@ use crate::entities::music_metadata::{
     track_assets, values as catalog_values,
 };
 
-use super::analysis::get_centralized_analysis_result;
 use super::collection::{CollectionQuery, CollectionQueryListMode, CollectionQueryType};
 use super::recommendation::get_recommendation_by_parameter;
+use super::roaming::{
+    RoamingEngine, RoamingOptions, has_current_semantic_tone_analysis, roam_from_anchor,
+};
 use super::utils::CollectionDefinition;
 use std::cmp;
 use std::collections;
@@ -1491,6 +1493,31 @@ pub async fn query_mix_media_files_with_seed(
     session_queue: &[i32],
     random_seed: Option<u64>,
 ) -> Result<Vec<media_files::Model>> {
+    query_mix_media_files_with_roaming(
+        main_db,
+        recommend_db,
+        queries,
+        cursor,
+        page_size,
+        session_queue,
+        random_seed,
+        RoamingOptions::default(),
+    )
+    .await
+}
+
+/// Query a page of a mix with explicit anchored roaming options.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_mix_media_files_with_roaming(
+    main_db: &DatabaseConnection,
+    recommend_db: &RecommendationDbConnection,
+    queries: Vec<(String, String)>,
+    cursor: usize,
+    page_size: usize,
+    session_queue: &[i32],
+    random_seed: Option<u64>,
+    roaming_options: RoamingOptions,
+) -> Result<Vec<media_files::Model>> {
     // Edition clauses need current release identities and logical track assets.
     if queries.iter().any(|(operator, parameter)| {
         operator == MixOperator::LibRelease.syntax()
@@ -1619,16 +1646,27 @@ pub async fn query_mix_media_files_with_seed(
 
     semantic_plan.validate()?;
 
-    if pipe_recommend.is_some() && cursor > 0 {
-        return Ok([].to_vec());
-    }
+    if let Some(recommend_group) = pipe_recommend {
+        if cursor > 0 {
+            return Ok([].to_vec());
+        }
 
-    if pipe_recommend.is_some() && get_analyze_count(main_db).await? < 1 {
-        return Ok([].to_vec());
-    }
-
-    if pipe_recommend.is_some() {
-        filter_analyzed = Some(true);
+        let has_acoustic = get_analyze_count(main_db).await? >= 1;
+        let has_semantic =
+            if recommend_group < 0 && roaming_options.engine != RoamingEngine::Acoustic {
+                has_current_semantic_tone_analysis(main_db).await?
+            } else {
+                false
+            };
+        if !has_acoustic && !has_semantic {
+            return Ok([].to_vec());
+        }
+        if recommend_group >= 0
+            || roaming_options.engine == RoamingEngine::Acoustic
+            || !has_semantic
+        {
+            filter_analyzed = Some(true);
+        }
     }
 
     let only_one_playlist = artist_ids.is_empty()
@@ -1926,26 +1964,33 @@ pub async fn query_mix_media_files_with_seed(
             return Ok([].to_vec());
         }
 
-        let virtual_point: [f32; 61] = if recommend_group >= 0 {
-            get_percentile_analysis_result(
+        let recommend_n = pipe_limit.unwrap_or(30) as usize;
+
+        let file_ids = if recommend_group >= 0 {
+            let virtual_point: [f32; 61] = get_percentile_analysis_result(
                 main_db,
                 1.0 / (9 + 2) as f64 * (recommend_group + 1) as f64,
             )
             .await
-            .with_context(|| "Failed to query percentile data")?
+            .with_context(|| "Failed to query percentile data")?;
+
+            recommendation_file_ids(
+                get_recommendation_by_parameter(recommend_db, virtual_point, recommend_n)
+                    .with_context(|| "Failed to get recommendation by parameters"),
+            )?
         } else {
-            get_centralized_analysis_result(main_db, candidate_file_ids)
-                .await
-                .with_context(|| "Failed to query centralized data")?
-                .into()
+            roam_from_anchor(
+                main_db,
+                recommend_db,
+                &candidate_file_ids,
+                session_queue,
+                recommend_n,
+                roaming_options,
+            )
+            .await
+            .with_context(|| "Failed to compute anchored roaming recommendations")?
+            .file_ids
         };
-
-        let recommend_n = pipe_limit.unwrap_or(30);
-
-        let file_ids = recommendation_file_ids(
-            get_recommendation_by_parameter(recommend_db, virtual_point, recommend_n as usize)
-                .with_context(|| "Failed to get recommendation by parameters"),
-        )?;
 
         let media_files = media_files::Entity::find()
             .filter(media_files::Column::Id.is_in(file_ids.iter().copied()))

@@ -14,7 +14,8 @@ use uuid::Uuid;
 use ::database::{
     actions::{
         file::{file_ids_by_uuid, files_by_uuid},
-        mixes::query_mix_media_files,
+        mixes::query_mix_media_files_with_roaming,
+        roaming::{RoamingEngine, RoamingOptions},
         stats::increase_skipped,
     },
     error::ExpectedError,
@@ -410,6 +411,7 @@ async fn resolve_mix_query(
     request: &ResolveMixQueryRequest,
     library: &LibraryHandle,
     pool: &Arc<LibraryPool>,
+    roaming_options: RoamingOptions,
 ) -> Result<ResolvedMixQuery> {
     let fallback_items =
         playing_items_from_requests(&request.fallback_playing_items, Some(library)).await?;
@@ -421,7 +423,7 @@ async fn resolve_mix_query(
     } else {
         let queue = queue_file_ids(&request.excluded.items, library).await?;
         let excluded_tracks = queue.iter().copied().collect::<HashSet<_>>();
-        query_mix_media_files(
+        query_mix_media_files_with_roaming(
             &library.main_db,
             &library.recommend_db,
             request
@@ -432,6 +434,8 @@ async fn resolve_mix_query(
             0,
             RESOLVED_TRACK_LIMIT,
             &queue,
+            None,
+            roaming_options,
         )
         .await
         .with_context(|| format!("Failed to query tracks: {:?}", request.queries))?
@@ -935,21 +939,51 @@ impl Signal for SetMixWithOthersRequest {
     }
 }
 
-impl ParamsExtractor for ResolveMixQueryRequest {
-    type Params = (Option<LibraryHandle>, Arc<LibraryPool>);
+impl ParamsExtractor for SetRoamingConfigRequest {
+    type Params = Arc<NodeContext>;
 
     fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
-        (all_params.library.clone(), all_params.library_pool.clone())
+        Arc::clone(&all_params.node)
+    }
+}
+
+impl Signal for SetRoamingConfigRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.set_roaming_options(RoamingOptions {
+            engine: RoamingEngine::from_str_lossy(&dart_signal.engine),
+            artist_spacing: dart_signal.artist_spacing as usize,
+        });
+        Ok(Some(()))
+    }
+}
+
+impl ParamsExtractor for ResolveMixQueryRequest {
+    type Params = (Option<LibraryHandle>, Arc<LibraryPool>, Arc<NodeContext>);
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        (
+            all_params.library.clone(),
+            all_params.library_pool.clone(),
+            Arc::clone(&all_params.node),
+        )
     }
 }
 
 impl Signal for ResolveMixQueryRequest {
-    type Params = (Option<LibraryHandle>, Arc<LibraryPool>);
+    type Params = (Option<LibraryHandle>, Arc<LibraryPool>, Arc<NodeContext>);
     type Response = ResolveMixQueryResponse;
 
     async fn handle(
         &self,
-        (library, pool): Self::Params,
+        (library, pool, node): Self::Params,
         session: Option<Session>,
         request: &Self,
     ) -> Result<Option<Self::Response>> {
@@ -960,7 +994,7 @@ impl Signal for ResolveMixQueryRequest {
             reject_remote_independent_item(session.as_ref(), item)?;
         }
         let library = require_library(library)?;
-        let resolved = resolve_mix_query(request, &library, &pool).await?;
+        let resolved = resolve_mix_query(request, &library, &pool, node.roaming_options()).await?;
         let start_index = resolved
             .start_index
             .map(u32::try_from)

@@ -2553,5 +2553,55 @@
   "assistantAnnounceSubtitle": "The assistant says each new track’s title and artist in its bubble.",
   "@assistantAnnounceSubtitle": {
     "description": "Settings toggle subtitle: announce track changes."
+  },
+  "roamingEngine": "Roaming engine",
+  "@roamingEngine": {
+    "description": "Title of the playback setting that chooses which similarity engine powers roaming."
+  },
+  "roamingEngineSubtitle": "Choose how Rune picks similar tracks when you start roaming.",
+  "@roamingEngineSubtitle": {
+    "description": "Helper description for the roaming engine playback setting."
+  },
+  "roamingEngineAuto": "Auto",
+  "@roamingEngineAuto": {
+    "description": "Dropdown option for the roaming engine setting that uses Semantic when available and falls back to Acoustic."
+  },
+  "roamingEngineSemantic": "Semantic",
+  "@roamingEngineSemantic": {
+    "description": "Dropdown option for the roaming engine setting that uses 64-D semantic tone similarity."
+  },
+  "roamingEngineAcoustic": "Acoustic",
+  "@roamingEngineAcoustic": {
+    "description": "Dropdown option for the roaming engine setting that uses legacy acoustic feature similarity."
+  },
+  "roamingArtistSpacing": "Roaming repeat spacing",
+  "@roamingArtistSpacing": {
+    "description": "Title of the laboratory setting that controls how many tracks must play before the same artist repeats during roaming."
+  },
+  "roamingArtistSpacingSubtitle": "Set how many tracks play before the same artist repeats during roaming. Small libraries relax this spacing automatically so playback never stops.",
+  "@roamingArtistSpacingSubtitle": {
+    "description": "Helper description for the roaming repeat spacing laboratory setting."
+  },
+  "roamingArtistSpacingOff": "Off",
+  "@roamingArtistSpacingOff": {
+    "description": "Dropdown option that turns off artist repeat spacing during roaming."
+  },
+  "roamingArtistSpacingTracks": "{count, plural, =1{1 track} other{{count} tracks}}",
+  "@roamingArtistSpacingTracks": {
+    "description": "Dropdown option showing the number of intervening tracks before an artist repeats during roaming.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "roamingArtistSpacingTracksDefault": "{count, plural, =1{1 track (default)} other{{count} tracks (default)}}",
+  "@roamingArtistSpacingTracksDefault": {
+    "description": "Dropdown option showing the default number of intervening tracks before an artist repeats during roaming.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   }
 }
