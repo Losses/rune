@@ -2,7 +2,7 @@ name: Lint
 
 env:
   # Managed by ./scripts/bump_flutter.sh (single source of truth: .flutter-version)
-  FLUTTER_VERSION: "3.50.1"
+  FLUTTER_VERSION: "3.50.2"
 
 on:
   pull_request:

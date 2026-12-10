@@ -2,13 +2,19 @@
 # Sourced directly from official Google Flutter Infra matching Scoop Extras bucket.
 
 { fetchurl ? (import <nix/fetchurl.nix>)
-, version ? "3.50.1"
+, version ? "3.50.2"
 , system ? "x86_64-windows"
 , arch ? (if system == "aarch64-windows" then "arm64" else "x64")
 }:
 
 let
   flutterManifests = {
+    "3.50.2" = {
+      archive = "flutter_windows_3.50.2-stable.zip";
+      engine = "243fd893673d44defeb76ee3f6d310a5f386b419";
+      dartArm64Sha256 = "12e272540a1fbbb984ecf303c7271c5baddd4078867b5fcb95d3b43f21840a02";
+      sha256 = "66e36808bef44e7eea605e13cb18e809ff6529d4fbda8bb330a0a1e6603775e8";
+    };
     "3.50.1" = {
       archive = "flutter_windows_3.50.1-stable.zip";
       engine = "4d35714800b9266b6693a58e1225ecd7e9e45ed7";
@@ -71,8 +77,8 @@ let
     inherit arch;
     launcher = ./flutter-launcher.ps1;
     # A package input changes the facade cache key when this patch changes.
-    axPatch = if version == "3.50.1" || version == "3.47.6" then ../../../scripts/patches/flutter-193372.patch else "";
-    imePatch = if version == "3.50.1" || version == "3.47.6" then ../../../scripts/patches/flutter-windows-ime-geometry.patch else "";
+    axPatch = if version == "3.50.2" || version == "3.50.1" || version == "3.47.6" then ../../../scripts/patches/flutter-193372.patch else "";
+    imePatch = if version == "3.50.2" || version == "3.50.1" || version == "3.47.6" then ../../../scripts/patches/flutter-windows-ime-geometry.patch else "";
     PATH = "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0";
   };
 
