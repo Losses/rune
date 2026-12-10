@@ -2742,6 +2742,7 @@ mod access_policy_tests {
             "SetAdaptiveSwitchingEnabledRequest" => RequestAccess::Control,
             "SetMixWithOthersRequest" => RequestAccess::NodeLocal,
             "SetRoamingConfigRequest" => RequestAccess::NodeLocal,
+            "SetMixVisibilityConfigRequest" => RequestAccess::NodeLocal,
             "StartVisualizerRequest" => RequestAccess::NodeLocal,
             "StopVisualizerRequest" => RequestAccess::NodeLocal,
             "SetVisualizerAccentRequest" => RequestAccess::NodeLocal,

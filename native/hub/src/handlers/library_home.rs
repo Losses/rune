@@ -3,6 +3,7 @@ use std::{marker::PhantomData, sync::Arc};
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
+use chrono::{Local, Timelike};
 use futures::future::try_join_all;
 
 use super::playback::queue_file_ids;
@@ -20,7 +21,10 @@ use ::database::{
         },
         file::{get_media_files, get_random_files, get_reverse_listed_media_files},
         metadata::{MetadataSummary, get_metadata_summary_by_files},
-        mixes::query_mix_media_files_with_roaming,
+        mixes::{
+            MixVisibilityOptions, count_station_matching_tracks, filter_and_order_mixes,
+            query_mix_media_files_with_roaming,
+        },
         roaming::RoamingOptions,
     },
     connection::{MainDbConnection, RecommendationDbConnection},
@@ -84,6 +88,32 @@ where
             .into_iter()
             .map(|model| UnifiedCollection::from_model(main_db, model, false));
 
+        try_join_all(requests).await
+    }
+}
+
+struct MixCollectionComplexQuery {
+    limit: u32,
+    mode: CollectionQueryListMode,
+    visibility: MixVisibilityOptions,
+}
+
+#[async_trait]
+impl ComplexQuery for MixCollectionComplexQuery {
+    async fn execute(
+        &self,
+        main_db: &MainDbConnection,
+        _: &RecommendationDbConnection,
+        _: &[i32],
+        _: RoamingOptions,
+    ) -> Result<Vec<UnifiedCollection>> {
+        let models = mixes::Model::list(main_db, self.limit.into(), self.mode).await?;
+        let station_counts = count_station_matching_tracks(main_db).await?;
+        let local_hour = Local::now().hour();
+        let filtered = filter_and_order_mixes(models, self.visibility, &station_counts, local_hour);
+        let requests = filtered
+            .into_iter()
+            .map(|model| UnifiedCollection::from_model(main_db, model, false));
         try_join_all(requests).await
     }
 }
@@ -180,7 +210,10 @@ impl ComplexQuery for MixTrackComplexQuery {
     }
 }
 
-fn create_query(query: LibraryHomeQuery) -> Result<Box<dyn ComplexQuery>> {
+fn create_query(
+    query: LibraryHomeQuery,
+    mix_visibility: MixVisibilityOptions,
+) -> Result<Box<dyn ComplexQuery>> {
     let mode = |mode| match mode {
         LibraryHomeListMode::Name => CollectionQueryListMode::Name,
         LibraryHomeListMode::Forward => CollectionQueryListMode::Forward,
@@ -200,9 +233,11 @@ fn create_query(query: LibraryHomeQuery) -> Result<Box<dyn ComplexQuery>> {
         LibraryHomeQuery::Playlists(list_mode) => Ok(Box::new(CollectionComplexQuery::<
             playlists::Model,
         >::new(25, mode(list_mode)))),
-        LibraryHomeQuery::Mixes(list_mode) => Ok(Box::new(
-            CollectionComplexQuery::<mixes::Model>::new(25, mode(list_mode)),
-        )),
+        LibraryHomeQuery::Mixes(list_mode) => Ok(Box::new(MixCollectionComplexQuery {
+            limit: 25,
+            mode: mode(list_mode),
+            visibility: mix_visibility,
+        })),
         LibraryHomeQuery::Tracks(list_mode) => Ok(Box::new(NaiveTrackComplexQuery {
             mode: mode(list_mode),
         })),
@@ -245,6 +280,8 @@ impl Signal for ComplexQueryRequest {
         let recommend_db = Arc::clone(&library.recommend_db);
         let library_id = library.library_id;
         let roaming_options = node.roaming_options();
+        let mix_visibility = node.mix_visibility_options();
+        let station_covers = Arc::clone(node.station_covers());
         let queue = Arc::new(queue_file_ids(&dart_signal.queue.items, &library).await?);
         let queries = &dart_signal.queries;
         let session = session.as_ref();
@@ -254,12 +291,13 @@ impl Signal for ComplexQueryRequest {
             let recommend_db = recommend_db.clone();
             let fsio = Arc::clone(&fsio);
             let queue = queue.clone();
+            let station_covers = Arc::clone(&station_covers);
 
             {
                 let request_session = session;
                 async move {
                     let fsio = Arc::clone(&fsio);
-                    let query_executor = create_query(query.query)?;
+                    let query_executor = create_query(query.query, mix_visibility)?;
                     let unified_collections = query_executor
                         .execute(&main_db, &recommend_db, &queue, roaming_options)
                         .await?;
@@ -269,6 +307,7 @@ impl Signal for ComplexQueryRequest {
                             let main_db = main_db.clone();
                             let recommend_db = recommend_db.clone();
                             let queue = queue.clone();
+                            let station_covers = Arc::clone(&station_covers);
                             async move {
                                 // Get the collection with processed cover art paths
                                 let mut collection =
@@ -285,6 +324,7 @@ impl Signal for ComplexQueryRequest {
                                             library_id,
                                             session: request_session,
                                             playback_queue: &queue,
+                                            station_covers: Some(&station_covers),
                                         },
                                     )
                                     .await?;
@@ -337,11 +377,17 @@ mod tests {
                 Query::Mixes(mode),
                 Query::Tracks(mode),
             ] {
-                assert!(create_query(query).is_ok(), "{query:?}");
+                assert!(
+                    create_query(query, super::MixVisibilityOptions::default()).is_ok(),
+                    "{query:?}"
+                );
             }
         }
         for query in [Query::Liked, Query::Most] {
-            assert!(create_query(query).is_ok(), "{query:?}");
+            assert!(
+                create_query(query, super::MixVisibilityOptions::default()).is_ok(),
+                "{query:?}"
+            );
         }
     }
 }

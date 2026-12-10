@@ -45,11 +45,243 @@ use super::recommendation::get_recommendation_by_parameter;
 use super::roaming::{
     RoamingEngine, RoamingOptions, has_current_semantic_tone_analysis, roam_from_anchor,
 };
+use super::semantic_tone::load_current_semantic_tone_records;
 use super::utils::CollectionDefinition;
+use semantic_tone::dsl::SEMANTIC_TONE_CHANNELS;
 use std::cmp;
 use std::collections;
 use sync::protocol;
 use sync_orm::causal_store;
+
+/// Reserved built-in mix group name for Rune-provided mixes and semantic stations.
+pub const BUILTIN_MIX_GROUP: &str = "\u{200B}Rune";
+
+/// Minimum number of verified analyzed tracks scoring at or above a station's canonical
+/// threshold required for that built-in semantic station to be shown when sparse-station
+/// suppression is turned on.
+pub const BUILTIN_STATION_MIN_TRACKS: usize = 10;
+
+/// Visibility and ordering preferences for built-in mixes in the Mix panel.
+///
+/// This is a pure presentation/visibility filter: toggling any field never mutates or deletes
+/// rows in SQLite, preserving CRDT sync and backward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixVisibilityOptions {
+    /// Show the 13 built-in semantic stations.
+    pub show_semantic_stations: bool,
+    /// Show the legacy acoustic percentile mixes (`Mix 1`..`Mix 9`).
+    pub show_legacy_acoustic_mixes: bool,
+    /// Hide any built-in semantic station with fewer than [`BUILTIN_STATION_MIN_TRACKS`]
+    /// matching analyzed tracks (so unanalyzed libraries show zero empty stations).
+    pub hide_sparse_stations: bool,
+}
+
+impl Default for MixVisibilityOptions {
+    fn default() -> Self {
+        Self {
+            show_semantic_stations: true,
+            show_legacy_acoustic_mixes: true,
+            hide_sparse_stations: true,
+        }
+    }
+}
+
+/// Deterministic UUIDv5 for a built-in semantic station slug so peers upgrading independently
+/// converge on the same CRDT `ObjectKey` without creating duplicates.
+pub fn builtin_station_source_uuid(slug: &str) -> String {
+    let key = format!("rune.builtin.station.{}", slug.trim().to_ascii_lowercase());
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
+}
+
+/// Stored built-in mix name for a canonical semantic station slug (e.g. `"\u{200B}Morning"`).
+pub fn builtin_station_mix_name(slug: &str) -> Option<String> {
+    let key = slug.trim().to_ascii_lowercase();
+    SEMANTIC_TONE_CHANNELS
+        .iter()
+        .find(|spec| spec.slug == key)
+        .map(|spec| format!("\u{200B}{}", spec.display_name))
+}
+
+/// Canonical query clauses for a built-in semantic station.
+pub fn builtin_station_queries(slug: &str) -> Vec<(String, String)> {
+    vec![
+        ("lib::all".to_owned(), "true".to_owned()),
+        ("pipe::limit".to_owned(), "50".to_owned()),
+        ("pipe::station".to_owned(), slug.trim().to_ascii_lowercase()),
+    ]
+}
+
+/// Returns the canonical station slug if `name` is one of the 13 built-in semantic station names.
+pub fn builtin_station_slug_from_mix_name(name: &str) -> Option<&'static str> {
+    let stripped = name.strip_prefix('\u{200B}')?;
+    SEMANTIC_TONE_CHANNELS
+        .iter()
+        .find(|spec| spec.display_name == stripped || spec.slug.eq_ignore_ascii_case(stripped))
+        .map(|spec| spec.slug)
+}
+
+/// Returns `true` if `name` is one of the legacy acoustic percentile mixes (`\u{200B}Mix 1..9`).
+pub fn is_legacy_acoustic_mix_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("\u{200B}Mix ") else {
+        return false;
+    };
+    matches!(rest.parse::<u8>(), Ok(1..=9))
+}
+
+/// Maps a 24-hour local clock hour (`0..=23`) to the current time-of-day station slug.
+///
+/// - `05:00..=10:59` -> `"morning"`
+/// - `11:00..=16:59` -> `"daytime"`
+/// - `17:00..=20:59` -> `"evening"`
+/// - `21:00..=23:59` -> `"night"`
+/// - `00:00..=04:59` -> `"midnight"`
+pub fn time_of_day_station_slug(local_hour: u32) -> &'static str {
+    match local_hour % 24 {
+        5..=10 => "morning",
+        11..=16 => "daytime",
+        17..=20 => "evening",
+        21..=23 => "night",
+        _ => "midnight",
+    }
+}
+
+/// Counts how many verified, current-version analyzed tracks match each of the 13 canonical
+/// semantic stations at or above each station's canonical score threshold.
+pub async fn count_station_matching_tracks(
+    main_db: &MainDbConnection,
+) -> Result<HashMap<&'static str, usize>> {
+    let mut counts: HashMap<&'static str, usize> = SEMANTIC_TONE_CHANNELS
+        .iter()
+        .map(|spec| (spec.slug, 0usize))
+        .collect();
+
+    let records = load_current_semantic_tone_records(main_db).await?;
+    for rec in records {
+        for spec in &SEMANTIC_TONE_CHANNELS {
+            let score = rec
+                .channels
+                .get(spec.slug)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            if score >= spec.threshold
+                && let Some(count) = counts.get_mut(spec.slug)
+            {
+                *count += 1;
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn is_builtin_station(mix: &mixes::Model) -> Option<&'static str> {
+    if mix.group != BUILTIN_MIX_GROUP {
+        return None;
+    }
+    builtin_station_slug_from_mix_name(&mix.name)
+}
+
+fn is_legacy_acoustic_mix(mix: &mixes::Model) -> bool {
+    mix.group == BUILTIN_MIX_GROUP && is_legacy_acoustic_mix_name(&mix.name)
+}
+
+fn should_show_mix(
+    mix: &mixes::Model,
+    options: MixVisibilityOptions,
+    station_counts: &HashMap<&'static str, usize>,
+) -> bool {
+    if let Some(slug) = is_builtin_station(mix) {
+        if !options.show_semantic_stations {
+            return false;
+        }
+        if options.hide_sparse_stations
+            && station_counts.get(slug).copied().unwrap_or(0) < BUILTIN_STATION_MIN_TRACKS
+        {
+            return false;
+        }
+        return true;
+    }
+    if is_legacy_acoustic_mix(mix) {
+        return options.show_legacy_acoustic_mixes;
+    }
+    true
+}
+
+/// Applies built-in mix visibility filtering and promotes the current local time-of-day
+/// semantic station to the top of the semantic stations list.
+pub fn filter_and_order_mixes(
+    items: Vec<mixes::Model>,
+    options: MixVisibilityOptions,
+    station_counts: &HashMap<&'static str, usize>,
+    local_hour: u32,
+) -> Vec<mixes::Model> {
+    let visible: Vec<mixes::Model> = items
+        .into_iter()
+        .filter(|mix| should_show_mix(mix, options, station_counts))
+        .collect();
+
+    let current_tod = time_of_day_station_slug(local_hour);
+
+    let mut liked_and_leading: Vec<mixes::Model> = Vec::new();
+    let mut stations: Vec<(&'static str, mixes::Model)> = Vec::new();
+    let mut legacy_mixes: Vec<mixes::Model> = Vec::new();
+    let mut other_mixes: Vec<mixes::Model> = Vec::new();
+
+    for mix in visible {
+        if mix.group == BUILTIN_MIX_GROUP && mix.name == "\u{200B}Liked" {
+            liked_and_leading.push(mix);
+        } else if let Some(slug) = is_builtin_station(&mix) {
+            stations.push((slug, mix));
+        } else if is_legacy_acoustic_mix(&mix) {
+            legacy_mixes.push(mix);
+        } else {
+            other_mixes.push(mix);
+        }
+    }
+
+    // Order visible semantic stations with the current time-of-day station promoted to the front,
+    // followed by the remaining stations in canonical SEMANTIC_TONE_CHANNELS order.
+    let canonical_rank = |slug: &str| -> usize {
+        if slug == current_tod {
+            0
+        } else {
+            SEMANTIC_TONE_CHANNELS
+                .iter()
+                .position(|spec| spec.slug == slug)
+                .map_or(usize::MAX, |idx| idx + 1)
+        }
+    };
+    stations.sort_by_key(|(slug, _)| canonical_rank(slug));
+
+    let mut ordered = Vec::with_capacity(
+        liked_and_leading.len() + stations.len() + legacy_mixes.len() + other_mixes.len(),
+    );
+    ordered.extend(liked_and_leading);
+    ordered.extend(stations.into_iter().map(|(_, mix)| mix));
+    ordered.extend(legacy_mixes);
+    ordered.extend(other_mixes);
+    ordered
+}
+
+/// Computes per-group mix counts after applying built-in visibility filtering.
+pub async fn visible_mix_group_summaries(
+    main_db: &MainDbConnection,
+    options: MixVisibilityOptions,
+) -> Result<Vec<(String, i64)>> {
+    let all_mixes = mixes::Entity::find().all(main_db).await?;
+    let station_counts = count_station_matching_tracks(main_db).await?;
+
+    let mut counts_by_group: HashMap<String, i64> = HashMap::new();
+    for mix in all_mixes {
+        if should_show_mix(&mix, options, &station_counts) {
+            *counts_by_group.entry(mix.group).or_insert(0) += 1;
+        }
+    }
+
+    let mut summaries: Vec<(String, i64)> = counts_by_group.into_iter().collect();
+    summaries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(summaries)
+}
 
 impl CollectionDefinition for mixes::Entity {
     fn group_column() -> Self::Column {
@@ -498,6 +730,85 @@ pub async fn add_item_to_mix(
     Ok(row)
 }
 
+/// Seed any missing built-in semantic stations inside an existing transaction.
+///
+/// Uses deterministic UUIDv5 `source_uuid` values so independent peers upgrading an existing
+/// replicated library converge on the same CRDT `ObjectKey` without creating duplicates.
+/// Never touches `\u{200B}Liked` or `\u{200B}Mix 1..9`.
+async fn ensure_builtin_semantic_stations_on(
+    tx: &DatabaseTransaction,
+    store: Option<&SeaOrmSyncStore>,
+) -> Result<usize> {
+    let mut created = 0usize;
+    for spec in &SEMANTIC_TONE_CHANNELS {
+        let uuid = builtin_station_source_uuid(spec.slug);
+        let name = format!("\u{200B}{}", spec.display_name);
+
+        let existing = mixes::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(mixes::Column::SourceUuid.eq(&uuid))
+                    .add(
+                        Condition::all()
+                            .add(mixes::Column::Name.eq(&name))
+                            .add(mixes::Column::Group.eq(BUILTIN_MIX_GROUP)),
+                    ),
+            )
+            .one(tx)
+            .await?;
+
+        if let Some(mix) = existing {
+            if mix_queries::Entity::find()
+                .filter(mix_queries::Column::MixUuid.eq(&mix.source_uuid))
+                .count(tx)
+                .await?
+                == 0
+            {
+                replace_queries_on(tx, &mix.source_uuid, builtin_station_queries(spec.slug), 0)
+                    .await?;
+                if let Some(store) = store {
+                    author_mix(tx, store, &mix).await?;
+                }
+            }
+            continue;
+        }
+
+        let row = mixes::ActiveModel {
+            name: Set(name),
+            group: Set(BUILTIN_MIX_GROUP.to_owned()),
+            scriptlet_mode: Set(false),
+            mode: Set(Some(stored_mix_mode(None))),
+            locked: Set(true),
+            source_uuid: Set(uuid),
+            ..Default::default()
+        }
+        .insert(tx)
+        .await?;
+        add_term(tx, CollectionQueryType::Mix, row.id, &row.name).await?;
+        replace_queries_on(tx, &row.source_uuid, builtin_station_queries(spec.slug), 0).await?;
+        if let Some(store) = store {
+            author_mix(tx, store, &row).await?;
+        }
+        created += 1;
+    }
+    Ok(created)
+}
+
+/// Idempotently ensure all 13 built-in semantic stations exist in a replicated library.
+///
+/// Safe to call on every library open: already-present stations are left untouched, and
+/// newly inserted stations are authored through the CRDT sync store with deterministic UUIDs.
+pub async fn ensure_builtin_semantic_stations(
+    db: &DatabaseConnection,
+    store: &SeaOrmSyncStore,
+) -> Result<usize> {
+    let tx = db.begin().await?;
+    store.lock(&tx).await?;
+    let created = ensure_builtin_semantic_stations_on(&tx, Some(store)).await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
 /// Initialize built-in clauses only before a replication namespace exists.
 pub async fn initialize_mix_queries_before_replication(db: &DatabaseConnection) -> Result<()> {
     let tx = db.begin().await?;
@@ -511,7 +822,7 @@ pub async fn initialize_mix_queries_before_replication(db: &DatabaseConnection) 
         .filter(
             Condition::all()
                 .add(mixes::Column::Name.starts_with("\u{200B}"))
-                .add(mixes::Column::Group.eq("\u{200B}Rune"))
+                .add(mixes::Column::Group.eq(BUILTIN_MIX_GROUP))
                 .add(mixes::Column::Locked.eq(true))
                 .add(mixes::Column::ScriptletMode.eq(false)),
         )
@@ -532,10 +843,14 @@ pub async fn initialize_mix_queries_before_replication(db: &DatabaseConnection) 
             {
                 queries.push(("pipe::limit".into(), "50".into()));
                 queries.push(("pipe::recommend".into(), n.into()));
+            } else if let Some(slug) = builtin_station_slug_from_mix_name(&mix.name) {
+                queries.push(("pipe::limit".into(), "50".into()));
+                queries.push(("pipe::station".into(), slug.to_owned()));
             }
             replace_queries_on(&tx, &mix.source_uuid, queries, 0).await?;
         }
     }
+    ensure_builtin_semantic_stations_on(&tx, None).await?;
     tx.commit().await?;
     Ok(())
 }

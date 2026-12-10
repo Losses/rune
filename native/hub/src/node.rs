@@ -21,6 +21,8 @@ use std::{io::Error, mem::MaybeUninit};
 use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
+use database::actions::cover_art::COVER_TEMP_DIR;
+use database::actions::mixes::MixVisibilityOptions;
 use database::actions::roaming::RoamingOptions;
 use database::credentials::CredentialStore;
 use database::error::ExpectedError;
@@ -58,6 +60,7 @@ use crate::service::{
     covers::ServiceCoverCache,
     lrclib::OnlineLyrics,
     registry::{ServiceRegistry, ServiceSetup, keep_service_records_on_this_device},
+    station_covers::StationCoverCache,
 };
 use crate::session::PlayerWrap;
 use crate::visualizer::NodeVisualizer;
@@ -261,6 +264,10 @@ pub struct NodeContext {
     pub(crate) online_lyrics_update: Mutex<()>,
     /// Device-local anchored roaming engine and artist-spacing preferences.
     pub(crate) roaming_options: StdMutex<RoamingOptions>,
+    /// Device-local built-in mix visibility preferences.
+    pub(crate) mix_visibility: StdMutex<MixVisibilityOptions>,
+    /// Deterministic generative cover art cache for semantic stations.
+    pub(crate) station_covers: Arc<StationCoverCache>,
     pub broadcaster: Arc<dyn Broadcaster>,
     pub websocket_service: Arc<WebSocketService>,
     pub gui_broadcaster: Arc<dyn Broadcaster>,
@@ -646,6 +653,8 @@ impl NodeContext {
             online_lyrics,
             online_lyrics_update: Mutex::new(()),
             roaming_options: StdMutex::new(RoamingOptions::default()),
+            mix_visibility: StdMutex::new(MixVisibilityOptions::default()),
+            station_covers: Arc::new(StationCoverCache::new(COVER_TEMP_DIR.clone())),
             broadcaster: Arc::new(NodeBroadcaster {
                 current_player: current_player.clone(),
                 #[cfg(target_os = "linux")]
@@ -874,6 +883,27 @@ impl NodeContext {
             .roaming_options
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
+    }
+
+    /// Returns the device-local built-in mix visibility configuration.
+    pub(crate) fn mix_visibility_options(&self) -> MixVisibilityOptions {
+        *self
+            .mix_visibility
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the device-local built-in mix visibility configuration.
+    pub(crate) fn set_mix_visibility_options(&self, options: MixVisibilityOptions) {
+        *self
+            .mix_visibility
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = options;
+    }
+
+    /// Returns the shared deterministic generative station cover cache.
+    pub(crate) fn station_covers(&self) -> &Arc<StationCoverCache> {
+        &self.station_covers
     }
 
     /// Starts a handoff. Any pause retry left by an earlier handoff stops at its

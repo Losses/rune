@@ -54,6 +54,7 @@ import 'utils/theme_color_manager.dart';
 import 'utils/storage_key_manager.dart';
 import 'utils/api/set_adaptive_switching_enabled.dart';
 import 'utils/api/set_mix_with_others.dart';
+import 'utils/api/set_mix_visibility_config.dart';
 import 'utils/api/set_roaming_config.dart';
 import 'utils/api/operate_playback_with_mix_query.dart';
 import 'utils/start_cafe_playback_after_open.dart';
@@ -394,6 +395,7 @@ void main(List<String> arguments) async {
   setAdaptiveSwitchingEnabled();
   setMixWithOthers();
   unawaited(setRoamingConfig());
+  unawaited(setMixVisibilityConfig());
 
   // The assistant window shares these so it reads the same track and declares the
   // same cover-color capability, without a second provider's side effects.

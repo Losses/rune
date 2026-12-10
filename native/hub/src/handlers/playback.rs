@@ -14,7 +14,7 @@ use uuid::Uuid;
 use ::database::{
     actions::{
         file::{file_ids_by_uuid, files_by_uuid},
-        mixes::query_mix_media_files_with_roaming,
+        mixes::{MixVisibilityOptions, query_mix_media_files_with_roaming},
         roaming::{RoamingEngine, RoamingOptions},
         stats::increase_skipped,
     },
@@ -960,6 +960,33 @@ impl Signal for SetRoamingConfigRequest {
         node.set_roaming_options(RoamingOptions {
             engine: RoamingEngine::from_str_lossy(&dart_signal.engine),
             artist_spacing: dart_signal.artist_spacing as usize,
+        });
+        Ok(Some(()))
+    }
+}
+
+impl ParamsExtractor for SetMixVisibilityConfigRequest {
+    type Params = Arc<NodeContext>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        Arc::clone(&all_params.node)
+    }
+}
+
+impl Signal for SetMixVisibilityConfigRequest {
+    type Params = Arc<NodeContext>;
+    type Response = ();
+
+    async fn handle(
+        &self,
+        node: Self::Params,
+        _session: Option<Session>,
+        dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        node.set_mix_visibility_options(MixVisibilityOptions {
+            show_semantic_stations: dart_signal.show_semantic_stations,
+            show_legacy_acoustic_mixes: dart_signal.show_legacy_acoustic_mixes,
+            hide_sparse_stations: dart_signal.hide_sparse_stations,
         });
         Ok(Some(()))
     }

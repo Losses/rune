@@ -1,4 +1,5 @@
 import '../../utils/api/request_failure.dart';
+import '../../utils/format_mix_name.dart';
 import '../../utils/l10n.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 
@@ -53,9 +54,14 @@ class _MixTrackesPageState extends State<MixTrackesPage> {
             ),
           );
         } else {
+          final rawTitle = widget.title ?? snapshot.data!.$2.name;
           return QueryTracksPage(
             queries: QueryList(snapshot.data!.$1),
-            title: widget.title,
+            title: formatCollectionDisplayName(
+              context,
+              rawTitle,
+              collectionType: CollectionType.mix,
+            ),
             mode: snapshot.data!.$2.mode,
           );
         }

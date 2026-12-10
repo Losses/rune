@@ -222,6 +222,16 @@ pub struct SetRoamingConfigRequest {
     pub call_id: Option<u64>,
 }
 
+/// Configures device-local visibility preferences for built-in mixes and semantic stations.
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct SetMixVisibilityConfigRequest {
+    pub show_semantic_stations: bool,
+    pub show_legacy_acoustic_mixes: bool,
+    pub hide_sparse_stations: bool,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
 #[derive(Deserialize, Serialize, RustSignal)]
 pub struct RealtimeFFT {
     pub value: Vec<f32>,

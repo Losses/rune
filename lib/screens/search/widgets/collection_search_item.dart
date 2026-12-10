@@ -1,6 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_boring_avatars/flutter_boring_avatars.dart';
 
+import '../../../utils/format_mix_name.dart';
 import '../../../utils/execute_middle_click_action.dart';
 import '../../../utils/router/navigation.dart';
 import '../../../utils/router/router_name.dart';
@@ -63,7 +64,11 @@ class CollectionSearchItemState extends SearchCardState<CollectionSearchItem> {
   int getItemId() => widget.item.id;
 
   @override
-  String getItemTitle() => widget.item.name;
+  String getItemTitle() => formatCollectionDisplayName(
+    context,
+    widget.item.name,
+    collectionType: widget.collectionType,
+  );
 
   @override
   Widget buildLeadingWidget(double size) {

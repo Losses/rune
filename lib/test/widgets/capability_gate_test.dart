@@ -76,6 +76,7 @@ RequestCapabilities snapshot({
     setAdaptiveSwitchingEnabledRequest: capability,
     setMixWithOthersRequest: capability,
     setRoamingConfigRequest: capability,
+    setMixVisibilityConfigRequest: capability,
     startVisualizerRequest: capability,
     stopVisualizerRequest: capability,
     setVisualizerAccentRequest: capability,

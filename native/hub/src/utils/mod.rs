@@ -673,6 +673,17 @@ impl NodeRequestHandlers for ProductionNodeRequestHandlers {
         }
     }
 
+    fn handle_set_mix_visibility_config_request(
+        &self,
+        node: &NodeSlot,
+        request: &SetMixVisibilityConfigRequest,
+    ) -> impl Future<Output = Result<Option<()>>> + Send {
+        async move {
+            let node = node.current().await?;
+            request.handle(node, None, request).await
+        }
+    }
+
     fn handle_get_sync_settings_request(
         &self,
         node: &NodeSlot,
@@ -3038,11 +3049,16 @@ async fn run_local_open(
     node.set_open_local_catalog(record_id, library_id).await
 }
 
+use crate::service::station_covers::{
+    DEFAULT_STATION_COVER_SIZE, StationCoverCache, StationCoverRequest,
+};
+
 pub struct CollectionCoverOptions<'a> {
     pub bake: bool,
     pub library_id: uuid::Uuid,
     pub session: Option<&'a crate::Session>,
     pub playback_queue: &'a [i32],
+    pub station_covers: Option<&'a Arc<StationCoverCache>>,
 }
 
 pub async fn inject_cover_art_map(
@@ -3053,6 +3069,34 @@ pub async fn inject_cover_art_map(
     n: Option<i32>,
     options: CollectionCoverOptions<'_>,
 ) -> Result<Collection> {
+    if collection.collection_type == CollectionType::Mix
+        && let Some(cache) = options.station_covers
+        && let Some(station_slug) = collection
+            .queries
+            .iter()
+            .find(|q| q.operator == "pipe::station")
+            .map(|q| q.parameter.as_str())
+    {
+        let request = StationCoverRequest::for_station(station_slug, DEFAULT_STATION_COVER_SIZE);
+        if let Some(path) = cache.get_or_render(request).await? {
+            let processed = process_cover_art_path(
+                &path.to_string_lossy(),
+                options.library_id,
+                options.session,
+            );
+            let mut cover_art_map = HashMap::new();
+            cover_art_map.insert(0, processed);
+            return Ok(Collection {
+                id: collection.id,
+                name: collection.name,
+                queries: collection.queries,
+                collection_type: collection.collection_type,
+                cover_art_map,
+                readonly: collection.readonly,
+            });
+        }
+    }
+
     let files = query_cover_arts(
         main_db,
         recommend_db,

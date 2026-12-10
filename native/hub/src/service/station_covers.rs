@@ -29,7 +29,6 @@ pub const DEFAULT_STATION_COVER_SIZE: u32 = 512;
 pub const MAX_STATION_COVER_SIZE: u32 = 2048;
 
 /// All 13 canonical semantic station slugs in canonical order.
-#[allow(dead_code)]
 pub const CANONICAL_STATION_SLUGS: [&str; 13] = [
     "morning",
     "daytime",
@@ -228,7 +227,6 @@ pub struct StationCoverRequest {
     pub style_override: Option<Style>,
 }
 
-#[allow(dead_code)]
 impl StationCoverRequest {
     /// Build a default request for a canonical station slug at `size` pixels (variant `1`).
     pub fn for_station(slug: impl Into<String>, size: u32) -> Self {
@@ -253,18 +251,49 @@ impl StationCoverRequest {
     }
 }
 
+/// Returns `true` when `file_name` matches the deterministic PNG naming convention produced by
+/// [`StationCoverCache`] (`<canonical_slug>-v<version>-<size>-<variant>-<16hex>.png`) with no
+/// path separators or traversal segments.
+pub fn is_station_cover_filename(file_name: &str) -> bool {
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return false;
+    }
+    let Some(stem) = file_name.strip_suffix(".png") else {
+        return false;
+    };
+    let Some((slug, rest)) = stem.split_once("-v") else {
+        return false;
+    };
+    if !CANONICAL_STATION_SLUGS.contains(&slug) {
+        return false;
+    }
+    let mut parts = rest.split('-');
+    let (Some(ver), Some(size), Some(variant), Some(hex), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    ver.parse::<u32>().is_ok()
+        && size.parse::<u32>().is_ok()
+        && variant.parse::<u32>().is_ok()
+        && hex.len() == 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Two-tier (in-memory + on-disk PNG) deterministic cache for generative station covers.
 ///
 /// Repeated requests for the same `(slug, size, variant, style, version)` return the cached
 /// file path immediately without re-running CPU art generation.
-#[allow(dead_code)]
 pub struct StationCoverCache {
     root: PathBuf,
     memory: Mutex<HashMap<String, PathBuf>>,
     renders: AtomicUsize,
 }
 
-#[allow(dead_code)]
 impl StationCoverCache {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -438,15 +467,18 @@ fn write_cover_png_atomic(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
 
     use anyhow::Result;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     use super::{
-        CANONICAL_STATION_SLUGS, StationCoverCache, StationCoverRequest, station_default_style,
-        station_ramp,
+        CANONICAL_STATION_SLUGS, StationCoverCache, StationCoverRequest, is_station_cover_filename,
+        station_default_style, station_ramp,
     };
 
     #[test]
@@ -524,6 +556,112 @@ mod tests {
                 .await?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn validates_station_cover_filenames() {
+        assert!(is_station_cover_filename(
+            "morning-v1-512-1-0123456789abcdef.png"
+        ));
+        assert!(is_station_cover_filename(
+            "extreme-v2-256-3-fedcba9876543210.png"
+        ));
+        assert!(!is_station_cover_filename(
+            "../morning-v1-512-1-0123456789abcdef.png"
+        ));
+        assert!(!is_station_cover_filename(
+            "unknown-v1-512-1-0123456789abcdef.png"
+        ));
+        assert!(!is_station_cover_filename(
+            "morning-v1-512-1-0123456789abcdef.jpg"
+        ));
+        assert!(!is_station_cover_filename("morning-v1-512-1-short.png"));
+    }
+
+    #[tokio::test]
+    async fn live_inject_cover_art_map_serves_cached_station_png() -> Result<()> {
+        use crate::messages::{Collection, CollectionType, MixQuery};
+        use crate::utils::{CollectionCoverOptions, inject_cover_art_map};
+        use ::database::connection::RecommendationDbConnection;
+        use ::fsio::FsIo;
+        use sea_orm::Database;
+
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(StationCoverCache::new(dir.path().to_path_buf()));
+        let main_db = Database::connect("sqlite::memory:").await?;
+        let recommend_db = Arc::new(RecommendationDbConnection::new());
+        let fsio = FsIo::new();
+        let library_id = Uuid::new_v4();
+
+        let station_mix = Collection {
+            id: 42,
+            name: "\u{200B}Evening".to_owned(),
+            queries: vec![
+                MixQuery {
+                    operator: "lib::all".to_owned(),
+                    parameter: "true".to_owned(),
+                },
+                MixQuery {
+                    operator: "pipe::limit".to_owned(),
+                    parameter: "50".to_owned(),
+                },
+                MixQuery {
+                    operator: "pipe::station".to_owned(),
+                    parameter: "evening".to_owned(),
+                },
+            ],
+            collection_type: CollectionType::Mix,
+            cover_art_map: HashMap::new(),
+            readonly: true,
+        };
+
+        let first = inject_cover_art_map(
+            &fsio,
+            &main_db,
+            Arc::clone(&recommend_db),
+            station_mix.clone(),
+            None,
+            CollectionCoverOptions {
+                bake: true,
+                library_id,
+                session: None,
+                playback_queue: &[],
+                station_covers: Some(&cache),
+            },
+        )
+        .await?;
+
+        let cover_path = first
+            .cover_art_map
+            .get(&0)
+            .expect("station mix must receive a deterministic cover path");
+        assert!(Path::new(cover_path).is_file());
+        let file_name = Path::new(cover_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("cover filename");
+        assert!(is_station_cover_filename(file_name));
+        assert_eq!(cache.render_count(), 1);
+
+        // Second call serves from cache with zero additional renders.
+        let second = inject_cover_art_map(
+            &fsio,
+            &main_db,
+            recommend_db,
+            station_mix,
+            None,
+            CollectionCoverOptions {
+                bake: true,
+                library_id,
+                session: None,
+                playback_queue: &[],
+                station_covers: Some(&cache),
+            },
+        )
+        .await?;
+        assert_eq!(second.cover_art_map.get(&0), Some(cover_path));
+        assert_eq!(cache.render_count(), 1);
         Ok(())
     }
 }

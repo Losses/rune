@@ -18,6 +18,7 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::server::{ServerState, access::AuthorizedLibrary};
+use crate::service::station_covers::is_station_cover_filename;
 use futures::StreamExt;
 
 /// Canonicalize a requested media path and require it to remain within the library root.
@@ -78,14 +79,15 @@ pub async fn file_handler(
         else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let belongs_to_library = media_cover_art::Entity::find()
-            .filter(media_cover_art::Column::ContentHash.eq(file_name))
-            .filter(media_cover_art::Column::LocalAvailable.eq(true))
-            .one(&*authorized_library.main_db)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+        let belongs_to_library = is_station_cover_filename(file_name)
+            || media_cover_art::Entity::find()
+                .filter(media_cover_art::Column::ContentHash.eq(file_name))
+                .filter(media_cover_art::Column::LocalAvailable.eq(true))
+                .one(&*authorized_library.main_db)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
         if !belongs_to_library {
             return StatusCode::NOT_FOUND.into_response();
         }

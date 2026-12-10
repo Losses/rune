@@ -243,6 +243,11 @@ mod node_request_loop_tests {
             ()
         );
         error_handler!(
+            handle_set_mix_visibility_config_request,
+            SetMixVisibilityConfigRequest,
+            ()
+        );
+        error_handler!(
             handle_get_sync_settings_request,
             GetSyncSettingsRequest,
             GetSyncSettingsResponse
@@ -472,6 +477,7 @@ mod node_request_loop_tests {
         let (library_test_tx, library_test_rx) = signal_channel();
         let (mix_with_others_tx, mix_with_others_rx) = signal_channel();
         let (roaming_config_tx, roaming_config_rx) = signal_channel();
+        let (mix_visibility_config_tx, mix_visibility_config_rx) = signal_channel();
         let (sync_settings_tx, sync_settings_rx) = signal_channel();
         let (set_sync_settings_tx, set_sync_settings_rx) = signal_channel();
         let (system_info_tx, system_info_rx) = signal_channel();
@@ -543,6 +549,7 @@ mod node_request_loop_tests {
                 test_library_initialized_request_receiver: library_test_rx,
                 set_mix_with_others_request_receiver: mix_with_others_rx,
                 set_roaming_config_request_receiver: roaming_config_rx,
+                set_mix_visibility_config_request_receiver: mix_visibility_config_rx,
                 get_sync_settings_request_receiver: sync_settings_rx,
                 set_sync_settings_request_receiver: set_sync_settings_rx,
                 system_info_request_receiver: system_info_rx,
@@ -820,6 +827,21 @@ mod node_request_loop_tests {
             message: SetRoamingConfigRequest {
                 engine: "auto".to_owned(),
                 artist_spacing: 3,
+                call_id: None,
+            },
+            binary: Vec::new(),
+        });
+        assert_eq!(
+            response_or_loop_exit(&mut loop_future, &mut output_rx)
+                .await
+                .0,
+            "RequestFailedResponse"
+        );
+        mix_visibility_config_tx.send(DartSignalPack {
+            message: SetMixVisibilityConfigRequest {
+                show_semantic_stations: true,
+                show_legacy_acoustic_mixes: true,
+                hide_sparse_stations: true,
                 call_id: None,
             },
             binary: Vec::new(),

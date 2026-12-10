@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use database::{
+    actions::mixes::ensure_builtin_semantic_stations,
     connection::{MainDbConnection, RecommendationDbConnection, StorageMode, check_storage_mode},
     credentials::{CredentialRef, CredentialStore},
     error::ExpectedError,
@@ -597,6 +598,13 @@ impl LibraryPool {
             &self.config_dir,
         )
         .await?;
+        if let Err(err) =
+            ensure_builtin_semantic_stations(&databases.main_db, &library_sync.record_store()).await
+        {
+            log::warn!(
+                "Failed to ensure built-in semantic stations for library {library_id}: {err:?}"
+            );
+        }
         let entry = Entry {
             resources: Arc::new(LibraryResources {
                 library_id,

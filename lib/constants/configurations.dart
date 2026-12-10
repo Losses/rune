@@ -263,3 +263,14 @@ const kRoamingEngineKey = 'roaming_engine';
 /// Minimum number of intervening tracks before the same artist may repeat during
 /// anchored roaming (0 turns off spacing). Defaults to 3.
 const kRoamingArtistSpacingKey = 'roaming_artist_spacing';
+
+/// Whether the 13 built-in semantic stations are shown in Mixes. Defaults to true.
+const kShowSemanticStationsKey = 'show_semantic_stations';
+
+/// Whether the legacy acoustic percentile mixes (Mix 1-9) are shown in Mixes.
+/// Defaults to true.
+const kShowLegacyAcousticMixesKey = 'show_legacy_acoustic_mixes';
+
+/// Whether built-in semantic stations with fewer than 10 matching analyzed tracks
+/// are hidden in Mixes. Defaults to true.
+const kHideSparseStationsKey = 'hide_sparse_stations';

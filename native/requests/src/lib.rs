@@ -634,6 +634,17 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             receiver: RequestReceiver::NodeLoop,
             routing: RequestRouting::OpenLibrary,
         },
+        // Device-local built-in mix visibility preference.
+        RequestResponse {
+            request: "SetMixVisibilityConfigRequest".to_string(),
+            response: None,
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::NodeLoop,
+            routing: RequestRouting::OpenLibrary,
+        },
         // Visualizer (the GPU and the frame buffer live in this process)
         RequestResponse {
             request: "StartVisualizerRequest".to_string(),

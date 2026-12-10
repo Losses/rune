@@ -2603,5 +2603,85 @@
         "type": "int"
       }
     }
+  },
+  "builtInMixes": "Built-in mixes",
+  "@builtInMixes": {
+    "description": "Section heading in Playback settings for controlling which built-in mixes appear in the Mixes view."
+  },
+  "semanticStations": "Semantic stations",
+  "@semanticStations": {
+    "description": "Toggle label that shows or hides the 13 built-in semantic stations in Mixes."
+  },
+  "semanticStationsSubtitle": "Show the 13 built-in mood and time-of-day stations in Mixes.",
+  "@semanticStationsSubtitle": {
+    "description": "Helper description for the semantic stations visibility toggle."
+  },
+  "legacyAcousticMixes": "Legacy acoustic mixes",
+  "@legacyAcousticMixes": {
+    "description": "Toggle label that shows or hides the legacy acoustic percentile mixes (Mix 1-9) in Mixes."
+  },
+  "legacyAcousticMixesSubtitle": "Show Mix 1–9, grouped by acoustic feature percentiles from calmest to most intense.",
+  "@legacyAcousticMixesSubtitle": {
+    "description": "Helper description for the legacy acoustic mixes visibility toggle."
+  },
+  "hideSparseStations": "Hide sparse stations",
+  "@hideSparseStations": {
+    "description": "Toggle label that hides built-in semantic stations with too few matching analyzed tracks."
+  },
+  "hideSparseStationsSubtitle": "Hide built-in stations with fewer than 10 matching analyzed tracks.",
+  "@hideSparseStationsSubtitle": {
+    "description": "Helper description for the hide sparse stations toggle."
+  },
+  "stationMorning": "Morning",
+  "@stationMorning": {
+    "description": "Display name for the built-in Morning semantic station."
+  },
+  "stationDaytime": "Daytime",
+  "@stationDaytime": {
+    "description": "Display name for the built-in Daytime semantic station."
+  },
+  "stationEvening": "Evening",
+  "@stationEvening": {
+    "description": "Display name for the built-in Evening semantic station."
+  },
+  "stationNight": "Night",
+  "@stationNight": {
+    "description": "Display name for the built-in Night semantic station."
+  },
+  "stationMidnight": "Midnight",
+  "@stationMidnight": {
+    "description": "Display name for the built-in Midnight semantic station."
+  },
+  "stationEnergetic": "Energetic",
+  "@stationEnergetic": {
+    "description": "Display name for the built-in Energetic semantic station."
+  },
+  "stationRelax": "Relax",
+  "@stationRelax": {
+    "description": "Display name for the built-in Relax semantic station."
+  },
+  "stationUpbeat": "Upbeat",
+  "@stationUpbeat": {
+    "description": "Display name for the built-in Upbeat semantic station."
+  },
+  "stationMellow": "Mellow",
+  "@stationMellow": {
+    "description": "Display name for the built-in Mellow semantic station."
+  },
+  "stationLounge": "Lounge",
+  "@stationLounge": {
+    "description": "Display name for the built-in Lounge semantic station."
+  },
+  "stationEmotional": "Emotional",
+  "@stationEmotional": {
+    "description": "Display name for the built-in Emotional semantic station."
+  },
+  "stationDance": "Dance",
+  "@stationDance": {
+    "description": "Display name for the built-in Dance semantic station."
+  },
+  "stationExtreme": "Extreme",
+  "@stationExtreme": {
+    "description": "Display name for the built-in Extreme semantic station."
   }
 }
