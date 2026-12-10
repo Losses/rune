@@ -1,4 +1,3 @@
-import 'dart:math';
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/query_list.dart';
@@ -14,6 +13,7 @@ import '../../widgets/track_list/utils/internal_media_file.dart';
 import '../../bindings/bindings.dart';
 
 import '../tile/cover_art.dart';
+import 'large_screen_track_list.dart';
 import 'widgets/track_number_cover_art.dart';
 
 class LargeScreenTrackListItem extends StatefulWidget {
@@ -129,51 +129,49 @@ class _LargeScreenTrackListItemState extends State<LargeScreenTrackListItem> {
             : null,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(3),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final size = min(constraints.maxWidth, constraints.maxHeight);
-              return Row(
-                children: [
-                  widget.isAlbumQuery && trackNumber != null
-                      ? TrackNumberCoverArt(
-                          diskNumber: diskNumber == 0 ? null : diskNumber,
-                          trackNumber: trackNumber % 1000,
-                        )
-                      : CoverArt(
-                          path: widget.coverArtPath,
-                          size: size,
-                          hint: (
-                            widget.item.album,
-                            widget.item.artist,
-                            'Total Time ${formatTime(widget.item.duration)}',
-                          ),
+          child: Row(
+            children: [
+              widget.isAlbumQuery && trackNumber != null
+                  ? TrackNumberCoverArt(
+                      diskNumber: diskNumber == 0 ? null : diskNumber,
+                      trackNumber: trackNumber % 1000,
+                    )
+                  : AspectRatio(
+                      aspectRatio: 1,
+                      child: CoverArt(
+                        path: widget.coverArtPath,
+                        size: largeTrackListCellSize,
+                        hint: (
+                          widget.item.album,
+                          widget.item.artist,
+                          'Total Time ${formatTime(widget.item.duration)}',
                         ),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            widget.item.title,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            widget.item.artist,
-                            style: typography.caption?.apply(
-                              color: typography.caption?.color?.withAlpha(117),
-                            ),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ],
                       ),
                     ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        widget.item.title,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        widget.item.artist,
+                        style: typography.caption?.apply(
+                          color: typography.caption?.color?.withAlpha(117),
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                   ),
-                ],
-              );
-            },
+                ),
+              ),
+            ],
           ),
         ),
       ),

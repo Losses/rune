@@ -1,16 +1,18 @@
-import 'dart:math';
 import 'dart:async';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:clock/clock.dart';
+import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/scheduler.dart';
-import 'package:fluent_ui/fluent_ui.dart';
 
-import 'utils/hash13.dart';
-import 'utils/image_proxy.dart';
-import 'utils/flip_grid_painter.dart';
 import 'constants/image_memory_manager.dart';
+import 'utils/flip_grid_painter.dart';
+import 'utils/hash13.dart';
+import 'utils/image_memory_manager.dart';
+import 'utils/image_proxy.dart';
+import 'utils/tile_reveal_scope.dart';
 
 const flipInterval = 8;
 
@@ -65,24 +67,29 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   late List<Color> _colors;
   final Map<String, ui.Image> _imageCache = {};
   late final ImageProxy _imageProxy;
+  TileRevealController? _revealScope;
   Ticker? _ticker;
   Timer? _checkTimer;
   bool _isExecuting = false;
+  bool _frontImagesReady = false;
+  bool _standaloneRevealFinished = false;
   int? _targetSize;
   int _loadGeneration = 0;
+
+  @visibleForTesting
+  bool get frontImagesReady => _frontImagesReady;
 
   @override
   void initState() {
     super.initState();
     _imageProxy = widget.imageProxy ?? imageMemoryManager.requireProxy();
     _initializeGrid();
-    _startCheckTimer();
   }
 
   void _startCheckTimer() {
     _checkTimer?.cancel();
     _checkTimer = null;
-    if (widget.paths.length > 1) {
+    if (widget.paths.length > 1 && _frontImagesReady) {
       _checkTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
         if (!mounted) {
           timer.cancel();
@@ -91,7 +98,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
         // A grid under another page (its ticker muted by TickerMode) turns
         // nothing: its turns would draw nowhere, and the covers it loads for
         // them would still ask for frames.
-        if (!_isExecuting && !(_ticker?.muted ?? false)) {
+        if (_frontImagesReady && !_isExecuting && !(_ticker?.muted ?? false)) {
           _check();
         }
       });
@@ -113,6 +120,11 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final newScope = TileRevealScope.maybeOf(context);
+    if (!identical(_revealScope, newScope)) {
+      _revealScope?.clearContentGate();
+      _revealScope = newScope;
+    }
     pixelRatio = MediaQuery.devicePixelRatioOf(context);
     _updateTargetSize();
   }
@@ -133,10 +145,11 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     // still reacting when duplicate counts change (e.g. empty cover slots).
     if (!_sameCoverMultiset(oldWidget.paths, widget.paths)) {
       _ticker?.stop();
+      _checkTimer?.cancel();
+      _checkTimer = null;
       _initializeGrid();
       _targetSize = null;
       _updateTargetSize();
-      _startCheckTimer();
     } else if (oldWidget.size != widget.size) {
       _updateTargetSize();
     }
@@ -150,10 +163,33 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
       _targetSize = targetSize;
       _loadGeneration++;
       _imageCache.clear();
-      for (int k = 0; k < _gridCount * _gridCount; k++) {
+
+      final cellCount = _gridCount * _gridCount;
+      var allVisibleCached = true;
+      for (int k = 0; k < cellCount; k++) {
         final path = _rotates[k] >= pi / 2 ? _frontPaths[k] : _backPaths[k];
-        _images[k] = _imageProxy.getCachedImage(path, targetSize) ?? _images[k];
+        final cached = _imageProxy.getCachedImage(path, targetSize);
+        if (cached != null) {
+          _imageCache[path] = cached;
+          _images[k] = cached;
+        } else if (_images[k] == null) {
+          allVisibleCached = false;
+        }
       }
+
+      if (allVisibleCached) {
+        _frontImagesReady = true;
+        _standaloneRevealFinished = true;
+        _revealScope?.setContentReady(true);
+        _startCheckTimer();
+      } else {
+        _frontImagesReady = false;
+        _standaloneRevealFinished = false;
+        _checkTimer?.cancel();
+        _checkTimer = null;
+        _revealScope?.setContentReady(false);
+      }
+
       _updateCache();
     }
     // From createTicker, so that TickerMode mutes it under another page: a
@@ -165,6 +201,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
 
   @override
   void dispose() {
+    _revealScope?.clearContentGate();
     _ticker?.dispose();
     _checkTimer?.cancel();
     _imageCache.clear();
@@ -224,50 +261,156 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
     }
   }
 
-  Future<void> _updateCache() async {
-    final Set<String> currentPaths = {
-      ..._frontPaths.take(_gridCount * _gridCount),
-      ..._backPaths.take(_gridCount * _gridCount),
+  Set<String> _visibleFacePaths() {
+    final cellCount = _gridCount * _gridCount;
+    return {
+      for (int k = 0; k < cellCount; k++)
+        _rotates[k] >= pi / 2 ? _frontPaths[k] : _backPaths[k],
     };
+  }
+
+  Set<String> _hiddenFacePaths(Set<String> visiblePaths) {
+    final cellCount = _gridCount * _gridCount;
+    return {
+      for (int k = 0; k < cellCount; k++)
+        _rotates[k] >= pi / 2 ? _backPaths[k] : _frontPaths[k],
+    }..removeAll(visiblePaths);
+  }
+
+  Future<void> _updateCache() async {
+    final targetSize = _targetSize;
+    if (targetSize == null) return;
+
+    final generation = _loadGeneration;
+    final visiblePaths = _visibleFacePaths();
+    final hiddenPaths = _hiddenFacePaths(visiblePaths);
+    final currentPaths = {...visiblePaths, ...hiddenPaths};
 
     _imageCache.keys
         .where((key) => !currentPaths.contains(key))
         .toList()
         .forEach(_imageCache.remove);
 
-    final List<String> pathsToLoad = currentPaths
+    final visibleToLoad = visiblePaths
+        .where((path) => !_imageCache.containsKey(path))
+        .toList();
+    final hiddenToLoad = hiddenPaths
         .where((path) => !_imageCache.containsKey(path))
         .toList();
 
-    await Future.wait(pathsToLoad.map((path) => _loadAndCacheImage(path)));
-  }
+    // Decode visible front-face images at high priority first, then notify
+    // readiness and rebuild once as a batch instead of per individual image.
+    if (visibleToLoad.isNotEmpty) {
+      final results = await Future.wait(
+        visibleToLoad.map(
+          (path) => _loadImageEntry(
+            path,
+            targetSize,
+            ImageDecodePriority.high,
+            generation,
+          ),
+        ),
+      );
+      if (!mounted || generation != _loadGeneration) return;
 
-  Future<void> _loadAndCacheImage(String path) async {
-    final int size = (widget.size / _gridCount).ceil();
-    final targetSize = size * pixelRatio.ceil();
+      var anyVisibleChanged = false;
+      for (final entry in results) {
+        if (entry == null) continue;
+        _imageCache[entry.$1] = entry.$2;
+      }
 
-    final generation = _loadGeneration;
-    final ui.Image resizedImage;
-    try {
-      resizedImage = await _imageProxy.requestImage(path, targetSize);
-    } on Object catch (_) {
-      // The manager keeps a failed load until nothing holds it.
-      _imageProxy.release(path, targetSize);
-      return;
-    }
-    if (!mounted || generation != _loadGeneration) return;
-    _imageCache[path] = resizedImage;
+      final cellCount = _gridCount * _gridCount;
+      for (int k = 0; k < cellCount; k++) {
+        final currentPath = (_rotates[k] >= pi / 2)
+            ? _frontPaths[k]
+            : _backPaths[k];
+        final image = _imageCache[currentPath];
+        if (image != null && !identical(_images[k], image)) {
+          _images[k] = image;
+          anyVisibleChanged = true;
+        }
+      }
 
-    for (int k = 0; k < _gridCount * _gridCount; k++) {
-      final currentPath = (_rotates[k] >= pi / 2)
-          ? _frontPaths[k]
-          : _backPaths[k];
-      if (currentPath == path) {
-        _images[k] = resizedImage;
+      final becameReady = !_frontImagesReady;
+      if (becameReady) {
+        _frontImagesReady = true;
+        _lastFlipTime = clock.now();
+        _revealScope?.setContentReady(true);
+        _startCheckTimer();
+      }
+
+      if (anyVisibleChanged || becameReady) {
+        setState(() {});
+      }
+    } else if (!_frontImagesReady) {
+      _frontImagesReady = true;
+      _lastFlipTime = clock.now();
+      _revealScope?.setContentReady(true);
+      _startCheckTimer();
+      if (mounted) {
+        setState(() {});
       }
     }
 
-    setState(() {});
+    // Queue hidden flip-back covers at lower priority so they never contend
+    // with visible front-face covers on scrolling tiles.
+    if (hiddenToLoad.isNotEmpty) {
+      final results = await Future.wait(
+        hiddenToLoad.map(
+          (path) => _loadImageEntry(
+            path,
+            targetSize,
+            ImageDecodePriority.low,
+            generation,
+          ),
+        ),
+      );
+      if (!mounted || generation != _loadGeneration) return;
+
+      var anyVisibleChanged = false;
+      for (final entry in results) {
+        if (entry == null) continue;
+        _imageCache[entry.$1] = entry.$2;
+      }
+
+      final cellCount = _gridCount * _gridCount;
+      for (int k = 0; k < cellCount; k++) {
+        final currentPath = (_rotates[k] >= pi / 2)
+            ? _frontPaths[k]
+            : _backPaths[k];
+        final image = _imageCache[currentPath];
+        if (image != null && !identical(_images[k], image)) {
+          _images[k] = image;
+          anyVisibleChanged = true;
+        }
+      }
+
+      if (anyVisibleChanged) {
+        setState(() {});
+      }
+    }
+  }
+
+  Future<(String, ui.Image)?> _loadImageEntry(
+    String path,
+    int targetSize,
+    ImageDecodePriority priority,
+    int generation,
+  ) async {
+    final ui.Image resizedImage;
+    try {
+      resizedImage = await _imageProxy.requestImageWithPriority(
+        path,
+        targetSize,
+        priority,
+      );
+    } on Object catch (_) {
+      // The manager keeps a failed load until nothing holds it.
+      _imageProxy.release(path, targetSize);
+      return null;
+    }
+    if (!mounted || generation != _loadGeneration) return null;
+    return (path, resizedImage);
   }
 
   /// Puts a cover that no cell shows, and no cell before [index] turns to in
@@ -356,7 +499,7 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
+    final grid = RepaintBoundary(
       child: CustomPaint(
         painter: FlipGridPainter(
           _images,
@@ -367,6 +510,31 @@ class FastFlipCoverGridState extends State<FastFlipCoverGrid>
         // Set the size to fill the available space
         size: Size.infinite,
       ),
+    );
+
+    // When wrapped in a ManagedStartScreenItem or ManagedTurntileScreenItem,
+    // the ancestor scope owns the single coordinated fade-in.
+    if (_revealScope != null) {
+      return grid;
+    }
+
+    // Standalone warm-cache or settled grids skip the AnimatedOpacity layer.
+    if (_frontImagesReady && _standaloneRevealFinished) {
+      return grid;
+    }
+
+    return AnimatedOpacity(
+      opacity: _frontImagesReady ? 1.0 : 0.0,
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOut,
+      onEnd: () {
+        if (mounted && _frontImagesReady && !_standaloneRevealFinished) {
+          setState(() {
+            _standaloneRevealFinished = true;
+          });
+        }
+      },
+      child: grid,
     );
   }
 }

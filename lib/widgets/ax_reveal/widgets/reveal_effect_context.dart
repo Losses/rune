@@ -119,6 +119,9 @@ class RevealEffectContextState extends State<RevealEffectContext>
 
   bool _isUpdateScheduled = false;
 
+  bool get _hasActiveLight =>
+      _units.any((unit) => unit.controller.localPosition != null);
+
   void _scheduleUpdate() {
     if (!_isUpdateScheduled) {
       _isUpdateScheduled = true;
@@ -131,17 +134,33 @@ class RevealEffectContextState extends State<RevealEffectContext>
   }
 
   void _executeUpdate() {
-    for (final unit in _units) {
-      unit.controller.updateMousePosition(_currentPosition);
+    final position = _currentPosition;
+    if (position == null && !_hasActiveLight) {
+      _paintedPosition = null;
+      if (hasActiveAnimations) {
+        _ensureTickerStarted();
+      }
+      return;
     }
 
-    _paintedPosition = _currentPosition;
+    final viewportCache = position == null
+        ? null
+        : <RenderBox, (Offset, Size)>{};
+    for (final unit in _units) {
+      unit.controller.updateMousePosition(
+        position,
+        viewportCache: viewportCache,
+      );
+    }
+
+    _paintedPosition = position;
     if (hasActiveAnimations) {
       _ensureTickerStarted();
     }
   }
 
   void forceRefresh() {
+    if (_currentPosition == null && !_hasActiveLight) return;
     _scheduleUpdate();
   }
 
@@ -153,9 +172,7 @@ class RevealEffectContextState extends State<RevealEffectContext>
     final stableGeometry =
         scheduler.schedulerPhase == SchedulerPhase.idle ||
         scheduler.schedulerPhase == SchedulerPhase.postFrameCallbacks;
-    final hasActiveLight = _units.any(
-      (unit) => unit.controller.localPosition != null,
-    );
+    final hasActiveLight = _hasActiveLight;
     if (!_isUpdateScheduled &&
         !scheduler.hasScheduledFrame &&
         stableGeometry &&

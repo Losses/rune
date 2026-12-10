@@ -37,36 +37,85 @@ class RevealEffectController extends ChangeNotifier {
     _effectContext.forceRefresh();
   }
 
-  void updateMousePosition(Offset? position) {
+  void updateMousePosition(
+    Offset? position, {
+    Map<RenderBox, (Offset, Size)>? viewportCache,
+  }) {
     final previousPosition = _localPosition;
-    if (position != null && _widgetKey.currentContext != null) {
-      final RenderBox renderBox =
-          _widgetKey.currentContext!.findRenderObject() as RenderBox;
-      final Offset localPosition = renderBox.globalToLocal(position);
-
-      final w = renderBox.size.width;
-      final h = renderBox.size.height;
-      final s = renderBox.size.shortestSide;
-
-      final hR = renderBox.size.longestSide * config.hoverLightFillRadius;
-      final bR = s * config.borderFillRadius;
-
-      final r = max(hR, bR);
-
-      // Check if the point is within the widget's bounds
-      if (localPosition.dx >= 0 - r &&
-          localPosition.dy >= 0 - r &&
-          localPosition.dx <= w + r &&
-          localPosition.dy <= h + r) {
-        _localPosition = localPosition;
-      } else {
+    final context = _widgetKey.currentContext;
+    if (position != null && context != null) {
+      final renderObject = context.findRenderObject();
+      if (renderObject is! RenderBox ||
+          !renderObject.attached ||
+          !renderObject.hasSize ||
+          renderObject.size.isEmpty) {
         _localPosition = null;
+      } else {
+        final w = renderObject.size.width;
+        final h = renderObject.size.height;
+        final s = renderObject.size.shortestSide;
+
+        final hR = renderObject.size.longestSide * config.hoverLightFillRadius;
+        final bR = s * config.borderFillRadius;
+
+        final r = max(hR, bR);
+
+        if (_isOutsideScrollableViewport(
+          context,
+          position,
+          r,
+          viewportCache,
+        )) {
+          _localPosition = null;
+        } else {
+          final Offset localPosition = renderObject.globalToLocal(position);
+
+          // Check if the point is within the widget's bounds expanded by r.
+          if (localPosition.dx >= 0 - r &&
+              localPosition.dy >= 0 - r &&
+              localPosition.dx <= w + r &&
+              localPosition.dy <= h + r) {
+            _localPosition = localPosition;
+          } else {
+            _localPosition = null;
+          }
+        }
       }
     } else {
       _localPosition = null;
     }
 
     if (_localPosition != previousPosition) notify();
+  }
+
+  bool _isOutsideScrollableViewport(
+    BuildContext context,
+    Offset globalPosition,
+    double radius,
+    Map<RenderBox, (Offset, Size)>? viewportCache,
+  ) {
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null) return false;
+    final viewportObject = scrollable.context.findRenderObject();
+    if (viewportObject is! RenderBox ||
+        !viewportObject.attached ||
+        !viewportObject.hasSize ||
+        viewportObject.size.isEmpty) {
+      return false;
+    }
+    final (vpLocal, vpSize) = viewportCache != null
+        ? viewportCache.putIfAbsent(
+            viewportObject,
+            () => (
+              viewportObject.globalToLocal(globalPosition),
+              viewportObject.size,
+            ),
+          )
+        : (viewportObject.globalToLocal(globalPosition), viewportObject.size);
+    return vpLocal.dx < -radius ||
+        vpLocal.dy < -radius ||
+        vpLocal.dx > vpSize.width + radius ||
+        vpLocal.dy > vpSize.height + radius;
   }
 
   void mouseDown() {

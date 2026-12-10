@@ -1,9 +1,11 @@
 import 'dart:math' as math;
 
-import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:provider/provider.dart';
 
 import '../start_screen/providers/start_screen_layout_manager.dart';
+import '../tile/utils/tile_reveal_scope.dart';
 
 class ManagedTurntileScreenItem extends StatefulWidget {
   final int groupId;
@@ -34,22 +36,44 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
     with SingleTickerProviderStateMixin {
   StartScreenLayoutManager? provider;
 
-  bool _show = false;
+  late final AnimationController _controller;
+  late final CurvedAnimation _curvedAnimation;
+  final TileRevealController _revealController = TileRevealController();
+  final GlobalKey _contentKey = GlobalKey();
+
+  bool _entranceTriggered = false;
+  bool _skipEntranceAnimation = false;
+  bool _animationFinished = false;
+  bool _waitedForContent = false;
+  bool _useTurnAnimation = true;
   StartGroupItemData? _data;
-  bool _showInstantly = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 800),
+    )..addStatusListener(_handleAnimationStatus);
+    _curvedAnimation = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutQuint,
+    );
+    _revealController.attachListener(_handleContentReadyChanged);
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
 
-    provider = Provider.of<StartScreenLayoutManager>(context, listen: false);
-    final newShow = _register();
-
-    if (newShow != _show) {
-      setState(() {
-        _show = newShow;
-        _showInstantly = _show;
-      });
+    final newProvider = Provider.of<StartScreenLayoutManager>(
+      context,
+      listen: false,
+    );
+    if (!identical(provider, newProvider)) {
+      provider = newProvider;
+      final newShow = _register();
+      _applyRegistrationState(newShow);
     }
   }
 
@@ -66,10 +90,9 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
         oldWidget.columns != widget.columns ||
         oldWidget.rows != widget.rows) {
       // A tile that is already visible does not hide again for its new place.
-      final newShow = _register() || _show;
-      if (newShow != _show) {
-        _show = newShow;
-        _showInstantly = true;
+      final newShow = _register() || _entranceTriggered;
+      if (newShow != _entranceTriggered) {
+        _applyRegistrationState(newShow);
       }
     }
   }
@@ -93,17 +116,134 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
     return registerResult?.skipAnimation ?? true;
   }
 
+  void _applyRegistrationState(bool showNow) {
+    if (showNow) {
+      _entranceTriggered = true;
+      _skipEntranceAnimation = true;
+      _useTurnAnimation = false;
+      if (_revealController.isReady) {
+        _controller.value = 1.0;
+        if (!_animationFinished) {
+          _scheduleSettledUnwrap();
+        }
+      } else {
+        _waitedForContent = true;
+        _controller.value = 0.0;
+      }
+    } else {
+      _entranceTriggered = false;
+      _skipEntranceAnimation = false;
+      _animationFinished = false;
+      _waitedForContent = false;
+      _useTurnAnimation = true;
+      _controller.value = 0.0;
+    }
+  }
+
+  void _scheduleSettledUnwrap() {
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_entranceTriggered &&
+          _revealController.isReady &&
+          !_waitedForContent &&
+          !_animationFinished) {
+        setState(() {
+          _animationFinished = true;
+        });
+      }
+    });
+  }
+
+  void _handleContentReadyChanged() {
+    if (!mounted) return;
+
+    if (!_revealController.isReady) {
+      // Keep the tile transparent and hold off any 3D flip-in until front-face
+      // cover images finish decoding.
+      _waitedForContent = true;
+      if (_controller.isAnimating) {
+        _controller.stop();
+      }
+      if (_controller.value != 0.0) {
+        if (_useTurnAnimation &&
+            SchedulerBinding.instance.schedulerPhase ==
+                SchedulerPhase.persistentCallbacks) {
+          SchedulerBinding.instance.addPostFrameCallback((_) {
+            if (mounted && !_revealController.isReady) {
+              _controller.value = 0.0;
+            }
+          });
+        } else {
+          _controller.value = 0.0;
+        }
+      }
+      if (_animationFinished) {
+        _animationFinished = false;
+        _requestRebuildSafely();
+      }
+      return;
+    }
+
+    if (_entranceTriggered && !_animationFinished) {
+      _startRevealAnimation();
+    }
+  }
+
+  void _requestRebuildSafely() {
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _startRevealAnimation() {
+    if (_skipEntranceAnimation) {
+      _useTurnAnimation = false;
+      _controller.duration = const Duration(milliseconds: 200);
+    } else {
+      _useTurnAnimation = true;
+      _controller.duration = const Duration(milliseconds: 800);
+    }
+    _controller.forward(from: 0.0);
+  }
+
+  void _handleAnimationStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed &&
+        _entranceTriggered &&
+        _revealController.isReady &&
+        !_animationFinished &&
+        mounted) {
+      setState(() {
+        _animationFinished = true;
+      });
+    }
+  }
+
   void startAnimation() {
     if (!mounted) return;
 
     setState(() {
-      _show = true;
-      _showInstantly = false;
+      _entranceTriggered = true;
+      _skipEntranceAnimation = false;
+      _animationFinished = false;
+      _useTurnAnimation = true;
     });
+
+    if (_revealController.isReady) {
+      _startRevealAnimation();
+    }
   }
 
   @override
   void dispose() {
+    _revealController.attachListener(null);
+    _controller.removeStatusListener(_handleAnimationStatus);
+    _curvedAnimation.dispose();
+    _controller.dispose();
     if (_data != null) {
       provider?.unregisterItem(_data!);
     }
@@ -112,16 +252,26 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedOpacity(
-      opacity: _show ? 1.0 : 0.0,
-      duration: Duration(milliseconds: _showInstantly ? 0 : 800),
-      curve: Curves.easeOutQuint,
-      child: TweenAnimationBuilder<double>(
-        tween:
-            Tween<double>(begin: _show ? 90.0 : 0.0, end: _show ? 0.0 : 90.0),
-        duration: Duration(milliseconds: _showInstantly ? 0 : 800),
-        curve: Curves.easeOutQuint,
-        builder: (context, value, child) {
+    final scopedChild = TileRevealScope(
+      key: _contentKey,
+      controller: _revealController,
+      child: widget.child,
+    );
+
+    if (_animationFinished && _revealController.isReady) {
+      return scopedChild;
+    }
+
+    if (!_useTurnAnimation) {
+      return FadeTransition(opacity: _curvedAnimation, child: scopedChild);
+    }
+
+    return FadeTransition(
+      opacity: _curvedAnimation,
+      child: AnimatedBuilder(
+        animation: _curvedAnimation,
+        builder: (context, child) {
+          final value = (1.0 - _curvedAnimation.value) * 90.0;
           return Transform(
             alignment: Alignment((widget.column * -1.0) - 1.4, 0.0),
             transform: Matrix4.identity()
@@ -130,7 +280,7 @@ class ManagedTurntileScreenItemState extends State<ManagedTurntileScreenItem>
             child: child,
           );
         },
-        child: widget.child,
+        child: scopedChild,
       ),
     );
   }

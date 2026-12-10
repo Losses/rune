@@ -70,6 +70,9 @@ class _SmallScreenTrackListState extends State<SmallScreenTrackList> {
       thumbVisibility: true,
       child: ListView.builder(
         controller: _scrollController,
+        prototypeItem: header == null
+            ? const _SmallScreenTrackListRowPrototype()
+            : null,
         padding: header == null
             ? getScrollContainerPadding(context, leftPlus: 16, rightPlus: 16)
             : getScrollContainerPadding(context),
@@ -106,6 +109,45 @@ class _SmallScreenTrackListState extends State<SmallScreenTrackList> {
                   child: tile,
                 );
         },
+      ),
+    );
+  }
+}
+
+class _SmallScreenTrackListRowPrototype extends StatelessWidget {
+  const _SmallScreenTrackListRowPrototype();
+
+  @override
+  Widget build(BuildContext context) {
+    final typography = FluentTheme.of(context).typography;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1),
+      child: Row(
+        children: [
+          const SizedBox(width: 40, height: 40),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    'M',
+                    style: typography.bodyLarge,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    'M',
+                    style: typography.caption,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
