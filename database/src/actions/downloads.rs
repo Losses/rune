@@ -33,10 +33,10 @@ fn invalid(detail: &str) -> anyhow::Error {
 }
 
 pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
-    use crate::actions::mixes::QueryOperator;
+    use crate::actions::mixes::{QueryOperator, SemanticMixPlan};
     let mut selects = false;
     let mut has_recommend = false;
-    let mut has_semantic = false;
+    let mut semantic_plan = SemanticMixPlan::default();
     for (operator, parameter) in queries {
         match QueryOperator::parse(operator, parameter).map_err(ExpectedError::from)? {
             QueryOperator::LibAll(value) | QueryOperator::LibQueue(value) => selects |= value,
@@ -80,33 +80,21 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
                 selects = true;
                 has_recommend = true;
             }
-            QueryOperator::FilterTone(ref p) => {
-                semantic_tone::SemanticToneMixOp::FilterTone
-                    .parse_to_dsl(p)
-                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+            QueryOperator::FilterTone { axis, mode, value } => {
+                semantic_plan.push_tone(axis, mode, value);
                 selects = true;
-                has_semantic = true;
             }
-            QueryOperator::FilterTag(ref p) => {
-                semantic_tone::SemanticToneMixOp::FilterTag
-                    .parse_to_dsl(p)
-                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+            QueryOperator::FilterTag {
+                kind,
+                negated,
+                term,
+            } => {
+                semantic_plan.push_tag(kind, negated, term, None);
                 selects = true;
-                has_semantic = true;
             }
-            QueryOperator::PipeSemanticTone(ref p) => {
-                semantic_tone::SemanticToneMixOp::PipeSemanticTone
-                    .parse_to_dsl(p)
-                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
+            QueryOperator::PipeStation(slug) => {
+                semantic_plan.push_station(slug, None);
                 selects = true;
-                has_semantic = true;
-            }
-            QueryOperator::PipeSemanticDsl(ref p) => {
-                semantic_tone::SemanticToneMixOp::PipeSemanticDsl
-                    .parse_to_dsl(p)
-                    .map_err(|_| invalid("invalid offline query operator or parameter"))?;
-                selects = true;
-                has_semantic = true;
             }
             QueryOperator::SortTrackNumber(_)
             | QueryOperator::SortLastModified(_)
@@ -116,11 +104,12 @@ pub fn validate_queries(queries: &[(String, String)]) -> Result<()> {
             | QueryOperator::PipeLimit(_) => {}
         }
     }
-    if has_recommend && has_semantic {
+    if has_recommend && !semantic_plan.is_empty() {
         return Err(invalid(
             "pipe::recommend cannot be combined with Semantic Tone clauses",
         ));
     }
+    semantic_plan.validate()?;
     if !selects {
         return Err(invalid("offline query has no selection"));
     }

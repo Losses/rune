@@ -377,11 +377,14 @@ pub fn assemble_semantic_tone_187(
             .timbre
             .windows(2)
             .map(|w| {
-                let mut sq = 0.0f64;
-                for j in 0..12 {
-                    let d = w[1][j] - w[0][j];
-                    sq += d * d;
-                }
+                let sq: f64 = w[1]
+                    .iter()
+                    .zip(w[0].iter())
+                    .map(|(&b, &a)| {
+                        let d = b - a;
+                        d * d
+                    })
+                    .sum();
                 sq.sqrt()
             })
             .sum();
@@ -643,16 +646,14 @@ fn compute_key_and_tonnetz(coarse_chroma: &[[f64; 12]]) -> ([f32; 16], usize, &'
 
     // Harte et al. (2006) 6-D Tonnetz projection on L1-normalized chroma frames
     let pi = PI;
-    let mut tonnetz_mat = [[0.0f64; 12]; 6];
-    for pc in 0..12 {
-        let p = pc as f64;
-        tonnetz_mat[0][pc] = (p * 7.0 * pi / 6.0).sin();
-        tonnetz_mat[1][pc] = (p * 7.0 * pi / 6.0).cos();
-        tonnetz_mat[2][pc] = (p * 3.0 * pi / 2.0).sin();
-        tonnetz_mat[3][pc] = (p * 3.0 * pi / 2.0).cos();
-        tonnetz_mat[4][pc] = 0.5 * (p * 2.0 * pi / 3.0).sin();
-        tonnetz_mat[5][pc] = 0.5 * (p * 2.0 * pi / 3.0).cos();
-    }
+    let tonnetz_mat: [[f64; 12]; 6] = [
+        std::array::from_fn(|pc| ((pc as f64) * 7.0 * pi / 6.0).sin()),
+        std::array::from_fn(|pc| ((pc as f64) * 7.0 * pi / 6.0).cos()),
+        std::array::from_fn(|pc| ((pc as f64) * 3.0 * pi / 2.0).sin()),
+        std::array::from_fn(|pc| ((pc as f64) * 3.0 * pi / 2.0).cos()),
+        std::array::from_fn(|pc| 0.5 * ((pc as f64) * 2.0 * pi / 3.0).sin()),
+        std::array::from_fn(|pc| 0.5 * ((pc as f64) * 2.0 * pi / 3.0).cos()),
+    ];
 
     let mut t_frames: Vec<[f64; 6]> = Vec::with_capacity(coarse_chroma.len());
     let mut t_mean = [0.0f64; 6];

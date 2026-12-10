@@ -184,7 +184,7 @@ sync_orm::owned_list_mapping! { pub struct MixClause, MixClauseMap for mix_queri
     validate: validate_mix_clause,
 } }
 fn validate_mix_clause(value: &MixClause) -> Result<(), DbErr> {
-    use crate::mix_operator::{MixOperator, ParameterKind};
+    use crate::mix_operator::{MixOperator, ParameterKind, ToneMode, is_valid_station_slug};
     let operator = MixOperator::from_syntax(&value.operator)
         .map_err(|error| DbErr::Custom(error.to_string()))?;
     // A mix holds no list of an artist's page, see `actions::mixes`.
@@ -200,6 +200,23 @@ fn validate_mix_clause(value: &MixClause) -> Result<(), DbErr> {
             value.target_uuid.is_none() && value.parameter.parse::<Uuid>().is_ok()
         }
         ParameterKind::Text => value.target_uuid.is_none() && !value.parameter.trim().is_empty(),
+        ParameterKind::Station => {
+            let trimmed = value.parameter.trim();
+            value.target_uuid.is_none() && !trimmed.is_empty() && is_valid_station_slug(trimmed)
+        }
+        ParameterKind::Float => {
+            value.target_uuid.is_none()
+                && value.parameter.parse::<f64>().is_ok_and(|number| {
+                    number.is_finite()
+                        && (!matches!(
+                            operator,
+                            MixOperator::FilterTone {
+                                mode: ToneMode::Sigma,
+                                ..
+                            }
+                        ) || number > 0.0)
+                })
+        }
         ParameterKind::ArtistSection => false,
         ParameterKind::Flag => {
             value.target_uuid.is_none() && matches!(value.parameter.as_str(), "true" | "false")

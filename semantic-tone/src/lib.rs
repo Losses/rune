@@ -14,9 +14,8 @@ pub mod vocab;
 
 pub use dsl::{
     ChannelCategory, ChannelRef, DslError, Expr, MAX_DSL_DEPTH, RuneMixClause,
-    SEMANTIC_TONE_CHANNELS, SemanticToneChannelSpec, TrackContext, clause_to_dsl,
-    deserialize_mix_clauses, dsl_to_mix_clause, evaluate_dsl, find_channel, parse_dsl,
-    score_all_channels, serialize_mix_clauses,
+    SEMANTIC_TONE_CHANNELS, SemanticToneChannelSpec, TrackContext, deserialize_mix_clauses,
+    evaluate_dsl, find_channel, parse_dsl, score_all_channels, serialize_mix_clauses,
 };
 pub use features::{
     ChartFeatureInputs, ChartFeatureInputsV2, NormalizeMode, SEMANTIC_TONE_FEATURE_DIM,
@@ -29,8 +28,8 @@ pub use model::{ModelError, SemanticToneStudentModel, StudentPrediction, is_git_
 pub use rune_bridge::{
     CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_INDEX_SQL, CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_SQL,
     CURRENT_ANALYSIS_VERSION, LEGACY_ANALYSIS_VERSION, MIGRATION_44_NAME,
-    SELECT_CURRENT_SEMANTIC_TONE_SQL, SemanticToneAnalysisRow, SemanticToneMixOp,
-    UPSERT_SEMANTIC_TONE_SQL, pack_f32_blob, unpack_f32_blob,
+    SELECT_CURRENT_SEMANTIC_TONE_SQL, SemanticToneAnalysisRow, UPSERT_SEMANTIC_TONE_SQL,
+    pack_f32_blob, unpack_f32_blob,
 };
 pub use sae::{
     BatchTopKSae, MAX_JSON_DEPTH, PROJECTOR_MAGIC, PROJECTOR_SCHEMA_VERSION, ParsedTensor,

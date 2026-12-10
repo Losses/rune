@@ -1,14 +1,10 @@
-//! Pure-Rust Rune SQLite Migration 44 (`media_analysis_semantic_tone`) schema contract & MixOperator glue.
+//! Pure-Rust Rune SQLite Migration 44 (`media_analysis_semantic_tone`) schema contract.
 //!
 //! Design invariants:
 //! - Chronologically ordered after Migration 43 (`m20261202_000043`)
 //! - 100% local-only derived table (never added to CRDT sync `Collection`)
 //! - Enforces Migration 38 content-identity gate (`INNER JOIN media_files` on
 //!   `source_hash = content_hash AND source_size = content_size` with non-NULL provenance)
-//! - Provides `MixOperator` `ParameterKind::Text` glue for `pipe::semantic_tone`, `filter::tone`,
-//!   `filter::tag`, and `pipe::semantic_dsl`.
-
-use crate::dsl::{DslError, Expr, RuneMixClause, clause_to_dsl};
 
 pub const LEGACY_ANALYSIS_VERSION: i32 = 2;
 pub const CURRENT_ANALYSIS_VERSION: i32 = 3;
@@ -152,72 +148,6 @@ pub fn unpack_f32_blob(blob: &[u8], expected_dim: Option<usize>) -> Result<Vec<f
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// Rune MixOperator (`ParameterKind::Text`) Extension Glue
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SemanticToneMixOp {
-    PipeSemanticTone,
-    FilterTone,
-    FilterTag,
-    PipeSemanticDsl,
-}
-
-impl SemanticToneMixOp {
-    pub const ALL: [Self; 4] = [
-        Self::PipeSemanticTone,
-        Self::FilterTone,
-        Self::FilterTag,
-        Self::PipeSemanticDsl,
-    ];
-
-    pub fn syntax(self) -> &'static str {
-        match self {
-            Self::PipeSemanticTone => "pipe::semantic_tone",
-            Self::FilterTone => "filter::tone",
-            Self::FilterTag => "filter::tag",
-            Self::PipeSemanticDsl => "pipe::semantic_dsl",
-        }
-    }
-
-    pub fn from_syntax(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|op| op.syntax() == text)
-    }
-
-    pub fn to_clause(self, parameter: impl Into<String>) -> RuneMixClause {
-        RuneMixClause {
-            operator: self.syntax().to_owned(),
-            parameter: parameter.into(),
-        }
-    }
-
-    /// Parse a Semantic Tone MixOperator parameter into a `dsl::Expr` (stripping optional `,min_prob`).
-    pub fn parse_to_dsl(self, parameter: &str) -> Result<(Expr, Option<f64>), DslError> {
-        match self {
-            Self::PipeSemanticTone | Self::FilterTag => {
-                if let Some((head, tail)) = parameter.rsplit_once(',')
-                    && let Ok(min_prob) = tail.trim().parse::<f64>()
-                {
-                    if !min_prob.is_finite() || !(0.0..=1.0).contains(&min_prob) {
-                        return Err(DslError(format!(
-                            "Invalid min_prob '{tail}': must be finite and within 0.0..=1.0"
-                        )));
-                    }
-                    let expr = clause_to_dsl(&self.to_clause(head.trim()))?;
-                    return Ok((expr, Some(min_prob)));
-                }
-                let expr = clause_to_dsl(&self.to_clause(parameter.trim()))?;
-                Ok((expr, None))
-            }
-            Self::FilterTone | Self::PipeSemanticDsl => {
-                let expr = clause_to_dsl(&self.to_clause(parameter.trim()))?;
-                Ok((expr, None))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,30 +183,9 @@ mod tests {
     }
 
     #[test]
-    fn mix_operator_glue_parses_optional_min_prob() {
-        let (expr, min_p) = SemanticToneMixOp::PipeSemanticTone
-            .parse_to_dsl("night,0.5")
-            .unwrap();
-        assert_eq!(expr.to_dsl(), "CHANNEL(\"night\")");
-        assert_eq!(min_p, Some(0.5));
-
-        let (tag_expr, tag_p) = SemanticToneMixOp::FilterTag
-            .parse_to_dsl("genre:citypop,0.4")
-            .unwrap();
-        assert_eq!(tag_expr.to_dsl(), "TAG(\"citypop\", \"genre\")");
-        assert_eq!(tag_p, Some(0.4));
-
+    fn migration_38_content_identity_gate_is_present() {
         assert!(SELECT_CURRENT_SEMANTIC_TONE_SQL.contains("INNER JOIN media_files"));
         assert!(SELECT_CURRENT_SEMANTIC_TONE_SQL.contains("ms.source_hash = mf.content_hash"));
         assert!(SELECT_CURRENT_SEMANTIC_TONE_SQL.contains("ms.source_size = mf.content_size"));
-
-        for bad in ["night,NaN", "night,inf", "night,1.5", "night,-0.1"] {
-            assert!(
-                SemanticToneMixOp::PipeSemanticTone
-                    .parse_to_dsl(bad)
-                    .is_err(),
-                "Expected error for invalid min_prob '{bad}'"
-            );
-        }
     }
 }

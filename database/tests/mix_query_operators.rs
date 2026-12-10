@@ -25,6 +25,8 @@ fn sample_parameter(operator: MixOperator) -> &'static str {
     match operator.parameter_kind() {
         ParameterKind::Flag => "true",
         ParameterKind::Number | ParameterKind::Limit => "7",
+        ParameterKind::Float => "0.5",
+        ParameterKind::Station => "night",
         ParameterKind::Reference(_) => "3",
         ParameterKind::Directory => "/music",
         ParameterKind::Text => "Example",
@@ -406,7 +408,7 @@ async fn semantic_mix_errors_when_library_has_tracks_but_no_local_semantic_analy
     let res = query_mix_media_files(
         &db,
         &RecommendationDbConnection::new(),
-        vec![("pipe::semantic_tone".into(), "night".into())],
+        vec![("pipe::station".into(), "night".into())],
         0,
         10,
         &[],
@@ -416,5 +418,399 @@ async fn semantic_mix_errors_when_library_has_tracks_but_no_local_semantic_analy
         res.is_err(),
         "Semantic mix must return Err when tracks exist but 0 local semantic tone rows exist"
     );
+    Ok(())
+}
+
+async fn insert_semantic_tone_row(
+    db: &DatabaseConnection,
+    file: &media_files::Model,
+    bpm: f64,
+    bpm_confidence: f64,
+    feel_hz: f64,
+    tones_json: &str,
+    channels_json: &str,
+    tags_json: &str,
+) -> Result<()> {
+    use sea_orm::{ConnectionTrait, Statement};
+    let hash = format!("hash-{}", file.id);
+    let size = 4096_i64;
+    let mut update: media_files::ActiveModel = file.clone().into();
+    update.content_hash = ActiveValue::Set(Some(hash.clone()));
+    update.content_size = ActiveValue::Set(Some(size));
+    update.update(db).await?;
+
+    let emb_blob = semantic_tone::pack_f32_blob(&[0.5, 0.5, 0.5, 0.5]).unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO media_analysis_semantic_tone (
+            file_id, analysis_version, source_hash, source_size, source_uuid,
+            model_sha256, bpm, bpm_confidence, feel_hz, key_id,
+            tones_json, channels_json, tags_json,
+            embedding_dim, embedding_blob, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        [
+            file.id.into(),
+            semantic_tone::CURRENT_ANALYSIS_VERSION.into(),
+            hash.into(),
+            size.into(),
+            file.source_uuid.clone().into(),
+            "test-model-sha256".to_owned().into(),
+            bpm.into(),
+            bpm_confidence.into(),
+            feel_hz.into(),
+            0i32.into(),
+            tones_json.to_owned().into(),
+            channels_json.to_owned().into(),
+            tags_json.to_owned().into(),
+            4i32.into(),
+            emb_blob.into(),
+            "2026-12-09T00:00:00Z".to_owned().into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn flat_semantic_operators_parse_and_reject_invalid_inputs() {
+    use database::mix_operator::{TagKind, ToneAxis, ToneMode};
+
+    assert_eq!(
+        QueryOperator::parse("pipe::station", "midnight").unwrap(),
+        QueryOperator::PipeStation("midnight".into())
+    );
+    assert!(QueryOperator::parse("pipe::station", "invalid_channel").is_err());
+    assert!(QueryOperator::parse("pipe::semantic_dsl", "CHANNEL(\"night\")").is_err());
+    assert!(QueryOperator::parse("pipe::semantic_tone", "night").is_err());
+
+    assert_eq!(
+        QueryOperator::parse("filter::tag.mood.not", "melancholic").unwrap(),
+        QueryOperator::FilterTag {
+            kind: Some(TagKind::Mood),
+            negated: true,
+            term: "melancholic".into(),
+        }
+    );
+    assert_eq!(
+        QueryOperator::parse("filter::tag.instrument", "piano").unwrap(),
+        QueryOperator::FilterTag {
+            kind: Some(TagKind::Instrument),
+            negated: false,
+            term: "piano".into(),
+        }
+    );
+    assert_eq!(
+        QueryOperator::parse("filter::tone.bpm.min", "120").unwrap(),
+        QueryOperator::FilterTone {
+            axis: ToneAxis::Bpm,
+            mode: ToneMode::Min,
+            value: 120.0,
+        }
+    );
+    assert_eq!(
+        QueryOperator::parse("filter::tone.valence.target", "0.4").unwrap(),
+        QueryOperator::FilterTone {
+            axis: ToneAxis::Valence,
+            mode: ToneMode::Target,
+            value: 0.4,
+        }
+    );
+
+    for bad_float in ["NaN", "inf", "-inf", "abc"] {
+        assert!(
+            QueryOperator::parse("filter::tone.energy.min", bad_float).is_err(),
+            "expected error for {bad_float}"
+        );
+    }
+    for bad_sigma in ["0", "-0.5", "NaN"] {
+        assert!(
+            QueryOperator::parse("filter::tone.energy.sigma", bad_sigma).is_err(),
+            "expected error for sigma={bad_sigma}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn flat_semantic_operators_evaluate_stations_tags_not_bounds_and_gaussian() -> Result<()> {
+    let db = Database::connect("sqlite::memory:").await?;
+    let actor = Uuid::new_v4();
+    fixtures::migrate(&db, actor).await?;
+    let recommend_db = RecommendationDbConnection::new();
+
+    let t1 = local_file(&db, 1, Uuid::new_v4(), "chill-night").await?;
+    let t2 = local_file(&db, 2, Uuid::new_v4(), "dance-peak").await?;
+    let t3 = local_file(&db, 3, Uuid::new_v4(), "acoustic-morning").await?;
+    // Unanalyzed 4th track verifies mixed-library exclusion whenever semantic clauses are present.
+    let _t4 = local_file(&db, 4, Uuid::new_v4(), "unanalyzed-track").await?;
+
+    insert_semantic_tone_row(
+        &db,
+        &t1,
+        92.0,
+        0.85,
+        1.5,
+        r#"{"valence":0.35,"arousal":0.25,"energy":0.30,"danceability":0.40,"acousticness":0.70,"instrumentalness":0.80}"#,
+        r#"{"night":0.92,"morning":0.20,"dance":0.15}"#,
+        r#"{"mood:melancholic":0.85,"genre:lo_fi":0.90,"instrument:piano":0.75}"#,
+    )
+    .await?;
+    insert_semantic_tone_row(
+        &db,
+        &t2,
+        126.0,
+        0.95,
+        2.1,
+        r#"{"valence":0.80,"arousal":0.90,"energy":0.88,"danceability":0.94,"acousticness":0.10,"instrumentalness":0.20}"#,
+        r#"{"night":0.40,"morning":0.50,"dance":0.95}"#,
+        r#"{"mood:melancholic":0.05,"genre:electronic":0.95,"instrument:synth":0.90}"#,
+    )
+    .await?;
+    insert_semantic_tone_row(
+        &db,
+        &t3,
+        108.0,
+        0.88,
+        1.8,
+        r#"{"valence":0.72,"arousal":0.45,"energy":0.52,"danceability":0.55,"acousticness":0.85,"instrumentalness":0.40}"#,
+        r#"{"night":0.30,"morning":0.88,"dance":0.35}"#,
+        r#"{"mood:melancholic":0.30,"genre:lo_fi":0.45,"instrument:piano":0.92}"#,
+    )
+    .await?;
+
+    // Station ranking: night -> t1 (0.92), t2 (0.40), t3 (0.30)
+    let night: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("pipe::station".into(), "night".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(night, vec![1, 2, 3]);
+
+    // Tag inclusion & .not exclusion (1.0 - score):
+    // mood:melancholic.not -> t2 (0.95), t3 (0.70), t1 (0.15)
+    let not_melancholic: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("filter::tag.mood.not".into(), "melancholic".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(not_melancholic, vec![2, 3, 1]);
+
+    // Unqualified tag resolves across mood/genre/instrument: piano -> t3 (0.92), t1 (0.75)
+    let piano: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("filter::tag".into(), "piano".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(piano, vec![3, 1]);
+
+    // Hard min/max tone bounds on BPM (100..=120 -> only t3 at 108 BPM)
+    let bpm_band: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![
+            ("filter::tone.bpm.min".into(), "100".into()),
+            ("filter::tone.bpm.max".into(), "120".into()),
+        ],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(bpm_band, vec![3]);
+
+    // Min > Max is rejected with InvalidInput
+    let bad_bounds = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![
+            ("filter::tone.bpm.min".into(), "140".into()),
+            ("filter::tone.bpm.max".into(), "100".into()),
+        ],
+        0,
+        10,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        bad_bounds
+            .downcast_ref::<ExpectedError>()
+            .is_some_and(|e| matches!(e, ExpectedError::InvalidInput { .. }))
+    );
+
+    // Internal Gaussian target with default sigma (15.0 for BPM): target=110 -> t3 (108), t2 (126), t1 (92)
+    let bpm_gauss: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("filter::tone.bpm.target".into(), "110".into())],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(bpm_gauss, vec![3, 2, 1]);
+
+    // Internal Gaussian target with explicit sigma: energy target=0.50, sigma=0.10 -> t3 (0.52), t1 (0.30), t2 (0.88)
+    let energy_gauss: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![
+            ("filter::tone.energy.target".into(), "0.5".into()),
+            ("filter::tone.energy.sigma".into(), "0.1".into()),
+        ],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(energy_gauss, vec![3, 1, 2]);
+
+    // Orphaned sigma without target is rejected
+    let orphan_sigma = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("filter::tone.energy.sigma".into(), "0.1".into())],
+        0,
+        10,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        orphan_sigma
+            .downcast_ref::<ExpectedError>()
+            .is_some_and(|e| matches!(e, ExpectedError::InvalidInput { .. }))
+    );
+
+    // pipe::semantic_dsl is completely removed and rejected
+    let dsl_err = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![("pipe::semantic_dsl".into(), "CHANNEL(\"night\")".into())],
+        0,
+        10,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        dsl_err
+            .downcast_ref::<ExpectedError>()
+            .is_some_and(|e| matches!(e, ExpectedError::InvalidInput { .. }))
+    );
+
+    // Mutual exclusion between pipe::recommend and pipe::station / semantic filters
+    for semantic_clause in [
+        ("pipe::station", "night"),
+        ("filter::tag.mood", "melancholic"),
+        ("filter::tone.bpm.min", "100"),
+    ] {
+        let query = vec![
+            ("pipe::recommend".into(), "0".into()),
+            (semantic_clause.0.into(), semantic_clause.1.into()),
+        ];
+        assert!(
+            query_mix_media_files(&db, &recommend_db, query.clone(), 0, 10, &[])
+                .await
+                .is_err(),
+            "expected mutual exclusion for {}",
+            semantic_clause.0
+        );
+        assert!(
+            database::actions::downloads::validate_queries(&query).is_err(),
+            "expected downloads::validate_queries mutual exclusion for {}",
+            semantic_clause.0
+        );
+    }
+
+    // Read-only legacy PR #1062 fallback still evaluates cleanly
+    let legacy_night: Vec<i32> = query_mix_media_files(
+        &db,
+        &recommend_db,
+        vec![
+            ("pipe::semantic_tone".into(), "night".into()),
+            ("filter::tone".into(), "bpm:80..115".into()),
+            ("filter::tag".into(), "instrument:piano".into()),
+        ],
+        0,
+        10,
+        &[],
+    )
+    .await?
+    .into_iter()
+    .map(|f| f.id)
+    .collect();
+    assert_eq!(legacy_night, vec![1, 3]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn builtin_liked_and_mix_1_to_9_remain_intact() -> Result<()> {
+    use database::actions::mixes::initialize_mix_queries_before_replication;
+    let db = Database::connect("sqlite::memory:").await?;
+    fixtures::migrate(&db, Uuid::new_v4()).await?;
+
+    // Migration seeds Liked and Mix 1..9; calling initialize_mix_queries_before_replication
+    // ensures they retain their exact legacy acoustic queries.
+    initialize_mix_queries_before_replication(&db).await?;
+
+    let all_mixes = mixes::Entity::find().all(&db).await?;
+    let liked = all_mixes
+        .iter()
+        .find(|m| m.name == "\u{200B}Liked")
+        .expect("Liked mix must exist");
+    assert_eq!(
+        executable_mix_queries(&db, liked.id).await?,
+        vec![
+            ("lib::all".into(), "true".into()),
+            ("filter::liked".into(), "true".into()),
+        ]
+    );
+
+    for n in 1..=9 {
+        let name = format!("\u{200B}Mix {n}");
+        let mix = all_mixes
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("{name} must exist"));
+        assert_eq!(
+            executable_mix_queries(&db, mix.id).await?,
+            vec![
+                ("lib::all".into(), "true".into()),
+                ("pipe::limit".into(), "50".into()),
+                ("pipe::recommend".into(), n.to_string()),
+            ]
+        );
+    }
     Ok(())
 }

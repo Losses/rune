@@ -824,105 +824,6 @@ pub fn deserialize_mix_clauses(text: &str) -> Result<Vec<RuneMixClause>, DslErro
     Ok(out)
 }
 
-pub fn clause_to_dsl(clause: &RuneMixClause) -> Result<Expr, DslError> {
-    let p = clause.parameter.trim();
-    match clause.operator.as_str() {
-        "pipe::semantic_tone" => Ok(Expr::Channel(ChannelRef::Slug(p.to_lowercase()))),
-        "filter::tag" => {
-            if let Some((kind, term)) = p.split_once(':') {
-                Ok(Expr::Tag {
-                    term: term.trim().to_owned(),
-                    kind: Some(kind.trim().to_owned()),
-                })
-            } else {
-                Ok(Expr::Tag {
-                    term: p.to_owned(),
-                    kind: None,
-                })
-            }
-        }
-        "filter::tone" => {
-            if let Some((axis, bounds)) = p.split_once(':')
-                && let Some((lo_s, hi_s)) = bounds.split_once("..")
-            {
-                let lo: f64 = lo_s
-                    .trim()
-                    .parse()
-                    .map_err(|_| DslError(format!("Invalid lo bound: {lo_s}")))?;
-                let hi: f64 = hi_s
-                    .trim()
-                    .parse()
-                    .map_err(|_| DslError(format!("Invalid hi bound: {hi_s}")))?;
-                return Ok(Expr::Range {
-                    axis: axis.trim().to_owned(),
-                    lo,
-                    hi,
-                    softness: None,
-                });
-            }
-            if let Some((axis, rest)) = p.split_once('~')
-                && let Some((c_s, s_s)) = rest.split_once(':')
-            {
-                let center: f64 = c_s
-                    .trim()
-                    .parse()
-                    .map_err(|_| DslError(format!("Invalid center: {c_s}")))?;
-                let sigma: f64 = s_s
-                    .trim()
-                    .parse()
-                    .map_err(|_| DslError(format!("Invalid sigma: {s_s}")))?;
-                return Ok(Expr::Gauss {
-                    axis: axis.trim().to_owned(),
-                    center,
-                    sigma,
-                });
-            }
-            Err(DslError(format!("Invalid filter::tone parameter: {p}")))
-        }
-        "pipe::semantic_dsl" => parse_dsl(p),
-        other => Err(DslError(format!(
-            "Unsupported Semantic Tone MixOperator: {other}"
-        ))),
-    }
-}
-
-pub fn dsl_to_mix_clause(expr: &Expr) -> RuneMixClause {
-    match expr {
-        Expr::Channel(ChannelRef::Slug(s)) => RuneMixClause {
-            operator: "pipe::semantic_tone".to_owned(),
-            parameter: s.clone(),
-        },
-        Expr::Tag { term, kind } => RuneMixClause {
-            operator: "filter::tag".to_owned(),
-            parameter: match kind {
-                Some(k) => format!("{k}:{term}"),
-                None => term.clone(),
-            },
-        },
-        Expr::Range {
-            axis,
-            lo,
-            hi,
-            softness: None,
-        } => RuneMixClause {
-            operator: "filter::tone".to_owned(),
-            parameter: format!("{axis}:{lo}..{hi}"),
-        },
-        Expr::Gauss {
-            axis,
-            center,
-            sigma,
-        } => RuneMixClause {
-            operator: "filter::tone".to_owned(),
-            parameter: format!("{axis}~{center}:{sigma}"),
-        },
-        other => RuneMixClause {
-            operator: "pipe::semantic_dsl".to_owned(),
-            parameter: other.to_dsl(),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,12 +850,16 @@ mod tests {
 
         let clauses = vec![
             RuneMixClause {
-                operator: "pipe::semantic_tone".to_owned(),
+                operator: "pipe::station".to_owned(),
                 parameter: "energetic".to_owned(),
             },
             RuneMixClause {
-                operator: "pipe::semantic_dsl".to_owned(),
-                parameter: "AND(CHANNEL(\"dance\"), NOT(TAG(\"ambient\")))".to_owned(),
+                operator: "filter::tag.mood.not".to_owned(),
+                parameter: "ambient".to_owned(),
+            },
+            RuneMixClause {
+                operator: "filter::tone.bpm.min".to_owned(),
+                parameter: "110".to_owned(),
             },
         ];
         let text = serialize_mix_clauses(&clauses).unwrap();

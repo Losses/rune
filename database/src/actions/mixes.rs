@@ -2,7 +2,9 @@ use crate::actions::artist_page::{artist_section_files, artist_track_files};
 use crate::actions::resolved_metadata::queries::verified_audio;
 use crate::actions::search::{add_term, remove_term};
 use crate::error::ExpectedError;
-use crate::mix_operator::{ArtistSection, MixOperator, UnknownOperator};
+use crate::mix_operator::{
+    ArtistSection, MixOperator, TagKind, ToneAxis, ToneMode, UnknownOperator, is_valid_station_slug,
+};
 use crate::sync::{
     SeaOrmSyncStore,
     bindings::apply,
@@ -431,7 +433,7 @@ pub async fn remove_mix_query(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum QueryOperator {
     LibAll(bool),
     LibArtist(i32),
@@ -460,12 +462,19 @@ pub enum QueryOperator {
     FilterLiked(bool),
     FilterWithCoverArt(bool),
     FilterAnalyzed(bool),
-    FilterTone(String),
-    FilterTag(String),
+    FilterTone {
+        axis: ToneAxis,
+        mode: ToneMode,
+        value: f64,
+    },
+    FilterTag {
+        kind: Option<TagKind>,
+        negated: bool,
+        term: String,
+    },
     PipeLimit(u64),
     PipeRecommend(i32),
-    PipeSemanticTone(String),
-    PipeSemanticDsl(String),
+    PipeStation(String),
 }
 
 pub async fn add_item_to_mix(
@@ -600,14 +609,29 @@ impl QueryOperator {
             MixOperator::FilterLiked => Self::FilterLiked(flag()?),
             MixOperator::FilterWithCoverArt => Self::FilterWithCoverArt(flag()?),
             MixOperator::FilterAnalyzed => Self::FilterAnalyzed(flag()?),
-            MixOperator::FilterTone => Self::FilterTone(text()?),
-            MixOperator::FilterTag => Self::FilterTag(text()?),
+            MixOperator::FilterTone { axis, mode } => {
+                let value = parameter.parse::<f64>().map_err(|_| invalid())?;
+                if !value.is_finite() || (mode == ToneMode::Sigma && value <= 0.0) {
+                    return Err(invalid());
+                }
+                Self::FilterTone { axis, mode, value }
+            }
+            MixOperator::FilterTag { kind, negated } => Self::FilterTag {
+                kind,
+                negated,
+                term: text()?,
+            },
             MixOperator::PipeLimit => {
                 Self::PipeLimit(parameter.parse::<u64>().map_err(|_| invalid())?)
             }
             MixOperator::PipeRecommend => Self::PipeRecommend(number()?),
-            MixOperator::PipeSemanticTone => Self::PipeSemanticTone(text()?),
-            MixOperator::PipeSemanticDsl => Self::PipeSemanticDsl(text()?),
+            MixOperator::PipeStation => {
+                let slug = parameter.trim();
+                if !is_valid_station_slug(slug) {
+                    return Err(invalid());
+                }
+                Self::PipeStation(slug.to_owned())
+            }
         })
     }
 
@@ -637,12 +661,17 @@ impl QueryOperator {
             Self::FilterLiked(_) => MixOperator::FilterLiked,
             Self::FilterWithCoverArt(_) => MixOperator::FilterWithCoverArt,
             Self::FilterAnalyzed(_) => MixOperator::FilterAnalyzed,
-            Self::FilterTone(_) => MixOperator::FilterTone,
-            Self::FilterTag(_) => MixOperator::FilterTag,
+            Self::FilterTone { axis, mode, .. } => MixOperator::FilterTone {
+                axis: *axis,
+                mode: *mode,
+            },
+            Self::FilterTag { kind, negated, .. } => MixOperator::FilterTag {
+                kind: *kind,
+                negated: *negated,
+            },
             Self::PipeLimit(_) => MixOperator::PipeLimit,
             Self::PipeRecommend(_) => MixOperator::PipeRecommend,
-            Self::PipeSemanticTone(_) => MixOperator::PipeSemanticTone,
-            Self::PipeSemanticDsl(_) => MixOperator::PipeSemanticDsl,
+            Self::PipeStation(_) => MixOperator::PipeStation,
         }
     }
 
@@ -671,14 +700,336 @@ impl QueryOperator {
             Self::LibRelease(id) | Self::LibArtistId(id) => id.to_string(),
             Self::LibAlbumArtist(value)
             | Self::LibLabel(value)
-            | Self::FilterTone(value)
-            | Self::FilterTag(value)
-            | Self::PipeSemanticTone(value)
-            | Self::PipeSemanticDsl(value) => value.clone(),
+            | Self::FilterTag { term: value, .. }
+            | Self::PipeStation(value) => value.clone(),
+            Self::FilterTone { value, .. } => value.to_string(),
             Self::LibArtistSection(artist, section) => format!("{artist}:{}", section.syntax()),
             Self::PipeLimit(limit) => limit.to_string(),
         };
         (self.operator().syntax(), parameter)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ToneAxisConstraint {
+    min: Option<f64>,
+    max: Option<f64>,
+    target: Option<f64>,
+    sigma: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct TagClause {
+    kind: Option<TagKind>,
+    negated: bool,
+    term: String,
+    min_prob: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct StationClause {
+    slug: String,
+    min_prob: Option<f64>,
+}
+
+/// Evaluates flat semantic mix clauses directly against `media_analysis_semantic_tone` records.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SemanticMixPlan {
+    stations: Vec<StationClause>,
+    tags: Vec<TagClause>,
+    tones: HashMap<ToneAxis, ToneAxisConstraint>,
+}
+
+impl SemanticMixPlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stations.is_empty() && self.tags.is_empty() && self.tones.is_empty()
+    }
+
+    pub(crate) fn push_station(&mut self, slug: String, min_prob: Option<f64>) {
+        self.stations.push(StationClause { slug, min_prob });
+    }
+
+    pub(crate) fn push_tag(
+        &mut self,
+        kind: Option<TagKind>,
+        negated: bool,
+        term: String,
+        min_prob: Option<f64>,
+    ) {
+        self.tags.push(TagClause {
+            kind,
+            negated,
+            term,
+            min_prob,
+        });
+    }
+
+    pub(crate) fn push_tone(&mut self, axis: ToneAxis, mode: ToneMode, value: f64) {
+        let entry = self.tones.entry(axis).or_default();
+        match mode {
+            ToneMode::Min => {
+                entry.min = Some(entry.min.map_or(value, |prev| prev.max(value)));
+            }
+            ToneMode::Max => {
+                entry.max = Some(entry.max.map_or(value, |prev| prev.min(value)));
+            }
+            ToneMode::Target => {
+                entry.target = Some(value);
+            }
+            ToneMode::Sigma => {
+                entry.sigma = Some(value);
+            }
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ExpectedError> {
+        for (&axis, constraint) in &self.tones {
+            if let (Some(min), Some(max)) = (constraint.min, constraint.max)
+                && min > max
+            {
+                return Err(ExpectedError::InvalidInput {
+                    detail: format!(
+                        "tone axis `{}` min ({min}) exceeds max ({max})",
+                        axis.syntax()
+                    ),
+                });
+            }
+            if constraint.sigma.is_some() && constraint.target.is_none() {
+                return Err(ExpectedError::InvalidInput {
+                    detail: format!(
+                        "filter::tone.{}.sigma requires filter::tone.{}.target",
+                        axis.syntax(),
+                        axis.syntax()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, rec: &super::semantic_tone::LoadedSemanticToneRecord) -> Option<f64> {
+        let mut combined = 1.0f64;
+
+        for station in &self.stations {
+            let score = rec
+                .channels
+                .get(&station.slug)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            if let Some(threshold) = station.min_prob
+                && score < threshold
+            {
+                return None;
+            }
+            combined *= score;
+        }
+
+        for tag in &self.tags {
+            let raw = record_tag_score(rec, &tag.term, tag.kind);
+            let score = if tag.negated {
+                (1.0 - raw).clamp(0.0, 1.0)
+            } else {
+                raw
+            };
+            if let Some(threshold) = tag.min_prob
+                && score < threshold
+            {
+                return None;
+            }
+            combined *= score;
+        }
+
+        for (&axis, constraint) in &self.tones {
+            let value = record_tone_value(rec, axis);
+            if let Some(min) = constraint.min
+                && value < min
+            {
+                return None;
+            }
+            if let Some(max) = constraint.max
+                && value > max
+            {
+                return None;
+            }
+            if let Some(target) = constraint.target {
+                let sigma = constraint.sigma.unwrap_or_else(|| axis.default_sigma());
+                let gaussian = (-0.5 * ((value - target) / sigma).powi(2)).exp();
+                combined *= gaussian.clamp(0.0, 1.0);
+            }
+        }
+
+        if combined > 0.0 { Some(combined) } else { None }
+    }
+}
+
+fn record_tone_value(rec: &super::semantic_tone::LoadedSemanticToneRecord, axis: ToneAxis) -> f64 {
+    match axis {
+        ToneAxis::Bpm => rec.bpm,
+        ToneAxis::BpmConfidence => rec.bpm_confidence,
+        ToneAxis::FeelHz => rec.feel_hz,
+        ToneAxis::Valence
+        | ToneAxis::Arousal
+        | ToneAxis::Energy
+        | ToneAxis::Danceability
+        | ToneAxis::Acousticness
+        | ToneAxis::Instrumentalness => rec.tones.get(axis.syntax()).copied().unwrap_or(0.0),
+    }
+}
+
+fn record_tag_score(
+    rec: &super::semantic_tone::LoadedSemanticToneRecord,
+    term: &str,
+    kind: Option<TagKind>,
+) -> f64 {
+    let lower = term.to_lowercase();
+    if let Some(k) = kind {
+        let qualified = format!("{}:{lower}", k.syntax());
+        return rec
+            .tags
+            .get(&qualified)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+    }
+    let mut best = rec.tags.get(&lower).copied().unwrap_or(0.0);
+    for k in TagKind::ALL {
+        let qualified = format!("{}:{lower}", k.syntax());
+        if let Some(&v) = rec.tags.get(&qualified) {
+            best = best.max(v);
+        }
+    }
+    best.clamp(0.0, 1.0)
+}
+
+fn split_optional_min_prob(parameter: &str) -> Result<(&str, Option<f64>), ExpectedError> {
+    if let Some((head, tail)) = parameter.rsplit_once(',')
+        && let Ok(min_prob) = tail.trim().parse::<f64>()
+    {
+        if !min_prob.is_finite() || !(0.0..=1.0).contains(&min_prob) {
+            return Err(ExpectedError::InvalidInput {
+                detail: format!("invalid probability threshold `{tail}`"),
+            });
+        }
+        return Ok((head.trim(), Some(min_prob)));
+    }
+    Ok((parameter.trim(), None))
+}
+
+/// Read-only compatibility fallback for PR #1062 legacy semantic clauses
+/// (`pipe::semantic_tone`, `filter::tone` with `axis:lo..hi` or `axis~center:sigma`,
+/// and `filter::tag` with `kind:term` or `,min_prob`).
+fn try_parse_legacy_semantic_clause(
+    operator: &str,
+    parameter: &str,
+    plan: &mut SemanticMixPlan,
+) -> Result<bool, ExpectedError> {
+    match operator {
+        "pipe::semantic_tone" => {
+            let (raw_slug, min_prob) = split_optional_min_prob(parameter)?;
+            let slug = raw_slug.to_lowercase();
+            if !is_valid_station_slug(&slug) {
+                return Err(ExpectedError::InvalidInput {
+                    detail: format!("invalid legacy pipe::semantic_tone channel `{raw_slug}`"),
+                });
+            }
+            plan.push_station(slug, min_prob);
+            Ok(true)
+        }
+        "filter::tone" => {
+            let trimmed = parameter.trim();
+            if let Some((axis_s, bounds)) = trimmed.split_once(':')
+                && let Some((lo_s, hi_s)) = bounds.split_once("..")
+            {
+                let axis = ToneAxis::from_syntax(axis_s.trim()).ok_or_else(|| {
+                    ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tone axis `{axis_s}`"),
+                    }
+                })?;
+                let lo: f64 = lo_s
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite())
+                    .ok_or_else(|| ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tone lower bound `{lo_s}`"),
+                    })?;
+                let hi: f64 = hi_s
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite())
+                    .ok_or_else(|| ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tone upper bound `{hi_s}`"),
+                    })?;
+                plan.push_tone(axis, ToneMode::Min, lo);
+                plan.push_tone(axis, ToneMode::Max, hi);
+                return Ok(true);
+            }
+            if let Some((axis_s, rest)) = trimmed.split_once('~')
+                && let Some((center_s, sigma_s)) = rest.split_once(':')
+            {
+                let axis = ToneAxis::from_syntax(axis_s.trim()).ok_or_else(|| {
+                    ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tone axis `{axis_s}`"),
+                    }
+                })?;
+                let center: f64 = center_s
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite())
+                    .ok_or_else(|| ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tone center `{center_s}`"),
+                    })?;
+                let sigma: f64 = sigma_s
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tone sigma `{sigma_s}`"),
+                    })?;
+                plan.push_tone(axis, ToneMode::Target, center);
+                plan.push_tone(axis, ToneMode::Sigma, sigma);
+                return Ok(true);
+            }
+            Err(ExpectedError::InvalidInput {
+                detail: format!("invalid legacy filter::tone parameter `{parameter}`"),
+            })
+        }
+        "filter::tag" => {
+            let (head, min_prob) = split_optional_min_prob(parameter)?;
+            let legacy_qualified = head.split_once(':').and_then(|(kind_s, term)| {
+                let kind = match kind_s.trim().to_lowercase().as_str() {
+                    "mood" => Some(TagKind::Mood),
+                    "genre" => Some(TagKind::Genre),
+                    "instrument" => Some(TagKind::Instrument),
+                    _ => None,
+                }?;
+                let term = term.trim();
+                if term.is_empty() {
+                    None
+                } else {
+                    Some((kind, term))
+                }
+            });
+            if let Some((kind, term)) = legacy_qualified {
+                plan.push_tag(Some(kind), false, term.to_owned(), min_prob);
+                return Ok(true);
+            }
+            if min_prob.is_some() {
+                if head.is_empty() {
+                    return Err(ExpectedError::InvalidInput {
+                        detail: format!("invalid legacy filter::tag parameter `{parameter}`"),
+                    });
+                }
+                plan.push_tag(None, false, head.to_owned(), min_prob);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -1174,12 +1525,16 @@ pub async fn query_mix_media_files_with_seed(
     let mut filter_analyzed: Option<bool> = None;
     let mut pipe_limit: Option<u64> = None;
     let mut pipe_recommend: Option<i32> = None;
-    let mut semantic_tone_clauses: Vec<(semantic_tone::SemanticToneMixOp, String)> = vec![];
+    let mut semantic_plan = SemanticMixPlan::default();
 
     // Clauses other than the cover filter, which an artist page query may come with.
     let mut other_clauses = 0;
     for (operator, parameter) in queries {
         let query = super::browse::portable_clause(main_db, operator, parameter).await?;
+        if try_parse_legacy_semantic_clause(&query.0, &query.1, &mut semantic_plan)? {
+            other_clauses += 1;
+            continue;
+        }
         let parsed = QueryOperator::parse(&query.0, &query.1).map_err(ExpectedError::from)?;
         if parsed != QueryOperator::FilterWithCoverArt(true) {
             other_clauses += 1;
@@ -1217,21 +1572,20 @@ pub async fn query_mix_media_files_with_seed(
             QueryOperator::FilterLiked(liked) => filter_liked = Some(liked),
             QueryOperator::FilterWithCoverArt(cover_art) => filter_cover_art = Some(cover_art),
             QueryOperator::FilterAnalyzed(analyzed) => filter_analyzed = Some(analyzed),
-            QueryOperator::FilterTone(param) => {
-                semantic_tone_clauses.push((semantic_tone::SemanticToneMixOp::FilterTone, param));
+            QueryOperator::FilterTone { axis, mode, value } => {
+                semantic_plan.push_tone(axis, mode, value);
             }
-            QueryOperator::FilterTag(param) => {
-                semantic_tone_clauses.push((semantic_tone::SemanticToneMixOp::FilterTag, param));
+            QueryOperator::FilterTag {
+                kind,
+                negated,
+                term,
+            } => {
+                semantic_plan.push_tag(kind, negated, term, None);
             }
             QueryOperator::PipeLimit(limit) => pipe_limit = Some(limit),
             QueryOperator::PipeRecommend(recommend) => pipe_recommend = Some(recommend),
-            QueryOperator::PipeSemanticTone(param) => {
-                semantic_tone_clauses
-                    .push((semantic_tone::SemanticToneMixOp::PipeSemanticTone, param));
-            }
-            QueryOperator::PipeSemanticDsl(param) => {
-                semantic_tone_clauses
-                    .push((semantic_tone::SemanticToneMixOp::PipeSemanticDsl, param));
+            QueryOperator::PipeStation(slug) => {
+                semantic_plan.push_station(slug, None);
             }
         }
     }
@@ -1256,12 +1610,14 @@ pub async fn query_mix_media_files_with_seed(
         };
     }
 
-    if pipe_recommend.is_some() && !semantic_tone_clauses.is_empty() {
+    if pipe_recommend.is_some() && !semantic_plan.is_empty() {
         return Err(ExpectedError::InvalidInput {
             detail: "pipe::recommend cannot be combined with Semantic Tone clauses".to_owned(),
         }
         .into());
     }
+
+    semantic_plan.validate()?;
 
     if pipe_recommend.is_some() && cursor > 0 {
         return Ok([].to_vec());
@@ -1422,7 +1778,7 @@ pub async fn query_mix_media_files_with_seed(
             .add(Expr::col((media_files::Entity, media_files::Column::Id)).in_subquery(subquery));
     }
 
-    if !all && (semantic_tone_clauses.is_empty() || !or_condition.is_empty()) {
+    if !all && (semantic_plan.is_empty() || !or_condition.is_empty()) {
         query = query.filter(or_condition);
     }
 
@@ -1448,17 +1804,7 @@ pub async fn query_mix_media_files_with_seed(
             .column(media_file_playlists::Column::Position);
     }
 
-    if !semantic_tone_clauses.is_empty() {
-        let mut parsed_clauses = Vec::with_capacity(semantic_tone_clauses.len());
-        for (op, param) in &semantic_tone_clauses {
-            let (expr, min_prob) =
-                op.parse_to_dsl(param)
-                    .map_err(|e| ExpectedError::InvalidInput {
-                        detail: format!("invalid Semantic Tone operator `{}`: {e}", op.syntax()),
-                    })?;
-            parsed_clauses.push((expr, min_prob));
-        }
-
+    if !semantic_plan.is_empty() {
         let candidate_ids: HashSet<i32> = query
             .clone()
             .select_only()
@@ -1487,23 +1833,9 @@ pub async fn query_mix_media_files_with_seed(
         }
 
         let mut scored: Vec<(i32, f64)> = Vec::new();
-        for rec in records {
-            let ctx = rec.to_track_context();
-            let mut combined = 1.0f64;
-            let mut pass = true;
-            for (expr, min_prob) in &parsed_clauses {
-                let s = semantic_tone::evaluate_dsl(expr, &ctx)
-                    .map_err(|e| anyhow::anyhow!("Semantic Tone DSL eval failed: {e}"))?;
-                if let Some(threshold) = min_prob
-                    && s < *threshold
-                {
-                    pass = false;
-                    break;
-                }
-                combined *= s;
-            }
-            if pass && combined > 0.0 {
-                scored.push((rec.file_id, combined));
+        for rec in &records {
+            if let Some(score) = semantic_plan.evaluate(rec) {
+                scored.push((rec.file_id, score));
             }
         }
 
