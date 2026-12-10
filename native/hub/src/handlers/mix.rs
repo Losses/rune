@@ -12,6 +12,7 @@ use ::database::actions::{
         get_all_mixes, get_mix_by_id, get_mix_queries_by_mix_id, mix_playback_mode,
         query_mix_media_files_with_roaming,
     },
+    semantic_tone::list_semantic_tag_frequencies,
 };
 
 use super::playback::queue_file_ids;
@@ -401,6 +402,43 @@ impl Signal for FetchMixQueriesRequest {
                     available: x.available,
                 })
                 .collect(),
+        }))
+    }
+}
+
+impl ParamsExtractor for ListSemanticTagsRequest {
+    type Params = Option<LibraryHandle>;
+
+    fn extract_params(&self, all_params: &GlobalParams) -> Self::Params {
+        all_params.library.clone()
+    }
+}
+
+impl Signal for ListSemanticTagsRequest {
+    type Params = Option<LibraryHandle>;
+    type Response = ListSemanticTagsResponse;
+
+    async fn handle(
+        &self,
+        library: Self::Params,
+        _session: Option<Session>,
+        _dart_signal: &Self,
+    ) -> Result<Option<Self::Response>> {
+        let Some(library) = library else {
+            return Ok(Some(ListSemanticTagsResponse {
+                tags: Vec::new(),
+                call_id: None,
+            }));
+        };
+        let freqs = list_semantic_tag_frequencies(&library.main_db)
+            .await
+            .unwrap_or_default();
+        Ok(Some(ListSemanticTagsResponse {
+            tags: freqs
+                .into_iter()
+                .map(|(kind, term, count)| SemanticTagFrequency { kind, term, count })
+                .collect(),
+            call_id: None,
         }))
     }
 }

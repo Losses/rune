@@ -128,6 +128,7 @@ RequestCapabilities snapshot({
     getMixByIdRequest: capability,
     mixQueryRequest: capability,
     fetchMixQueriesRequest: capability,
+    listSemanticTagsRequest: capability,
     resolveMixQueryRequest: capability,
     loadResolvedItemsRequest: capability,
     castResolvedItemsRequest: capability,

@@ -1198,6 +1198,16 @@ pub fn define_request_types(_input: TokenStream) -> TokenStream {
             routing: RequestRouting::OpenLibrary,
         },
         RequestResponse {
+            request: "ListSemanticTagsRequest".to_string(),
+            response: Some("ListSemanticTagsResponse".to_string()),
+            scope: RequestScope::Node,
+            access: RequestAccess::NodeLocal,
+            body_libraries: BodyLibraries::NoLibrary,
+            introduced_minor: None,
+            receiver: RequestReceiver::Library,
+            routing: RequestRouting::OpenLibrary,
+        },
+        RequestResponse {
             request: "ResolveMixQueryRequest".to_string(),
             response: Some("ResolveMixQueryResponse".to_string()),
             scope: RequestScope::Library,

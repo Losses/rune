@@ -2743,6 +2743,7 @@ mod access_policy_tests {
             "SetMixWithOthersRequest" => RequestAccess::NodeLocal,
             "SetRoamingConfigRequest" => RequestAccess::NodeLocal,
             "SetMixVisibilityConfigRequest" => RequestAccess::NodeLocal,
+            "ListSemanticTagsRequest" => RequestAccess::NodeLocal,
             "StartVisualizerRequest" => RequestAccess::NodeLocal,
             "StopVisualizerRequest" => RequestAccess::NodeLocal,
             "SetVisualizerAccentRequest" => RequestAccess::NodeLocal,

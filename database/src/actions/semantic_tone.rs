@@ -903,3 +903,54 @@ pub async fn recommend_semantic_tone_knn(
     knn.nearest_by_id(seed, k, exclude_self)
         .context("Seed file_id has no current Semantic Tone analysis")
 }
+
+/// Count occurrences of each qualified semantic tag (`mood:*`, `genre:*`, `instrument:*`)
+/// in `media_analysis_semantic_tone` for the currently verified library tracks.
+pub async fn list_semantic_tag_frequencies(
+    main_db: &MainDbConnection,
+) -> Result<Vec<(String, String, u32)>> {
+    let pool = main_db.get_sqlite_connection_pool();
+    let sql = "\
+        SELECT ms.tags_json
+        FROM media_analysis_semantic_tone AS ms
+        INNER JOIN media_files AS mf ON mf.id = ms.file_id
+        WHERE ms.analysis_version = ?1
+          AND ms.source_hash IS NOT NULL
+          AND ms.source_size IS NOT NULL
+          AND ms.source_hash = mf.content_hash
+          AND ms.source_size = mf.content_size";
+
+    let rows = sea_orm::sqlx::query(sql)
+        .bind(CURRENT_ANALYSIS_VERSION)
+        .fetch_all(pool)
+        .await?;
+
+    let mut counts: HashMap<(String, String), u32> = HashMap::new();
+    for row in rows {
+        let tags_json: String = row.try_get(0)?;
+        let Ok(tags) = serde_json::from_str::<HashMap<String, f64>>(&tags_json) else {
+            continue;
+        };
+        for key in tags.keys() {
+            if let Some((kind, term)) = key.split_once(':')
+                && matches!(kind, "mood" | "genre" | "instrument")
+                && !term.is_empty()
+            {
+                *counts
+                    .entry((kind.to_owned(), term.to_owned()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut out: Vec<(String, String, u32)> = counts
+        .into_iter()
+        .map(|((kind, term), count)| (kind, term, count))
+        .collect();
+    out.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    Ok(out)
+}

@@ -2683,5 +2683,49 @@
   "stationExtreme": "Extreme",
   "@stationExtreme": {
     "description": "Display name for the built-in Extreme semantic station."
+  },
+  "legacyAcoustic": "Legacy acoustic",
+  "@legacyAcoustic": {
+    "description": "Group header in the mix recommendation dropdown for legacy acoustic percentile mixes."
+  },
+  "semanticTags": "Semantic tags",
+  "@semanticTags": {
+    "description": "Section label in the mix editor for selecting mood, genre, and instrument tags."
+  },
+  "tagKindMood": "Mood",
+  "@tagKindMood": {
+    "description": "Category label for mood semantic tags."
+  },
+  "tagKindGenre": "Genre",
+  "@tagKindGenre": {
+    "description": "Category label for genre semantic tags."
+  },
+  "tagKindInstrument": "Instrument",
+  "@tagKindInstrument": {
+    "description": "Category label for instrument semantic tags."
+  },
+  "toneSection": "Audio feel",
+  "@toneSection": {
+    "description": "Collapsible section header in the mix editor for filtering tracks by audio tone ranges."
+  },
+  "toneEnergy": "Energy",
+  "@toneEnergy": {
+    "description": "Slider label in the mix editor for the energy range filter."
+  },
+  "toneMood": "Mood",
+  "@toneMood": {
+    "description": "Slider label in the mix editor for the valence (musical mood) range filter."
+  },
+  "toneInstrumentalness": "Instrumentalness",
+  "@toneInstrumentalness": {
+    "description": "Slider label in the mix editor for the instrumentalness range filter."
+  },
+  "toneTempo": "Tempo (BPM)",
+  "@toneTempo": {
+    "description": "Slider label in the mix editor for the tempo range filter in beats per minute."
+  },
+  "toneReset": "Reset",
+  "@toneReset": {
+    "description": "Button label to reset all audio feel range filters to their full span."
   }
 }

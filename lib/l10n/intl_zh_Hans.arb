@@ -2149,5 +2149,16 @@
   "stationLounge": "慵懒",
   "stationEmotional": "深情",
   "stationDance": "舞曲",
-  "stationExtreme": "极致"
+  "stationExtreme": "极致",
+  "legacyAcoustic": "传统声学",
+  "semanticTags": "语义标签",
+  "tagKindMood": "情绪",
+  "tagKindGenre": "流派",
+  "tagKindInstrument": "乐器",
+  "toneSection": "音频质感",
+  "toneEnergy": "能量",
+  "toneMood": "情绪倾向",
+  "toneInstrumentalness": "器乐程度",
+  "toneTempo": "节奏 (BPM)",
+  "toneReset": "重置"
 }

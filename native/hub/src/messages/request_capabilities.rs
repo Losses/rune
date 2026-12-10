@@ -125,6 +125,7 @@ pub struct RequestCapabilities {
     pub get_mix_by_id_request: RequestCapability,
     pub mix_query_request: RequestCapability,
     pub fetch_mix_queries_request: RequestCapability,
+    pub list_semantic_tags_request: RequestCapability,
     pub resolve_mix_query_request: RequestCapability,
     pub load_resolved_items_request: RequestCapability,
     pub handoff_load_request: RequestCapability,

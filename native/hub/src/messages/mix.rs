@@ -231,3 +231,23 @@ pub struct FetchMixQueriesResponse {
     #[serde(default)]
     pub call_id: Option<u64>,
 }
+
+#[derive(Serialize, Deserialize, DartSignal)]
+pub struct ListSemanticTagsRequest {
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize, SignalPiece)]
+pub struct SemanticTagFrequency {
+    pub kind: String,
+    pub term: String,
+    pub count: u32,
+}
+
+#[derive(Deserialize, Serialize, RustSignal)]
+pub struct ListSemanticTagsResponse {
+    pub tags: Vec<SemanticTagFrequency>,
+    #[serde(default)]
+    pub call_id: Option<u64>,
+}
