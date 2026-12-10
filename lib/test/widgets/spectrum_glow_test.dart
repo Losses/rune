@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../widgets/playback_controller/fft_visualize.dart';
+import '../../widgets/visualizer/engine/tier_frame_pace.dart';
 
 const _width = 640.0, _height = 160.0;
 // Room around the bars' box, so the glow that spills out of it is compared too.
@@ -48,40 +49,6 @@ class _Bars extends CustomPainter {
   @override
   bool shouldRepaint(_Bars oldDelegate) => true;
 }
-
-/// The bars as the spectrum drew them before its glow became shaders
-/// (d50ea3ef), each a line as wide as a band, drawn one after another.
-class _Lines extends CustomPainter {
-  _Lines(this.values);
-
-  final List<double> values;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = _color
-      ..strokeWidth = size.width / values.length;
-    final midY = size.height / 2;
-    for (int i = 0; i < values.length; i++) {
-      final x = i * (size.width / values.length);
-      final y = values[i] * size.height / 2;
-      canvas.drawLine(Offset(x, midY - y), Offset(x, midY + y), paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_Lines oldDelegate) => true;
-}
-
-/// The glow before the shaders: [_Lines] under a blur of 12 and an opacity
-/// of 0.87.
-Widget _oldGlow(List<double> values) => Opacity(
-  opacity: 0.87,
-  child: ImageFiltered(
-    imageFilter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-    child: CustomPaint(painter: _Lines(values)),
-  ),
-);
 
 Widget _framed(Key key, Widget bars, {double height = _height}) =>
     Directionality(
@@ -240,50 +207,47 @@ void main() {
     'quiet': List.generate(64, (i) => 0.04 * (i % 5)),
   };
 
-  testWidgets('on a screen 640 pixels wide at a pixel ratio of 1, the glow is '
-      'as bright as the glow before the shaders', (tester) async {
-    final glows = await _glows(tester);
-    final glow = glows();
-    addTearDown(glow.dispose);
-    final results = <String, ({double brightness, _Difference difference})>{};
+  test('smoothSpectrumBars matches 1.0 60 Hz lerp and stays '
+      'frame-rate independent across 60 Hz, 120 Hz, and T0', () {
+    // Normal mode: moves by kSpectrumLerp per 60 Hz frame.
+    final rising = [0.0];
+    final falling = [1.0];
+    smoothSpectrumBars(rising, const [1.0], 1.0);
+    smoothSpectrumBars(falling, const [0.0], 1.0);
+    expect(rising[0], closeTo(kSpectrumLerp, 1e-12));
+    expect(1.0 - falling[0], closeTo(kSpectrumLerp, 1e-12));
 
-    for (final seed in [1, 7, 11]) {
-      final values = _playerSpectrum(seed);
-      final bars = FFTBars()..values = values;
-      addTearDown(bars.dispose);
-      final before = Key('before $seed'), after = Key('after $seed');
-      await tester.pumpWidget(_framed(before, _oldGlow(values)));
-      final drawn = await _pixels(tester, before);
-      await tester.pumpWidget(
-        _framed(after, CustomPaint(painter: FFTPainter(bars, _color, glow))),
-      );
-      final drawing = await _pixels(tester, after);
-      var drawnAlpha = 0, drawingAlpha = 0;
-      for (var p = 3; p < drawn.length; p += 4) {
-        drawnAlpha += drawn[p];
-        drawingAlpha += drawing[p];
-      }
-      results['seed $seed'] = (
-        brightness: drawingAlpha / drawnAlpha,
-        difference: _compare(drawn, drawing),
-      );
-    }
+    // Mild mode: slower 60 Hz lerp matching 1.0's mild spectrum setting.
+    final mildRising = [0.0];
+    smoothSpectrumBars(mildRising, const [1.0], 1.0, mild: true);
+    expect(mildRising[0], closeTo(kMildSpectrumLerp, 1e-12));
+    expect(mildRising[0], lessThan(rising[0]));
 
-    // The old glow's seams took 11% off where the bars are dense and nothing
-    // where they stand apart; the opacity takes the same off everywhere, so
-    // the two differ by up to 7 levels in about 13% of the pixels, and in
-    // all by under half a percent. The glow at the old opacity of 0.87 is
-    // 12% brighter, which breaks the bound.
-    expect(
-      results.values.every(
-        (r) =>
-            (r.brightness - 1).abs() <= 0.01 &&
-            r.difference.largest <= 8 &&
-            r.difference.lost == 0,
-      ),
-      isTrue,
-      reason: '$results',
-    );
+    // Frame-rate independence: two 120 Hz steps (0.5 each) match one 60 Hz step.
+    final at60Hz = [0.0, 1.0];
+    final at120Hz = [0.0, 1.0];
+    const target = [1.0, 0.0];
+    smoothSpectrumBars(at60Hz, target, 1.0);
+    smoothSpectrumBars(at120Hz, target, 0.5);
+    smoothSpectrumBars(at120Hz, target, 0.5);
+    expect(at120Hz[0], closeTo(at60Hz[0], 1e-12));
+    expect(at120Hz[1], closeTo(at60Hz[1], 1e-12));
+
+    // SpectrumPace normalizes wall-clock delta to 60 Hz frames on T2/T3 and T0.
+    final pace60 = SpectrumPace(TierFramePace());
+    pace60.tick(const Duration(microseconds: 0), null, 60);
+    pace60.tick(const Duration(microseconds: 16667), null, 60);
+    expect(pace60.lastDeltaFrames, closeTo(1.0, 1e-3));
+
+    final pace120 = SpectrumPace(TierFramePace());
+    pace120.tick(const Duration(microseconds: 0), null, 120);
+    pace120.tick(const Duration(microseconds: 8333), null, 120);
+    expect(pace120.lastDeltaFrames, closeTo(0.5, 1e-3));
+
+    final pace120T0 = SpectrumPace(TierFramePace());
+    pace120T0.tick(const Duration(microseconds: 0), 20, 120);
+    pace120T0.tick(const Duration(microseconds: 50000), 20, 120);
+    expect(pace120T0.lastDeltaFrames, closeTo(3.0, 1e-3));
   });
 
   testWidgets('the shaders draw the glow the blurred, faded bars drew, and '

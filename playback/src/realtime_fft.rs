@@ -1,9 +1,17 @@
-//! Real-time audio spectrum analyzer for the playback bar and remote visualizer feed.
+//! Real-time `flame_visualization` spectrum analyzer for the playback bar and remote visualizer
+//! feed.
 //!
 //! Decoded PCM is copied on the audio thread through a dedicated lock-free chunk ring
 //! ([`FftTapSource`]) with zero copying, allocations, or locks when disabled (only a single
 //! relaxed atomic load per sample), and consumed by a single persistent worker thread that reuses
-//! one planned FFT and preallocated buffers.
+//! one planned 512-point FFT and preallocated buffers.
+//!
+//! Intentionally preserves Rune 1.0's `flame_visualization` DSP design: one mono-averaged sample
+//! is sub-sampled every 12 ms into a 512-sample sliding window (~6.14 s history), transformed with
+//! a 512-point complex FFT, weighted in the frequency domain by a symmetric Nuttall bell window,
+//! and normalized by the frame peak. Sub-sampling aliases musical energy across all 512 bins so
+//! the playback bar renders an organic, conjugate-symmetric flame silhouette rather than a
+//! one-sided physical equalizer curve.
 
 use std::{
     f32::consts::PI,
@@ -12,7 +20,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -21,22 +29,16 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use simple_channel::{SimpleChannel, SimpleReceiver, SimpleSender};
 
-/// Number of mono samples in each sliding FFT window.
-pub const FFT_SIZE: usize = 2048;
-/// Number of log-spaced positive-frequency spectrum bands emitted per frame.
-pub const SPECTRUM_BANDS: usize = 256;
-/// Lower edge of the emitted spectrum, in Hz.
-pub const LOW_HZ: f32 = 30.0;
-/// Upper edge of the emitted spectrum, in Hz.
-pub const HIGH_HZ: f32 = 16_000.0;
+/// Number of sub-sampled mono points in the sliding `flame_visualization` FFT window.
+pub const FFT_SIZE: usize = 512;
+/// Number of symmetric Nuttall-weighted bins emitted per frame.
+pub const SPECTRUM_BANDS: usize = FFT_SIZE;
 
 const DEFAULT_SAMPLE_RATE: u32 = 44_100;
-/// Dynamic range shown below the decaying peak reference, in dB.
-const RANGE_DB: f32 = 54.0;
-/// Minimum peak reference in dB, anchoring the noise floor at `MIN_PEAK_DB - RANGE_DB` (-72 dB).
-const MIN_PEAK_DB: f32 = -18.0;
-/// Decay rate of the peak reference, in dB per second.
-const PEAK_FALL_DB_PER_SEC: f32 = 6.0;
+/// Sub-sampling interval matching Rune 1.0's 12 ms `periodic_access` tap (~83.3 Hz).
+const SAMPLE_INTERVAL_MS: u64 = 12;
+/// Peak magnitude threshold below which a frame is treated as exact silence.
+const SILENCE_EPSILON: f32 = 1e-6;
 /// Cadence at which the persistent worker drains the PCM ring while enabled (~62.5 Hz).
 const FFT_TICK_INTERVAL: Duration = Duration::from_millis(16);
 /// Safety-net wakeup interval while enabled with no incoming PCM (e.g., stopped or paused).
@@ -52,7 +54,8 @@ const NUTTALL_A1: f32 = 0.487396;
 const NUTTALL_A2: f32 = 0.144232;
 const NUTTALL_A3: f32 = 0.012604;
 
-/// Builds a periodic Nuttall window of length `window_size` for time-domain windowing before FFT.
+/// Builds a symmetric Nuttall window of length `window_size` applied in the frequency domain to
+/// shape the 512-point `flame_visualization` spectrum into a centered bell silhouette.
 pub fn build_nuttall_window(window_size: usize) -> Vec<f32> {
     if window_size == 0 {
         return Vec::new();
@@ -60,25 +63,15 @@ pub fn build_nuttall_window(window_size: usize) -> Vec<f32> {
     if window_size == 1 {
         return vec![1.0];
     }
-    let denom = window_size as f32;
+    let denom = (window_size - 1) as f32;
     (0..window_size)
         .map(|n| {
             let factor = 2.0 * PI * n as f32 / denom;
-            NUTTALL_A0 - NUTTALL_A1 * factor.cos() + NUTTALL_A2 * (2.0 * factor).cos()
-                - NUTTALL_A3 * (3.0 * factor).cos()
+            (NUTTALL_A0 - NUTTALL_A1 * factor.cos() + NUTTALL_A2 * (2.0 * factor).cos()
+                - NUTTALL_A3 * (3.0 * factor).cos())
+            .max(0.0)
         })
         .collect()
-}
-
-/// Returns the log-spaced band index in `0..bands` containing `hz`, if `hz` lies within
-/// `[LOW_HZ, HIGH_HZ]`.
-#[cfg(test)]
-fn band_for_frequency(hz: f32, bands: usize) -> Option<usize> {
-    if bands == 0 || !(LOW_HZ..=HIGH_HZ).contains(&hz) {
-        return None;
-    }
-    let pos = bands as f32 * (hz / LOW_HZ).ln() / (HIGH_HZ / LOW_HZ).ln();
-    Some((pos.floor() as usize).min(bands - 1))
 }
 
 #[inline]
@@ -326,70 +319,58 @@ impl<S: Source> Source for FftTapSource<S> {
     }
 }
 
-/// Synchronous DSP core that maintains a sliding mono PCM window and computes log-spaced,
-/// dB-normalized positive-frequency spectrum frames without per-frame FFT planning or scratch
-/// allocations.
+/// Synchronous `flame_visualization` DSP core that maintains a 12 ms sub-sampled mono sliding
+/// window and computes a 512-point linear magnitude FFT weighted in the frequency domain by a
+/// symmetric Nuttall window without per-frame FFT planning or scratch allocations.
 pub(crate) struct SpectrumAnalyzer {
     fft_size: usize,
-    bands: usize,
     sample_rate: u32,
+    frame_stride: usize,
+    frames_until_sample: usize,
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
-    power_scale: f32,
-    band_edges_hz: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
-    power: Vec<f32>,
-    band_db: Vec<f32>,
+    magnitudes: Vec<f32>,
     ring: Vec<f32>,
     ring_pos: usize,
     ring_filled: usize,
-    peak_db: f32,
 }
 
 impl SpectrumAnalyzer {
-    /// Creates an analyzer with the default [`FFT_SIZE`] and [`SPECTRUM_BANDS`].
+    /// Creates an analyzer with the default [`SPECTRUM_BANDS`] (`512`).
     pub(crate) fn new(sample_rate: u32) -> Self {
-        Self::with_config(FFT_SIZE, SPECTRUM_BANDS, sample_rate)
+        Self::with_config(SPECTRUM_BANDS, sample_rate)
     }
 
-    /// Creates an analyzer with custom FFT size and output band count.
-    pub(crate) fn with_config(fft_size: usize, bands: usize, sample_rate: u32) -> Self {
+    /// Creates an analyzer with a custom FFT window size and initial sample rate.
+    pub(crate) fn with_config(fft_size: usize, sample_rate: u32) -> Self {
         let fft_size = fft_size.max(2);
-        let bands = bands.max(1);
+        let sample_rate = sample_rate.max(1);
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_size);
         let scratch_len = fft.get_inplace_scratch_len();
         let window = build_nuttall_window(fft_size);
-        let coherent_gain = window.iter().sum::<f32>() / fft_size as f32;
-        let denom = fft_size as f32 * coherent_gain;
-        let power_scale = if denom > 0.0 {
-            4.0 / (denom * denom)
-        } else {
-            0.0
-        };
-        let ratio = HIGH_HZ / LOW_HZ;
-        let band_edges_hz = (0..=bands)
-            .map(|k| LOW_HZ * ratio.powf(k as f32 / bands as f32))
-            .collect();
 
         Self {
             fft_size,
-            bands,
-            sample_rate: sample_rate.max(1),
+            sample_rate,
+            frame_stride: Self::stride_for_rate(sample_rate),
+            frames_until_sample: 0,
             fft,
             window,
-            power_scale,
-            band_edges_hz,
             fft_buf: vec![Complex::new(0.0, 0.0); fft_size],
             scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-            power: vec![0.0; fft_size / 2 + 1],
-            band_db: vec![f32::NEG_INFINITY; bands],
+            magnitudes: vec![0.0; fft_size],
             ring: vec![0.0; fft_size],
             ring_pos: 0,
             ring_filled: 0,
-            peak_db: MIN_PEAK_DB,
         }
+    }
+
+    #[inline]
+    fn stride_for_rate(sample_rate: u32) -> usize {
+        ((u64::from(sample_rate) * SAMPLE_INTERVAL_MS) / 1000).max(1) as usize
     }
 
     /// Updates the sample rate and clears buffered samples from the old rate.
@@ -397,40 +378,38 @@ impl SpectrumAnalyzer {
         let rate = sample_rate.max(1);
         if rate != self.sample_rate {
             self.sample_rate = rate;
-            self.reset_window();
+            self.frame_stride = Self::stride_for_rate(rate);
+            self.reset();
         }
     }
 
-    /// Clears only the sliding PCM window while keeping the decaying peak reference.
-    pub(crate) fn reset_window(&mut self) {
+    /// Clears the sliding PCM window and sub-sampling phase.
+    pub(crate) fn reset(&mut self) {
         self.ring.fill(0.0);
         self.ring_pos = 0;
         self.ring_filled = 0;
+        self.frames_until_sample = 0;
     }
 
-    /// Clears both the sliding PCM window and the decaying peak reference.
-    pub(crate) fn reset(&mut self) {
-        self.reset_window();
-        self.peak_db = MIN_PEAK_DB;
-    }
-
-    /// Appends interleaved PCM frames, downmixing to mono and sanitizing non-finite values.
+    /// Sub-samples interleaved PCM frames at the 12 ms `flame_visualization` cadence, downmixing
+    /// each sampled frame to mono and sanitizing non-finite values.
     ///
-    /// When more than `fft_size` frames arrive at once, only the most recent `fft_size` frames
-    /// are kept. Returns the number of frames ingested into the sliding window.
+    /// Returns the number of sub-sampled points appended to the sliding window.
     pub(crate) fn push_interleaved(&mut self, interleaved: &[f32], channels: usize) -> usize {
         let channels = channels.max(1);
         let total_frames = interleaved.len() / channels;
         if total_frames == 0 {
             return 0;
         }
-        let skip_frames = total_frames.saturating_sub(self.fft_size);
-        let slice = &interleaved[skip_frames * channels..total_frames * channels];
         let inv_channels = 1.0 / channels as f32;
+        let stride = self.frame_stride;
+        let mut idx = self.frames_until_sample;
+        let mut pushed = 0;
 
-        for frame in slice.chunks_exact(channels) {
+        while idx < total_frames {
+            let base = idx * channels;
             let mut sum = 0.0_f32;
-            for &sample in frame {
+            for &sample in &interleaved[base..base + channels] {
                 sum += sanitize_sample(sample);
             }
             self.ring[self.ring_pos] = sum * inv_channels;
@@ -441,65 +420,33 @@ impl SpectrumAnalyzer {
             if self.ring_filled < self.fft_size {
                 self.ring_filled += 1;
             }
+            pushed += 1;
+            idx += stride;
         }
-        total_frames - skip_frames
+        self.frames_until_sample = idx - total_frames;
+        pushed
     }
 
-    /// Computes one spectrum frame in `0.0..=1.0` from the current sliding window.
-    pub(crate) fn compute(&mut self, dt_secs: f32) -> Vec<f32> {
+    /// Computes one 512-point `flame_visualization` frame in `0.0..=1.0` from the current sliding
+    /// window.
+    pub(crate) fn compute(&mut self) -> Vec<f32> {
         if self.ring_filled == 0 {
-            return vec![0.0; self.bands];
+            return vec![0.0; self.fft_size];
         }
 
-        // Compute window-weighted DC mean so constant DC is removed completely without introducing
-        // artificial DC leakage from non-integer-cycle AC tones.
+        // Order samples oldest to newest, zero-padded at the leading edge while the window fills
+        // (matching Rune 1.0's initial zeroed sliding buffer).
         let pad = self.fft_size - self.ring_filled;
-        let (weighted_sum, weight_sum) = if pad == 0 {
-            let tail = &self.ring[self.ring_pos..];
-            let head = &self.ring[..self.ring_pos];
-            let mut w_sample = 0.0_f32;
-            let mut w_total = 0.0_f32;
-            let mut idx = 0;
-            for &sample in tail {
-                let w = self.window[idx];
-                w_sample += sample * w;
-                w_total += w;
-                idx += 1;
-            }
-            for &sample in head {
-                let w = self.window[idx];
-                w_sample += sample * w;
-                w_total += w;
-                idx += 1;
-            }
-            (w_sample, w_total)
-        } else {
-            let mut w_sample = 0.0_f32;
-            let mut w_total = 0.0_f32;
-            for i in 0..self.ring_filled {
-                let w = self.window[pad + i];
-                w_sample += self.ring[i] * w;
-                w_total += w;
-            }
-            (w_sample, w_total)
-        };
-        let mean = if weight_sum > 0.0 {
-            weighted_sum / weight_sum
-        } else {
-            0.0
-        };
-
-        // Apply the Nuttall window in the time domain BEFORE the FFT, ordered oldest to newest.
         if pad == 0 {
             let tail = &self.ring[self.ring_pos..];
             let head = &self.ring[..self.ring_pos];
             let mut idx = 0;
             for &sample in tail {
-                self.fft_buf[idx] = Complex::new((sample - mean) * self.window[idx], 0.0);
+                self.fft_buf[idx] = Complex::new(sample, 0.0);
                 idx += 1;
             }
             for &sample in head {
-                self.fft_buf[idx] = Complex::new((sample - mean) * self.window[idx], 0.0);
+                self.fft_buf[idx] = Complex::new(sample, 0.0);
                 idx += 1;
             }
         } else {
@@ -507,91 +454,37 @@ impl SpectrumAnalyzer {
                 *slot = Complex::new(0.0, 0.0);
             }
             for i in 0..self.ring_filled {
-                let dst = pad + i;
-                let sample = self.ring[i] - mean;
-                self.fft_buf[dst] = Complex::new(sample * self.window[dst], 0.0);
+                self.fft_buf[pad + i] = Complex::new(self.ring[i], 0.0);
             }
         }
 
         self.fft
             .process_with_scratch(&mut self.fft_buf, &mut self.scratch);
 
-        // Compute power of positive-frequency bins only (0..=fft_size/2).
-        let max_bin = self.fft_size / 2;
-        self.power[0] = 0.0;
-        for k in 1..max_bin {
-            let p = self.fft_buf[k].norm_sqr() * self.power_scale;
-            self.power[k] = if p.is_finite() { p } else { 0.0 };
-        }
-        // Nyquist bin has no conjugate mirror, so its one-sided power has factor 1/4 of interior bins.
-        let nyquist_p = self.fft_buf[max_bin].norm_sqr() * self.power_scale * 0.25;
-        self.power[max_bin] = if nyquist_p.is_finite() {
-            nyquist_p
-        } else {
-            0.0
-        };
-
-        // Map positive-frequency power bins to log-spaced audible bands.
-        let sample_rate = self.sample_rate as f32;
-        let hz_per_bin = sample_rate / self.fft_size as f32;
-        let nyquist = sample_rate * 0.5;
-        let max_bin_f = max_bin as f32;
-
-        let mut frame_peak = f32::NEG_INFINITY;
-        for k in 0..self.bands {
-            let lo_hz = self.band_edges_hz[k];
-            let hi_hz = self.band_edges_hz[k + 1];
-            let band_power = if lo_hz >= nyquist {
+        // Weight linear magnitudes by the symmetric Nuttall window in the frequency domain and
+        // normalize by the frame peak so the flame rises symmetrically in the center.
+        let mut max_value = 0.0_f32;
+        for i in 0..self.fft_size {
+            let raw = self.fft_buf[i].norm();
+            let weighted = if raw.is_finite() {
+                raw * self.window[i]
+            } else {
                 0.0
-            } else {
-                let lo_bin = (lo_hz / hz_per_bin).clamp(0.0, max_bin_f);
-                let hi_bin = (hi_hz.min(nyquist) / hz_per_bin).clamp(lo_bin, max_bin_f);
-                let a = lo_bin.ceil() as usize;
-                let b = (hi_bin.floor() as usize).min(max_bin);
-                if a <= b {
-                    let sum: f32 = self.power[a..=b].iter().sum();
-                    sum / (b - a + 1) as f32
-                } else {
-                    let mid = (0.5 * (lo_bin + hi_bin)).clamp(0.0, max_bin_f);
-                    let i = (mid.floor() as usize).min(max_bin.saturating_sub(1));
-                    let frac = (mid - i as f32).clamp(0.0, 1.0);
-                    self.power[i] * (1.0 - frac) + self.power[i + 1] * frac
-                }
             };
-
-            let db = if band_power > 0.0 && band_power.is_finite() {
-                10.0 * band_power.log10()
-            } else {
-                f32::NEG_INFINITY
-            };
-            if db > frame_peak {
-                frame_peak = db;
+            self.magnitudes[i] = weighted;
+            if weighted > max_value {
+                max_value = weighted;
             }
-            self.band_db[k] = db;
         }
 
-        let dt = if dt_secs.is_finite() {
-            dt_secs.max(0.0)
-        } else {
-            0.0
-        };
-        let decayed_peak = (self.peak_db - PEAK_FALL_DB_PER_SEC * dt).max(MIN_PEAK_DB);
-        self.peak_db = if frame_peak.is_finite() {
-            frame_peak.max(decayed_peak)
-        } else {
-            decayed_peak
-        };
-        let floor_db = self.peak_db - RANGE_DB;
+        if max_value <= SILENCE_EPSILON || !max_value.is_finite() {
+            return vec![0.0; self.fft_size];
+        }
 
-        self.band_db
+        let inv_max = 1.0 / max_value;
+        self.magnitudes
             .iter()
-            .map(|&db| {
-                if db.is_finite() {
-                    ((db - floor_db) / RANGE_DB).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
+            .map(|&v| (v * inv_max).clamp(0.0, 1.0))
             .collect()
     }
 }
@@ -794,7 +687,6 @@ fn run_worker(
     };
     let mut analyzer = SpectrumAnalyzer::new(DEFAULT_SAMPLE_RATE);
     let mut last_epoch: Option<u64> = None;
-    let mut last_frame = Instant::now();
 
     let (lock, cvar) = &*control;
     loop {
@@ -826,7 +718,6 @@ fn run_worker(
                     while !state.enabled && !state.shutdown {
                         state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
                     }
-                    last_frame = Instant::now();
                     continue;
                 }
                 break;
@@ -837,7 +728,6 @@ fn run_worker(
         if last_epoch != Some(active_epoch) {
             analyzer.reset();
             last_epoch = Some(active_epoch);
-            last_frame = Instant::now();
         }
 
         let mut ingested = false;
@@ -847,7 +737,6 @@ fn run_worker(
                 active_epoch = latest_epoch;
                 analyzer.reset();
                 last_epoch = Some(active_epoch);
-                last_frame = Instant::now();
                 ingested = false;
             }
             if chunk.epoch != active_epoch {
@@ -858,16 +747,13 @@ fn run_worker(
             }
             let len = usize::from(chunk.len).min(CHUNK_SAMPLES);
             let channels = usize::from(chunk.channels).max(1);
-            analyzer.push_interleaved(&chunk.samples[..len], channels);
-            ingested = true;
+            if analyzer.push_interleaved(&chunk.samples[..len], channels) > 0 {
+                ingested = true;
+            }
         }
 
         if ingested && tap.is_enabled() && tap.current_epoch() == active_epoch {
-            let now = Instant::now();
-            let dt = now.duration_since(last_frame).as_secs_f32();
-            last_frame = now;
-
-            let spectrum = analyzer.compute(dt);
+            let spectrum = analyzer.compute();
             if tap.is_enabled() && tap.current_epoch() == active_epoch {
                 fft_result_tx.send(SpectrumFrame {
                     epoch: active_epoch,
@@ -945,12 +831,9 @@ mod tests {
         )
     }
 
-    /// Waits for a spectrum frame peaking near `expected_band`, validating every intermediate frame
-    /// so partial early windows cannot make worker tests flaky.
-    async fn wait_for_tone_peak(
-        receiver: &SimpleReceiver<SpectrumFrame>,
-        expected_band: usize,
-    ) -> SpectrumFrame {
+    /// Waits for an active `flame_visualization` frame with a normalized peak of 1.0, validating
+    /// every intermediate frame.
+    async fn wait_for_active_flame(receiver: &SimpleReceiver<SpectrumFrame>) -> SpectrumFrame {
         tokio_time::timeout(DEADLINE, async {
             loop {
                 let frame = receiver.recv().await.expect("channel closed");
@@ -963,205 +846,110 @@ mod tests {
                     "invalid spectrum values: {:?}",
                     frame.values
                 );
-                let (peak, val) = peak_band(&frame.values);
-                if val > 0.9 && peak.abs_diff(expected_band) <= 2 {
+                let (_, val) = peak_band(&frame.values);
+                if val > 0.99 {
                     return frame;
                 }
             }
         })
         .await
-        .expect("timed out waiting for tone peak")
+        .expect("timed out waiting for active flame_visualization frame")
     }
 
     #[test]
-    fn pure_tones_land_at_distinct_expected_bands() {
+    fn flame_visualization_produces_symmetric_nuttall_bell_normalized_to_one() {
         let mut analyzer = SpectrumAnalyzer::new(48_000);
+        let stride = SpectrumAnalyzer::stride_for_rate(48_000);
+        // Feed a full 512-sample (6.14 s) window of a non-harmonic multi-tone signal.
+        let total_frames = FFT_SIZE * stride;
+        let mut pcm = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let t = i as f32 / 48_000.0;
+            let sample = 0.4 * (TAU * 440.0 * t).sin()
+                + 0.3 * (TAU * 733.0 * t).sin()
+                + 0.2 * (TAU * 1_618.0 * t).sin();
+            pcm.push(sample);
+            pcm.push(sample);
+        }
+        let pushed = analyzer.push_interleaved(&pcm, 2);
+        assert_eq!(pushed, FFT_SIZE);
 
-        let tone_1k = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.5);
-        analyzer.push_interleaved(&tone_1k, 2);
-        let spec_1k = analyzer.compute(1.0 / 60.0);
-        let (peak_1k, val_1k) = peak_band(&spec_1k);
-        let expected_1k = band_for_frequency(1_000.0, SPECTRUM_BANDS).unwrap();
-
-        analyzer.reset();
-        let tone_8k = sine_interleaved(8_000.0, 48_000, 2, FFT_SIZE, 0.5);
-        analyzer.push_interleaved(&tone_8k, 2);
-        let spec_8k = analyzer.compute(1.0 / 60.0);
-        let (peak_8k, val_8k) = peak_band(&spec_8k);
-        let expected_8k = band_for_frequency(8_000.0, SPECTRUM_BANDS).unwrap();
-
-        assert_eq!(spec_1k.len(), SPECTRUM_BANDS);
-        assert_eq!(spec_8k.len(), SPECTRUM_BANDS);
-        assert!(val_1k > 0.95, "1 kHz peak too weak: {val_1k}");
-        assert!(val_8k > 0.95, "8 kHz peak too weak: {val_8k}");
+        let spectrum = analyzer.compute();
+        assert_eq!(spectrum.len(), SPECTRUM_BANDS);
         assert!(
-            peak_1k.abs_diff(expected_1k) <= 2,
-            "1 kHz peak at band {peak_1k}, expected ~{expected_1k}"
-        );
-        assert!(
-            peak_8k.abs_diff(expected_8k) <= 2,
-            "8 kHz peak at band {peak_8k}, expected ~{expected_8k}"
-        );
-        assert!(
-            peak_8k > peak_1k + 50,
-            "8 kHz ({peak_8k}) should sit well above 1 kHz ({peak_1k})"
-        );
-    }
-
-    #[test]
-    fn single_tone_has_no_symmetric_mirror_peak() {
-        for hz in [500.0_f32, 1_000.0, 8_000.0] {
-            let mut analyzer = SpectrumAnalyzer::new(48_000);
-            let pcm = sine_interleaved(hz, 48_000, 2, FFT_SIZE, 0.5);
-            analyzer.push_interleaved(&pcm, 2);
-            let spectrum = analyzer.compute(1.0 / 60.0);
-            let (peak, peak_val) = peak_band(&spectrum);
-            assert!(peak_val > 0.95, "{hz} Hz peak {peak_val}");
-
-            let mirror = SPECTRUM_BANDS - 1 - peak;
-            assert!(
-                mirror.abs_diff(peak) > 10,
-                "choose test tones away from center band"
-            );
-            assert!(
-                spectrum[mirror] < 0.05,
-                "{hz} Hz mirrored at band {mirror} (peak {peak}): {}",
-                spectrum[mirror]
-            );
-
-            // Every band far from the true peak stays near zero (also proves Nuttall window is
-            // applied in the time domain before FFT rather than after).
-            let far_max = spectrum
+            spectrum
                 .iter()
-                .enumerate()
-                .filter(|&(idx, _)| idx.abs_diff(peak) > 12)
-                .map(|(_, &v)| v)
-                .fold(0.0_f32, f32::max);
-            assert!(
-                far_max < 0.05,
-                "{hz} Hz leaked {far_max} far from peak band {peak}"
-            );
-        }
-    }
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
 
-    #[test]
-    fn tone_holds_band_across_sample_rates_and_respects_nyquist() {
-        let expected_2k = band_for_frequency(2_000.0, SPECTRUM_BANDS).unwrap();
-        let mut analyzer = SpectrumAnalyzer::new(44_100);
-        for rate in [44_100_u32, 48_000, 96_000] {
-            analyzer.set_sample_rate(rate);
-            let pcm = sine_interleaved(2_000.0, rate, 2, FFT_SIZE, 0.5);
-            analyzer.push_interleaved(&pcm, 2);
-            let spectrum = analyzer.compute(1.0 / 60.0);
-            let (peak, val) = peak_band(&spectrum);
-            assert!(val > 0.95, "rate {rate}: peak {val}");
-            assert!(
-                peak.abs_diff(expected_2k) <= 2,
-                "rate {rate}: 2 kHz landed at {peak}, expected ~{expected_2k}"
-            );
-        }
-
-        // Low sample rate (8 kHz -> Nyquist 4 kHz): 1 kHz lands properly and bands above 4 kHz stay 0.
-        analyzer.set_sample_rate(8_000);
-        let pcm = sine_interleaved(1_000.0, 8_000, 1, FFT_SIZE, 0.5);
-        analyzer.push_interleaved(&pcm, 1);
-        let spectrum = analyzer.compute(1.0 / 60.0);
-        let (peak, _) = peak_band(&spectrum);
-        let expected_1k = band_for_frequency(1_000.0, SPECTRUM_BANDS).unwrap();
-        assert!(peak.abs_diff(expected_1k) <= 2);
-
-        let above_nyquist = band_for_frequency(4_500.0, SPECTRUM_BANDS).unwrap();
+        let (_, peak_val) = peak_band(&spectrum);
         assert!(
-            spectrum[above_nyquist..].iter().all(|&v| v == 0.0),
-            "bands above Nyquist must be zero: {:?}",
-            &spectrum[above_nyquist..]
+            (peak_val - 1.0).abs() < 1e-5,
+            "peak must normalize to 1.0, got {peak_val}"
+        );
+        // Frequency-domain Nuttall window tapers outer edges to zero.
+        assert!(spectrum[0] < 1e-6, "left edge should be 0: {}", spectrum[0]);
+        assert!(
+            spectrum[SPECTRUM_BANDS - 1] < 1e-6,
+            "right edge should be 0: {}",
+            spectrum[SPECTRUM_BANDS - 1]
+        );
+        // Energy is concentrated in the interior under the Nuttall bell.
+        let edge_avg: f32 = spectrum[..32].iter().sum::<f32>() / 32.0;
+        let center_avg: f32 = spectrum[192..320].iter().sum::<f32>() / 128.0;
+        assert!(
+            center_avg > edge_avg * 5.0,
+            "center ({center_avg}) should strongly exceed outer edges ({edge_avg})"
         );
     }
 
     #[test]
-    fn silence_and_quiet_noise_floor_do_not_blow_up() {
+    fn subsampling_cadence_adapts_across_sample_rates() {
+        let mut analyzer = SpectrumAnalyzer::new(44_100);
+        for rate in [8_000_u32, 44_100, 48_000, 96_000] {
+            analyzer.set_sample_rate(rate);
+            let stride = SpectrumAnalyzer::stride_for_rate(rate);
+            let pcm = sine_interleaved(440.0, rate, 2, stride * 32, 0.5);
+            let pushed = analyzer.push_interleaved(&pcm, 2);
+            assert_eq!(pushed, 32, "rate {rate} should push 32 sub-samples");
+            let spectrum = analyzer.compute();
+            assert_eq!(spectrum.len(), SPECTRUM_BANDS);
+            let (_, peak) = peak_band(&spectrum);
+            assert!(
+                (peak - 1.0).abs() < 1e-5,
+                "rate {rate}: expected peak 1.0, got {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_dc_and_non_finite_samples_emit_zeros_without_nan() {
         let mut analyzer = SpectrumAnalyzer::new(48_000);
+        let stride = SpectrumAnalyzer::stride_for_rate(48_000);
 
         // Exact silence yields all zeros.
-        analyzer.push_interleaved(&vec![0.0; FFT_SIZE * 2], 2);
-        let silence = analyzer.compute(1.0 / 60.0);
+        analyzer.push_interleaved(&vec![0.0; stride * 8 * 2], 2);
+        let silence = analyzer.compute();
         assert_eq!(silence.len(), SPECTRUM_BANDS);
         assert!(silence.iter().all(|&v| v == 0.0), "{silence:?}");
 
-        // Pure DC offset yields all zeros (inaudible 0 Hz, no leakage into low bands).
+        // Full-window pure DC offset yields all zeros because Nuttall[0] == 0 zeroes the DC bin.
         analyzer.reset();
-        analyzer.push_interleaved(&vec![0.5; FFT_SIZE * 2], 2);
-        let dc = analyzer.compute(1.0 / 60.0);
+        analyzer.push_interleaved(&vec![0.5; stride * FFT_SIZE * 2], 2);
+        let dc = analyzer.compute();
         assert!(
             dc.iter().all(|&v| v == 0.0),
-            "DC leaked into spectrum: {dc:?}"
+            "pure DC leaked into flame_visualization: {dc:?}"
         );
 
-        // -80 dB noise floor (amplitude 1e-4) stays at 0 instead of blowing up to 1.0.
-        let floor_tone = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 1e-4);
-        analyzer.push_interleaved(&floor_tone, 2);
-        let floor_spec = analyzer.compute(1.0 / 60.0);
-        let (_, floor_peak) = peak_band(&floor_spec);
-        assert!(floor_peak < 0.05, "-80 dB floor blew up to {floor_peak}");
-
-        // -54 dB signal stays well below full scale.
-        let quiet_tone = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.002);
-        analyzer.push_interleaved(&quiet_tone, 2);
-        let quiet_spec = analyzer.compute(1.0 / 60.0);
-        let (_, quiet_peak) = peak_band(&quiet_spec);
-        assert!(
-            quiet_peak < 0.5,
-            "-54 dB tone should stay modest, got {quiet_peak}"
-        );
-
-        // Loud tone followed by fade-out decays monotonically rather than staying pinned to 1.0.
-        let loud = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.8);
-        analyzer.push_interleaved(&loud, 2);
-        let (_, loud_peak) = peak_band(&analyzer.compute(1.0 / 60.0));
-        assert!(loud_peak > 0.95, "loud peak {loud_peak}");
-
-        let mid = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.08);
-        analyzer.push_interleaved(&mid, 2);
-        let (_, mid_peak) = peak_band(&analyzer.compute(1.0 / 60.0));
-
-        let faint = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.004);
-        analyzer.push_interleaved(&faint, 2);
-        let (_, faint_peak) = peak_band(&analyzer.compute(1.0 / 60.0));
-
-        assert!(
-            loud_peak > mid_peak && mid_peak > faint_peak,
-            "fade-out should decrease smoothly: loud={loud_peak}, mid={mid_peak}, faint={faint_peak}"
-        );
-    }
-
-    #[test]
-    fn long_pause_decays_peak_reference_back_to_floor() {
-        let mut analyzer = SpectrumAnalyzer::new(48_000);
-        let loud = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 1.0);
-        analyzer.push_interleaved(&loud, 2);
-        let (_, loud_peak) = peak_band(&analyzer.compute(1.0 / 60.0));
-        assert!(loud_peak > 0.95);
-
-        // After a 10-second pause, peak_db decays all the way back to MIN_PEAK_DB (-18 dB), so a
-        // -18 dB tone (~0.125 amplitude) normalizes near full scale instead of being crushed.
-        let softer = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.125);
-        analyzer.push_interleaved(&softer, 2);
-        let (_, resumed_peak) = peak_band(&analyzer.compute(10.0));
-        assert!(
-            resumed_peak > 0.9,
-            "peak reference did not decay across long pause: {resumed_peak}"
-        );
-    }
-
-    #[test]
-    fn non_finite_samples_do_not_panic_or_emit_nan() {
-        let mut analyzer = SpectrumAnalyzer::new(48_000);
-        let mut corrupted = sine_interleaved(1_000.0, 48_000, 2, FFT_SIZE, 0.5);
+        // Non-finite samples mixed into audio do not panic or emit NaN.
+        analyzer.reset();
+        let mut corrupted = sine_interleaved(440.0, 48_000, 2, stride * 16, 0.5);
         corrupted[0] = f32::NAN;
         corrupted[1] = f32::INFINITY;
-        corrupted[10] = f32::NEG_INFINITY;
+        corrupted[stride * 2] = f32::NEG_INFINITY;
         analyzer.push_interleaved(&corrupted, 2);
-        let spectrum = analyzer.compute(f32::NAN);
+        let spectrum = analyzer.compute();
         assert_eq!(spectrum.len(), SPECTRUM_BANDS);
         assert!(
             spectrum
@@ -1172,8 +960,8 @@ mod tests {
 
         // All non-finite input yields all zeros without panicking.
         analyzer.reset();
-        analyzer.push_interleaved(&vec![f32::NAN; FFT_SIZE * 2], 2);
-        let all_nan = analyzer.compute(1.0 / 60.0);
+        analyzer.push_interleaved(&vec![f32::NAN; stride * 8 * 2], 2);
+        let all_nan = analyzer.compute();
         assert!(all_nan.iter().all(|&v| v == 0.0));
     }
 
@@ -1183,7 +971,7 @@ mod tests {
         assert!(!fft.is_enabled());
         let receiver = fft.subscribe();
 
-        let pcm = sine_interleaved(1_000.0, 48_000, 2, 8_192, 0.5);
+        let pcm = sine_interleaved(440.0, 48_000, 2, 8_192, 0.5);
         let played: Vec<f32> = fft
             .wrap_source(pcm_source(2, 48_000, pcm.clone()))
             .collect();
@@ -1203,11 +991,10 @@ mod tests {
         let receiver = fft.subscribe();
         fft.set_enabled(true).unwrap();
 
-        // 1 kHz stereo at 48 kHz.
-        let pcm_1k = sine_interleaved(1_000.0, 48_000, 2, 4_096, 0.5);
-        let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm_1k)).collect();
-        let expected_1k = band_for_frequency(1_000.0, SPECTRUM_BANDS).unwrap();
-        let _ = wait_for_tone_peak(&receiver, expected_1k).await;
+        // 440 Hz stereo at 48 kHz.
+        let pcm_440 = sine_interleaved(440.0, 48_000, 2, 4_096, 0.5);
+        let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, pcm_440)).collect();
+        let _ = wait_for_active_flame(&receiver).await;
 
         // Drain any remaining frame from the first burst, then confirm idle emits nothing.
         while tokio_time::timeout(Duration::from_millis(60), receiver.recv())
@@ -1221,11 +1008,10 @@ mod tests {
             "idle FFT should stop emitting once PCM stops arriving"
         );
 
-        // Format change to 8 kHz mono at 44.1 kHz.
-        let pcm_8k = sine_interleaved(8_000.0, 44_100, 1, 4_096, 0.5);
-        let _: Vec<f32> = fft.wrap_source(pcm_source(1, 44_100, pcm_8k)).collect();
-        let expected_8k = band_for_frequency(8_000.0, SPECTRUM_BANDS).unwrap();
-        let _ = wait_for_tone_peak(&receiver, expected_8k).await;
+        // Format change to 733 Hz mono at 44.1 kHz.
+        let pcm_733 = sine_interleaved(733.0, 44_100, 1, 4_096, 0.5);
+        let _: Vec<f32> = fft.wrap_source(pcm_source(1, 44_100, pcm_733)).collect();
+        let _ = wait_for_active_flame(&receiver).await;
 
         // Disabling stops emissions and clears stale state before re-enabling.
         fft.set_enabled(false).unwrap();
@@ -1246,8 +1032,7 @@ mod tests {
             "FFT must not emit while disabled"
         );
 
-        // Re-enable and feed FEWER than FFT_SIZE silence frames so any un-cleared pre-disable
-        // 8 kHz samples would still be present in the sliding window and detected.
+        // Re-enable and feed short silence so any un-cleared pre-disable audio would be detected.
         fft.set_enabled(true).unwrap();
         let short_silence = vec![0.0_f32; 512 * 2];
         let _: Vec<f32> = fft
@@ -1271,17 +1056,16 @@ mod tests {
         let receiver = fft.subscribe();
         fft.set_enabled(true).unwrap();
 
-        // Warm analyzer with a loud 1 kHz stereo 48 kHz track.
-        let track1 = sine_interleaved(1_000.0, 48_000, 2, 4_096, 0.8);
+        // Warm analyzer with a loud 440 Hz stereo 48 kHz track.
+        let track1 = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, track1)).collect();
-        let expected_1k = band_for_frequency(1_000.0, SPECTRUM_BANDS).unwrap();
-        let _ = wait_for_tone_peak(&receiver, expected_1k).await;
+        let _ = wait_for_active_flame(&receiver).await;
         while tokio_time::timeout(Duration::from_millis(40), receiver.recv())
             .await
             .is_ok()
         {}
 
-        // Install a same-format 48 kHz stereo track with fewer than FFT_SIZE silence frames:
+        // Install a same-format 48 kHz stereo track with short silence:
         // previous track audio must NOT carry over into the new track's spectrum.
         let track2_silence = vec![0.0_f32; 512 * 2];
         let _: Vec<f32> = fft
@@ -1305,24 +1089,23 @@ mod tests {
         let receiver = fft.subscribe();
         fft.set_enabled(true).unwrap();
 
-        // First half: 1 kHz tone (0.1 s = 4800 frames); second half: silence (0.1 s = 4800 frames).
+        // First half: 440 Hz tone (0.1 s = 4800 frames); second half: silence (0.1 s = 4800 frames).
         // Uses rodio's real phase-preserving SamplesBuffer.
-        let mut pcm = sine_interleaved(1_000.0, 48_000, 2, 4_800, 0.8);
+        let mut pcm = sine_interleaved(440.0, 48_000, 2, 4_800, 0.8);
         pcm.extend(std::iter::repeat_n(0.0_f32, 4_800 * 2));
         let mut source = fft.wrap_source(pcm_source(2, 48_000, pcm));
 
-        // Pull the first 3000 frames (1 kHz tone) and confirm the analyzer sees 1 kHz.
+        // Pull the first 3000 frames (440 Hz tone) and confirm the analyzer emits an active flame.
         let _: Vec<f32> = source.by_ref().take(3_000 * 2).collect();
-        let expected_1k = band_for_frequency(1_000.0, SPECTRUM_BANDS).unwrap();
-        let _ = wait_for_tone_peak(&receiver, expected_1k).await;
+        let _ = wait_for_active_flame(&receiver).await;
         while tokio_time::timeout(Duration::from_millis(40), receiver.recv())
             .await
             .is_ok()
         {}
 
         // Hold the worker deterministically before enqueuing a pre-seek loud batch + 1 extra
-        // sample (mid-frame seek), then seek into the silent second half and enqueue fewer than
-        // FFT_SIZE silence frames before releasing the worker.
+        // sample (mid-frame seek), then seek into the silent second half and enqueue short silence
+        // frames before releasing the worker.
         fft.hold_worker();
         let _: Vec<f32> = source.by_ref().take(512 * 2 + 1).collect();
         source.try_seek(Duration::from_millis(120)).unwrap();
@@ -1350,7 +1133,7 @@ mod tests {
         // Hold the worker deterministically, enqueue loud PCM, reset, and release -> queued PCM
         // must be discarded with zero emissions.
         fft.hold_worker();
-        let loud = sine_interleaved(1_000.0, 48_000, 2, 1_024, 0.8);
+        let loud = sine_interleaved(440.0, 48_000, 2, 1_024, 0.8);
         let mut reset_source = fft.wrap_source(pcm_source(2, 48_000, loud));
         let _: Vec<f32> = reset_source.by_ref().take(512 * 2).collect();
         fft.reset();
@@ -1363,10 +1146,10 @@ mod tests {
             "reset did not discard queued PCM"
         );
 
-        // Feed loud PCM and short (< FFT_SIZE) silence through the SAME wrapped source while the
-        // worker is held, toggling disable -> re-enable between the two batches so `set_enabled`
-        // is the ONLY epoch change between them.
-        let mut combined = sine_interleaved(1_000.0, 48_000, 2, 1_024, 0.8);
+        // Feed loud PCM and short silence through the SAME wrapped source while the worker is
+        // held, toggling disable -> re-enable between the two batches so `set_enabled` is the
+        // ONLY epoch change between them.
+        let mut combined = sine_interleaved(440.0, 48_000, 2, 1_024, 0.8);
         combined.extend(std::iter::repeat_n(0.0_f32, 512 * 2));
         let mut same_source = fft.wrap_source(pcm_source(2, 48_000, combined));
 
@@ -1398,22 +1181,21 @@ mod tests {
         fft.set_enabled(true).unwrap();
 
         // Produce a valid Track A spectrum frame and leave it queued in SimpleChannel.
-        let track_a = sine_interleaved(1_000.0, 48_000, 2, 4_096, 0.8);
+        let track_a = sine_interleaved(440.0, 48_000, 2, 4_096, 0.8);
         let _: Vec<f32> = fft.wrap_source(pcm_source(2, 48_000, track_a)).collect();
-        let expected_1k = band_for_frequency(1_000.0, SPECTRUM_BANDS).unwrap();
-        let frame_a = wait_for_tone_peak(&receiver, expected_1k).await;
+        let frame_a = wait_for_active_flame(&receiver).await;
         assert!(fft.is_current_epoch(frame_a.epoch));
 
         // Enqueue another Track A frame, wait until the worker has published it into the channel,
         // then install Track B BEFORE the consumer reads it.
-        let track_a_more = sine_interleaved(1_000.0, 48_000, 2, 2_048, 0.8);
+        let track_a_more = sine_interleaved(440.0, 48_000, 2, 2_048, 0.8);
         let mut src_a2 = fft.wrap_source(pcm_source(2, 48_000, track_a_more));
         let _: Vec<f32> = src_a2.by_ref().collect();
         // Wait for the worker to complete at least one tick and queue Track A's frame.
         tokio_time::sleep(Duration::from_millis(40)).await;
 
         // Installing Track B advances the epoch without draining SimpleChannel.
-        let track_b = sine_interleaved(8_000.0, 48_000, 2, 4_096, 0.8);
+        let track_b = sine_interleaved(733.0, 48_000, 2, 4_096, 0.8);
         let src_b = fft.wrap_source(pcm_source(2, 48_000, track_b));
 
         // The already-queued Track A frame must now fail `is_current_epoch`.
@@ -1428,8 +1210,7 @@ mod tests {
 
         // Track B's own emitted frame passes `is_current_epoch`, then becomes stale on `reset()`.
         let _: Vec<f32> = src_b.collect();
-        let expected_8k = band_for_frequency(8_000.0, SPECTRUM_BANDS).unwrap();
-        let frame_b = wait_for_tone_peak(&receiver, expected_8k).await;
+        let frame_b = wait_for_active_flame(&receiver).await;
         assert!(fft.is_current_epoch(frame_b.epoch));
 
         fft.reset();

@@ -129,11 +129,34 @@ class FFTBars extends ChangeNotifier {
   void changed() => notifyListeners();
 }
 
+/// Per-60-Hz-frame exponential smoothing factors matching Rune 1.0's
+/// `flame_visualization` interpolation speed.
+const double kSpectrumLerp = 0.2;
+const double kMildSpectrumLerp = 0.08;
+
 /// How far the bars move towards the spectrum in [ticks] ticks, moving
 /// [step] of the way on each: one repaint after [ticks] ticks leaves them
 /// where [ticks] repaints would.
-double spectrumStep(double step, int ticks) =>
+double spectrumStep(double step, num ticks) =>
     ticks == 1 ? step : 1 - pow(1 - step, ticks).toDouble();
+
+/// Advances [current] toward [target] in place using frame-rate-independent
+/// exponential smoothing over [framesAt60Hz] 60 Hz frame periods.
+void smoothSpectrumBars(
+  List<double> current,
+  List<double> target,
+  double framesAt60Hz, {
+  bool mild = false,
+}) {
+  final t = spectrumStep(
+    mild ? kMildSpectrumLerp : kSpectrumLerp,
+    framesAt60Hz,
+  );
+  final count = current.length < target.length ? current.length : target.length;
+  for (int i = 0; i < count; i++) {
+    current[i] = current[i] + (target[i] - current[i]) * t;
+  }
+}
 
 /// When the spectrum repaints. On T0 and T1 it repaints on the frames the
 /// visualizer draws on ([TierFramePace]): on a 60 Hz screen every third
@@ -143,11 +166,20 @@ class SpectrumPace {
   SpectrumPace([TierFramePace? frames])
     : _frames = frames ?? TierFramePace.shared;
 
+  static const double _referenceFrameUs = 1e6 / 60.0;
+  static const double _maxDeltaFrames = 6.0;
+
   final TierFramePace _frames;
 
   /// The frame time of the last repaint, or a refresh before the first tick
   /// after a start.
   Duration? _since;
+
+  /// Elapsed wall-clock time since the previous repaint, normalized to 60 Hz
+  /// frame periods (`dt / (1/60s)`), updated on every repainting [tick].
+  double _lastDeltaFrames = 1.0;
+
+  double get lastDeltaFrames => _lastDeltaFrames;
 
   /// The tick of the frame at [frameTime] (its vsync time): if the spectrum
   /// repaints on it, returns the refreshes of a [refreshRate] screen since
@@ -160,16 +192,24 @@ class SpectrumPace {
     final since = _since ??= frameTime - period;
     if (targetFps != null && !_frames.due(frameTime, targetFps)) return null;
     _since = frameTime;
+    final elapsedUs = (frameTime - since).inMicroseconds;
+    final rawFrames = elapsedUs > 0
+        ? elapsedUs / _referenceFrameUs
+        : 60.0 / refreshRate;
+    _lastDeltaFrames = rawFrames.clamp(0.0, _maxDeltaFrames);
     if (targetFps == null) return 1;
     return max(
       1,
-      ((frameTime - since).inMicroseconds / period.inMicroseconds).round(),
+      (elapsedUs / period.inMicroseconds).round(),
     );
   }
 
   /// Forgets the last repaint, for a ticker that starts again: its first
   /// repaint moves the bars by the refreshes since it started.
-  void reset() => _since = null;
+  void reset() {
+    _since = null;
+    _lastDeltaFrames = 1.0;
+  }
 }
 
 class FFTVisualizeState extends State<FFTVisualize>
@@ -210,9 +250,10 @@ class FFTVisualizeState extends State<FFTVisualize>
     _fftSubscription = RealtimeFFT.rustSignalStream.listen((rustSignal) {
       if (!mounted) return;
 
+      final raw = rustSignal.message.value;
       _targetFftValues = _mildSpectrum
-          ? rustSignal.message.value.map(tanh).toList()
-          : rustSignal.message.value;
+          ? raw.map((x) => tanh(x)).toList()
+          : raw;
       _lastUpdateTime = DateTime.now().millisecondsSinceEpoch;
       if (!_hasData) {
         _hasData = true;
@@ -261,7 +302,7 @@ class FFTVisualizeState extends State<FFTVisualize>
       _hasData = false;
     }
 
-    _lerpedFftValues(ticks);
+    _lerpedFftValues(_pace.lastDeltaFrames);
     _bars.changed();
   }
 
@@ -308,9 +349,9 @@ class FFTVisualizeState extends State<FFTVisualize>
     );
   }
 
-  /// Moves the bars towards the spectrum as [ticks] ticks of the per-tick
-  /// step would, so that a slower repaint keeps their speed.
-  void _lerpedFftValues(int ticks) {
+  /// Moves the bars toward the target spectrum using frame-rate-independent
+  /// asymmetric attack/release smoothing over [framesAt60Hz] 60 Hz frames.
+  void _lerpedFftValues(double framesAt60Hz) {
     if (_targetFftValues.isEmpty) return;
 
     var current = _bars.values;
@@ -318,10 +359,12 @@ class FFTVisualizeState extends State<FFTVisualize>
       current = _bars.values = List.filled(_targetFftValues.length, 0.0);
     }
 
-    final t = spectrumStep(_mildSpectrum ? 0.08 : 0.2, ticks);
-    for (int i = 0; i < current.length; i++) {
-      current[i] = ui.lerpDouble(current[i], _targetFftValues[i], t)!;
-    }
+    smoothSpectrumBars(
+      current,
+      _targetFftValues,
+      framesAt60Hz,
+      mild: _mildSpectrum,
+    );
   }
 }
 
@@ -371,25 +414,13 @@ class SpectrumGlow {
 
   static const double blurSigma = 12.0;
 
-  /// The glow's opacity, which keeps it as bright as the glow before the
-  /// shaders on the kiosk of a Radxa ZERO 3: a screen 640 pixels wide at a
-  /// pixel ratio of 1.
-  ///
-  /// That glow drew the bars as lines, one after another, at an opacity of
-  /// 0.87. Under Skia, two lines that share a pixel each cover part of it,
-  /// and blending the second over the first leaves seams: how much they take
-  /// off moves with a bar's width in pixels and with where the window sits
-  /// on the pixel grid. The shaders draw the bars whole. On the kiosk, the
-  /// one place where the old glow had a single look, it was 0.891 of theirs
-  /// at 0.87 (on the board, the same spectrum drawn both ways), so the glow
-  /// takes 0.87 * 0.891. On desktops under Skia the old glow lost 4 to 6% at
-  /// a pixel ratio of 1 and up to 4% at 2, and under Impeller nothing, so
-  /// there the glow is up to 11% fainter than it was.
-  static const double glowOpacity = 0.775;
+  /// The glow's opacity, matching the pre-shader [Opacity] layer (0.87)
+  /// without reproducing Skia's narrow-line seam darkening on 1x screens.
+  static const double glowOpacity = 0.87;
 
   /// The maximum number of bars `lib/shaders/spectrum_bars.frag` accepts.
   ///
-  /// The local player sends 256 log-spaced bands from a 2048-point FFT
+  /// The local player sends 512 Nuttall-weighted `flame_visualization` bins
   /// (`playback/src/realtime_fft.rs`). This 512-bar cap is the playback bar
   /// shader's limit (distinct from the remote visualizer feed limit of 4096
   /// values in `visualizer/src/lib.rs`); a longer spectrum fails an assertion

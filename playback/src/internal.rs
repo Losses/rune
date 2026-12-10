@@ -9260,7 +9260,7 @@ mod playback_state_tests {
 
     #[tokio::test]
     async fn realtime_fft_tracks_played_tone_and_stops_when_disabled_or_paused() -> Result<()> {
-        use crate::realtime_fft::{HIGH_HZ, LOW_HZ, SPECTRUM_BANDS};
+        use crate::realtime_fft::SPECTRUM_BANDS;
         use std::f32::consts::TAU;
 
         let file_uuid = Uuid::new_v4();
@@ -9268,7 +9268,7 @@ mod playback_state_tests {
         let sample_rate = 48_000_u32;
         let channels = 2_u16;
         let frames = sample_rate as usize * 5;
-        let hz = 2_000.0_f32;
+        let hz = 440.0_f32;
         let data_len = (frames * usize::from(channels) * 2) as u32;
         let mut wav = Vec::with_capacity(44 + data_len as usize);
         wav.extend_from_slice(b"RIFF");
@@ -9313,22 +9313,15 @@ mod playback_state_tests {
                         );
                     }
 
-                    // Enable realtime FFT and confirm a spectrum peaks at the 2 kHz band.
+                    // Enable realtime FFT and confirm a 512-bin flame_visualization frame arrives
+                    // with a normalized peak of 1.0 and Nuttall-tapered edges.
                     commands_sender.send(PlayerCommand::SetRealtimeFFTEnabled(true))?;
-                    let expected_band = (SPECTRUM_BANDS as f32 * (hz / LOW_HZ).ln()
-                        / (HIGH_HZ / LOW_HZ).ln())
-                    .floor() as usize;
                     let spectrum = tokio_time::timeout(TEST_DEADLINE, async {
                         loop {
                             match events.recv().await {
                                 Some(PlayerEvent::RealtimeFFT(bins)) => {
-                                    let (peak, val) = bins
-                                        .iter()
-                                        .copied()
-                                        .enumerate()
-                                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                                        .unwrap();
-                                    if val > 0.9 && peak.abs_diff(expected_band) <= 2 {
+                                    let val = bins.iter().copied().fold(0.0_f32, f32::max);
+                                    if val > 0.99 {
                                         return Ok(bins);
                                     }
                                 }
@@ -9339,6 +9332,7 @@ mod playback_state_tests {
                     })
                     .await??;
                     assert_eq!(spectrum.len(), SPECTRUM_BANDS);
+                    assert!(spectrum[0] < 1e-6 && spectrum[SPECTRUM_BANDS - 1] < 1e-6);
                     assert!(
                         spectrum
                             .iter()
