@@ -27,6 +27,7 @@ use ::database::actions::{
     },
     metadata::scan_audio_library_with_reconcile_callback,
     recommendation::sync_recommendation,
+    semantic_tone::backfill_semantic_tone_from_media_analysis,
 };
 
 use crate::{
@@ -578,26 +579,33 @@ impl Signal for AnalyzeAudioLibraryRequest {
             let joined = task::spawn_blocking(move || {
                 let runtime = Runtime::new().map_err(|_| AnalysisFailure::WorkerFailed)?;
                 runtime.block_on(async move {
-                    let total = analysis_audio_library(
-                        Arc::clone(&library.fsio),
-                        &library.main_db,
-                        Path::new(&analysis_path),
-                        batch_size,
-                        move |progress, total| {
-                            let state = callback_owner
+                    let report_progress = {
+                        let owner = callback_owner.clone();
+                        let broadcaster = callback_broadcaster.clone();
+                        let record = callback_record.clone();
+                        let run = callback_run.clone();
+                        move |progress: usize, total: usize| {
+                            let state = owner
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .progress(
-                                    &callback_record,
+                                    &record,
                                     LibraryTaskKind::Analyze,
-                                    &callback_run,
+                                    &run,
                                     progress as i32,
                                     total as i32,
                                 );
                             if let Some(state) = state {
-                                callback_broadcaster.broadcast(&LibraryTaskStateChanged { state });
+                                broadcaster.broadcast(&LibraryTaskStateChanged { state });
                             }
-                        },
+                        }
+                    };
+                    let acoustic_total = analysis_audio_library(
+                        Arc::clone(&library.fsio),
+                        &library.main_db,
+                        Path::new(&analysis_path),
+                        batch_size,
+                        report_progress.clone(),
                         Some(token.clone()),
                     )
                     .await
@@ -605,13 +613,30 @@ impl Signal for AnalyzeAudioLibraryRequest {
                         log::error!("Audio library analysis failed: {error:#}");
                         AnalysisFailure::AnalysisFailed
                     })?;
-                    sync_recommendation(&library.main_db, &library.recommend_db)
+                    let semantic_backfill_total = if token.is_cancelled() {
+                        0
+                    } else {
+                        backfill_semantic_tone_from_media_analysis(
+                            &library.main_db,
+                            batch_size,
+                            report_progress,
+                            Some(token.clone()),
+                        )
                         .await
                         .map_err(|error| {
-                            log::error!("Recommendation sync after analysis failed: {error:#}");
-                            AnalysisFailure::RecommendationSyncFailed
-                        })?;
-                    Ok(total as i32)
+                            log::error!("Semantic tone backfill after analysis failed: {error:#}");
+                            AnalysisFailure::AnalysisFailed
+                        })?
+                    };
+                    if !token.is_cancelled() {
+                        sync_recommendation(&library.main_db, &library.recommend_db)
+                            .await
+                            .map_err(|error| {
+                                log::error!("Recommendation sync after analysis failed: {error:#}");
+                                AnalysisFailure::RecommendationSyncFailed
+                            })?;
+                    }
+                    Ok((acoustic_total + semantic_backfill_total) as i32)
                 })
             })
             .await;

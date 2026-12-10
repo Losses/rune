@@ -50,6 +50,12 @@ pub(crate) fn cover_cache_root(config_dir: &Path, library_id: Uuid) -> PathBuf {
     service_library_folder(config_dir, library_id).join("covers")
 }
 
+/// Where deterministic rendered covers for semantic radio stations are cached on disk.
+#[allow(dead_code)]
+pub(crate) fn station_cover_cache_root(config_dir: &Path) -> PathBuf {
+    config_dir.join("station-covers")
+}
+
 /// The covers of one service library, downloaded once and kept on disk.
 pub(crate) struct ServiceCoverCache {
     pub(crate) root: PathBuf,

@@ -21,6 +21,7 @@ use analysis::analysis::{NormalizedAnalysisResult, analyze_audio, normalize_anal
 use uuid::Uuid;
 
 use crate::actions::file::hash_file;
+use crate::actions::semantic_tone::persist_semantic_tone_from_normalized;
 use crate::actions::utils::ParallelMediaFilesResult as BatchResult;
 use crate::entities::{media_analysis, media_files};
 use crate::parallel_media_files_processing;
@@ -307,6 +308,7 @@ async fn insert_analysis_result(
     media_analysis::Entity::insert(new_analysis)
         .exec(&txn)
         .await?;
+    persist_semantic_tone_from_normalized(&txn, &current, &result).await?;
     txn.commit().await?;
 
     Ok(())

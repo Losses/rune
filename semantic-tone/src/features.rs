@@ -588,6 +588,43 @@ fn pearson_12(a: &[f64; 12], b: &[f64; 12]) -> f64 {
     if denom <= EPS { 0.0 } else { dot / denom }
 }
 
+/// Estimate musical key pitch class (`0..12`) and mode (`"major"` / `"minor"`) from a
+/// 12-bin chroma summary using Krumhansl-Schmuckler correlation.
+pub fn estimate_key_from_chroma(chroma: &[f32; 12]) -> (usize, &'static str) {
+    let mean_chroma: [f64; 12] = std::array::from_fn(|i| {
+        let v = chroma[i] as f64;
+        if v.is_finite() { v } else { 0.0 }
+    });
+    let mut best_maj_idx = 0usize;
+    let mut best_min_idx = 0usize;
+    let mut best_maj = f64::NEG_INFINITY;
+    let mut best_min = f64::NEG_INFINITY;
+    for shift in 0..12 {
+        let mut rolled_maj = [0.0f64; 12];
+        let mut rolled_min = [0.0f64; 12];
+        for i in 0..12 {
+            let src = (i + 12 - shift) % 12;
+            rolled_maj[i] = KS_MAJOR[src];
+            rolled_min[i] = KS_MINOR[src];
+        }
+        let maj = pearson_12(&mean_chroma, &rolled_maj);
+        let min = pearson_12(&mean_chroma, &rolled_min);
+        if maj > best_maj {
+            best_maj = maj;
+            best_maj_idx = shift;
+        }
+        if min > best_min {
+            best_min = min;
+            best_min_idx = shift;
+        }
+    }
+    if best_maj >= best_min {
+        (best_maj_idx, "major")
+    } else {
+        (best_min_idx, "minor")
+    }
+}
+
 fn compute_key_and_tonnetz(coarse_chroma: &[[f64; 12]]) -> ([f32; 16], usize, &'static str) {
     let mut out = [0.0f32; 16];
     if coarse_chroma.is_empty() {
@@ -1023,5 +1060,17 @@ mod tests {
         assert_eq!(&v2_out.vector[..187], &vec187[..]);
         assert!(v2_out.estimated_key_index < 12);
         assert!(v2_out.estimated_mode == "major" || v2_out.estimated_mode == "minor");
+    }
+
+    #[test]
+    fn estimate_key_from_chroma_is_deterministic_on_zero_and_nan_inputs() {
+        assert_eq!(estimate_key_from_chroma(&[0.0f32; 12]), (0, "major"));
+        assert_eq!(estimate_key_from_chroma(&[f32::NAN; 12]), (0, "major"));
+
+        let mut mixed = [0.0f32; 12];
+        mixed[0] = f32::NAN;
+        mixed[5] = f32::INFINITY;
+        mixed[9] = f32::NEG_INFINITY;
+        assert_eq!(estimate_key_from_chroma(&mixed), (0, "major"));
     }
 }

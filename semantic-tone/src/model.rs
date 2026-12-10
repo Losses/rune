@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::sha256::sha256_hex;
 use crate::simd_kernels::{SimdKernels, global_kernels};
@@ -13,6 +14,38 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_TENSORS: usize = 256;
 pub const LAYER_NORM_EPS: f32 = 1e-5;
 pub const EMBEDDING_NORM_EPS: f32 = 1e-8;
+
+const DEFAULT_MODEL_BYTES: &[u8] = include_bytes!("../weights/semantic_tone_285d_fp16.bin");
+const DEFAULT_MODEL_SHA256: &str =
+    "5bd74a8b3148c5cb6f4cfb1a7e203f8fb65d7e07a705dc3fff80fa073061cdd0";
+static DEFAULT_MODEL: OnceLock<Result<SemanticToneStudentModel, ModelError>> = OnceLock::new();
+
+fn load_embedded_model(
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<SemanticToneStudentModel, ModelError> {
+    if is_git_lfs_pointer(bytes) {
+        return Err(ModelError::InvalidHeader(
+            "Embedded semantic_tone_285d_fp16.bin is an unmaterialized Git LFS pointer".to_owned(),
+        ));
+    }
+    SemanticToneStudentModel::load_from_bytes(bytes, Some(expected_sha256))
+}
+
+/// Return the process-wide embedded default `SemanticToneStudentModel` (285-D FP16 artifact).
+///
+/// Returns an error without panicking if the embedded weights file is an unmaterialized Git LFS
+/// pointer (for example in CI checkouts with `lfs: false`) or fails integrity validation.
+pub fn default_model() -> Result<&'static SemanticToneStudentModel, &'static ModelError> {
+    DEFAULT_MODEL
+        .get_or_init(|| load_embedded_model(DEFAULT_MODEL_BYTES, DEFAULT_MODEL_SHA256))
+        .as_ref()
+}
+
+/// Returns `true` when the embedded default `SemanticToneStudentModel` is materialized and valid.
+pub fn is_default_model_available() -> bool {
+    default_model().is_ok()
+}
 
 #[derive(Debug, Clone)]
 pub enum ModelError {
@@ -362,9 +395,36 @@ impl SemanticToneStudentModel {
         })
     }
 
+    /// Training-set feature means used for z-score standardization and missing-feature imputation.
+    pub fn input_mean(&self) -> &[f32] {
+        &self.input_mean
+    }
+
     /// Run deterministic `f32` forward pass on a single track vector using `fearless_simd`.
     pub fn predict(&self, features: &[f32]) -> Result<StudentPrediction, ModelError> {
         self.predict_with_kernels(features, global_kernels())
+    }
+
+    /// Run deterministic `f32` inference directly from the 61-D Rune `media_analysis` acoustic
+    /// vector without re-decoding audio. Unobserved chart dimensions `[61..input_dim]` are
+    /// imputed with `input_mean` so they z-score to `0.0`.
+    pub fn predict_from_rune_61(
+        &self,
+        rune_61: &[f32; 61],
+    ) -> Result<StudentPrediction, ModelError> {
+        if self.input_dim < rune_61.len() {
+            return Err(ModelError::ShapeMismatch(format!(
+                "Model input_dim {} is smaller than 61-D Rune acoustic vector",
+                self.input_dim
+            )));
+        }
+        let mut features = self.input_mean.clone();
+        for (dst, &val) in features[..rune_61.len()].iter_mut().zip(rune_61.iter()) {
+            if val.is_finite() {
+                *dst = val;
+            }
+        }
+        self.predict(&features)
     }
 
     /// Same as `predict`, using an explicit `SimdKernels` backend (e.g. `SimdKernels::scalar()`).
@@ -658,6 +718,13 @@ mod tests {
         let ptr = b"version https://git-lfs.github.com/spec/v1\noid sha256:deadbeef\nsize 875770\n";
         assert!(is_git_lfs_pointer(ptr));
         assert!(!is_git_lfs_pointer(b"RNST0001\x01\x00\x00\x00"));
+        let err = load_embedded_model(ptr, DEFAULT_MODEL_SHA256)
+            .expect_err("LFS pointer must return an error instead of panicking");
+        assert!(matches!(err, ModelError::InvalidHeader(_)));
+        assert_eq!(
+            is_default_model_available(),
+            !is_git_lfs_pointer(DEFAULT_MODEL_BYTES)
+        );
     }
 
     #[test]

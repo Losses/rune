@@ -15,6 +15,7 @@ pub(crate) mod registry;
 pub(crate) mod rune_likes;
 pub(crate) mod rune_mixes;
 pub(crate) mod rune_playlists;
+pub(crate) mod station_covers;
 pub(crate) mod store;
 
 use std::sync::Arc;

@@ -20,11 +20,15 @@ pub use dsl::{
 pub use features::{
     ChartFeatureInputs, ChartFeatureInputsV2, NormalizeMode, SEMANTIC_TONE_FEATURE_DIM,
     SEMANTIC_TONE_V2_FEATURE_DIM, SemanticToneV2Output, assemble_semantic_tone_187,
-    assemble_semantic_tone_285, is_finite_187, is_finite_285, op_difference, op_log_axis, op_lpf_1,
-    op_max_index, op_normalize, op_quantile_order, op_standardize, summarize_curve,
+    assemble_semantic_tone_285, estimate_key_from_chroma, is_finite_187, is_finite_285,
+    op_difference, op_log_axis, op_lpf_1, op_max_index, op_normalize, op_quantile_order,
+    op_standardize, summarize_curve,
 };
 pub use knn::{CalibratedKnn, l2_normalize};
-pub use model::{ModelError, SemanticToneStudentModel, StudentPrediction, is_git_lfs_pointer};
+pub use model::{
+    ModelError, SemanticToneStudentModel, StudentPrediction, default_model,
+    is_default_model_available, is_git_lfs_pointer,
+};
 pub use rune_bridge::{
     CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_INDEX_SQL, CREATE_MEDIA_ANALYSIS_SEMANTIC_TONE_SQL,
     CURRENT_ANALYSIS_VERSION, LEGACY_ANALYSIS_VERSION, MIGRATION_44_NAME,
