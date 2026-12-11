@@ -167,7 +167,8 @@ enum Commands {
 #[allow(clippy::enum_variant_names)]
 enum SemanticToneCommands {
     /// Analyze verified library tracks into local-only `media_analysis_semantic_tone`, skipping
-    /// tracks that already have a current row for their content (changed files are redone)
+    /// tracks that already have a current row from this model for their content (changed files
+    /// are redone)
     Analyze {
         /// Path to trained `RNST0001` Semantic Tone student binary (`.bin` with sibling `.meta.json`)
         #[arg(long)]

@@ -343,6 +343,7 @@ async fn insert_semantic_tone_row(
     analysis_version: i32,
     source_hash: &str,
     source_size: i64,
+    model_sha256: &str,
 ) -> Result<()> {
     media_analysis_semantic_tone::ActiveModel {
         file_id: ActiveValue::Set(file_id),
@@ -350,7 +351,7 @@ async fn insert_semantic_tone_row(
         source_hash: ActiveValue::Set(source_hash.to_owned()),
         source_size: ActiveValue::Set(source_size),
         source_uuid: ActiveValue::Set(Uuid::new_v4().to_string()),
-        model_sha256: ActiveValue::Set("test-model-sha".to_owned()),
+        model_sha256: ActiveValue::Set(model_sha256.to_owned()),
         bpm: ActiveValue::Set(120.0),
         bpm_confidence: ActiveValue::Set(0.9),
         feel_hz: ActiveValue::Set(2.0),
@@ -374,6 +375,7 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
     let actor = Uuid::new_v4();
     fixtures::migrate(&db, actor).await?;
 
+    const MODEL_SHA: &str = "selected-model-sha";
     let current_ver = semantic_tone::CURRENT_ANALYSIS_VERSION;
 
     let done = verified_local_file(&db, 1, "already-analyzed").await?;
@@ -382,6 +384,7 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
     let changed_size = verified_local_file(&db, 4, "size-changed").await?;
     let old_version = verified_local_file(&db, 5, "old-analysis-version").await?;
     let offline = verified_local_file(&db, 6, "not-local").await?;
+    let other_model = verified_local_file(&db, 7, "other-model").await?;
 
     insert_semantic_tone_row(
         &db,
@@ -389,6 +392,7 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
         current_ver,
         done.content_hash.as_deref().unwrap(),
         done.content_size.unwrap(),
+        MODEL_SHA,
     )
     .await?;
     insert_semantic_tone_row(
@@ -397,6 +401,7 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
         current_ver,
         "hash-before-edit",
         changed_hash.content_size.unwrap(),
+        MODEL_SHA,
     )
     .await?;
     insert_semantic_tone_row(
@@ -405,6 +410,7 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
         current_ver,
         changed_size.content_hash.as_deref().unwrap(),
         changed_size.content_size.unwrap() - 1,
+        MODEL_SHA,
     )
     .await?;
     insert_semantic_tone_row(
@@ -413,18 +419,28 @@ async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Res
         current_ver - 1,
         old_version.content_hash.as_deref().unwrap(),
         old_version.content_size.unwrap(),
+        MODEL_SHA,
+    )
+    .await?;
+    insert_semantic_tone_row(
+        &db,
+        other_model.id,
+        current_ver,
+        other_model.content_hash.as_deref().unwrap(),
+        other_model.content_size.unwrap(),
+        "other-model-sha",
     )
     .await?;
     let mut offline = offline.into_active_model();
     offline.local_available = ActiveValue::Set(false);
     offline.update(&db).await?;
 
-    let pending: Vec<i32> = list_files_pending_semantic_tone(&db)
+    let pending: Vec<i32> = list_files_pending_semantic_tone(&db, MODEL_SHA)
         .await?
         .into_iter()
         .map(|file| file.id)
         .collect();
-    assert_eq!(pending, vec![2, 3, 4, 5]);
+    assert_eq!(pending, vec![2, 3, 4, 5, 7]);
 
     Ok(())
 }
