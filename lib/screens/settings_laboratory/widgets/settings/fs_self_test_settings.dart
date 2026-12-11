@@ -8,35 +8,33 @@ import '../../../../utils/api/run_fs_self_test.dart';
 import '../../../../utils/get_dir_path.dart';
 import '../../../../utils/router/navigation.dart';
 
+import '../../../../widgets/settings/settings_action_block.dart';
 import '../../../../widgets/settings/settings_block_title.dart';
-import '../settings_card.dart';
 
 class FsSelfTestSettings extends StatelessWidget {
   const FsSelfTestSettings({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return SettingsCard(
-      title: "Filesystem Self-Test",
-      description:
-          "Pick a directory and diagnose the Dart / Rust / SAF file I/O layers on it. "
-          "Use this on a TF card to verify file access end to end.",
-      content: Button(
-        onPressed: () async {
-          final path = await getDirPath(context);
+    return SettingsActionBlock(
+      title: 'Filesystem Self-Test',
+      subtitle:
+          'Pick a directory and diagnose the Dart / Rust / SAF file I/O layers on it. '
+          'Use this on a TF card to verify file access end to end.',
+      buttonLabel: 'Run self-test',
+      onPressed: () async {
+        final path = await getDirPath(context);
 
-          if (path == null) return;
-          if (!context.mounted) return;
+        if (path == null) return;
+        if (!context.mounted) return;
 
-          await $showModal<void>(
-            context,
-            (context, $close) => FsSelfTestDialog(path: path, $close: $close),
-            barrierDismissible: true,
-            dismissWithEsc: true,
-          );
-        },
-        child: const Text('Run self-test'),
-      ),
+        await $showModal<void>(
+          context,
+          (context, $close) => FsSelfTestDialog(path: path, $close: $close),
+          barrierDismissible: true,
+          dismissWithEsc: true,
+        );
+      },
     );
   }
 }

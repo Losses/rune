@@ -2160,5 +2160,12 @@
   "toneMood": "情绪倾向",
   "toneInstrumentalness": "器乐程度",
   "toneTempo": "节奏 (BPM)",
-  "toneReset": "重置"
+  "toneReset": "重置",
+  "toggleOn": "开",
+  "toggleOff": "关",
+  "changeLanguage": "更改语言",
+  "customize": "自定义",
+  "controllerSubtitle": "调整播放栏和操作菜单中显示的按钮顺序。",
+  "libraryHomeSubtitle": "选择主屏幕显示的分区，并拖动调整顺序。",
+  "settingsLayoutGroup": "布局"
 }

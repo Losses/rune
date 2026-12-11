@@ -6,11 +6,11 @@ import '../../utils/api/device_grants.dart';
 import '../../utils/api/request_failure.dart';
 import '../../utils/dialogs/information/error.dart';
 import '../../utils/l10n.dart';
-import '../../utils/settings_body_padding.dart';
-import '../../utils/settings_page_padding.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 import '../../widgets/settings/settings_box_combo_box.dart';
 import '../../widgets/settings/settings_box_toggle.dart';
+import '../../widgets/settings/settings_group.dart';
+import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 
 class SettingsDeviceAccessPage extends StatefulWidget {
@@ -96,32 +96,31 @@ class _SettingsDeviceAccessPageState extends State<SettingsDeviceAccessPage> {
     final current = data;
     return PageContentFrame(
       builder: (context) => UnavailablePageOnBand(
-        child: SettingsPagePadding(
-          child: SingleChildScrollView(
-            padding: getScrollContainerPadding(context),
-            child: SettingsBodyPadding(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        child: SettingsScrollView(
+          children: [
+            SettingsGroup(
+              title: widget.client.alias,
+              children: [
+                if (current != null)
+                  SettingsBoxToggle(
+                    title: s.controlPlayback,
+                    subtitle: s.controlPlaybackDescription,
+                    value: current.grants.control,
+                    onChanged: saving
+                        ? null
+                        : (value) => _save(control: value),
+                  ),
+              ],
+            ),
+            if (current != null)
+              SettingsGroup(
+                title: s.deviceAccessLibraries,
                 children: [
-                  _sectionTitle(widget.client.alias),
-                  if (current != null) ...[
-                    SettingsBoxToggle(
-                      title: s.controlPlayback,
-                      subtitle: s.controlPlaybackDescription,
-                      value: current.grants.control,
-                      onChanged: saving
-                          ? null
-                          : (value) => _save(control: value),
-                    ),
-                    _sectionTitle(s.deviceAccessLibraries),
-                    for (final library in current.libraries) ...[
-                      _libraryAccess(s, library),
-                    ],
-                  ],
+                  for (final library in current.libraries)
+                    _libraryAccess(s, library),
                 ],
               ),
-            ),
-          ),
+          ],
         ),
       ),
     );
@@ -148,11 +147,6 @@ class _SettingsDeviceAccessPageState extends State<SettingsDeviceAccessPage> {
             },
     );
   }
-
-  Widget _sectionTitle(String title) => Padding(
-    padding: const EdgeInsets.only(top: 8, bottom: 2, left: 6, right: 6),
-    child: Text(title),
-  );
 }
 
 /// The access a device page offers for a library. Each choice stands for one

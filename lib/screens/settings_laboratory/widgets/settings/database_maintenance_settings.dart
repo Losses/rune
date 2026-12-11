@@ -5,7 +5,7 @@ import '../../../../utils/api/request_failure.dart';
 import '../../../../utils/dialogs/information/error.dart';
 import '../../../../utils/dialogs/information/information.dart';
 import '../../../../utils/l10n.dart';
-import '../settings_card.dart';
+import '../../../../widgets/settings/settings_action_block.dart';
 
 typedef DatabaseMaintenanceRunner =
     Future<DatabaseMaintenanceResult> Function();
@@ -67,21 +67,14 @@ class _DatabaseMaintenanceSettingsState
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    return SettingsCard(
+    return SettingsActionBlock(
       title: s.databaseMaintenance,
-      description: s.databaseMaintenanceDescription,
-      content: _running
-          ? Row(
-              children: [
-                const ProgressRing(),
-                const SizedBox(width: 12),
-                Text(s.databaseMaintenanceRunning),
-              ],
-            )
-          : Button(
-              onPressed: _run,
-              child: Text(s.databaseMaintenanceRun),
-            ),
+      subtitle: s.databaseMaintenanceDescription,
+      buttonLabel: _running
+          ? s.databaseMaintenanceRunning
+          : s.databaseMaintenanceRun,
+      busy: _running,
+      onPressed: _run,
     );
   }
 }

@@ -7,6 +7,7 @@ import 'package:material_symbols_icons/material_symbols_icons.dart';
 
 import '../../utils/l10n.dart';
 import '../../utils/api/complex_query.dart';
+import '../../utils/dialogs/settings/show_library_home_dialog.dart';
 import '../../utils/router/navigation.dart';
 import '../../utils/router/router_aware_flyout_controller.dart';
 import '../../widgets/collection_item.dart';
@@ -106,21 +107,22 @@ class LibraryHomeListState extends State<LargeScreenLibraryHomeListView> {
 
     contextController.showFlyout(
       position: position,
-      builder: (context) {
+      builder: (flyoutContext) {
         return MenuFlyout(
           items: [
             MenuFlyoutItem(
               leading: const Icon(Symbols.refresh),
-              text: Text(S.of(context).refresh),
+              text: Text(S.of(flyoutContext).refresh),
               onPressed: () async {
                 updateLibrary(libraryHome);
               },
             ),
             MenuFlyoutItem(
               leading: const Icon(Symbols.palette),
-              text: Text(S.of(context).personalize),
+              text: Text(S.of(flyoutContext).personalize),
               onPressed: () async {
-                $push("/settings/library_home");
+                if (!mounted) return;
+                await showLibraryHomeDialog(context);
               },
             ),
           ],

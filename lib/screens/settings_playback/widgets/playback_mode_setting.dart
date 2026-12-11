@@ -3,7 +3,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import '../../../utils/l10n.dart';
 import '../../../bindings/bindings.dart';
 import '../../../widgets/playback_controller/playback_mode_button.dart';
-import '../../../widgets/settings/settings_block_title.dart';
+import '../../../widgets/settings/settings_block.dart';
 import '../../../constants/configurations.dart';
 import '../../../constants/settings_manager.dart';
 
@@ -16,7 +16,6 @@ class PlaybackModeSetting extends StatefulWidget {
 
 class PlaybackModeSettingState extends State<PlaybackModeSetting> {
   List<PlaybackMode> disabledModes = [];
-  bool _isExpanded = false;
 
   @override
   void initState() {
@@ -54,39 +53,26 @@ class PlaybackModeSettingState extends State<PlaybackModeSetting> {
   Widget build(BuildContext context) {
     final s = S.of(context);
 
-    return Padding(
-      padding: const EdgeInsets.all(4),
-      child: Expander(
-        onStateChanged: (open) {
-          if (!mounted) return;
-          setState(() => _isExpanded = open);
-        },
-        header: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 11),
-          child: SettingsBlockTitle(
-            title: s.playbackMode,
-            subtitle: s.playbackModeSubtitle,
-          ),
-        ),
-        content: _isExpanded
-            ? Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: PlaybackMode.values.map((mode) {
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Checkbox(
-                      content: Text(modeToLabel(context, mode)),
-                      checked: !disabledModes.contains(mode),
-                      onChanged: (isChecked) {
-                        if (isChecked != null) {
-                          _updateDisabledModes(mode, !isChecked);
-                        }
-                      },
-                    ),
-                  );
-                }).toList(),
-              )
-            : const SizedBox.shrink(),
+    return SettingsBlock(
+      title: s.playbackMode,
+      subtitle: s.playbackModeSubtitle,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: PlaybackMode.values.map((mode) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Checkbox(
+              content: Text(modeToLabel(context, mode)),
+              checked: !disabledModes.contains(mode),
+              onChanged: (isChecked) {
+                if (isChecked != null) {
+                  _updateDisabledModes(mode, !isChecked);
+                }
+              },
+            ),
+          );
+        }).toList(),
       ),
     );
   }

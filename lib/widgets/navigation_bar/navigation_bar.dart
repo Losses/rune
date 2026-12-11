@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -6,7 +7,9 @@ import 'package:provider/provider.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../screens/settings_home/settings_home.dart';
 import '../../utils/kept_clear.dart';
+import '../../utils/settings_manager.dart';
 import '../../utils/router/navigation.dart';
 import '../../utils/router/history.dart';
 import '../../utils/router/route_entry.dart';
@@ -71,17 +74,70 @@ class NavigationBarState extends State<NavigationBar> {
       _ParentTransitionDirection.none;
   bool _incomingParentWillFly = false;
   String? _incomingChildFlightPath;
+  bool _isMysterious = false;
+  StreamSubscription? _mysteriousSubscription;
 
-  _HeaderSnapshot _computeSnapshot(String? path, bool isZune) {
+  @override
+  void initState() {
+    super.initState();
+    _loadMysterious();
+    _mysteriousSubscription = SettingsManager().listenValue<bool>(
+      SettingsHomePage.mysteriousKey,
+      (value) {
+        if (!mounted) return;
+        _updateMysterious(value == true);
+      },
+    );
+  }
+
+  Future<void> _loadMysterious() async {
+    try {
+      final value = await SettingsManager().getValue<bool>(
+        SettingsHomePage.mysteriousKey,
+      );
+      if (!mounted) return;
+      _updateMysterious(value == true);
+    } catch (_) {
+      // Ignore in test environments where path_provider is not mocked.
+    }
+  }
+
+  void _updateMysterious(bool next) {
+    if (_isMysterious == next) return;
+    setState(() {
+      _isMysterious = next;
+      if (_snapshot != null) {
+        _snapshot = _computeSnapshot(
+          _snapshot!.path,
+          _snapshot!.isZune,
+          _isMysterious,
+        );
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _mysteriousSubscription?.cancel();
+    super.dispose();
+  }
+
+  _HeaderSnapshot _computeSnapshot(
+    String? path,
+    bool isZune,
+    bool isMysterious,
+  ) {
     final row = headerRow(path, $history, isZune);
     final parent = headerParent(path, $history, isZune);
     final opener = headerOpener(path, $history, isZune);
     final page = $history.currentPage;
     final slibings = row.links?.where((x) => !x.hidden).toList();
     final baseSlibings = slibings ?? emptySlibings;
-    final validSlibings = isZune
-        ? baseSlibings
-        : baseSlibings.where((x) => !x.zuneOnly).toList();
+    final validSlibings = baseSlibings.where((x) {
+      if (!isZune && x.zuneOnly) return false;
+      if (x.mysteriousOnly && !isMysterious && x != row.current) return false;
+      return true;
+    }).toList();
 
     return _HeaderSnapshot(
       path: path,
@@ -96,7 +152,7 @@ class NavigationBarState extends State<NavigationBar> {
 
   void _syncHeaderState({required String? path, required bool isZune}) {
     final previous = _snapshot;
-    final next = _computeSnapshot(path, isZune);
+    final next = _computeSnapshot(path, isZune, _isMysterious);
     if (previous != null) {
       if (previous.path != next.path) {
         _onRouteChanged(previous, next);

@@ -25,27 +25,9 @@ final List<(String Function(BuildContext), String, IconData, bool)>
     false
   ),
   (
-    (context) => S.of(context).language,
-    '/settings/language',
-    Symbols.language,
-    false
-  ),
-  (
-    (context) => S.of(context).controller,
-    '/settings/media_controller',
-    Symbols.tune,
-    false
-  ),
-  (
     (context) => S.of(context).assistant,
     '/settings/assistant',
     Symbols.family_star,
-    false
-  ),
-  (
-    (context) => S.of(context).home,
-    '/settings/library_home',
-    Symbols.home,
     false
   ),
   ((context) => S.of(context).system, '/settings/system', Symbols.radio, false),

@@ -2,23 +2,22 @@ import 'dart:io';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/l10n/app_localizations.dart';
 import 'package:rune/providers/playback_controller.dart';
 import 'package:rune/providers/responsive_providers.dart';
 import 'package:rune/providers/visualizer_scenes.dart';
+import 'package:rune/providers/visualizer_tier.dart';
 import 'package:rune/providers/volume.dart';
 import 'package:rune/screens/settings_laboratory/settings_laboratory.dart';
 import 'package:rune/screens/settings_media_controller/settings_media_controller.dart';
 import 'package:rune/utils/settings_manager.dart';
 import 'package:rune/utils/storage_key_manager.dart';
+import 'package:rune/widgets/navigation_bar/constants/navigation_bar_height.dart';
 import 'package:rune/widgets/navigation_bar/page_content_frame.dart';
 import 'package:rune/widgets/playback_controller/constants/controller_items.dart';
 import 'package:rune/widgets/playback_controller/constants/playback_controller_height.dart';
-import 'package:rune/widgets/rune_clickable.dart';
 
 // An iPhone's status bar and home indicator, in points.
 const _iPhone = EdgeInsets.only(top: 62, bottom: 34);
@@ -75,6 +74,9 @@ Future<void> _open(WidgetTester tester, Size size, Widget page) async {
         ChangeNotifierProvider<VolumeProvider>.value(value: _Volume()),
         ChangeNotifierProvider<VisualizerScenesProvider>.value(
           value: _Scenes(),
+        ),
+        ChangeNotifierProvider<VisualizerTierProvider>(
+          create: (_) => VisualizerTierProvider(autoLoad: false),
         ),
       ],
       child: FluentApp(
@@ -149,30 +151,30 @@ void main() {
   });
 
   group('the laboratory', () {
-    EdgeInsetsGeometry? gridPadding(WidgetTester tester) =>
-        tester.widget<MasonryGridView>(find.byType(MasonryGridView)).padding;
+    EdgeInsetsGeometry? listPadding(WidgetTester tester) => tester
+        .widget<SingleChildScrollView>(
+          find
+              .descendant(
+                of: find.byType(SettingsLaboratory),
+                matching: find.byType(SingleChildScrollView),
+              )
+              .first,
+        )
+        .padding;
 
-    testWidgets('keeps the grid clear of the cover art disk', (tester) async {
+    testWidgets('keeps the list clear of the cover art disk', (tester) async {
       await _open(tester, _zune, const SettingsLaboratory());
 
-      expect(
-        gridPadding(tester),
-        const EdgeInsets.only(top: 4, bottom: 340 / 3),
-      );
-      // Below the status bar, as before.
-      final back = find.ancestor(
-        of: find.byIcon(Symbols.arrow_back),
-        matching: find.byType(RuneClickable),
-      );
-      expect(tester.getTopLeft(back), Offset(16, _iPhone.top + 16));
+      expect(listPadding(tester), const EdgeInsets.only(bottom: 340 / 3));
+      expect(_framePadding(tester).top, fullNavigationBarHeight + _iPhone.top);
     }, variant: iOS);
 
-    testWidgets('ends the grid above the controller', (tester) async {
+    testWidgets('ends the list above the controller', (tester) async {
       await _open(tester, _phone, const SettingsLaboratory());
 
-      expect(gridPadding(tester), const EdgeInsets.only(top: 4));
+      expect(listPadding(tester), EdgeInsets.zero);
       expect(_framePadding(tester).bottom, playbackControllerHeight);
-      expect(_framePadding(tester).top, 0);
+      expect(_framePadding(tester).top, fullNavigationBarHeight + _iPhone.top);
     }, variant: iOS);
   });
 }

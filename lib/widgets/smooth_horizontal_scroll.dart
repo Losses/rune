@@ -80,8 +80,9 @@ class SmoothHorizontalScroll extends StatefulWidget {
 class SmoothHorizontalScrollState extends State<SmoothHorizontalScroll>
     with SingleTickerProviderStateMixin {
   late final SmoothScrollController _scrollController;
-  late RevealEffectContextState? _revealEffect;
+  RevealEffectContextState? _revealEffect;
   bool _isInternalController = false;
+  bool _isRevealListenerAttached = false;
 
   @override
   void initState() {
@@ -92,27 +93,32 @@ class SmoothHorizontalScrollState extends State<SmoothHorizontalScroll>
   }
 
   @override
-  didChangeDependencies() {
+  void didChangeDependencies() {
     super.didChangeDependencies();
     _revealEffect = RevealEffectContext.maybeOf(context);
 
-    if (_revealEffect != null) {
+    if (_revealEffect != null && !_isRevealListenerAttached) {
       _scrollController.addListener(_refreshReveal);
+      _isRevealListenerAttached = true;
+    } else if (_revealEffect == null && _isRevealListenerAttached) {
+      _scrollController.removeListener(_refreshReveal);
+      _isRevealListenerAttached = false;
     }
   }
 
-  _refreshReveal() {
+  void _refreshReveal() {
     _revealEffect?.forceRefresh();
   }
 
   @override
   void dispose() {
-    if (_isInternalController) {
-      _scrollController.dispose();
+    if (_isRevealListenerAttached) {
+      _scrollController.removeListener(_refreshReveal);
+      _isRevealListenerAttached = false;
     }
 
-    if (_revealEffect != null) {
-      _scrollController.removeListener(_refreshReveal);
+    if (_isInternalController) {
+      _scrollController.dispose();
     }
 
     super.dispose();

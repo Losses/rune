@@ -84,6 +84,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(oneChoice, findsOneWidget);
+    await tester.ensureVisible(oneChoice);
+    await tester.pumpAndSettle();
     await tester.tap(oneChoice);
     await tester.pumpAndSettle();
     await tester.tap(find.text(choice).last);
@@ -185,6 +187,8 @@ void main() {
     expect(saved, isEmpty);
 
     // Choosing the shown value again changes nothing.
+    await tester.ensureVisible(oneChoice);
+    await tester.pumpAndSettle();
     await tester.tap(oneChoice);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Custom').last);

@@ -2119,5 +2119,12 @@
   "assistantSkin": "皮膚",
   "assistantSkinSubtitle": "助理小羊穿的外觀。",
   "assistantAnnounce": "播報曲目變更",
-  "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。"
+  "assistantAnnounceSubtitle": "助理在泡泡中說出每首新曲的標題與演出者。",
+  "toggleOn": "開",
+  "toggleOff": "關",
+  "changeLanguage": "變更語言",
+  "customize": "自訂",
+  "controllerSubtitle": "調整播放列與操作選單中顯示的按鈕順序。",
+  "libraryHomeSubtitle": "選擇主畫面顯示的區塊，並拖曳調整順序。",
+  "settingsLayoutGroup": "版面配置"
 }

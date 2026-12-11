@@ -1,9 +1,10 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
 import '../../utils/l10n.dart';
-import '../../utils/settings_page_padding.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/settings/settings_box_scrobble_login.dart';
+import '../../widgets/settings/settings_group.dart';
+import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 
 import 'widgets/queue_mode_setting.dart';
@@ -30,30 +31,25 @@ class _SettingsPlaybackState extends State<SettingsPlayback> {
 
     return PageContentFrame(
       builder: (context) => UnavailablePageOnBand(
-        child: SingleChildScrollView(
-          padding: getScrollContainerPadding(context),
-          child: SettingsPagePadding(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
+        child: SettingsScrollView(
+          children: [
+            SettingsGroup(
+              title: s.playback,
+              children: const [
                 QueueModeSetting(),
                 MiddleClickActionSetting(),
-                const RoamingEngineSetting(),
+                RoamingEngineSetting(),
                 PlaybackModeSetting(),
                 AdaptiveSwitchingSetting(),
                 MixWithOthersSetting(),
                 CastTrackModeSetting(),
                 CastControlRendererSetting(),
-                const MixVisibilitySettings(),
-                Padding(
-                  padding: EdgeInsets.only(
-                    top: 8,
-                    bottom: 2,
-                    left: 6,
-                    right: 6,
-                  ),
-                  child: Text(s.onlineServices),
-                ),
+              ],
+            ),
+            const MixVisibilitySettings(),
+            SettingsGroup(
+              title: s.onlineServices,
+              children: [
                 const OnlineLyricsSetting(),
                 SettingsBoxScrobbleLogin(
                   title: "Last.fm",
@@ -72,7 +68,7 @@ class _SettingsPlaybackState extends State<SettingsPlayback> {
                 ),
               ],
             ),
-          ),
+          ],
         ),
       ),
     );

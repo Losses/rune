@@ -2,10 +2,9 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../../../providers/visualizer_tier.dart';
+import '../../../../widgets/settings/settings_box_combo_box.dart';
+
 import '../../constants/visualizer_tier.dart';
-import '../../utils/settings_combo_box_item.dart';
-import '../settings_card.dart';
-import '../settings_combo_box.dart';
 
 /// Persisted visualizer tier setting: Automatic or one of the four tiers.
 class VisualizerTierSettings extends StatelessWidget {
@@ -23,27 +22,24 @@ class VisualizerTierSettings extends StatelessWidget {
         ? ' Automatic mode uses $automatic for $gpuName.'
         : ' Automatic mode uses $automatic.';
 
-    return SettingsCard(
+    return SettingsBoxComboBox<String>(
       title: 'Visualizer Performance Tier',
-      description:
-          'Set the visualizer\'s performance tier. Lower tiers draw at a lower resolution and frame rate, with fewer effects.$detected',
-      content: SettingsComboBox<String>(
-        value:
-            tierProvider.overrideTier?.storageValue ?? kVisualizerTierAutomatic,
-        items: config
-            .map(
-              (e) => SettingsComboBoxItem(
-                value: e.value,
-                icon: e.icon,
-                text: e.title,
-              ),
-            )
-            .toList(),
-        onChanged: (value) {
-          if (value == null) return;
-          tierProvider.setOverride(VisualizerTier.fromStorage(value));
-        },
-      ),
+      subtitle:
+          "Set the visualizer's performance tier. Lower tiers draw at a lower resolution and frame rate, with fewer effects.$detected",
+      value:
+          tierProvider.overrideTier?.storageValue ?? kVisualizerTierAutomatic,
+      items: config
+          .map(
+            (e) => SettingsBoxComboBoxItem<String>(
+              value: e.value,
+              title: e.title,
+            ),
+          )
+          .toList(),
+      onChanged: (value) {
+        if (value == null) return;
+        tierProvider.setOverride(VisualizerTier.fromStorage(value));
+      },
     );
   }
 }

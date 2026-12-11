@@ -4,9 +4,7 @@ import '../../../../constants/configurations.dart';
 import '../../../../constants/settings_manager.dart';
 import '../../../../utils/api/set_roaming_config.dart';
 import '../../../../utils/l10n.dart';
-import '../../utils/settings_combo_box_item.dart';
-import '../settings_card.dart';
-import '../settings_combo_box.dart';
+import '../../../../widgets/settings/settings_box_combo_box.dart';
 
 class RoamingArtistSpacingSettings extends StatefulWidget {
   const RoamingArtistSpacingSettings({super.key});
@@ -42,29 +40,36 @@ class RoamingArtistSpacingSettingsState
   Widget build(BuildContext context) {
     final s = S.of(context);
     final items = [
-      SettingsComboBoxItem(value: 0, text: s.roamingArtistSpacingOff),
-      SettingsComboBoxItem(value: 2, text: s.roamingArtistSpacingTracks(2)),
-      SettingsComboBoxItem(
-        value: 3,
-        text: s.roamingArtistSpacingTracksDefault(3),
+      SettingsBoxComboBoxItem<int>(value: 0, title: s.roamingArtistSpacingOff),
+      SettingsBoxComboBoxItem<int>(
+        value: 2,
+        title: s.roamingArtistSpacingTracks(2),
       ),
-      SettingsComboBoxItem(value: 5, text: s.roamingArtistSpacingTracks(5)),
-      SettingsComboBoxItem(value: 8, text: s.roamingArtistSpacingTracks(8)),
+      SettingsBoxComboBoxItem<int>(
+        value: 3,
+        title: s.roamingArtistSpacingTracksDefault(3),
+      ),
+      SettingsBoxComboBoxItem<int>(
+        value: 5,
+        title: s.roamingArtistSpacingTracks(5),
+      ),
+      SettingsBoxComboBoxItem<int>(
+        value: 8,
+        title: s.roamingArtistSpacingTracks(8),
+      ),
     ];
 
-    return SettingsCard(
+    return SettingsBoxComboBox<int>(
       title: s.roamingArtistSpacing,
-      description: s.roamingArtistSpacingSubtitle,
-      content: SettingsComboBox<int>(
-        value: artistSpacing,
-        items: items,
-        onChanged: (value) async {
-          if (value == null) return;
-          setState(() => artistSpacing = value);
-          await $settingsManager.setValue<int>(kRoamingArtistSpacingKey, value);
-          await setRoamingConfig();
-        },
-      ),
+      subtitle: s.roamingArtistSpacingSubtitle,
+      value: artistSpacing,
+      items: items,
+      onChanged: (value) async {
+        if (value == null) return;
+        setState(() => artistSpacing = value);
+        await $settingsManager.setValue<int>(kRoamingArtistSpacingKey, value);
+        await setRoamingConfig();
+      },
     );
   }
 }

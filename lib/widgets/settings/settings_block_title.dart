@@ -16,25 +16,26 @@ class SettingsBlockTitle extends StatelessWidget {
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisAlignment: MainAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
         Text(
           title,
           style: theme.typography.body?.apply(fontSizeFactor: 1.1),
-          overflow: TextOverflow.ellipsis,
+          softWrap: true,
           textAlign: TextAlign.start,
         ),
-        const SizedBox(
-          height: 2,
-        ),
-        Text(
-          subtitle,
-          style: theme.typography.caption?.apply(
-            color: theme.inactiveColor.withAlpha(160),
+        if (subtitle.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(
+            subtitle,
+            style: theme.typography.caption?.copyWith(
+              color: theme.resources.textFillColorSecondary,
+              height: 1.35,
+            ),
+            softWrap: true,
+            textAlign: TextAlign.start,
           ),
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.start,
-        ),
+        ],
       ],
     );
   }

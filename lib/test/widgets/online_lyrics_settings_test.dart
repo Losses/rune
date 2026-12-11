@@ -376,7 +376,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text(_strings.factoryReset));
+      await tester.tap(find.widgetWithText(Button, _strings.resetLibrary));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, _strings.resetLibrary));
       await tester.pumpAndSettle();
@@ -440,7 +440,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text(_strings.factoryReset));
+      await tester.tap(find.widgetWithText(Button, _strings.resetLibrary));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, _strings.resetLibrary));
       await tester.pumpAndSettle();

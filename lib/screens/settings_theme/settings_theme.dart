@@ -1,11 +1,15 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
-import '../../utils/settings_page_padding.dart';
+import '../../utils/l10n.dart';
+import '../../widgets/settings/settings_group.dart';
+import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 
 import 'widgets/color_mode_setting.dart';
 import 'widgets/interface_scale_setting.dart';
+import 'widgets/library_home_setting.dart';
+import 'widgets/media_controller_setting.dart';
 import 'widgets/theme_color_setting.dart';
 import 'widgets/window_size_setting.dart';
 import 'widgets/dynamic_colors_setting.dart';
@@ -24,25 +28,34 @@ class SettingsTheme extends StatefulWidget {
 class _SettingsThemeState extends State<SettingsTheme> {
   @override
   Widget build(BuildContext context) {
+    final s = S.of(context);
+
     return PageContentFrame(
       builder: (context) => UnavailablePageOnBand(
-        child: SettingsPagePadding(
-          child: SingleChildScrollView(
-            padding: getScrollContainerPadding(context),
-            child: Column(
-              children: [
+        child: SettingsScrollView(
+          children: [
+            SettingsGroup(
+              title: s.theme,
+              children: const [
                 ColorModeSetting(),
                 ThemeColorSetting(),
                 DynamicColorsSetting(),
                 BrandingAnimationSetting(),
+              ],
+            ),
+            SettingsGroup(
+              title: s.settingsLayoutGroup,
+              children: const [
                 WindowSizeSetting(),
                 RememberWindowSizeSetting(),
                 LinuxCustomWindowControlsSetting(),
-                VisualizerScenesSetting(),
                 InterfaceScaleSetting(),
+                LibraryHomeSettingBlock(),
+                MediaControllerSettingBlock(),
+                VisualizerScenesSetting(),
               ],
             ),
-          ),
+          ],
         ),
       ),
     );

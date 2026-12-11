@@ -1,6 +1,8 @@
 import 'package:fluent_ui/fluent_ui.dart';
 
-import '../../utils/settings_page_padding.dart';
+import '../../utils/l10n.dart';
+import '../../widgets/settings/settings_group.dart';
+import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
 
@@ -18,17 +20,17 @@ class SettingsAssistantPage extends StatelessWidget {
   Widget build(BuildContext context) {
     return PageContentFrame(
       builder: (context) => UnavailablePageOnBand(
-        child: SettingsPagePadding(
-          child: SingleChildScrollView(
-            padding: getScrollContainerPadding(context),
-            child: const Column(
-              children: [
+        child: SettingsScrollView(
+          children: [
+            SettingsGroup(
+              title: S.of(context).assistant,
+              children: const [
                 AssistantEnableSetting(),
                 AssistantAnnounceSetting(),
                 AssistantSkinSetting(),
               ],
             ),
-          ),
+          ],
         ),
       ),
     );

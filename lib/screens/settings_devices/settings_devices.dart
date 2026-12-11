@@ -11,8 +11,8 @@ import '../../utils/api/device_grants.dart';
 import '../../utils/api/get_sync_settings.dart';
 import '../../utils/api/set_sync_settings.dart';
 import '../../widgets/settings/settings_box_toggle.dart';
-import '../../utils/settings_page_padding.dart';
-import '../../utils/settings_body_padding.dart';
+import '../../widgets/settings/settings_group.dart';
+import '../../widgets/settings/settings_scroll_view.dart';
 import '../../widgets/unavailable_page_on_band.dart';
 import '../../widgets/settings/settings_tile_title.dart';
 import '../../widgets/navigation_bar/page_content_frame.dart';
@@ -50,6 +50,7 @@ class SettingsDevicesPage extends StatefulWidget {
 
 class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
   String selectedUserId = '';
+  String selectedDestinationId = '';
   GetSyncSettingsResponse? syncSettings;
   MediaServerStatusUpdated? _liveMediaServerUpdate;
   bool savingSyncSettings = false;
@@ -281,156 +282,158 @@ class _SettingsDevicesPageState extends State<SettingsDevicesPage> {
 
   @override
   Widget build(BuildContext context) {
+    final s = S.of(context);
     final broadcastProvider = Provider.of<BroadcastProvider>(context);
     final users = broadcastProvider.users;
 
     return PageContentFrame(
       builder: (context) => UnavailablePageOnBand(
-        child: SettingsPagePadding(
-          child: SingleChildScrollView(
-            padding: getScrollContainerPadding(context),
-            child: SettingsBodyPadding(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _sectionTitle(context, S.of(context).thisDevice),
-                  if (syncSettings case final settings?) ...[
-                    ..._mediaServerSettings(context, settings),
-                    // Not a Media Server permission: it is about this device
-                    // reaching out, which needs no server.
-                    SettingsBoxToggle(
-                      title: S.of(context).autoDeviceSync,
-                      subtitle: S.of(context).autoDeviceSyncDescription,
-                      value: settings.autoDeviceSync,
-                      onChanged: savingSyncSettings
-                          ? null
-                          : (value) => _saveSyncSettings(
-                              S.of(context).autoDeviceSync,
-                              SyncSettingsChange(autoDeviceSync: value),
-                            ),
-                    ),
-                  ],
-                  const EditDeviceInformationSettingButton(),
+        child: SettingsScrollView(
+          children: [
+            SettingsGroup(
+              title: s.thisDevice,
+              children: [
+                if (syncSettings case final settings?) ...[
+                  ..._mediaServerSettings(context, settings),
+                  // Not a Media Server permission: it is about this device
+                  // reaching out, which needs no server.
                   SettingsBoxToggle(
-                    title: S.of(context).offlineCleanupDefault,
-                    subtitle: S.of(context).offlineCleanupDefaultDescription,
-                    value: offlineCleanupDefault,
-                    onChanged: (value) {
-                      setState(() => offlineCleanupDefault = value);
-                      $settingsManager.setValue(
-                        kOfflineCleanupDefaultKey,
-                        value,
-                      );
-                    },
+                    title: s.autoDeviceSync,
+                    subtitle: s.autoDeviceSyncDescription,
+                    value: settings.autoDeviceSync,
+                    onChanged: savingSyncSettings
+                        ? null
+                        : (value) => _saveSyncSettings(
+                            s.autoDeviceSync,
+                            SyncSettingsChange(autoDeviceSync: value),
+                          ),
                   ),
-                  if (users.isNotEmpty) ...[
-                    _sectionTitle(context, S.of(context).devicesThatCanConnect),
-                    _buildUserListView(users, context),
-                  ],
-                  _sectionTitle(context, S.of(context).otherDevices),
-                  const SearchRemoteDeviceSettingButton(
-                    tryClose: true,
-                    navigateIfFailed: true,
-                  ),
-                  const AddNeighborManuallySettingButton(
-                    tryClose: true,
-                    navigateIfFailed: true,
-                  ),
-                  const RemoteDestinationsList(),
                 ],
-              ),
+                const EditDeviceInformationSettingButton(),
+                SettingsBoxToggle(
+                  title: s.offlineCleanupDefault,
+                  subtitle: s.offlineCleanupDefaultDescription,
+                  value: offlineCleanupDefault,
+                  onChanged: (value) {
+                    setState(() => offlineCleanupDefault = value);
+                    $settingsManager.setValue(
+                      kOfflineCleanupDefaultKey,
+                      value,
+                    );
+                  },
+                ),
+              ],
             ),
-          ),
+            if (users.isNotEmpty)
+              SettingsGroup(
+                title: s.devicesThatCanConnect,
+                children: _buildUserItems(users, context),
+              ),
+            SettingsGroup(
+              title: s.otherDevices,
+              children: [
+                const SearchRemoteDeviceSettingButton(
+                  tryClose: true,
+                  navigateIfFailed: true,
+                ),
+                const AddNeighborManuallySettingButton(
+                  tryClose: true,
+                  navigateIfFailed: true,
+                ),
+                ...buildRemoteDestinationItems(
+                  context,
+                  selectedItem: selectedDestinationId,
+                  onSelect: (id) => setState(() => selectedDestinationId = id),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );
   }
 
-  Widget _sectionTitle(BuildContext context, String title) => Padding(
-    padding: const EdgeInsets.only(top: 8, bottom: 2, left: 6, right: 6),
-    child: Text(title),
-  );
-
-  Widget _buildUserListView(List<ClientSummary> clients, BuildContext context) {
+  List<Widget> _buildUserItems(
+    List<ClientSummary> clients,
+    BuildContext context,
+  ) {
     final broadcastProvider = Provider.of<BroadcastProvider>(context);
     final controllersProvider = Provider.of<ControllersProvider>(context);
 
-    return SizedBox(
-      width: double.maxFinite,
-      child: ListView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        itemCount: clients.length,
-        itemBuilder: (context, index) {
-          final client = clients[index];
-          final presentation = deviceStatusPresentation(
-            client.status,
-            S.of(context),
-          );
-          final status = deviceRowSubtitle(
-            status: client.status,
-            grants: grants[client.fingerprint],
-            isControlling: controllersProvider.isControlling(
-              client.fingerprint,
-            ),
-            strings: S.of(context),
-          );
-          return ListTile.selectable(
-            title: SettingsTileTitle(
-              icon: Symbols.devices,
-              badgeContent: presentation.showBadge
-                  ? Icon(
-                      _getStatusIcon(client.status),
-                      size: 12,
-                      color: Colors.white,
-                    )
-                  : null,
-              badgeColor: _getStatusColor(client.status),
-              title: client.alias,
-              subtitle: status,
-              showActions: selectedUserId == client.fingerprint,
-              actionsBuilder: (context) => Row(
-                children: [
-                  DisconnectControllerAction(fingerprint: client.fingerprint),
-                  if (client.status == ClientStatus.approved) ...[
+    return [
+      for (final client in clients)
+        Builder(
+          builder: (context) {
+            final presentation = deviceStatusPresentation(
+              client.status,
+              S.of(context),
+            );
+            final status = deviceRowSubtitle(
+              status: client.status,
+              grants: grants[client.fingerprint],
+              isControlling: controllersProvider.isControlling(
+                client.fingerprint,
+              ),
+              strings: S.of(context),
+            );
+            return ListTile.selectable(
+              title: SettingsTileTitle(
+                icon: Symbols.devices,
+                badgeContent: presentation.showBadge
+                    ? Icon(
+                        _getStatusIcon(client.status),
+                        size: 12,
+                        color: Colors.white,
+                      )
+                    : null,
+                badgeColor: _getStatusColor(client.status),
+                title: client.alias,
+                subtitle: status,
+                showActions: selectedUserId == client.fingerprint,
+                actionsBuilder: (context) => Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  children: [
+                    if (controllersProvider.isControlling(client.fingerprint))
+                      DisconnectControllerAction(
+                        fingerprint: client.fingerprint,
+                      ),
+                    if (client.status == ClientStatus.approved)
+                      Button(
+                        onPressed: () async {
+                          await $push(
+                            '/settings/device-access',
+                            arguments: client,
+                          );
+                          if (mounted) _refreshGrants();
+                        },
+                        child: Text(S.of(context).customizeDevice),
+                      ),
                     Button(
                       onPressed: () async {
-                        await $push(
-                          '/settings/device-access',
-                          arguments: client,
-                        );
-                        if (mounted) _refreshGrants();
+                        await showReviewConnectionDialog(context, client);
+                        broadcastProvider.fetchUsers();
                       },
-                      child: Text(S.of(context).customizeDevice),
+                      child: Text(S.of(context).review),
                     ),
-                    const SizedBox(width: 12),
+                    Button(
+                      onPressed: () async {
+                        await showConfirmRemoveDeviceDialog(context, client);
+                        broadcastProvider.fetchUsers();
+                      },
+                      child: Text(S.of(context).remove),
+                    ),
                   ],
-                  Button(
-                    onPressed: () async {
-                      await showReviewConnectionDialog(context, client);
-                      broadcastProvider.fetchUsers();
-                    },
-                    child: Text(S.of(context).review),
-                  ),
-                  const SizedBox(width: 12),
-                  Button(
-                    onPressed: () async {
-                      await showConfirmRemoveDeviceDialog(context, client);
-                      broadcastProvider.fetchUsers();
-                    },
-                    child: Text(S.of(context).remove),
-                  ),
-                ],
+                ),
               ),
-            ),
-            selected: selectedUserId == client.fingerprint,
-            onSelectionChange: (selected) => setState(
-              () => selectedUserId = selected ? client.fingerprint : '',
-            ),
-          );
-        },
-      ),
-    );
+              selected: selectedUserId == client.fingerprint,
+              onSelectionChange: (selected) => setState(
+                () => selectedUserId = selected ? client.fingerprint : '',
+              ),
+            );
+          },
+        ),
+    ];
   }
 
   IconData _getStatusIcon(ClientStatus status) {
@@ -468,25 +471,20 @@ class DisconnectControllerAction extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
-    return Row(
-      children: [
-        Button(
-          onPressed: () async {
-            try {
-              await controllersProvider.disconnect(fingerprint);
-            } catch (error) {
-              if (!context.mounted) return;
-              showErrorDialog(
-                context: context,
-                title: S.of(context).disconnect,
-                errorMessage: requestErrorText(S.of(context), error),
-              );
-            }
-          },
-          child: Text(S.of(context).disconnect),
-        ),
-        const SizedBox(width: 12),
-      ],
+    return Button(
+      onPressed: () async {
+        try {
+          await controllersProvider.disconnect(fingerprint);
+        } catch (error) {
+          if (!context.mounted) return;
+          showErrorDialog(
+            context: context,
+            title: S.of(context).disconnect,
+            errorMessage: requestErrorText(S.of(context), error),
+          );
+        }
+      },
+      child: Text(S.of(context).disconnect),
     );
   }
 }

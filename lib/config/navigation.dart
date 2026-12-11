@@ -162,20 +162,8 @@ final List<NavigationItem> navigationItems = [
             '/settings/theme',
           ),
           NavigationItem(
-            (context) => S.of(context).language,
-            '/settings/language',
-          ),
-          NavigationItem(
-            (context) => S.of(context).controller,
-            '/settings/media_controller',
-          ),
-          NavigationItem(
             (context) => S.of(context).assistant,
             '/settings/assistant',
-          ),
-          NavigationItem(
-            (context) => S.of(context).home,
-            '/settings/library_home',
           ),
           NavigationItem(
             (context) => S.of(context).system,
@@ -188,6 +176,11 @@ final List<NavigationItem> navigationItems = [
           NavigationItem(
             (context) => S.of(context).about,
             '/settings/about',
+          ),
+          NavigationItem(
+            (context) => S.of(context).laboratory,
+            '/settings/laboratory',
+            mysteriousOnly: true,
           ),
           // NavigationItem((_) => 'Test', '/settings/test'),
         ],

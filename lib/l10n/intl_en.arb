@@ -2727,5 +2727,33 @@
   "toneReset": "Reset",
   "@toneReset": {
     "description": "Button label to reset all audio feel range filters to their full span."
+  },
+  "toggleOn": "On",
+  "@toggleOn": {
+    "description": "State label shown next to a toggle switch when it is turned on."
+  },
+  "toggleOff": "Off",
+  "@toggleOff": {
+    "description": "State label shown next to a toggle switch when it is turned off."
+  },
+  "changeLanguage": "Change language",
+  "@changeLanguage": {
+    "description": "Button label in settings to open the language picker dialog."
+  },
+  "customize": "Customize",
+  "@customize": {
+    "description": "Button label in settings to open a customization dialog."
+  },
+  "controllerSubtitle": "Reorder buttons shown on the playback bar and in the action menu.",
+  "@controllerSubtitle": {
+    "description": "Subtitle describing the playback controller customization setting."
+  },
+  "libraryHomeSubtitle": "Choose which sections appear on the home screen and drag to reorder.",
+  "@libraryHomeSubtitle": {
+    "description": "Subtitle describing the library home screen customization setting."
+  },
+  "settingsLayoutGroup": "Layout",
+  "@settingsLayoutGroup": {
+    "description": "Section title for layout and window settings on the Theme settings page."
   }
 }

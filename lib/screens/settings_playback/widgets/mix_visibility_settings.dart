@@ -9,6 +9,7 @@ import '../../../screens/collection/utils/collection_data_provider.dart';
 import '../../../utils/api/set_mix_visibility_config.dart';
 import '../../../utils/l10n.dart';
 import '../../../widgets/settings/settings_box_toggle.dart';
+import '../../../widgets/settings/settings_group.dart';
 
 class MixVisibilitySettings extends StatefulWidget {
   const MixVisibilitySettings({super.key});
@@ -54,13 +55,9 @@ class _MixVisibilitySettingsState extends State<MixVisibilitySettings> {
   Widget build(BuildContext context) {
     final s = S.of(context);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return SettingsGroup(
+      title: s.builtInMixes,
       children: [
-        Padding(
-          padding: const EdgeInsets.only(top: 8, bottom: 2, left: 6, right: 6),
-          child: Text(s.builtInMixes),
-        ),
         SettingsBoxToggle(
           title: s.semanticStations,
           subtitle: s.semanticStationsSubtitle,

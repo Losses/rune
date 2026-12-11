@@ -38,7 +38,7 @@ class AppleMusicSyncMixesToggle extends StatelessWidget {
       child: ToggleSwitch(
         checked: checked,
         onChanged: busy ? null : onChanged,
-        content: Text(s.appleMusicSyncMixes),
+        content: Flexible(child: Text(s.appleMusicSyncMixes)),
       ),
     );
   }
