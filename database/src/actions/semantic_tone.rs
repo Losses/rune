@@ -635,7 +635,43 @@ where
     Ok(processed)
 }
 
-/// Analyze all verified local files in `main_db` and persist into `media_analysis_semantic_tone`.
+/// List local files that still need Semantic Tone analysis with the model `model_sha256`:
+/// files with no current-version `media_analysis_semantic_tone` row from that model whose
+/// `source_hash`/`source_size` match the file's current `content_hash`/`content_size`. Files
+/// whose content changed since their row was written, or whose row came from another model,
+/// are included again.
+pub async fn list_files_pending_semantic_tone(
+    main_db: &MainDbConnection,
+    model_sha256: &str,
+) -> Result<Vec<media_files::Model>> {
+    let sql = "\
+        SELECT mf.*
+        FROM media_files AS mf
+        WHERE mf.local_available = 1
+          AND NOT EXISTS (
+              SELECT 1
+              FROM media_analysis_semantic_tone AS ms
+              WHERE ms.file_id = mf.id
+                AND ms.analysis_version = ?1
+                AND ms.source_hash = mf.content_hash
+                AND ms.source_size = mf.content_size
+                AND ms.model_sha256 = ?2
+          )
+        ORDER BY mf.id ASC";
+    let files = media_files::Entity::find()
+        .from_raw_sql(Statement::from_sql_and_values(
+            main_db.get_database_backend(),
+            sql,
+            [CURRENT_ANALYSIS_VERSION.into(), model_sha256.into()],
+        ))
+        .all(main_db)
+        .await?;
+    Ok(files)
+}
+
+/// Analyze verified local files in `main_db` that lack a current Semantic Tone row from the
+/// model at `model_path` (or whose content changed since it was written) and persist into
+/// `media_analysis_semantic_tone`.
 pub async fn analyze_library_semantic_tone(
     fsio: &FsIo,
     main_db: &MainDbConnection,
@@ -647,10 +683,7 @@ pub async fn analyze_library_semantic_tone(
     let vocab = SemanticToneVocab::load_for_model(model_path)
         .map_err(|e| anyhow::anyhow!("Failed to load Semantic Tone vocab: {e}"))?;
 
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::LocalAvailable.eq(true))
-        .all(main_db)
-        .await?;
+    let files = list_files_pending_semantic_tone(main_db, &model.sha256).await?;
     let mut analyzed = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
