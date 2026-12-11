@@ -396,10 +396,8 @@
   "@removeMixSubtitle": {},
   "delete": "刪除",
   "@delete": {},
-  "oneDirectory": "1 個目錄",
-  "@oneDirectory": {},
-  "manyDirectories": "{count} 個目錄",
-  "@manyDirectories": {
+  "directoryCount": "{count, plural, =1{1 個目錄} other{{count} 個目錄}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -751,16 +749,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "缺少 Last.fm 的{field}。",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API Key"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm 拒絕了 API 金鑰或密鑰。請檢查 API 憑證後再試一次。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1073,8 +1061,8 @@
   "@nearlyIdentical": {
     "description": "最高級別的音訊相似度閾值，表示曲目幾乎完全一致。用於配置重複檢測設置。可根據語言習慣使用“完全一致”或“完美匹配”。"
   },
-  "highlySimiar": "高度相似",
-  "@highlySimiar": {
+  "highlySimilar": "高度相似",
+  "@highlySimilar": {
     "description": "第二高的音訊相似度閾值，表示曲目之間差異極少。用於配置重複檢測設置。可使用“非常相似”或“近乎一致”等表述。"
   },
   "moderatelySimilar": "部分相似",
@@ -1305,7 +1293,6 @@
   },
   "capabilityNotImplemented": "此裝置不支援此操作",
   "capabilityOwnerOnly": "只有擁有者裝置才能執行此操作",
-  "requestOtherDeviceName": "另一部裝置",
   "requestPeerNeedsUpdatePeer": "{alias} 需要更新 Rune 才能連線。",
   "requestPeerNeedsUpdateThisDevice": "請更新此裝置上的 Rune 以連線至 {alias}。",
   "remoteLossProtocolIncompatible": "請在兩部裝置上更新 Rune 以重新連線。",

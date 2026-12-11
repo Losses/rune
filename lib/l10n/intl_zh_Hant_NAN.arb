@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Button prompt text in the Mix edit modal. Pressing this button opens a modal to guide users in selecting a directory."
   },
-  "oneDirectory": "一个資料夾",
-  "@oneDirectory": {
-    "description": "Status text indicating one directory has been selected."
-  },
-  "manyDirectories": "{count} 个資料夾",
-  "@manyDirectories": {
-    "description": "Status text indicating multiple directories have been selected.",
+  "directoryCount": "{count, plural, =1{一个資料夾} other{{count} 个資料夾}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1018,16 +1013,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "欠 Last.fm 的{field}。",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API Key"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm 拒絕 API 密鑰抑是密碼。請檢查 API 認證資料閣試一擺。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1340,8 +1325,8 @@
   "@nearlyIdentical": {
     "description": "上懸級的音訊相似度門檻，表示歌曲差不多完全仝款。用來配置重覆偵測設定。會當根據語言習慣用「完全仝款」或「完美符合」。"
   },
-  "highlySimiar": "真成",
-  "@highlySimiar": {
+  "highlySimilar": "真成",
+  "@highlySimilar": {
     "description": "第二懸的音訊相似度門檻，表示歌曲之間差異真少。用來配置重覆偵測設定。會當用「非常成」或「差不多仝款」等表述。"
   },
   "moderatelySimilar": "有部份成",
@@ -1491,7 +1476,6 @@
   },
   "capabilityNotImplemented": "這個設備無支援這個操作",
   "capabilityOwnerOnly": "干焦擁有者設備會當做這",
-  "requestOtherDeviceName": "另外一台設備",
   "requestPeerNeedsUpdatePeer": "{alias} 的 Rune 著更新了後才會使通連線。",
   "requestPeerNeedsUpdateThisDevice": "{alias}咧用較新的 Rune 版本。請佇這台設備更新 Rune 來連線。",
   "remoteLossProtocolIncompatible": "Rune 版本無相仝矣。請佇兩台設備更新 Rune 來重新連線。",

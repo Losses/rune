@@ -404,13 +404,8 @@
   "@pickDirectory": {
     "description": "ミックス編集モーダル内のボタンのプロンプトテキスト。このボタンを押すと、ユーザーにディレクトリを選択するよう案内するモーダルが開きます。"
   },
-  "oneDirectory": "1 ディレクトリ",
-  "@oneDirectory": {
-    "description": "1つのディレクトリが選択されたことを示すステータステキスト。"
-  },
-  "manyDirectories": "{count} ディレクトリ",
-  "@manyDirectories": {
-    "description": "複数のディレクトリが選択されたことを示すステータステキスト。",
+  "directoryCount": "{count, plural, =1{1 ディレクトリ} other{{count} ディレクトリ}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1074,16 +1069,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "ラストエフエムの {field} がミッシングです。",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "アプリケーションプログラミングインタフェースキー"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "ラストエフエムがアプリケーションプログラミングインタフェースキーまたはシークレットをリジェクトしました。アプリケーションプログラミングインタフェースクレデンシャルをチェックしてリトライしてください。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1396,8 +1381,8 @@
   "@nearlyIdentical": {
     "description": "Highest level of audio similarity threshold indicating tracks that are almost exactly the same. Used when configuring duplicate detection settings. Alternative phrasings could include 'Exact Match' or 'Perfect Match' depending on what's most natural in the target language."
   },
-  "highlySimiar": "ハイリーシミラー",
-  "@highlySimiar": {
+  "highlySimilar": "ハイリーシミラー",
+  "@highlySimilar": {
     "description": "Second highest level of audio similarity threshold indicating tracks that have very few differences. Used when configuring duplicate detection settings. Alternative phrasings could include 'Very Similar' or 'Almost Identical' depending on what's most natural in the target language."
   },
   "moderatelySimilar": "モデレートリーシミラー",
@@ -1676,7 +1661,6 @@
   },
   "capabilityNotImplemented": "このデバイスはこのコントロールをサポートしていません",
   "capabilityOwnerOnly": "デバイスオーナーだけがこれをできます",
-  "requestOtherDeviceName": "アザーデバイス",
   "requestPeerNeedsUpdatePeer": "コネクトするには、{alias} でルーンをアップデートしてください。",
   "requestPeerNeedsUpdateThisDevice": "{alias} にコネクトするには、ディスデバイスでルーンをアップデートしてください。",
   "remoteLossProtocolIncompatible": "リコネクトするには、ボスデバイシズでルーンをアップデートしてください。",

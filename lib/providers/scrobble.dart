@@ -63,11 +63,9 @@ String scrobbleAuthenticationFailureMessage(
     ScrobbleAuthenticationFailureServiceUnreachable() =>
       strings.scrobbleServiceUnreachable,
     ScrobbleAuthenticationFailureLastFmApiCredentialsMissing(:final field) =>
-      strings.scrobbleLastFmApiCredentialsMissing(
-        field == LastFmApiCredentialField.apiKey
-            ? strings.apiKey
-            : strings.apiSecret,
-      ),
+      field == LastFmApiCredentialField.apiKey
+          ? strings.scrobbleLastFmApiKeyMissing
+          : strings.scrobbleLastFmApiSecretMissing,
     ScrobbleAuthenticationFailureLastFmApiCredentialsInvalid() =>
       strings.scrobbleLastFmApiCredentialsInvalid,
     ScrobbleAuthenticationFailureOther(:final detail) =>

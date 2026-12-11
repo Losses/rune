@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Button-Aufforderungstext im Mix-Bearbeitungsmodal. Durch Drücken dieser Taste wird ein Modal geöffnet, um Benutzer bei der Auswahl eines Verzeichnisses zu führen."
   },
-  "oneDirectory": "1 Verzeichnis",
-  "@oneDirectory": {
-    "description": "Statusanzeige, die angibt, dass ein Verzeichnis ausgewählt wurde."
-  },
-  "manyDirectories": "{count} Verzeichnisse",
-  "@manyDirectories": {
-    "description": "Statusanzeige, die angibt, dass mehrere Verzeichnisse ausgewählt wurden.",
+  "directoryCount": "{count, plural, =1{1 Verzeichnis} other{{count} Verzeichnisse}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1016,16 +1011,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Dein Last.fm-{field} fehlt.",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API-Schlüssel"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm hat den API-Schlüssel oder das API-Geheimnis abgelehnt. Überprüfe deine API-Zugangsdaten und versuche es erneut.",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1338,8 +1323,8 @@
   "@nearlyIdentical": {
     "description": "Höchste Stufe des Audio-Ähnlichkeitsschwellenwerts, die Titel anzeigt, die fast genau gleich sind. Verwendet bei der Konfiguration von Duplikaterkennungseinstellungen. Alternative Formulierungen könnten 'Exakte Übereinstimmung' oder 'Perfekte Übereinstimmung' sein, je nachdem, was in der Zielsprache am natürlichsten ist."
   },
-  "highlySimiar": "Sehr ähnlich",
-  "@highlySimiar": {
+  "highlySimilar": "Sehr ähnlich",
+  "@highlySimilar": {
     "description": "Zweithöchste Stufe des Audio-Ähnlichkeitsschwellenwerts, die Titel anzeigt, die sehr wenige Unterschiede haben. Verwendet bei der Konfiguration von Duplikaterkennungseinstellungen. Alternative Formulierungen könnten 'Sehr ähnlich' oder 'Fast identisch' sein, je nachdem, was in der Zielsprache am natürlichsten ist."
   },
   "moderatelySimilar": "Mäßig ähnlich",
@@ -1570,7 +1555,6 @@
   },
   "capabilityNotImplemented": "Dieses Gerät unterstützt diese Steuerung nicht",
   "capabilityOwnerOnly": "Nur das besitzende Gerät kann das tun",
-  "requestOtherDeviceName": "das andere Gerät",
   "requestPeerNeedsUpdatePeer": "{alias} benötigt ein Rune-Update, um eine Verbindung herzustellen.",
   "requestPeerNeedsUpdateThisDevice": "Aktualisieren Sie Rune auf diesem Gerät, um eine Verbindung mit {alias} herzustellen.",
   "remoteLossProtocolIncompatible": "Die Rune-Versionen stimmen nicht mehr überein. Aktualisiere Rune auf beiden Geräten, um die Verbindung wiederherzustellen.",

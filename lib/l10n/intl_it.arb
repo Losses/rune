@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Testo del pulsante nel modale di modifica Mix. Premendo questo pulsante si apre un modale per guidare gli utenti nella selezione di una directory."
   },
-  "oneDirectory": "1 Directory",
-  "@oneDirectory": {
-    "description": "Testo di stato che indica che è stata selezionata una directory."
-  },
-  "manyDirectories": "{count} Directory",
-  "@manyDirectories": {
-    "description": "Testo di stato che indica che sono state selezionate più directory.",
+  "directoryCount": "{count, plural, =1{1 Directory} other{{count} Directory}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1018,16 +1013,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Manca il {field} di Last.fm.",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "Chiave API"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm ha rifiutato la chiave o il segreto API. Controlla le credenziali API e riprova.",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1340,8 +1325,8 @@
   "@nearlyIdentical": {
     "description": "Livello più alto della soglia di somiglianza audio che indica brani che sono quasi esattamente uguali. Usato durante la configurazione delle impostazioni di rilevamento duplicati. Formulazioni alternative potrebbero includere 'Corrispondenza Esatta' o 'Corrispondenza Perfetta' a seconda di cosa è più naturale nella lingua di destinazione."
   },
-  "highlySimiar": "Molto Simili",
-  "@highlySimiar": {
+  "highlySimilar": "Molto Simili",
+  "@highlySimilar": {
     "description": "Secondo livello più alto della soglia di somiglianza audio che indica brani che hanno pochissime differenze. Usato durante la configurazione delle impostazioni di rilevamento duplicati. Formulazioni alternative potrebbero includere 'Molto Simili' o 'Quasi Identici' a seconda di cosa è più naturale nella lingua di destinazione."
   },
   "moderatelySimilar": "Moderatamente Simili",
@@ -1572,7 +1557,6 @@
   },
   "capabilityNotImplemented": "Questo dispositivo non supporta questo comando",
   "capabilityOwnerOnly": "Solo il dispositivo proprietario può farlo",
-  "requestOtherDeviceName": "l’altro dispositivo",
   "requestPeerNeedsUpdatePeer": "{alias} deve aggiornare Rune per connettersi.",
   "requestPeerNeedsUpdateThisDevice": "Aggiorna Rune su questo dispositivo per connetterti a {alias}.",
   "remoteLossProtocolIncompatible": "Le versioni di Rune non corrispondono più. Aggiorna Rune su entrambi i dispositivi per riconnetterti.",

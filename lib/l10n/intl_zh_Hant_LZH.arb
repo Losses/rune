@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Button prompt text in the Mix edit modal. Pressing this button opens a modal to guide users in selecting a directory."
   },
-  "oneDirectory": "一徑",
-  "@oneDirectory": {
-    "description": "Status text indicating one directory has been selected."
-  },
-  "manyDirectories": "{count} 徑",
-  "@manyDirectories": {
-    "description": "Status text indicating multiple directories have been selected.",
+  "directoryCount": "{count, plural, =1{一徑} other{{count} 徑}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1016,16 +1011,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Last.fm {field}闕。",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "際鑰"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm 拒 API 鍵或密。請核 API 憑證而再試。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1338,8 +1323,8 @@
   "@nearlyIdentical": {
     "description": "Highest level of audio similarity threshold indicating tracks that are almost exactly the same. Used when configuring duplicate detection settings. Alternative phrasings could include 'Exact Match' or 'Perfect Match' depending on what's most natural in the target language."
   },
-  "highlySimiar": "幾近",
-  "@highlySimiar": {
+  "highlySimilar": "幾近",
+  "@highlySimilar": {
     "description": "Second highest level of audio similarity threshold indicating tracks that have very few differences. Used when configuring duplicate detection settings. Alternative phrasings could include 'Very Similar' or 'Almost Identical' depending on what's most natural in the target language."
   },
   "moderatelySimilar": "有合",
@@ -1489,7 +1474,6 @@
   },
   "capabilityNotImplemented": "此器不應此令",
   "capabilityOwnerOnly": "唯主器可為之",
-  "requestOtherDeviceName": "另一器",
   "requestPeerNeedsUpdatePeer": "{alias} 之 符石聆音 須更方可連。",
   "requestPeerNeedsUpdateThisDevice": "{alias}所用 符石聆音 較新。請於此器更 符石聆音 以連。",
   "remoteLossProtocolIncompatible": "符石聆音 版已不相合。請於兩器更 符石聆音 以復連。",

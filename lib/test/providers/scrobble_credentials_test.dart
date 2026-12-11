@@ -76,7 +76,21 @@ void main() {
         ),
         strings,
       ),
-      strings.scrobbleLastFmApiCredentialsMissing(strings.apiKey),
+      strings.scrobbleLastFmApiKeyMissing,
+    );
+  });
+
+  test('missing Last.fm API secret reaches localized Dart login state', () {
+    expect(
+      scrobbleAuthenticationFailureMessage(
+        failureResult(
+          const ScrobbleAuthenticationFailureLastFmApiCredentialsMissing(
+            field: LastFmApiCredentialField.apiSecret,
+          ),
+        ),
+        strings,
+      ),
+      strings.scrobbleLastFmApiSecretMissing,
     );
   });
 

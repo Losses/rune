@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Butona teksto en la redakta modalo de Miksado. Premante ĉi tiun butonon malfermas modalon por gvidi uzantojn en elektado de dosierujo."
   },
-  "oneDirectory": "1 Dosierujo",
-  "@oneDirectory": {
-    "description": "Statusa teksto indikanta ke unu dosierujo estis elektita."
-  },
-  "manyDirectories": "{count} Dosierujoj",
-  "@manyDirectories": {
-    "description": "Statusa teksto indikanta ke pluraj dosierujoj estis elektitaj.",
+  "directoryCount": "{count, plural, =1{1 Dosierujo} other{{count} Dosierujoj}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1018,16 +1013,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Via Last.fm {field} mankas.",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API-Ŝlosilo"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm rifuzis la API-ŝlosilon aŭ sekreton. Kontrolu viajn API-akreditaĵojn kaj reprovu.",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1340,8 +1325,8 @@
   "@nearlyIdentical": {
     "description": "Plej alta nivelo de aŭdaĵ-simileco-sojlo indikanta kantojn kiuj estas preskaŭ ĝuste la samaj. Uzata dum agordi dublaĵo-detektajn agordojn. Alternativaj frazigoj povus inkluzivi 'Ĝustan Kongruon' aŭ 'Perfektan Kongruon' depende de tio kio estas plej natura en la cela lingvo."
   },
-  "highlySimiar": "Tre Similaj",
-  "@highlySimiar": {
+  "highlySimilar": "Tre Similaj",
+  "@highlySimilar": {
     "description": "Dua plej alta nivelo de aŭdaĵ-simileco-sojlo indikanta kantojn kiuj havas tre malmultajn diferencojn. Uzata dum agordi dublaĵo-detektajn agordojn. Alternativaj frazigoj povus inkluzivi 'Tre Similajn' aŭ 'Preskaŭ Identajn' depende de tio kio estas plej natura en la cela lingvo."
   },
   "moderatelySimilar": "Mezgrade Similaj",
@@ -1491,7 +1476,6 @@
   },
   "capabilityNotImplemented": "Ĉi tiu aparato ne subtenas ĉi tiun regilon",
   "capabilityOwnerOnly": "Nur la posedanta aparato povas fari tion",
-  "requestOtherDeviceName": "la alia aparato",
   "requestPeerNeedsUpdatePeer": "{alias} bezonas ĝisdatigon de Rune por konektiĝi.",
   "requestPeerNeedsUpdateThisDevice": "{alias} uzas pli novan version de Rune. Ĝisdatigu Rune ĉe ĉi tiu aparato por konektiĝi.",
   "remoteLossProtocolIncompatible": "La versioj de Rune ne plu kongruas. Ĝisdatigu Rune ĉe ambaŭ aparatoj por rekonektiĝi.",

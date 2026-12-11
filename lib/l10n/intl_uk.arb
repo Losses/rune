@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Текст кнопки в модальному вікні редагування міксу. Натискання цієї кнопки відкриває модальне вікно, щоб направити користувачів на вибір каталогу."
   },
-  "oneDirectory": "1 каталог",
-  "@oneDirectory": {
-    "description": "Текст статусу, що вказує, що обрано один каталог."
-  },
-  "manyDirectories": "{count} каталогів",
-  "@manyDirectories": {
-    "description": "Текст статусу, що вказує, що обрано кілька каталогів.",
+  "directoryCount": "{count, plural, =1{1 каталог} other{{count} каталогів}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1016,16 +1011,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Ваш {field} Last.fm відсутній.",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API-ключ"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm відхилив ключ або секрет API. Перевірте облікові дані API та спробуйте ще раз.",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1338,8 +1323,8 @@
   "@nearlyIdentical": {
     "description": "Найвищий рівень порогу подібності аудіо, що вказує на треки, які майже точно однакові. Використовується при конфігурації налаштувань виявлення дублікатів. Альтернативні формулювання можуть включати 'Точний збіг' або 'Досконалий збіг' залежно від того, що найбільш природно в цільовій мові."
   },
-  "highlySimiar": "Дуже подібні",
-  "@highlySimiar": {
+  "highlySimilar": "Дуже подібні",
+  "@highlySimilar": {
     "description": "Другий найвищий рівень порогу подібності аудіо, що вказує на треки з дуже незначними відмінностями. Використовується при конфігурації налаштувань виявлення дублікатів. Альтернативні формулювання можуть включати 'Дуже подібні' або 'Майже ідентичні' залежно від того, що найбільш природно в цільовій мові."
   },
   "moderatelySimilar": "Помірно подібні",
@@ -1570,7 +1555,6 @@
   },
   "capabilityNotImplemented": "Цей пристрій не підтримує цю дію",
   "capabilityOwnerOnly": "Лише пристрій-власник може це зробити",
-  "requestOtherDeviceName": "інший пристрій",
   "requestPeerNeedsUpdatePeer": "Щоб підключитися, оновіть Rune на пристрої {alias}.",
   "requestPeerNeedsUpdateThisDevice": "Оновіть Rune на цьому пристрої, щоб підключитися до {alias}.",
   "remoteLossProtocolIncompatible": "Версії Rune більше не збігаються. Оновіть Rune на обох пристроях, щоб підключитися знову.",

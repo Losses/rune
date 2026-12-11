@@ -143,12 +143,14 @@ String requestFailureMessage(AppLocalizations s, RequestFailure failure) {
       s.requestRegistrationConflict,
     RequestFailureCausePeerNeedsUpdate(:final updateSide, :final peerAlias) =>
       switch (updateSide) {
-        ProtocolUpdateSide.peer => s.requestPeerNeedsUpdatePeer(
-          peerAlias ?? s.requestOtherDeviceName,
-        ),
-        ProtocolUpdateSide.thisDevice => s.requestPeerNeedsUpdateThisDevice(
-          peerAlias ?? s.requestOtherDeviceName,
-        ),
+        ProtocolUpdateSide.peer =>
+          peerAlias != null && peerAlias.isNotEmpty
+              ? s.requestPeerNeedsUpdatePeer(peerAlias)
+              : s.requestPeerNeedsUpdateOtherDevice,
+        ProtocolUpdateSide.thisDevice =>
+          peerAlias != null && peerAlias.isNotEmpty
+              ? s.requestPeerNeedsUpdateThisDevice(peerAlias)
+              : s.requestPeerNeedsUpdateThisDeviceFallback,
       },
     _ => switch (failure.kind) {
       RequestErrorKind.notFound => s.requestItemMissing,

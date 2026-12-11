@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "Texte du bouton dans le modal de modification du mix. Appuyer sur ce bouton ouvre une fenêtre modale pour guider l'utilisateur dans la sélection d'un répertoire."
   },
-  "oneDirectory": "1 Répertoire",
-  "@oneDirectory": {
-    "description": "Texte de statut indiquant qu'un répertoire a été sélectionné."
-  },
-  "manyDirectories": "{count} Répertoires",
-  "@manyDirectories": {
-    "description": "Texte de statut indiquant que plusieurs répertoires ont été sélectionnés.",
+  "directoryCount": "{count, plural, =1{1 Répertoire} other{{count} Répertoires}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1018,16 +1013,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Votre {field} Last.fm est manquant.",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "Clé API"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm a refusé la clé ou le secret API. Vérifiez vos identifiants API et réessayez.",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1340,8 +1325,8 @@
   "@nearlyIdentical": {
     "description": "Niveau le plus élevé de seuil de similarité audio indiquant des pistes qui sont presque exactement les mêmes. Utilisé lors de la configuration des paramètres de détection de doublons. Les phrasés alternatifs pourraient inclure 'Correspondance Exacte' ou 'Correspondance Parfaite' selon ce qui est le plus naturel dans la langue cible."
   },
-  "highlySimiar": "Très Similaires",
-  "@highlySimiar": {
+  "highlySimilar": "Très Similaires",
+  "@highlySimilar": {
     "description": "Deuxième niveau le plus élevé de seuil de similarité audio indiquant des pistes qui ont très peu de différences. Utilisé lors de la configuration des paramètres de détection de doublons. Les phrasés alternatifs pourraient inclure 'Très Similaires' ou 'Presque Identiques' selon ce qui est le plus naturel dans la langue cible."
   },
   "moderatelySimilar": "Modérément Similaires",
@@ -1572,7 +1557,6 @@
   },
   "capabilityNotImplemented": "Cet appareil ne prend pas en charge cette commande",
   "capabilityOwnerOnly": "Seul l’appareil propriétaire peut faire cela",
-  "requestOtherDeviceName": "l’autre appareil",
   "requestPeerNeedsUpdatePeer": "{alias} doit mettre Rune à jour pour se connecter.",
   "requestPeerNeedsUpdateThisDevice": "Mettez Rune à jour sur cet appareil pour vous connecter à {alias}.",
   "remoteLossProtocolIncompatible": "Les versions de Rune ne correspondent plus. Mettez Rune à jour sur les deux appareils pour vous reconnecter.",

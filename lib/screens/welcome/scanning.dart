@@ -213,10 +213,11 @@ class _ScanningPageState extends State<ScanningPage>
                     curve: Curves.easeInOut,
                     suffix: switch (progress?.phase) {
                       ScanTaskPhase.reconcileLibrary =>
-                        S.of(context).tracksIndexedReconciling,
+                        S.of(context).tracksIndexedReconciling(count),
                       ScanTaskPhase.scanCoverArts || null =>
-                        S.of(context).albumCoversCollected,
-                      ScanTaskPhase.indexFiles => S.of(context).tracksFound,
+                        S.of(context).albumCoversCollected(count),
+                      ScanTaskPhase.indexFiles =>
+                        S.of(context).tracksFound(count),
                     },
                     textStyle: typography.bodyLarge?.apply(
                       color: Colors.white,

@@ -404,13 +404,8 @@
   "@pickDirectory": {
     "description": "Mix 编辑模态框中的按钮提示文字。按下此按钮会打开一个模态框，引导用户选择目录。"
   },
-  "oneDirectory": "一个目录",
-  "@oneDirectory": {
-    "description": "表示已选择一个目录的状态文本。"
-  },
-  "manyDirectories": "{count} 个目录",
-  "@manyDirectories": {
-    "description": "表示已选择多个目录的状态文本。",
+  "directoryCount": "{count, plural, =1{一个目录} other{{count} 个目录}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1062,16 +1057,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "缺少 Last.fm 的{field}。",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API Key"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm 拒绝了 API 密钥或密码。请检查 API 凭据后重试。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1396,8 +1381,8 @@
   "@nearlyIdentical": {
     "description": "最高级别的音频相似度阈值，表示曲目几乎完全一致。用于配置重复检测设置。可根据语言习惯使用“完全一致”或“完美匹配”。"
   },
-  "highlySimiar": "高度相似",
-  "@highlySimiar": {
+  "highlySimilar": "高度相似",
+  "@highlySimilar": {
     "description": "第二高的音频相似度阈值，表示曲目之间差异极少。用于配置重复检测设置。可使用“非常相似”或“近乎一致”等表述。"
   },
   "moderatelySimilar": "部分相似",
@@ -1665,7 +1650,6 @@
   },
   "capabilityNotImplemented": "此设备不支持该操作",
   "capabilityOwnerOnly": "只有拥有者设备才能执行此操作",
-  "requestOtherDeviceName": "另一台设备",
   "requestPeerNeedsUpdatePeer": "{alias}需要更新 Rune 才能连接。",
   "requestPeerNeedsUpdateThisDevice": "更新此设备上的 Rune 以连接到{alias}。",
   "remoteLossProtocolIncompatible": "Rune 版本不再匹配。请在两台设备上更新 Rune 以重新连接。",

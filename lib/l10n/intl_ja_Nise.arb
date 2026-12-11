@@ -404,13 +404,8 @@
   "@pickDirectory": {
     "description": "Button prompt text in the Mix edit modal. Pressing this button opens a modal to guide users in selecting a directory."
   },
-  "oneDirectory": "格納場所 1 件",
-  "@oneDirectory": {
-    "description": "Status text indicating one directory has been selected."
-  },
-  "manyDirectories": "格納場所 {count} 件",
-  "@manyDirectories": {
-    "description": "Status text indicating multiple directories have been selected.",
+  "directoryCount": "{count, plural, =1{格納場所 1 件} other{格納場所 {count} 件}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1074,16 +1069,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Last.fm {field} 不在。",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "応用処理制御接面鍵"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm 応用処理制御接面鍵又合言葉拒絶。応用処理制御接面認証情報確認、再試行下。",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1396,8 +1381,8 @@
   "@nearlyIdentical": {
     "description": "Highest level of audio similarity threshold indicating tracks that are almost exactly the same. Used when configuring duplicate detection settings. Alternative phrasings could include 'Exact Match' or 'Perfect Match' depending on what's most natural in the target language."
   },
-  "highlySimiar": "類似性高",
-  "@highlySimiar": {
+  "highlySimilar": "類似性高",
+  "@highlySimilar": {
     "description": "Second highest level of audio similarity threshold indicating tracks that have very few differences. Used when configuring duplicate detection settings. Alternative phrasings could include 'Very Similar' or 'Almost Identical' depending on what's most natural in the target language."
   },
   "moderatelySimilar": "中程度似",
@@ -1676,7 +1661,6 @@
   },
   "capabilityNotImplemented": "此装置此操作非対応",
   "capabilityOwnerOnly": "此操作所有者装置限定",
-  "requestOtherDeviceName": "他方装置",
   "requestPeerNeedsUpdatePeer": "接続為、{alias} 上 Rune 更新下。",
   "requestPeerNeedsUpdateThisDevice": "{alias} 接続為、本機 Rune 更新下。",
   "remoteLossProtocolIncompatible": "Rune 版不一致。再接続為、双方装置 Rune 更新下。",

@@ -366,13 +366,8 @@
   "@pickDirectory": {
     "description": "믹스 편집 모달의 버튼 프롬프트 텍스트입니다. 이 버튼을 누르면 사용자가 디렉토리를 선택하도록 안내하는 모달이 열립니다."
   },
-  "oneDirectory": "1개의 디렉토리",
-  "@oneDirectory": {
-    "description": "하나의 디렉토리가 선택되었음을 나타내는 상태 텍스트입니다."
-  },
-  "manyDirectories": "{count}개의 디렉토리",
-  "@manyDirectories": {
-    "description": "여러 디렉토리가 선택되었음을 나타내는 상태 텍스트입니다.",
+  "directoryCount": "{count, plural, =1{1개의 디렉토리} other{{count}개의 디렉토리}}",
+  "@directoryCount": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -1018,16 +1013,6 @@
   "@scrobbleServiceUnreachable": {
     "description": "Shown when a scrobbling service is unreachable or times out."
   },
-  "scrobbleLastFmApiCredentialsMissing": "Last.fm {field}이(가) 없습니다.",
-  "@scrobbleLastFmApiCredentialsMissing": {
-    "description": "Shown when the Last.fm API key or secret is missing.",
-    "placeholders": {
-      "field": {
-        "type": "String",
-        "example": "API 키"
-      }
-    }
-  },
   "scrobbleLastFmApiCredentialsInvalid": "Last.fm에서 API 키 또는 시크릿을 거부했습니다. API 인증 정보를 확인한 후 다시 시도하세요.",
   "@scrobbleLastFmApiCredentialsInvalid": {
     "description": "Shown when Last.fm reports invalid API credentials."
@@ -1340,8 +1325,8 @@
   "@nearlyIdentical": {
     "description": "거의 정확히 동일한 트랙을 나타내는 가장 높은 수준의 오디오 유사성 임계값. 중복 감지 설정을 구성할 때 사용. 대상 언어에서 가장 자연스러운 것에 따라 '정확한 일치' 또는 '완벽한 일치'와 같은 대체 표현 사용 가능."
   },
-  "highlySimiar": "매우 유사",
-  "@highlySimiar": {
+  "highlySimilar": "매우 유사",
+  "@highlySimilar": {
     "description": "매우 적은 차이를 가진 트랙을 나타내는 두 번째로 높은 수준의 오디오 유사성 임계값. 중복 감지 설정을 구성할 때 사용. 대상 언어에서 가장 자연스러운 것에 따라 '매우 유사함' 또는 '거의 동일함'과 같은 대체 표현 사용 가능."
   },
   "moderatelySimilar": "보통 유사",
@@ -1572,7 +1557,6 @@
   },
   "capabilityNotImplemented": "이 기기는 이 조작을 지원하지 않습니다",
   "capabilityOwnerOnly": "소유자 기기에서만 할 수 있습니다",
-  "requestOtherDeviceName": "다른 기기",
   "requestPeerNeedsUpdatePeer": "연결하려면 {alias}에서 Rune을 업데이트하세요.",
   "requestPeerNeedsUpdateThisDevice": "{alias}에 연결하려면 이 기기에서 Rune을 업데이트하세요.",
   "remoteLossProtocolIncompatible": "Rune 버전이 더 이상 일치하지 않습니다. 다시 연결하려면 두 기기 모두에서 Rune을 업데이트하세요.",
