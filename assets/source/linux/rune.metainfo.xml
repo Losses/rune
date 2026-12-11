@@ -57,6 +57,41 @@
   </screenshots>
 
   <releases>
+    <release version="2.0.0-alpha.23" date="2026-12-11">
+      <description>
+        <p>Features</p>
+        <ul>
+          <li>Add Semantic Tone analysis to understand the mood and sound characteristics of your music library by @Wenbobobo in https://github.com/Losses/rune/pull/1062.</li>
+          <li>Skip unchanged tracks that have already been analyzed to make Semantic Tone updates faster by @Ovler-Young in https://github.com/Losses/rune/pull/1070.</li>
+          <li>Add built-in smart radio stations, semantic roaming with customizable settings, and mood and audio feel controls in Mix Studio.</li>
+          <li>Generate custom artwork for smart radio stations across 20 visual styles.</li>
+          <li>Refresh the settings pages and refine the pivot bar.</li>
+          <li>Speed up duplicate track detection across large libraries by @Ovler-Young in https://github.com/Losses/rune/pull/1068.</li>
+          <li>Reduce idle CPU usage and battery drain during playback and background sync.</li>
+          <li>Improve scrolling smoothness and lower memory usage when browsing large cover art grids and the Cover Wall.</li>
+          <li>Polish English UI text and overhaul German, Italian, French, Korean, Ukrainian, and Esperanto translations.</li>
+          <li>Complete missing Simplified Chinese translations and fix remaining Simplified Chinese text in Traditional Chinese by @Ovler-Young in https://github.com/Losses/rune/pull/1066.</li>
+          <li>Overhaul Japanese (ja_Nise) translations and update Japanese text by @NovaDNG in https://github.com/Losses/rune/pull/1061.</li>
+        </ul>
+        <p>Bugs</p>
+        <ul>
+          <li>Drive the realtime audio visualizer directly from live playback audio for smoother, more responsive visuals by @ChestnutLUO in https://github.com/Losses/rune/pull/1064.</li>
+          <li>Restore the classic Rune 1.0 flame visualizer feel while keeping 2.0&apos;s smoothness.</li>
+          <li>Prevent playback from skipping through subsequent tracks when a library error occurs.</li>
+          <li>Fix visualizer glitches during scene switches, rotation, and startup by @ChestnutLUO in https://github.com/Losses/rune/pull/1065.</li>
+          <li>Fix visual artifacts in visualizer scenes and refine City Craft shadows and snow effects.</li>
+          <li>Improve drag-and-drop list reordering across touch and mouse input.</li>
+          <li>Fix layout alignment on artist pages, list and scrollbar flicker in mixes, missing start-screen animations, and closing dialogs after navigating.</li>
+          <li>Handle corrupted or unsupported cover art gracefully instead of failing to display.</li>
+          <li>Ensure recent settings changes are saved reliably when closing or switching away from the app, and apply the system accent color immediately on launch.</li>
+          <li>Fix window freezes when resizing on Linux Wayland.</li>
+          <li>Pause playback and exit cleanly when closing from the Windows system tray.</li>
+          <li>Fix macOS folder access errors on startup and report permission issues clearly instead of treating folders as missing.</li>
+          <li>Improve Android predictive back navigation and tablet layout, remove the unexpected focus border around the app, and fix crashes when reopening the app.</li>
+          <li>Improve local network device discovery and handle multiple incoming pairing requests reliably.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0-alpha.22" date="2026-12-08">
       <description>
         <p>Features</p>
