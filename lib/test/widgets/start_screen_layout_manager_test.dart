@@ -79,5 +79,35 @@ void main() {
         expect(farStarted, 1);
       },
     );
+
+    testWidgets(
+      'deferred playAnimations starts once items register and is cleared by reset',
+      (tester) async {
+        final manager = StartScreenLayoutManager();
+        addTearDown(manager.dispose);
+
+        // Request playback before any items mount.
+        manager.playAnimations(1.0);
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // First registered item starts the deferred wave without a second call.
+        var started = 0;
+        final result = manager.registerItem(0, 0, 0, () => started++);
+        expect(result.skipAnimation, isFalse);
+        await tester.pump(const Duration(milliseconds: 32));
+        expect(started, 1);
+
+        // Resetting before items mount clears any pending play request.
+        manager.cleanup();
+        manager.resetAnimations();
+        manager.playAnimations(1.0);
+        manager.resetAnimations();
+
+        var afterResetStarted = 0;
+        manager.registerItem(0, 0, 0, () => afterResetStarted++);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(afterResetStarted, 0);
+      },
+    );
   });
 }

@@ -44,6 +44,8 @@ class StartScreenLayoutManager with ChangeNotifier {
   final Map<int, Size> _groupSizes = {};
   double _currentAnimationDistance = 0;
   bool _animationFinished = false;
+  bool _playRequested = false;
+  double _pendingSpeed = 0.3;
   Timer? _animationTimer;
 
   StartItemRegisterResult registerItem(
@@ -78,6 +80,10 @@ class StartScreenLayoutManager with ChangeNotifier {
         columns: columns,
         rows: rows);
 
+    if (_playRequested && !_animationFinished && _animationTimer == null) {
+      playAnimations(_pendingSpeed);
+    }
+
     return StartItemRegisterResult(
         skipAnimation: skipAnimation,
         data: _items[key]);
@@ -105,8 +111,15 @@ class StartScreenLayoutManager with ChangeNotifier {
     if (_animationFinished) return;
     // This means the animation is already playing
     if (_animationTimer != null) return;
-    // Do not mark animations finished before any items have registered.
-    if (_items.isEmpty) return;
+    // Do not mark animations finished before any items have registered;
+    // remember the request so the wave starts as soon as the first item mounts.
+    if (_items.isEmpty) {
+      _playRequested = true;
+      _pendingSpeed = speed;
+      return;
+    }
+
+    _playRequested = false;
 
     // Increase the animation distance by speed every frame
     _animationTimer = Timer.periodic(const Duration(milliseconds: 16), (timer) {
@@ -157,6 +170,8 @@ class StartScreenLayoutManager with ChangeNotifier {
   void resetAnimations() {
     _currentAnimationDistance = 0;
     _animationFinished = false;
+    _playRequested = false;
+    _pendingSpeed = 0.3;
     _animationTimer?.cancel();
     _animationTimer = null;
     _items.forEach((_, item) {
@@ -211,6 +226,8 @@ class StartScreenLayoutManager with ChangeNotifier {
   void cleanup() {
     _animationTimer?.cancel();
     _animationTimer = null;
+    _playRequested = false;
+    _pendingSpeed = 0.3;
     _items.clear();
     _groupSizes.clear();
   }
