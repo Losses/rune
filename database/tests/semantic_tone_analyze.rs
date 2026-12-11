@@ -6,8 +6,9 @@ use std::sync::{
 use analysis::analysis::{AnalysisParameter, AnalysisResult, AudioStat, normalize_analysis_result};
 use anyhow::Result;
 use database::actions::semantic_tone::{
-    backfill_semantic_tone_from_media_analysis, list_semantic_tag_frequencies,
-    load_current_semantic_tone_records, persist_semantic_tone_from_normalized,
+    backfill_semantic_tone_from_media_analysis, list_files_pending_semantic_tone,
+    list_semantic_tag_frequencies, load_current_semantic_tone_records,
+    persist_semantic_tone_from_normalized,
 };
 use database::entities::{media_analysis, media_analysis_semantic_tone, media_files};
 use database::test_fixtures::{causal_library::local_file, fixtures};
@@ -332,6 +333,98 @@ async fn list_semantic_tag_frequencies_aggregates_and_excludes_stale_or_orphan_r
             ("instrument".to_owned(), "piano".to_owned(), 1),
         ]
     );
+
+    Ok(())
+}
+
+async fn insert_semantic_tone_row(
+    db: &DatabaseConnection,
+    file_id: i32,
+    analysis_version: i32,
+    source_hash: &str,
+    source_size: i64,
+) -> Result<()> {
+    media_analysis_semantic_tone::ActiveModel {
+        file_id: ActiveValue::Set(file_id),
+        analysis_version: ActiveValue::Set(analysis_version),
+        source_hash: ActiveValue::Set(source_hash.to_owned()),
+        source_size: ActiveValue::Set(source_size),
+        source_uuid: ActiveValue::Set(Uuid::new_v4().to_string()),
+        model_sha256: ActiveValue::Set("test-model-sha".to_owned()),
+        bpm: ActiveValue::Set(120.0),
+        bpm_confidence: ActiveValue::Set(0.9),
+        feel_hz: ActiveValue::Set(2.0),
+        key_id: ActiveValue::Set(0),
+        tones_json: ActiveValue::Set("{}".to_owned()),
+        channels_json: ActiveValue::Set("{}".to_owned()),
+        tags_json: ActiveValue::Set("{}".to_owned()),
+        embedding_dim: ActiveValue::Set(0),
+        embedding_blob: ActiveValue::Set(Vec::new()),
+        updated_at: ActiveValue::Set("2026-12-10T00:00:00Z".to_owned()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn analyze_selects_only_files_missing_a_current_semantic_tone_row() -> Result<()> {
+    let db = Database::connect("sqlite::memory:").await?;
+    let actor = Uuid::new_v4();
+    fixtures::migrate(&db, actor).await?;
+
+    let current_ver = semantic_tone::CURRENT_ANALYSIS_VERSION;
+
+    let done = verified_local_file(&db, 1, "already-analyzed").await?;
+    let _missing = verified_local_file(&db, 2, "never-analyzed").await?;
+    let changed_hash = verified_local_file(&db, 3, "content-changed").await?;
+    let changed_size = verified_local_file(&db, 4, "size-changed").await?;
+    let old_version = verified_local_file(&db, 5, "old-analysis-version").await?;
+    let offline = verified_local_file(&db, 6, "not-local").await?;
+
+    insert_semantic_tone_row(
+        &db,
+        done.id,
+        current_ver,
+        done.content_hash.as_deref().unwrap(),
+        done.content_size.unwrap(),
+    )
+    .await?;
+    insert_semantic_tone_row(
+        &db,
+        changed_hash.id,
+        current_ver,
+        "hash-before-edit",
+        changed_hash.content_size.unwrap(),
+    )
+    .await?;
+    insert_semantic_tone_row(
+        &db,
+        changed_size.id,
+        current_ver,
+        changed_size.content_hash.as_deref().unwrap(),
+        changed_size.content_size.unwrap() - 1,
+    )
+    .await?;
+    insert_semantic_tone_row(
+        &db,
+        old_version.id,
+        current_ver - 1,
+        old_version.content_hash.as_deref().unwrap(),
+        old_version.content_size.unwrap(),
+    )
+    .await?;
+    let mut offline = offline.into_active_model();
+    offline.local_available = ActiveValue::Set(false);
+    offline.update(&db).await?;
+
+    let pending: Vec<i32> = list_files_pending_semantic_tone(&db)
+        .await?
+        .into_iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(pending, vec![2, 3, 4, 5]);
 
     Ok(())
 }
